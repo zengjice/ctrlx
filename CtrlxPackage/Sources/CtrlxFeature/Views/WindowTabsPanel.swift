@@ -35,6 +35,7 @@
         @State private var creatingRoomFor: AgentTabMoveOptions?
         @State private var newRoomName = ""
         @Environment(\.dismiss) private var dismiss
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @State private var pendingWindowOrder: [String]?
         @State private var reorderError: String?
         @State private var expandedGroup: RoomTabGroup?
@@ -50,35 +51,38 @@
         }
 
         var body: some View {
-            VStack(spacing: 0) {
-                HStack {
-                    Text("Tabs").font(.headline)
-                    Spacer()
-                    Button("Done") { dismiss() }
-                }
-                .padding()
-
-                if let layout = sharedTabLayout {
-                    ScrollView {
-                        VStack(spacing: 16) {
-                            LazyVStack(spacing: 0) { sharedTabs(layout) }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(.background)
-                            VStack(alignment: .leading, spacing: 0) { newTabButtons }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(.background)
+            NavigationStack {
+                Group {
+                    if let layout = sharedTabLayout {
+                        ScrollView {
+                            VStack(spacing: 16) {
+                                LazyVStack(spacing: 0) { sharedTabs(layout) }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(.background)
+                                VStack(alignment: .leading, spacing: 0) { newTabButtons }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 4)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(.background)
+                            }
+                            .padding(.bottom, 16)
                         }
-                        .padding(.bottom, 16)
+                        .background(Color(uiColor: .systemGroupedBackground))
+                        .ctrlxScrollEdgeEffect(for: .top)
+                    } else {
+                        List {
+                            legacyTabs
+                            Section { newTabButtons }
+                        }
+                        .listStyle(.grouped)
                     }
-                    .background(Color(uiColor: .systemGroupedBackground))
-                } else {
-                    List {
-                        legacyTabs
-                        Section { newTabButtons }
+                }
+                .navigationTitle("Tabs")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
                     }
-                    .listStyle(.grouped)
                 }
             }
             .accessibilityIdentifier("window-tabs-panel")
@@ -121,19 +125,35 @@
 
         @ViewBuilder private var newTabButtons: some View {
             Button { choose(.newTerminal) } label: {
-                Label("New Terminal", symbol: .terminal).frame(minHeight: 34)
+                Label("New Terminal", symbol: .terminal)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
             }
             .disabled(!isConnected || isCreatingWindow)
             Button { choose(.newAgent) } label: {
-                Label("New Agent…", symbol: .sparkles).frame(minHeight: 34)
+                Label("New Agent…", symbol: .sparkles)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
             }
             .disabled(!isConnected || isCreatingWindow)
             .accessibilityIdentifier("new-agent-window")
             if canCreateIndependentResources {
                 Group {
-                    Button { choose(.newResource(.files)) } label: { Label("New Files", symbol: .folder).frame(minHeight: 34) }
-                    Button { choose(.newResource(.browser)) } label: { Label("New Browser", symbol: .globe).frame(minHeight: 34) }
-                    Button { choose(.newResource(.simulator)) } label: { Label("New iOS Simulator", symbol: .iphone).frame(minHeight: 34) }
+                    Button { choose(.newResource(.files)) } label: {
+                        Label("New Files", symbol: .folder)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    Button { choose(.newResource(.browser)) } label: {
+                        Label("New Browser", symbol: .globe)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    Button { choose(.newResource(.simulator)) } label: {
+                        Label("New iOS Simulator", symbol: .iphone)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
                 }.disabled(!isConnected)
             }
         }
@@ -340,7 +360,14 @@
         }
 
         private func expansion(_ group: RoomTabGroup) -> Binding<Bool> {
-            Binding(get: { expandedGroup == group }, set: { expandedGroup = $0 ? group : nil })
+            Binding(
+                get: { expandedGroup == group },
+                set: { expanded in
+                    CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
+                        expandedGroup = expanded ? group : nil
+                    }
+                }
+            )
         }
 
         private func dropTarget(

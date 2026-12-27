@@ -6,6 +6,7 @@
     @MainActor
     struct TerminalVoiceInputOverlay: ViewModifier {
         @Environment(\.scenePhase) private var scenePhase
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         let session: TerminalVoiceInputSession
         let context: TerminalPhraseContext
         var isSuspended = false
@@ -14,11 +15,15 @@
         func body(content: Content) -> some View {
             content
                 .overlay(alignment: .bottom) {
-                    if session.voice.isFeedbackVisible {
-                        VoiceInputPreview(voice: session.voice, cancel: session.cancel)
-                            .frame(maxWidth: 560)
-                            .padding(8)
+                    Group {
+                        if session.voice.isFeedbackVisible {
+                            VoiceInputPreview(voice: session.voice, cancel: session.cancel)
+                                .frame(maxWidth: 560)
+                                .padding(8)
+                                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                        }
                     }
+                    .ctrlxAnimation(.snappy, value: session.voice.isFeedbackVisible)
                 }
                 .onChange(of: context) { session.validate(in: context) }
                 .onChange(of: isSuspended) {

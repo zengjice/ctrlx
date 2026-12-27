@@ -25,5 +25,16 @@ struct TerminalBarSwipePolicyTests {
         #expect(TerminalBarSwipePolicy.completes(translation: CGPoint(x: 8, y: sign * 32), startedDirection: direction))
         #expect(!TerminalBarSwipePolicy.completes(translation: CGPoint(x: 0, y: sign * -50), startedDirection: direction))
         #expect(!TerminalBarSwipePolicy.completes(translation: CGPoint(x: 80, y: sign * 40), startedDirection: direction))
+        // Quick vertical flick commits under 32 pt; strong opposite velocity cancels.
+        #expect(TerminalBarSwipePolicy.completes(
+            translation: CGPoint(x: 0, y: sign * 14),
+            velocity: CGPoint(x: 0, y: sign * 500),
+            startedDirection: direction
+        ))
+        #expect(!TerminalBarSwipePolicy.completes(
+            translation: CGPoint(x: 0, y: sign * 40),
+            velocity: CGPoint(x: 0, y: sign * -600),
+            startedDirection: direction
+        ))
     }
 }

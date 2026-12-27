@@ -19,9 +19,12 @@ public struct MainView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.openWindow) private var openWindow
     @Environment(\.appearsActive) private var appearsActive
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private let detachedWorkspace: DetachedTerminalWorkspace?
     @State private var rejectedTabDropID: UUID?
+    @State private var macSwipePreview = FluidSwipePreview.idle
     @State private var agentNotesPanel = AgentNotesPanelController()
     @State private var archivedAgentsPanel = ArchivedAgentsPanelController()
     @State private var workflowDetailPanel = WorkflowDetailPanelController()
@@ -733,6 +736,7 @@ public struct MainView: View {
                     Divider()
                     if coordinator.mainSidebarTab == .rooms {
                         ObservationScope { sidebarContent }
+                            .ctrlxScrollEdgeEffect(for: .top)
                     } else {
                         AgentWorkflowSidebarListView(
                             endpoints: workflowEndpoints,
@@ -740,9 +744,14 @@ public struct MainView: View {
                             createAgent: createWorkflowAgent,
                             navigation: coordinator.workflowNavigation
                         )
+                        .ctrlxScrollEdgeEffect(for: .top)
                     }
                 }
-                .background(settings.theme.sidebarBackgroundColor)
+                .background(
+                    reduceTransparency
+                        ? settings.theme.sidebarBackgroundColor
+                        : settings.theme.sidebarBackgroundColor.opacity(0.45)
+                )
             } detail: {
                 ObservationScope { detailContent }
                     .environment(\.isRoomWorkspaceVisible, true)
@@ -788,7 +797,9 @@ public struct MainView: View {
                 badgeColor: .accentColor,
                 identifier: "main-sidebar-tab-rooms"
             ) {
-                coordinator.mainSidebarTab = .rooms
+                CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
+                    coordinator.mainSidebarTab = .rooms
+                }
             }
             mainSidebarTabButton(
                 title: "Workflows",
@@ -801,7 +812,9 @@ public struct MainView: View {
                 if coordinator.workflowNavigation.path.isEmpty {
                     coordinator.workflowNavigation.openHost(route: selectedRemoteRoom?.hostId ?? "local", source: .userSelection)
                 }
-                coordinator.mainSidebarTab = .workflows
+                CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
+                    coordinator.mainSidebarTab = .workflows
+                }
             }
         }
         .padding(.horizontal, 8)
@@ -840,11 +853,11 @@ public struct MainView: View {
             .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
             .background(
                 isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6)
+                in: RoundedRectangle(cornerRadius: CtrlxCornerRadius.xs, style: .continuous)
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.ctrlxPressable(pressedScale: 0.97, showsHoverHighlight: true, cornerRadius: CtrlxCornerRadius.xs))
         .accessibilityIdentifier(identifier)
     }
 
@@ -982,11 +995,7 @@ public struct MainView: View {
         VStack(spacing: 0) {
             if detachedWorkspace == nil {
                 AgentCLIStartupPrompt()
-                DashboardQuotaRecoveryBanner(store: coordinator.dashboardStore)
-                CtrlXAppUpdateBanner()
-                AgentCLIUpdateBanner()
-                AgentPluginUpdateBanner()
-                WorkspaceRecoveryStatusView()
+                WorkspaceNotificationQueueView()
             }
             fileLinkWorkspace
                 .fileBrowserCacheMaintenance()
@@ -996,6 +1005,7 @@ public struct MainView: View {
         .background(settings.theme.workspaceBackgroundColor)
         .containerBackground(settings.theme.workspaceBackgroundColor, for: .window)
         .toolbarBackground(settings.theme.chromeBackgroundColor, for: .windowToolbar)
+        .toolbarBackgroundVisibility(reduceTransparency ? .visible : .automatic, for: .windowToolbar)
         .preferredColorScheme(settings.theme.workspaceColorScheme)
         .foregroundStyle(settings.theme.workspacePrimaryTextColor)
         .tint(settings.theme.workspaceAccentColor)
@@ -1005,6 +1015,32 @@ public struct MainView: View {
             toolbarContent
         }
         .modifier(WorkbenchTabDropNotice(presentationID: $rejectedTabDropID))
+        .overlay(alignment: .center) {
+            if macSwipePreview.direction != 0 {
+                HStack(spacing: 6) {
+                    if macSwipePreview.direction < 0 {
+                        Symbols.chevronLeft.image
+                            .font(.caption.weight(.bold))
+                    }
+                    Text(macSwipePreview.targetTitle ?? (macSwipePreview.direction < 0 ? "Previous Tab" : "Next Tab"))
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    if macSwipePreview.direction > 0 {
+                        Symbols.chevronRight.image
+                            .font(.caption.weight(.bold))
+                    }
+                }
+                .foregroundStyle(macSwipePreview.isRubberBanding ? .secondary : (macSwipePreview.isReadyToCommit ? Color.accentColor : Color.primary))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .ctrlxSurface(.floatingPanel, cornerRadius: CtrlxCornerRadius.lg)
+                .offset(x: reduceMotion ? 0 : macSwipePreview.offset)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .transition(.opacity)
+            }
+        }
+        .ctrlxAnimation(.snappy, value: macSwipePreview.direction == 0)
         .sheet(isPresented: $showingRoomSwitcher, onDismiss: presentPendingSwitcherArchivedPreview) {
             let items = roomSwitcherItems(now: max(sidebarClockNow, Date()))
             RoomSwitcherView(
@@ -1232,17 +1268,20 @@ public struct MainView: View {
                 }
             ))
             .overlay(alignment: .bottomTrailing) {
-                if let notice = renameSyncNotice {
-                    AgentSessionRenameBannerView(
-                        notice: notice,
-                        retrying: retryingRenameSync,
-                        onRetry: notice.retryRequest == nil ? nil : { retryRenameSync(notice) },
-                        onDismiss: { renameSyncNotice = nil }
-                    )
-                    .frame(maxWidth: 420)
-                    .padding(16)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                Group {
+                    if let notice = renameSyncNotice {
+                        AgentSessionRenameBannerView(
+                            notice: notice,
+                            retrying: retryingRenameSync,
+                            onRetry: notice.retryRequest == nil ? nil : { retryRenameSync(notice) },
+                            onDismiss: { renameSyncNotice = nil }
+                        )
+                        .frame(maxWidth: 420)
+                        .padding(16)
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
+                .ctrlxAnimation(.snappy, value: renameSyncNotice?.id)
             }
             .sheet(item: $pendingBrowserURLPrompt) { prompt in
                 BrowserURLConfirmationView(
@@ -2168,6 +2207,8 @@ public struct MainView: View {
                         selection: { .local(sessionName: $0.sessionName) },
                         roomID: { $0.resourceRoom?.id ?? $0.windows.first?.panes.first?.workspaceIdentity?.sessionID },
                         onMove: moveLocalRoom, rowBackground: localSessionBackground,
+                        isSelected: { selectedRemoteRoom == nil && currentLocalRoomName == $0.sessionName },
+                        usesNativeHighlight: settings.highlightSelectedSidebarSession,
                         onDetach: { session, point in detachSession(hostID: nil, name: session.sessionName, position: point) },
                         canReorder: { !$0.isOrbie }
                     ) { session in
@@ -2700,6 +2741,8 @@ public struct MainView: View {
                                 isEnabled: !isPresentingRoomPicker && isRoomWorkspaceVisible,
                                 excludedRects: exclusions.map { geometry[$0] },
                                 allowsSwipe: { remoteTabs.allowsTabSwipe(onRight: $0) },
+                                hasTarget: { swipedTabPreviewTitle(direction: $0, onRight: $1) != nil },
+                                onProgress: updateMacTabSwipePreview,
                                 onSwipe: selectSwipedTab
                             )
                         }
@@ -2888,6 +2931,8 @@ public struct MainView: View {
                                 isEnabled: !isPresentingRoomPicker && isRoomWorkspaceVisible,
                                 excludedRects: exclusions.map { geometry[$0] },
                                 allowsSwipe: { sessionTabs.allowsTabSwipe(onRight: $0, leftFileBrowserActive: isFileBrowserActive) },
+                                hasTarget: { swipedTabPreviewTitle(direction: $0, onRight: $1) != nil },
+                                onProgress: updateMacTabSwipePreview,
                                 onSwipe: selectSwipedTab
                             )
                         }
@@ -2934,9 +2979,9 @@ public struct MainView: View {
                 HStack {
                     Spacer()
                     ContentUnavailableView(
-                        "Select a Window",
+                        "Select a Room",
                         symbol: .terminal,
-                        description: "Choose a window from the sidebar to view its mirror."
+                        description: "Choose a room from the sidebar to open its workspace."
                     )
                     Spacer()
                 }
@@ -3705,11 +3750,13 @@ public struct MainView: View {
                     .help(selectedRemoteRoom.map { "Open Orbie on \($0.hostName)" } ?? "Open Orbie on this Mac")
                     .accessibilityIdentifier("orbie-open")
             }
-            ToolbarItem(id: "ctrlx.toolbar.workflows", placement: .automatic) {
-                WorkflowEntryButton(summary: globalWorkflowSummary) {
-                    toggleOrRevealWorkflowsSidebar()
+            if columnVisibility == .detailOnly {
+                ToolbarItem(id: "ctrlx.toolbar.workflows", placement: .automatic) {
+                    WorkflowEntryButton(summary: globalWorkflowSummary) {
+                        toggleOrRevealWorkflowsSidebar()
+                    }
+                    .macShortcutHelp("Workflows", action: .showWorkflows)
                 }
-                .macShortcutHelp("Workflows", action: .showWorkflows)
             }
             ToolbarItem(id: "ctrlx.toolbar.dashboard", placement: .automatic) {
                 Button { openWindow(id: "dashboard") } label: {
@@ -3874,6 +3921,7 @@ public struct MainView: View {
             showNotes: (roomNoteTarget != nil && hostSupportsRoomNotes) ? { showRoomNotes(newNote: $0) } : nil,
             archivedAgentsCount: archivedAgentsCount,
             showArchivedAgents: (roomNoteTarget != nil && hostSupportsArchivedAgents) ? { showArchivedAgents() } : nil,
+            showsTabLifecycleActions: detachedWorkspace != nil,
             select: { payload in
                 tabs?.isRightPaneFocused = tabs?.rightSide.contains(payload) == true
                 if let remote = selectedRemoteRoom {
@@ -5048,7 +5096,7 @@ public struct MainView: View {
                         }
                         if
                             let window = remoteRoomWindows(hostId: hostID, sessionName: result.roomName)
-                            .first(where: { target.matches(window: $0, hostID: hostID) }) {
+                                .first(where: { target.matches(window: $0, hostID: hostID) }) {
                             if !result.paneID.isEmpty, let matchedPane = window.panes.first(where: { $0.paneId == result.paneID }) {
                                 focusLaunchedArchivedPane(matchedPane, hostID: hostID)
                             } else {
@@ -6681,10 +6729,97 @@ public struct MainView: View {
     }
 
     private func selectSwipedTab(direction: Int, onRight: Bool) {
+        macSwipePreview = .idle
         guard !isPresentingRoomPicker, let tabs = currentRoomTabs else { return }
         guard !onRight || tabs.isSplit else { return }
+        guard swipedTabPreviewTitle(direction: direction, onRight: onRight) != nil else { return }
         tabs.isRightPaneFocused = onRight
         selectAdjacentTab(direction: direction)
+    }
+
+    /// Computes a pure directional preview without mounting or activating adjacent tabs.
+    /// Reuses the exact same reconciled/grouped entry lists and velocity-projected readiness
+    /// as threshold haptics and `selectAdjacentTab`.
+    private func updateMacTabSwipePreview(_ progress: WorkbenchTabSwipeProgress?) {
+        guard let progress, abs(progress.distance) > 8, !isPresentingRoomPicker else {
+            if macSwipePreview != .idle {
+                CtrlxMotion.withAnimation(.momentum, reduceMotion: reduceMotion) {
+                    macSwipePreview = .idle
+                }
+            }
+            return
+        }
+        let direction = progress.distance < 0 ? -1 : 1
+        let targetTitle = swipedTabPreviewTitle(direction: direction, onRight: progress.onRight)
+        let hasTarget = targetTitle != nil
+        let shifted = FluidPhysics.previewOffset(
+            translation: progress.distance,
+            hasTargetInDirection: hasTarget,
+            dimension: 200,
+            maxFreeShift: 44
+        )
+        macSwipePreview = FluidSwipePreview(
+            offset: shifted,
+            direction: direction,
+            targetTitle: targetTitle ?? "No Other Tab",
+            isRubberBanding: !hasTarget,
+            isReadyToCommit: hasTarget && progress.projectedDirection == direction
+        )
+    }
+
+    private func swipedTabPreviewTitle(direction: Int, onRight: Bool) -> String? {
+        guard let tabs = currentRoomTabs else { return nil }
+        if onRight {
+            guard tabs.isSplit else { return nil }
+            let entries = rightTabEntries
+            guard
+                let current = tabs.selectedRight,
+                let next = adjacentTab(to: current, in: entries, direction: direction) else { return nil }
+            return tabPreviewTitle(for: next, tabs: tabs)
+        }
+        if let remote = selectedRemoteRoom {
+            guard let next = resolvedAdjacentRemoteTab(remote: remote, direction: direction) else { return nil }
+            return tabPreviewTitle(for: next, tabs: tabs)
+        }
+        guard let session = currentLocalRoom() else { return nil }
+        let entries = tabStripEntries(session: session, sessionTabs: tabs)
+        guard
+            let currentIndex = currentTabIndex(entries: entries, window: selectedWindow, sessionTabs: tabs),
+            let next = adjacentTab(to: entries[currentIndex].payload, in: entries.map(\.payload), direction: direction),
+            let entry = entries.first(where: { $0.payload == next }) else { return nil }
+        switch entry {
+        case let .window(window):
+            return windowTabLabel(windowName: window.windowName, windowIndex: window.windowIndex)
+        case .fileBrowser:
+            return "Files"
+        case .gitBrowser:
+            return "Git"
+        case let .fileTab(id):
+            return tabs.openFileTabs.first(where: { $0.id == id })?.name ?? "Files"
+        case let .browserTab(id):
+            return tabs.openBrowserTabs.first(where: { $0.id == id })?.tabLabel ?? "Browser"
+        }
+    }
+
+    private func tabPreviewTitle(for payload: TabDragPayload, tabs: RoomFileTabsState) -> String? {
+        switch payload {
+        case let .window(id):
+            if selectedRemoteRoom != nil, let remote = selectedRemoteRoomWindows.first(where: { $0.stableId == id }) {
+                return windowTabLabel(windowName: remote.windowName, windowIndex: remote.windowIndex)
+            }
+            if let local = tmuxService.windows.first(where: { $0.stableId == id }) {
+                return windowTabLabel(windowName: local.windowName, windowIndex: local.windowIndex)
+            }
+            return "Terminal"
+        case .fileExplorer:
+            return "Files"
+        case .git:
+            return "Git"
+        case let .file(id):
+            return tabs.openFileTabs.first(where: { $0.id == id })?.name ?? "Files"
+        case let .browser(id):
+            return tabs.openBrowserTabs.first(where: { $0.id == id })?.tabLabel ?? "Browser"
+        }
     }
 
     /// Cmd-Option-Left / Cmd-Option-Right handler. Walks the active session's tab
@@ -6861,7 +6996,7 @@ public struct MainView: View {
         return tabNavigationOrder(order, tabs: tabs, session: remote.sessionName, hostID: remote.hostId)
     }
 
-    private func cycleRemoteWindowTab(remote: RemoteRoomSelection, direction: Int) {
+    private func resolvedAdjacentRemoteTab(remote: RemoteRoomSelection, direction: Int) -> TabDragPayload? {
         let tabs = currentRoomTabs
         let entries = remoteTabEntries(remote: remote)
 
@@ -6877,8 +7012,12 @@ public struct MainView: View {
         } else {
             currentIndex = nil
         }
-        guard let currentIndex else { return }
-        guard let next = adjacentTab(to: entries[currentIndex], in: entries, direction: direction) else { return }
+        guard let currentIndex else { return nil }
+        return adjacentTab(to: entries[currentIndex], in: entries, direction: direction)
+    }
+
+    private func cycleRemoteWindowTab(remote: RemoteRoomSelection, direction: Int) {
+        guard let next = resolvedAdjacentRemoteTab(remote: remote, direction: direction) else { return }
         selectRemoteTab(next, remote: remote)
     }
 

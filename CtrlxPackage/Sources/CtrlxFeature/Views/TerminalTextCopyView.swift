@@ -10,6 +10,8 @@
 
         @Environment(\.dismiss) private var dismiss
         @Dependency(ClipboardClient.self) private var clipboard
+        @State private var copiedFeedback = false
+        @State private var copyTrigger = 0
 
         var body: some View {
             NavigationStack {
@@ -17,6 +19,19 @@
                     .ignoresSafeArea(edges: .bottom)
                     .navigationTitle("Terminal Text")
                     .navigationBarTitleDisplayMode(.inline)
+                    .overlay(alignment: .bottom) {
+                        if copiedFeedback {
+                            Label("Copied", symbol: .checkmarkCircleFill)
+                                .font(.subheadline.weight(.medium))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .ctrlxSurface(.floatingPanel, cornerRadius: CtrlxCornerRadius.lg)
+                                .padding(.bottom, 16)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
+                    .ctrlxAnimation(.snappy, value: copiedFeedback)
+                    .sensoryFeedback(.success, trigger: copyTrigger)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("Done") {
@@ -27,9 +42,18 @@
                         ToolbarItem(placement: .primaryAction) {
                             Button {
                                 clipboard.setString(snapshot.text)
+                                copyTrigger &+= 1
+                                copiedFeedback = true
                             } label: {
-                                Label("Copy All", symbol: .docOnClipboard)
+                                Label(copiedFeedback ? "Copied" : "Copy All", symbol: copiedFeedback ? .checkmark : .docOnClipboard)
                             }
+                        }
+                    }
+                    .task(id: copyTrigger) {
+                        guard copyTrigger > 0 else { return }
+                        try? await Task.sleep(for: .seconds(1.5))
+                        if !Task.isCancelled {
+                            copiedFeedback = false
                         }
                     }
             }

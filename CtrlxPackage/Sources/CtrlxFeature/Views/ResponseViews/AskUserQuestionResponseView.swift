@@ -271,14 +271,15 @@ struct AskUserQuestionResponseView: View {
     /// because `progressHeader` is the sole caller and is itself gated on that,
     /// so single-question requests never show arrows.
     private var navigationArrows: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
             Button {
                 goToPreviousQuestion()
             } label: {
                 Symbols.chevronLeft.image
-                    .frame(width: 32, height: 32)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
+            .buttonStyle(.ctrlxToolbarIcon)
             .disabled(!canGoToPreviousQuestion)
             .accessibilityLabel("Previous question")
 
@@ -286,15 +287,15 @@ struct AskUserQuestionResponseView: View {
                 goToNextQuestion()
             } label: {
                 Symbols.chevronRight.image
-                    .frame(width: 32, height: 32)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
+            .buttonStyle(.ctrlxToolbarIcon)
             .disabled(!canGoToNextQuestion)
             .accessibilityLabel("Next question")
         }
         .font(.subheadline.weight(.semibold))
         .foregroundStyle(.blue)
-        .buttonStyle(.plain)
     }
 
     private func questionHeader(_ question: AskUserQuestionRequest.Question) -> some View {

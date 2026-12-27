@@ -8,7 +8,10 @@
         let hostID: String
         let activeDraftID: UUID?
         @Environment(IOSFileBrowserWorkspaceStore.self) private var workspaces
+        @Environment(IOSSettings.self) private var settings
         @State private var selectedDraft: IOSWorkspaceRecoveryDraft?
+        @State private var copiedTrigger = 0
+        @State private var showsCopied = false
 
         var body: some View {
             let drafts = workspaces.drafts(paneID: paneID, hostID: hostID).filter { $0.id != activeDraftID }
@@ -35,10 +38,13 @@
                                     selectedDraft = nil
                                 }
                                 Spacer()
-                                Button("Copy") {
+                                Button(showsCopied ? "Copied" : "Copy") {
                                     @Dependency(ClipboardClient.self) var clipboard
                                     clipboard.setString(workspaces.recovery.drafts.first { $0.id == draft.id }?.text ?? "")
+                                    copiedTrigger &+= 1
+                                    showsCopied = true
                                 }
+                                .sensoryFeedback(.success, trigger: copiedTrigger)
                             }
                         }
                         .padding()
@@ -48,7 +54,15 @@
                                 Button("Done") { selectedDraft = nil }
                             }
                         }
+                        .task(id: copiedTrigger) {
+                            guard copiedTrigger > 0 else { return }
+                            try? await Task.sleep(for: .seconds(1.5))
+                            if !Task.isCancelled {
+                                showsCopied = false
+                            }
+                        }
                     }
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
             }
         }

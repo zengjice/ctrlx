@@ -106,17 +106,35 @@ public struct AgentWorkflowEndpoint: Identifiable {
         return command
     }
 
+    enum UncertainResponseError: LocalizedError, Equatable, Sendable {
+        case protocolOrHostMismatch
+        case missingWorkflowData(String?)
+
+        var errorDescription: String? {
+            switch self {
+            case .protocolOrHostMismatch:
+                "The Host or workflow protocol changed. Reload before continuing."
+            case let .missingWorkflowData(message):
+                message ?? "The Host did not return workflow data."
+            }
+        }
+    }
+
     func sendPreparedCommand(_ command: ManageAgentWorkflows, hostID: UUID? = nil) async throws -> AgentWorkflowResponse {
         let response = try await perform(command)
         guard response.version == AgentWorkflowWire.version, hostID == nil || response.hostID == hostID else {
-            throw AgentWorkflowError("The Host or workflow protocol changed. Reload before continuing.")
+            throw UncertainResponseError.protocolOrHostMismatch
         }
         return response
     }
 
     public func request(_ operation: ManageAgentWorkflows.Operation, hostID: UUID? = nil) async throws -> AgentWorkflowResponse {
         let command = try prepareCommand(operation, hostID: hostID)
-        return try await sendPreparedCommand(command, hostID: hostID)
+        do {
+            return try await sendPreparedCommand(command, hostID: hostID)
+        } catch let uncertain as UncertainResponseError {
+            throw AgentWorkflowError(uncertain.localizedDescription)
+        }
     }
 
     public static func remote(_ host: PairedHost, manager: ViewerConnectionManager?) -> Self {
@@ -131,8 +149,11 @@ public struct AgentWorkflowEndpoint: Identifiable {
         ) { command in
             guard let connection else { throw ViewerRelayClientError.notConnected }
             let response = try await connection.relayClient.sendCommand(command, paneId: "", timeout: 30).get()
-            guard response.success, let workflow = response.agentWorkflow else {
-                throw AgentWorkflowError(response.error ?? "The Host did not return workflow data.")
+            guard response.success else {
+                throw ViewerRelayClientError.commandFailed(response.error ?? "The Host rejected the workflow command.")
+            }
+            guard let workflow = response.agentWorkflow else {
+                throw UncertainResponseError.missingWorkflowData(response.error)
             }
             return workflow
         }

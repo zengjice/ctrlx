@@ -17,6 +17,7 @@
         @Environment(ViewerConnectionManager.self) private var connectionManager
         @Environment(IOSSettings.self) private var settings
         @Environment(DashboardStore.self) private var dashboardStore
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
         @State private var creatingSelection: ProjectPickerSelection?
         @State private var roomCreation = NewRoomCreation()
@@ -41,6 +42,7 @@
         @State private var searchText = ""
         @State private var editMode: EditMode = .inactive
         @State private var clockNow = Date()
+        @State private var pinFeedbackTrigger = 0
 
         private var isMultiHost: Bool {
             settings.pairedHosts.count > 1
@@ -215,6 +217,7 @@
             .onDisappear {
                 roomCreation.cancel()
             }
+            .sensoryFeedback(.selection, trigger: pinFeedbackTrigger)
             .alert("Room Creation Failed", isPresented: .init(
                 get: { creationError != nil },
                 set: {
@@ -321,6 +324,7 @@
                         await createNewRoom(on: host, request: request)
                     }
                 }
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
         }
 
@@ -370,7 +374,7 @@
             Menu {
                 Section("Layout") {
                     Button {
-                        withAnimation(.snappy(duration: 0.25)) {
+                        CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
                             settings.roomGroupingMode = .activityFirst
                         }
                     } label: {
@@ -381,7 +385,7 @@
                         }
                     }
                     Button {
-                        withAnimation(.snappy(duration: 0.25)) {
+                        CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
                             settings.roomGroupingMode = .byHost
                         }
                     } label: {
@@ -395,12 +399,12 @@
                 if isMultiHost || settings.roomGroupingMode == .byHost {
                     Section("Hosts") {
                         Button("Expand All Hosts") {
-                            withAnimation(.snappy(duration: 0.25)) {
+                            CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
                                 settings.expandAllHosts(isMultiHost: isMultiHost)
                             }
                         }
                         Button("Collapse All Hosts") {
-                            withAnimation(.snappy(duration: 0.25)) {
+                            CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
                                 settings.collapseAllHosts(isMultiHost: isMultiHost)
                             }
                         }
@@ -514,7 +518,7 @@
                                 }
                             } header: {
                                 Button {
-                                    withAnimation(.snappy(duration: 0.25)) {
+                                    CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
                                         settings.isRecentRoomsSectionCollapsed.toggle()
                                     }
                                 } label: {
@@ -524,9 +528,10 @@
                                         (settings.isRecentRoomsSectionCollapsed ? Symbols.chevronRight.image : Symbols.chevronDown.image)
                                             .font(.caption.weight(.semibold))
                                     }
+                                    .frame(minHeight: 36)
                                     .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.ctrlxPressable(pressedScale: 0.99))
                                 .accessibilityIdentifier("recent-rooms-toggle")
                             }
                         } else if isMultiHost, !layout.hasTopRooms, !connectedHosts.isEmpty {
@@ -549,7 +554,7 @@
                             isExpanded: settings.isHostExpanded(host.id, isMultiHost: isMultiHost),
                             suppressAlerts: true,
                             onToggleExpanded: {
-                                withAnimation(.snappy(duration: 0.25)) {
+                                CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
                                     settings.toggleHostExpanded(host.id, isMultiHost: isMultiHost)
                                 }
                             },
@@ -720,13 +725,20 @@
         private func sendPinned(_ pinned: Bool, target: RemoteRoomPinTarget, on host: PairedHost) {
             guard roomStore.hostsSupportingSessionPinning.contains(host.id) else { return }
             Task {
-                if
-                    case let .failure(error) = await connectionManager.sendCommand(
-                        target.command(pinned: pinned),
-                        paneId: "",
-                        hostId: host.id,
-                        inputBinding: target.inputBinding
-                    ) {
+                let result = await connectionManager.sendCommand(
+                    target.command(pinned: pinned),
+                    paneId: "",
+                    hostId: host.id,
+                    inputBinding: target.inputBinding
+                )
+                switch result {
+                case let .success(response):
+                    if response.success {
+                        pinFeedbackTrigger &+= 1
+                    } else if let error = response.error {
+                        roomActionError = error
+                    }
+                case let .failure(error):
                     roomActionError = error.localizedDescription
                 }
             }
@@ -1283,9 +1295,8 @@
                     Button(action: onRestoreAutomaticOrder) {
                         Symbols.arrowUpArrowDown.image
                             .font(.caption)
-                            .frame(width: 32, height: 32)
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.ctrlxToolbarIcon)
                     .accessibilityLabel("Restore Automatic Order")
                     .accessibilityIdentifier("restore-automatic-session-order-\(host.id)")
                 }
@@ -1293,19 +1304,17 @@
                 Button(action: onOpenOrbie) {
                     Symbols.sparkles.image
                         .font(.body)
-                        .frame(width: 32, height: 32)
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.ctrlxToolbarIcon)
                 .accessibilityLabel("Open Orbie on \(host.displayName)")
                 .accessibilityIdentifier("host-orbie-\(host.id)")
 
                 Button(action: onNewRoom) {
                     Symbols.plus.image
                         .font(.subheadline.weight(.semibold))
-                        .frame(width: 32, height: 32)
                 }
                 .disabled(connection?.isHostConnected != true)
-                .buttonStyle(.borderless)
+                .buttonStyle(.ctrlxToolbarIcon)
                 .accessibilityLabel("New Room")
             }
             .padding(.vertical, 2)

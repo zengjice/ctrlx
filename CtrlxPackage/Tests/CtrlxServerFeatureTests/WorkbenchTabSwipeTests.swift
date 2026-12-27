@@ -57,6 +57,25 @@ struct WorkbenchTabSwipeGestureTests {
         #expect(gesture.consume(deltaX: -80, deltaY: 0, phase: .changed).consumed)
         #expect(gesture.consume(deltaX: 0, deltaY: 0, phase: .ended).direction == -1)
     }
+
+    @Test("Timestamped quick flicks commit under 60 pt and velocity reversals cancel past-threshold drags")
+    func velocityProjection() {
+        var gesture = WorkbenchTabSwipeGesture()
+        _ = gesture.consume(deltaX: -12, deltaY: 0, phase: .began, timestamp: 1)
+        _ = gesture.consume(deltaX: -18, deltaY: 0, phase: .changed, timestamp: 1.02)
+        let flickEnd = gesture.consume(deltaX: -10, deltaY: 0, phase: .ended, timestamp: 1.03)
+        // Total distance = -40 pt (< 60), but high velocity projects past -60 pt.
+        #expect(flickEnd.consumed)
+        #expect(flickEnd.direction == -1)
+
+        // Past-threshold drag violently reversed at lift-off must snap back cleanly.
+        _ = gesture.consume(deltaX: 35, deltaY: 0, phase: .began, timestamp: 2)
+        _ = gesture.consume(deltaX: 40, deltaY: 0, phase: .changed, timestamp: 2.02)
+        _ = gesture.consume(deltaX: -12, deltaY: 0, phase: .changed, timestamp: 2.03)
+        let reversedEnd = gesture.consume(deltaX: -8, deltaY: 0, phase: .ended, timestamp: 2.04)
+        #expect(reversedEnd.consumed)
+        #expect(reversedEnd.direction == nil)
+    }
 }
 
 @MainActor
@@ -175,6 +194,64 @@ struct WorkbenchTabSwipeRoutingTests {
         #expect(fixture.send(x: 880, phase: .ended) != nil)
         #expect(fixture.switches.count == 1)
     }
+
+    @Test("Locked horizontal drag reports live preview progress without switching before release")
+    func livePreviewProgressDoesNotSwitchEarly() {
+        let fixture = SwipeFixture()
+        defer { fixture.close() }
+        var progressUpdates: [WorkbenchTabSwipeProgress?] = []
+        fixture.view.onProgress = { progress in
+            progressUpdates.append(progress)
+        }
+
+        #expect(fixture.send(x: 200, dx: -12, phase: .began) == nil)
+        #expect(fixture.send(x: 200, dx: -30, phase: .changed) == nil)
+        #expect(fixture.switches.isEmpty)
+        #expect(progressUpdates.contains { ($0?.distance ?? 0) < -30 && $0?.onRight == false })
+
+        #expect(fixture.send(x: 200, dx: -30, phase: .changed) == nil)
+        #expect(fixture.switches.isEmpty)
+
+        #expect(fixture.send(x: 200, phase: .ended) == nil)
+        #expect(fixture.switches.count == 1)
+        #expect(progressUpdates.last == .some(nil))
+    }
+
+    @Test("Fast flick fires threshold haptic once, matches preview readiness, and suppresses haptic when no target exists")
+    func thresholdHapticMatchesPreviewAndFiresOncePerDirection() {
+        let fixture = SwipeFixture()
+        defer { fixture.close() }
+        var hapticCount = 0
+        var targetExists = true
+        var progressUpdates: [WorkbenchTabSwipeProgress?] = []
+        fixture.view.hasTarget = { _, _ in targetExists }
+        fixture.view.onThresholdHaptic = { hapticCount += 1 }
+        fixture.view.onProgress = { progressUpdates.append($0) }
+
+        // Fast flick staying under 44 pt total distance must fire haptic at most ONCE
+        // and mark preview ready using the same velocity projection as commit.
+        #expect(fixture.send(x: 200, dx: -10, phase: .began, timestamp: 1) == nil)
+        #expect(fixture.send(x: 200, dx: -14, phase: .changed, timestamp: 1.015) == nil)
+        #expect(fixture.send(x: 200, dx: -6, phase: .changed, timestamp: 1.03) == nil)
+        #expect(fixture.send(x: 200, dx: -12, phase: .changed, timestamp: 1.045) == nil)
+        #expect(hapticCount == 1)
+        #expect(progressUpdates.compactMap(\.self).contains { $0.projectedDirection == -1 && abs($0.distance) < 44 })
+        #expect(fixture.send(x: 200, dx: 0, phase: .ended, timestamp: 1.055) == nil)
+        #expect(fixture.switches.map(\.direction) == [-1])
+
+        // Without a valid target in the swipe direction, no threshold haptic fires, preview is not ready,
+        // and lift-off must NOT invoke onSwipe (preserving split-pane focus).
+        targetExists = false
+        hapticCount = 0
+        fixture.switches.removeAll()
+        progressUpdates.removeAll()
+        #expect(fixture.send(x: 200, dx: -20, phase: .began, timestamp: 2) == nil)
+        #expect(fixture.send(x: 200, dx: -50, phase: .changed, timestamp: 2.02) == nil)
+        #expect(hapticCount == 0)
+        #expect(progressUpdates.compactMap(\.self).allSatisfy { $0.projectedDirection == 0 })
+        #expect(fixture.send(x: 200, dx: 0, phase: .ended, timestamp: 2.04) == nil)
+        #expect(fixture.switches.isEmpty)
+    }
 }
 
 @MainActor
@@ -200,9 +277,10 @@ final private class SwipeFixture {
     func send(
         x: CGFloat = 200, y: CGFloat = 200, dx: CGFloat = 0, dy: CGFloat = 0,
         phase: NSEvent.Phase, momentum: NSEvent.Phase = [],
-        modifiers: NSEvent.ModifierFlags = [], precise: Bool = true, natural: Bool = true
+        modifiers: NSEvent.ModifierFlags = [], precise: Bool = true, natural: Bool = true,
+        timestamp: TimeInterval = 0
     ) -> NSEvent? {
-        view.handle(SwipeTestEvent(window: window, point: .init(x: x, y: y), dx: dx, dy: dy, phase: phase, momentum: momentum, modifiers: modifiers, precise: precise, natural: natural))
+        view.handle(SwipeTestEvent(window: window, point: .init(x: x, y: y), dx: dx, dy: dy, phase: phase, momentum: momentum, modifiers: modifiers, precise: precise, natural: natural, eventTimestamp: timestamp))
     }
 
     func close() {
@@ -229,8 +307,20 @@ final private class SwipeTestEvent: NSEvent {
     private let flags: NSEvent.ModifierFlags
     private let precise: Bool
     private let natural: Bool
+    private let eventTimestamp: TimeInterval
 
-    init(window: NSWindow, point: NSPoint, dx: CGFloat, dy: CGFloat, phase: NSEvent.Phase, momentum: NSEvent.Phase, modifiers: NSEvent.ModifierFlags, precise: Bool, natural: Bool) {
+    init(
+        window: NSWindow,
+        point: NSPoint,
+        dx: CGFloat,
+        dy: CGFloat,
+        phase: NSEvent.Phase,
+        momentum: NSEvent.Phase,
+        modifiers: NSEvent.ModifierFlags,
+        precise: Bool,
+        natural: Bool,
+        eventTimestamp: TimeInterval = 0
+    ) {
         self.targetWindow = window
         self.point = point
         self.dx = dx
@@ -240,11 +330,16 @@ final private class SwipeTestEvent: NSEvent {
         self.flags = modifiers
         self.precise = precise
         self.natural = natural
+        self.eventTimestamp = eventTimestamp
         super.init()
     }
 
     required init?(coder: NSCoder) {
         nil
+    }
+
+    override var timestamp: TimeInterval {
+        eventTimestamp
     }
 
     override var type: NSEvent.EventType {

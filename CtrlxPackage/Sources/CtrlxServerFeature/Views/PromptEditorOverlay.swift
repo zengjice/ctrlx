@@ -45,6 +45,9 @@
         let onSubmit: (String) -> Void
         let onCancel: () -> Void
 
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+        @Environment(\.colorScheme) private var colorScheme
         @FocusState private var isEditorFocused: Bool
 
         /// Displayed card size as fractions of the parent pane. Fractions keep
@@ -65,9 +68,18 @@
 
         var body: some View {
             GeometryReader { proxy in
-                card(parent: proxy.size)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                ZStack(alignment: .top) {
+                    CtrlxColors.modalScrim(colorScheme: colorScheme, reduceTransparency: reduceTransparency)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            onCancel()
+                        }
+                    card(parent: proxy.size)
+                        .padding(.top, 12)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
+            .transition(reduceMotion ? .opacity : .scale(scale: 0.97, anchor: .top).combined(with: .opacity))
             .task {
                 isEditorFocused = true
             }
@@ -117,9 +129,7 @@
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
-            .background(.background)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .shadow(color: .black.opacity(0.3), radius: 20, y: 10)
+            .ctrlxSurface(.popoverCard, cornerRadius: CtrlxCornerRadius.md)
             .overlay(alignment: .bottomTrailing) { resizeGrip }
             .overlay(alignment: .trailing) {
                 resizeHandle(parent: parent, edges: .trailing)
@@ -202,7 +212,7 @@
                 parentHeight: parent.height
             )
             guard grown != heightFraction else { return }
-            withAnimation(.easeOut(duration: 0.12)) {
+            CtrlxMotion.withAnimation(.standard, reduceMotion: reduceMotion) {
                 heightFraction = grown
             }
         }

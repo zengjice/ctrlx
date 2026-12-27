@@ -3,12 +3,15 @@ import SwiftUI
 
 @MainActor
 struct RoomReorderableRows<Session: Identifiable, Row: View>: View {
+    @Environment(\.colorSchemeContrast) private var contrast
     let sessions: [Session]
     let sessionName: KeyPath<Session, String>
     let selection: (Session) -> SidebarRoomSelection
     let roomID: (Session) -> UUID?
     let onMove: (String, RoomDropTarget) -> Void
     let rowBackground: (Session) -> Color?
+    var isSelected: (Session) -> Bool = { _ in false }
+    var usesNativeHighlight = false
     var onDetach: ((Session, CGPoint?) -> Void)? = nil
     var canReorder: (Session) -> Bool = { _ in true }
     @ViewBuilder let row: (Session) -> Row
@@ -24,11 +27,13 @@ struct RoomReorderableRows<Session: Identifiable, Row: View>: View {
     var body: some View {
         ForEach(sessions) { session in
             let name = session[keyPath: sessionName]
+            let selected = isSelected(session)
             HStack(spacing: 4) {
                 row(session)
                     .accessibilityIdentifier("session-row-\(name)")
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .opacity(dragSource == name ? 0.6 : 1)
+                    .opacity(dragSource == name ? 0.55 : 1)
+                    .ctrlxAnimation(.snappy, value: dragSource == name, skipWhenReduced: true)
                     .background {
                         if let onDetach {
                             WindowTabDragSource(windowID: "", label: name, sessionName: name) { point in
@@ -40,14 +45,35 @@ struct RoomReorderableRows<Session: Identifiable, Row: View>: View {
                     dragHandle(for: name)
                 }
             }
-            .background(rowBackground(session) ?? .clear, in: .rect(cornerRadius: 5))
-            .background(SidebarSelectionBackground(room: selection(session), roomID: roomID(session)).accessibilityHidden(true))
-            .listRowBackground(Color.clear)
+            .overlay(alignment: .leading) {
+                if selected, !usesNativeHighlight {
+                    Capsule()
+                        .fill(Color.accentColor.opacity(contrast == .increased ? 1 : 0.85))
+                        .frame(width: 3, height: 18)
+                        .padding(.leading, -7)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .background(
+                usesNativeHighlight ? Color.clear : (rowBackground(session) ?? .clear),
+                in: RoundedRectangle(cornerRadius: CtrlxCornerRadius.xs, style: .continuous)
+            )
+            .background(
+                SidebarSelectionBackground(
+                    room: selection(session),
+                    roomID: roomID(session),
+                    suppressNativeHighlight: !usesNativeHighlight
+                )
+                .accessibilityHidden(true)
+            )
+            .listRowBackground(usesNativeHighlight ? nil : Color.clear)
             .overlay(alignment: dropTarget?.insertAfter == true ? .bottom : .top) {
                 Rectangle()
                     .fill(Color.accentColor)
                     .frame(height: 2)
                     .opacity(dropTarget?.sessionName == name ? 1 : 0)
+                    .ctrlxAnimation(.snappy, value: dropTarget?.sessionName == name, skipWhenReduced: true)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }

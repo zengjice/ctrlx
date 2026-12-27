@@ -1,4 +1,5 @@
 #if os(iOS)
+    import CtrlxCommon
     import SwiftUI
     import WebKit
 
@@ -7,6 +8,7 @@
     struct AgentChatWindowSwipe: UIGestureRecognizerRepresentable {
         typealias Direction = TerminalWindowSwipePolicy.Direction
         var isEnabled: Bool
+        var onProgress: ((CGFloat, Direction?, CGFloat) -> Void)?
         var onSwitch: (Direction) -> Void
 
         func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
@@ -24,6 +26,7 @@
 
         func updateUIGestureRecognizer(_ pan: UIPanGestureRecognizer, context: Context) {
             context.coordinator.action = isEnabled ? onSwitch : nil
+            context.coordinator.onProgress = isEnabled ? onProgress : nil
             pan.isEnabled = isEnabled
         }
 
@@ -37,9 +40,12 @@
                 didSet {
                     if action == nil {
                         pending = nil
+                        onProgress?(0, nil, 0)
                     }
                 }
             }
+
+            var onProgress: ((CGFloat, Direction?, CGFloat) -> Void)?
 
             private var origin: CGPoint = .zero
             private weak var viewport: UIScrollView?
@@ -82,7 +88,7 @@
                 if other === viewport?.panGestureRecognizer {
                     return true
                 }
-                guard #available(iOS 26.0, *) else { return false }
+                guard #available(iOS 26, *) else { return false }
                 var responder: UIResponder? = gestureRecognizer.view
                 while let current = responder {
                     if let controller = current as? UIViewController, let navigation = controller.navigationController {
@@ -100,15 +106,31 @@
 
             func handle(_ pan: UIPanGestureRecognizer) {
                 switch pan.state {
+                case .began,
+                     .changed:
+                    guard pan.isEnabled, let pending else {
+                        onProgress?(0, nil, 0)
+                        return
+                    }
+                    onProgress?(translation(pan).x, pending.direction, 0)
                 case .ended:
-                    defer { pending = nil }
+                    let velocity = pan.velocity(in: pan.view?.window)
+                    defer {
+                        pending = nil
+                        onProgress?(0, nil, velocity.x)
+                    }
                     guard
                         pan.isEnabled, let pending,
-                        TerminalWindowSwipePolicy.shouldSwitch(translation: translation(pan), startedDirection: pending.direction) else { return }
+                        TerminalWindowSwipePolicy.shouldSwitch(
+                            translation: translation(pan),
+                            velocity: velocity,
+                            startedDirection: pending.direction
+                        ) else { return }
                     pending.action(pending.direction)
                 case .cancelled,
                      .failed:
                     pending = nil
+                    onProgress?(0, nil, 0)
                 default: break
                 }
             }

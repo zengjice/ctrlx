@@ -77,6 +77,7 @@ public struct AgentChatPane<Terminal: View>: View {
                         .accessibilityHidden(!isShowingChat || !isRoomWorkspaceVisible)
                 }
             }
+            .ctrlxAnimation(.snappy, value: isShowingChat)
         }
         .task(id: endpoint?.preferenceKey) {
             updatePresentation()

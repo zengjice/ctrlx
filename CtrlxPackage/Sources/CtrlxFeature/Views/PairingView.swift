@@ -15,6 +15,8 @@
         @State private var isLoading = false
         @State private var errorMessage: String?
         @State private var showsPrivacyPolicy = false
+        @State private var pairedSuccessFeedback = 0
+        @State private var pairingErrorFeedback = 0
         @FocusState private var isInputFocused: Bool
 
         /// Called when pairing is successful with the new PairedHost
@@ -54,6 +56,8 @@
                 .padding()
             }
             .scrollDismissesKeyboard(.interactively)
+            .sensoryFeedback(.success, trigger: pairedSuccessFeedback)
+            .sensoryFeedback(.error, trigger: pairingErrorFeedback)
             .navigationTitle("Pair with Host")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -64,6 +68,7 @@
             }
             .sheet(isPresented: $showsPrivacyPolicy) {
                 PrivacyPolicyView()
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
         }
 
@@ -106,10 +111,7 @@
                 }
             }
             .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.gray.opacity(0.1))
-            )
+            .ctrlxSurface(.card, cornerRadius: CtrlxCornerRadius.md)
         }
 
         private var codeInputSection: some View {
@@ -192,8 +194,7 @@
                 .disabled(isLoading)
             }
             .task {
-                do { try await Task.sleep(for: .milliseconds(500)) }
-                catch { return }
+                await Task.yield()
                 isInputFocused = !useReviewInvitation
             }
         }
@@ -244,10 +245,7 @@
                 .foregroundStyle(.secondary)
             }
             .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.gray.opacity(0.1))
-            )
+            .ctrlxSurface(.card, cornerRadius: CtrlxCornerRadius.md)
         }
 
         private var downloadSection: some View {
@@ -269,10 +267,7 @@
                 .buttonStyle(.bordered)
             }
             .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.gray.opacity(0.1))
-            )
+            .ctrlxSurface(.card, cornerRadius: CtrlxCornerRadius.md)
         }
 
         private func instructionRow(number: Int, text: String) -> some View {
@@ -329,6 +324,7 @@
 
             guard let serverURL = RelayServerURL.normalized(settings.externalServerURL) else {
                 errorMessage = "Enter a valid ws:// or wss:// relay server address"
+                pairingErrorFeedback &+= 1
                 pairingCode = ""
                 return
             }
@@ -352,17 +348,21 @@
                         pairedAt: Date()
                     )
 
+                    pairedSuccessFeedback &+= 1
                     onPaired?(pairedHost)
                 case .registered:
                     // Unexpected - completion should return paired status
                     errorMessage = "Unexpected response from server"
+                    pairingErrorFeedback &+= 1
                     pairingCode = ""
                 case let .error(errorInfo):
                     errorMessage = errorInfo.message
+                    pairingErrorFeedback &+= 1
                     pairingCode = ""
                 }
             } catch {
                 errorMessage = "Network error: \(error.localizedDescription)"
+                pairingErrorFeedback &+= 1
                 pairingCode = ""
             }
 

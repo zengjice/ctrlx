@@ -224,7 +224,7 @@ public struct AgentWorkflowsView: View {
                 )
             }
         } else {
-            ContentUnavailableView("Host unavailable", image: Symbols.exclamationmarkTriangle.rawValue)
+            ContentUnavailableView("Host unavailable", symbol: .exclamationmarkTriangle)
         }
     }
 }
@@ -1012,7 +1012,6 @@ private struct AgentWorkflowHostView: View {
 
     private func runRow(_ run: AgentWorkflowRunSummary, hostID: UUID, allowRerun: Bool) -> some View {
         let destination = AgentWorkflowNavigation.Destination.run(route: endpoint.id, hostID: hostID, id: run.id)
-        let isSelected = selectionMode.selectedDestination == destination
         let canRerun = allowRerun && (configurations?.items.contains { $0.id == run.definitionID } == true)
         return HStack {
             AgentWorkflowListLink(destination: destination, navigation: navigation, replacesDetail: selectionMode.isSplit) {
@@ -1088,7 +1087,7 @@ private struct AgentWorkflowHostView: View {
                     .accessibilityIdentifier("workflow-delete-run-\(run.id)")
             }
         }
-        .listRowBackground(isSelected ? Color.accentColor.opacity(0.14) : nil)
+        .tag(destination)
         .contextMenu {
             if canRerun {
                 Button {
@@ -1139,7 +1138,16 @@ private struct AgentWorkflowHostView: View {
                 .padding(.vertical, 8)
                 Divider()
             }
-            List {
+            List(selection: Binding<AgentWorkflowNavigation.Destination?>(
+                get: { selectionMode.isSplit ? selectionMode.selectedDestination : nil },
+                set: { destination in
+                    guard selectionMode.isSplit, let destination else { return }
+                    navigation.requestNavigation(
+                        to: [.host(endpoint.id), destination],
+                        source: .userSelection
+                    )
+                }
+            )) {
                 if let configurations {
                     if !activeRuns.isEmpty {
                         Section(attentionRunCount > 0 ? "Needs attention & active · \(activeRuns.count)" : "Active · \(activeRuns.count)") {
@@ -1149,13 +1157,8 @@ private struct AgentWorkflowHostView: View {
                         }
                     }
                     Section("Configurations") {
-                        if !configurations.items.isEmpty {
-                            TextField("Search by name or tag", text: $searchQuery)
-                                .accessibilityIdentifier("workflow-search-configurations")
-                        }
                         ForEach(filteredDefinitions) { definition in
                             let destination = AgentWorkflowNavigation.Destination.configuration(route: endpoint.id, hostID: configurations.hostID, id: definition.id)
-                            let isSelected = selectionMode.selectedDestination == destination
                             HStack {
                                 AgentWorkflowListLink(
                                     destination: destination,
@@ -1181,16 +1184,22 @@ private struct AgentWorkflowHostView: View {
                                     }
                                 } label: { Label("Start workflow", symbol: .playFill).labelStyle(.iconOnly) }
                                     .buttonStyle(.borderless)
+                                #if os(iOS)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                #endif
                                     .disabled(duplicating || !endpoint.isConnected)
                                     .help("Start workflow")
                                     .accessibilityIdentifier("workflow-quick-start-\(definition.id)")
                                 Button { duplicate(definition) } label: { Label("Duplicate configuration", symbol: .docOnDoc).labelStyle(.iconOnly) }
                                     .buttonStyle(.borderless)
+                                #if os(iOS)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                #endif
                                     .disabled(loading || deleting || duplicating || !endpoint.isConnected)
                                     .help("Duplicate configuration")
                                     .accessibilityIdentifier("workflow-duplicate-\(definition.id)")
                             }
-                            .listRowBackground(isSelected ? Color.accentColor.opacity(0.14) : nil)
+                            .tag(destination)
                         }
                         if configurations.items.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
@@ -1280,6 +1289,7 @@ private struct AgentWorkflowHostView: View {
                     Section { Text(error).foregroundStyle(.red) }
                 }
             }
+            .searchable(text: $searchQuery, prompt: "Search by name or tag")
         }
         .navigationTitle(hostSwitcher != nil ? "Workflows" : endpoint.name)
         .toolbar {

@@ -4,6 +4,7 @@ import SwiftUI
 /// Attach above the status bar without changing the terminal's layout or responder.
 @MainActor
 struct MacVoiceInputOverlay: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let session: TerminalVoiceInputSession
 
     func body(content: Content) -> some View {
@@ -16,8 +17,10 @@ struct MacVoiceInputOverlay: ViewModifier {
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 8)
                             .padding(.bottom, 6)
+                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                     }
                 }
+                .ctrlxAnimation(.snappy, value: session.voice.isFeedbackVisible)
                 // The conditional content does not propagate its explicit guide.
                 .alignmentGuide(.top) { $0[.bottom] }
             }

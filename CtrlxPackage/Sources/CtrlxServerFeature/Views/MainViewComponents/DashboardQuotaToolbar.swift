@@ -26,6 +26,9 @@ struct DashboardQuotaToolbar: View {
     static let itemSize: CGFloat = 32
     static let itemSpacing: CGFloat = 6
     static let itemStride: CGFloat = itemSize + itemSpacing
+    /// Width reserved for the streamlined sidebar toggle, notes/resource controls,
+    /// and trailing window chrome after deduplicating toolbar tab lifecycle icons.
+    static let reservedToolbarWidth: CGFloat = 680
 
     static func idealWidth(for total: Int) -> CGFloat {
         guard total > 0 else { return 0 }
@@ -34,7 +37,7 @@ struct DashboardQuotaToolbar: View {
     }
 
     static func availableWidth(for total: Int, windowWidth: CGFloat) -> CGFloat {
-        min(idealWidth(for: total), max(itemSize, windowWidth - 800))
+        min(idealWidth(for: total), max(itemSize, windowWidth - reservedToolbarWidth))
     }
 
     /// Computes how many quota rings fit inside `availableWidth` in O(1), replacing
@@ -57,18 +60,23 @@ struct DashboardQuotaToolbar: View {
                 if !accounts.isEmpty {
                     let width = Self.availableWidth(for: accounts.count, windowWidth: windowWidth)
                     let count = Self.visibleAccountCount(total: accounts.count, availableWidth: width)
+                    let anchorRect = Self.anchorRect(for: presentation, accounts: accounts, visibleCount: count)
                     strip(accounts: accounts, count: count)
                         // AppKit treats a SwiftUI toolbar item's ideal width as fixed. Give it
                         // a bounded width before it decides which native toolbar items to overflow.
                         .frame(width: width, height: Self.itemSize, alignment: .leading)
-                        .background(DashboardQuotaPopover(width: $windowWidth, isPresented: Binding(
-                            get: { presentation != nil },
-                            set: {
-                                if !$0 {
-                                    presentation = nil
+                        .background(DashboardQuotaPopover(
+                            width: $windowWidth,
+                            isPresented: Binding(
+                                get: { presentation != nil },
+                                set: {
+                                    if !$0 {
+                                        presentation = nil
+                                    }
                                 }
-                            }
-                        )) {
+                            ),
+                            anchorRect: anchorRect
+                        ) {
                             popover(accounts: accounts, at: now)
                                 .padding(16)
                                 .frame(width: 340)
@@ -97,6 +105,24 @@ struct DashboardQuotaToolbar: View {
         }
     }
 
+    private static func anchorRect(
+        for presentation: Presentation?,
+        accounts: [DashboardToolbarItem],
+        visibleCount: Int
+    ) -> CGRect? {
+        guard let presentation else { return nil }
+        let slotIndex: Int?
+        switch presentation {
+        case let .summary(id),
+             let .account(id):
+            slotIndex = accounts.prefix(visibleCount).firstIndex(where: { $0.id == id })
+        case .overflow:
+            slotIndex = visibleCount < accounts.count ? visibleCount : nil
+        }
+        guard let slotIndex else { return nil }
+        return CGRect(x: CGFloat(slotIndex) * itemStride, y: 0, width: itemSize, height: itemSize)
+    }
+
     private func strip(accounts: [DashboardToolbarItem], count: Int) -> some View {
         HStack(spacing: 6) {
             ForEach(accounts.prefix(count)) { item in
@@ -105,7 +131,7 @@ struct DashboardQuotaToolbar: View {
                         .frame(width: 32, height: 32)
                         .contentShape(.rect)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.ctrlxPressable(pressedScale: 0.92, showsHoverHighlight: true, cornerRadius: CtrlxCornerRadius.xs))
                 .accessibilityLabel(item.title)
                 .accessibilityValue(item.representative.remaining.map { "\(Int($0))% remaining" } ?? "Quota unavailable")
                 .accessibilityIdentifier("dashboard-quota-\(item.isProviderGroup ? item.representative.account.pluginID : item.representative.account.id)")
@@ -129,7 +155,7 @@ struct DashboardQuotaToolbar: View {
                     .frame(minWidth: 32, minHeight: 32)
                     .contentShape(.rect)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.ctrlxPressable(pressedScale: 0.92, showsHoverHighlight: true, cornerRadius: CtrlxCornerRadius.xs))
                 .help("More account quotas")
                 .accessibilityLabel("More account quotas")
                 .accessibilityIdentifier("dashboard-quota-overflow")

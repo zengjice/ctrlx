@@ -1275,7 +1275,7 @@ public struct RoomNotesView: View {
         do {
             try await target.send(content)
             error = nil
-            withAnimation(.easeOut(duration: 0.18)) { closing = true }
+            CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) { closing = true }
         } catch is CancellationError where Task.isCancelled {
             return
         } catch {
@@ -1377,7 +1377,7 @@ public struct RoomNotesView: View {
         }
         guard await saveDraft() else { return false }
         if animated {
-            withAnimation(.easeOut(duration: 0.18)) { closing = true }
+            CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) { closing = true }
         } else {
             presented = false
             close()
@@ -1402,7 +1402,7 @@ public struct RoomNotesView: View {
         pendingID = UUID()
         error = nil
         if notes.isEmpty {
-            withAnimation(.easeOut(duration: 0.18)) { closing = true }
+            CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) { closing = true }
         } else {
             reconcileListFilterAfterCancelledNewNote()
             editing = false

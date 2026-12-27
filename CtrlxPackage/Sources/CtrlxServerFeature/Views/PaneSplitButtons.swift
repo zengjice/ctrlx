@@ -12,6 +12,7 @@ struct PaneSplitButtons: View {
     let split: (SplitDirection) async -> Void
 
     @State private var isSplitting = false
+    @State private var didPushArrowCursor = false
 
     var body: some View {
         HStack(spacing: 2) {
@@ -19,35 +20,44 @@ struct PaneSplitButtons: View {
                 runSplit(.horizontal)
             } label: {
                 Symbols.rectangleSplit2x1Fill.image
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.ctrlxPressable(pressedScale: 0.92, showsHoverHighlight: true, cornerRadius: 4))
             .help("Split Horizontal")
+            .accessibilityLabel("Split Horizontal")
 
             Button {
                 runSplit(.vertical)
             } label: {
                 Symbols.rectangleSplit1x2Fill.image
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.ctrlxPressable(pressedScale: 0.92, showsHoverHighlight: true, cornerRadius: 4))
             .help("Split Vertical")
+            .accessibilityLabel("Split Vertical")
         }
-        .buttonStyle(.borderless)
         .font(.caption)
         .foregroundStyle(.secondary)
-        .padding(4)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 4))
+        .padding(3)
+        .ctrlxSurface(.floatingPanel, cornerRadius: CtrlxCornerRadius.xs)
         .padding(4)
         .disabled(isSplitting)
         .onHover { hovering in
-            if hovering {
+            if hovering, !didPushArrowCursor {
                 NSCursor.arrow.push()
-            } else {
+                didPushArrowCursor = true
+            } else if !hovering, didPushArrowCursor {
                 NSCursor.pop()
+                didPushArrowCursor = false
             }
         }
         .onDisappear {
-            // If the view is removed mid-hover (e.g., pane removed, parent
-            // toggled), onHover's exit branch never fires — pop here to keep
-            // the NSCursor push/pop stack balanced.
-            NSCursor.pop()
+            if didPushArrowCursor {
+                NSCursor.pop()
+                didPushArrowCursor = false
+            }
         }
     }
 

@@ -70,8 +70,32 @@
             view.suppressNativeHighlight()
         }
 
-        private final class Rows: NSObject, NSTableViewDataSource {
-            func numberOfRows(in tableView: NSTableView) -> Int { 3 }
+        @Test("Restoring native highlight uses .regular while keeping drop identity intact")
+        func restoresNativeSourceListHighlight() {
+            let table = NSTableView()
+            table.style = .sourceList
+            table.selectionHighlightStyle = .none
+            let view = SidebarSelectionBackgroundView()
+            let roomID = UUID()
+            view.room = .local(sessionName: "work")
+            view.roomID = roomID
+            view.suppressesNativeHighlight = false
+            table.addSubview(view)
+
+            #expect(table.selectionHighlightStyle == .regular)
+            #expect(view.room == .local(sessionName: "work"))
+            #expect(view.roomID == roomID)
+
+            // Toggling back suppresses native highlight again.
+            view.suppressesNativeHighlight = true
+            view.applyHighlightStyle()
+            #expect(table.selectionHighlightStyle == .none)
+        }
+
+        final private class Rows: NSObject, NSTableViewDataSource {
+            func numberOfRows(in tableView: NSTableView) -> Int {
+                3
+            }
         }
     }
 #endif

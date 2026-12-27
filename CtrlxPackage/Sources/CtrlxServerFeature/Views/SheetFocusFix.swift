@@ -24,13 +24,15 @@
     }
 
     /// Reaches into AppKit to find the hosting window once the sheet has
-    /// attached, activates the app, and re-makes the window key.
+    /// attached, activates the app, and re-makes the window key using Swift Concurrency.
     private struct SheetFocusFixBridge: NSViewRepresentable {
         func makeNSView(context: Context) -> NSView {
             let view = NSView(frame: .zero)
-            DispatchQueue.main.async { [weak view] in
-                NSApp.activate(ignoringOtherApps: true)
-                view?.window?.makeKeyAndOrderFront(nil)
+            Task { @MainActor [weak view] in
+                await Task.yield()
+                guard let window = view?.window else { return }
+                NSApp.activate()
+                window.makeKeyAndOrderFront(nil)
             }
             return view
         }

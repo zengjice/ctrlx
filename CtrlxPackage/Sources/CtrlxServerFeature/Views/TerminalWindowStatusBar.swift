@@ -79,7 +79,7 @@ struct TerminalWindowStatusBar: View {
         .foregroundStyle(settings.theme.workspaceSecondaryTextColor)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(settings.theme.chromeBackgroundColor)
+        .ctrlxSurface(.chromeBar, cornerRadius: 0)
         .background(AgentModelVisibility(isVisible: $isVisible))
         .anchorPreference(key: WorkbenchTabSwipeExclusionKey.self, value: .bounds) { [$0] }
         .modifier(MacVoiceInputOverlay(session: voiceSession))

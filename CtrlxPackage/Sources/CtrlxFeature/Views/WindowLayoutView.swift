@@ -26,6 +26,8 @@
         @Environment(IOSFileBrowserWorkspaceStore.self) private var fileWorkspaces
         @Environment(ViewerConnectionManager.self) private var connectionManager
         @Environment(\.dismiss) private var dismiss
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.colorSchemeContrast) private var colorSchemeContrast
         @Environment(\.agentWorkflowNavigation) private var workflowNavigation
         @Environment(\.openAgentWorkflowsSheet) private var openAgentWorkflowsSheet
 
@@ -110,6 +112,10 @@
         @State private var annotationHandoff = AnnotationTerminalHandoff()
         @State private var isResourceAnnotating = false
         @State private var resourceNavigationFeedback = 0
+        @State private var windowSwitchFeedback = 0
+        @State private var edgeBounceFeedback = 0
+        @State private var swipePreview = FluidSwipePreview.idle
+        @State private var barSwipeOffset: CGFloat = 0
         @State private var showsWindowTabs = false
         @State private var windowTabsArePresented = false
         @State private var pendingWindowTabAction: WindowTabAction?
@@ -367,6 +373,20 @@
             selectTerminalWindow(source.window, preferredPaneID: source.paneID)
         }
 
+        private func hasAdjacentLinkedTab(_ source: PaneLinkedTabID, direction: Int) -> Bool {
+            if linkedTabs.sourcePaneID(source) == nil || sharedTabLayout?.groups[source.roomTabID] != nil {
+                return adjacentTopLevelTarget(from: .resource(source), direction: direction) != nil
+            }
+            switch linkedTabs.adjacentLinkedTab(source, direction: direction, layout: sharedTabLayout) {
+            case .tab:
+                return true
+            case let .sourcePane(id):
+                return sessionWindows.contains { $0.panes.contains { $0.paneId == id } }
+            case nil:
+                return false
+            }
+        }
+
         private func selectAdjacentLinkedTab(_ source: PaneLinkedTabID, direction: Int) {
             guard !showsTabPanel, !creationSheetIsPresented, !quickActionPresentation.suspendsTerminalInput else { return }
             if linkedTabs.sourcePaneID(source) == nil || sharedTabLayout?.groups[source.roomTabID] != nil {
@@ -396,30 +416,52 @@
             }
         }
 
-        private func selectAdjacentTopLevel(_ source: IOSTopLevelTabID, direction: Int) {
+        private func adjacentTopLevelTarget(from source: IOSTopLevelTabID, direction: Int) -> (target: IOSTopLevelTabID, title: String)? {
             if let layout = sharedTabLayout, let id = source.roomTabID {
-                selectAdjacentSharedTab(id, direction: direction, layout: layout)
-                return
+                let tabs = linkedTabs.sharedEntries(layout, topLevelOrder: fileWorkspace.topLevelTabOrder).flatMap { entry in
+                    if case let .group(group, _) = entry, group.paneID != nil {
+                        return [RoomTabID]()
+                    }
+                    return entry.tabs
+                }
+                guard let index = tabs.firstIndex(of: id), tabs.indices.contains(index + direction) else { return nil }
+                let next = tabs[index + direction]
+                if let window = sessionWindows.first(where: { $0.roomTabID == next }) {
+                    return (IOSTopLevelTabID(window: window), windowTabLabel(for: window))
+                }
+                if let resource = linkedTabs.items.first(where: { $0.roomTabID == next }) {
+                    return (.resource(resource), topLevelTabTitle(for: .resource(resource)))
+                }
+                return nil
             }
             let items = linkedTabs.topLevel(stored: fileWorkspace.topLevelTabOrder)
-            guard let index = items.firstIndex(of: source), items.indices.contains(index + direction) else { return }
-            selectTopLevel(items[index + direction])
+            guard let index = items.firstIndex(of: source), items.indices.contains(index + direction) else { return nil }
+            let next = items[index + direction]
+            return (next, topLevelTabTitle(for: next))
         }
 
-        private func selectAdjacentSharedTab(_ source: RoomTabID, direction: Int, layout: RoomTabLayout) {
-            let tabs = linkedTabs.sharedEntries(layout, topLevelOrder: fileWorkspace.topLevelTabOrder).flatMap { entry in
-                if case let .group(group, _) = entry, group.paneID != nil {
-                    return [RoomTabID]()
+        private func topLevelTabTitle(for item: IOSTopLevelTabID) -> String {
+            switch item {
+            case let .resource(resource):
+                switch resource {
+                case let .file(id):
+                    return fileWorkspace.tabs.first(where: { $0.id == id })?.title ?? "Files"
+                case let .browser(id):
+                    return roomBrowsers.first(where: { $0.id == id }).map { $0.title.isEmpty ? "Browser" : $0.title } ?? "Browser"
+                case let .simulator(id):
+                    return roomSimulators.first(where: { $0.id == id })?.title ?? "Simulator"
                 }
-                return entry.tabs
+            default:
+                if let target = sessionWindows.first(where: { IOSTopLevelTabID(window: $0) == item }) {
+                    return windowTabLabel(for: target)
+                }
+                return "Tab"
             }
-            guard let index = tabs.firstIndex(of: source), tabs.indices.contains(index + direction) else { return }
-            let next = tabs[index + direction]
-            if let window = sessionWindows.first(where: { $0.roomTabID == next }) {
-                selectTerminalWindow(window)
-            } else if let resource = linkedTabs.items.first(where: { $0.roomTabID == next }) {
-                selectTopLevel(.resource(resource))
-            }
+        }
+
+        private func selectAdjacentTopLevel(_ source: IOSTopLevelTabID, direction: Int) {
+            guard let resolved = adjacentTopLevelTarget(from: source, direction: direction) else { return }
+            selectTopLevel(resolved.target)
         }
 
         private func selectTopLevel(_ item: IOSTopLevelTabID) {
@@ -635,18 +677,48 @@
                 requestModels: requestAgentModels
             ))
             .overlay(alignment: .top) {
-                if let notice = renameSyncNotice {
-                    AgentSessionRenameBannerView(
-                        notice: notice,
-                        retrying: retryingRenameSync,
-                        onRetry: notice.retryRequest == nil ? nil : { retryRenameSync(notice) },
-                        onDismiss: { renameSyncNotice = nil }
-                    )
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                Group {
+                    if let notice = renameSyncNotice {
+                        AgentSessionRenameBannerView(
+                            notice: notice,
+                            retrying: retryingRenameSync,
+                            onRetry: notice.retryRequest == nil ? nil : { retryRenameSync(notice) },
+                            onDismiss: { renameSyncNotice = nil }
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
+                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                    }
+                }
+                .ctrlxAnimation(.snappy, value: renameSyncNotice?.id)
+            }
+            .overlay(alignment: .center) {
+                if swipePreview.direction != 0 {
+                    HStack(spacing: 6) {
+                        if swipePreview.direction < 0 {
+                            Symbols.chevronLeft.image
+                                .font(.caption.weight(.bold))
+                        }
+                        Text(swipePreview.targetTitle ?? (swipePreview.direction < 0 ? "Previous Tab" : "Next Tab"))
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        if swipePreview.direction > 0 {
+                            Symbols.chevronRight.image
+                                .font(.caption.weight(.bold))
+                        }
+                    }
+                    .foregroundStyle(swipePreview.isRubberBanding ? .secondary : .primary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .ctrlxSurface(.floatingPanel, cornerRadius: CtrlxCornerRadius.lg)
+                    .offset(x: reduceMotion ? 0 : swipePreview.offset)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .transition(.opacity)
                 }
             }
+            .sensoryFeedback(.selection, trigger: windowSwitchFeedback)
+            .sensoryFeedback(.impact(weight: .light), trigger: edgeBounceFeedback)
             .modifier(TerminalVoiceInputOverlay(
                 session: voiceSession, context: activePhraseContext,
                 isSuspended: !terminalIsVisible || chatPaneIDs.contains(activePaneId ?? "") || artifactPreview != nil || notesPresentation != nil || archivedAgentsPresentation != nil || pendingArchiveNoteWindow != nil || quickActionPresentation.isPresented,
@@ -1045,14 +1117,17 @@
                     )
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
                 .sheet(item: $newAgentConfiguration, onDismiss: creationSheetDidDismiss) { configuration in
                     NewAgentTabPanel(configuration: configuration)
                         .presentationDetents([.large])
+                        .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
                 .sheet(item: $agentForkConfiguration, onDismiss: creationSheetDidDismiss) { configuration in
                     AgentForkPanel(configuration: configuration)
                         .presentationDetents([.large])
+                        .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
                 .alert(item: $closeConfirmation) { confirmation in
                     Alert(
@@ -1551,20 +1626,25 @@
                     }
                     // Cap the centered title so a long one truncates instead
                     // of bleeding behind the bar buttons (#600).
-                    .frame(maxWidth: principalTitleMaxWidth)
+                    .frame(maxWidth: principalTitleMaxWidth, minHeight: 44)
                 }
-                .highPriorityGesture(TapGesture(count: 2).exclusively(before: TapGesture()).onEnded { gesture in
-                    switch gesture {
-                    case .first:
-                        if terminalIsVisible, relayClient.isHostConnected, let visibleTerminalWindow {
-                            performWindowTabAction(.window(stableID: visibleTerminalWindow.stableId, operation: .rename))
-                        } else {
-                            openWindowTabs()
-                        }
-                    case .second: openWindowTabs()
+                .contextMenu {
+                    Button(action: openWindowTabs) {
+                        Label("Show Tabs", symbol: .rectangleStack)
                     }
-                })
-                .modifier(PaneLinkedTabTitleSwipe(selected: selectedLinkedTab, onSwitch: selectAdjacentLinkedTab))
+                    if terminalIsVisible, relayClient.isHostConnected, let visibleTerminalWindow {
+                        Button {
+                            performWindowTabAction(.window(stableID: visibleTerminalWindow.stableId, operation: .rename))
+                        } label: {
+                            Label("Rename Tab…", symbol: .pencil)
+                        }
+                    }
+                }
+                .modifier(PaneLinkedTabTitleSwipe(
+                    selected: selectedLinkedTab,
+                    hasTarget: hasAdjacentLinkedTab,
+                    onSwitch: selectAdjacentLinkedTab
+                ))
                 .accessibilityLabel("Tabs: \(navigationTitle)")
                 .accessibilityValue(visibleTerminalWindow?.attention?.accessibilityLabel ?? "")
                 .accessibilityIdentifier("window-tabs-picker")
@@ -1701,18 +1781,10 @@
         }
 
         private func windowShortcutBar(_ window: TmuxWindow?, scope: WindowShortcutScope = .terminal) -> some View {
-            ViewThatFits(in: .horizontal) {
-                windowShortcutButtons(window, scope: scope)
-                ScrollView(.horizontal) {
-                    windowShortcutButtons(window, scope: scope)
-                        .padding(.horizontal, 4)
-                }
-                .scrollIndicators(.visible)
-                .frame(height: 44)
-            }
-            .buttonStyle(.borderless)
-            .frame(maxWidth: .infinity)
-            .background(.bar)
+            windowShortcutButtons(window, scope: scope)
+                .buttonStyle(.borderless)
+                .frame(maxWidth: .infinity)
+                .ctrlxSurface(.chromeBar)
         }
 
         @ViewBuilder
@@ -1721,9 +1793,17 @@
                 HStack(spacing: 8) {
                     ScrollView(.horizontal) {
                         legacyWindowShortcutButtons(window, scope: scope)
+                            .padding(.trailing, 8)
                     }
                     .scrollIndicators(.hidden)
                     .scrollBounceBehavior(.basedOnSize)
+                    .mask(
+                        HStack(spacing: 0) {
+                            Rectangle()
+                            LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                                .frame(width: 12)
+                        }
+                    )
                     if
                         settings.experimentalAgentChatEnabled, window.isSinglePane, let pane = window.activePane,
                         let connection = connectionManager.connection(for: hostId),
@@ -1732,9 +1812,16 @@
                             .fixedSize()
                     }
                 }
-                .frame(minHeight: 44).padding(.horizontal, 8)
+                .frame(minHeight: 44)
+                .padding(.horizontal, 8)
             } else {
-                legacyWindowShortcutButtons(window, scope: scope)
+                ScrollView(.horizontal) {
+                    legacyWindowShortcutButtons(window, scope: scope)
+                        .padding(.horizontal, 8)
+                }
+                .scrollIndicators(.hidden)
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(minHeight: 44)
             }
         }
 
@@ -1958,6 +2045,8 @@
                 sourceName: source.map { linkedTabs.title(for: $0.paneID) },
                 isAgentSource: source.map { roomStore.paneState(for: $0.paneID, hostId: hostId)?.agentSession != nil } ?? false,
                 navigatesWithinGroup: linkedTabs.sourcePaneID(tab) != nil && sharedTabLayout?.groups[tab.roomTabID] == nil,
+                canNavigatePrevious: hasAdjacentLinkedTab(tab, direction: -1),
+                canNavigateNext: hasAdjacentLinkedTab(tab, direction: 1),
                 isEnabled: resourceNavigationEnabled
             ) { action in
                 guard resourceNavigationEnabled, selectedLinkedTab == tab else { return }
@@ -1978,10 +2067,31 @@
         private var terminalBarSwipe: TerminalBarSwipeGesture {
             TerminalBarSwipeGesture(
                 isEnabled: terminalIsVisible && !showsTabPanel && !creationSheetIsPresented
-                    && !quickActionPresentation.isPresented && !voiceSession.isPresented
+                    && !quickActionPresentation.isPresented && !voiceSession.isPresented,
+                onProgress: { deltaY, velocityY in
+                    if deltaY == 0 {
+                        let remaining = max(24, abs(barSwipeOffset))
+                        CtrlxMotion.withMomentumAnimation(
+                            gestureVelocity: -velocityY,
+                            remainingDistance: remaining,
+                            reduceMotion: reduceMotion
+                        ) {
+                            barSwipeOffset = 0
+                        }
+                    } else {
+                        let hasTarget = deltaY < 0 || isKeyboardActive
+                        barSwipeOffset = FluidPhysics.previewOffset(
+                            translation: deltaY,
+                            hasTargetInDirection: hasTarget,
+                            dimension: 80,
+                            maxFreeShift: 18
+                        )
+                    }
+                }
             ) { direction in
                 switch direction {
                 case .up:
+                    windowSwitchFeedback &+= 1
                     openWindowTabs()
                 case .down:
                     isKeyboardActive = false
@@ -2261,7 +2371,49 @@
             guard
                 let window, window.id == sourceWindowID, terminalIsVisible,
                 !showsTabPanel, !creationSheetIsPresented, !quickActionPresentation.suspendsTerminalInput else { return }
-            selectAdjacentTopLevel(IOSTopLevelTabID(window: window), direction: direction == .next ? 1 : -1)
+            let step = direction == .next ? 1 : -1
+            guard let resolved = adjacentTopLevelTarget(from: IOSTopLevelTabID(window: window), direction: step) else { return }
+            windowSwitchFeedback &+= 1
+            selectTopLevel(resolved.target)
+        }
+
+        private func updateWindowSwipePreview(
+            translationX: CGFloat,
+            direction: TerminalWindowSwipePolicy.Direction?,
+            velocityX: CGFloat = 0
+        ) {
+            guard let direction, abs(translationX) > 6 else {
+                if swipePreview != .idle {
+                    let remaining = max(24, abs(swipePreview.offset))
+                    CtrlxMotion.withMomentumAnimation(
+                        gestureVelocity: -velocityX,
+                        remainingDistance: remaining,
+                        reduceMotion: reduceMotion
+                    ) {
+                        swipePreview = .idle
+                    }
+                }
+                return
+            }
+            let step = direction == .next ? 1 : -1
+            let resolvedTarget = window.flatMap { adjacentTopLevelTarget(from: IOSTopLevelTabID(window: $0), direction: step) }
+            let hasTarget = resolvedTarget != nil
+            if !hasTarget, !swipePreview.isRubberBanding {
+                edgeBounceFeedback &+= 1
+            }
+            let shifted = FluidPhysics.previewOffset(
+                translation: translationX,
+                hasTargetInDirection: hasTarget,
+                dimension: 240,
+                maxFreeShift: 48
+            )
+            swipePreview = FluidSwipePreview(
+                offset: shifted,
+                direction: step,
+                targetTitle: resolvedTarget?.title ?? (step > 0 ? "Last Tab" : "First Tab"),
+                isRubberBanding: !hasTarget,
+                isReadyToCommit: hasTarget && abs(translationX) >= TerminalWindowSwipePolicy.commitDistance
+            )
         }
 
         /// Inherit the pane the iPhone is actually controlling, which may not
@@ -2630,12 +2782,17 @@
                     paneTerminal(pane: pane.paneState, windowName: window.windowName, windowID: window.id)
                         .overlay {
                             if isMultiPane {
-                                // Border: accent for selected, subtle for others
+                                // Border: theme-aware subtle divider for inactive, accent for selected.
                                 Rectangle()
                                     .strokeBorder(
-                                        isSelected ? Color.accentColor : Color.white.opacity(0.3),
+                                        CtrlxColors.paneSplitBorder(
+                                            terminalIsDark: settings.terminalTheme.isDarkCanvas,
+                                            isActive: isSelected,
+                                            highContrast: colorSchemeContrast == .increased
+                                        ),
                                         lineWidth: isSelected ? 2 : 1
                                     )
+                                    .allowsHitTesting(false)
                             }
                             // Transparent tap target for non-active panes.
                             // UIKit terminal views absorb touches, so this overlay
@@ -2818,6 +2975,7 @@
                             requestAutomaticTabFit(windowID: fitWindowID, requiresHiddenKeyboard: true)
                         },
                         onSwitchWindow: { selectAdjacentWindow(from: windowID, direction: $0) },
+                        onWindowSwipeProgress: { updateWindowSwipePreview(translationX: $0, direction: $1, velocityX: $2) },
                         preparationID: preparationID,
                         onPresentationChange: { status in
                             if let preparationID {
@@ -2845,6 +3003,7 @@
             }
             .gesture(AgentChatWindowSwipe(
                 isEnabled: chatPaneIDs.contains(pane.paneId) && pane.paneId == activePaneId && !terminalInputSuspension.suspendsInput && !isChatResourceExpanded,
+                onProgress: { updateWindowSwipePreview(translationX: $0, direction: $1, velocityX: $2) },
                 onSwitch: { selectAdjacentWindow(from: windowID, direction: $0) }
             ))
         }
@@ -2854,8 +3013,9 @@
         private func statusBar(_ window: TmuxWindow) -> some View {
             VStack(spacing: 4) {
                 Capsule()
-                    .fill(.secondary.opacity(0.5))
+                    .fill(.secondary.opacity(colorSchemeContrast == .increased ? 0.78 : 0.5))
                     .frame(width: 36, height: 5)
+                    .offset(y: reduceMotion ? 0 : barSwipeOffset)
                     .accessibilityHidden(true)
                     .allowsHitTesting(false)
 
@@ -2877,7 +3037,7 @@
             .foregroundStyle(.secondary)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(.bar)
+            .ctrlxSurface(.chromeBar)
             .contentShape(.rect)
             .gesture(terminalBarSwipe)
         }
@@ -3067,7 +3227,7 @@
         private func sendCustomButton(_ request: TerminalCustomButtonRequest) -> Bool {
             guard
                 !quickActionPresentation.suspendsTerminalInput,
-                request.isValid(in: activePhraseContext, savedButtons: settings.customButtons.buttons),
+                request.isValid(in: activePhraseContext, savedButtons: settings.customButtons.currentButtons()),
                 let paneId = request.context.target.paneID else { return false }
             let keys = request.button.action.keys
             return enqueueToolbarKeys(keys, paneId: paneId, immediately: true)

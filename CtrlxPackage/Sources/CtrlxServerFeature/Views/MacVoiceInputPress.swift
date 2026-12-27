@@ -65,6 +65,7 @@ struct MacVoiceInputPressTarget: NSViewRepresentable {
     let onTap: () -> Void
     let onBegin: () -> Bool
     let onEnd: (Bool) -> Void
+    var onPressStateChange: ((Bool) -> Void)?
     @Environment(\.isEnabled) private var isEnabled
 
     func makeNSView(context: Context) -> Target {
@@ -76,6 +77,7 @@ struct MacVoiceInputPressTarget: NSViewRepresentable {
         view.onTap = onTap
         view.onBegin = onBegin
         view.onEnd = onEnd
+        view.onPressStateChange = onPressStateChange
     }
 
     static func dismantleNSView(_ view: Target, coordinator: Void) {
@@ -88,6 +90,7 @@ struct MacVoiceInputPressTarget: NSViewRepresentable {
         var onTap: (() -> Void)?
         var onBegin: (() -> Bool)?
         var onEnd: ((Bool) -> Void)?
+        var onPressStateChange: ((Bool) -> Void)?
         private var monitor: Any?
         private var tracking = false
         private var tap: (() -> Void)?
@@ -117,13 +120,18 @@ struct MacVoiceInputPressTarget: NSViewRepresentable {
                     bounds.contains(convert(event.locationInWindow, from: nil)) else { return event }
                 tracking = true
                 tap = onTap
+                onPressStateChange?(true)
                 begin(event)
             } else {
                 guard tracking else { return event }
                 if event.type == .leftMouseDragged {
-                    _ = press.mouseDragged(event)
+                    let dragged = press.mouseDragged(event)
+                    if dragged != nil {
+                        onPressStateChange?(false)
+                    }
                 } else {
                     tracking = false
+                    onPressStateChange?(false)
                     defer { tap = nil }
                     if
                         press.mouseUp() != nil, isEnabled, event.window === window,
@@ -149,6 +157,9 @@ struct MacVoiceInputPressTarget: NSViewRepresentable {
                 NSEvent.removeMonitor(monitor)
             }
             monitor = nil
+            if tracking {
+                onPressStateChange?(false)
+            }
             tracking = false
             tap = nil
             press.cancel()

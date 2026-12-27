@@ -93,6 +93,7 @@
         let onKeyboardDismissed: @MainActor () -> Void
         let onPasteImage: (@MainActor (ClipboardImage?) -> Void)?
         let onSwitchWindow: (@MainActor (TerminalWindowSwipePolicy.Direction) -> Void)?
+        let onWindowSwipeProgress: (@MainActor (CGFloat, TerminalWindowSwipePolicy.Direction?, CGFloat) -> Void)?
         let preparationID: UUID?
         let onPresentationChange: @MainActor (TerminalPresentationStatus) -> Void
 
@@ -204,6 +205,7 @@
             onViewportGridChange: @escaping @MainActor (TerminalViewportSizing.Grid?) -> Void = { _ in },
             onKeyboardDismissed: @escaping @MainActor () -> Void = { },
             onSwitchWindow: (@MainActor (TerminalWindowSwipePolicy.Direction) -> Void)? = nil,
+            onWindowSwipeProgress: (@MainActor (CGFloat, TerminalWindowSwipePolicy.Direction?, CGFloat) -> Void)? = nil,
             preparationID: UUID? = nil,
             onPresentationChange: @escaping @MainActor (TerminalPresentationStatus) -> Void = { _ in }
         ) {
@@ -243,6 +245,7 @@
             self.onViewportGridChange = onViewportGridChange
             self.onKeyboardDismissed = onKeyboardDismissed
             self.onSwitchWindow = onSwitchWindow
+            self.onWindowSwipeProgress = onWindowSwipeProgress
             self.preparationID = preparationID
             self.onPresentationChange = onPresentationChange
             self.onPasteImage = onPasteImage
@@ -253,7 +256,7 @@
             )
         }
 
-        var body: some View {
+        private var primaryLayout: some View {
             VStack(spacing: 0) {
                 // Response view above terminal (hidden when terminal keyboard is active)
                 // We use isInteractive (explicit terminal input mode) rather than keyboardVisible
@@ -334,142 +337,163 @@
                     }
                 }
             }
-            .sheet(item: $textSnapshot, onDismiss: restoreTerminalInputAfterCopy) { snapshot in
-                TerminalTextCopyView(snapshot: snapshot)
-            }
-            .sheet(item: $notePasteConfirmation, content: notePasteSheet)
-            .sheet(item: $linkPresentation.item, onDismiss: linkDidDismiss) { item in
-                TerminalLinkSheet(url: item.url, isHostConnected: isConnected, openHostURL: openHostURLAction)
-            }
-            .confirmationDialog("File Reference", isPresented: .init(get: { fileLinkActions != nil }, set: {
-                if !$0 {
-                    setFileLinkActions(nil)
+        }
+
+        var body: some View {
+            primaryLayout
+                .sheet(item: $textSnapshot, onDismiss: restoreTerminalInputAfterCopy) { snapshot in
+                    TerminalTextCopyView(snapshot: snapshot)
+                        .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
-            }), titleVisibility: .visible) {
-                if let selection = fileLinkActions, let openFileLink {
-                    Button("Open in Files") {
-                        guard isConnected, selection.binding == relayClient.workspaceInputState.binding(paneID: paneId) else { return }
-                        openFileLink(.init(path: selection.path, paneID: paneId, hostID: hostId, prefersPreview: false))
-                    }.disabled(!canOpenFileLinkActions)
-                    if relayClient.hostSupportsIndependentResources {
-                        Button("Open in New Files Tab") {
-                            guard isConnected, selection.binding == relayClient.workspaceInputState.binding(paneID: paneId) else { return }
-                            openFileLink(.init(path: selection.path, paneID: paneId, hostID: hostId, prefersPreview: false, opensNewTab: true))
-                        }.disabled(!canOpenFileLinkActions)
-                    }
+                .sheet(item: $notePasteConfirmation) { content in
+                    notePasteSheet(content)
+                        .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
-                Button("Cancel", role: .cancel) { setFileLinkActions(nil) }
-            } message: {
-                Text(canOpenFileLinkActions ? (fileLinkActions?.path ?? "") : "The source terminal changed or disconnected. Open the link again.")
-            }
-            .alert("No Terminal Text", isPresented: .init(get: { showsEmptySnapshotAlert }, set: setEmptySnapshotAlert)) {
-                Button("OK", role: .cancel) { }
-            } message: {
-                Text("The terminal buffer does not contain any text to copy.")
-            }
-            .alert("Paste Failed", isPresented: .init(
-                get: { coordinator.pasteError != nil },
-                set: {
+                .sheet(item: $linkPresentation.item, onDismiss: linkDidDismiss) { item in
+                    TerminalLinkSheet(url: item.url, isHostConnected: isConnected, openHostURL: openHostURLAction)
+                        .preferredColorScheme(settings.appearanceMode.colorScheme)
+                }
+                .confirmationDialog("File Reference", isPresented: .init(get: { fileLinkActions != nil }, set: {
                     if !$0 {
-                        setPasteError(nil)
+                        setFileLinkActions(nil)
+                    }
+                }), titleVisibility: .visible) {
+                    if let selection = fileLinkActions, let openFileLink {
+                        Button("Open in Files") {
+                            guard isConnected, selection.binding == relayClient.workspaceInputState.binding(paneID: paneId) else { return }
+                            openFileLink(.init(path: selection.path, paneID: paneId, hostID: hostId, prefersPreview: false))
+                        }.disabled(!canOpenFileLinkActions)
+                        if relayClient.hostSupportsIndependentResources {
+                            Button("Open in New Files Tab") {
+                                guard isConnected, selection.binding == relayClient.workspaceInputState.binding(paneID: paneId) else { return }
+                                openFileLink(.init(path: selection.path, paneID: paneId, hostID: hostId, prefersPreview: false, opensNewTab: true))
+                            }.disabled(!canOpenFileLinkActions)
+                        }
+                    }
+                    Button("Cancel", role: .cancel) { setFileLinkActions(nil) }
+                } message: {
+                    Text(canOpenFileLinkActions ? (fileLinkActions?.path ?? "") : "The source terminal changed or disconnected. Open the link again.")
+                }
+                .alert("No Terminal Text", isPresented: .init(get: { showsEmptySnapshotAlert }, set: setEmptySnapshotAlert)) {
+                    Button("OK", role: .cancel) { }
+                } message: {
+                    Text("The terminal buffer does not contain any text to copy.")
+                }
+                .alert("Paste Failed", isPresented: .init(
+                    get: { coordinator.pasteError != nil },
+                    set: {
+                        if !$0 {
+                            setPasteError(nil)
+                        }
+                    }
+                )) {
+                    Button("OK") { setPasteError(nil) }
+                } message: {
+                    Text(coordinator.pasteError ?? "")
+                }
+                .task(id: StreamTaskID(isConnected: isConnected, retryGeneration: streamRetryGeneration, inputBinding: relayClient.workspaceInputState.binding(paneID: paneId))) {
+                    await synchronizeStreamingWithConnection()
+                }
+                .onAppear {
+                    onInputPresentationChange(currentInputPresentation)
+                    publishLinkOrAlertPresentation()
+                    onCopyActionChange(coordinator.streamState == .streaming ? presentTextSnapshot : nil)
+                    publishVoiceInputContextProvider()
+                    onCursorNavigationCancellationChange { [weak coordinator] in
+                        coordinator?.terminalState?.cancelCursorNavigation?()
+                    }
+                    onExternalInputSenderChange { [weak coordinator, relayClient] keys, immediately in
+                        guard
+                            let coordinator, coordinator.isReadyForToolbarInput,
+                            relayClient.isHostConnected, !keys.isEmpty else { return false }
+                        coordinator.terminalState?.prepareForExternalInput?()
+                        coordinator.enqueueKeySend(keys: keys, relayClient: relayClient, immediately: immediately)
+                        return true
+                    }
+                    onTerminalInputReadinessChange { [weak coordinator] in
+                        coordinator?.isReadyForToolbarInput == true
                     }
                 }
-            )) {
-                Button("OK") { setPasteError(nil) }
-            } message: {
-                Text(coordinator.pasteError ?? "")
-            }
-            .task(id: StreamTaskID(isConnected: isConnected, retryGeneration: streamRetryGeneration, inputBinding: relayClient.workspaceInputState.binding(paneID: paneId))) {
-                await synchronizeStreamingWithConnection()
-            }
-            .onAppear {
-                onInputPresentationChange(currentInputPresentation)
-                publishLinkOrAlertPresentation()
-                onCopyActionChange(coordinator.streamState == .streaming ? presentTextSnapshot : nil)
-                publishVoiceInputContextProvider()
-                onCursorNavigationCancellationChange { [weak coordinator] in
-                    coordinator?.terminalState?.cancelCursorNavigation?()
+                .onDisappear {
+                    onInputPresentationChange(nil)
+                    onViewportGridChange(nil)
+                    onVoiceInputContextProviderChange(nil)
+                    onCursorNavigationCancellationChange(nil)
+                    onExternalInputSenderChange(nil)
+                    onTerminalInputReadinessChange(nil)
+                    onCopyActionChange(nil)
+                    onCopyPresentationChange(false)
+                    onLinkOrAlertPresentationChange(false)
+                    coordinator.cancelPendingKeys()
+                    Task { await stopStreaming() }
                 }
-                onExternalInputSenderChange { [weak coordinator, relayClient] keys, immediately in
-                    guard
-                        let coordinator, coordinator.isReadyForToolbarInput,
-                        relayClient.isHostConnected, !keys.isEmpty else { return false }
-                    coordinator.terminalState?.prepareForExternalInput?()
-                    coordinator.enqueueKeySend(keys: keys, relayClient: relayClient, immediately: immediately)
-                    return true
+                .onChange(of: voiceInputPaneMetadata) {
+                    publishVoiceInputContextProvider()
                 }
-                onTerminalInputReadinessChange { [weak coordinator] in
-                    coordinator?.isReadyForToolbarInput == true
+                .onChange(of: coordinator.pasteError != nil) {
+                    publishLinkOrAlertPresentation()
                 }
-            }
-            .onDisappear {
-                onInputPresentationChange(nil)
-                onViewportGridChange(nil)
-                onVoiceInputContextProviderChange(nil)
-                onCursorNavigationCancellationChange(nil)
-                onExternalInputSenderChange(nil)
-                onTerminalInputReadinessChange(nil)
-                onCopyActionChange(nil)
-                onCopyPresentationChange(false)
-                onLinkOrAlertPresentationChange(false)
-                coordinator.cancelPendingKeys()
-                Task { await stopStreaming() }
-            }
-            .onChange(of: voiceInputPaneMetadata) {
-                publishVoiceInputContextProvider()
-            }
-            .onChange(of: coordinator.pasteError != nil) {
-                publishLinkOrAlertPresentation()
-            }
-            .onChange(of: notePasteConfirmation != nil) {
-                publishLinkOrAlertPresentation()
-            }
-            .onChange(of: isActive) { _, active in
-                if !active {
-                    linkPresentation.item = nil
-                    notePasteConfirmation = nil
+                .onChange(of: notePasteConfirmation != nil) {
+                    publishLinkOrAlertPresentation()
                 }
-            }
-            .onChange(of: currentInputPresentation) {
-                // A queued observer must not undo synchronous modal invalidation.
-                onInputPresentationChange(currentInputPresentation)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
-                // The viewport is final now. One deterministic scroll replaces
-                // the old uncancelled 350 ms tasks fired by keyboardWillShow.
-                coordinator.terminalState?.scrollToBottom?()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { _ in
-                keyboardIsTransitioning = true
-                coordinator.terminalState?.onKeyboardTransitionChange?(true)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidChangeFrameNotification)) { _ in
-                keyboardIsTransitioning = false
-                coordinator.terminalState?.onKeyboardTransitionChange?(false)
-            }
-            .onChange(of: coordinator.streamState) { _, newState in
-                if newState != .streaming {
-                    presentedTerminal = nil
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    let activeScene = phase == .active && isActive
+                    coordinator.isSceneActive = activeScene
+                    if !activeScene {
+                        coordinator.cancelAllMomentumScroll()
+                    }
                 }
-                onCopyActionChange(newState == .streaming ? presentTextSnapshot : nil)
-                if
-                    newState == .ended,
-                    coordinator.shouldRetryUnexpectedEnd(isConnected: isConnected) {
-                    streamRetryGeneration &+= 1
+                .onChange(of: isActive, initial: true) { _, active in
+                    let activeScene = scenePhase == .active && active
+                    coordinator.isSceneActive = activeScene
+                    if !activeScene {
+                        coordinator.cancelAllMomentumScroll()
+                    }
+                    if !active {
+                        linkPresentation.item = nil
+                        notePasteConfirmation = nil
+                    }
                 }
-            }
-            .onChange(of: presentationStatus, initial: true) { _, status in
-                onPresentationChange(status)
-            }
-            .onChange(of: preparationID) {
-                onPresentationChange(presentationStatus)
-            }
-            .onChange(of: coordinator.terminalTitle) { _, newTitle in
-                terminalTitle = newTitle
-            }
-            .onChange(of: coordinator.pendingClipboardContent) { _, newContent in
-                clipboardContent = newContent
-            }
+                .onChange(of: currentInputPresentation) {
+                    // A queued observer must not undo synchronous modal invalidation.
+                    onInputPresentationChange(currentInputPresentation)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                    // The viewport is final now. One deterministic scroll replaces
+                    // the old uncancelled 350 ms tasks fired by keyboardWillShow.
+                    coordinator.terminalState?.scrollToBottom?()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { _ in
+                    keyboardIsTransitioning = true
+                    coordinator.terminalState?.onKeyboardTransitionChange?(true)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidChangeFrameNotification)) { _ in
+                    keyboardIsTransitioning = false
+                    coordinator.terminalState?.onKeyboardTransitionChange?(false)
+                }
+                .onChange(of: coordinator.streamState) { _, newState in
+                    if newState != .streaming {
+                        presentedTerminal = nil
+                    }
+                    onCopyActionChange(newState == .streaming ? presentTextSnapshot : nil)
+                    if
+                        newState == .ended,
+                        coordinator.shouldRetryUnexpectedEnd(isConnected: isConnected) {
+                        streamRetryGeneration &+= 1
+                    }
+                }
+                .onChange(of: presentationStatus, initial: true) { _, status in
+                    onPresentationChange(status)
+                }
+                .onChange(of: preparationID) {
+                    onPresentationChange(presentationStatus)
+                }
+                .onChange(of: coordinator.terminalTitle) { _, newTitle in
+                    terminalTitle = newTitle
+                }
+                .onChange(of: coordinator.pendingClipboardContent) { _, newContent in
+                    clipboardContent = newContent
+                }
         }
 
         /// Thin meter strip showing the viewed session's live tokens · cost ·
@@ -506,12 +530,13 @@
         private var copyOverlayButton: some View {
             Button(action: presentTextSnapshot) {
                 Symbols.docOnClipboard.image
-                    .font(.system(size: 20))
-                    .foregroundStyle(.white)
-                    .padding(8)
-                    .background(.black.opacity(0.5))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .ctrlxSurface(.floatingPanel, cornerRadius: CtrlxCornerRadius.sm)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.ctrlxPressable(pressedScale: 0.94))
             .accessibilityLabel("Copy Terminal Text")
             .disabled(coordinator.streamState != .streaming)
             .padding(8)
@@ -641,6 +666,7 @@
                         scrollingPluginID: scrollingPluginID,
                         codexQuestionID: codexQuestionID,
                         inputEnabled: inputPresentation.inputEnabled,
+                        isSceneActive: scenePhase == .active && isActive,
                         mouseReportingEnabled: mouseReportingEnabled,
                         keyboardRequested: inputPresentation.keyboardRequested,
                         onKeyboardRequest: setKeyboardRequested,
@@ -661,6 +687,12 @@
                             phraseInputRevision &+= 1
                             onTerminalInputQueued()
                             coordinator.enqueueRawInput(data: data, relayClient: relayClient)
+                        },
+                        onMomentumScrollInput: { data in
+                            coordinator.enqueueMomentumScrollInput(data: data, relayClient: relayClient)
+                        },
+                        onCancelMomentumScroll: {
+                            coordinator.cancelPendingMomentumScroll()
                         },
                         onCompositionStart: {
                             phraseInputRevision &+= 1
@@ -690,7 +722,10 @@
                         onOpenURL: presentLink,
                         onSwitchWindow: isActive && !inputSuspension.suspendsInput && textSnapshot == nil
                             && !linkPresentation.suspendsTerminalInput && scenePhase == .active
-                            ? onSwitchWindow : nil
+                            ? onSwitchWindow : nil,
+                        onWindowSwipeProgress: isActive && !inputSuspension.suspendsInput && textSnapshot == nil
+                            && !linkPresentation.suspendsTerminalInput && scenePhase == .active
+                            ? onWindowSwipeProgress : nil
                     )
                 } else {
                     ProgressView("Initializing terminal...")
@@ -848,7 +883,7 @@
         private func sendCustomButton(_ request: TerminalCustomButtonRequest) -> Bool {
             guard
                 !inputSuspension.suspendsInput,
-                request.isValid(in: phraseContext, savedButtons: settings.customButtons.buttons) else { return false }
+                request.isValid(in: phraseContext, savedButtons: settings.customButtons.currentButtons()) else { return false }
             coordinator.terminalState?.prepareForExternalInput?()
             let keys = request.button.action.keys
             phraseInputRevision &+= 1
@@ -1028,11 +1063,11 @@
         /// Token proving ownership of the relay client's per-pane callback.
         private var handlerRegistrationId: UUID?
 
-        @ObservationIgnored
-        private var stabilityTask: Task<Void, Never>?
+        @ObservationIgnored private var stabilityTask: Task<Void, Never>?
 
-        @ObservationIgnored
-        private var keystrokeDebouncer: KeystrokeDebouncer?
+        @ObservationIgnored private var keystrokeDebouncer: KeystrokeDebouncer?
+
+        @ObservationIgnored var isSceneActive = true
 
         @ObservationIgnored private var bootstrapPolicy = TerminalStreamBootstrapPolicy()
         @ObservationIgnored private var bootstrapBuffer = TerminalStreamBootstrapBuffer()
@@ -1187,6 +1222,23 @@
             keystrokeDebouncer?.enqueueRawInput(data)
         }
 
+        func enqueueMomentumScrollInput(data: Data, relayClient: ViewerRelayClient) {
+            guard isSceneActive else { return }
+            if keystrokeDebouncer == nil {
+                keystrokeDebouncer = makeInputQueue(relayClient: relayClient)
+            }
+            keystrokeDebouncer?.enqueueMomentumScrollInput(data)
+        }
+
+        func cancelPendingMomentumScroll() {
+            keystrokeDebouncer?.cancelPendingMomentumScroll()
+        }
+
+        func cancelAllMomentumScroll() {
+            terminalState?.cancelMouseScroll?()
+            keystrokeDebouncer?.cancelPendingMomentumScroll()
+        }
+
         func enqueueCodexQuestionExpansion(count: Int, questionID: String?, relayClient: ViewerRelayClient, onResult: @escaping @MainActor (Bool) -> Void) -> Bool {
             guard isReadyForToolbarInput else { return false }
             if keystrokeDebouncer == nil {
@@ -1215,9 +1267,17 @@
         }
 
         private func makeInputQueue(relayClient: ViewerRelayClient) -> KeystrokeDebouncer {
-            KeystrokeDebouncer(paneId: paneId, relayClient: relayClient) { [weak self] error in
+            let debouncer = KeystrokeDebouncer(paneId: paneId, relayClient: relayClient) { [weak self] error in
                 self?.pasteError = error
             }
+            debouncer.shouldSendMomentumScroll = { [weak self, weak relayClient] in
+                guard let self, let relayClient else { return false }
+                return UIApplication.shared.applicationState == .active
+                    && self.isSceneActive
+                    && self.isReadyForToolbarInput
+                    && relayClient.isHostConnected
+            }
+            return debouncer
         }
 
         func handleStreamMessage(_ message: TerminalStreamMessage) {
@@ -1538,6 +1598,7 @@
 
         var cancelCursorNavigation: (() -> Void)?
         var cancelQuestionCheck: (() -> Void)?
+        var cancelMouseScroll: (() -> Void)?
         var prepareForExternalInput: (() -> Void)?
 
         init(
@@ -1617,6 +1678,7 @@
 
         /// Whether this terminal owns the input accessory and accepts input.
         let inputEnabled: Bool
+        var isSceneActive = true
         var mouseReportingEnabled = false
 
         /// Whether the software keyboard should be visible below the accessory.
@@ -1633,6 +1695,8 @@
 
         /// Callback for raw escape sequences (e.g., SGR mouse events) ready for relay transmission
         let onRawInput: @MainActor (Data) -> Void
+        var onMomentumScrollInput: (@MainActor (Data) -> Void)?
+        var onCancelMomentumScroll: (@MainActor () -> Void)?
         let onCompositionStart: @MainActor () -> Void
         let onPasteText: @MainActor (String) -> Void
         let onPasteImage: (@MainActor (ClipboardImage?) -> Void)?
@@ -1646,6 +1710,7 @@
         var onFileLinkActions: (@MainActor (String) -> Void)?
         var onOpenURL: (@MainActor (URL) -> Void)?
         var onSwitchWindow: (@MainActor (TerminalWindowSwipePolicy.Direction) -> Void)?
+        var onWindowSwipeProgress: (@MainActor (CGFloat, TerminalWindowSwipePolicy.Direction?, CGFloat) -> Void)?
 
         func makeUIView(context: Context) -> UIScrollView {
             // Calculate cell size using FontMetrics (matches SwiftTerm's computeFontDimensions)
@@ -1669,6 +1734,7 @@
 
             // Configure terminal
             terminalView.applyTheme(theme)
+            terminalView.isSceneActive = isSceneActive
             terminalView.allowMouseReporting = mouseReportingEnabled
             terminalView.isScrollEnabled = true
             terminalView.inputAssistantItem.leadingBarButtonGroups = []
@@ -1683,6 +1749,8 @@
                 }
             }
             terminalView.onRawInput = onRawInput
+            terminalView.onMomentumScrollInput = onMomentumScrollInput
+            terminalView.onCancelMomentumScroll = onCancelMomentumScroll
             terminalView.onCompositionStart = onCompositionStart
             terminalView.onPasteText = onPasteText
             terminalView.onPasteImage = onPasteImage
@@ -1777,6 +1845,7 @@
             context.coordinator.onInitialPresentation = onInitialPresentation
             let windowSwipe = TerminalWindowSwipeGesture(viewport: scrollView, terminal: terminalView)
             windowSwipe.onSwitchWindow = onSwitchWindow
+            windowSwipe.onProgress = onWindowSwipeProgress
             context.coordinator.windowSwipe = windowSwipe
             scrollView.addGestureRecognizer(TerminalSelectionNavigationGuard(terminal: terminalView))
             scrollView.cursorTop = { [weak terminalView, weak scrollView] in
@@ -1852,6 +1921,9 @@
             terminalState.cancelQuestionCheck = { [weak terminalView] in
                 terminalView?.cancelQuestionCheck()
             }
+            terminalState.cancelMouseScroll = { [weak terminalView] in
+                terminalView?.cancelMouseScroll()
+            }
             terminalState.prepareForExternalInput = { [weak terminalView] in
                 terminalView?.prepareForExternalInput()
             }
@@ -1871,6 +1943,7 @@
             guard let terminalView = context.coordinator.terminalView else { return }
 
             terminalView.applyTheme(theme)
+            terminalView.isSceneActive = isSceneActive
             terminalView.allowMouseReporting = mouseReportingEnabled
             scrollView.backgroundColor = theme.palette.background.nativeColor
             context.coordinator.canvasView?.backgroundColor = theme.palette.background.nativeColor
@@ -1887,6 +1960,8 @@
                 }
             }
             terminalView.onRawInput = onRawInput
+            terminalView.onMomentumScrollInput = onMomentumScrollInput
+            terminalView.onCancelMomentumScroll = onCancelMomentumScroll
             terminalView.onCompositionStart = onCompositionStart
             terminalView.onPasteText = onPasteText
             terminalView.onPasteImage = onPasteImage
@@ -1903,6 +1978,7 @@
             context.coordinator.onKeyboardDismissed = onKeyboardDismissed
             context.coordinator.onInitialPresentation = onInitialPresentation
             context.coordinator.windowSwipe?.onSwitchWindow = onSwitchWindow
+            context.coordinator.windowSwipe?.onProgress = onWindowSwipeProgress
             context.coordinator.setViewportMeasurementSuspended(isViewportMeasurementSuspended)
             (scrollView as? BottomAnchoredTerminalScrollView)?.setKeyboardTransitioning(keyboardIsTransitioning)
 
@@ -1920,6 +1996,7 @@
             coordinator.viewportReportTask?.cancel()
             coordinator.presentationTask?.cancel()
             coordinator.windowSwipe?.onSwitchWindow = nil
+            coordinator.windowSwipe?.onProgress = nil
             coordinator.terminalView?.onOpenURL = nil
             coordinator.terminalView?.onOpenPath = nil
             coordinator.terminalView?.onFileLinkActions = nil

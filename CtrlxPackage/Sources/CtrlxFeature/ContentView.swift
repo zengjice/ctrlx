@@ -27,115 +27,121 @@
 
         public init() { }
 
-        public var body: some View {
-            Group {
-                if let error = initializationError {
-                    ContentUnavailableView(
-                        "Initialization Failed",
-                        image: Symbols.exclamationmarkTriangle.rawValue,
-                        description: Text(error)
-                    )
-                } else if let connectionManager {
-                    if settings.isPaired {
-                        MainView()
-                            .environment(connectionManager)
-                            .environment(\.agentModelSwitches, agentModelSwitches)
-                            .safeAreaInset(edge: .top, spacing: 0) {
-                                DashboardQuotaRecoveryBanner(store: dashboardStore)
-                            }
-                    } else if let e2ee = connectionManager.pairingService {
-                        NavigationStack {
-                            PairingView { pairedHost in
-                                handlePairingComplete(pairedHost)
-                            }
-                            .e2eeService(e2ee)
+        @ViewBuilder
+        private var rootContent: some View {
+            if let error = initializationError {
+                ContentUnavailableView(
+                    "Initialization Failed",
+                    symbol: .exclamationmarkTriangle,
+                    description: error
+                )
+            } else if let connectionManager {
+                if settings.isPaired {
+                    MainView()
+                        .environment(connectionManager)
+                        .environment(\.agentModelSwitches, agentModelSwitches)
+                        .safeAreaInset(edge: .top, spacing: 0) {
+                            DashboardQuotaRecoveryBanner(store: dashboardStore)
                         }
-                    } else {
-                        // Key pair not available - shouldn't happen
-                        ContentUnavailableView(
-                            "Encryption Error",
-                            image: Symbols.lockTriangleBadgeExclamationmark.rawValue,
-                            description: Text("Unable to initialize encryption. Please restart the app.")
-                        )
+                } else if let e2ee = connectionManager.pairingService {
+                    NavigationStack {
+                        PairingView { pairedHost in
+                            handlePairingComplete(pairedHost)
+                        }
+                        .e2eeService(e2ee)
                     }
                 } else {
-                    ProgressView("Initializing...")
-                }
-            }
-            .environment(settings)
-            .environment(roomStore)
-            .environment(dashboardStore)
-            .environment(fileWorkspaces)
-            .preferredColorScheme(settings.appearanceMode.colorScheme)
-            .fileBrowserCacheMaintenance()
-            .task(id: scenePhase) {
-                guard scenePhase == .active else { return }
-                // An iPad scene can stay active while another app shares.
-                while !Task.isCancelled {
-                    await shareInbox.refresh()
-                    do { try await Task.sleep(for: .seconds(3)) }
-                    catch { return }
-                }
-            }
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if !settings.isPaired {
-                    SharedItemsNotice()
-                }
-            }
-            .environment(shareInbox)
-            .task {
-                #if DEBUG
-                    await VoiceCorrectionBenchmarkRunner.shared.runIfRequested(
-                        selectedModelID: settings.voiceCorrection.modelID
+                    // Key pair not available - shouldn't happen
+                    ContentUnavailableView(
+                        "Encryption Error",
+                        symbol: .lockTriangleBadgeExclamationmark,
+                        description: "Unable to initialize encryption. Please restart the app."
                     )
-                #endif
-                await fileWorkspaces.prepareRecovery()
-                fileWorkspaces.retainHosts(Set(settings.pairedHosts.map(\.id)))
-                await initializeConnectionManager()
-                setupConnectionManagerHandlers()
-                if settings.isPaired {
-                    await requestPushNotificationPermissions()
                 }
-                await autoConnectIfNeeded()
+            } else {
+                ProgressView("Initializing...")
             }
-            .task(id: pushService.tokenString) {
-                guard let token = pushService.tokenString, let connectionManager else { return }
-                await connectionManager.sendPushTokenToAll(token)
-            }
-            .task(id: dashboardMonitorHosts) {
-                guard scenePhase == .active else { return }
-                await dashboardStore.monitor {
-                    settings.pairedHosts.map {
-                        .remote($0, manager: connectionManager, usage: roomStore.usageOverview(for: $0.id))
+        }
+
+        public var body: some View {
+            rootContent
+                .environment(settings)
+                .environment(roomStore)
+                .environment(dashboardStore)
+                .environment(fileWorkspaces)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
+                .fileBrowserCacheMaintenance()
+                .task(id: scenePhase) {
+                    guard scenePhase == .active else { return }
+                    // An iPad scene can stay active while another app shares.
+                    while !Task.isCancelled {
+                        await shareInbox.refresh()
+                        do {
+                            try await Task.sleep(for: .seconds(3))
+                        } catch {
+                            return
+                        }
                     }
                 }
-            }
-            .onChange(of: connectionManager?.managedHostIDs ?? []) {
-                fileWorkspaces.retainHosts(Set(settings.pairedHosts.map(\.id)))
-            }
-            .onChange(of: settings.pairedHosts.map(\.id)) { _, hostIDs in
-                fileWorkspaces.retainHosts(Set(hostIDs))
-            }
-            .onChange(of: scenePhase) { _, newPhase in
-                handleScenePhaseChange(newPhase)
-            }
-            .onChange(of: foregroundBadgeCount, initial: true) { _, count in
-                if let count {
-                    pushService.applyBadge(count)
-                }
-            }
-            .alert("Workspace Recovery", isPresented: .init(
-                get: { fileWorkspaces.recoveryError != nil },
-                set: {
-                    if !$0 {
-                        fileWorkspaces.dismissRecoveryError()
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if !settings.isPaired {
+                        SharedItemsNotice()
                     }
                 }
-            )) {
-                Button("OK") { fileWorkspaces.dismissRecoveryError() }
-            } message: {
-                Text(fileWorkspaces.recoveryError ?? "")
-            }
+                .environment(shareInbox)
+                .task {
+                    #if DEBUG
+                        await VoiceCorrectionBenchmarkRunner.shared.runIfRequested(
+                            selectedModelID: settings.voiceCorrection.modelID
+                        )
+                    #endif
+                    await fileWorkspaces.prepareRecovery()
+                    fileWorkspaces.retainHosts(Set(settings.pairedHosts.map(\.id)))
+                    await initializeConnectionManager()
+                    setupConnectionManagerHandlers()
+                    if settings.isPaired {
+                        await requestPushNotificationPermissions()
+                    }
+                    await autoConnectIfNeeded()
+                }
+                .task(id: pushService.tokenString) {
+                    guard let token = pushService.tokenString, let connectionManager else { return }
+                    await connectionManager.sendPushTokenToAll(token)
+                }
+                .task(id: dashboardMonitorHosts) {
+                    guard scenePhase == .active else { return }
+                    await dashboardStore.monitor {
+                        settings.pairedHosts.map {
+                            .remote($0, manager: connectionManager, usage: roomStore.usageOverview(for: $0.id))
+                        }
+                    }
+                }
+                .onChange(of: connectionManager?.managedHostIDs ?? []) {
+                    fileWorkspaces.retainHosts(Set(settings.pairedHosts.map(\.id)))
+                }
+                .onChange(of: settings.pairedHosts.map(\.id)) { _, hostIDs in
+                    fileWorkspaces.retainHosts(Set(hostIDs))
+                }
+                .onChange(of: scenePhase) { _, newPhase in
+                    handleScenePhaseChange(newPhase)
+                }
+                .onChange(of: foregroundBadgeCount, initial: true) { _, count in
+                    if let count {
+                        pushService.applyBadge(count)
+                    }
+                }
+                .alert("Workspace Recovery", isPresented: .init(
+                    get: { fileWorkspaces.recoveryError != nil },
+                    set: {
+                        if !$0 {
+                            fileWorkspaces.dismissRecoveryError()
+                        }
+                    }
+                )) {
+                    Button("OK") { fileWorkspaces.dismissRecoveryError() }
+                } message: {
+                    Text(fileWorkspaces.recoveryError ?? "")
+                }
         }
 
         private var foregroundBadgeCount: Int? {
@@ -513,6 +519,7 @@
                     dashboardDestination = RoomNavigation(sessionName: session, hostId: host)
                 }
                 .presentationDetents([.large])
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
             .sheet(isPresented: $showingAttention, onDismiss: {
                 if pushService.pendingDashboard {
@@ -530,6 +537,7 @@
                     onDismissClearError: completedAttentionClear.dismissError
                 )
                 .presentationDetents([.medium, .large])
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
             .sheet(isPresented: $agentSheetWorkflowNavigation.isPresented, onDismiss: {
                 agentSheetWorkflowNavigation.transferUnconfirmedStartDrafts(to: workflowNavigation)
@@ -576,6 +584,7 @@
                     }
                 )
                 .presentationDetents([.large])
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
             .onChange(of: agentSheetWorkflowNavigation.readyExternalNotificationHandoff) { _, _ in
                 guard let handoff = agentSheetWorkflowNavigation.consumeReadyExternalNotificationHandoff() else { return }

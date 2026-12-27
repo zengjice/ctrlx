@@ -83,24 +83,26 @@ public struct CheckForUpdatesView: View {
             return
         }
 
-        let alert = NSAlert()
-        alert.messageText = "Update CtrlX to \(state.latestDisplayVersion)?"
-        alert.informativeText = """
+        var message = """
         CtrlX will download and verify the update, then quit and relaunch automatically. \
         Save your work before continuing.
         """
         if let error = state.error {
-            alert.informativeText += "\n\nThe last check reported: \(error)"
-            alert.alertStyle = .warning
-        } else {
-            alert.alertStyle = .informational
+            message += "\n\nThe last check reported: \(error)"
         }
-        alert.addButton(withTitle: "Update and Relaunch")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-
-        presentUpdateProgress()
-        installAvailableUpdate(state)
+        let style: NSAlert.Style = state.error != nil ? .warning : .informational
+        Task { @MainActor in
+            let confirmed = await MacNonBlockingAlert.present(
+                title: "Update CtrlX to \(state.latestDisplayVersion)?",
+                message: message,
+                style: style,
+                primaryButton: "Update and Relaunch",
+                secondaryButton: "Cancel"
+            )
+            guard confirmed else { return }
+            presentUpdateProgress()
+            installAvailableUpdate(state)
+        }
     }
 
     private func installAvailableUpdate(_ state: CtrlXAppUpdateState) {
@@ -119,12 +121,14 @@ public struct CheckForUpdatesView: View {
     }
 
     private func presentUpToDate(_ state: CtrlXAppUpdateState) {
-        let alert = NSAlert()
-        alert.messageText = "CtrlX is up to date"
-        alert.informativeText = "Version \(state.latestDisplayVersion) is the latest available version."
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
+        Task { @MainActor in
+            _ = await MacNonBlockingAlert.present(
+                title: "CtrlX is up to date",
+                message: "Version \(state.latestDisplayVersion) is the latest available version.",
+                style: .informational,
+                primaryButton: "OK"
+            )
+        }
     }
 
     private func presentCheckFailure(_ state: CtrlXAppUpdateState) {
@@ -135,14 +139,17 @@ public struct CheckForUpdatesView: View {
     }
 
     private func presentFailure(title: String, message: String) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Review in Settings...")
-        alert.addButton(withTitle: "OK")
-        if alert.runModal() == .alertFirstButtonReturn {
-            openUpdateSettings()
+        Task { @MainActor in
+            let openSettingsAction = await MacNonBlockingAlert.present(
+                title: title,
+                message: message,
+                style: .warning,
+                primaryButton: "Review in Settings...",
+                secondaryButton: "OK"
+            )
+            if openSettingsAction {
+                openUpdateSettings()
+            }
         }
     }
 

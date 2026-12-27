@@ -25,4 +25,23 @@ struct ResourceTabNavigationPolicyTests {
     func ambiguousAndDownwardGesturesDoNothing(translation: CGPoint) {
         #expect(ResourceTabNavigationPolicy.start(translation: translation) == nil)
     }
+
+    @Test("Quick flicks commit horizontal and upward resource-tab navigation")
+    func velocityProjectedNavigation() {
+        #expect(ResourceTabNavigationPolicy.completes(
+            translation: CGPoint(x: -24, y: 2),
+            velocity: CGPoint(x: -600, y: 0),
+            action: .next
+        ))
+        #expect(ResourceTabNavigationPolicy.completes(
+            translation: CGPoint(x: 24, y: 2),
+            velocity: CGPoint(x: 600, y: 0),
+            action: .previous
+        ))
+        #expect(ResourceTabNavigationPolicy.completes(
+            translation: CGPoint(x: 1, y: -14),
+            velocity: CGPoint(x: 0, y: -500),
+            action: .tabs
+        ))
+    }
 }

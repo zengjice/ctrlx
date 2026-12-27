@@ -997,7 +997,8 @@ public struct ArchivedAgentsView: View {
         } catch let relayError as ViewerRelayClientError {
             switch relayError {
             case .timeout,
-                 .notConnected:
+                 .notConnected,
+                 .transportFailed:
                 // Outcome on the Host is uncertain (reply may have been lost).
                 // Keep `requestID` so retrying stays strictly idempotent.
                 break

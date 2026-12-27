@@ -1,3 +1,4 @@
+import CtrlxCommon
 import Foundation
 
 enum TerminalBarSwipePolicy {
@@ -5,6 +6,8 @@ enum TerminalBarSwipePolicy {
         case up
         case down
     }
+
+    static let commitDistance: CGFloat = 32
 
     static func direction(translation: CGPoint) -> Direction? {
         guard abs(translation.y) > abs(translation.x) * 1.5 else { return nil }
@@ -18,6 +21,22 @@ enum TerminalBarSwipePolicy {
     }
 
     static func completes(translation: CGPoint, startedDirection: Direction) -> Bool {
-        abs(translation.y) >= 32 && direction(translation: translation) == startedDirection
+        completes(translation: translation, velocity: .zero, startedDirection: startedDirection)
+    }
+
+    static func completes(translation: CGPoint, velocity: CGPoint, startedDirection: Direction) -> Bool {
+        guard direction(translation: translation) == startedDirection else { return false }
+        let projected = FluidPhysics.projectedDirection(
+            offset: translation.y,
+            velocity: velocity.y,
+            commitDistance: commitDistance,
+            decelerationRate: FluidPhysics.snappyDecelerationRate
+        )
+        switch startedDirection {
+        case .up:
+            return projected == -1
+        case .down:
+            return projected == 1
+        }
     }
 }

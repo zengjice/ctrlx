@@ -367,7 +367,7 @@ struct RemoteTerminalContainerView: View {
         .foregroundStyle(settings.theme.workspaceSecondaryTextColor)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(settings.theme.chromeBackgroundColor)
+        .ctrlxSurface(.chromeBar, cornerRadius: 0)
     }
 
     private var statusColor: SwiftUI.Color {

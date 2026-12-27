@@ -42,6 +42,7 @@ public struct UsageOverviewHeader: View {
 /// collapsed on every appearance (transient state, no persistence). Shared by
 /// both platforms: the iOS session list and the Mac sidebar.
 public struct UsageOverviewView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let overview: UsageOverview
 
     @State private var isExpanded: Bool
@@ -119,7 +120,7 @@ public struct UsageOverviewView: View {
 
     private var headerButton: some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.2)) {
+            CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
                 isExpanded.toggle()
             }
         } label: {
@@ -134,10 +135,9 @@ public struct UsageOverviewView: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        // Constant height + explicit identity: the header line must not
-        // resize or read as new content when the cell expands.
-        .frame(height: 24)
+        .buttonStyle(.ctrlxPressable(pressedScale: 0.99))
+        // Minimum height + explicit identity so Dynamic Type never clips text.
+        .frame(minHeight: 24)
         .id("usage-overview-toggle")
         .accessibilityIdentifier("usage-overview-toggle")
         .accessibilityValue(isExpanded ? "expanded" : "collapsed")

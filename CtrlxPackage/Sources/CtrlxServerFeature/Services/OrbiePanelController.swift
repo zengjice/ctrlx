@@ -171,7 +171,23 @@ final class OrbiePanelController {
         previousApp = nil
         desiredVisible = false
         isVisible = false
-        window?.orderOut(nil)
+        if let window {
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                window.orderOut(nil)
+            } else {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.14
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    window.animator().alphaValue = 0
+                } completionHandler: { [weak self, weak window] in
+                    Task { @MainActor in
+                        guard let self, !self.desiredVisible, let window else { return }
+                        window.orderOut(nil)
+                        window.alphaValue = 1
+                    }
+                }
+            }
+        }
         if restoreFocus, ownedFocus, let restoreTo, !restoreTo.isTerminated {
             restoreTo.activate()
         }
@@ -199,7 +215,23 @@ final class OrbiePanelController {
         isVisible = true
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            window.alphaValue = 1
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            let wasVisible = window.isVisible && window.alphaValue > 0.9
+            if !wasVisible {
+                window.alphaValue = 0
+            }
+            window.makeKeyAndOrderFront(nil)
+            if !wasVisible {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.18
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    window.animator().alphaValue = 1
+                }
+            }
+        }
     }
 
     private func observeShortcut() {

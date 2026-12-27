@@ -28,11 +28,15 @@ public struct SettingsView: View {
                     }
                 }
             )) {
-                ForEach(Self.tabs, id: \.self) { tab in
-                    Label(tab.title, symbol: tab.symbol)
-                        .accessibilityLabel("\(tab.title) settings")
-                        .accessibilityIdentifier("settings-tab-\(tab.rawValue)")
-                        .tag(tab)
+                ForEach(Self.tabGroups, id: \.title) { group in
+                    Section(group.title) {
+                        ForEach(group.tabs, id: \.self) { tab in
+                            Label(tab.title, symbol: tab.symbol)
+                                .accessibilityLabel("\(tab.title) settings")
+                                .accessibilityIdentifier("settings-tab-\(tab.rawValue)")
+                                .tag(tab)
+                        }
+                    }
                 }
             }
             .listStyle(.sidebar)
@@ -98,10 +102,19 @@ public struct SettingsView: View {
         }
     }
 
-    private static let tabs: [SettingsTab] = [
-        .general, .appearance, .agents, .voiceInput, .relay, .remoteAccess, .remoteHosts,
-        .workflow, .feishu, .keyboardShortcuts, .browser, .sidebarLayout, .editors, .quickPhraseSync, .cache, .about,
+    private struct TabGroup {
+        let title: String
+        let tabs: [SettingsTab]
+    }
+
+    private static let tabGroups: [TabGroup] = [
+        TabGroup(title: "Workspace", tabs: [.general, .appearance, .sidebarLayout, .keyboardShortcuts, .editors, .browser]),
+        TabGroup(title: "Agents & Automation", tabs: [.agents, .workflow, .voiceInput, .quickPhraseSync]),
+        TabGroup(title: "Connectivity", tabs: [.relay, .remoteAccess, .remoteHosts, .feishu]),
+        TabGroup(title: "System", tabs: [.cache, .about]),
     ]
+
+    private static let tabs: [SettingsTab] = tabGroups.flatMap(\.tabs)
 
     @ViewBuilder private var selectedPage: some View {
         switch settings.selectedSettingsTab {

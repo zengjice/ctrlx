@@ -160,15 +160,49 @@ public enum DashboardOverview {
         return groups
     }
 
-    public static func usage(in hosts: [DashboardHost], at date: Date) -> (tokens: Int, sessions: Int, currentHosts: Int) {
-        uniqueHosts(hosts).reduce(into: (tokens: 0, sessions: 0, currentHosts: 0)) { result, host in
-            guard let usage = host.currentUsage(at: date) else { return }
-            result.tokens += usage.todayTokens
-            result.sessions += usage.todaySessionCount
+    public struct TodayUsageSummary: Equatable, Sendable {
+        public let tokens: Int
+        public let observedSessions: Int
+        public let validHosts: Int
+        public let currentHosts: Int
+        public let totalHosts: Int
+
+        public var hasAnyData: Bool {
+            validHosts > 0
+        }
+
+        public var isPartialCoverage: Bool {
+            validHosts > 0 && validHosts < totalHosts
+        }
+    }
+
+    public static func todayUsageSummary(in hosts: [DashboardHost], at date: Date) -> TodayUsageSummary {
+        let deduped = uniqueHosts(hosts)
+        var tokens = 0
+        var observedSessions = 0
+        var validHosts = 0
+        var currentHosts = 0
+        for host in deduped {
+            guard let usage = host.currentUsage(at: date) else { continue }
+            validHosts += 1
+            tokens += usage.todayTokens
+            observedSessions += usage.todaySessionCount
             if host.isConnected, host.error == nil, let received = host.receivedAt, date.timeIntervalSince(received) < 30 {
-                result.currentHosts += 1
+                currentHosts += 1
             }
         }
+        return TodayUsageSummary(
+            tokens: tokens,
+            observedSessions: observedSessions,
+            validHosts: validHosts,
+            currentHosts: currentHosts,
+            totalHosts: deduped.count
+        )
+    }
+
+    public static func usage(in hosts: [DashboardHost], at date: Date) -> (tokens: Int, sessions: Int, currentHosts: Int) {
+        let summary = todayUsageSummary(in: hosts, at: date)
+        return (summary.tokens, summary.observedSessions, summary.currentHosts)
     }
 }
 

@@ -73,7 +73,7 @@
             #expect(remote.map(\.id) == Array(items.dropLast()).map(\.id))
         }
 
-        @Test("The tab toolbar has creation and resource actions, and closes the selected tab", arguments: [true, false])
+        @Test("The tab toolbar exposes notes/resource actions in main workbench and tab lifecycle actions when enabled", arguments: [true, false])
         func toolbarActions(connected: Bool) async throws {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
@@ -91,6 +91,7 @@
                 showNotes: { notes.append($0) },
                 archivedAgentsCount: 10,
                 showArchivedAgents: { archivedOpens += 1 },
+                showsTabLifecycleActions: true,
                 select: { selected.append($0) }, fit: { }, close: { closes += 1 }
             )
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: 0, width: 800, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
@@ -123,6 +124,32 @@
             let close = try await element("workbench-close-tab", in: window)
             try press(close)
             #expect(closes == (connected ? 1 : 0))
+        }
+
+        @Test("Main workbench toolbar omits duplicate tab create and close buttons while keeping New Note and resource menus")
+        func mainWorkbenchToolbarDeduplicatesTabLifecycleControls() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let view = WorkbenchTabToolbar(
+                files: [], browsers: [],
+                creationItems: NewTabMenuItem.creationItems(onNewAgent: { }, onNewTerminal: { }),
+                fork: .init(sources: [], unavailableReason: nil, open: { }),
+                isConnected: true, showsTerminal: true,
+                showNotes: { _ in },
+                showArchivedAgents: { },
+                select: { _ in }, fit: { }, close: { }
+            )
+            let window = NSWindow(contentRect: CGRect(x: -10_000, y: 0, width: 800, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: view)
+            window.orderBack(nil)
+            window.contentView?.layoutSubtreeIfNeeded()
+            defer { window.close() }
+            for id in ["agent-notes-open", "agent-notes-new", "archived-agents-open", "workbench-open-files", "workbench-open-browser", "workbench-open-simulator"] {
+                _ = try await element(id, in: window)
+            }
+            #expect(find("workbench-new-tab", in: window.contentView) == nil)
+            #expect(find("workbench-close-tab", in: window.contentView) == nil)
         }
 
         @Test(

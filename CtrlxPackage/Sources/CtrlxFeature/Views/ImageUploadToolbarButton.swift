@@ -67,9 +67,9 @@
                     }
                 }
                 .terminalInputControlStyle()
-                .contentShape(Capsule())
+                .terminalInputHitTarget()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.ctrlxPill)
             .disabled(!canStartInput)
             .opacity(canStartInput ? 1 : 0.4)
             .accessibilityLabel("Attachments")
@@ -78,6 +78,7 @@
                 PhotoLibraryPicker(limit: Self.maximumImages) { photos in
                     selectedPhotos = photos
                 }
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
             .fileImporter(
                 isPresented: $isFileImporterPresented,
@@ -106,6 +107,7 @@
                     onSend: sendDraft
                 )
                 .interactiveDismissDisabled(operationID != nil)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
             .onChange(of: clipboardPaste?.id) { _, _ in
                 guard let request = clipboardPaste else { return }

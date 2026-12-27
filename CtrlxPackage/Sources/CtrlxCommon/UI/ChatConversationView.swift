@@ -554,37 +554,11 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 }
             }
         }
+        #if os(iOS)
         .sheet(isPresented: $showsModels) {
-            if let state = snapshot, let instance = state.instance {
-                let hostID = state.hostID
-                let creationID = state.creationID
-                let switchHostID = adapter.modelSwitchHostID
-                let switches = modelSwitches
-                let requestModels = adapter.models
-                ChatModelPicker(instance: instance, modelSwitchHostID: switchHostID) { request in
-                    if request.selection != nil, let switches {
-                        let target = AgentModelSwitches.Target(hostID: switchHostID, instance: instance)
-                        guard switches.begin(target) else {
-                            throw AgentWorkflowError("A model change is already in progress for this Agent.")
-                        }
-                        defer { switches.end(target) }
-                        let models = try await requestModels(request, instance, hostID, creationID)
-                        if snapshot?.instance?.matchesBinding(instance) == true {
-                            modelScope = modelBinding
-                            modelSnapshot = models
-                        }
-                        return models
-                    }
-                    let models = try await requestModels(request, instance, hostID, creationID)
-                    guard snapshot?.instance?.matchesBinding(instance) == true else {
-                        throw AgentWorkflowError("The Agent changed. Reopen the model picker.")
-                    }
-                    modelScope = modelBinding
-                    modelSnapshot = models
-                    return models
-                }
-            }
+            modelPickerContent
         }
+        #endif
         .confirmationDialog("Interrupt the current Agent turn?", isPresented: $confirmsInterrupt) {
             Button("Interrupt", role: .destructive) { mutate(.interrupt) }
         } message: { Text("Your chat draft is kept. The Agent remains in its current terminal session.") }
@@ -795,20 +769,34 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 ScrollView(.horizontal) {
                     HStack {
                         ForEach(draft.attachments) { attachment in
-                            HStack(spacing: 6) {
-                                Label(attachment.name, symbol: .paperclip).lineLimit(1)
+                            HStack(spacing: 4) {
+                                Label(attachment.name, symbol: .paperclip)
+                                    .lineLimit(1)
+                                    .padding(.leading, 10)
+                                    .padding(.vertical, 6)
                                 Button {
                                     drafts.setAttachments(draft.attachments.filter { $0.id != attachment.id }, host: adapter.draftScopeHost, conversation: scope)
-                                } label: { Symbols.xmark.image.frame(width: 28, height: 28) }
-                                    .accessibilityLabel("Remove \(attachment.name)")
-                                    .disabled(draft.attempt != nil)
+                                } label: {
+                                    Symbols.xmark.image
+                                    #if os(iOS)
+                                        .frame(width: 44, height: 44)
+                                    #else
+                                        .frame(width: 28, height: 28)
+                                    #endif
+                                        .contentShape(.rect)
+                                }
+                                .buttonStyle(.ctrlxPressable)
+                                .accessibilityLabel("Remove \(attachment.name)")
+                                .disabled(draft.attempt != nil)
                             }
-                            .font(.caption).padding(8).background(.quaternary, in: .rect(cornerRadius: 8))
+                            .font(.caption)
+                            .padding(.trailing, 2)
+                            .background(.quaternary, in: .rect(cornerRadius: CtrlxCornerRadius.xs))
                             .accessibilityIdentifier("agent-chat-attachment")
                         }
                     }
                 }
-                .frame(height: 44).scrollIndicators(.hidden)
+                .frame(minHeight: 44).scrollIndicators(.hidden)
             }
             if let attempt = unconfirmedAttempt {
                 HStack {
@@ -968,7 +956,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 Button { confirmsInterrupt = true } label: {
                     Symbols.stopFill.image.frame(width: OrbieSendButton.minimumHitSize, height: OrbieSendButton.minimumHitSize).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.ctrlxPressable)
                 .foregroundStyle(OrbieChatStyle.accent)
                 .disabled(!canOperate).accessibilityLabel("Interrupt Agent")
             } else {
@@ -979,9 +967,8 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         .padding(.leading, 12)
         .background {
             // The border is more compact than the 44-point button hit targets.
-            RoundedRectangle(cornerRadius: 16)
-                .fill(.background)
-                .strokeBorder(.primary.opacity(0.12))
+            Color.clear
+                .orbieComposerSurface(cornerRadius: 16)
                 .padding(.vertical, 7)
         }
     }
@@ -989,6 +976,39 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     private var modelSwitchReadinessAllowed: Bool {
         guard let readiness = snapshot?.instance?.readiness else { return false }
         return readiness == .ready || (readiness == .busy && snapshot?.supportsWorkingModelSwitch == true)
+    }
+
+    @ViewBuilder
+    private var modelPickerContent: some View {
+        if let state = snapshot, let instance = state.instance {
+            let hostID = state.hostID
+            let creationID = state.creationID
+            let switchHostID = adapter.modelSwitchHostID
+            let switches = modelSwitches
+            let requestModels = adapter.models
+            ChatModelPicker(instance: instance, modelSwitchHostID: switchHostID) { request in
+                if request.selection != nil, let switches {
+                    let target = AgentModelSwitches.Target(hostID: switchHostID, instance: instance)
+                    guard switches.begin(target) else {
+                        throw AgentWorkflowError("A model change is already in progress for this Agent.")
+                    }
+                    defer { switches.end(target) }
+                    let models = try await requestModels(request, instance, hostID, creationID)
+                    if snapshot?.instance?.matchesBinding(instance) == true {
+                        modelScope = modelBinding
+                        modelSnapshot = models
+                    }
+                    return models
+                }
+                let models = try await requestModels(request, instance, hostID, creationID)
+                guard snapshot?.instance?.matchesBinding(instance) == true else {
+                    throw AgentWorkflowError("The Agent changed. Reopen the model picker.")
+                }
+                modelScope = modelBinding
+                modelSnapshot = models
+                return models
+            }
+        }
     }
 
     private var modelButton: some View {
@@ -1003,6 +1023,12 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         .accessibilityLabel("Model and reasoning: \(modelTitle)")
         .accessibilityIdentifier("agent-chat-model")
         .disabled(!canOperate || isSwitchingModel || !adapter.supportsModels() || !modelSwitchReadinessAllowed)
+        #if os(macOS)
+            .popover(isPresented: $showsModels, arrowEdge: .top) {
+                modelPickerContent
+                    .frame(minWidth: 320, idealWidth: 360, minHeight: 280, maxHeight: 460)
+            }
+        #endif
     }
 
     private var navigationSize: CGFloat {
@@ -1023,7 +1049,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 }
             }.frame(width: navigationSize, height: 44)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.ctrlxPressable)
         .disabled(!isConnected || working)
         .accessibilityIdentifier("agent-chat-refresh")
         .accessibilityLabel(working ? "Agent operation in progress" : "Refresh chat")
@@ -1062,7 +1088,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         } label: {
             symbol.image.frame(width: navigationSize, height: 44).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.ctrlxPressable)
         .disabled(navigationState == nil)
         .accessibilityLabel(label)
         .accessibilityIdentifier(id)

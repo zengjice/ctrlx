@@ -9,11 +9,21 @@
         private var motion = TerminalScrollDeceleration()
         private nonisolated(unsafe) var displayLink: CADisplayLink?
         private let emit: @MainActor (Double) -> Bool
+        private let isSceneActiveProvider: @MainActor () -> Bool
+        private let onAbnormalStop: (@MainActor () -> Void)?
 
-        var isActive: Bool { motion.isActive }
+        var isActive: Bool {
+            motion.isActive
+        }
 
-        init(emit: @escaping @MainActor (Double) -> Bool) {
+        init(
+            emit: @escaping @MainActor (Double) -> Bool,
+            isSceneActive: @escaping @MainActor () -> Bool = { true },
+            onAbnormalStop: (@MainActor () -> Void)? = nil
+        ) {
             self.emit = emit
+            self.isSceneActiveProvider = isSceneActive
+            self.onAbnormalStop = onAbnormalStop
         }
 
         deinit {
@@ -38,21 +48,42 @@
             displayLink = nil
         }
 
-        private func tick(_: CADisplayLink) {
-            guard UIApplication.shared.applicationState == .active else {
+        func tick(
+            at timestamp: CFTimeInterval = CACurrentMediaTime(),
+            applicationState: UIApplication.State = UIApplication.shared.applicationState,
+            isSceneActive: Bool? = nil
+        ) {
+            let sceneActive = isSceneActive ?? isSceneActiveProvider()
+            guard applicationState == .active, sceneActive else {
                 cancel()
+                onAbnormalStop?()
                 return
             }
-            let delta = motion.advance(to: CACurrentMediaTime())
-            if (delta != 0 && !emit(delta)) || !motion.isActive { cancel() }
+            let delta = motion.advance(to: timestamp)
+            if delta != 0, !emit(delta) {
+                cancel()
+                onAbnormalStop?()
+                return
+            }
+            if !motion.isActive {
+                cancel()
+            }
+        }
+
+        private func tick(_: CADisplayLink) {
+            tick()
         }
 
         /// CADisplayLink retains its target. A weak hop prevents a detached
         /// terminal being kept alive by the run loop until the next tick.
         @MainActor
-        private final class DisplayLinkTarget: NSObject {
+        final private class DisplayLinkTarget: NSObject {
             weak var owner: TerminalMouseScrollAnimator?
-            @objc func tick(_ link: CADisplayLink) { owner?.tick(link) }
+
+            @objc
+            func tick(_ link: CADisplayLink) {
+                owner?.tick(link)
+            }
         }
     }
 
