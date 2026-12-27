@@ -939,10 +939,6 @@ private struct AgentWorkflowHostView: View {
             .sorted { $0.createdAt > $1.createdAt }
     }
 
-    private var attentionRunCount: Int {
-        activeRuns.count { $0.pendingApprovalID != nil || $0.awaitingStepCompletion == true || $0.stalledStep == true || $0.status == .paused }
-    }
-
     private static func activePriorityRank(_ run: AgentWorkflowRunSummary) -> Int {
         if run.pendingApprovalID != nil {
             return 0
@@ -1139,11 +1135,14 @@ private struct AgentWorkflowHostView: View {
                 .padding(.vertical, 8)
                 Divider()
             }
+            let active = activeRuns
+            let history = historyRuns
+            let attentionCount = active.count { $0.pendingApprovalID != nil || $0.awaitingStepCompletion == true || $0.stalledStep == true || $0.status == .paused }
             List {
                 if let configurations {
-                    if !activeRuns.isEmpty {
-                        Section(attentionRunCount > 0 ? "Needs attention & active · \(activeRuns.count)" : "Active · \(activeRuns.count)") {
-                            ForEach(activeRuns) { run in
+                    if !active.isEmpty {
+                        Section(attentionCount > 0 ? "Needs attention & active · \(active.count)" : "Active · \(active.count)") {
+                            ForEach(active) { run in
                                 runRow(run, hostID: configurations.hostID, allowRerun: false)
                             }
                         }
@@ -1250,22 +1249,22 @@ private struct AgentWorkflowHostView: View {
                     Section {
                         if runs == nil, loading {
                             ProgressView("Loading runs…")
-                        } else if historyRuns.isEmpty {
-                            if activeRuns.isEmpty {
+                        } else if history.isEmpty {
+                            if active.isEmpty {
                                 Text("No runs yet").foregroundStyle(.secondary)
                             } else {
                                 Text("No completed runs yet").foregroundStyle(.secondary)
                             }
                         } else if showingHistory {
-                            ForEach(historyRuns) { run in
+                            ForEach(history) { run in
                                 runRow(run, hostID: configurations.hostID, allowRerun: true)
                             }
                         }
                     } header: {
                         HStack {
-                            Text(historyRuns.isEmpty ? "History" : "History · \(historyRuns.count)")
+                            Text(history.isEmpty ? "History" : "History · \(history.count)")
                             Spacer()
-                            if !historyRuns.isEmpty {
+                            if !history.isEmpty {
                                 Button(showingHistory ? "Hide" : "Show") { showingHistory.toggle() }
                                     .font(.caption)
                                     .buttonStyle(.borderless)
@@ -1459,13 +1458,25 @@ private struct AgentWorkflowHostView: View {
         loading = true
         defer { loading = false }
         do {
-            let saved = try await endpoint.configurations(hostID: configurations?.hostID)
-            try Task.checkCancellation()
-            configurations = saved
-            error = nil
-            let history = try await endpoint.runs(hostID: saved.hostID)
-            try Task.checkCancellation()
-            runs = history
+            if let knownHostID = configurations?.hostID {
+                async let savedTask = endpoint.configurations(hostID: knownHostID)
+                async let historyTask = endpoint.runs(hostID: knownHostID)
+                let saved = try await savedTask
+                try Task.checkCancellation()
+                configurations = saved
+                error = nil
+                let history = try await historyTask
+                try Task.checkCancellation()
+                runs = history
+            } else {
+                let saved = try await endpoint.configurations(hostID: nil)
+                try Task.checkCancellation()
+                configurations = saved
+                error = nil
+                let history = try await endpoint.runs(hostID: saved.hostID)
+                try Task.checkCancellation()
+                runs = history
+            }
         } catch {
             guard !Task.isCancelled else { return }
             self.error = error.localizedDescription

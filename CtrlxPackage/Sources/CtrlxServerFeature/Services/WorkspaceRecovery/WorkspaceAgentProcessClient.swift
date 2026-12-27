@@ -25,39 +25,63 @@ extension WorkspaceAgentProcessClient: DependencyKey {
             invocation: { try await reader.invocation(processID: $0, runtimeID: $1) },
             version: { await reader.version($0) },
             modelContext: { try await reader.modelContext(processID: $0, runtimeID: $1, directory: $2, discoveryCommand: $3) },
-            environment: { await reader.environment(processID: $0, runtimeID: $1) },
-            arguments: { await reader.arguments(processID: $0, runtimeID: $1) }
+            environment: { reader.environment(processID: $0, runtimeID: $1) },
+            arguments: { reader.arguments(processID: $0, runtimeID: $1) }
         )
     }()
 }
 
 private actor WorkspaceAgentProcessReader {
+    private struct VersionProbeKey: Hashable, Sendable {
+        let executable: String
+        let file: WorkspaceAgentExecutableFile?
+    }
+
+    private struct InFlightVersion {
+        let id: UUID
+        let task: Task<String?, Never>
+    }
+
     @Dependency(ProcessRunner.self) private var processes
     private var versions: [String: (file: WorkspaceAgentExecutableFile?, value: String)] = [:]
+    private var inFlightVersions: [VersionProbeKey: InFlightVersion] = [:]
 
     func version(_ executable: String) async -> String? {
         let file = WorkspaceAgentExecutableFile(executable)
         if let known = versions[executable], known.file == file {
             return known.value
         }
-        do {
-            let result = try await processes.run(executable: executable, arguments: ["--version"], environment: nil, timeout: 5)
-            let text = result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
-            let lines = text.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            let traexInstallation = lines.count == 2 && lines[0].hasPrefix("traecli ") && lines[1].hasPrefix("installation: ")
-            let value = result.isSuccess && !text.isEmpty && text.count <= 100 && (lines.count == 1 || traexInstallation) ? lines[0] : nil
-            if let value, WorkspaceAgentExecutableFile(executable) == file {
-                versions[executable] = (file, value)
-            } else {
-                versions[executable] = nil
-            }
-            return value
-        } catch {
-            return nil
+        let key = VersionProbeKey(executable: executable, file: file)
+        if let existing = inFlightVersions[key] {
+            return await existing.task.value
         }
+        let probeID = UUID()
+        let runner = processes
+        let task = Task<String?, Never> {
+            do {
+                let result = try await runner.run(executable: executable, arguments: ["--version"], environment: nil, timeout: 5)
+                let text = result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lines = text.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                let traexInstallation = lines.count == 2 && lines[0].hasPrefix("traecli ") && lines[1].hasPrefix("installation: ")
+                return result.isSuccess && !text.isEmpty && text.count <= 100 && (lines.count == 1 || traexInstallation) ? lines[0] : nil
+            } catch {
+                return nil
+            }
+        }
+        inFlightVersions[key] = InFlightVersion(id: probeID, task: task)
+        let value = await task.value
+        if inFlightVersions[key]?.id == probeID {
+            inFlightVersions.removeValue(forKey: key)
+        }
+        if let value, WorkspaceAgentExecutableFile(executable) == file {
+            versions[executable] = (file, value)
+        } else if versions[executable]?.file == file {
+            versions[executable] = nil
+        }
+        return value
     }
 
-    func invocation(processID: String, runtimeID: String) async throws -> AgentResumeInvocation {
+    nonisolated func invocation(processID: String, runtimeID: String) async throws -> AgentResumeInvocation {
         let startup = try readStartup(processID: processID, runtimeID: runtimeID)
         if URL(fileURLWithPath: startup.executable).lastPathComponent == "opencode", startup.parsed.environment["OPENCODE_CONFIG_CONTENT"]?.isEmpty == false {
             throw WorkspaceRecoveryError("OpenCode inline configuration cannot be recorded safely. Use a configuration file before Fork or Resume.")
@@ -78,7 +102,7 @@ private actor WorkspaceAgentProcessReader {
         return invocation(startup, version: cliVersion, processVersion: processVersion)
     }
 
-    func modelContext(processID: String, runtimeID: String, directory: String, discoveryCommand: String?) async throws -> AgentModelContext {
+    nonisolated func modelContext(processID: String, runtimeID: String, directory: String, discoveryCommand: String?) async throws -> AgentModelContext {
         let startup = try readStartup(processID: processID, runtimeID: runtimeID)
         let executable = try discoveryExecutable(startup, directory: directory, command: discoveryCommand)
         let cliVersion = await version(executable)
@@ -87,14 +111,14 @@ private actor WorkspaceAgentProcessReader {
         return AgentModelContext(invocation: invocation(startup, version: nil), environment: startup.parsed.environment, directory: directory, discoveryExecutable: executable, discoveryVersion: cliVersion)
     }
 
-    func environment(processID: String, runtimeID: String) -> [String: String]? {
+    nonisolated func environment(processID: String, runtimeID: String) -> [String: String]? {
         guard let startup = try? readStartup(processID: processID, runtimeID: runtimeID) else {
             return nil
         }
         return startup.parsed.environment
     }
 
-    func arguments(processID: String, runtimeID: String) -> [String]? {
+    nonisolated func arguments(processID: String, runtimeID: String) -> [String]? {
         guard let startup = try? readStartup(processID: processID, runtimeID: runtimeID) else {
             return nil
         }
@@ -106,7 +130,7 @@ private actor WorkspaceAgentProcessReader {
         var parsed: WorkspaceAgentProcessArguments.Parsed
     }
 
-    private func invocation(_ startup: Startup, version: String?, processVersion: String? = nil) -> AgentResumeInvocation {
+    nonisolated private func invocation(_ startup: Startup, version: String?, processVersion: String? = nil) -> AgentResumeInvocation {
         AgentResumeInvocation(
             executable: startup.executable,
             arguments: Array(startup.parsed.arguments.dropFirst()),
@@ -118,13 +142,13 @@ private actor WorkspaceAgentProcessReader {
         )
     }
 
-    private func verifyProcess(_ processID: String, _ runtimeID: String) throws {
+    nonisolated private func verifyProcess(_ processID: String, _ runtimeID: String) throws {
         guard AgentSessionIdentityClient.processRuntimeID(processID) == runtimeID else {
             throw WorkspaceRecoveryError("The Agent process changed while its startup configuration was being recorded.")
         }
     }
 
-    private func readStartup(processID: String, runtimeID: String) throws -> Startup {
+    nonisolated private func readStartup(processID: String, runtimeID: String) throws -> Startup {
         try verifyProcess(processID, runtimeID)
         guard let pid = Int32(processID) else { throw WorkspaceRecoveryError("Invalid Agent process identity.") }
         var path = [UInt8](repeating: 0, count: 4_096)
@@ -183,7 +207,7 @@ private actor WorkspaceAgentProcessReader {
         }
     }
 
-    private func discoveryExecutable(_ startup: Startup, directory: String, command: String?) throws -> String {
+    nonisolated private func discoveryExecutable(_ startup: Startup, directory: String, command: String?) throws -> String {
         if AgentResumeExecutableClient.isExecutableFile(atPath: startup.executable) {
             return startup.executable
         }
@@ -205,7 +229,7 @@ private actor WorkspaceAgentProcessReader {
 }
 
 /// A pathname can name a new binary while the old executable vnode is still mapped.
-private struct WorkspaceAgentExecutableFile: Equatable {
+private struct WorkspaceAgentExecutableFile: Hashable, Sendable {
     let device: UInt32
     let inode: UInt64
     let size: Int64

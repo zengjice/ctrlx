@@ -575,6 +575,117 @@ struct RelayPeerTransportTests {
         }
     }
 
+    @Test
+    func workflowAttachmentUploadDoesNotBlockInteractiveCommandsOrKeyboardInput() async throws {
+        let sender = RelayPeerTransport()
+        defer { Task { await sender.reset() } }
+        var wire: [RelayTransportFrame] = []
+        let encode: @MainActor @Sendable (Data) async throws -> EncryptedPayload = {
+            EncryptedPayload(ciphertext: $0 + Data(count: 28), senderKeyId: "key")
+        }
+        let send: @MainActor @Sendable (Data) async -> Bool = { data in
+            guard let frame = try? RelayTransportFrame(decoding: data) else { return false }
+            wire.append(frame)
+            return true
+        }
+
+        let hostID = UUID()
+        let uploadID = UUID()
+        let runID = UUID()
+        var lcg: UInt64 = 0x9E37_79B9_7F4A_7C15
+        let chunkData = Data((0..<AgentWorkflowWire.attachmentChunkBytes).map { _ in
+            lcg = lcg &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return UInt8(truncatingIfNeeded: lcg >> 56)
+        })
+
+        // Start a multi-frame workflow attachment upload so the legacy 4x16 KiB window fills up.
+        let uploadFirst = await sender.enqueue(
+            .command(.init(
+                paneId: "",
+                command: .manageAgentWorkflows(.init(.uploadAttachment(.append(id: uploadID, offset: 0, data: chunkData)), expectedHostID: hostID))
+            )),
+            encode: encode,
+            send: send
+        )
+        let uploadSecond = await sender.enqueue(
+            .command(.init(
+                paneId: "",
+                command: .manageAgentWorkflows(.init(.uploadAttachment(.append(id: uploadID, offset: chunkData.count, data: chunkData)), expectedHostID: hostID))
+            )),
+            encode: encode,
+            send: send
+        )
+        try await wait { wire.count == 4 }
+        let uploadFirstMessageID = wire[0].id
+        #expect(wire[0].total > 4 * 16_384)
+
+        // Enqueue interactive `.pause` and keyboard input on `"commands"` while the upload is still in flight.
+        let pause = await sender.enqueue(
+            .command(.init(
+                paneId: "",
+                command: .manageAgentWorkflows(.init(.pause(runID, expectedRevision: 1), expectedHostID: hostID))
+            )),
+            encode: encode,
+            send: send
+        )
+        let keystroke = await sender.enqueue(
+            .command(.init(paneId: "%1", command: .sendKeystroke([.text("ls\n")]))),
+            encode: encode,
+            send: send
+        )
+
+        // The very next ACK must admit `.pause` (priority 0 on `"commands"`), NOT wait for uploadFirst to finish.
+        _ = try await sender.receive(wire[0].acknowledgement.encode())
+        try await wait { wire.count == 5 }
+        let pauseFrame = wire[4]
+        try #require(pauseFrame.id != uploadFirstMessageID)
+        try #require(pauseFrame.total < 2_048)
+
+        // ACK pauseFrame so `"commands"` advances to the keyboard input immediately while uploadFirst is still unfinished.
+        _ = try await sender.receive(pauseFrame.acknowledgement.encode())
+        try await wait { wire.count == 6 }
+        let keystrokeFrame = wire[5]
+        try #require(keystrokeFrame.id != uploadFirstMessageID)
+        try #require(keystrokeFrame.id != pauseFrame.id)
+        try #require(keystrokeFrame.total < 2_048)
+
+        _ = try await sender.receive(keystrokeFrame.acknowledgement.encode())
+        #expect(try await awaitBounded(pause, onTimeout: { await sender.reset() }))
+        #expect(try await awaitBounded(keystroke, onTimeout: { await sender.reset() }))
+
+        // Drain the rest of both upload chunks and verify they still finish cleanly in order.
+        var cursor = 1
+        while await sender.pendingBytes > 0 {
+            if cursor == 4 || cursor == 5 {
+                cursor += 1
+                continue
+            }
+            try await wait { wire.count > cursor }
+            _ = try await sender.receive(wire[cursor].acknowledgement.encode())
+            cursor += 1
+        }
+        #expect(try await awaitBounded(uploadFirst, onTimeout: { await sender.reset() }))
+        #expect(try await awaitBounded(uploadSecond, onTimeout: { await sender.reset() }))
+    }
+
+    private func awaitBounded(
+        _ task: Task<Bool, Never>,
+        timeout: Duration = .seconds(3),
+        onTimeout: @escaping @Sendable () async -> Void
+    ) async throws -> Bool {
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            group.addTask { await task.value }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                await onTimeout()
+                throw CancellationError()
+            }
+            let result = try await group.next()!
+            group.cancelAll()
+            return result
+        }
+    }
+
     private func wait(_ condition: () async -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(3)
         while !(await condition()), ContinuousClock.now < deadline {

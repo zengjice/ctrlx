@@ -34,31 +34,57 @@ extension AppCoordinator {
         }
 
         var observations: [AgentWorkflowObservation] = []
-        var instances: [AgentWorkflowInstance] = []
+        var candidates: [(instance: AgentWorkflowInstance, provider: any AgentWorkflowProviding)] = []
         var observedByPane: [String: AgentStartupComposerSettleTracker.ProcessIdentity] = [:]
-        for paneID in detected.keys.sorted() {
-            try Task.checkCancellation()
-            guard let candidate = detected[paneID] else { continue }
+        var catalogChanged = false
+
+        let eligiblePaneIDs = detected.keys.sorted().filter { paneID in
             guard
+                let candidate = detected[paneID],
+                registry.core(candidate.pluginID) is any AgentWorkflowProviding,
+                candidate.processIDs.count == 1,
+                windowManager.paneStates[paneID] != nil else { return false }
+            return true
+        }
+
+        let preferredSessions: [String: String] = Dictionary(uniqueKeysWithValues: eligiblePaneIDs.compactMap { paneID in
+            windowManager.paneStates[paneID].map { (paneID, $0.sessionName) }
+        })
+        let batchedPanes: [String: (info: PaneInfo, identity: WorkspacePaneIdentity)]
+        do {
+            batchedPanes = try await tmuxService.captureWorkspacePanes(
+                targets: Set(eligiblePaneIDs),
+                preferredSessionNames: preferredSessions
+            )
+        } catch let error as TmuxError where error.indicatesMissingOrChangedPane {
+            throw AgentWorkflowCatalogChanged(observedByPane: observedByPane)
+        } catch is AgentWorkflowInspectionUnavailable {
+            throw AgentWorkflowCatalogChanged(observedByPane: observedByPane)
+        }
+
+        for paneID in eligiblePaneIDs {
+            try Task.checkCancellation()
+            guard
+                let candidate = detected[paneID],
                 let provider = registry.core(candidate.pluginID) as? any AgentWorkflowProviding,
                 candidate.processIDs.count == 1,
                 let pane = windowManager.paneStates[paneID] else { continue }
-            let captured: (binding: AgentProcessBinding, info: PaneInfo)
-            do {
-                captured = try await captureWorkflowAgentBinding(paneID: paneID, detected: candidate)
-            } catch let error as TmuxError where error.indicatesMissingOrChangedPane {
+            guard
+                let capturedPane = batchedPanes[paneID],
+                let pidString = candidate.processIDs.first,
+                let runtime = identities.runtimeID(pidString),
+                let binding = AgentProcessBinding(
+                    paneID: paneID,
+                    workspacePane: capturedPane.identity,
+                    detected: candidate,
+                    runtimeID: identities.runtimeID
+                ),
+                binding.runtimeID == runtime else {
                 // Never omit an active Agent from a successful scan on blank/malformed
-                // display-message output or mid-scan pane closure; preserve the prior catalog.
-                throw AgentWorkflowCatalogChanged(observedByPane: observedByPane)
-            } catch is AgentWorkflowInspectionUnavailable {
-                throw AgentWorkflowCatalogChanged(observedByPane: observedByPane)
-            } catch {
-                if !observedByPane.isEmpty, !(error is CancellationError) {
-                    throw AgentWorkflowCatalogInspectionError(underlying: error, observedByPane: observedByPane)
-                }
-                throw error
+                // output or mid-scan pane closure; preserve the prior catalog.
+                catalogChanged = true
+                continue
             }
-            let binding = captured.binding
             guard let pid = Int32(binding.processID) else { continue }
             let known = previous.first { binding.matches($0) }
             let native = await identities.currentIdentity(in: pane, detected: candidate)
@@ -85,54 +111,84 @@ extension AppCoordinator {
                 processID: pid, processRuntimeID: binding.runtimeID, workspacePane: binding.workspacePane,
                 paneID: paneID, conversationID: conversation,
                 displayName: "\(pane.sessionName) · \(pane.windowName)",
-                workingDirectory: captured.info.currentPath,
+                workingDirectory: capturedPane.info.currentPath,
                 capabilities: provider.workflowCapabilities, readiness: .unavailable
             )
-            // This binding and conversation were already verified above.
-            do {
-                let inspected = try await inspectWorkflowCapabilities(instance, provider: provider)
-                instances.append(inspected)
-                if inspected.capabilityIssue == nil {
-                    observedByPane[inspected.paneID] = .init(
-                        processID: inspected.processID,
-                        processRuntimeID: inspected.processRuntimeID
-                    )
-                }
-            } catch is AgentWorkflowNonInteractiveHelperProcess {
-                continue
-            } catch {
-                if !observedByPane.isEmpty, !(error is CancellationError) {
-                    throw AgentWorkflowCatalogInspectionError(underlying: error, observedByPane: observedByPane)
-                }
-                throw error
-            }
+            candidates.append((instance, provider))
         }
-        var catalogChanged = false
-        var unexpectedError: (any Error)?
-        for offset in stride(from: 0, to: instances.count, by: 4) {
+
+        // Inspect process capabilities concurrently off the MainActor hot loop while
+        // preserving deterministic order and partial `observedByPane` on failure.
+        var instances: [AgentWorkflowInstance] = []
+        instances.reserveCapacity(candidates.count)
+        let capabilityBatchSize = 8
+        for offset in stride(from: 0, to: candidates.count, by: capabilityBatchSize) {
             try Task.checkCancellation()
-            let outcomes = await withTaskGroup(
-                of: Result<(instance: AgentWorkflowInstance, isStartupSplashSkeleton: Bool), any Error>.self
-            ) { group in
-                for instance in instances.dropFirst(offset).prefix(4) {
+            let slice = Array(candidates[offset..<min(offset + capabilityBatchSize, candidates.count)])
+            let batchResults = await withTaskGroup(of: (Int, Result<AgentWorkflowInstance, any Error>).self) { group in
+                for (localIndex, entry) in slice.enumerated() {
                     group.addTask {
                         do {
-                            return try await .success(self.inspectWorkflowReadinessDetailed(instance))
+                            return try await (localIndex, .success(self.inspectWorkflowCapabilities(entry.instance, provider: entry.provider)))
                         } catch {
-                            return .failure(error)
+                            return (localIndex, .failure(error))
                         }
                     }
                 }
-                var batch: [Result<(instance: AgentWorkflowInstance, isStartupSplashSkeleton: Bool), any Error>] = []
-                for await outcome in group {
-                    batch.append(outcome)
+                var ordered: [(Int, Result<AgentWorkflowInstance, any Error>)] = []
+                ordered.reserveCapacity(slice.count)
+                for await item in group {
+                    ordered.append(item)
                 }
-                return batch
+                return ordered.sorted { $0.0 < $1.0 }
             }
-            for outcome in outcomes {
+            var capabilityError: (any Error)?
+            for (_, outcome) in batchResults {
                 switch outcome {
-                case let .success(result):
-                    let live = result.instance
+                case let .success(inspected):
+                    instances.append(inspected)
+                    if inspected.capabilityIssue == nil {
+                        observedByPane[inspected.paneID] = .init(
+                            processID: inspected.processID,
+                            processRuntimeID: inspected.processRuntimeID
+                        )
+                    }
+                case let .failure(error):
+                    if error is CancellationError {
+                        throw error
+                    }
+                    if error is AgentWorkflowNonInteractiveHelperProcess {
+                        continue
+                    }
+                    if capabilityError == nil {
+                        capabilityError = error
+                    }
+                }
+            }
+            if let capabilityError {
+                try Task.checkCancellation()
+                if !observedByPane.isEmpty {
+                    throw AgentWorkflowCatalogInspectionError(underlying: capabilityError, observedByPane: observedByPane)
+                }
+                throw capabilityError
+            }
+        }
+
+        if catalogChanged {
+            throw AgentWorkflowCatalogChanged(observedByPane: observedByPane)
+        }
+
+        // Stage C: pre-check MainActor/Store readiness, then capture all idle panes in
+        // guarded tmux batches and parse SwiftTerm screens off `@MainActor`.
+        var unexpectedError: (any Error)?
+        var pendingCapture: [(instance: AgentWorkflowInstance, composer: AgentWorkflowComposer)] = []
+        pendingCapture.reserveCapacity(instances.count)
+
+        for instance in instances {
+            try Task.checkCancellation()
+            do {
+                switch try await prepareWorkflowReadinessInspection(instance) {
+                case let .resolved(live, isSplash):
                     if live.capabilityIssue == nil {
                         observedByPane[live.paneID] = .init(processID: live.processID, processRuntimeID: live.processRuntimeID)
                     }
@@ -145,29 +201,103 @@ extension AppCoordinator {
                         continue
                     }
                     var observation = AgentWorkflowObservation(live)
-                    observation.isStartupSplashSkeleton = result.isStartupSplashSkeleton
+                    observation.isStartupSplashSkeleton = isSplash
                     observations.append(observation)
-                case let .failure(error):
-                    if error is CancellationError {
-                        throw error
-                    }
-                    if error is AgentWorkflowInspectionUnavailable {
-                        catalogChanged = true
-                    } else if let tmuxError = error as? TmuxError, tmuxError.indicatesMissingOrChangedPane {
-                        catalogChanged = true
-                    } else if unexpectedError == nil {
-                        unexpectedError = error
-                    }
+                case let .needsTerminalCapture(live, composer):
+                    pendingCapture.append((live, composer))
                 }
-            }
-            if let unexpectedError {
-                try Task.checkCancellation()
-                if !observedByPane.isEmpty {
-                    throw AgentWorkflowCatalogInspectionError(underlying: unexpectedError, observedByPane: observedByPane)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch is AgentWorkflowInspectionUnavailable {
+                catalogChanged = true
+            } catch let tmuxError as TmuxError where tmuxError.indicatesMissingOrChangedPane {
+                catalogChanged = true
+            } catch {
+                if unexpectedError == nil {
+                    unexpectedError = error
                 }
-                throw unexpectedError
             }
         }
+        if let unexpectedError {
+            try Task.checkCancellation()
+            if !observedByPane.isEmpty {
+                throw AgentWorkflowCatalogInspectionError(underlying: unexpectedError, observedByPane: observedByPane)
+            }
+            throw unexpectedError
+        }
+
+        if !pendingCapture.isEmpty {
+            try Task.checkCancellation()
+            let initialCaptures = await tmuxService.captureAgentTerminals(
+                pendingCapture.map { ($0.instance.paneID, $0.instance.workspacePane) }
+            )
+            let tmux = tmuxService
+            let settleBatchSize = 8
+            for offset in stride(from: 0, to: pendingCapture.count, by: settleBatchSize) {
+                try Task.checkCancellation()
+                let slice = Array(pendingCapture[offset..<min(offset + settleBatchSize, pendingCapture.count)])
+                let outcomes = await withTaskGroup(
+                    of: Result<(instance: AgentWorkflowInstance, isStartupSplashSkeleton: Bool), any Error>.self
+                ) { group in
+                    for entry in slice {
+                        let initialOutcome = initialCaptures[entry.instance.paneID]
+                        group.addTask {
+                            await Self.settleAndInspectWorkflowCaptureOffMainActor(
+                                instance: entry.instance,
+                                initialOutcome: initialOutcome,
+                                composer: entry.composer,
+                                tmux: tmux
+                            )
+                        }
+                    }
+                    var batch: [Result<(instance: AgentWorkflowInstance, isStartupSplashSkeleton: Bool), any Error>] = []
+                    batch.reserveCapacity(slice.count)
+                    for await outcome in group {
+                        batch.append(outcome)
+                    }
+                    return batch
+                }
+                for outcome in outcomes {
+                    switch outcome {
+                    case let .success(result):
+                        let live = result.instance
+                        if live.capabilityIssue == nil {
+                            observedByPane[live.paneID] = .init(processID: live.processID, processRuntimeID: live.processRuntimeID)
+                        }
+                        guard
+                            let pane = windowManager.paneStates[live.paneID],
+                            pane.workspaceIdentity?.isSamePane(as: live.workspacePane) != false,
+                            live.conversationID.isEmpty || pane.claudeSessionID == live.conversationID,
+                            identities.runtimeID(String(live.processID)) == live.processRuntimeID else {
+                            catalogChanged = true
+                            continue
+                        }
+                        var observation = AgentWorkflowObservation(live)
+                        observation.isStartupSplashSkeleton = result.isStartupSplashSkeleton
+                        observations.append(observation)
+                    case let .failure(error):
+                        if error is CancellationError {
+                            throw error
+                        }
+                        if error is AgentWorkflowInspectionUnavailable {
+                            catalogChanged = true
+                        } else if let tmuxError = error as? TmuxError, tmuxError.indicatesMissingOrChangedPane {
+                            catalogChanged = true
+                        } else if unexpectedError == nil {
+                            unexpectedError = error
+                        }
+                    }
+                }
+                if let unexpectedError {
+                    try Task.checkCancellation()
+                    if !observedByPane.isEmpty {
+                        throw AgentWorkflowCatalogInspectionError(underlying: unexpectedError, observedByPane: observedByPane)
+                    }
+                    throw unexpectedError
+                }
+            }
+        }
+
         let readyObservations = observations.filter { $0.readiness == .ready }
         if !readyObservations.isEmpty {
             let onlyPaneID = readyObservations.count == 1 ? readyObservations[0].paneID : nil
@@ -180,28 +310,43 @@ extension AppCoordinator {
                 try Task.checkCancellation()
                 throw AgentWorkflowCatalogChanged(observedByPane: observedByPane)
             }
+            let readyTargets = Set(readyObservations.map(\.paneID))
+            let readySessions: [String: String] = Dictionary(uniqueKeysWithValues: readyObservations.compactMap { obs in
+                windowManager.paneStates[obs.paneID].map { (obs.paneID, $0.sessionName) }
+            })
+            let verifiedPanes: [String: (info: PaneInfo, identity: WorkspacePaneIdentity)]
+            do {
+                verifiedPanes = try await tmuxService.captureWorkspacePanes(
+                    targets: readyTargets,
+                    preferredSessionNames: readySessions
+                )
+            } catch is AgentWorkflowInspectionUnavailable {
+                throw AgentWorkflowCatalogChanged(observedByPane: observedByPane)
+            } catch let error as TmuxError where error.indicatesMissingOrChangedPane {
+                throw AgentWorkflowCatalogChanged(observedByPane: observedByPane)
+            } catch {
+                if !observedByPane.isEmpty, !(error is CancellationError) {
+                    throw AgentWorkflowCatalogInspectionError(underlying: error, observedByPane: observedByPane)
+                }
+                throw error
+            }
             for ready in readyObservations {
                 let verified: Bool
                 if
                     let current = latestDetected[ready.paneID],
-                    identities.runtimeID(String(ready.processID)) == ready.processRuntimeID {
-                    do {
-                        let captured = try await captureWorkflowAgentBinding(paneID: ready.paneID, detected: current)
-                        verified = captured.binding.pluginID == ready.pluginID
-                            && captured.binding.processID == String(ready.processID)
-                            && captured.binding.runtimeID == ready.processRuntimeID
-                            && captured.binding.workspacePane.isSamePane(as: ready.workspacePane)
-                            && identities.runtimeID(String(ready.processID)) == ready.processRuntimeID
-                    } catch is AgentWorkflowInspectionUnavailable {
-                        verified = false
-                    } catch let error as TmuxError where error.indicatesMissingOrChangedPane {
-                        verified = false
-                    } catch {
-                        if !observedByPane.isEmpty, !(error is CancellationError) {
-                            throw AgentWorkflowCatalogInspectionError(underlying: error, observedByPane: observedByPane)
-                        }
-                        throw error
-                    }
+                    let capturedPane = verifiedPanes[ready.paneID],
+                    identities.runtimeID(String(ready.processID)) == ready.processRuntimeID,
+                    let binding = AgentProcessBinding(
+                        paneID: ready.paneID,
+                        workspacePane: capturedPane.identity,
+                        detected: current,
+                        runtimeID: identities.runtimeID
+                    ) {
+                    verified = binding.pluginID == ready.pluginID
+                        && binding.processID == String(ready.processID)
+                        && binding.runtimeID == ready.processRuntimeID
+                        && binding.workspacePane.isSamePane(as: ready.workspacePane)
+                        && identities.runtimeID(String(ready.processID)) == ready.processRuntimeID
                 } else {
                     verified = false
                 }

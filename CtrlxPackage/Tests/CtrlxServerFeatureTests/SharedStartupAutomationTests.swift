@@ -3360,6 +3360,36 @@ struct SharedStartupAutomationTests {
                     return ProcessResult(exitCode: 0, stdout: Data(ps.utf8), stderr: Data())
                 }
                 if arguments.joined(separator: " ").contains("capture-pane") {
+                    if arguments.contains(";") {
+                        // Batched multi-pane capture: fail batch on capture-pane-command-failed so per-pane
+                        // fallback runs cleanly (matching real tmux when %31 is missing), and synthesize
+                        // valid nonce-framed output for the remaining scenarios.
+                        if scenario == "capture-pane-command-failed", !otherPaneClosed.value, arguments.contains("%31") {
+                            return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("can't find pane: %31\n".utf8))
+                        }
+                        let joined = arguments.joined(separator: " ")
+                        let marker = "__ctrlx_cap_"
+                        if let start = joined.range(of: marker)?.lowerBound,
+                           let end = joined[start...].firstIndex(of: "\u{1f}") {
+                            let nonce = String(joined[start..<end])
+                            var otherPayload = splashOutput
+                            if arguments.contains("%31") {
+                                let calls = otherCaptureCalls.withValue { value -> Int in
+                                    value += 1
+                                    return value
+                                }
+                                if scenario == "capture-pane-settled-retry-rejected", !otherPaneClosed.value, calls == 1 {
+                                    otherPayload = loadingOutput
+                                } else if scenario == "before-recheck", !otherPaneClosed.value {
+                                    // Unrelated ready pane %31 closes right after its terminal capture completes,
+                                    // before scanWorkflowInstances runs its final ownership recheck.
+                                    otherPaneClosed.setValue(true)
+                                }
+                            }
+                            let out = "\(nonce)\u{1f}%30\u{1f}\(splashOutput)\(nonce)\u{1f}%31\u{1f}\(otherPayload)"
+                            return ProcessResult(exitCode: 0, stdout: Data(out.utf8), stderr: Data())
+                        }
+                    }
                     if arguments.contains("%31") {
                         let calls = otherCaptureCalls.withValue { value -> Int in
                             value += 1
@@ -3389,23 +3419,23 @@ struct SharedStartupAutomationTests {
                         let rows = otherPaneClosed.value ? [targetMetaRow] : [targetMetaRow, otherMetaRow]
                         return ProcessResult(exitCode: 0, stdout: Data((rows.joined(separator: "\n") + "\n").utf8), stderr: Data())
                     }
+                    let calls = otherDisplayMessageCalls.withValue { value -> Int in
+                        value += 1
+                        return value
+                    }
+                    if scenario == "display-message-command-failed", calls == 2 {
+                        otherPaneClosed.setValue(true)
+                        return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("can't find pane: %31\n".utf8))
+                    }
+                    if scenario == "display-message-invalid-pane", calls == 2 {
+                        otherPaneClosed.setValue(true)
+                        return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                    }
                     let rows = otherPaneClosed.value ? [targetRow] : [targetRow, otherRow]
                     return ProcessResult(exitCode: 0, stdout: Data((rows.joined(separator: "\n") + "\n").utf8), stderr: Data())
                 }
                 if arguments.contains("display-message") {
                     if arguments.contains("%31") {
-                        let calls = otherDisplayMessageCalls.withValue { value -> Int in
-                            value += 1
-                            return value
-                        }
-                        if scenario == "display-message-command-failed", calls == 2 {
-                            otherPaneClosed.setValue(true)
-                            return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("can't find pane: %31\n".utf8))
-                        }
-                        if scenario == "display-message-invalid-pane", calls == 2 {
-                            otherPaneClosed.setValue(true)
-                            return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
-                        }
                         return ProcessResult(exitCode: 0, stdout: Data((otherRow + "\n").utf8), stderr: Data())
                     }
                     return ProcessResult(exitCode: 0, stdout: Data((targetRow + "\n").utf8), stderr: Data())
@@ -3563,6 +3593,21 @@ struct SharedStartupAutomationTests {
                     return ProcessResult(exitCode: 0, stdout: Data(ps.utf8), stderr: Data())
                 }
                 if arguments.joined(separator: " ").contains("capture-pane") {
+                    if arguments.contains(";") {
+                        if arguments.contains("%32"), !otherFailedOnce.value {
+                            // Fail the batch without consuming the scan's fault so the same-scan
+                            // per-pane fallback for %32 also surfaces the unexpected tmux error.
+                            return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("unexpected tmux capture error\n".utf8))
+                        }
+                        let joined = arguments.joined(separator: " ")
+                        let marker = "__ctrlx_cap_"
+                        if let start = joined.range(of: marker)?.lowerBound,
+                           let end = joined[start...].firstIndex(of: "\u{1f}") {
+                            let nonce = String(joined[start..<end])
+                            let out = "\(nonce)\u{1f}%22\u{1f}\(splashOutput)\(nonce)\u{1f}%32\u{1f}\(splashOutput)"
+                            return ProcessResult(exitCode: 0, stdout: Data(out.utf8), stderr: Data())
+                        }
+                    }
                     if arguments.contains("%32"), !otherFailedOnce.value {
                         otherFailedOnce.setValue(true)
                         return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("unexpected tmux capture error\n".utf8))
@@ -3738,10 +3783,9 @@ struct SharedStartupAutomationTests {
                     return ProcessResult(exitCode: 0, stdout: Data(splashOutput.utf8), stderr: Data())
                 }
                 if arguments.contains("list-panes") {
-                    let output = arguments.contains(where: { $0.contains("pane_pid") }) ? metaRow : paneRow
-                    return ProcessResult(exitCode: 0, stdout: Data((output + "\n").utf8), stderr: Data())
-                }
-                if arguments.contains("display-message") {
+                    if arguments.contains(where: { $0.contains("pane_pid") }) {
+                        return ProcessResult(exitCode: 0, stdout: Data((metaRow + "\n").utf8), stderr: Data())
+                    }
                     let shouldCorrupt = corruptRemaining.withValue { count -> Bool in
                         guard count > 0 else { return false }
                         count -= 1
@@ -3751,6 +3795,9 @@ struct SharedStartupAutomationTests {
                         let bad = scenario == "blank-output" ? "" : "corrupted\u{1f}output\n"
                         return ProcessResult(exitCode: 0, stdout: Data(bad.utf8), stderr: Data())
                     }
+                    return ProcessResult(exitCode: 0, stdout: Data((paneRow + "\n").utf8), stderr: Data())
+                }
+                if arguments.contains("display-message") {
                     return ProcessResult(exitCode: 0, stdout: Data((paneRow + "\n").utf8), stderr: Data())
                 }
                 return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
@@ -3929,14 +3976,14 @@ struct SharedStartupAutomationTests {
                     if arguments.contains(where: { $0.contains("pane_pid") }) {
                         return ProcessResult(exitCode: 0, stdout: Data(([targetMetaRow, otherMetaRow].joined(separator: "\n") + "\n").utf8), stderr: Data())
                     }
+                    if !handoffCorruptedOnce.value {
+                        handoffCorruptedOnce.setValue(true)
+                        return ProcessResult(exitCode: 0, stdout: Data(([targetRow, "corrupted\u{1f}output"].joined(separator: "\n") + "\n").utf8), stderr: Data())
+                    }
                     return ProcessResult(exitCode: 0, stdout: Data(([targetRow, otherRow].joined(separator: "\n") + "\n").utf8), stderr: Data())
                 }
                 if arguments.contains("display-message") {
                     if arguments.contains("%32") {
-                        if !handoffCorruptedOnce.value {
-                            handoffCorruptedOnce.setValue(true)
-                            return ProcessResult(exitCode: 0, stdout: Data("corrupted\u{1f}output\n".utf8), stderr: Data())
-                        }
                         return ProcessResult(exitCode: 0, stdout: Data((otherRow + "\n").utf8), stderr: Data())
                     }
                     return ProcessResult(exitCode: 0, stdout: Data((targetRow + "\n").utf8), stderr: Data())
@@ -4035,6 +4082,7 @@ struct SharedStartupAutomationTests {
         }
 
         // 2. Workflow provisioning path: same initial-scan corruption on %32 after %22 verified A.
+        let wfScanStarted = LockIsolated(false)
         let wfCorruptedOnce = LockIsolated(false)
         let wfObservedA = LockIsolated(false)
         let wfLease = LockIsolated<AgentPromptFolderTrustLease?>(nil)
@@ -4116,6 +4164,10 @@ struct SharedStartupAutomationTests {
                         if arguments.contains(where: { $0.contains("pane_pid") }) {
                             return ProcessResult(exitCode: 0, stdout: Data(([targetMetaRow, otherMetaRow].joined(separator: "\n") + "\n").utf8), stderr: Data())
                         }
+                        if wfScanStarted.value, !wfCorruptedOnce.value {
+                            wfCorruptedOnce.setValue(true)
+                            return ProcessResult(exitCode: 0, stdout: Data(([targetRow, "corrupted\u{1f}output"].joined(separator: "\n") + "\n").utf8), stderr: Data())
+                        }
                         return ProcessResult(exitCode: 0, stdout: Data(([targetRow, otherRow].joined(separator: "\n") + "\n").utf8), stderr: Data())
                     }
                     if arguments.contains("display-message") {
@@ -4123,10 +4175,6 @@ struct SharedStartupAutomationTests {
                             return ProcessResult(exitCode: 0, stdout: Data("%22\n".utf8), stderr: Data())
                         }
                         if arguments.contains("%32") {
-                            if !wfCorruptedOnce.value {
-                                wfCorruptedOnce.setValue(true)
-                                return ProcessResult(exitCode: 0, stdout: Data("corrupted\u{1f}output\n".utf8), stderr: Data())
-                            }
                             return ProcessResult(exitCode: 0, stdout: Data((otherRow + "\n").utf8), stderr: Data())
                         }
                         return ProcessResult(exitCode: 0, stdout: Data((targetRow + "\n").utf8), stderr: Data())
@@ -4144,6 +4192,7 @@ struct SharedStartupAutomationTests {
                 coordinator.windowManager.setPaneStatesForPreview([targetPane, otherPane])
                 coordinator.agentWorkflowStore = wfStore
                 let catalog = AgentRuntimeCatalog(hostID: hostID) { previous in
+                    wfScanStarted.setValue(true)
                     do {
                         return try await coordinator.scanWorkflowInstances(previous: previous, hostID: hostID)
                     } catch let changed as AgentWorkflowCatalogChanged {
