@@ -292,6 +292,8 @@
         @State private var showRemoveAccountConfirmation = false
         @State private var vaultStatus: VaultCapabilityStatus = .unavailable(reason: .helperNotFound)
         @State private var migratingProviderID: String?
+        @State private var switchingStandaloneGeminiPolicy = false
+        @State private var syncingVaultProviderID: String?
         // Codex-only: point Codex's OTLP export at the loopback receiver (#602).
         @State private var exportTelemetry = true
         // Claude-only: verify Stop hooks with Apple Intelligence (#644).
@@ -665,7 +667,18 @@
                     onRollback: { original, providerID in
                         await rollbackProvider(original: original, providerID: providerID)
                     },
-                    onCommitted: {
+                    onPartialCommit: { providerID, targetPolicy in
+                        await coordinator.markVaultPolicyDesynced(
+                            pluginID: pluginID,
+                            providerID: providerID,
+                            actualKeychainPolicy: targetPolicy
+                        )
+                    },
+                    onCommitted: { mutatedVaultProviderID in
+                        if let mutatedVaultProviderID {
+                            coordinator.clearVaultPolicyDesync(pluginID: pluginID, providerID: mutatedVaultProviderID)
+                        }
+                        await coordinator.refreshVaultPolicySyncStatus(republish: false)
                         await coordinator.bumpPluginSettingsAndRepublish()
                     }
                 )
@@ -937,17 +950,32 @@
                 if pluginID == AntigravityPluginCore.pluginID
                     && (hasLegacyAntigravityGeminiKey || vaultLegacyGemini != nil)
                     && !providers.contains(where: { $0.providerID == AntigravitySettings.legacyGeminiProviderID }) {
+                    let geminiOutOfSync = coordinator.isVaultPolicyOutOfSync(
+                        pluginID: AntigravityPluginCore.pluginID,
+                        providerID: AntigravitySettings.legacyGeminiProviderID
+                    )
                     HStack(alignment: .top, spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 Text(AntigravitySettings.legacyGeminiProvider.name)
-                                if vaultLegacyGemini != nil {
-                                    Label("Vault · Touch ID", symbol: .lockFill)
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(.green)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(.green.opacity(0.12), in: Capsule())
+                                if let vaultLegacyGemini {
+                                    if geminiOutOfSync {
+                                        Label("Vault · Out of Sync", symbol: .exclamationmarkTriangle)
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(.orange)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(.orange.opacity(0.12), in: Capsule())
+                                    } else {
+                                        let policy = vaultLegacyGemini.effectiveAccessPolicy
+                                        let badgeColor = vaultBadgeColor(for: policy)
+                                        Label(policy.badgeTitle, symbol: vaultBadgeSymbol(for: policy))
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(badgeColor)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(badgeColor.opacity(0.12), in: Capsule())
+                                    }
                                 } else {
                                     Label("Legacy env (Agent visible)", symbol: .exclamationmarkTriangle)
                                         .font(.caption2.weight(.medium))
@@ -962,7 +990,21 @@
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if vaultLegacyGemini == nil && vaultStatus.isAvailable {
+                        if let vaultLegacyGemini, vaultStatus.isAvailable {
+                            if geminiOutOfSync {
+                                Button(syncingVaultProviderID == AntigravitySettings.legacyGeminiProviderID ? "Syncing…" : "Sync Index") {
+                                    syncVaultIndex(providerID: AntigravitySettings.legacyGeminiProviderID)
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(syncingVaultProviderID != nil)
+                            }
+                            let switchPlan = coordinator.standaloneVaultSwitchExpectations(for: vaultLegacyGemini)
+                            Button(switchingStandaloneGeminiPolicy ? "Switching…" : "Switch to \(switchPlan.targetPolicy.shortLabel)") {
+                                switchStandaloneGeminiPolicy(metadata: vaultLegacyGemini, plan: switchPlan)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(switchingStandaloneGeminiPolicy || migratingProviderID != nil)
+                        } else if vaultLegacyGemini == nil && vaultStatus.isAvailable {
                             Button(migratingProviderID == AntigravitySettings.legacyGeminiProviderID ? "Migrating…" : "Migrate to Vault") {
                                 migrateLegacyAntigravityGemini()
                             }
@@ -984,17 +1026,30 @@
                 ForEach(providers) { provider in
                     let isVault = isVaultBacked(provider)
                     let isLoopback = VaultLaunchSpec.isLoopbackBaseURL(provider.baseURL)
+                    let vaultMeta = isVault ? coordinator.vaultProviderMetadata(pluginID: pluginID, providerID: provider.providerID) : nil
+                    let isOutOfSync = isVault && (coordinator.isVaultPolicyOutOfSync(pluginID: pluginID, providerID: provider.providerID) || vaultMeta == nil)
                     HStack(alignment: .top, spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 Text(provider.name.isEmpty ? "Unnamed Provider" : provider.name)
                                 if isVault {
-                                    Label("Vault · Touch ID", symbol: .lockFill)
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(.green)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(.green.opacity(0.12), in: Capsule())
+                                    if isOutOfSync {
+                                        Label("Vault · Out of Sync", symbol: .exclamationmarkTriangle)
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(.orange)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(.orange.opacity(0.12), in: Capsule())
+                                    } else {
+                                        let policy = vaultPolicy(for: provider.providerID)
+                                        let badgeColor = vaultBadgeColor(for: policy)
+                                        Label(policy.badgeTitle, symbol: vaultBadgeSymbol(for: policy))
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(badgeColor)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(badgeColor.opacity(0.12), in: Capsule())
+                                    }
                                 } else if isLoopback {
                                     Text("Local HTTP")
                                         .font(.caption2.weight(.medium))
@@ -1024,6 +1079,13 @@
                             }
                         }
                         Spacer()
+                        if isOutOfSync && vaultStatus.isAvailable {
+                            Button(syncingVaultProviderID == provider.providerID ? "Syncing…" : "Sync Index") {
+                                syncVaultIndex(providerID: provider.providerID)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(syncingVaultProviderID != nil)
+                        }
                         if !isVault && !isLoopback && vaultStatus.isAvailable && ManagedAccountPlugin(rawValue: pluginID) != nil {
                             Button(migratingProviderID == provider.providerID ? "Migrating…" : "Migrate to Vault") {
                                 migrateProvider(provider)
@@ -1064,11 +1126,11 @@
             } footer: {
                 Text("The launch default applies when no Provider is selected. New Agent and Fork can choose a Provider for that launch.")
                 if case let .unavailable(reason) = vaultStatus, ManagedAccountPlugin(rawValue: pluginID) != nil {
-                    Text("CtrlXVault (Touch ID isolation) unavailable on this build: \(reason.message)")
+                    Text("CtrlXVault unavailable on this build: \(reason.message)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("HTTPS API keys are protected by CtrlXVault (Data Protection Keychain + Touch ID) and injected via a loopback placeholder proxy so Agents never see the real key.")
+                    Text("HTTPS API keys are protected by CtrlXVault (Data Protection Keychain) and injected via a loopback placeholder proxy so Agents never see the real key. Choose Remote (default) for unattended / Remote Viewer launches or Touch ID for per-launch confirmation.")
                         .font(.caption)
                 }
             }
@@ -1078,6 +1140,58 @@
         private func isVaultBacked(_ provider: AgentProviderDraft) -> Bool {
             provider.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
                 || coordinator.vaultProviderMetadata(pluginID: pluginID, providerID: provider.providerID) != nil
+        }
+
+        private func vaultPolicy(for providerID: String) -> VaultAccessPolicy {
+            coordinator.vaultProviderMetadata(pluginID: pluginID, providerID: providerID)?.effectiveAccessPolicy ?? .touchID
+        }
+
+        private func vaultBadgeSymbol(for policy: VaultAccessPolicy) -> Symbols {
+            policy == .touchID ? .lockFill : .shield
+        }
+
+        private func vaultBadgeColor(for policy: VaultAccessPolicy) -> Color {
+            policy == .touchID ? .green : .blue
+        }
+
+        private func syncVaultIndex(providerID: String) {
+            guard syncingVaultProviderID == nil else { return }
+            syncingVaultProviderID = providerID
+            writeError = nil
+            Task {
+                defer { syncingVaultProviderID = nil }
+                do {
+                    try await coordinator.syncVaultPolicyIndex(pluginID: pluginID, providerID: providerID)
+                } catch {
+                    writeError = error.localizedDescription
+                }
+            }
+        }
+
+        private func switchStandaloneGeminiPolicy(
+            metadata: VaultProviderMetadata,
+            plan: AppCoordinator.StandaloneVaultSwitchExpectations
+        ) {
+            guard !switchingStandaloneGeminiPolicy else { return }
+            switchingStandaloneGeminiPolicy = true
+            writeError = nil
+            Task {
+                defer { switchingStandaloneGeminiPolicy = false }
+                do {
+                    _ = try await coordinator.switchVaultProviderPolicy(
+                        pluginID: AntigravityPluginCore.pluginID,
+                        providerID: AntigravitySettings.legacyGeminiProviderID,
+                        targetPolicy: plan.targetPolicy,
+                        expectedRevision: plan.expectedRevision,
+                        expectedKeychainRevision: plan.expectedKeychainRevision,
+                        expectedCurrentPolicy: plan.expectedCurrentPolicy,
+                        expectedBaseURL: metadata.allowedBaseUrl,
+                        expectedAuthHeader: metadata.authHeader
+                    )
+                } catch {
+                    writeError = error.localizedDescription
+                }
+            }
         }
 
         private func migrateLegacyAntigravityGemini() {
@@ -1441,6 +1555,7 @@
                 modelShortcutDefaults = s.modelShortcutDefaults
                 detectFalseStopsAvailability = stopFinalityClassifier.availability()
                 vaultStatus = await coordinator.vaultCapabilityStatus()
+                await coordinator.refreshVaultPolicySyncStatus(republish: false)
             case "codex",
                  "traex":
                 let s = (pluginID == "traex" ? CodexDistribution.traex : .codex).settings(from: data)
@@ -1455,6 +1570,7 @@
                 if pluginID == CodexPluginCore.pluginID {
                     defaultProviderID = coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID
                     vaultStatus = await coordinator.vaultCapabilityStatus()
+                    await coordinator.refreshVaultPolicySyncStatus(republish: false)
                 } else {
                     defaultProviderID = s.resolvedDefaultProviderID(managedAccounts: [])
                 }
@@ -1475,6 +1591,7 @@
                 modelShortcutDefaults = s.modelShortcutDefaults
                 vaultStatus = await coordinator.vaultCapabilityStatus()
                 await coordinator.refreshLegacyAntigravityGeminiKeyState()
+                await coordinator.refreshVaultPolicySyncStatus(republish: false)
                 hasLegacyAntigravityGeminiKey = coordinator.hasLegacyAntigravityGeminiKey
                 defaultProviderID = coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID
             default:
@@ -2120,6 +2237,13 @@
             isExistingVaultManaged: Bool,
             isLoopback: Bool,
             isClaude: Bool,
+            desiredAccessPolicy: VaultAccessPolicy? = nil,
+            existingAccessPolicy: VaultAccessPolicy? = nil,
+            expectedVaultRevision: VaultRevisionExpectation = .any,
+            expectedKeychainRevision: VaultRevisionExpectation? = nil,
+            expectedCurrentPolicy: VaultCurrentPolicyExpectation = .any,
+            onPartialCommit: (@MainActor (_ providerID: String, _ targetPolicy: VaultAccessPolicy?) async -> Void)? = nil,
+            onVaultMutated: (@MainActor () async -> Void)? = nil,
             secrets: SecretsService,
             vaultHelper: VaultHelperClient,
             persistSettings: @MainActor (AgentProviderDraft) async -> String?,
@@ -2199,16 +2323,87 @@
                 return settingsError
             }
 
+            let resolvedAuthHeader: VaultAuthHeader = if isClaude {
+                prepared.authKind == .authToken ? .anthropicAuthToken : .xAPIKey
+            } else if pluginID == AntigravityPluginCore.pluginID {
+                .xGoogAPIKey
+            } else {
+                .authorizationBearer
+            }
+
             if effectiveUsesVault, !trimmedKey.isEmpty, let normalizedHTTPS {
-                let authHeader: VaultAuthHeader = if isClaude {
-                    prepared.authKind == .authToken ? .anthropicAuthToken : .xAPIKey
-                } else if pluginID == AntigravityPluginCore.pluginID {
-                    .xGoogAPIKey
-                } else {
-                    .authorizationBearer
-                }
                 do {
-                    _ = try await vaultHelper.setSecret(pluginID, providerID, normalizedHTTPS, authHeader, trimmedKey)
+                    if desiredAccessPolicy != nil
+                        || expectedVaultRevision != .any
+                        || expectedKeychainRevision != nil
+                        || expectedCurrentPolicy != .any {
+                        // R02 / R06: Always honor the displayed policy AND
+                        // pass the opened snapshot's index revision, Keychain
+                        // revision, and observed Keychain policy expectations so
+                        // stale edit forms cannot downgrade or overwrite a
+                        // concurrent CLI replacement (even across index
+                        // `partialCommit` or missing-index recovery).
+                        _ = try await vaultHelper.setSecretWithPolicyChecked(
+                            pluginID,
+                            providerID,
+                            normalizedHTTPS,
+                            resolvedAuthHeader,
+                            trimmedKey,
+                            desiredAccessPolicy,
+                            expectedVaultRevision,
+                            expectedKeychainRevision,
+                            expectedCurrentPolicy
+                        )
+                    } else {
+                        _ = try await vaultHelper.setSecret(pluginID, providerID, normalizedHTTPS, resolvedAuthHeader, trimmedKey)
+                    }
+                    await onVaultMutated?()
+                } catch let error as VaultError {
+                    if case .partialCommit = error {
+                        await onPartialCommit?(providerID, desiredAccessPolicy)
+                    }
+                    await rollbackSettings(original, providerID)
+                    switch error {
+                    case .revisionMismatch,
+                         .entryAlreadyExists:
+                        return "This Vault credential changed while the edit form was open. Close and reopen Edit to reload before saving."
+                    default:
+                        return error.localizedDescription
+                    }
+                } catch {
+                    await rollbackSettings(original, providerID)
+                    return error.localizedDescription
+                }
+            } else if effectiveUsesVault,
+                      trimmedKey.isEmpty,
+                      isExistingVaultManaged,
+                      let normalizedHTTPS,
+                      let desiredAccessPolicy,
+                      desiredAccessPolicy != existingAccessPolicy {
+                do {
+                    // R06: Pass opened snapshot's index + Keychain revision +
+                    // Keychain policy expectations + URL + authHeader so stale
+                    // edit forms never re-policy a concurrently replaced credential.
+                    _ = try await vaultHelper.setPolicyChecked(
+                        pluginID,
+                        providerID,
+                        desiredAccessPolicy,
+                        expectedVaultRevision,
+                        expectedKeychainRevision,
+                        expectedCurrentPolicy,
+                        normalizedHTTPS,
+                        resolvedAuthHeader
+                    )
+                    await onVaultMutated?()
+                } catch let error as VaultError {
+                    if case .partialCommit = error {
+                        await onPartialCommit?(providerID, desiredAccessPolicy)
+                    }
+                    await rollbackSettings(original, providerID)
+                    if case .revisionMismatch = error {
+                        return "This Vault credential changed while the edit form was open. Close and reopen Edit to reload before switching policy."
+                    }
+                    return error.localizedDescription
                 } catch {
                     await rollbackSettings(original, providerID)
                     return error.localizedDescription
@@ -2216,6 +2411,7 @@
             } else if !effectiveUsesVault && isExistingVaultManaged && isLoopback {
                 do {
                     try await vaultHelper.removeSecret(pluginID, providerID)
+                    await onVaultMutated?()
                 } catch {
                     await rollbackSettings(original, providerID)
                     await rollbackLocalSecret()
@@ -2231,7 +2427,8 @@
         let presentation: AgentProviderEditorPresentation
         let onSave: @MainActor (AgentProviderDraft) async -> String?
         let onRollback: @MainActor (AgentProviderDraft?, String) async -> Void
-        let onCommitted: @MainActor () async -> Void
+        let onPartialCommit: @MainActor (String, VaultAccessPolicy?) async -> Void
+        let onCommitted: @MainActor (String?) async -> Void
 
         @Environment(\.dismiss) private var dismiss
         @Dependency(SecretsService.self) private var secrets
@@ -2246,19 +2443,28 @@
         @State private var isAPIKeyVisible = false
         @State private var hasStoredKey = false
         @State private var isLoadingKey = false
+        @State private var isLoadingVaultState = false
         @State private var isSaving = false
         @State private var vaultStatus: VaultCapabilityStatus = .unavailable(reason: .helperNotFound)
+        @State private var accessPolicy: VaultAccessPolicy = .defaultForNewProvider
+        @State private var initialAccessPolicy: VaultAccessPolicy = .defaultForNewProvider
+        @State private var initialRevisionExpectation: VaultRevisionExpectation = .absent
+        @State private var initialKeychainRevisionExpectation: VaultRevisionExpectation? = .absent
+        @State private var initialCurrentPolicyExpectation: VaultCurrentPolicyExpectation = .absent
+        @State private var vaultIndexDesyncWarning: String?
         @State private var errorMessage: String?
 
         init(
             presentation: AgentProviderEditorPresentation,
             onSave: @escaping @MainActor (AgentProviderDraft) async -> String?,
             onRollback: @escaping @MainActor (AgentProviderDraft?, String) async -> Void = { _, _ in },
-            onCommitted: @escaping @MainActor () async -> Void = { }
+            onPartialCommit: @escaping @MainActor (String, VaultAccessPolicy?) async -> Void = { _, _ in },
+            onCommitted: @escaping @MainActor (String?) async -> Void = { _ in }
         ) {
             self.presentation = presentation
             self.onSave = onSave
             self.onRollback = onRollback
+            self.onPartialCommit = onPartialCommit
             self.onCommitted = onCommitted
             let original = presentation.original ?? AgentProviderDraft(pluginID: presentation.pluginID)
             _draft = State(initialValue: original)
@@ -2307,6 +2513,12 @@
                 currentInput: apiKey,
                 originalLoadedLegacyKey: originalLoadedLegacyKey
             )
+        }
+
+        private var shouldShowVaultPolicyPicker: Bool {
+            supportsVault
+                && !isLoopbackURL
+                && (isExistingVaultManaged || (vaultStatus.isAvailable && (isNew || !effectiveSubmittedKey.isEmpty)))
         }
 
         private var presets: [VaultProviderPreset] {
@@ -2456,26 +2668,49 @@
                             .accessibilityIdentifier("agentProviderAPIKeyVisibility")
                         }
                     }
+                    if let vaultIndexDesyncWarning {
+                        Label(vaultIndexDesyncWarning, symbol: .exclamationmarkTriangle)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    if shouldShowVaultPolicyPicker {
+                        Picker("Access policy", selection: $accessPolicy) {
+                            Text("Remote (Remote Viewer & Workflow)").tag(VaultAccessPolicy.unattended)
+                            Text("Touch ID (confirm every launch)").tag(VaultAccessPolicy.touchID)
+                        }
+                        .accessibilityIdentifier("agentProviderAccessPolicy")
+                    }
                     if isExistingVaultManaged && !isLoopbackURL {
                         Label(
-                            "Protected by CtrlXVault (Touch ID, write-only). Enter a new key only to replace it.",
-                            symbol: .lockFill
+                            accessPolicy == .unattended
+                                ? "Protected by CtrlXVault (Remote, write-only). Remote Viewer, Workflow, and lock-screen launches run without prompts after first unlock. Editing, deleting, or switching policy still requires local Touch ID / password. Other apps running as your macOS user can reach the bound upstream via CtrlXVault."
+                                : "Protected by CtrlXVault (Touch ID, write-only). Every launch requires Touch ID / password on this Mac; lock-screen remote launches are blocked.",
+                            symbol: accessPolicy == .touchID ? .lockFill : .shield
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        if accessPolicy != initialAccessPolicy && effectiveSubmittedKey.isEmpty {
+                            Text("Saving will switch the CtrlXVault policy after local Touch ID / password confirmation — no need to re-enter the API key.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     } else if isNew && supportsVault && !isLoopbackURL && vaultStatus.isAvailable {
                         Label(
-                            "Will be saved directly to CtrlXVault (Data Protection Keychain + Touch ID). Agents never see this key.",
-                            symbol: .lockFill
+                            accessPolicy == .unattended
+                                ? "Will be saved to CtrlXVault (Remote). Remote Viewer, Workflow, and lock-screen launches run without prompts after first unlock; Agents never see the real key. Other apps running as your macOS user can reach the bound upstream via CtrlXVault."
+                                : "Will be saved to CtrlXVault (Touch ID). Every launch requires Touch ID / password on this Mac; Agents never see the real key.",
+                            symbol: accessPolicy == .touchID ? .lockFill : .shield
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     } else if !isNew && !isExistingVaultManaged && supportsVault && !isLoopbackURL && vaultStatus.isAvailable {
                         Label(
                             effectiveSubmittedKey.isEmpty
-                                ? "Stored in legacy login Keychain. Enter a new key or use Migrate to upgrade to CtrlXVault (Touch ID)."
-                                : "New key will be saved to CtrlXVault (Data Protection Keychain + Touch ID).",
-                            symbol: effectiveSubmittedKey.isEmpty ? .exclamationmarkTriangle : .lockFill
+                                ? "Stored in legacy login Keychain. Enter a new key or use Migrate to upgrade to CtrlXVault (Remote by default)."
+                                : "New key will be saved to CtrlXVault (\(accessPolicy.badgeTitle)). Agents never see the real key.",
+                            symbol: effectiveSubmittedKey.isEmpty
+                                ? .exclamationmarkTriangle
+                                : (accessPolicy == .touchID ? .lockFill : .shield)
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -2506,23 +2741,100 @@
                             .disabled(isSaving)
                         Button(isSaving ? "Saving…" : "Save") { Task { await save() } }
                             .buttonStyle(.borderedProminent)
-                            .disabled(isSaving || isLoadingKey)
+                            .disabled(isSaving || isLoadingKey || isLoadingVaultState)
                             .keyboardShortcut(.return, modifiers: .command)
                     }
                 }
             }
             .formStyle(.grouped)
-            .frame(width: 520, height: 600)
+            .frame(width: 520, height: 640)
             .task {
+                isLoadingVaultState = supportsVault
+                defer { isLoadingVaultState = false }
                 if supportsVault {
                     vaultStatus = await vaultHelper.status()
                 }
-                guard let original = presentation.original else { return }
+                guard let original = presentation.original else {
+                    accessPolicy = .defaultForNewProvider
+                    initialAccessPolicy = .defaultForNewProvider
+                    initialRevisionExpectation = .absent
+                    initialKeychainRevisionExpectation = .absent
+                    initialCurrentPolicyExpectation = .absent
+                    return
+                }
                 // Vault-managed keys are strictly write-only: never call loadSecret to echo plaintext.
                 if isExistingVaultManaged {
+                    let meta = vaultMetadata.metadata(presentation.pluginID, original.providerID)
+                    var currentPolicy = meta?.effectiveAccessPolicy ?? .touchID
+                    var liveKeychainPolicy: VaultAccessPolicy?
+                    var matchedEntry: VaultPolicySyncEntry?
+                    do {
+                        let inspected = try await vaultHelper.inspectPolicies(
+                            presentation.pluginID,
+                            [(presentation.pluginID, original.providerID)]
+                        )
+                        if let match = inspected.first(where: { $0.providerID == original.providerID }) {
+                            matchedEntry = match
+                            liveKeychainPolicy = match.keychainPolicy
+                            if match.isOutOfSync {
+                                if let livePolicy = match.keychainPolicy {
+                                    currentPolicy = livePolicy
+                                    if let indexPolicy = match.indexPolicy {
+                                        if match.bindingMismatch {
+                                            vaultIndexDesyncWarning = "Vault index is out of sync with Keychain: the Keychain credential is bound to a different Base URL or authentication header (\(livePolicy.badgeTitle)). Re-enter the API key below to re-bind and restore the index."
+                                        } else if match.bindingUnverifiable {
+                                            vaultIndexDesyncWarning = "Vault index could not verify Keychain's URL and authentication header binding non-interactively (\(livePolicy.badgeTitle)). Re-enter the API key below to rewrite and restore the index."
+                                        } else if livePolicy != indexPolicy {
+                                            vaultIndexDesyncWarning = "Vault index is out of sync with Keychain: Keychain currently enforces \(livePolicy.badgeTitle) while the index shows \(indexPolicy.badgeTitle). Run Sync Index in Settings to reconcile, or switch policy / enter a new key to rewrite."
+                                        } else if match.isRevisionOutOfSync {
+                                            vaultIndexDesyncWarning = "Vault index revision is out of sync with Keychain (\(livePolicy.badgeTitle)). Run Sync Index in Settings to reconcile, or switch policy / enter a new key to rewrite."
+                                        }
+                                    } else {
+                                        vaultIndexDesyncWarning = "Vault index is missing this provider while Keychain currently enforces \(livePolicy.badgeTitle). Switch policy or re-enter the API key to rewrite the Vault binding and restore the index."
+                                    }
+                                } else if match.indexPolicy != nil {
+                                    vaultIndexDesyncWarning = "Vault index lists this provider, but no Keychain credential was found. Re-enter the API key to restore it."
+                                } else {
+                                    vaultIndexDesyncWarning = "This provider is configured for CtrlXVault, but no Keychain credential or Vault index entry was found. Re-enter the API key to restore it."
+                                }
+                            }
+                        }
+                    } catch {
+                        vaultIndexDesyncWarning = "Could not verify Keychain policy against the Vault index (\(error.localizedDescription)). Switch policy or re-enter the API key to rewrite cleanly."
+                    }
+                    accessPolicy = currentPolicy
+                    initialAccessPolicy = currentPolicy
+                    // R02 / R06: Always capture index revision, Keychain
+                    // revision, AND observed Keychain policy expectations
+                    // (never `.any`) so stale forms cannot downgrade or
+                    // overwrite concurrent CLI replacements even across
+                    // missing-index recovery or same-policy `partialCommit`.
+                    if let match = matchedEntry {
+                        initialRevisionExpectation = if let meta {
+                            meta.revision.map { .exact($0) } ?? .legacyWithoutRevision
+                        } else {
+                            .absent
+                        }
+                        initialCurrentPolicyExpectation = liveKeychainPolicy.map { .exact($0) } ?? .absent
+                        initialKeychainRevisionExpectation = match.editorKeychainRevisionExpectation(indexMetadata: meta)
+                    } else if let meta {
+                        let exp: VaultRevisionExpectation = meta.revision.map { .exact($0) } ?? .legacyWithoutRevision
+                        initialRevisionExpectation = exp
+                        initialKeychainRevisionExpectation = exp
+                        initialCurrentPolicyExpectation = .exact(meta.effectiveAccessPolicy)
+                    } else {
+                        initialRevisionExpectation = .absent
+                        initialKeychainRevisionExpectation = .absent
+                        initialCurrentPolicyExpectation = .absent
+                    }
                     hasStoredKey = true
                     return
                 }
+                accessPolicy = .defaultForNewProvider
+                initialAccessPolicy = .defaultForNewProvider
+                initialRevisionExpectation = .absent
+                initialKeychainRevisionExpectation = .absent
+                initialCurrentPolicyExpectation = .absent
                 isLoadingKey = true
                 defer { isLoadingKey = false }
                 let account = AgentProviderKeychainAccount.account(
@@ -2638,6 +2950,7 @@
             candidate.environmentKey = environmentKey
             candidate.contextWindowTokens = contextWindowTokens
 
+            var didMutateVault = false
             if let saveError = await AgentProviderSaveWorkflow.commit(
                 pluginID: presentation.pluginID,
                 original: presentation.original,
@@ -2647,6 +2960,13 @@
                 isExistingVaultManaged: isExistingVaultManaged,
                 isLoopback: loopback,
                 isClaude: isClaude,
+                desiredAccessPolicy: effectiveUsesVault ? accessPolicy : nil,
+                existingAccessPolicy: isExistingVaultManaged ? initialAccessPolicy : nil,
+                expectedVaultRevision: initialRevisionExpectation,
+                expectedKeychainRevision: initialKeychainRevisionExpectation,
+                expectedCurrentPolicy: initialCurrentPolicyExpectation,
+                onPartialCommit: onPartialCommit,
+                onVaultMutated: { didMutateVault = true },
                 secrets: secrets,
                 vaultHelper: vaultHelper,
                 persistSettings: onSave,
@@ -2656,7 +2976,7 @@
                 return
             }
 
-            await onCommitted()
+            await onCommitted(didMutateVault ? candidate.providerID : nil)
             dismiss()
         }
     }

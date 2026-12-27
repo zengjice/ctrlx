@@ -61,6 +61,78 @@ public struct VaultHelperClient: Sendable {
         _ authHeader: VaultAuthHeader,
         _ secret: String
     ) async throws -> VaultProviderMetadata = { _, _, _, _, _ in throw VaultError.unavailable(.helperNotFound) }
+    /// Stores or rotates a Vault credential with an optional explicit access
+    /// policy (`nil` preserves existing Keychain policy or defaults new items
+    /// to `.unattended`).
+    public var setSecretWithPolicy: @Sendable (
+        _ pluginID: String,
+        _ providerID: String,
+        _ allowedBaseURL: String,
+        _ authHeader: VaultAuthHeader,
+        _ secret: String,
+        _ policy: VaultAccessPolicy?,
+        _ ifAbsent: Bool
+    ) async throws -> VaultProviderMetadata = { _, _, _, _, _, _, _ in
+        throw VaultError.unavailable(.helperNotFound)
+    }
+    /// CAS-protected variant of `setSecretWithPolicy` (`R02` / `R06`) used by
+    /// GUI rotation and re-entry flows so stale forms never overwrite newer
+    /// policies or credentials (including across index `partialCommit` or
+    /// missing-index recovery).
+    public var setSecretWithPolicyChecked: @Sendable (
+        _ pluginID: String,
+        _ providerID: String,
+        _ allowedBaseURL: String,
+        _ authHeader: VaultAuthHeader,
+        _ secret: String,
+        _ policy: VaultAccessPolicy?,
+        _ expectedRevision: VaultRevisionExpectation,
+        _ expectedKeychainRevision: VaultRevisionExpectation?,
+        _ expectedCurrentPolicy: VaultCurrentPolicyExpectation
+    ) async throws -> VaultProviderMetadata = { _, _, _, _, _, _, _, _, _ in
+        throw VaultError.unavailable(.helperNotFound)
+    }
+    /// Switches the access policy of an existing Vault credential without
+    /// re-entering or exporting the API key. Always requires local Touch ID /
+    /// macOS password confirmation.
+    public var setPolicy: @Sendable (
+        _ pluginID: String,
+        _ providerID: String,
+        _ policy: VaultAccessPolicy
+    ) async throws -> VaultProviderMetadata = { _, _, _ in
+        throw VaultError.unavailable(.helperNotFound)
+    }
+    /// CAS-protected policy switch (`R06`) used by GUI edit flows to reject
+    /// stale forms if the credential was concurrently replaced or re-bound.
+    public var setPolicyChecked: @Sendable (
+        _ pluginID: String,
+        _ providerID: String,
+        _ policy: VaultAccessPolicy,
+        _ expectedRevision: VaultRevisionExpectation,
+        _ expectedKeychainRevision: VaultRevisionExpectation?,
+        _ expectedCurrentPolicy: VaultCurrentPolicyExpectation,
+        _ expectedBaseURL: String?,
+        _ expectedAuthHeader: VaultAuthHeader?
+    ) async throws -> VaultProviderMetadata = { _, _, _, _, _, _, _, _ in
+        throw VaultError.unavailable(.helperNotFound)
+    }
+    /// Non-prompting policy consistency check comparing `providers.json` (plus
+    /// optional configured `vault_data_protection` providers) against Keychain
+    /// slots (`R05`).
+    public var inspectPolicies: @Sendable (
+        _ pluginID: String?,
+        _ additionalProviders: [(pluginID: String, providerID: String)]
+    ) async throws -> [VaultPolicySyncEntry] = { _, _ in [] }
+    /// Non-prompting recovery that reconciles `providers.json` access policies
+    /// from Keychain's authoritative slots (`R05`) and reports any unresolved
+    /// unilateral-missing entries.
+    public var syncPolicies: @Sendable (
+        _ pluginID: String?,
+        _ providerID: String?,
+        _ additionalProviders: [(pluginID: String, providerID: String)]
+    ) async throws -> VaultPolicySyncResult = { _, _, _ in
+        throw VaultError.unavailable(.helperNotFound)
+    }
     public var removeSecret: @Sendable (_ pluginID: String, _ providerID: String) async throws -> Void
     /// Conditionally deletes a Vault entry ONLY when its committed metadata
     /// `revision` still matches `expectedRevision` under `providers.lock`.
@@ -92,6 +164,16 @@ public struct VaultHelperClient: Sendable {
         _ expectedAuthHeader: VaultAuthHeader,
         _ expectedRevision: String?
     ) async throws -> Bool = { _, _, _, _, _ in false }
+    /// Same as `existsWithRevision`, additionally verifying Keychain's
+    /// authoritative access policy when `expectedPolicy != nil` (`R03`).
+    public var existsWithRevisionAndPolicy: @Sendable (
+        _ pluginID: String,
+        _ providerID: String,
+        _ expectedBaseURL: String,
+        _ expectedAuthHeader: VaultAuthHeader,
+        _ expectedRevision: String?,
+        _ expectedPolicy: VaultAccessPolicy?
+    ) async throws -> Bool = { _, _, _, _, _, _ in false }
     /// Pre-authorizes a single Vault proxy session (one Touch ID prompt) BEFORE
     /// terminating an existing Agent during restart.
     public var authorizeSession: @Sendable (
@@ -103,6 +185,89 @@ public struct VaultHelperClient: Sendable {
 }
 
 public extension VaultHelperClient {
+    init(
+        resolveBinaryURL: @escaping @Sendable () -> URL?,
+        status: @escaping @Sendable () async -> VaultCapabilityStatus,
+        setSecret: @escaping @Sendable (
+            _ pluginID: String,
+            _ providerID: String,
+            _ allowedBaseURL: String,
+            _ authHeader: VaultAuthHeader,
+            _ secret: String
+        ) async throws -> VaultProviderMetadata,
+        setSecretIfAbsent: @escaping @Sendable (
+            _ pluginID: String,
+            _ providerID: String,
+            _ allowedBaseURL: String,
+            _ authHeader: VaultAuthHeader,
+            _ secret: String
+        ) async throws -> VaultProviderMetadata,
+        removeSecret: @escaping @Sendable (_ pluginID: String, _ providerID: String) async throws -> Void,
+        removeSecretIfRevision: @escaping @Sendable (
+            _ pluginID: String,
+            _ providerID: String,
+            _ expectedRevision: String
+        ) async throws -> Bool,
+        preflight: @escaping @Sendable (_ pluginID: String, _ providerID: String, _ expectURL: String) async throws -> Void,
+        exists: @escaping @Sendable (
+            _ pluginID: String,
+            _ providerID: String,
+            _ expectedBaseURL: String,
+            _ expectedAuthHeader: VaultAuthHeader
+        ) async throws -> Bool,
+        existsWithRevision: @escaping @Sendable (
+            _ pluginID: String,
+            _ providerID: String,
+            _ expectedBaseURL: String,
+            _ expectedAuthHeader: VaultAuthHeader,
+            _ expectedRevision: String?
+        ) async throws -> Bool,
+        authorizeSession: @escaping @Sendable (
+            _ pluginID: String,
+            _ providerID: String,
+            _ expectURL: String,
+            _ timeout: Duration
+        ) async throws -> VaultAuthorizedSession
+    ) {
+        self.init(
+            resolveBinaryURL: resolveBinaryURL,
+            status: status,
+            setSecret: setSecret,
+            setSecretIfAbsent: setSecretIfAbsent,
+            setSecretWithPolicy: { pluginID, providerID, url, auth, secret, _, ifAbsent in
+                if ifAbsent {
+                    return try await setSecretIfAbsent(pluginID, providerID, url, auth, secret)
+                }
+                return try await setSecret(pluginID, providerID, url, auth, secret)
+            },
+            setSecretWithPolicyChecked: { pluginID, providerID, url, auth, secret, _, expectedRevision, _, expectedCurrentPolicy in
+                if case .absent = expectedRevision, expectedCurrentPolicy != .exact(.touchID), expectedCurrentPolicy != .exact(.unattended) {
+                    return try await setSecretIfAbsent(pluginID, providerID, url, auth, secret)
+                }
+                return try await setSecret(pluginID, providerID, url, auth, secret)
+            },
+            setPolicy: { _, _, _ in
+                throw VaultError.unavailable(.helperNotFound)
+            },
+            setPolicyChecked: { _, _, _, _, _, _, _, _ in
+                throw VaultError.unavailable(.helperNotFound)
+            },
+            inspectPolicies: { _, _ in [] },
+            syncPolicies: { _, _, _ in
+                throw VaultError.unavailable(.helperNotFound)
+            },
+            removeSecret: removeSecret,
+            removeSecretIfRevision: removeSecretIfRevision,
+            preflight: preflight,
+            exists: exists,
+            existsWithRevision: existsWithRevision,
+            existsWithRevisionAndPolicy: { pluginID, providerID, url, auth, rev, _ in
+                try await existsWithRevision(pluginID, providerID, url, auth, rev)
+            },
+            authorizeSession: authorizeSession
+        )
+    }
+
     static func defaultHelperURL() -> URL? {
         // 1. When running inside CtrlX.app (Host GUI)
         let bundleCandidate = VaultLaunchSpec.vaultBinaryURL(relativeToAppBundle: Bundle.main.bundleURL)
@@ -134,11 +299,18 @@ extension VaultHelperClient: DependencyKey {
         status: { .unavailable(reason: .helperNotFound) },
         setSecret: { _, _, _, _, _ in throw VaultError.unavailable(.helperNotFound) },
         setSecretIfAbsent: { _, _, _, _, _ in throw VaultError.unavailable(.helperNotFound) },
+        setSecretWithPolicy: { _, _, _, _, _, _, _ in throw VaultError.unavailable(.helperNotFound) },
+        setSecretWithPolicyChecked: { _, _, _, _, _, _, _, _, _ in throw VaultError.unavailable(.helperNotFound) },
+        setPolicy: { _, _, _ in throw VaultError.unavailable(.helperNotFound) },
+        setPolicyChecked: { _, _, _, _, _, _, _, _ in throw VaultError.unavailable(.helperNotFound) },
+        inspectPolicies: { _, _ in [] },
+        syncPolicies: { _, _, _ in throw VaultError.unavailable(.helperNotFound) },
         removeSecret: { _, _ in throw VaultError.unavailable(.helperNotFound) },
         removeSecretIfRevision: { _, _, _ in throw VaultError.unavailable(.helperNotFound) },
         preflight: { _, _, _ in },
         exists: { _, _, _, _ in false },
         existsWithRevision: { _, _, _, _, _ in false },
+        existsWithRevisionAndPolicy: { _, _, _, _, _, _ in false },
         authorizeSession: { _, _, _, _ in throw VaultError.unavailable(.helperNotFound) }
     )
 
@@ -146,16 +318,55 @@ extension VaultHelperClient: DependencyKey {
         resolveBinaryURL: { URL(fileURLWithPath: "/Applications/CtrlX.app/Contents/Helpers/CtrlXVault.app/Contents/MacOS/CtrlXVault") },
         status: { .available(accessGroup: "PREVIEW.com.gravtice.ctrlx.vault", teamID: "PREVIEW") },
         setSecret: { pluginID, providerID, url, auth, _ in
-            VaultProviderMetadata(pluginID: pluginID, providerID: providerID, allowedBaseUrl: url, authHeader: auth)
+            VaultProviderMetadata(pluginID: pluginID, providerID: providerID, allowedBaseUrl: url, authHeader: auth, accessPolicy: .defaultForNewProvider)
         },
         setSecretIfAbsent: { pluginID, providerID, url, auth, _ in
-            VaultProviderMetadata(pluginID: pluginID, providerID: providerID, allowedBaseUrl: url, authHeader: auth)
+            VaultProviderMetadata(pluginID: pluginID, providerID: providerID, allowedBaseUrl: url, authHeader: auth, accessPolicy: .defaultForNewProvider)
         },
+        setSecretWithPolicy: { pluginID, providerID, url, auth, _, policy, _ in
+            VaultProviderMetadata(
+                pluginID: pluginID,
+                providerID: providerID,
+                allowedBaseUrl: url,
+                authHeader: auth,
+                accessPolicy: policy ?? .defaultForNewProvider
+            )
+        },
+        setSecretWithPolicyChecked: { pluginID, providerID, url, auth, _, policy, _, _, _ in
+            VaultProviderMetadata(
+                pluginID: pluginID,
+                providerID: providerID,
+                allowedBaseUrl: url,
+                authHeader: auth,
+                accessPolicy: policy ?? .defaultForNewProvider
+            )
+        },
+        setPolicy: { pluginID, providerID, policy in
+            VaultProviderMetadata(
+                pluginID: pluginID,
+                providerID: providerID,
+                allowedBaseUrl: "https://api.example.com",
+                authHeader: .authorizationBearer,
+                accessPolicy: policy
+            )
+        },
+        setPolicyChecked: { pluginID, providerID, policy, _, _, _, url, auth in
+            VaultProviderMetadata(
+                pluginID: pluginID,
+                providerID: providerID,
+                allowedBaseUrl: url ?? "https://api.example.com",
+                authHeader: auth ?? .authorizationBearer,
+                accessPolicy: policy
+            )
+        },
+        inspectPolicies: { _, _ in [] },
+        syncPolicies: { _, _, _ in VaultPolicySyncResult(synced: [], unresolved: []) },
         removeSecret: { _, _ in },
         removeSecretIfRevision: { _, _, _ in true },
         preflight: { _, _, _ in },
         exists: { _, _, _, _ in true },
         existsWithRevision: { _, _, _, _, _ in true },
+        existsWithRevisionAndPolicy: { _, _, _, _, _, _ in true },
         authorizeSession: { _, _, _, _ in
             VaultAuthorizedSession(
                 localBaseURL: "http://127.0.0.1:49152",
@@ -198,7 +409,10 @@ extension VaultHelperClient: DependencyKey {
                     allowedBaseURL: allowedBaseURL,
                     authHeader: authHeader,
                     secret: secret,
-                    ifAbsent: false
+                    policy: nil,
+                    expectedRevision: .any,
+                    expectedKeychainRevision: nil,
+                    expectedCurrentPolicy: .any
                 )
             },
             setSecretIfAbsent: { pluginID, providerID, allowedBaseURL, authHeader, secret in
@@ -210,7 +424,83 @@ extension VaultHelperClient: DependencyKey {
                     allowedBaseURL: allowedBaseURL,
                     authHeader: authHeader,
                     secret: secret,
-                    ifAbsent: true
+                    policy: nil,
+                    expectedRevision: .absent,
+                    expectedKeychainRevision: nil,
+                    expectedCurrentPolicy: .any
+                )
+            },
+            setSecretWithPolicy: { pluginID, providerID, allowedBaseURL, authHeader, secret, policy, ifAbsent in
+                try await Self.runSetHelper(
+                    binaryURL: binaryURL,
+                    metadataStore: metadataStore,
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    allowedBaseURL: allowedBaseURL,
+                    authHeader: authHeader,
+                    secret: secret,
+                    policy: policy,
+                    expectedRevision: ifAbsent ? .absent : .any,
+                    expectedKeychainRevision: nil,
+                    expectedCurrentPolicy: .any
+                )
+            },
+            setSecretWithPolicyChecked: { pluginID, providerID, allowedBaseURL, authHeader, secret, policy, expectedRevision, expectedKeychainRevision, expectedCurrentPolicy in
+                try await Self.runSetHelper(
+                    binaryURL: binaryURL,
+                    metadataStore: metadataStore,
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    allowedBaseURL: allowedBaseURL,
+                    authHeader: authHeader,
+                    secret: secret,
+                    policy: policy,
+                    expectedRevision: expectedRevision,
+                    expectedKeychainRevision: expectedKeychainRevision,
+                    expectedCurrentPolicy: expectedCurrentPolicy
+                )
+            },
+            setPolicy: { pluginID, providerID, policy in
+                try await Self.runSetPolicyHelper(
+                    binaryURL: binaryURL,
+                    metadataStore: metadataStore,
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    policy: policy,
+                    expectedRevision: .any,
+                    expectedKeychainRevision: nil,
+                    expectedCurrentPolicy: .any,
+                    expectedBaseURL: nil,
+                    expectedAuthHeader: nil
+                )
+            },
+            setPolicyChecked: { pluginID, providerID, policy, expectedRevision, expectedKeychainRevision, expectedCurrentPolicy, expectedBaseURL, expectedAuthHeader in
+                try await Self.runSetPolicyHelper(
+                    binaryURL: binaryURL,
+                    metadataStore: metadataStore,
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    policy: policy,
+                    expectedRevision: expectedRevision,
+                    expectedKeychainRevision: expectedKeychainRevision,
+                    expectedCurrentPolicy: expectedCurrentPolicy,
+                    expectedBaseURL: expectedBaseURL,
+                    expectedAuthHeader: expectedAuthHeader
+                )
+            },
+            inspectPolicies: { pluginID, additionalProviders in
+                try await Self.runInspectPoliciesHelper(
+                    binaryURL: binaryURL,
+                    pluginID: pluginID,
+                    additionalProviders: additionalProviders
+                )
+            },
+            syncPolicies: { pluginID, providerID, additionalProviders in
+                try await Self.runSyncPoliciesHelper(
+                    binaryURL: binaryURL,
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    additionalProviders: additionalProviders
                 )
             },
             removeSecret: { pluginID, providerID in
@@ -271,7 +561,8 @@ extension VaultHelperClient: DependencyKey {
                     providerID: providerID,
                     expectedBaseURL: expectedBaseURL,
                     expectedAuthHeader: expectedAuthHeader,
-                    expectedRevision: nil
+                    expectedRevision: nil,
+                    expectedPolicy: nil
                 )
             },
             existsWithRevision: { pluginID, providerID, expectedBaseURL, expectedAuthHeader, expectedRevision in
@@ -281,7 +572,19 @@ extension VaultHelperClient: DependencyKey {
                     providerID: providerID,
                     expectedBaseURL: expectedBaseURL,
                     expectedAuthHeader: expectedAuthHeader,
-                    expectedRevision: expectedRevision
+                    expectedRevision: expectedRevision,
+                    expectedPolicy: nil
+                )
+            },
+            existsWithRevisionAndPolicy: { pluginID, providerID, expectedBaseURL, expectedAuthHeader, expectedRevision, expectedPolicy in
+                try await Self.runExistsCheck(
+                    binaryURL: binaryURL,
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    expectedBaseURL: expectedBaseURL,
+                    expectedAuthHeader: expectedAuthHeader,
+                    expectedRevision: expectedRevision,
+                    expectedPolicy: expectedPolicy
                 )
             },
             authorizeSession: { pluginID, providerID, expectURL, timeout in
@@ -306,13 +609,17 @@ extension VaultHelperClient: DependencyKey {
         let stderr: Data
     }
 
-    /// Canonical `CtrlXVault set` argument builder shared with tests (`R36`).
+    /// Canonical `CtrlXVault set` argument builder shared with tests (`R36`, `R02` / `R06`).
     public static func buildSetArguments(
         pluginID: String,
         providerID: String,
         normalizedURL: String,
         authHeader: VaultAuthHeader,
-        ifAbsent: Bool
+        ifAbsent: Bool,
+        policy: VaultAccessPolicy? = nil,
+        expectedRevision: VaultRevisionExpectation? = nil,
+        expectedKeychainRevision: VaultRevisionExpectation? = nil,
+        expectedCurrentPolicy: VaultCurrentPolicyExpectation = .any
     ) -> [String] {
         var arguments = [
             "set",
@@ -323,8 +630,93 @@ extension VaultHelperClient: DependencyKey {
             "--secret-stdin",
             "--json",
         ]
-        if ifAbsent {
+        if let policy {
+            arguments += ["--policy", policy.cliFlagValue]
+        }
+        let expectation = expectedRevision ?? (ifAbsent ? .absent : .any)
+        switch expectation {
+        case .any:
+            break
+        case .absent:
             arguments.append("--if-absent")
+        case .legacyWithoutRevision:
+            arguments.append("--if-legacy-no-revision")
+        case let .exact(rev):
+            arguments += ["--if-revision", rev]
+        }
+        if let kcRevFlag = expectedKeychainRevision?.keychainCLIFlagValue {
+            arguments += ["--expect-keychain-revision", kcRevFlag]
+        }
+        if let currentFlag = expectedCurrentPolicy.cliFlagValue {
+            arguments += ["--expect-current-policy", currentFlag]
+        }
+        return arguments
+    }
+
+    /// Canonical `CtrlXVault set-policy` argument builder shared with tests.
+    public static func buildSetPolicyArguments(
+        pluginID: String,
+        providerID: String,
+        policy: VaultAccessPolicy,
+        expectedRevision: VaultRevisionExpectation = .any,
+        expectedKeychainRevision: VaultRevisionExpectation? = nil,
+        expectedCurrentPolicy: VaultCurrentPolicyExpectation = .any,
+        expectedBaseURL: String? = nil,
+        expectedAuthHeader: VaultAuthHeader? = nil
+    ) -> [String] {
+        var arguments = [
+            "set-policy",
+            "--plugin", pluginID,
+            "--provider", providerID,
+            "--policy", policy.cliFlagValue,
+            "--json",
+        ]
+        switch expectedRevision {
+        case .any:
+            break
+        case .absent:
+            arguments.append("--if-absent")
+        case .legacyWithoutRevision:
+            arguments.append("--if-legacy-no-revision")
+        case let .exact(rev):
+            arguments += ["--if-revision", rev]
+        }
+        if let kcRevFlag = expectedKeychainRevision?.keychainCLIFlagValue {
+            arguments += ["--expect-keychain-revision", kcRevFlag]
+        }
+        if let currentFlag = expectedCurrentPolicy.cliFlagValue {
+            arguments += ["--expect-current-policy", currentFlag]
+        }
+        if let expectedBaseURL, !expectedBaseURL.isEmpty {
+            arguments += ["--expect-url", expectedBaseURL]
+        }
+        if let expectedAuthHeader {
+            arguments += ["--expect-auth", expectedAuthHeader.rawValue]
+        }
+        return arguments
+    }
+
+    /// Canonical `CtrlXVault exists` argument builder shared with tests (`R03`).
+    public static func buildExistsArguments(
+        pluginID: String,
+        providerID: String,
+        normalizedURL: String,
+        authHeader: VaultAuthHeader,
+        expectedRevision: String? = nil,
+        expectedPolicy: VaultAccessPolicy? = nil
+    ) -> [String] {
+        var arguments = [
+            "exists",
+            "--plugin", pluginID,
+            "--provider", providerID,
+            "--url", normalizedURL,
+            "--auth", authHeader.rawValue,
+        ]
+        if let expectedRevision, !expectedRevision.isEmpty {
+            arguments += ["--expect-revision", expectedRevision]
+        }
+        if let expectedPolicy {
+            arguments += ["--expect-policy", expectedPolicy.cliFlagValue]
         }
         return arguments
     }
@@ -352,6 +744,48 @@ extension VaultHelperClient: DependencyKey {
         return (values, flags)
     }
 
+    /// Strict `CtrlXVault` flag parser (`R10`): rejects missing option values
+    /// (including trailing `--policy` or `--policy --json`), duplicate options,
+    /// unknown options, and stray positional tokens BEFORE reading secrets or
+    /// prompting Touch ID.
+    public static func parseHelperFlagsStrict(
+        _ args: [String],
+        allowedValueFlags: Set<String>,
+        allowedBooleanFlags: Set<String> = []
+    ) throws -> (values: [String: String], flags: Set<String>) {
+        var values: [String: String] = [:]
+        var flags: Set<String> = []
+        var idx = 0
+        while idx < args.count {
+            let arg = args[idx]
+            if allowedBooleanFlags.contains(arg) {
+                guard !flags.contains(arg) else {
+                    throw VaultError.processFailure("Duplicate flag '\(arg)'.")
+                }
+                flags.insert(arg)
+                idx += 1
+            } else if allowedValueFlags.contains(arg) {
+                guard idx + 1 < args.count else {
+                    throw VaultError.processFailure("Missing value for option '\(arg)'.")
+                }
+                let value = args[idx + 1]
+                guard !value.hasPrefix("--") else {
+                    throw VaultError.processFailure("Missing value for option '\(arg)' before '\(value)'.")
+                }
+                guard values[arg] == nil else {
+                    throw VaultError.processFailure("Duplicate option '\(arg)'.")
+                }
+                values[arg] = value
+                idx += 2
+            } else if arg.hasPrefix("--") {
+                throw VaultError.processFailure("Unknown option '\(arg)'.")
+            } else {
+                throw VaultError.processFailure("Unexpected argument '\(arg)'.")
+            }
+        }
+        return (values, flags)
+    }
+
     private static func runSetHelper(
         binaryURL: @Sendable () -> URL?,
         metadataStore: @Sendable () -> VaultMetadataStore,
@@ -360,7 +794,10 @@ extension VaultHelperClient: DependencyKey {
         allowedBaseURL: String,
         authHeader: VaultAuthHeader,
         secret: String,
-        ifAbsent: Bool
+        policy: VaultAccessPolicy?,
+        expectedRevision: VaultRevisionExpectation,
+        expectedKeychainRevision: VaultRevisionExpectation?,
+        expectedCurrentPolicy: VaultCurrentPolicyExpectation
     ) async throws -> VaultProviderMetadata {
         guard let binary = binaryURL() else {
             throw VaultError.unavailable(.helperNotFound)
@@ -371,7 +808,11 @@ extension VaultHelperClient: DependencyKey {
             providerID: providerID,
             normalizedURL: normalized,
             authHeader: authHeader,
-            ifAbsent: ifAbsent
+            ifAbsent: expectedRevision == .absent,
+            policy: policy,
+            expectedRevision: expectedRevision,
+            expectedKeychainRevision: expectedKeychainRevision,
+            expectedCurrentPolicy: expectedCurrentPolicy
         )
         let output = try await runHelper(
             binary: binary,
@@ -394,8 +835,133 @@ extension VaultHelperClient: DependencyKey {
             providerID: providerID,
             allowedBaseUrl: normalized,
             authHeader: authHeader,
-            updatedAt: Date()
+            updatedAt: Date(),
+            accessPolicy: policy
         )
+    }
+
+    private static func runSetPolicyHelper(
+        binaryURL: @Sendable () -> URL?,
+        metadataStore: @Sendable () -> VaultMetadataStore,
+        pluginID: String,
+        providerID: String,
+        policy: VaultAccessPolicy,
+        expectedRevision: VaultRevisionExpectation,
+        expectedKeychainRevision: VaultRevisionExpectation?,
+        expectedCurrentPolicy: VaultCurrentPolicyExpectation,
+        expectedBaseURL: String?,
+        expectedAuthHeader: VaultAuthHeader?
+    ) async throws -> VaultProviderMetadata {
+        guard let binary = binaryURL() else {
+            throw VaultError.unavailable(.helperNotFound)
+        }
+        let normalizedExpectedURL: String? = if let expectedBaseURL, !expectedBaseURL.isEmpty {
+            try VaultLaunchSpec.normalizedBaseURLString(expectedBaseURL)
+        } else {
+            nil
+        }
+        let arguments = buildSetPolicyArguments(
+            pluginID: pluginID,
+            providerID: providerID,
+            policy: policy,
+            expectedRevision: expectedRevision,
+            expectedKeychainRevision: expectedKeychainRevision,
+            expectedCurrentPolicy: expectedCurrentPolicy,
+            expectedBaseURL: normalizedExpectedURL,
+            expectedAuthHeader: expectedAuthHeader
+        )
+        let output = try await runHelper(
+            binary: binary,
+            arguments: arguments,
+            stdinData: nil
+        )
+        guard output.exitCode == 0 else {
+            throw parseHelperError(stderr: output.stderr, stdout: output.stdout, exitCode: output.exitCode)
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let committed = try? decoder.decode(VaultProviderMetadata.self, from: output.stdout) {
+            return committed
+        }
+        if let stored = metadataStore().metadata(pluginID: pluginID, providerID: providerID) {
+            return stored
+        }
+        throw VaultError.processFailure("CtrlXVault set-policy returned an invalid reply payload.")
+    }
+
+    private static func encodeProbeList(_ providers: [(pluginID: String, providerID: String)]) -> String? {
+        let encoded = providers
+            .filter { !$0.pluginID.isEmpty && !$0.providerID.isEmpty }
+            .map { "\($0.pluginID):\($0.providerID)" }
+        return encoded.isEmpty ? nil : encoded.joined(separator: ",")
+    }
+
+    public static func decodeProbeList(_ raw: String?) -> [(pluginID: String, providerID: String)] {
+        guard let raw, !raw.isEmpty else { return [] }
+        return raw.split(separator: ",").compactMap { pair in
+            let parts = pair.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            let pluginID = String(parts[0]).trimmingCharacters(in: .whitespaces)
+            let providerID = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            guard ManagedAccountPlugin(rawValue: pluginID) != nil, !providerID.isEmpty else { return nil }
+            return (pluginID: pluginID, providerID: providerID)
+        }
+    }
+
+    private static func runInspectPoliciesHelper(
+        binaryURL: @Sendable () -> URL?,
+        pluginID: String?,
+        additionalProviders: [(pluginID: String, providerID: String)]
+    ) async throws -> [VaultPolicySyncEntry] {
+        guard let binary = binaryURL() else {
+            throw VaultError.unavailable(.helperNotFound)
+        }
+        var arguments = ["inspect-policies", "--json"]
+        if let pluginID, !pluginID.isEmpty {
+            arguments += ["--plugin", pluginID]
+        }
+        if let probe = encodeProbeList(additionalProviders) {
+            arguments += ["--probe", probe]
+        }
+        let output = try await runHelper(binary: binary, arguments: arguments, stdinData: nil)
+        guard output.exitCode == 0 else {
+            throw parseHelperError(stderr: output.stderr, stdout: output.stdout, exitCode: output.exitCode)
+        }
+        guard let entries = try? JSONDecoder().decode([VaultPolicySyncEntry].self, from: output.stdout) else {
+            throw VaultError.processFailure("CtrlXVault inspect-policies returned an invalid reply payload.")
+        }
+        return entries
+    }
+
+    private static func runSyncPoliciesHelper(
+        binaryURL: @Sendable () -> URL?,
+        pluginID: String?,
+        providerID: String?,
+        additionalProviders: [(pluginID: String, providerID: String)]
+    ) async throws -> VaultPolicySyncResult {
+        guard let binary = binaryURL() else {
+            throw VaultError.unavailable(.helperNotFound)
+        }
+        var arguments = ["sync-index", "--json"]
+        if let pluginID, !pluginID.isEmpty {
+            arguments += ["--plugin", pluginID]
+        }
+        if let providerID, !providerID.isEmpty {
+            arguments += ["--provider", providerID]
+        }
+        if let probe = encodeProbeList(additionalProviders) {
+            arguments += ["--probe", probe]
+        }
+        let output = try await runHelper(binary: binary, arguments: arguments, stdinData: nil)
+        guard output.exitCode == 0 else {
+            throw parseHelperError(stderr: output.stderr, stdout: output.stdout, exitCode: output.exitCode)
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let result = try? decoder.decode(VaultPolicySyncResult.self, from: output.stdout) else {
+            throw VaultError.processFailure("CtrlXVault sync-index returned an invalid reply payload.")
+        }
+        return result
     }
 
     private static func runExistsCheck(
@@ -404,22 +970,21 @@ extension VaultHelperClient: DependencyKey {
         providerID: String,
         expectedBaseURL: String,
         expectedAuthHeader: VaultAuthHeader,
-        expectedRevision: String?
+        expectedRevision: String?,
+        expectedPolicy: VaultAccessPolicy?
     ) async throws -> Bool {
         guard let binary = binaryURL() else {
             throw VaultError.unavailable(.helperNotFound)
         }
         let normalized = try VaultLaunchSpec.normalizedBaseURLString(expectedBaseURL)
-        var arguments = [
-            "exists",
-            "--plugin", pluginID,
-            "--provider", providerID,
-            "--url", normalized,
-            "--auth", expectedAuthHeader.rawValue,
-        ]
-        if let expectedRevision, !expectedRevision.isEmpty {
-            arguments += ["--expect-revision", expectedRevision]
-        }
+        let arguments = buildExistsArguments(
+            pluginID: pluginID,
+            providerID: providerID,
+            normalizedURL: normalized,
+            authHeader: expectedAuthHeader,
+            expectedRevision: expectedRevision,
+            expectedPolicy: expectedPolicy
+        )
         let output = try await runHelper(
             binary: binary,
             arguments: arguments,
@@ -431,9 +996,15 @@ extension VaultHelperClient: DependencyKey {
         struct ExistsReply: Decodable {
             let exists: Bool
             let metadata_matches: Bool
+            let revision_unreadable: Bool?
         }
         guard let reply = try? JSONDecoder().decode(ExistsReply.self, from: output.stdout) else {
             throw VaultError.processFailure("CtrlXVault exists returned an invalid reply payload.")
+        }
+        if reply.revision_unreadable == true {
+            throw VaultError.processFailure(
+                "CtrlXVault could not read Keychain revision non-interactively for \(pluginID)/\(providerID); unlock Mac and retry."
+            )
         }
         return reply.exists && reply.metadata_matches
     }
@@ -658,35 +1229,74 @@ extension VaultHelperClient: DependencyKey {
         }.value
     }
 
-    private static func parseHelperError(stderr: Data, stdout: Data, exitCode: Int32) -> VaultError {
+    /// Strips structured `[code] ` stderr prefix or unwraps a JSON error
+    /// envelope so downstream classifiers (such as
+    /// `VaultError.isCompanionMetadataCleanupPartialCommit`) see the exact
+    /// canonical message produced in-process (`R04` / `R08`).
+    private static func normalizeHelperErrorMessage(_ text: String, code: String) -> String {
+        struct JSONErrorBody: Decodable {
+            struct Detail: Decodable {
+                let code: String
+                let message: String
+            }
+            let error: Detail
+        }
+        if let data = text.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(JSONErrorBody.self, from: data),
+           decoded.error.code == code {
+            return decoded.error.message
+        }
+        let bracketPrefix = "[\(code)] "
+        if text.hasPrefix(bracketPrefix) {
+            return String(text.dropFirst(bracketPrefix.count))
+        }
+        return text
+    }
+
+    /// Parses `CtrlXVault` stderr/stdout into a structured `VaultError`.
+    /// Explicit helper error codes (`vault_partial_commit`, etc.) always take
+    /// precedence over raw OSStatus substrings such as `-25308` (`R04`).
+    public static func parseHelperError(stderr: Data, stdout: Data, exitCode: Int32) -> VaultError {
         // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
         let message = String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
         let fallback = String(decoding: stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         let text = message.isEmpty ? fallback : message
-        if text.contains("vault_touch_id_required") || text.contains("-25308") {
-            return .touchIDRequired(text)
+
+        // 1. Check explicit structured `[code]` / `vault_*` tokens first so a
+        //    `vault_partial_commit` containing `(OSStatus -25308)` is never
+        //    misclassified as `touchIDRequired`.
+        if text.contains("vault_partial_commit") {
+            return .partialCommit(normalizeHelperErrorMessage(text, code: "vault_partial_commit"))
+        }
+        if text.contains("vault_revision_mismatch") {
+            return .revisionMismatch(normalizeHelperErrorMessage(text, code: "vault_revision_mismatch"))
+        }
+        if text.contains("vault_entry_exists") {
+            return .entryAlreadyExists(normalizeHelperErrorMessage(text, code: "vault_entry_exists"))
+        }
+        if text.contains("vault_touch_id_required") {
+            return .touchIDRequired(normalizeHelperErrorMessage(text, code: "vault_touch_id_required"))
         }
         if text.contains("vault_cancelled") {
             return .userCancelled
         }
         if text.contains("vault_url_mismatch") {
-            return .urlMismatch(expected: text, bound: "")
+            return .urlMismatch(expected: normalizeHelperErrorMessage(text, code: "vault_url_mismatch"), bound: "")
         }
         if text.contains("vault_not_found") {
-            return .notFound(text)
+            return .notFound(normalizeHelperErrorMessage(text, code: "vault_not_found"))
         }
-        if text.contains("vault_unavailable") || text.contains("provisioning profile") {
+        if text.contains("vault_unavailable") {
             return .unavailable(.missingProvisioningProfile)
         }
-        if text.contains("vault_partial_commit") {
-            return .partialCommit(text)
+
+        // 2. Fallback substring matching for unstructured diagnostics.
+        if text.contains("-25308") {
+            return .touchIDRequired(text)
         }
-        if text.contains("vault_revision_mismatch") {
-            return .revisionMismatch(text)
-        }
-        if text.contains("vault_entry_exists") {
-            return .entryAlreadyExists(text)
+        if text.contains("provisioning profile") {
+            return .unavailable(.missingProvisioningProfile)
         }
         return .processFailure(text.isEmpty ? "CtrlXVault exited with status \(exitCode)." : text)
     }

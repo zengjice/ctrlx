@@ -79,7 +79,16 @@ extension AntigravityPluginCore: AgentProviderSelecting {
                     kind: .officialSubscription
                 )
             }
-            let hasVaultGemini = vaultMetadata.metadata(Self.pluginID, AntigravitySettings.legacyGeminiProviderID) != nil
+            let pluginVaultEntries = vaultMetadata.list().filter { $0.pluginID == Self.pluginID }
+            var vaultBadges: [String: String] = [:]
+            for entry in pluginVaultEntries {
+                vaultBadges[entry.providerID] = entry.effectiveAccessPolicy.badgeTitle
+            }
+            let vaultGeminiMeta = vaultMetadata.metadata(Self.pluginID, AntigravitySettings.legacyGeminiProviderID)
+            let hasVaultGemini = vaultGeminiMeta != nil
+            if let vaultGeminiMeta {
+                vaultBadges[AntigravitySettings.legacyGeminiProviderID] = vaultGeminiMeta.effectiveAccessPolicy.badgeTitle
+            }
             @Dependency(SecretsService.self) var secrets
             let hasLegacyKey = await secrets.hasSecret(AntigravityAuthentication.geminiKeychainAccount)
             let isConfiguredDefault = settings.effectiveSettingsDefaultProviderID() == AntigravitySettings.legacyGeminiProviderID
@@ -87,12 +96,14 @@ extension AntigravityPluginCore: AgentProviderSelecting {
         #else
             let managed: [AgentProviderOption] = []
             let hasVaultGemini = false
+            let vaultBadges: [String: String] = [:]
             let includeLegacyGemini = settings.effectiveSettingsDefaultProviderID() == AntigravitySettings.legacyGeminiProviderID
         #endif
         return settings.providerOptions(
             managedAccounts: managed,
             includeLegacyGemini: includeLegacyGemini,
-            legacyGeminiVaultBacked: hasVaultGemini
+            legacyGeminiVaultBacked: hasVaultGemini,
+            vaultBadges: vaultBadges
         )
     }
 

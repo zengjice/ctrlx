@@ -227,8 +227,239 @@
         }
 
         func vaultProviderMetadata(pluginID: String, providerID: String) -> VaultProviderMetadata? {
+            _ = pluginSettingsRevision
             @Dependency(VaultMetadataClient.self) var store
             return store.metadata(pluginID, providerID)
+        }
+
+        func isVaultPolicyOutOfSync(pluginID: String, providerID: String) -> Bool {
+            _ = pluginSettingsRevision
+            return vaultPolicyMismatches["\(pluginID).\(providerID)"] != nil
+        }
+
+        func vaultPolicySyncEntry(pluginID: String, providerID: String) -> VaultPolicySyncEntry? {
+            _ = pluginSettingsRevision
+            return vaultPolicySyncEntries["\(pluginID).\(providerID)"]
+        }
+
+        /// CAS expectations captured from the latest Settings load/refresh
+        /// snapshot for standalone Vault policy switches (e.g. standalone
+        /// Antigravity `gemini`), enabling `pending` dual-write recovery while
+        /// still rejecting concurrent CLI replacements (`R05` / `R06` / `R09`).
+        struct StandaloneVaultSwitchExpectations: Equatable {
+            let targetPolicy: VaultAccessPolicy
+            let expectedRevision: VaultRevisionExpectation
+            let expectedKeychainRevision: VaultRevisionExpectation
+            let expectedCurrentPolicy: VaultCurrentPolicyExpectation
+        }
+
+        func standaloneVaultSwitchExpectations(
+            for metadata: VaultProviderMetadata
+        ) -> StandaloneVaultSwitchExpectations {
+            let syncEntry = vaultPolicySyncEntry(pluginID: metadata.pluginID, providerID: metadata.providerID)
+            let currentPolicy = syncEntry?.keychainPolicy ?? metadata.effectiveAccessPolicy
+            let targetPolicy: VaultAccessPolicy = currentPolicy == .touchID ? .unattended : .touchID
+            let expectedIndexRevision: VaultRevisionExpectation = metadata.revision.map { .exact($0) } ?? .legacyWithoutRevision
+            let expectedKeychainRevision: VaultRevisionExpectation = if let syncEntry {
+                syncEntry.editorKeychainRevisionExpectation(indexMetadata: metadata)
+            } else {
+                expectedIndexRevision
+            }
+            let expectedCurrentPolicy: VaultCurrentPolicyExpectation = if let syncEntry {
+                syncEntry.keychainPolicy.map { .exact($0) } ?? .absent
+            } else {
+                .exact(metadata.effectiveAccessPolicy)
+            }
+            return StandaloneVaultSwitchExpectations(
+                targetPolicy: targetPolicy,
+                expectedRevision: expectedIndexRevision,
+                expectedKeychainRevision: expectedKeychainRevision,
+                expectedCurrentPolicy: expectedCurrentPolicy
+            )
+        }
+
+        func markVaultPolicyDesynced(
+            pluginID: String,
+            providerID: String,
+            actualKeychainPolicy: VaultAccessPolicy? = nil
+        ) async {
+            vaultPolicyMismatches["\(pluginID).\(providerID)"] = actualKeychainPolicy
+            await bumpPluginSettingsAndRepublish()
+        }
+
+        func clearVaultPolicyDesync(pluginID: String, providerID: String) {
+            vaultPolicyMismatches.removeValue(forKey: "\(pluginID).\(providerID)")
+        }
+
+        private func configuredVaultProviders(pluginID: String? = nil) -> [(pluginID: String, providerID: String)] {
+            var result: [(pluginID: String, providerID: String)] = []
+            let plugins: [ManagedAccountPlugin] = if let pluginID, let resolved = ManagedAccountPlugin(rawValue: pluginID) {
+                [resolved]
+            } else {
+                ManagedAccountPlugin.allCases
+            }
+            for plugin in plugins {
+                let id = plugin.pluginID
+                let data = pluginSettingsData(id: id)
+                switch plugin {
+                case .codex:
+                    for profile in CodexSettings.decode(from: data).providers
+                        where profile.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue {
+                        result.append((pluginID: id, providerID: profile.id))
+                    }
+                case .claudeCode:
+                    for profile in ClaudeCodeSettings.decode(from: data).providers
+                        where profile.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue {
+                        result.append((pluginID: id, providerID: profile.id))
+                    }
+                case .antigravity:
+                    for profile in AntigravitySettings.decode(from: data).providers
+                        where profile.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue {
+                        result.append((pluginID: id, providerID: profile.id))
+                    }
+                }
+            }
+            return result
+        }
+
+        /// Non-prompting comparison of `providers.json` (plus settings-configured
+        /// `vault_data_protection` providers) against Keychain slots (`R05`) so
+        /// stale, missing-index, missing-keychain, or unverifiable entries are
+        /// surfaced as `Vault · Out of Sync` rather than falsely promising Touch ID.
+        func refreshVaultPolicySyncStatus(republish: Bool = true) async {
+            @Dependency(VaultHelperClient.self) var vaultHelper
+            @Dependency(VaultMetadataClient.self) var vaultMeta
+            let configured = configuredVaultProviders()
+            let inspected: [VaultPolicySyncEntry]
+            do {
+                inspected = try await vaultHelper.inspectPolicies(nil, configured)
+            } catch {
+                var fallback = vaultPolicyMismatches
+                for item in configured {
+                    let key = "\(item.pluginID).\(item.providerID)"
+                    if fallback[key] == nil {
+                        fallback[key] = .some(nil)
+                    }
+                }
+                // R05: Also mark all indexed Vault bindings (including CLI-bound
+                // providers without `storage_mode` in settings.json and
+                // standalone Antigravity `gemini`) so verification failure never
+                // falls back to displaying unverified `Vault · Touch ID`.
+                for indexed in vaultMeta.list() {
+                    if fallback[indexed.id] == nil {
+                        fallback[indexed.id] = .some(nil)
+                    }
+                }
+                let changed = Set(vaultPolicyMismatches.keys) != Set(fallback.keys)
+                    || !vaultPolicySyncEntries.isEmpty
+                vaultPolicyMismatches = fallback
+                vaultPolicySyncEntries = [:]
+                if changed, republish {
+                    await bumpPluginSettingsAndRepublish()
+                }
+                return
+            }
+            var next: [String: VaultAccessPolicy?] = [:]
+            var nextEntries: [String: VaultPolicySyncEntry] = [:]
+            for entry in inspected {
+                nextEntries[entry.id] = entry
+                if entry.isOutOfSync {
+                    next[entry.id] = entry.keychainPolicy
+                }
+            }
+            let changed = Set(vaultPolicyMismatches.keys) != Set(next.keys)
+                || next.contains(where: { key, value in vaultPolicyMismatches[key] != value })
+                || vaultPolicySyncEntries != nextEntries
+            vaultPolicyMismatches = next
+            vaultPolicySyncEntries = nextEntries
+            if changed, republish {
+                await bumpPluginSettingsAndRepublish()
+            }
+        }
+
+        /// Reconciles `providers.json` policies from Keychain's authoritative
+        /// slots without prompting Touch ID (`R05`). Throws an explicit error
+        /// when any targeted entry is missing in Keychain or missing in
+        /// `providers.json` and therefore cannot be reconciled automatically.
+        func syncVaultPolicyIndex(pluginID: String? = nil, providerID: String? = nil) async throws {
+            @Dependency(VaultHelperClient.self) var vaultHelper
+            let configured = configuredVaultProviders(pluginID: pluginID)
+            let result = try await vaultHelper.syncPolicies(pluginID, providerID, configured)
+            if let pluginID, let providerID {
+                vaultPolicyMismatches.removeValue(forKey: "\(pluginID).\(providerID)")
+            } else if let pluginID {
+                vaultPolicyMismatches = vaultPolicyMismatches.filter { !$0.key.hasPrefix("\(pluginID).") }
+            } else {
+                vaultPolicyMismatches.removeAll()
+            }
+            await refreshVaultPolicySyncStatus(republish: false)
+            for unresolved in result.unresolved {
+                vaultPolicyMismatches[unresolved.id] = unresolved.keychainPolicy
+            }
+            await bumpPluginSettingsAndRepublish()
+            if !result.allResolved {
+                let details = result.unresolved.map { entry -> String in
+                    if entry.bindingMismatch {
+                        return "\(entry.pluginID)/\(entry.providerID) (Keychain credential is bound to a different Base URL or auth header; re-enter the API key in Edit to re-bind)"
+                    }
+                    if entry.keychainRevisionUnreadable {
+                        return "\(entry.pluginID)/\(entry.providerID) (Keychain revision could not be verified non-interactively; unlock Mac or re-save in Edit)"
+                    }
+                    if entry.bindingUnverifiable {
+                        return "\(entry.pluginID)/\(entry.providerID) (Keychain URL/auth binding could not be verified non-interactively; re-enter the API key in Edit)"
+                    }
+                    if let kc = entry.keychainPolicy {
+                        return "\(entry.pluginID)/\(entry.providerID) (missing in providers.json while Keychain holds \(kc.badgeTitle); switch policy or re-enter the API key in Edit)"
+                    }
+                    if entry.indexPolicy != nil {
+                        return "\(entry.pluginID)/\(entry.providerID) (missing in Keychain; re-enter the API key in Edit or remove the stale Vault entry)"
+                    }
+                    return "\(entry.pluginID)/\(entry.providerID) (missing in both Keychain and providers.json; re-enter the API key in Edit)"
+                }.joined(separator: "; ")
+                throw AgentProviderError("Could not reconcile all CtrlXVault entries from Keychain: \(details)")
+            }
+        }
+
+        /// CAS-protected policy switch (`R06`, `R09`) used by GUI actions
+        /// (including standalone Antigravity `gemini` Vault bindings).
+        @discardableResult
+        func switchVaultProviderPolicy(
+            pluginID: String,
+            providerID: String,
+            targetPolicy: VaultAccessPolicy,
+            expectedRevision: VaultRevisionExpectation,
+            expectedKeychainRevision: VaultRevisionExpectation? = nil,
+            expectedCurrentPolicy: VaultCurrentPolicyExpectation = .any,
+            expectedBaseURL: String,
+            expectedAuthHeader: VaultAuthHeader
+        ) async throws -> VaultProviderMetadata {
+            @Dependency(VaultHelperClient.self) var vaultHelper
+            do {
+                let updated = try await vaultHelper.setPolicyChecked(
+                    pluginID,
+                    providerID,
+                    targetPolicy,
+                    expectedRevision,
+                    expectedKeychainRevision,
+                    expectedCurrentPolicy,
+                    expectedBaseURL,
+                    expectedAuthHeader
+                )
+                clearVaultPolicyDesync(pluginID: pluginID, providerID: providerID)
+                await refreshVaultPolicySyncStatus(republish: false)
+                await bumpPluginSettingsAndRepublish()
+                return updated
+            } catch let error as VaultError {
+                if case .partialCommit = error {
+                    await refreshVaultPolicySyncStatus(republish: false)
+                    await markVaultPolicyDesynced(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        actualKeychainPolicy: targetPolicy
+                    )
+                }
+                throw error
+            }
         }
 
         /// Enriches `AgentProviderOption` entries for `codex` and `claude-code`
@@ -372,14 +603,25 @@
                 }
                 var allOptions: [AgentProviderOption] = [builtIn] + managed + [adc] + custom
                 if !settings.providers.contains(where: { $0.id == AntigravitySettings.legacyGeminiProviderID }) {
-                    let hasVaultGemini = vaultMeta.metadata(id, AntigravitySettings.legacyGeminiProviderID) != nil
+                    let vaultGeminiMeta = vaultMeta.metadata(id, AntigravitySettings.legacyGeminiProviderID)
+                    let hasVaultGemini = vaultGeminiMeta != nil
                     let isConfiguredLegacyDefault = settings.effectiveSettingsDefaultProviderID() == AntigravitySettings.legacyGeminiProviderID
                     if hasLegacyAntigravityGeminiKey || hasVaultGemini || isConfiguredLegacyDefault {
+                        let geminiBadge: String
+                        if hasVaultGemini {
+                            if vaultPolicyMismatches["\(id).\(AntigravitySettings.legacyGeminiProviderID)"] != nil {
+                                geminiBadge = "Vault · Out of Sync"
+                            } else {
+                                geminiBadge = (vaultGeminiMeta?.effectiveAccessPolicy ?? .touchID).badgeTitle
+                            }
+                        } else {
+                            geminiBadge = "Legacy"
+                        }
                         allOptions.append(AgentProviderOption(
                             id: AntigravitySettings.legacyGeminiProviderID,
                             name: AntigravitySettings.legacyGeminiProvider.name,
                             kind: .customAPI,
-                            storageBadge: hasVaultGemini ? "Vault · Touch ID" : "Legacy"
+                            storageBadge: geminiBadge
                         ))
                     }
                 }
@@ -437,10 +679,12 @@
             storageMode: String?,
             vaultMeta: VaultMetadataClient
         ) -> String {
-            if
-                storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
-                || vaultMeta.metadata(pluginID, providerID) != nil {
-                return "Vault · Touch ID"
+            let meta = vaultMeta.metadata(pluginID, providerID)
+            if storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue || meta != nil {
+                guard let meta, vaultPolicyMismatches["\(pluginID).\(providerID)"] == nil else {
+                    return "Vault · Out of Sync"
+                }
+                return meta.effectiveAccessPolicy.badgeTitle
             }
             if VaultLaunchSpec.isLoopbackBaseURL(baseURL) {
                 return "Local"
@@ -611,7 +855,8 @@
             providerID: String,
             baseURL: String,
             authHeader: VaultAuthHeader,
-            deleteLegacy: Bool
+            deleteLegacy: Bool,
+            policy: VaultAccessPolicy? = nil
         ) async throws {
             @Dependency(SecretsService.self) var secrets
             @Dependency(VaultHelperClient.self) var vaultHelper
@@ -622,7 +867,19 @@
             let normalized = try VaultLaunchSpec.normalizedBaseURLString(baseURL)
             let written: VaultProviderMetadata
             do {
-                written = try await vaultHelper.setSecretIfAbsent(pluginID, providerID, normalized, authHeader, secret)
+                if let policy {
+                    written = try await vaultHelper.setSecretWithPolicy(
+                        pluginID,
+                        providerID,
+                        normalized,
+                        authHeader,
+                        secret,
+                        policy,
+                        true
+                    )
+                } else {
+                    written = try await vaultHelper.setSecretIfAbsent(pluginID, providerID, normalized, authHeader, secret)
+                }
             } catch VaultError.entryAlreadyExists {
                 throw AgentProviderError(
                     "'\(providerID)' already has a CtrlXVault credential. Reload Settings to review it; neither CtrlXVault nor the legacy Keychain entry was modified."
@@ -631,14 +888,68 @@
             // Persist storage_mode FIRST and verify it succeeded before touching
             // the legacy Keychain entry; on settings write failure, conditionally
             // roll back our exact written revision so concurrent updates are safe (D04).
+            // Never swallow rollback failures (`R08`): a leftover `.unattended`
+            // credential must be surfaced explicitly and reflected in the UI.
             do {
                 try await markProviderStorageMode(pluginID: pluginID, providerID: providerID, mode: .vaultDataProtection)
             } catch {
-                if let revision = written.revision {
-                    _ = try? await vaultHelper.removeSecretIfRevision(pluginID, providerID, revision)
+                let policyLabel = written.effectiveAccessPolicy.badgeTitle
+                if let revision = written.revision, !revision.isEmpty {
+                    let removed: Bool
+                    do {
+                        removed = try await vaultHelper.removeSecretIfRevision(pluginID, providerID, revision)
+                    } catch let vaultError as VaultError where vaultError.isCompanionMetadataCleanupPartialCommit {
+                        // R04 / R08: Keychain secret was deleted, but cleaning up its
+                        // companion metadata failed before `providers.json` was updated.
+                        // Always include `--if-revision` so manual cleanup can never
+                        // delete a concurrently written replacement credential.
+                        await refreshLegacyAntigravityGeminiKeyState(republish: false)
+                        await refreshVaultPolicySyncStatus(republish: false)
+                        await bumpPluginSettingsAndRepublish()
+                        throw AgentProviderError(
+                            "\(error.localizedDescription) Additionally, rollback removed the CtrlXVault Keychain secret for '\(providerID)', but cleaning up its companion metadata failed (\(vaultError.localizedDescription)). Run `ctrlx vault rm --plugin \(pluginID) --provider \(providerID) --if-revision \(revision)` to complete revision-guarded metadata and index cleanup."
+                        )
+                    } catch let VaultError.partialCommit(detail) {
+                        // R08: `removeSecretAtomically` already deleted the Keychain
+                        // credential; only committing `providers.json` failed. Never
+                        // assert the credential remains stored or suggest `ctrlx vault rm`.
+                        await refreshLegacyAntigravityGeminiKeyState(republish: false)
+                        await refreshVaultPolicySyncStatus(republish: false)
+                        await bumpPluginSettingsAndRepublish()
+                        throw AgentProviderError(
+                            "\(error.localizedDescription) Additionally, rollback removed the CtrlXVault Keychain credential for '\(providerID)', but updating providers.json failed (\(detail)). The Keychain secret is no longer stored; repair ~/.ctrlx/vault/providers.json or inspect with `ctrlx vault ls` to clean up any stale index entry."
+                        )
+                    } catch let rollbackError {
+                        await refreshLegacyAntigravityGeminiKeyState(republish: false)
+                        await refreshVaultPolicySyncStatus(republish: false)
+                        await bumpPluginSettingsAndRepublish()
+                        throw AgentProviderError(
+                            "\(error.localizedDescription) Additionally, rolling back the newly stored CtrlXVault credential for '\(providerID)' (\(policyLabel)) did not complete (\(rollbackError.localizedDescription)). The credential remains stored in CtrlXVault under \(policyLabel); retry Migrate, switch its policy in Settings, or remove it via `ctrlx vault rm --plugin \(pluginID) --provider \(providerID) --if-revision \(revision)`."
+                        )
+                    }
+                    if !removed {
+                        // R08: Another operation replaced the Vault entry before
+                        // conditional rollback ran. Never assert our stale policy
+                        // or instruct unconditional `ctrlx vault rm` that could
+                        // delete the newer credential.
+                        await refreshLegacyAntigravityGeminiKeyState(republish: false)
+                        await refreshVaultPolicySyncStatus(republish: false)
+                        await bumpPluginSettingsAndRepublish()
+                        throw AgentProviderError(
+                            "\(error.localizedDescription) Additionally, CtrlXVault did not roll back the credential for '\(providerID)' because it was concurrently modified by another operation. CtrlX left the newer CtrlXVault credential untouched; reload Settings or inspect with `ctrlx vault ls` to review its current binding and policy."
+                        )
+                    }
+                } else {
+                    await refreshLegacyAntigravityGeminiKeyState(republish: false)
+                    await refreshVaultPolicySyncStatus(republish: false)
+                    await bumpPluginSettingsAndRepublish()
+                    throw AgentProviderError(
+                        "\(error.localizedDescription) Additionally, rolling back the newly stored CtrlXVault credential for '\(providerID)' (\(policyLabel)) did not complete (no rollback revision was returned by CtrlXVault). Inspect with `ctrlx vault ls` or reload Settings to review the credential before removing it."
+                    )
                 }
                 throw error
             }
+            clearVaultPolicyDesync(pluginID: pluginID, providerID: providerID)
             if deleteLegacy {
                 try await secrets.deleteSecret(legacyAccount)
             }
@@ -731,6 +1042,9 @@
             }
             vaultDirectoryWatcher = watcher
             watcher.start()
+            Task { @MainActor [weak self] in
+                await self?.refreshVaultPolicySyncStatus(republish: true)
+            }
         }
 
         func stopVaultDirectoryWatcher() {
@@ -761,6 +1075,7 @@
                 await reconcileManagedAccountHooks(for: pluginID)
             }
             await refreshLegacyAntigravityGeminiKeyState(republish: false)
+            await refreshVaultPolicySyncStatus(republish: false)
             await bumpPluginSettingsAndRepublish()
             Task { [weak self] in
                 await self?.refreshDashboardNow(force: true)
@@ -926,17 +1241,22 @@
                 if pluginID == CodexPluginCore.pluginID {
                     let profile = CodexSettings.decode(from: pluginSettingsData(id: pluginID))
                         .providers.first(where: { $0.id == providerID })
+                    let meta = vaultMeta.metadata(pluginID, providerID)
                     let name = profile?.name ?? providerID
-                    let url = vaultMeta.metadata(pluginID, providerID)?.allowedBaseUrl ?? profile?.baseURL ?? ""
-                    let isVault = profile?.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
-                        || vaultMeta.metadata(pluginID, providerID) != nil
+                    let url = meta?.allowedBaseUrl ?? profile?.baseURL ?? ""
+                    let isVault = profile?.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue || meta != nil
+                    let vaultLabel: String = if let meta, vaultPolicyMismatches["\(pluginID).\(providerID)"] == nil {
+                        meta.effectiveAccessPolicy.shortLabel
+                    } else {
+                        "Out of Sync"
+                    }
                     let isLoopback = VaultLaunchSpec.isLoopbackBaseURL(url)
                     return (
                         providerID,
                         name,
                         ActivePaneAccountBadge(
                             label: name,
-                            detail: isVault ? "CtrlXVault (Touch ID) · \(url)" : (isLoopback ? "Local API · \(url)" : "Legacy API · \(url)"),
+                            detail: isVault ? "CtrlXVault (\(vaultLabel)) · \(url)" : (isLoopback ? "Local API · \(url)" : "Legacy API · \(url)"),
                             isVault: isVault,
                             isLegacyAPI: !isVault && !isLoopback,
                             providerID: providerID
@@ -958,19 +1278,24 @@
                     }
                     let profile = AntigravitySettings.decode(from: pluginSettingsData(id: pluginID))
                         .providers.first(where: { $0.id == providerID })
+                    let meta = vaultMeta.metadata(pluginID, providerID)
                     let name = profile?.name ?? (providerID == AntigravitySettings.legacyGeminiProviderID ? AntigravitySettings.legacyGeminiProvider.name : providerID)
-                    let url = vaultMeta.metadata(pluginID, providerID)?.allowedBaseUrl
+                    let url = meta?.allowedBaseUrl
                         ?? profile?.baseURL
                         ?? (providerID == AntigravitySettings.legacyGeminiProviderID ? AntigravitySettings.officialGeminiBaseURL : "")
-                    let isVault = profile?.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
-                        || vaultMeta.metadata(pluginID, providerID) != nil
+                    let isVault = profile?.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue || meta != nil
+                    let vaultLabel: String = if let meta, vaultPolicyMismatches["\(pluginID).\(providerID)"] == nil {
+                        meta.effectiveAccessPolicy.shortLabel
+                    } else {
+                        "Out of Sync"
+                    }
                     let isLoopback = VaultLaunchSpec.isLoopbackBaseURL(url)
                     return (
                         providerID,
                         name,
                         ActivePaneAccountBadge(
                             label: name,
-                            detail: isVault ? "CtrlXVault (Touch ID) · \(url)" : (isLoopback ? "Local API · \(url)" : "Legacy API · \(url)"),
+                            detail: isVault ? "CtrlXVault (\(vaultLabel)) · \(url)" : (isLoopback ? "Local API · \(url)" : "Legacy API · \(url)"),
                             isVault: isVault,
                             isLegacyAPI: !isVault && !isLoopback,
                             providerID: providerID
@@ -979,17 +1304,22 @@
                 } else {
                     let profile = ClaudeCodeSettings.decode(from: pluginSettingsData(id: pluginID))
                         .providers.first(where: { $0.id == providerID })
+                    let meta = vaultMeta.metadata(pluginID, providerID)
                     let name = profile?.name ?? providerID
-                    let url = vaultMeta.metadata(pluginID, providerID)?.allowedBaseUrl ?? profile?.baseURL ?? ""
-                    let isVault = profile?.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
-                        || vaultMeta.metadata(pluginID, providerID) != nil
+                    let url = meta?.allowedBaseUrl ?? profile?.baseURL ?? ""
+                    let isVault = profile?.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue || meta != nil
+                    let vaultLabel: String = if let meta, vaultPolicyMismatches["\(pluginID).\(providerID)"] == nil {
+                        meta.effectiveAccessPolicy.shortLabel
+                    } else {
+                        "Out of Sync"
+                    }
                     let isLoopback = VaultLaunchSpec.isLoopbackBaseURL(url)
                     return (
                         providerID,
                         name,
                         ActivePaneAccountBadge(
                             label: name,
-                            detail: isVault ? "CtrlXVault (Touch ID) · \(url)" : (isLoopback ? "Local API · \(url)" : "Legacy API · \(url)"),
+                            detail: isVault ? "CtrlXVault (\(vaultLabel)) · \(url)" : (isLoopback ? "Local API · \(url)" : "Legacy API · \(url)"),
                             isVault: isVault,
                             isLegacyAPI: !isVault && !isLoopback,
                             providerID: providerID

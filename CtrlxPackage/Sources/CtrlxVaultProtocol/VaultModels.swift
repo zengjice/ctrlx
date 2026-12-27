@@ -366,6 +366,370 @@ public enum VaultAuthHeader: String, Codable, Sendable, CaseIterable {
     }
 }
 
+/// Controls whether launching an Agent with a CtrlXVault-protected API key
+/// requires interactive Touch ID / macOS password confirmation or can run
+/// unattended (Remote Viewer, Workflow, Orbie, offline CLI) after first unlock.
+///
+/// All mutating operations (`set`, `set-policy`, `rm`) ALWAYS require local
+/// device owner authentication regardless of this policy.
+public enum VaultAccessPolicy: String, Codable, Sendable, Equatable, CaseIterable, Identifiable {
+    /// Strict: `WhenUnlockedThisDeviceOnly` + `.userPresence` on every launch.
+    case touchID = "touch_id"
+    /// Remote-ready: `AfterFirstUnlockThisDeviceOnly`, no `.userPresence` on launch.
+    case unattended
+
+    public var id: String {
+        rawValue
+    }
+
+    /// Default policy for newly created or migrated HTTPS custom API providers.
+    public static let defaultForNewProvider: VaultAccessPolicy = .unattended
+
+    public var cliFlagValue: String {
+        switch self {
+        case .touchID: "touch-id"
+        case .unattended: "unattended"
+        }
+    }
+
+    public var badgeTitle: String {
+        switch self {
+        case .touchID: "Vault · Touch ID"
+        case .unattended: "Vault · Remote"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .touchID: "Touch ID"
+        case .unattended: "Remote"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .touchID: "Touch ID (strict, local Mac only)"
+        case .unattended: "Remote (allow Remote Viewer / Workflow / lock-screen)"
+        }
+    }
+
+    public static func fromCLIFlag(_ value: String) -> VaultAccessPolicy? {
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "touch-id",
+             "touch_id",
+             "touchid",
+             "strict":
+            .touchID
+        case "unattended",
+             "remote":
+            .unattended
+        default:
+            nil
+        }
+    }
+}
+
+/// Non-secret binding summary read directly from Data Protection Keychain.
+/// Allows policy switching and unattended preflight to verify Keychain truth
+/// without exposing secret plaintext outside `CtrlXVault`.
+public struct VaultStoredBinding: Sendable, Equatable {
+    public let allowedBaseUrl: String
+    public let authHeader: VaultAuthHeader
+    public let accessPolicy: VaultAccessPolicy
+
+    public init(
+        allowedBaseUrl: String,
+        authHeader: VaultAuthHeader,
+        accessPolicy: VaultAccessPolicy
+    ) {
+        self.allowedBaseUrl = allowedBaseUrl
+        self.authHeader = authHeader
+        self.accessPolicy = accessPolicy
+    }
+}
+
+/// Four-state compare-and-swap revision expectation (`R02` / `R06`) shared by
+/// `storeSecretAtomically` and `updatePolicyAtomically` so GUI forms never
+/// overwrite concurrent policy or credential updates, even for pre-revision
+/// legacy entries or deleted entries.
+public enum VaultRevisionExpectation: Sendable, Equatable {
+    /// Unconditional (used by direct CLI mutations).
+    case any
+    /// Entry must not exist yet in `providers.json` (and Keychain unless paired
+    /// with an explicit `VaultCurrentPolicyExpectation.exact`) (`--if-absent`).
+    case absent
+    /// Entry must exist in `providers.json` with `revision == nil`
+    /// (`--if-legacy-no-revision`).
+    case legacyWithoutRevision
+    /// Entry must exist in `providers.json` with `revision == expected`
+    /// (`--if-revision <rev>`).
+    case exact(String)
+
+    /// Encodes a Keychain-specific revision expectation for `--expect-keychain-revision`
+    /// without colliding with literal `"none"` or `"legacy"` strings.
+    public var keychainCLIFlagValue: String? {
+        switch self {
+        case .any: nil
+        case .absent: "none"
+        case .legacyWithoutRevision: "legacy"
+        case let .exact(rev): "rev:\(rev)"
+        }
+    }
+
+    public static func fromKeychainCLIFlag(_ raw: String) -> Self? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed.lowercased() {
+        case "none",
+             "absent":
+            return .absent
+        case "legacy":
+            return .legacyWithoutRevision
+        default:
+            guard trimmed.hasPrefix("rev:") else { return nil }
+            let rev = String(trimmed.dropFirst(4))
+            guard !rev.isEmpty else { return nil }
+            return .exact(rev)
+        }
+    }
+}
+
+/// Distinguishes non-interactive Keychain revision probe outcomes (`R02` / `R06`)
+/// so unreadable attributes (`errSecInteractionNotAllowed`) and interrupted
+/// dual-writes (`pending: true`) are never confused with confirmed pre-revision
+/// legacy items.
+public enum VaultStoredRevisionState: Sendable, Equatable {
+    /// No matching Keychain slot exists for `(pluginID, providerID)`.
+    case itemNotFound
+    /// Slot attributes were read cleanly (`errSecSuccess` + dictionary) with no revision attribute.
+    case legacyNoRevision
+    /// Slot attributes were read cleanly and carry the non-empty write revision.
+    case revision(String)
+    /// Companion metadata is durably marked `pending: true` from an interrupted
+    /// dual-write (`R03` / `R05` / `R06`), carrying non-secret target and prior
+    /// revisions so authorized GUI Edit recovery can pass CAS while still
+    /// failing closed for `exists`, `inspectPolicies`, and `sync`.
+    case pending(targetRevision: String?, priorRevision: String?)
+    /// Slot exists, but attributes could not be read non-interactively (e.g. `errSecInteractionNotAllowed`).
+    case unreadable
+
+    public var isUnreadableOrPending: Bool {
+        switch self {
+        case .unreadable,
+             .pending:
+            true
+        case .itemNotFound,
+             .legacyNoRevision,
+             .revision:
+            false
+        }
+    }
+
+    public var pendingTargetRevision: String? {
+        if case let .pending(target, _) = self {
+            return target
+        }
+        return nil
+    }
+}
+
+/// Lock-held Keychain policy expectation (`R02` / `R06`) paired with
+/// `VaultRevisionExpectation` so stale GUI forms are rejected even if a
+/// concurrent CLI policy upgrade hit an index `partialCommit` (Keychain
+/// upgraded while `providers.json` revision stayed unchanged) or restored a
+/// previously missing index entry.
+public enum VaultCurrentPolicyExpectation: Sendable, Equatable {
+    /// Do not constrain the current Keychain slot state (CLI direct writes).
+    case any
+    /// Keychain must currently hold NO credential for `(pluginID, providerID)` (`none`).
+    case absent
+    /// Keychain's authoritative policy must currently equal the given value (`touch-id` / `unattended`).
+    case exact(VaultAccessPolicy)
+
+    public var cliFlagValue: String? {
+        switch self {
+        case .any: nil
+        case .absent: "none"
+        case let .exact(policy): policy.cliFlagValue
+        }
+    }
+
+    public static func fromCLIFlag(_ raw: String) -> Self? {
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized == "none" || normalized == "absent" {
+            return .absent
+        }
+        guard let policy = VaultAccessPolicy.fromCLIFlag(normalized) else { return nil }
+        return .exact(policy)
+    }
+}
+
+/// Non-secret Keychain binding identity (`authHeader` + normalized `allowedBaseUrl`)
+/// persisted in `kSecAttrLabel` so non-prompting inspection and index sync (`R05`)
+/// can verify URL/auth-header consistency after a `partialCommit` without
+/// decrypting secrets or prompting Touch ID.
+public struct VaultStoredBindingIdentity: Codable, Sendable, Equatable {
+    public let allowedBaseUrl: String
+    public let authHeader: VaultAuthHeader
+
+    public init(allowedBaseUrl: String, authHeader: VaultAuthHeader) {
+        self.allowedBaseUrl = allowedBaseUrl
+        self.authHeader = authHeader
+    }
+}
+
+/// Non-prompting read state of Keychain's non-secret binding attribute (`R05`).
+public enum VaultStoredBindingState: Sendable, Equatable {
+    case itemNotFound
+    case legacyNoBinding
+    case binding(VaultStoredBindingIdentity)
+    case unreadable
+}
+
+/// Non-secret policy consistency snapshot comparing `providers.json` against
+/// the authoritative Keychain slot without reading secret data or prompting
+/// Touch ID (`R05`).
+public struct VaultPolicySyncEntry: Codable, Sendable, Equatable, Identifiable {
+    public var id: String {
+        "\(pluginID).\(providerID)"
+    }
+
+    public let pluginID: String
+    public let providerID: String
+    /// `nil` when a provider is configured as `vault_data_protection` in
+    /// settings but missing from `providers.json`.
+    public let indexPolicy: VaultAccessPolicy?
+    /// `nil` when no matching Keychain slot exists.
+    public let keychainPolicy: VaultAccessPolicy?
+    /// Revision stored in `providers.json` (`nil` when missing or legacy pre-revision).
+    public let indexRevision: String?
+    /// Revision read non-interactively from Keychain (`nil` when missing, legacy, or unreadable).
+    public let keychainRevision: String?
+    /// `true` when Keychain slot exists but its revision attribute could not be read non-interactively
+    /// or its companion metadata is marked `pending: true`.
+    public let keychainRevisionUnreadable: Bool
+    /// Non-secret pending target revision when Keychain companion metadata is
+    /// durably marked `pending: true` (`R05` / `R06`), allowing authorized GUI
+    /// Edit recovery to pass CAS without weakening concurrency checks.
+    public let keychainPendingRevision: String?
+    /// `true` when Keychain's non-secret binding (`allowedBaseUrl` / `authHeader`)
+    /// disagrees with `providers.json` (for example after a URL or auth-header
+    /// re-bind hit `partialCommit`).
+    public let bindingMismatch: Bool
+    /// `true` when Keychain's non-secret binding could not be verified
+    /// non-interactively (for example unreadable/corrupt attribute or pre-upgrade
+    /// `.touchID` entry whose revision drifted without a stored binding attribute).
+    public let bindingUnverifiable: Bool
+
+    public var isRevisionOutOfSync: Bool {
+        if keychainRevisionUnreadable || keychainPendingRevision != nil {
+            return true
+        }
+        guard let keychainRevision else {
+            return false
+        }
+        return indexRevision != keychainRevision
+    }
+
+    public var isOutOfSync: Bool {
+        guard let indexPolicy, let keychainPolicy else {
+            return true
+        }
+        return keychainPolicy != indexPolicy
+            || isRevisionOutOfSync
+            || bindingMismatch
+            || bindingUnverifiable
+    }
+
+    /// Computes the Keychain-side CAS revision expectation used by GUI Edit
+    /// forms (`R02` / `R05` / `R06`).
+    public func editorKeychainRevisionExpectation(indexMetadata: VaultProviderMetadata?) -> VaultRevisionExpectation {
+        if keychainPolicy == nil {
+            return .absent
+        }
+        if let keychainRevision {
+            return .exact(keychainRevision)
+        }
+        if let keychainPendingRevision {
+            return .exact(keychainPendingRevision)
+        }
+        if keychainRevisionUnreadable {
+            return indexMetadata?.revision.map { .exact($0) } ?? .legacyWithoutRevision
+        }
+        return .legacyWithoutRevision
+    }
+
+    public init(
+        pluginID: String,
+        providerID: String,
+        indexPolicy: VaultAccessPolicy?,
+        keychainPolicy: VaultAccessPolicy?,
+        indexRevision: String? = nil,
+        keychainRevision: String? = nil,
+        keychainRevisionUnreadable: Bool = false,
+        keychainPendingRevision: String? = nil,
+        bindingMismatch: Bool = false,
+        bindingUnverifiable: Bool = false
+    ) {
+        self.pluginID = pluginID
+        self.providerID = providerID
+        self.indexPolicy = indexPolicy
+        self.keychainPolicy = keychainPolicy
+        self.indexRevision = indexRevision
+        self.keychainRevision = keychainRevision
+        self.keychainRevisionUnreadable = keychainRevisionUnreadable
+        self.keychainPendingRevision = keychainPendingRevision
+        self.bindingMismatch = bindingMismatch
+        self.bindingUnverifiable = bindingUnverifiable
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case pluginID = "plugin_id"
+        case providerID = "provider_id"
+        case indexPolicy = "index_policy"
+        case keychainPolicy = "keychain_policy"
+        case indexRevision = "index_revision"
+        case keychainRevision = "keychain_revision"
+        case keychainRevisionUnreadable = "keychain_revision_unreadable"
+        case keychainPendingRevision = "keychain_pending_revision"
+        case bindingMismatch = "binding_mismatch"
+        case bindingUnverifiable = "binding_unverifiable"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.pluginID = try container.decode(String.self, forKey: .pluginID)
+        self.providerID = try container.decode(String.self, forKey: .providerID)
+        self.indexPolicy = try container.decodeIfPresent(VaultAccessPolicy.self, forKey: .indexPolicy)
+        self.keychainPolicy = try container.decodeIfPresent(VaultAccessPolicy.self, forKey: .keychainPolicy)
+        self.indexRevision = try container.decodeIfPresent(String.self, forKey: .indexRevision)
+        self.keychainRevision = try container.decodeIfPresent(String.self, forKey: .keychainRevision)
+        self.keychainRevisionUnreadable = try container.decodeIfPresent(Bool.self, forKey: .keychainRevisionUnreadable) ?? false
+        self.keychainPendingRevision = try container.decodeIfPresent(String.self, forKey: .keychainPendingRevision)
+        self.bindingMismatch = try container.decodeIfPresent(Bool.self, forKey: .bindingMismatch) ?? false
+        self.bindingUnverifiable = try container.decodeIfPresent(Bool.self, forKey: .bindingUnverifiable) ?? false
+    }
+}
+
+/// Result of non-prompting `sync-index` reconciliation (`R05`): separates
+/// entries verified/reconciled from Keychain from unilateral-missing entries
+/// that require explicit user action (re-entering key or removing stale config).
+public struct VaultPolicySyncResult: Codable, Sendable, Equatable {
+    public let synced: [VaultProviderMetadata]
+    public let unresolved: [VaultPolicySyncEntry]
+
+    public var allResolved: Bool {
+        unresolved.isEmpty
+    }
+
+    public init(
+        synced: [VaultProviderMetadata],
+        unresolved: [VaultPolicySyncEntry] = []
+    ) {
+        self.synced = synced
+        self.unresolved = unresolved
+    }
+}
+
 /// JSON payload stored inside macOS Data Protection Keychain under
 /// `com.gravtice.ctrlx.vault.provider`, binding `secret` strictly to
 /// `allowedBaseUrl`.
@@ -378,6 +742,20 @@ public struct VaultProviderSecretRecord: Codable, Sendable, Equatable {
     public let allowedBaseUrl: String
     public let authHeader: VaultAuthHeader
     public let secret: String
+    /// Access policy stored with the credential. `nil` on pre-policy items
+    /// fails closed to `.touchID` so existing strict items are never silently
+    /// downgraded.
+    public let accessPolicy: VaultAccessPolicy?
+    /// Monotonic write revision minted alongside `providers.json` (`R02` / `R06`)
+    /// so same-policy key replacements followed by index `partialCommit` are
+    /// still detected by Keychain-backed CAS checks across rotation, policy
+    /// switches, and conditional deletes. `nil` on legacy items written before
+    /// Keychain revision tracking remains backward-compatible.
+    public let revision: String?
+
+    public var effectiveAccessPolicy: VaultAccessPolicy {
+        accessPolicy ?? .touchID
+    }
 
     public init(
         version: Int = Self.currentVersion,
@@ -385,7 +763,9 @@ public struct VaultProviderSecretRecord: Codable, Sendable, Equatable {
         providerID: String,
         allowedBaseUrl: String,
         authHeader: VaultAuthHeader,
-        secret: String
+        secret: String,
+        accessPolicy: VaultAccessPolicy? = nil,
+        revision: String? = nil
     ) {
         self.version = version
         self.pluginID = pluginID
@@ -393,6 +773,8 @@ public struct VaultProviderSecretRecord: Codable, Sendable, Equatable {
         self.allowedBaseUrl = allowedBaseUrl
         self.authHeader = authHeader
         self.secret = secret
+        self.accessPolicy = accessPolicy
+        self.revision = revision
     }
 }
 
@@ -408,10 +790,18 @@ public struct VaultProviderMetadata: Codable, Sendable, Equatable, Identifiable 
     public let allowedBaseUrl: String
     public let authHeader: VaultAuthHeader
     public let updatedAt: Date
-    /// Monotonic per-write token minted by `CtrlXVault set` so migration
-    /// checkpoints (`R23`) and conflict rollbacks (`R36`) verify exact write
-    /// provenance instead of matching only `(allowedBaseUrl, authHeader)`.
+    /// Monotonic per-write token minted by `CtrlXVault set` / `set-policy` so
+    /// migration checkpoints (`R23`) and conflict rollbacks (`R36`) verify exact
+    /// write provenance instead of matching only `(allowedBaseUrl, authHeader)`.
     public let revision: String?
+    /// Non-secret display mirror of the Keychain slot's access policy. `nil` on
+    /// legacy index entries fails closed to `.touchID`. Runtime authorization
+    /// ALWAYS consults Keychain slots directly rather than trusting this index.
+    public let accessPolicy: VaultAccessPolicy?
+
+    public var effectiveAccessPolicy: VaultAccessPolicy {
+        accessPolicy ?? .touchID
+    }
 
     public init(
         pluginID: String,
@@ -419,7 +809,8 @@ public struct VaultProviderMetadata: Codable, Sendable, Equatable, Identifiable 
         allowedBaseUrl: String,
         authHeader: VaultAuthHeader,
         updatedAt: Date = Date(),
-        revision: String? = nil
+        revision: String? = nil,
+        accessPolicy: VaultAccessPolicy? = nil
     ) {
         self.pluginID = pluginID
         self.providerID = providerID
@@ -427,6 +818,7 @@ public struct VaultProviderMetadata: Codable, Sendable, Equatable, Identifiable 
         self.authHeader = authHeader
         self.updatedAt = updatedAt
         self.revision = revision
+        self.accessPolicy = accessPolicy
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -436,6 +828,7 @@ public struct VaultProviderMetadata: Codable, Sendable, Equatable, Identifiable 
         case authHeader = "auth_header"
         case updatedAt = "updated_at"
         case revision
+        case accessPolicy = "access_policy"
     }
 }
 
@@ -500,6 +893,14 @@ public enum VaultProviderStorageMode: String, Codable, Sendable, Equatable {
 public enum VaultLaunchSpec {
     public static let bundleIdentifier = "com.gravtice.ctrlx.vault"
     public static let keychainService = "com.gravtice.ctrlx.vault.provider"
+    /// Companion non-secret metadata service (`AfterFirstUnlockThisDeviceOnly`,
+    /// same signed Data Protection Keychain access group, zero secrets) storing
+    /// per-slot `{revision, allowedBaseUrl, authHeader}` so non-prompting reads
+    /// (`inspect-policies`, `sync-index`, `exists`, `preflight`) work reliably
+    /// on `.touchID` items where macOS Data Protection Keychain always returns
+    /// `errSecInteractionNotAllowed` for `kSecReturnAttributes` on `.userPresence`
+    /// items.
+    public static let keychainMetaService = "com.gravtice.ctrlx.vault.meta"
     public static let baseURLPlaceholder = "__CTRLX_VAULT_BASE_URL__"
     public static let tokenPrefix = "ctrlx-tok-"
     /// Codex appends `/app-server-control/app-server-control.sock` (43 bytes)
@@ -509,6 +910,23 @@ public enum VaultLaunchSpec {
 
     public static func keychainAccount(pluginID: String, providerID: String) -> String {
         "agent-provider.\(pluginID).\(providerID)"
+    }
+
+    /// Two collision-free Keychain account slots with immutable ACLs:
+    /// - `.touchID`: `agent-provider.<plugin>.<provider>` (backward compatible
+    ///   with all pre-existing strict Keychain items)
+    /// - `.unattended`: `agent-provider-remote.<plugin>.<provider>`
+    public static func keychainAccount(
+        pluginID: String,
+        providerID: String,
+        policy: VaultAccessPolicy
+    ) -> String {
+        switch policy {
+        case .touchID:
+            keychainAccount(pluginID: pluginID, providerID: providerID)
+        case .unattended:
+            "agent-provider-remote.\(pluginID).\(providerID)"
+        }
     }
 
     public static func vaultBinaryURL(relativeToAppBundle appURL: URL) -> URL {
@@ -823,6 +1241,26 @@ public enum VaultError: Error, LocalizedError, Sendable, Equatable {
     case revisionMismatch(String)
     case entryAlreadyExists(String)
     case processFailure(String)
+
+    /// Canonical message prefix emitted by `deleteAuthenticated` when secret
+    /// deletion succeeded but cleaning up companion Keychain metadata failed (`R04` / `R08`).
+    public static let companionMetadataCleanupPartialCommitPrefix = "Deleted Keychain secret"
+
+    /// `true` when this `.partialCommit` specifically indicates Keychain
+    /// companion-metadata deletion failed after removing the secret (as opposed
+    /// to a `providers.json` rename failure), so callers can give accurate
+    /// idempotent `ctrlx vault rm` guidance. Handles both raw in-process detail
+    /// strings and cross-process `[vault_partial_commit] ...` messages.
+    public var isCompanionMetadataCleanupPartialCommit: Bool {
+        guard case let .partialCommit(rawDetail) = self else { return false }
+        let trimmed = rawDetail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bracketPrefix = "[\(errorCode)] "
+        let normalized = trimmed.hasPrefix(bracketPrefix)
+            ? String(trimmed.dropFirst(bracketPrefix.count))
+            : trimmed
+        return normalized.hasPrefix(Self.companionMetadataCleanupPartialCommitPrefix)
+            && normalized.contains("companion metadata")
+    }
 
     public var errorCode: String {
         switch self {

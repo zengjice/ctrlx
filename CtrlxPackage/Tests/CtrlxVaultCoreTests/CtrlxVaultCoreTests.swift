@@ -237,21 +237,30 @@
         @Test
         func liveKeychainStoreUsesInPlaceUpdateAndPreservesExistingOnFailure() throws {
             let stored = LockedBox<[String: Data]>([:])
+            let metaStored = LockedBox<[String: Data]>([:])
             let addCalls = LockedBox<Int>(0)
             let updateCalls = LockedBox<Int>(0)
             let failNextUpdate = LockedBox<OSStatus?>(nil)
 
             let ops = LiveVaultKeychain.KeychainOperations(
                 update: { query, attrs in
-                    updateCalls.withValue { $0 += 1 }
-                    if let forced = failNextUpdate.value {
-                        return forced
-                    }
                     let q = query as NSDictionary
                     let a = attrs as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
                     guard let acct = q[kSecAttrAccount as String] as? String,
                           let data = a[kSecValueData as String] as? Data else {
                         return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaStored.withValue { dict in
+                            guard dict[acct] != nil else { return errSecItemNotFound }
+                            dict[acct] = data
+                            return errSecSuccess
+                        }
+                    }
+                    updateCalls.withValue { $0 += 1 }
+                    if let forced = failNextUpdate.value {
+                        return forced
                     }
                     return stored.withValue { dict in
                         guard dict[acct] != nil else { return errSecItemNotFound }
@@ -260,12 +269,20 @@
                     }
                 },
                 add: { query in
-                    addCalls.withValue { $0 += 1 }
                     let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
                     guard let acct = q[kSecAttrAccount as String] as? String,
                           let data = q[kSecValueData as String] as? Data else {
                         return errSecParam
                     }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaStored.withValue { dict in
+                            guard dict[acct] == nil else { return errSecDuplicateItem }
+                            dict[acct] = data
+                            return errSecSuccess
+                        }
+                    }
+                    addCalls.withValue { $0 += 1 }
                     return stored.withValue { dict in
                         guard dict[acct] == nil else { return errSecDuplicateItem }
                         dict[acct] = data
@@ -2076,6 +2093,17 @@
             try Data(#"{"exists":false,"metadata_matches":false}"#.utf8).write(to: replyFile)
             #expect(try await client.existsWithRevision("codex", "or", "https://api.example/v1", .authorizationBearer, "rev-1") == false)
 
+            // R03 / R06: `revision_unreadable: true` MUST throw retryable `VaultError.processFailure`
+            // (never collapse to `false` which would retire valid migration checkpoints).
+            try Data(#"{"exists":true,"metadata_matches":false,"revision_unreadable":true}"#.utf8).write(to: replyFile)
+            var gotUnreadableError = false
+            do {
+                _ = try await client.existsWithRevisionAndPolicy("codex", "or", "https://api.example/v1", .authorizationBearer, "rev-1", .touchID)
+            } catch VaultError.processFailure {
+                gotUnreadableError = true
+            }
+            #expect(gotUnreadableError)
+
             // Valid `true` reply returns `true`.
             try Data(#"{"exists":true,"metadata_matches":true}"#.utf8).write(to: replyFile)
             #expect(try await client.existsWithRevision("codex", "or", "https://api.example/v1", .authorizationBearer, "rev-1") == true)
@@ -2722,6 +2750,4361 @@
                 AntigravityAccountProbe.extractLoginFailureSummary(from: eofCancelledOutput)
                     == "Error: login cancelled: no input was entered"
             )
+        }
+
+        // MARK: - Provider-Level Access Policy (Touch ID vs Remote / Unattended)
+
+        @Test
+        func vaultAccessPolicyBackwardCompatibilityAndDisjointSlots() throws {
+            // Legacy Keychain record & metadata JSON without `access_policy` MUST fail closed to `.touchID`.
+            let legacyRecordJSON = Data(#"""
+            {
+              "version": 1,
+              "pluginID": "codex",
+              "providerID": "openrouter",
+              "allowedBaseUrl": "https://openrouter.ai/api/v1",
+              "authHeader": "authorization_bearer",
+              "secret": "sk-legacy"
+            }
+            """#.utf8)
+            let decodedRecord = try JSONDecoder().decode(VaultProviderSecretRecord.self, from: legacyRecordJSON)
+            #expect(decodedRecord.accessPolicy == nil)
+            #expect(decodedRecord.effectiveAccessPolicy == .touchID)
+
+            let legacyMetaJSON = Data(#"""
+            {
+              "plugin_id": "codex",
+              "provider_id": "openrouter",
+              "allowed_base_url": "https://openrouter.ai/api/v1",
+              "auth_header": "authorization_bearer",
+              "updated_at": "2026-12-20T00:00:00Z"
+            }
+            """#.utf8)
+            let metaDecoder = JSONDecoder()
+            metaDecoder.dateDecodingStrategy = .iso8601
+            let decodedMeta = try metaDecoder.decode(VaultProviderMetadata.self, from: legacyMetaJSON)
+            #expect(decodedMeta.accessPolicy == nil)
+            #expect(decodedMeta.effectiveAccessPolicy == .touchID)
+            #expect(decodedMeta.effectiveAccessPolicy.badgeTitle == "Vault · Touch ID")
+
+            // Disjoint slot namespaces even for adversarial provider IDs containing ".remote".
+            let strictFoo = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "foo", policy: .touchID)
+            let remoteFoo = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "foo", policy: .unattended)
+            let strictFooRemote = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "foo.remote", policy: .touchID)
+            #expect(strictFoo == "agent-provider.codex.foo")
+            #expect(remoteFoo == "agent-provider-remote.codex.foo")
+            #expect(strictFooRemote == "agent-provider.codex.foo.remote")
+            #expect(Set([strictFoo, remoteFoo, strictFooRemote]).count == 3)
+
+            // CLI flag parsing.
+            #expect(VaultAccessPolicy.fromCLIFlag("touch-id") == .touchID)
+            #expect(VaultAccessPolicy.fromCLIFlag("touch_id") == .touchID)
+            #expect(VaultAccessPolicy.fromCLIFlag("unattended") == .unattended)
+            #expect(VaultAccessPolicy.fromCLIFlag("remote") == .unattended)
+            #expect(VaultAccessPolicy.fromCLIFlag("always-open") == nil)
+            #expect(VaultAccessPolicy.unattended.badgeTitle == "Vault · Remote")
+            #expect(VaultAccessPolicy.touchID.badgeTitle == "Vault · Touch ID")
+        }
+
+        @Test
+        func twoSlotLiveKeychainBidirectionalSwitchNeverDeletesBeforeAddAndFailsClosed() async throws {
+            let stored = LockedBox<[String: Data]>([:])
+            let metaStored = LockedBox<[String: Data]>([:])
+            let eventLog = LockedBox<[String]>([])
+            let failNextAdd = LockedBox<OSStatus?>(nil)
+            let failNextDeleteAccount = LockedBox<(account: String, status: OSStatus)?>(nil)
+
+            let ops = LiveVaultKeychain.KeychainOperations(
+                copyMatching: { query, result in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let acct = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    let returnData = (q[kSecReturnData as String] as? Bool) ?? false
+                    let found = service == VaultLaunchSpec.keychainMetaService
+                        ? metaStored.value[acct]
+                        : stored.value[acct]
+                    guard let found else { return errSecItemNotFound }
+                    if returnData, let result {
+                        result.pointee = found as CFData
+                    }
+                    return errSecSuccess
+                },
+                update: { query, attrs in
+                    let q = query as NSDictionary
+                    let a = attrs as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let acct = q[kSecAttrAccount as String] as? String,
+                          let data = a[kSecValueData as String] as? Data else {
+                        return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaStored.withValue { dict in
+                            guard dict[acct] != nil else { return errSecItemNotFound }
+                            dict[acct] = data
+                            return errSecSuccess
+                        }
+                    }
+                    // Verify immutable-ACL contract: in-place update never mutates kSecAttrAccessControl.
+                    #expect(a[kSecAttrAccessControl as String] == nil)
+                    return stored.withValue { dict in
+                        guard dict[acct] != nil else { return errSecItemNotFound }
+                        eventLog.withValue { $0.append("update:\(acct)") }
+                        dict[acct] = data
+                        return errSecSuccess
+                    }
+                },
+                add: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let acct = q[kSecAttrAccount as String] as? String,
+                          let data = q[kSecValueData as String] as? Data else {
+                        return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        #expect(q[kSecAttrAccessControl as String] == nil)
+                        #expect((q[kSecAttrAccessible as String] as? String) == (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String))
+                        return metaStored.withValue { dict in
+                            guard dict[acct] == nil else { return errSecDuplicateItem }
+                            dict[acct] = data
+                            return errSecSuccess
+                        }
+                    }
+                    // Verify exact macOS Data Protection Keychain protection attributes per slot:
+                    // - strict slot uses `kSecAttrAccessControl` (`WhenUnlockedThisDeviceOnly` + `.userPresence`)
+                    // - remote slot uses `kSecAttrAccessible = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (no `.userPresence`)
+                    if acct.hasPrefix("agent-provider-remote.") {
+                        #expect(q[kSecAttrAccessControl as String] == nil)
+                        #expect((q[kSecAttrAccessible as String] as? String) == (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String))
+                    } else {
+                        #expect(q[kSecAttrAccessControl as String] != nil)
+                        #expect(q[kSecAttrAccessible as String] == nil)
+                    }
+                    if let forced = failNextAdd.value {
+                        failNextAdd.withValue { $0 = nil }
+                        eventLog.withValue { $0.append("add-fail:\(acct)") }
+                        return forced
+                    }
+                    return stored.withValue { dict in
+                        guard dict[acct] == nil else { return errSecDuplicateItem }
+                        eventLog.withValue { $0.append("add:\(acct)") }
+                        dict[acct] = data
+                        return errSecSuccess
+                    }
+                },
+                delete: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let acct = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaStored.withValue { dict in
+                            dict.removeValue(forKey: acct) != nil ? errSecSuccess : errSecItemNotFound
+                        }
+                    }
+                    if let forced = failNextDeleteAccount.value, forced.account == acct {
+                        failNextDeleteAccount.withValue { $0 = nil }
+                        eventLog.withValue { $0.append("delete-fail:\(acct)") }
+                        return forced.status
+                    }
+                    return stored.withValue { dict in
+                        guard dict.removeValue(forKey: acct) != nil else { return errSecItemNotFound }
+                        eventLog.withValue { $0.append("delete:\(acct)") }
+                        return errSecSuccess
+                    }
+                }
+            )
+
+            let accessGroup = "TESTTEAM.com.gravtice.ctrlx.vault"
+            let strictSlot = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "openrouter", policy: .touchID)
+            let remoteSlot = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "openrouter", policy: .unattended)
+            let context = LAContext()
+
+            // 1. Store initial `.touchID` item.
+            try LiveVaultKeychain.storeAuthenticated(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-switch-secret",
+                    accessPolicy: .touchID
+                ),
+                accessGroup: accessGroup,
+                context: context,
+                operations: ops
+            )
+            #expect(stored.value[strictSlot] != nil)
+            #expect(stored.value[remoteSlot] == nil)
+
+            // 2. Failed switch `touchID -> unattended` (add fails) MUST preserve original strict slot untouched (zero delete).
+            eventLog.withValue { $0.removeAll() }
+            failNextAdd.withValue { $0 = errSecIO }
+            #expect(throws: VaultError.keychainFailure(errSecIO)) {
+                _ = try LiveVaultKeychain.updatePolicyAuthenticated(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    newPolicy: .unattended,
+                    accessGroup: accessGroup,
+                    context: context,
+                    operations: ops
+                )
+            }
+            #expect(stored.value[strictSlot] != nil)
+            #expect(stored.value[remoteSlot] == nil)
+            #expect(!eventLog.value.contains(where: { $0.hasPrefix("delete:") }))
+
+            // 3. Failed delete of old strict slot during `touchID -> unattended` rolls back new remote slot & preserves strict slot.
+            eventLog.withValue { $0.removeAll() }
+            failNextDeleteAccount.withValue { $0 = (strictSlot, errSecIO) }
+            #expect(throws: VaultError.keychainFailure(errSecIO)) {
+                _ = try LiveVaultKeychain.updatePolicyAuthenticated(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    newPolicy: .unattended,
+                    accessGroup: accessGroup,
+                    context: context,
+                    operations: ops
+                )
+            }
+            #expect(stored.value[strictSlot] != nil)
+            #expect(stored.value[remoteSlot] == nil)
+            #expect(try LiveVaultKeychain.storedPolicy(pluginID: "codex", providerID: "openrouter", accessGroup: accessGroup, operations: ops) == .touchID)
+
+            // 4. Successful switch `touchID -> unattended`: MUST add remote slot BEFORE deleting strict slot!
+            eventLog.withValue { $0.removeAll() }
+            let toRemote = try LiveVaultKeychain.updatePolicyAuthenticated(
+                pluginID: "codex",
+                providerID: "openrouter",
+                newPolicy: .unattended,
+                accessGroup: accessGroup,
+                context: context,
+                operations: ops
+            )
+            #expect(toRemote == VaultStoredBinding(
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                accessPolicy: .unattended
+            ))
+            #expect(eventLog.value == ["add:\(remoteSlot)", "delete:\(strictSlot)"])
+            #expect(stored.value[strictSlot] == nil)
+            #expect(stored.value[remoteSlot] != nil)
+
+            // 5. Runtime `loadWithOperations` on `.unattended` succeeds with ZERO presence prompts!
+            let presenceCount = LockedBox<Int>(0)
+            let remoteLoaded = try await LiveVaultKeychain.loadWithOperations(
+                pluginID: "codex",
+                providerID: "openrouter",
+                accessGroup: accessGroup,
+                evaluatePresence: {
+                    presenceCount.withValue { $0 += 1 }
+                    throw VaultError.touchIDRequired("Mac is locked")
+                },
+                operations: ops
+            )
+            #expect(presenceCount.value == 0)
+            #expect(remoteLoaded.secret == "sk-switch-secret")
+            #expect(remoteLoaded.effectiveAccessPolicy == .unattended)
+
+            // 6. Failed switch `unattended -> touchID` (add fails) MUST preserve original remote slot untouched!
+            eventLog.withValue { $0.removeAll() }
+            failNextAdd.withValue { $0 = errSecParam }
+            #expect(throws: VaultError.keychainFailure(errSecParam)) {
+                _ = try LiveVaultKeychain.updatePolicyAuthenticated(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    newPolicy: .touchID,
+                    accessGroup: accessGroup,
+                    context: context,
+                    operations: ops
+                )
+            }
+            #expect(stored.value[remoteSlot] != nil)
+            #expect(stored.value[strictSlot] == nil)
+
+            // 7. Successful switch `unattended -> touchID`: MUST add strict slot BEFORE deleting remote slot!
+            eventLog.withValue { $0.removeAll() }
+            let toStrict = try LiveVaultKeychain.updatePolicyAuthenticated(
+                pluginID: "codex",
+                providerID: "openrouter",
+                newPolicy: .touchID,
+                accessGroup: accessGroup,
+                context: context,
+                operations: ops
+            )
+            #expect(toStrict.accessPolicy == .touchID)
+            #expect(eventLog.value == ["add:\(strictSlot)", "delete:\(remoteSlot)"])
+            #expect(stored.value[strictSlot] != nil)
+            #expect(stored.value[remoteSlot] == nil)
+
+            // 8. Runtime `loadWithOperations` on `.touchID` MUST demand owner presence again!
+            await #expect(throws: VaultError.touchIDRequired("Mac is locked")) {
+                _ = try await LiveVaultKeychain.loadWithOperations(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    accessGroup: accessGroup,
+                    evaluatePresence: {
+                        presenceCount.withValue { $0 += 1 }
+                        throw VaultError.touchIDRequired("Mac is locked")
+                    },
+                    operations: ops
+                )
+            }
+            #expect(presenceCount.value == 1)
+
+            // 9. Fail-closed precedence when BOTH slots somehow exist simultaneously (interrupted crash):
+            //    Keychain ALWAYS resolves `.touchID` and NEVER silently downgrades to `.unattended`!
+            stored.withValue { dict in
+                dict[remoteSlot] = dict[strictSlot]
+            }
+            #expect(try LiveVaultKeychain.storedPolicy(pluginID: "codex", providerID: "openrouter", accessGroup: accessGroup, operations: ops) == .touchID)
+            await #expect(throws: VaultError.touchIDRequired("Mac is locked")) {
+                _ = try await LiveVaultKeychain.loadWithOperations(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    accessGroup: accessGroup,
+                    evaluatePresence: { throw VaultError.touchIDRequired("Mac is locked") },
+                    operations: ops
+                )
+            }
+        }
+
+        @Test
+        func preflightAndMetadataStoreEnforceKeychainAsSoleAuthorityAndHandleIndexCorruption() async throws {
+            let root = try makeTempDir("cx-policy-auth")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let store = VaultMetadataStore(ctrlxRootDirectory: root)
+            let keychain = VaultKeychainClient.inMemory()
+
+            // 1. Brand-new item with `defaultNewPolicyWhenUnset: .unattended` defaults to Remote (`.unattended`).
+            let newMeta = try await store.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-new-remote",
+                    accessPolicy: nil
+                ),
+                reason: "create",
+                keychain: keychain,
+                defaultNewPolicyWhenUnset: .unattended
+            )
+            #expect(newMeta.effectiveAccessPolicy == .unattended)
+            #expect(try keychain.storedPolicyThrowing("codex", "openrouter") == .unattended)
+
+            // 2. Rotating an `.unattended` item without explicit policy preserves `.unattended`.
+            let rotatedRemote = try await store.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-rotated-remote",
+                    accessPolicy: nil
+                ),
+                reason: "rotate",
+                keychain: keychain,
+                defaultNewPolicyWhenUnset: .unattended
+            )
+            #expect(rotatedRemote.effectiveAccessPolicy == .unattended)
+
+            // 3. Preflight on `.unattended` SUCCEEDS while Mac screen is locked AND verifies Keychain URL even when providers.json is missing/corrupt!
+            try FileManager.default.removeItem(at: store.fileURL)
+            try VaultPreflightEvaluator.evaluate(
+                pluginID: "codex",
+                providerID: "openrouter",
+                expectURL: "https://openrouter.ai/api/v1",
+                keychain: keychain,
+                metadataStore: store,
+                isScreenLockedOrHeadless: { true },
+                canEvaluateOwnerAuthentication: { (false, "locked") }
+            )
+            #expect(throws: VaultError.urlMismatch(expected: "https://evil.example/v1", bound: "https://openrouter.ai/api/v1")) {
+                try VaultPreflightEvaluator.evaluate(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    expectURL: "https://evil.example/v1",
+                    keychain: keychain,
+                    metadataStore: store,
+                    isScreenLockedOrHeadless: { true },
+                    canEvaluateOwnerAuthentication: { (false, "locked") }
+                )
+            }
+
+            // 4. `updatePolicyAtomically` switches `.unattended -> .touchID` AND self-heals missing providers.json from Keychain truth!
+            let switchedToStrict = try await store.updatePolicyAtomically(
+                pluginID: "codex",
+                providerID: "openrouter",
+                newPolicy: .touchID,
+                reason: "tighten",
+                keychain: keychain
+            )
+            #expect(switchedToStrict.effectiveAccessPolicy == .touchID)
+            #expect(switchedToStrict.allowedBaseUrl == "https://openrouter.ai/api/v1")
+            #expect(store.metadata(pluginID: "codex", providerID: "openrouter")?.effectiveAccessPolicy == .touchID)
+
+            // 5. Tampering `providers.json` to `"access_policy": "unattended"` MUST NOT downgrade a `.touchID` Keychain item!
+            try store.upsert(VaultProviderMetadata(
+                pluginID: "codex",
+                providerID: "openrouter",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                revision: switchedToStrict.revision,
+                accessPolicy: .unattended
+            ))
+            #expect(throws: VaultError.self) {
+                try VaultPreflightEvaluator.evaluate(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    expectURL: "https://openrouter.ai/api/v1",
+                    keychain: keychain,
+                    metadataStore: store,
+                    isScreenLockedOrHeadless: { true },
+                    canEvaluateOwnerAuthentication: { (true, nil) }
+                )
+            }
+            // Rotating without explicit policy preserves Keychain's `.touchID` AND heals `providers.json` back to `.touchID`!
+            let healedStrict = try await store.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-healed",
+                    accessPolicy: nil
+                ),
+                reason: "rotate-strict",
+                keychain: keychain,
+                defaultNewPolicyWhenUnset: .unattended
+            )
+            #expect(healedStrict.effectiveAccessPolicy == .touchID)
+            #expect(store.metadata(pluginID: "codex", providerID: "openrouter")?.effectiveAccessPolicy == .touchID)
+
+            // 6. Corrupt `providers.json` MUST fail `updatePolicyAtomically` BEFORE touching Keychain (no silent downgrade / mutation).
+            try Data("{ not-json".utf8).write(to: store.fileURL)
+            await #expect(throws: Error.self) {
+                _ = try await store.updatePolicyAtomically(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    newPolicy: .unattended,
+                    reason: "corrupt-index",
+                    keychain: keychain
+                )
+            }
+            #expect(try keychain.storedPolicyThrowing("codex", "openrouter") == .touchID)
+
+            // 7. Restore clean index, then simulate rename failure -> throws `VaultError.partialCommit` (never misreports rollback!).
+            try FileManager.default.removeItem(at: store.fileURL)
+            try store.upsert(healedStrict)
+            do {
+                _ = try await store.updatePolicyAtomically(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    newPolicy: .unattended,
+                    reason: "partial",
+                    keychain: keychain,
+                    beforeCommit: { throw VaultError.processFailure("simulated rename failure") }
+                )
+                Issue.record("Expected partialCommit error")
+            } catch let error as VaultError {
+                guard case .partialCommit = error else {
+                    Issue.record("Expected VaultError.partialCommit, got \(error)")
+                    return
+                }
+            }
+            // Keychain WAS updated to `.unattended` and caller received explicit `partialCommit`.
+            #expect(try keychain.storedPolicyThrowing("codex", "openrouter") == .unattended)
+        }
+
+        @Test
+        func policySwitchDoesNotDisruptRunningProxyAndLockScreenAllowsUnattendedLaunchOnly() async throws {
+            let mockUpstream = MockHTTPUpstream()
+            let upstreamPort = try await mockUpstream.start()
+            defer { Task { await mockUpstream.stop() } }
+
+            // Start with an `.unattended` item and a proxy launched from it.
+            let presenceLocked = LockedBox<Bool>(false)
+            let store = VaultKeychainClient.inMemory()
+            try await store.store(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "gw",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-live-running",
+                    accessPolicy: .unattended
+                ),
+                "init"
+            )
+            // Wrap `store` to enforce lock-screen presence failure for mutations & `.touchID` loads.
+            let lockedKeychain = VaultKeychainClient.inMemory(
+                requirePresenceResult: .failure(.touchIDRequired("Mac is locked"))
+            )
+            _ = lockedKeychain // Verified separately below.
+
+            let initialRecord = try await store.load("codex", "gw", "launch-1")
+            let runningProxy = try EphemeralSecretProxy(
+                configuration: .init(
+                    allowedBaseURL: "http://127.0.0.1:\(upstreamPort)/api/v1",
+                    authHeader: .authorizationBearer,
+                    allowLoopbackHTTPForTesting: true
+                ),
+                secret: initialRecord.secret
+            )
+            let proxyPort = try await runningProxy.start()
+            defer { Task { await runningProxy.stop() } }
+
+            // Switch policy to `.touchID` while proxy is running.
+            _ = try await store.updatePolicy("codex", "gw", .touchID, "switch-to-strict")
+            #expect(try store.storedPolicyThrowing("codex", "gw") == .touchID)
+
+            // Existing running proxy MUST keep serving until session ends!
+            let resp = try await sendRawHTTP(
+                port: proxyPort,
+                raw: "POST /responses HTTP/1.1\r\nHost: 127.0.0.1:\(proxyPort)\r\nAuthorization: Bearer \(runningProxy.placeholderToken)\r\nContent-Length: 2\r\n\r\n{}"
+            )
+            #expect(resp.hasPrefix("HTTP/1.1 200 OK"))
+
+            // Under locked-screen presence failure:
+            // - `.unattended` load SUCCEEDS (Remote Viewer / Workflow / offline CLI after first unlock)
+            // - ALL mutations (`store`, `updatePolicy`, `delete`) STILL FAIL with `.touchIDRequired`!
+            let presenceChecks = LockedBox<Int>(0)
+            let lockableBacking = VaultKeychainClient.inMemory(
+                requirePresenceResult: .success(()),
+                onPresenceCheck: { presenceChecks.withValue { $0 += 1 } }
+            )
+            try await lockableBacking.store(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "remote-gw",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-remote-ok",
+                    accessPolicy: .unattended
+                ),
+                "store-remote"
+            )
+            let checksAfterStore = presenceChecks.value
+            #expect(checksAfterStore == 1)
+            let loadedWithoutPrompt = try await lockableBacking.load("codex", "remote-gw", "remote-launch")
+            #expect(loadedWithoutPrompt.secret == "sk-remote-ok")
+            #expect(presenceChecks.value == checksAfterStore) // ZERO presence prompt on unattended load!
+
+            // Locked-screen Keychain rejects store, updatePolicy, and delete.
+            await #expect(throws: VaultError.touchIDRequired("Mac is locked")) {
+                try await lockedKeychain.store(
+                    VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "remote-gw",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-x",
+                        accessPolicy: .unattended
+                    ),
+                    "locked-store"
+                )
+            }
+            await #expect(throws: VaultError.touchIDRequired("Mac is locked")) {
+                _ = try await lockedKeychain.updatePolicy("codex", "remote-gw", .touchID, "locked-policy")
+            }
+            await #expect(throws: VaultError.touchIDRequired("Mac is locked")) {
+                try await lockedKeychain.delete("codex", "remote-gw", "locked-delete")
+            }
+            _ = presenceLocked
+        }
+
+        @Test
+        func helperClientPolicyArgumentsAndMockHelperRoundTrip() async throws {
+            let setArgs = VaultHelperClient.buildSetArguments(
+                pluginID: "codex",
+                providerID: "openrouter",
+                normalizedURL: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                ifAbsent: true,
+                policy: .unattended
+            )
+            let parsedSet = VaultHelperClient.parseHelperFlags(Array(setArgs.dropFirst()))
+            #expect(parsedSet.values["--policy"] == "unattended")
+            #expect(parsedSet.flags.contains("--if-absent"))
+            #expect(parsedSet.flags.contains("--secret-stdin"))
+            #expect(parsedSet.flags.contains("--json"))
+
+            let policyArgs = VaultHelperClient.buildSetPolicyArguments(
+                pluginID: "codex",
+                providerID: "openrouter",
+                policy: .touchID
+            )
+            let parsedPolicy = VaultHelperClient.parseHelperFlags(Array(policyArgs.dropFirst()))
+            #expect(policyArgs.first == "set-policy")
+            #expect(parsedPolicy.values["--plugin"] == "codex")
+            #expect(parsedPolicy.values["--provider"] == "openrouter")
+            #expect(parsedPolicy.values["--policy"] == "touch-id")
+            #expect(parsedPolicy.flags.contains("--json"))
+
+            let root = try makeTempDir("cx-policy-helper")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let mockHelper = root.appendingPathComponent("mock-vault")
+            let script = """
+            #!/bin/sh
+            if [ "$1" = "set-policy" ]; then
+              printf '{"access_policy":"touch_id","allowed_base_url":"https://openrouter.ai/api/v1","auth_header":"authorization_bearer","plugin_id":"codex","provider_id":"openrouter","revision":"rev-policy-1","updated_at":"2026-12-27T00:00:00Z"}\\n'
+              exit 0
+            fi
+            if [ "$1" = "set" ]; then
+              cat >/dev/null
+              printf '{"access_policy":"unattended","allowed_base_url":"https://openrouter.ai/api/v1","auth_header":"authorization_bearer","plugin_id":"codex","provider_id":"openrouter","revision":"rev-set-1","updated_at":"2026-12-27T00:00:00Z"}\\n'
+              exit 0
+            fi
+            exit 1
+            """
+            try script.write(to: mockHelper, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockHelper.path)
+
+            let store = VaultMetadataStore(ctrlxRootDirectory: root)
+            let client = VaultHelperClient.makeLive(binaryURL: { mockHelper }, metadataStore: { store })
+            let created = try await client.setSecretWithPolicy(
+                "codex",
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                .authorizationBearer,
+                "sk-mock",
+                .unattended,
+                false
+            )
+            #expect(created.effectiveAccessPolicy == .unattended)
+            #expect(created.revision == "rev-set-1")
+
+            let updated = try await client.setPolicy("codex", "openrouter", .touchID)
+            #expect(updated.effectiveAccessPolicy == .touchID)
+            #expect(updated.revision == "rev-policy-1")
+        }
+
+        // MARK: - Review Round 1 Regressions (R01, R03, R04, R05, R06, R10)
+
+        @Test
+        func r01AndR04DualSlotDeleteOrderSameSlotRotationAndPartialCommitReporting() throws {
+            let stored = LockedBox<[String: Data]>([:])
+            let metaStored = LockedBox<[String: Data]>([:])
+            let eventLog = LockedBox<[String]>([])
+            let failDeleteAccount = LockedBox<[String: OSStatus]>([:])
+
+            let ops = LiveVaultKeychain.KeychainOperations(
+                copyMatching: { query, result in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let acct = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    let found = service == VaultLaunchSpec.keychainMetaService
+                        ? metaStored.value[acct]
+                        : stored.value[acct]
+                    guard let found else { return errSecItemNotFound }
+                    if (q[kSecReturnData as String] as? Bool) == true, let result {
+                        result.pointee = found as CFData
+                    }
+                    return errSecSuccess
+                },
+                update: { query, attrs in
+                    let q = query as NSDictionary
+                    let a = attrs as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let acct = q[kSecAttrAccount as String] as? String,
+                          let data = a[kSecValueData as String] as? Data else {
+                        return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaStored.withValue { dict in
+                            guard dict[acct] != nil else { return errSecItemNotFound }
+                            dict[acct] = data
+                            return errSecSuccess
+                        }
+                    }
+                    return stored.withValue { dict in
+                        guard dict[acct] != nil else { return errSecItemNotFound }
+                        eventLog.withValue { $0.append("update:\(acct)") }
+                        dict[acct] = data
+                        return errSecSuccess
+                    }
+                },
+                add: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let acct = q[kSecAttrAccount as String] as? String,
+                          let data = q[kSecValueData as String] as? Data else {
+                        return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaStored.withValue { dict in
+                            guard dict[acct] == nil else { return errSecDuplicateItem }
+                            dict[acct] = data
+                            return errSecSuccess
+                        }
+                    }
+                    return stored.withValue { dict in
+                        guard dict[acct] == nil else { return errSecDuplicateItem }
+                        eventLog.withValue { $0.append("add:\(acct)") }
+                        dict[acct] = data
+                        return errSecSuccess
+                    }
+                },
+                delete: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let acct = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaStored.withValue { dict in
+                            dict.removeValue(forKey: acct) != nil ? errSecSuccess : errSecItemNotFound
+                        }
+                    }
+                    if let forced = failDeleteAccount.withValue({ $0.removeValue(forKey: acct) }) {
+                        eventLog.withValue { $0.append("delete-fail:\(acct)") }
+                        return forced
+                    }
+                    return stored.withValue { dict in
+                        guard dict.removeValue(forKey: acct) != nil else { return errSecItemNotFound }
+                        eventLog.withValue { $0.append("delete:\(acct)") }
+                        return errSecSuccess
+                    }
+                }
+            )
+
+            let accessGroup = "TESTTEAM.com.gravtice.ctrlx.vault"
+            let strictSlot = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "p1", policy: .touchID)
+            let remoteSlot = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "p1", policy: .unattended)
+            let context = LAContext()
+
+            // R04a: Same-slot rotation makes ZERO `delete` calls when alternate slot is absent.
+            try LiveVaultKeychain.storeAuthenticated(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "p1",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-v1",
+                    accessPolicy: .touchID
+                ),
+                accessGroup: accessGroup,
+                context: context,
+                operations: ops
+            )
+            eventLog.withValue { $0.removeAll() }
+            try LiveVaultKeychain.storeAuthenticated(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "p1",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-v2",
+                    accessPolicy: .touchID
+                ),
+                accessGroup: accessGroup,
+                context: context,
+                operations: ops
+            )
+            #expect(eventLog.value == ["update:\(strictSlot)"])
+            let rotatedData = try #require(stored.value[strictSlot])
+            #expect(try JSONDecoder().decode(VaultProviderSecretRecord.self, from: rotatedData).secret == "sk-v2")
+
+            // R04b: Cross-slot switch where BOTH old-slot delete AND compensating target delete fail
+            // throws `VaultError.partialCommit` while original strict slot secret stays intact & fail-closed.
+            failDeleteAccount.withValue { $0 = [strictSlot: errSecIO, remoteSlot: errSecIO] }
+            do {
+                _ = try LiveVaultKeychain.updatePolicyAuthenticated(
+                    pluginID: "codex",
+                    providerID: "p1",
+                    newPolicy: .unattended,
+                    accessGroup: accessGroup,
+                    context: context,
+                    operations: ops
+                )
+                Issue.record("Expected VaultError.partialCommit when both delete and rollback fail")
+            } catch let error as VaultError {
+                guard case .partialCommit = error else {
+                    Issue.record("Expected partialCommit, got \(error)")
+                    return
+                }
+            }
+            #expect(stored.value[strictSlot] != nil)
+            #expect(stored.value[remoteSlot] != nil)
+            #expect(try LiveVaultKeychain.storedPolicy(pluginID: "codex", providerID: "p1", accessGroup: accessGroup, operations: ops) == .touchID)
+
+            // R04c: In-place update when stale alternate slot fails to delete surfaces `VaultError.partialCommit`.
+            failDeleteAccount.withValue { $0 = [remoteSlot: errSecIO] }
+            do {
+                try LiveVaultKeychain.storeAuthenticated(
+                    VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "p1",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-v3",
+                        accessPolicy: .touchID
+                    ),
+                    accessGroup: accessGroup,
+                    context: context,
+                    operations: ops
+                )
+                Issue.record("Expected VaultError.partialCommit when alternate cleanup fails after in-place update")
+            } catch let error as VaultError {
+                guard case .partialCommit = error else {
+                    Issue.record("Expected partialCommit, got \(error)")
+                    return
+                }
+            }
+            let v3Data = try #require(stored.value[strictSlot])
+            #expect(try JSONDecoder().decode(VaultProviderSecretRecord.self, from: v3Data).secret == "sk-v3")
+
+            // R01a: Dual-slot delete failing on 1st delete (Remote slot) preserves strict Touch ID slot (fail-closed!).
+            eventLog.withValue { $0.removeAll() }
+            failDeleteAccount.withValue { $0 = [remoteSlot: errSecIO] }
+            #expect(throws: VaultError.keychainFailure(errSecIO)) {
+                try LiveVaultKeychain.deleteAuthenticated(
+                    pluginID: "codex",
+                    providerID: "p1",
+                    accessGroup: accessGroup,
+                    context: context,
+                    operations: ops
+                )
+            }
+            #expect(eventLog.value == ["delete-fail:\(remoteSlot)"])
+            #expect(stored.value[strictSlot] != nil)
+            #expect(try LiveVaultKeychain.storedPolicy(pluginID: "codex", providerID: "p1", accessGroup: accessGroup, operations: ops) == .touchID)
+
+            // R01b: Dual-slot delete failing on 2nd delete (Touch ID slot) has ALREADY removed Remote slot
+            // so Remote slot is NEVER left behind alone!
+            eventLog.withValue { $0.removeAll() }
+            failDeleteAccount.withValue { $0 = [strictSlot: errSecIO] }
+            #expect(throws: VaultError.keychainFailure(errSecIO)) {
+                try LiveVaultKeychain.deleteAuthenticated(
+                    pluginID: "codex",
+                    providerID: "p1",
+                    accessGroup: accessGroup,
+                    context: context,
+                    operations: ops
+                )
+            }
+            #expect(eventLog.value == ["delete:\(remoteSlot)", "delete-fail:\(strictSlot)"])
+            #expect(stored.value[remoteSlot] == nil)
+            #expect(stored.value[strictSlot] != nil)
+            #expect(try LiveVaultKeychain.storedPolicy(pluginID: "codex", providerID: "p1", accessGroup: accessGroup, operations: ops) == .touchID)
+
+            // Clean delete removes remaining strict slot cleanly.
+            try LiveVaultKeychain.deleteAuthenticated(
+                pluginID: "codex",
+                providerID: "p1",
+                accessGroup: accessGroup,
+                context: context,
+                operations: ops
+            )
+            #expect(stored.value.isEmpty)
+        }
+
+        @Test
+        func r05AndR06IndexSyncRecoveryAndPolicySwitchCASRejection() async throws {
+            let root = try makeTempDir("cx-r05-r06")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let store = VaultMetadataStore(ctrlxRootDirectory: root)
+            let keychain = VaultKeychainClient.inMemory()
+
+            // Initial strict entry bound to URL A.
+            let initial = try await store.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "gw",
+                    allowedBaseUrl: "https://url-a.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-a",
+                    accessPolicy: .touchID
+                ),
+                reason: "init-a",
+                keychain: keychain
+            )
+
+            // R06: Concurrent CLI `vault set` replaces gw with URL B (new revision, still touchID).
+            let replaced = try await store.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "gw",
+                    allowedBaseUrl: "https://url-b.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-b",
+                    accessPolicy: .touchID
+                ),
+                reason: "cli-replace-b",
+                keychain: keychain
+            )
+            #expect(replaced.revision != initial.revision)
+
+            // Old GUI form submitting initial revision / URL A MUST fail with `revisionMismatch` without changing B's policy!
+            do {
+                _ = try await store.updatePolicyAtomically(
+                    pluginID: "codex",
+                    providerID: "gw",
+                    newPolicy: .unattended,
+                    reason: "stale-gui-switch",
+                    keychain: keychain,
+                    expectedRevision: initial.revision,
+                    expectedBaseURL: "https://url-a.example/v1",
+                    expectedAuthHeader: .authorizationBearer
+                )
+                Issue.record("Expected VaultError.revisionMismatch for stale GUI form")
+            } catch let error as VaultError {
+                guard case .revisionMismatch = error else {
+                    Issue.record("Expected revisionMismatch, got \(error)")
+                    return
+                }
+            }
+            #expect(try keychain.storedPolicyThrowing("codex", "gw") == .touchID)
+
+            // Even without revision (legacy pre-revision index), URL mismatch at Keychain layer rejects before mutating!
+            do {
+                _ = try await store.updatePolicyAtomically(
+                    pluginID: "codex",
+                    providerID: "gw",
+                    newPolicy: .unattended,
+                    reason: "url-mismatch-switch",
+                    keychain: keychain,
+                    expectedRevision: nil,
+                    expectedBaseURL: "https://url-a.example/v1",
+                    expectedAuthHeader: .authorizationBearer
+                )
+                Issue.record("Expected VaultError.revisionMismatch for URL mismatch")
+            } catch let error as VaultError {
+                guard case .revisionMismatch = error else {
+                    Issue.record("Expected revisionMismatch, got \(error)")
+                    return
+                }
+            }
+            #expect(try keychain.storedPolicyThrowing("codex", "gw") == .touchID)
+
+            // Matching revision + URL + authHeader succeeds cleanly.
+            // R05: Simulate `rename` failure (`partialCommit`) leaving Keychain `.unattended` while index stays `.touchID`.
+            do {
+                _ = try await store.updatePolicyAtomically(
+                    pluginID: "codex",
+                    providerID: "gw",
+                    newPolicy: .unattended,
+                    reason: "partial-commit-switch",
+                    keychain: keychain,
+                    expectedRevision: replaced.revision,
+                    expectedBaseURL: "https://url-b.example/v1",
+                    expectedAuthHeader: .authorizationBearer,
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+                Issue.record("Expected partialCommit")
+            } catch let error as VaultError {
+                guard case .partialCommit = error else {
+                    Issue.record("Expected partialCommit, got \(error)")
+                    return
+                }
+            }
+
+            // `inspectPolicies` detects mismatch WITHOUT Touch ID!
+            let inspected = try store.inspectPolicies(keychain: keychain)
+            #expect(inspected.count == 1)
+            #expect(inspected[0].indexPolicy == .touchID)
+            #expect(inspected[0].keychainPolicy == .unattended)
+            #expect(inspected[0].isOutOfSync == true)
+
+            // `syncPoliciesFromKeychain` reconciles index to `.unattended` WITHOUT Touch ID!
+            let syncResult = try store.syncPoliciesFromKeychain(keychain: keychain)
+            #expect(syncResult.allResolved == true)
+            #expect(syncResult.unresolved.isEmpty)
+            #expect(syncResult.synced.count == 1)
+            #expect(syncResult.synced[0].effectiveAccessPolicy == .unattended)
+            #expect(store.metadata(pluginID: "codex", providerID: "gw")?.effectiveAccessPolicy == .unattended)
+            let afterSync = try store.inspectPolicies(keychain: keychain)
+            #expect(afterSync.allSatisfy { !$0.isOutOfSync })
+        }
+
+        @Test
+        func r10AndR03StrictHelperFlagParserRejectsMissingDuplicateAndUnknownOptions() throws {
+            let setValueFlags: Set<String> = ["--plugin", "--provider", "--url", "--auth", "--policy", "--error-format"]
+            let setBoolFlags: Set<String> = ["--secret-stdin", "--if-absent", "--json"]
+
+            // Trailing `--policy` without value MUST fail (never silently default to `.unattended`!).
+            #expect(throws: VaultError.self) {
+                _ = try VaultHelperClient.parseHelperFlagsStrict(
+                    ["--plugin", "codex", "--provider", "p1", "--url", "https://example.com/v1", "--auth", "bearer", "--policy"],
+                    allowedValueFlags: setValueFlags,
+                    allowedBooleanFlags: setBoolFlags
+                )
+            }
+            // `--policy` followed immediately by another flag (`--json`) MUST fail!
+            #expect(throws: VaultError.self) {
+                _ = try VaultHelperClient.parseHelperFlagsStrict(
+                    ["--plugin", "codex", "--provider", "p1", "--url", "https://example.com/v1", "--auth", "bearer", "--policy", "--json"],
+                    allowedValueFlags: setValueFlags,
+                    allowedBooleanFlags: setBoolFlags
+                )
+            }
+            // Duplicate `--policy` MUST fail!
+            #expect(throws: VaultError.self) {
+                _ = try VaultHelperClient.parseHelperFlagsStrict(
+                    ["--plugin", "codex", "--provider", "p1", "--url", "https://example.com/v1", "--auth", "bearer", "--policy", "touch-id", "--policy", "unattended"],
+                    allowedValueFlags: setValueFlags,
+                    allowedBooleanFlags: setBoolFlags
+                )
+            }
+            // Unknown option and stray positional token MUST fail!
+            #expect(throws: VaultError.self) {
+                _ = try VaultHelperClient.parseHelperFlagsStrict(
+                    ["--plugin", "codex", "--bogus", "1"],
+                    allowedValueFlags: setValueFlags,
+                    allowedBooleanFlags: setBoolFlags
+                )
+            }
+            #expect(throws: VaultError.self) {
+                _ = try VaultHelperClient.parseHelperFlagsStrict(
+                    ["--plugin", "codex", "stray"],
+                    allowedValueFlags: setValueFlags,
+                    allowedBooleanFlags: setBoolFlags
+                )
+            }
+
+            // Valid `set`, `set-policy` (with CAS flags), and `exists` (with `--expect-policy`) parse cleanly.
+            let validSet = VaultHelperClient.buildSetArguments(
+                pluginID: "codex",
+                providerID: "p1",
+                normalizedURL: "https://example.com/v1",
+                authHeader: .authorizationBearer,
+                ifAbsent: true,
+                policy: .touchID
+            )
+            let parsedSet = try VaultHelperClient.parseHelperFlagsStrict(
+                Array(validSet.dropFirst()),
+                allowedValueFlags: setValueFlags,
+                allowedBooleanFlags: setBoolFlags
+            )
+            #expect(parsedSet.values["--policy"] == "touch-id")
+            #expect(parsedSet.flags.contains("--if-absent"))
+
+            let validPolicy = VaultHelperClient.buildSetPolicyArguments(
+                pluginID: "codex",
+                providerID: "p1",
+                policy: .unattended,
+                expectedRevision: .exact("rev-1"),
+                expectedBaseURL: "https://example.com/v1",
+                expectedAuthHeader: .authorizationBearer
+            )
+            let parsedPolicy = try VaultHelperClient.parseHelperFlagsStrict(
+                Array(validPolicy.dropFirst()),
+                allowedValueFlags: ["--plugin", "--provider", "--policy", "--if-revision", "--expect-url", "--expect-auth"],
+                allowedBooleanFlags: ["--json", "--if-absent", "--if-legacy-no-revision"]
+            )
+            #expect(parsedPolicy.values["--if-revision"] == "rev-1")
+            #expect(parsedPolicy.values["--expect-url"] == "https://example.com/v1")
+            #expect(parsedPolicy.values["--expect-auth"] == "authorization_bearer")
+
+            let validExists = VaultHelperClient.buildExistsArguments(
+                pluginID: "codex",
+                providerID: "p1",
+                normalizedURL: "https://example.com/v1",
+                authHeader: .authorizationBearer,
+                expectedRevision: "rev-1",
+                expectedPolicy: .touchID
+            )
+            let parsedExists = try VaultHelperClient.parseHelperFlagsStrict(
+                Array(validExists.dropFirst()),
+                allowedValueFlags: ["--plugin", "--provider", "--url", "--auth", "--expect-revision", "--expect-policy"]
+            )
+            #expect(parsedExists.values["--expect-policy"] == "touch-id")
+            #expect(parsedExists.values["--expect-revision"] == "rev-1")
+        }
+
+        @Test("R02, R04, R05, R06 & R11: 4-state CAS across rotation & switch, cross-process partialCommit parsing, unilateral missing detection, and duplicate index rejection")
+        func r02R04R05R06R11Round2VaultCoreRegressions() async throws {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-r2-core-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let store = VaultMetadataStore(ctrlxRootDirectory: dir)
+            let keychain = VaultKeychainClient.inMemory()
+
+            // 1. R02 / R06: Stale Remote rotation rejected after CLI upgraded policy to Touch ID!
+            let initial = try await store.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "or-cas",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-initial",
+                    accessPolicy: .unattended
+                ),
+                reason: "init",
+                keychain: keychain
+            )
+            let initialRev = try #require(initial.revision)
+            let upgraded = try await store.updatePolicyAtomically(
+                pluginID: "codex",
+                providerID: "or-cas",
+                newPolicy: .touchID,
+                reason: "cli-upgrade",
+                keychain: keychain,
+                revisionExpectation: .exact(initialRev)
+            )
+            #expect(upgraded.revision != initialRev)
+
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "or-cas",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-stale-overwrite",
+                        accessPolicy: .unattended
+                    ),
+                    reason: "stale-rotate",
+                    keychain: keychain,
+                    expectedRevision: .exact(initialRev)
+                )
+                Issue.record("Expected revisionMismatch for stale key rotation")
+            } catch let error as VaultError {
+                guard case .revisionMismatch = error else {
+                    Issue.record("Expected revisionMismatch, got \(error)")
+                    return
+                }
+            }
+            #expect(try keychain.storedPolicyThrowing("codex", "or-cas") == .touchID)
+            #expect(try await keychain.load("codex", "or-cas", "verify").secret == "sk-initial")
+
+            // 2. R02 / R06: Legacy metadata with `revision == nil` enforces `.legacyWithoutRevision`
+            //    on both key rotation AND policy switch!
+            try store.upsert(.init(
+                pluginID: "codex",
+                providerID: "legacy-no-rev",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                revision: nil,
+                accessPolicy: .touchID
+            ))
+            try await keychain.store(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "legacy-no-rev",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-legacy-1",
+                    accessPolicy: .touchID
+                ),
+                "seed-legacy"
+            )
+            // First switch with `.legacyWithoutRevision` succeeds and mints a non-nil revision.
+            let minted = try await store.updatePolicyAtomically(
+                pluginID: "codex",
+                providerID: "legacy-no-rev",
+                newPolicy: .unattended,
+                reason: "legacy-switch",
+                keychain: keychain,
+                revisionExpectation: .legacyWithoutRevision
+            )
+            #expect(minted.revision != nil)
+            // Stale caller still asserting `.legacyWithoutRevision` is rejected on BOTH policy switch AND key rotation!
+            do {
+                _ = try await store.updatePolicyAtomically(
+                    pluginID: "codex",
+                    providerID: "legacy-no-rev",
+                    newPolicy: .touchID,
+                    reason: "stale-legacy-switch",
+                    keychain: keychain,
+                    revisionExpectation: .legacyWithoutRevision
+                )
+                Issue.record("Expected revisionMismatch for stale legacy policy switch")
+            } catch let error as VaultError {
+                guard case .revisionMismatch = error else {
+                    Issue.record("Expected revisionMismatch, got \(error)")
+                    return
+                }
+            }
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "legacy-no-rev",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-stale-legacy-rot",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "stale-legacy-rot",
+                    keychain: keychain,
+                    expectedRevision: .legacyWithoutRevision
+                )
+                Issue.record("Expected revisionMismatch for stale legacy key rotation")
+            } catch let error as VaultError {
+                guard case .revisionMismatch = error else {
+                    Issue.record("Expected revisionMismatch, got \(error)")
+                    return
+                }
+            }
+            #expect(try keychain.storedPolicyThrowing("codex", "legacy-no-rev") == .unattended)
+
+            // Verify CLI argument builders emit `--if-legacy-no-revision` and `--if-revision`.
+            let legacySetArgs = VaultHelperClient.buildSetArguments(
+                pluginID: "codex",
+                providerID: "p1",
+                normalizedURL: "https://example.com/v1",
+                authHeader: .authorizationBearer,
+                ifAbsent: false,
+                policy: .touchID,
+                expectedRevision: .legacyWithoutRevision
+            )
+            #expect(legacySetArgs.contains("--if-legacy-no-revision"))
+            let exactSetArgs = VaultHelperClient.buildSetArguments(
+                pluginID: "codex",
+                providerID: "p1",
+                normalizedURL: "https://example.com/v1",
+                authHeader: .authorizationBearer,
+                ifAbsent: false,
+                policy: .unattended,
+                expectedRevision: .exact("rev-42")
+            )
+            #expect(exactSetArgs.contains("--if-revision"))
+            #expect(exactSetArgs.contains("rev-42"))
+
+            // 3. R04: Cross-process helper returning `[vault_partial_commit] ... (OSStatus -25308)`
+            //    MUST parse as `.partialCommit` (NEVER `.touchIDRequired`), while bare `-25308` still maps to `.touchIDRequired`!
+            let mockHelper = dir.appendingPathComponent("mock-vault-r04.sh")
+            try """
+            #!/bin/sh
+            if [ "$1" = "set-policy" ]; then
+              echo "[vault_partial_commit] Destination slot updated, but removing old slot failed (OSStatus -25308)." >&2
+              exit 1
+            fi
+            if [ "$1" = "preflight" ]; then
+              echo "Keychain access denied (OSStatus -25308)." >&2
+              exit 1
+            fi
+            exit 1
+            """.write(to: mockHelper, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockHelper.path)
+            let liveClient = VaultHelperClient.makeLive(binaryURL: { mockHelper }, metadataStore: { store })
+            do {
+                _ = try await liveClient.setPolicyChecked("codex", "or-cas", .unattended, .exact("rev-1"), nil, .any, nil, nil)
+                Issue.record("Expected VaultError.partialCommit from cross-process helper")
+            } catch let error as VaultError {
+                guard case .partialCommit = error else {
+                    Issue.record("Expected .partialCommit, got \(error)")
+                    return
+                }
+            }
+            do {
+                try await liveClient.preflight("codex", "or-cas", "https://openrouter.ai/api/v1")
+                Issue.record("Expected VaultError.touchIDRequired for bare -25308")
+            } catch let error as VaultError {
+                guard case .touchIDRequired = error else {
+                    Issue.record("Expected .touchIDRequired, got \(error)")
+                    return
+                }
+            }
+
+            // 4. R05: Unilateral missing cases (missing in index while Keychain has Remote; missing in Keychain while index has entry).
+            try await keychain.store(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "missing-in-index",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-remote-no-index",
+                    accessPolicy: .unattended
+                ),
+                "seed-no-index"
+            )
+            try store.upsert(.init(
+                pluginID: "codex",
+                providerID: "missing-in-keychain",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                revision: "rev-ghost",
+                accessPolicy: .touchID
+            ))
+            let unilateralInspected = try store.inspectPolicies(
+                keychain: keychain,
+                pluginID: "codex",
+                additionalProviders: [("codex", "missing-in-index")]
+            )
+            let noIndexEntry = try #require(unilateralInspected.first(where: { $0.providerID == "missing-in-index" }))
+            #expect(noIndexEntry.indexPolicy == nil)
+            #expect(noIndexEntry.keychainPolicy == .unattended)
+            #expect(noIndexEntry.isOutOfSync == true)
+            let noKeychainEntry = try #require(unilateralInspected.first(where: { $0.providerID == "missing-in-keychain" }))
+            #expect(noKeychainEntry.indexPolicy == .touchID)
+            #expect(noKeychainEntry.keychainPolicy == nil)
+            #expect(noKeychainEntry.isOutOfSync == true)
+
+            let unilateralSync = try store.syncPoliciesFromKeychain(
+                keychain: keychain,
+                pluginID: "codex",
+                additionalProviders: [("codex", "missing-in-index")]
+            )
+            #expect(unilateralSync.allResolved == false)
+            let unresolvedMissingIndex = try #require(unilateralSync.unresolved.first(where: { $0.providerID == "missing-in-index" }))
+            #expect(unresolvedMissingIndex.keychainPolicy == .unattended)
+            #expect(unresolvedMissingIndex.indexPolicy == nil)
+            let unresolvedMissingKeychain = try #require(unilateralSync.unresolved.first(where: { $0.providerID == "missing-in-keychain" }))
+            #expect(unresolvedMissingKeychain.keychainPolicy == nil)
+            #expect(unresolvedMissingKeychain.indexPolicy == .touchID)
+            let syncedContainsMissingKeychain = unilateralSync.synced.contains(where: { $0.providerID == "missing-in-keychain" })
+            #expect(!syncedContainsMissingKeychain)
+
+            // 5. R11: Duplicate `(pluginID, providerID)` records in `providers.json` MUST fail with diagnostic error (never crash).
+            let dupStore = VaultMetadataStore(ctrlxRootDirectory: dir.appendingPathComponent("dup-root", isDirectory: true))
+            try FileManager.default.createDirectory(at: dupStore.fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let dupDoc = VaultMetadataStore.StoreDocument(providers: [
+                VaultProviderMetadata(
+                    pluginID: "codex",
+                    providerID: "dup-id",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    accessPolicy: .touchID
+                ),
+                VaultProviderMetadata(
+                    pluginID: "codex",
+                    providerID: "dup-id",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    accessPolicy: .unattended
+                ),
+            ])
+            let dupEncoder = JSONEncoder()
+            dupEncoder.dateEncodingStrategy = .iso8601
+            try dupEncoder.encode(dupDoc).write(to: dupStore.fileURL)
+            do {
+                _ = try dupStore.list()
+                Issue.record("Expected VaultMetadataStore.list() to reject duplicate (plugin_id, provider_id)")
+            } catch let error as VaultError {
+                #expect(error.localizedDescription.lowercased().contains("duplicate"))
+            }
+            do {
+                _ = try dupStore.inspectPolicies(keychain: keychain)
+                Issue.record("Expected inspectPolicies to reject duplicate index entries")
+            } catch let error as VaultError {
+                #expect(error.localizedDescription.lowercased().contains("duplicate"))
+            }
+        }
+
+        @Test("R02, R05 & R06 (Round 3): Lock-held expectedCurrentPolicy blocks downgrade across missing-index recovery & partialCommit, and targeted sync probes orphaned Keychain items")
+        func r02R05R06Round3CoreCASAndOrphanSyncRegressions() async throws {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-r3-core-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let store = VaultMetadataStore(ctrlxRootDirectory: dir)
+            let keychain = VaultKeychainClient.inMemory()
+
+            // 1. R02 / R06 Path 1 (preserved recovery): Missing index + unchanged Keychain `.unattended`
+            //    succeeds when paired with `expectedRevision: .absent` + `expectedCurrentPolicy: .exact(.unattended)`.
+            try await keychain.store(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "missing-ok",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-old",
+                    accessPolicy: .unattended
+                ),
+                "seed-missing-ok"
+            )
+            let recovered = try await store.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "missing-ok",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-recovered",
+                    accessPolicy: .unattended
+                ),
+                reason: "recover",
+                keychain: keychain,
+                expectedRevision: .absent,
+                expectedCurrentPolicy: .exact(.unattended)
+            )
+            #expect(recovered.effectiveAccessPolicy == .unattended)
+            #expect(store.metadata(pluginID: "codex", providerID: "missing-ok") != nil)
+
+            // 2. R02 / R06 Path 1 (concurrent CLI upgrade + index restore): Missing index while Keychain holds `.unattended`,
+            //    CLI upgrades to `.touchID` and restores index -> stale GUI re-entering key with `(.absent, .exact(.unattended))`
+            //    MUST be rejected without downgrading!
+            try await keychain.store(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "missing-race",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-race-init",
+                    accessPolicy: .unattended
+                ),
+                "seed-missing-race"
+            )
+            _ = try await store.updatePolicyAtomically(
+                pluginID: "codex",
+                providerID: "missing-race",
+                newPolicy: .touchID,
+                reason: "cli-upgrade-restore",
+                keychain: keychain
+            )
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "missing-race",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-stale-downgrade",
+                        accessPolicy: .unattended
+                    ),
+                    reason: "stale-gui-missing-idx",
+                    keychain: keychain,
+                    expectedRevision: .absent,
+                    expectedCurrentPolicy: .exact(.unattended)
+                )
+                Issue.record("Expected revisionMismatch when CLI restored index and upgraded to Touch ID")
+            } catch let error as VaultError {
+                guard case .revisionMismatch = error else {
+                    Issue.record("Expected revisionMismatch, got \(error)")
+                    return
+                }
+            }
+            #expect(try keychain.storedPolicyThrowing("codex", "missing-race") == .touchID)
+            #expect(try await keychain.load("codex", "missing-race", "verify").secret == "sk-race-init")
+
+            // 3. R02 / R06 Path 2 (concurrent CLI upgrade hit index `partialCommit` — revision UNCHANGED!):
+            //    Normal Remote entry (`rev1`) -> CLI switches to `.touchID` but `beforeCommit` fails (`partialCommit`).
+            //    Keychain is now `.touchID` while index STILL has `rev1` & `.unattended`.
+            //    Stale GUI rotating key OR switching policy with `expectedRevision: .exact(rev1)` +
+            //    `expectedCurrentPolicy: .exact(.unattended)` MUST fail with `.revisionMismatch`!
+            let partialSeed = try await store.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "partial-race",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-partial-init",
+                    accessPolicy: .unattended
+                ),
+                reason: "seed-partial",
+                keychain: keychain
+            )
+            let rev1 = try #require(partialSeed.revision)
+            do {
+                _ = try await store.updatePolicyAtomically(
+                    pluginID: "codex",
+                    providerID: "partial-race",
+                    newPolicy: .touchID,
+                    reason: "cli-upgrade-partial",
+                    keychain: keychain,
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+                Issue.record("Expected partialCommit from injected rename failure")
+            } catch VaultError.partialCommit {
+                // Expected: Keychain upgraded to `.touchID`, index still has `rev1`.
+            }
+            #expect(store.metadata(pluginID: "codex", providerID: "partial-race")?.revision == rev1)
+            #expect(try keychain.storedPolicyThrowing("codex", "partial-race") == .touchID)
+
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "partial-race",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-stale-downgrade",
+                        accessPolicy: .unattended
+                    ),
+                    reason: "stale-rotate-after-partial",
+                    keychain: keychain,
+                    expectedRevision: .exact(rev1),
+                    expectedCurrentPolicy: .exact(.unattended)
+                )
+                Issue.record("Expected revisionMismatch even though index revision stayed rev1")
+            } catch let error as VaultError {
+                guard case .revisionMismatch = error else {
+                    Issue.record("Expected revisionMismatch, got \(error)")
+                    return
+                }
+            }
+            do {
+                _ = try await store.updatePolicyAtomically(
+                    pluginID: "codex",
+                    providerID: "partial-race",
+                    newPolicy: .unattended,
+                    reason: "stale-switch-after-partial",
+                    keychain: keychain,
+                    revisionExpectation: .exact(rev1),
+                    expectedCurrentPolicy: .exact(.unattended)
+                )
+                Issue.record("Expected revisionMismatch on updatePolicyAtomically after partialCommit")
+            } catch let error as VaultError {
+                guard case .revisionMismatch = error else {
+                    Issue.record("Expected revisionMismatch, got \(error)")
+                    return
+                }
+            }
+            #expect(try keychain.storedPolicyThrowing("codex", "partial-race") == .touchID)
+            #expect(try await keychain.load("codex", "partial-race", "verify").secret == "sk-partial-init")
+
+            // Verify CLI flag builder + parser support `--expect-current-policy`.
+            let setArgs = VaultHelperClient.buildSetArguments(
+                pluginID: "codex",
+                providerID: "p1",
+                normalizedURL: "https://example.com/v1",
+                authHeader: .authorizationBearer,
+                ifAbsent: true,
+                policy: .unattended,
+                expectedRevision: .absent,
+                expectedCurrentPolicy: .exact(.unattended)
+            )
+            #expect(setArgs.contains("--expect-current-policy"))
+            #expect(setArgs.contains("unattended"))
+            let policyArgs = VaultHelperClient.buildSetPolicyArguments(
+                pluginID: "codex",
+                providerID: "p1",
+                policy: .touchID,
+                expectedRevision: .exact("rev-1"),
+                expectedCurrentPolicy: .absent
+            )
+            #expect(policyArgs.contains("--expect-current-policy"))
+            #expect(policyArgs.contains("none"))
+            #expect(VaultCurrentPolicyExpectation.fromCLIFlag("none") == .absent)
+            #expect(VaultCurrentPolicyExpectation.fromCLIFlag("touch-id") == .exact(.touchID))
+            #expect(VaultCurrentPolicyExpectation.fromCLIFlag("unattended") == .exact(.unattended))
+
+            // 4. R05 (Item 3): Targeted `syncPoliciesFromKeychain` probes orphaned Keychain credentials
+            //    even when absent from BOTH `providers.json` and `additionalProviders`!
+            try await keychain.store(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "orphan-p1",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-orphan",
+                    accessPolicy: .unattended
+                ),
+                "seed-orphan"
+            )
+            let targetedWithPlugin = try store.syncPoliciesFromKeychain(
+                keychain: keychain,
+                pluginID: "codex",
+                providerID: "orphan-p1"
+            )
+            #expect(targetedWithPlugin.allResolved == false)
+            #expect(targetedWithPlugin.synced.isEmpty)
+            let orphanEntry = try #require(targetedWithPlugin.unresolved.first(where: { $0.providerID == "orphan-p1" }))
+            #expect(orphanEntry.indexPolicy == nil)
+            #expect(orphanEntry.keychainPolicy == .unattended)
+
+            // Sibling: targeted sync WITHOUT `--plugin` still finds the orphan under Codex!
+            let targetedNoPlugin = try store.syncPoliciesFromKeychain(
+                keychain: keychain,
+                pluginID: nil,
+                providerID: "orphan-p1"
+            )
+            #expect(targetedNoPlugin.allResolved == false)
+            let orphanNoPlugin = try #require(targetedNoPlugin.unresolved.first(where: { $0.providerID == "orphan-p1" }))
+            #expect(orphanNoPlugin.pluginID == "codex")
+            #expect(orphanNoPlugin.keychainPolicy == .unattended)
+
+            // Absent target with plugin reports unresolved (never `synced: true`); without plugin throws `.notFound`.
+            let missingWithPlugin = try store.syncPoliciesFromKeychain(
+                keychain: keychain,
+                pluginID: "codex",
+                providerID: "totally-missing"
+            )
+            #expect(missingWithPlugin.allResolved == false)
+            #expect(missingWithPlugin.unresolved.count == 1)
+            do {
+                _ = try store.syncPoliciesFromKeychain(
+                    keychain: keychain,
+                    pluginID: nil,
+                    providerID: "totally-missing"
+                )
+                Issue.record("Expected VaultError.notFound when providerID absent across all plugins")
+            } catch VaultError.notFound {
+                // Expected
+            }
+
+            // Preserved path: existing indexed provider reconciles cleanly to `allResolved == true`.
+            let healthySync = try store.syncPoliciesFromKeychain(
+                keychain: keychain,
+                pluginID: "codex",
+                providerID: "missing-ok"
+            )
+            #expect(healthySync.allResolved == true)
+            #expect(healthySync.synced.count == 1)
+            #expect(healthySync.unresolved.isEmpty)
+        }
+
+        @Test("R02, R05 & R06 (Round 4): Keychain-backed revision blocks same-policy partialCommit downgrade/overwrite/delete, kSecAttrComment persists revision, and cross-plugin --provider sync reports missing configured entries")
+        func r02R05R06Round4KeychainRevisionAndCrossPluginSyncRegressions() async throws {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-r4-core-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let store = VaultMetadataStore(ctrlxRootDirectory: dir)
+            let keychain = VaultKeychainClient.inMemory()
+
+            // 1. R02 / R06: Strict credential A (`revA`, `.touchID`) -> CLI swaps to credential B (`revB`, same URL,
+            //    same auth header, same `.touchID` policy) with `beforeCommit` failure (`partialCommit` -> index still `revA`).
+            let seedA = try await store.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "same-policy-race",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-cred-A",
+                    accessPolicy: .touchID
+                ),
+                reason: "seed-A",
+                keychain: keychain,
+                revision: "rev-A"
+            )
+            #expect(seedA.revision == "rev-A")
+            #expect(try keychain.storedRevisionThrowing("codex", "same-policy-race") == "rev-A")
+
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "same-policy-race",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-cred-B",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "cli-swap-B",
+                    keychain: keychain,
+                    revision: "rev-B",
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+                Issue.record("Expected partialCommit from injected rename failure")
+            } catch VaultError.partialCommit {
+                // Expected: Keychain holds B (`rev-B`), while providers.json still holds `rev-A`.
+            }
+            #expect(store.metadata(pluginID: "codex", providerID: "same-policy-race")?.revision == "rev-A")
+            #expect(try keychain.storedRevisionThrowing("codex", "same-policy-race") == "rev-B")
+
+            // (a) Stale GUI switching policy (`touchID -> unattended`) with `rev-A` MUST fail with `.revisionMismatch`!
+            do {
+                _ = try await store.updatePolicyAtomically(
+                    pluginID: "codex",
+                    providerID: "same-policy-race",
+                    newPolicy: .unattended,
+                    reason: "stale-switch-to-remote",
+                    keychain: keychain,
+                    revisionExpectation: .exact("rev-A"),
+                    expectedCurrentPolicy: .exact(.touchID),
+                    expectedBaseURL: "https://openrouter.ai/api/v1",
+                    expectedAuthHeader: .authorizationBearer
+                )
+                Issue.record("Expected revisionMismatch on stale GUI policy switch after same-policy swap partialCommit")
+            } catch VaultError.revisionMismatch {
+                // Expected
+            }
+
+            // (b) Stale GUI rotating key with `rev-A` MUST ALSO fail with `.revisionMismatch`!
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "same-policy-race",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-stale-overwrite",
+                        accessPolicy: .unattended
+                    ),
+                    reason: "stale-rotate",
+                    keychain: keychain,
+                    expectedRevision: .exact("rev-A"),
+                    expectedCurrentPolicy: .exact(.touchID)
+                )
+                Issue.record("Expected revisionMismatch on stale GUI key rotation after same-policy swap partialCommit")
+            } catch VaultError.revisionMismatch {
+                // Expected
+            }
+
+            // (c) Stale conditional delete `removeSecretAtomically(expectedRevision: "rev-A")` MUST fail and preserve B!
+            do {
+                try await store.removeSecretAtomically(
+                    pluginID: "codex",
+                    providerID: "same-policy-race",
+                    reason: "stale-rollback-delete",
+                    keychain: keychain,
+                    expectedRevision: "rev-A"
+                )
+                Issue.record("Expected revisionMismatch on conditional delete after same-policy swap partialCommit")
+            } catch VaultError.revisionMismatch {
+                // Expected
+            }
+            #expect(try keychain.storedPolicyThrowing("codex", "same-policy-race") == .touchID)
+            #expect(try await keychain.load("codex", "same-policy-race", "verify").secret == "sk-cred-B")
+
+            // (d) `syncPoliciesFromKeychain` reconciles index revision to Keychain's `rev-B` without prompting,
+            //     allowing a freshly reloaded form (`rev-B`) to switch policy cleanly!
+            let healed = try store.syncPoliciesFromKeychain(keychain: keychain, pluginID: "codex", providerID: "same-policy-race")
+            #expect(healed.allResolved == true)
+            #expect(store.metadata(pluginID: "codex", providerID: "same-policy-race")?.revision == "rev-B")
+            let switchedFresh = try await store.updatePolicyAtomically(
+                pluginID: "codex",
+                providerID: "same-policy-race",
+                newPolicy: .unattended,
+                reason: "fresh-switch",
+                keychain: keychain,
+                revisionExpectation: .exact("rev-B"),
+                expectedCurrentPolicy: .exact(.touchID),
+                revision: "rev-C"
+            )
+            #expect(switchedFresh.revision == "rev-C")
+            #expect(try keychain.storedRevisionThrowing("codex", "same-policy-race") == "rev-C")
+
+            // 2. R02 / R06 (`LiveVaultKeychain` `kSecAttrComment` + encrypted `existing.revision` + legacy backward-compat):
+            let slotData = LockedBox<[String: Data]>([:])
+            let metaData = LockedBox<[String: Data]>([:])
+            let slotComment = LockedBox<[String: String]>([:])
+            let ops = LiveVaultKeychain.KeychainOperations(
+                copyMatching: { query, outResult in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        guard let data = metaData.value[account] else { return errSecItemNotFound }
+                        outResult?.pointee = data as CFData
+                        return errSecSuccess
+                    }
+                    guard let data = slotData.value[account] else { return errSecItemNotFound }
+                    if let wantData = q[kSecReturnData as String] as? Bool, wantData {
+                        outResult?.pointee = data as CFData
+                        return errSecSuccess
+                    }
+                    var dict: [String: Any] = [kSecAttrAccount as String: account]
+                    if let comment = slotComment.value[account] {
+                        dict[kSecAttrComment as String] = comment
+                    }
+                    outResult?.pointee = dict as CFDictionary
+                    return errSecSuccess
+                },
+                update: { query, attrs in
+                    let q = query as NSDictionary
+                    let a = attrs as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaData.withValue { map in
+                            guard map[account] != nil, let data = a[kSecValueData as String] as? Data else { return errSecItemNotFound }
+                            map[account] = data
+                            return errSecSuccess
+                        }
+                    }
+                    let existed = slotData.withValue { map -> Bool in
+                        guard map[account] != nil, let data = a[kSecValueData as String] as? Data else { return false }
+                        map[account] = data
+                        return true
+                    }
+                    guard existed else { return errSecItemNotFound }
+                    if let comment = a[kSecAttrComment as String] as? String {
+                        slotComment.withValue { $0[account] = comment }
+                    }
+                    return errSecSuccess
+                },
+                add: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String,
+                          let data = q[kSecValueData as String] as? Data else {
+                        return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        metaData.withValue { $0[account] = data }
+                        return errSecSuccess
+                    }
+                    slotData.withValue { $0[account] = data }
+                    if let comment = q[kSecAttrComment as String] as? String {
+                        slotComment.withValue { $0[account] = comment }
+                    }
+                    return errSecSuccess
+                },
+                delete: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        metaData.withValue { $0.removeValue(forKey: account) }
+                        return errSecSuccess
+                    }
+                    slotData.withValue { $0.removeValue(forKey: account) }
+                    slotComment.withValue { $0.removeValue(forKey: account) }
+                    return errSecSuccess
+                }
+            )
+            let context = LAContext()
+            let accessGroup = "TEAM.com.gravtice.ctrlx.vault"
+            try LiveVaultKeychain.storeAuthenticated(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "live-rev",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-live-1",
+                    accessPolicy: .touchID,
+                    revision: "kc-rev-1"
+                ),
+                accessGroup: accessGroup,
+                context: context,
+                operations: ops
+            )
+            #expect(try LiveVaultKeychain.storedRevision(pluginID: "codex", providerID: "live-rev", accessGroup: accessGroup, operations: ops) == "kc-rev-1")
+            try LiveVaultKeychain.storeAuthenticated(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "live-rev",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-live-2",
+                    accessPolicy: .touchID,
+                    revision: "kc-rev-2"
+                ),
+                accessGroup: accessGroup,
+                context: context,
+                operations: ops
+            )
+            #expect(try LiveVaultKeychain.storedRevision(pluginID: "codex", providerID: "live-rev", accessGroup: accessGroup, operations: ops) == "kc-rev-2")
+            // Stale `expectedRevision: .exact("kc-rev-1")` is rejected inside `updatePolicyAuthenticated`!
+            do {
+                _ = try LiveVaultKeychain.updatePolicyAuthenticated(
+                    pluginID: "codex",
+                    providerID: "live-rev",
+                    newPolicy: .unattended,
+                    expectedRevision: .exact("kc-rev-1"),
+                    newRevision: "kc-rev-3",
+                    accessGroup: accessGroup,
+                    context: context,
+                    operations: ops
+                )
+                Issue.record("Expected revisionMismatch inside updatePolicyAuthenticated")
+            } catch VaultError.revisionMismatch {
+                // Expected
+            }
+            #expect(try LiveVaultKeychain.storedPolicy(pluginID: "codex", providerID: "live-rev", accessGroup: accessGroup, operations: ops) == .touchID)
+            // Preserved path: legacy item without revision (`revision: nil`) still switches and stamps new revision!
+            try LiveVaultKeychain.storeAuthenticated(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "legacy-live",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-legacy-live",
+                    accessPolicy: .touchID,
+                    revision: nil
+                ),
+                accessGroup: accessGroup,
+                context: context,
+                operations: ops
+            )
+            #expect(try LiveVaultKeychain.storedRevision(pluginID: "codex", providerID: "legacy-live", accessGroup: accessGroup, operations: ops) == nil)
+            _ = try LiveVaultKeychain.updatePolicyAuthenticated(
+                pluginID: "codex",
+                providerID: "legacy-live",
+                newPolicy: .unattended,
+                expectedRevision: .exact("pre-upgrade-index-rev"),
+                newRevision: "kc-rev-4",
+                accessGroup: accessGroup,
+                context: context,
+                operations: ops
+            )
+            #expect(try LiveVaultKeychain.storedRevision(pluginID: "codex", providerID: "legacy-live", accessGroup: accessGroup, operations: ops) == "kc-rev-4")
+
+            // 3. R05 (Item 2): Cross-plugin `--provider openrouter` (without `--plugin`) where Codex is healthy,
+            //    Claude Code is configured in settings but deleted from BOTH index & Keychain, AND Antigravity
+            //    holds an unconfigured orphan in Keychain!
+            let crossStore = VaultMetadataStore(ctrlxRootDirectory: dir.appendingPathComponent("cross", isDirectory: true))
+            let crossKeychain = VaultKeychainClient.inMemory()
+            _ = try await crossStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-codex-or",
+                    accessPolicy: .unattended
+                ),
+                reason: "seed-codex-or",
+                keychain: crossKeychain
+            )
+            // Antigravity unconfigured orphan in Keychain ONLY (preserved orphan detection).
+            try await crossKeychain.store(
+                VaultProviderSecretRecord(
+                    pluginID: "antigravity",
+                    providerID: "openrouter",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .xGoogAPIKey,
+                    secret: "sk-agy-orphan",
+                    accessPolicy: .unattended
+                ),
+                "seed-agy-orphan"
+            )
+            let crossSync = try crossStore.syncPoliciesFromKeychain(
+                keychain: crossKeychain,
+                pluginID: nil,
+                providerID: "openrouter",
+                additionalProviders: [
+                    (pluginID: "codex", providerID: "openrouter"),
+                    (pluginID: "claude-code", providerID: "openrouter"),
+                ]
+            )
+            #expect(crossSync.allResolved == false)
+            #expect(crossSync.synced.count == 1)
+            #expect(crossSync.synced.first?.pluginID == "codex")
+            let claudeMissing = try #require(crossSync.unresolved.first(where: { $0.pluginID == "claude-code" && $0.providerID == "openrouter" }))
+            #expect(claudeMissing.indexPolicy == nil)
+            #expect(claudeMissing.keychainPolicy == nil)
+            let agyOrphan = try #require(crossSync.unresolved.first(where: { $0.pluginID == "antigravity" && $0.providerID == "openrouter" }))
+            #expect(agyOrphan.indexPolicy == nil)
+            #expect(agyOrphan.keychainPolicy == .unattended)
+        }
+
+        @Test("R02, R03, R05 & R06 (Round 5): VaultExistsEvaluator checks Keychain revision, missing-index enforces expectedKeychainRevision, errSecInteractionNotAllowed fails closed, and inspectPolicies detects same-policy revision drift")
+        func r02R03R05R06Round5ExistsUnreadableMissingIndexAndRevisionDesyncRegressions() async throws {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-r5-core-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let store = VaultMetadataStore(ctrlxRootDirectory: dir)
+            let keychain = VaultKeychainClient.inMemory()
+
+            // 1. R03 / R06 + R05: Seed A (`rev-A`, `.unattended`), then CLI swaps to B (`rev-B`, `.unattended`) with `partialCommit`!
+            _ = try await store.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "exists-race",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-A",
+                    accessPolicy: .unattended
+                ),
+                reason: "seed-A",
+                keychain: keychain,
+                revision: "rev-A"
+            )
+            let beforeSwap = try VaultExistsEvaluator.evaluate(
+                pluginID: "codex",
+                providerID: "exists-race",
+                expectedURL: "https://openrouter.ai/api/v1",
+                expectedAuth: .authorizationBearer,
+                expectedRevision: "rev-A",
+                expectedPolicy: .unattended,
+                keychain: keychain,
+                metadataStore: store
+            )
+            #expect(beforeSwap.exists == true)
+            #expect(beforeSwap.metadataMatches == true)
+
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "exists-race",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-B",
+                        accessPolicy: .unattended
+                    ),
+                    reason: "swap-B",
+                    keychain: keychain,
+                    revision: "rev-B",
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            // `VaultExistsEvaluator` MUST reject stale `rev-A` even though index still has `rev-A` and policy is still `.unattended`!
+            let afterSwap = try VaultExistsEvaluator.evaluate(
+                pluginID: "codex",
+                providerID: "exists-race",
+                expectedURL: "https://openrouter.ai/api/v1",
+                expectedAuth: .authorizationBearer,
+                expectedRevision: "rev-A",
+                expectedPolicy: .unattended,
+                keychain: keychain,
+                metadataStore: store
+            )
+            #expect(afterSwap.exists == true)
+            #expect(afterSwap.metadataMatches == false)
+
+            // R05: `inspectPolicies` detects same-policy revision drift (`rev-A` vs `rev-B`) BEFORE sync!
+            let desyncedInspect = try store.inspectPolicies(keychain: keychain, pluginID: "codex")
+            let driftEntry = try #require(desyncedInspect.first(where: { $0.providerID == "exists-race" }))
+            #expect(driftEntry.indexPolicy == .unattended)
+            #expect(driftEntry.keychainPolicy == .unattended)
+            #expect(driftEntry.indexRevision == "rev-A")
+            #expect(driftEntry.keychainRevision == "rev-B")
+            #expect(driftEntry.isRevisionOutOfSync == true)
+            #expect(driftEntry.isOutOfSync == true)
+
+            // After `syncPoliciesFromKeychain`, revision aligns to `rev-B` and `isOutOfSync` clears!
+            let syncHealed = try store.syncPoliciesFromKeychain(keychain: keychain, pluginID: "codex", providerID: "exists-race")
+            #expect(syncHealed.allResolved == true)
+            let postSyncInspect = try store.inspectPolicies(keychain: keychain, pluginID: "codex")
+            let healedEntry = try #require(postSyncInspect.first(where: { $0.providerID == "exists-race" }))
+            #expect(healedEntry.indexRevision == "rev-B")
+            #expect(healedEntry.keychainRevision == "rev-B")
+            #expect(healedEntry.isOutOfSync == false)
+
+            // 2. R02 / R06: Missing-index recovery captures Keychain revision (`rev-M1`).
+            //    If CLI swaps A -> B (`rev-M2`, same `.touchID` policy) with `partialCommit` (index STILL missing!),
+            //    stale GUI passing `(.absent, expectedKeychainRevision: .exact("rev-M1"), .exact(.touchID))`
+            //    MUST be rejected on BOTH key rotation AND policy switch to `.unattended`!
+            try await keychain.store(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "missing-rev-race",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-M1",
+                    accessPolicy: .touchID,
+                    revision: "rev-M1"
+                ),
+                "seed-M1"
+            )
+            // Verify `inspectPolicies` surfaces `keychainRevision == "rev-M1"` for missing-index entry.
+            let missingInspect = try store.inspectPolicies(
+                keychain: keychain,
+                pluginID: "codex",
+                additionalProviders: [("codex", "missing-rev-race")]
+            )
+            let missingMatch = try #require(missingInspect.first(where: { $0.providerID == "missing-rev-race" }))
+            #expect(missingMatch.indexPolicy == nil)
+            #expect(missingMatch.keychainPolicy == .touchID)
+            #expect(missingMatch.keychainRevision == "rev-M1")
+
+            // CLI replaces M1 -> M2 (same `.touchID`) with `partialCommit` (index stays missing).
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "missing-rev-race",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-M2",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "cli-M2",
+                    keychain: keychain,
+                    revision: "rev-M2",
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            #expect(store.metadata(pluginID: "codex", providerID: "missing-rev-race") == nil)
+
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "missing-rev-race",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-stale-rot",
+                        accessPolicy: .unattended
+                    ),
+                    reason: "stale-missing-rotate",
+                    keychain: keychain,
+                    expectedRevision: .absent,
+                    expectedKeychainRevision: .exact("rev-M1"),
+                    expectedCurrentPolicy: .exact(.touchID)
+                )
+                Issue.record("Expected revisionMismatch on missing-index key rotation after same-policy swap")
+            } catch VaultError.revisionMismatch {
+                // Expected
+            }
+            do {
+                _ = try await store.updatePolicyAtomically(
+                    pluginID: "codex",
+                    providerID: "missing-rev-race",
+                    newPolicy: .unattended,
+                    reason: "stale-missing-switch",
+                    keychain: keychain,
+                    revisionExpectation: .absent,
+                    expectedKeychainRevision: .exact("rev-M1"),
+                    expectedCurrentPolicy: .exact(.touchID)
+                )
+                Issue.record("Expected revisionMismatch on missing-index policy switch after same-policy swap")
+            } catch VaultError.revisionMismatch {
+                // Expected
+            }
+            #expect(try keychain.storedPolicyThrowing("codex", "missing-rev-race") == .touchID)
+            #expect(try await keychain.load("codex", "missing-rev-race", "verify").secret == "sk-M2")
+
+            // Preserved path: freshly reopened form carrying `rev-M2` succeeds on policy switch and restores index!
+            let recoveredM2 = try await store.updatePolicyAtomically(
+                pluginID: "codex",
+                providerID: "missing-rev-race",
+                newPolicy: .unattended,
+                reason: "fresh-missing-switch",
+                keychain: keychain,
+                revisionExpectation: .absent,
+                expectedKeychainRevision: .exact("rev-M2"),
+                expectedCurrentPolicy: .exact(.touchID),
+                revision: "rev-M3"
+            )
+            #expect(recoveredM2.revision == "rev-M3")
+            #expect(store.metadata(pluginID: "codex", providerID: "missing-rev-race")?.revision == "rev-M3")
+
+            // Verify CLI flag round-trip for `--expect-keychain-revision`.
+            let kcSetArgs = VaultHelperClient.buildSetArguments(
+                pluginID: "codex",
+                providerID: "p1",
+                normalizedURL: "https://example.com/v1",
+                authHeader: .authorizationBearer,
+                ifAbsent: true,
+                policy: .touchID,
+                expectedRevision: .absent,
+                expectedKeychainRevision: .exact("rev-M1"),
+                expectedCurrentPolicy: .exact(.touchID)
+            )
+            #expect(kcSetArgs.contains("--expect-keychain-revision"))
+            #expect(kcSetArgs.contains("rev:rev-M1"))
+            #expect(VaultRevisionExpectation.fromKeychainCLIFlag("none") == .absent)
+            #expect(VaultRevisionExpectation.fromKeychainCLIFlag("legacy") == .legacyWithoutRevision)
+            #expect(VaultRevisionExpectation.fromKeychainCLIFlag("rev:legacy") == .exact("legacy"))
+
+            // 3. R02 / R06 (Finding 3): Non-interactive attribute query returning `errSecInteractionNotAllowed`
+            //    MUST produce `.unreadable` (NOT `.legacyNoRevision`), blocking stale `exists`, `store`,
+            //    `updatePolicy`, and `removeSecretAtomically` even when authenticated Keychain access succeeds!
+            let slotData = LockedBox<[String: Data]>([:])
+            let metaData = LockedBox<[String: Data]>([:])
+            let slotComment = LockedBox<[String: String]>([:])
+            let slotLabel = LockedBox<[String: String]>([:])
+            let forceAttrUnreadable = LockedBox(false)
+            let ops = LiveVaultKeychain.KeychainOperations(
+                copyMatching: { query, outResult in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        guard let data = metaData.value[account] else { return errSecItemNotFound }
+                        if forceAttrUnreadable.value {
+                            return errSecInteractionNotAllowed
+                        }
+                        outResult?.pointee = data as CFData
+                        return errSecSuccess
+                    }
+                    guard let data = slotData.value[account] else { return errSecItemNotFound }
+                    if let wantData = q[kSecReturnData as String] as? Bool, wantData {
+                        outResult?.pointee = data as CFData
+                        return errSecSuccess
+                    }
+                    if forceAttrUnreadable.value {
+                        return errSecInteractionNotAllowed
+                    }
+                    var dict: [String: Any] = [kSecAttrAccount as String: account]
+                    if let comment = slotComment.value[account] {
+                        dict[kSecAttrComment as String] = comment
+                    }
+                    if let label = slotLabel.value[account] {
+                        dict[kSecAttrLabel as String] = label
+                    }
+                    outResult?.pointee = dict as CFDictionary
+                    return errSecSuccess
+                },
+                update: { query, attrs in
+                    let q = query as NSDictionary
+                    let a = attrs as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaData.withValue { map in
+                            guard map[account] != nil, let data = a[kSecValueData as String] as? Data else { return errSecItemNotFound }
+                            map[account] = data
+                            return errSecSuccess
+                        }
+                    }
+                    let existed = slotData.withValue { map -> Bool in
+                        guard map[account] != nil, let data = a[kSecValueData as String] as? Data else { return false }
+                        map[account] = data
+                        return true
+                    }
+                    guard existed else { return errSecItemNotFound }
+                    if let comment = a[kSecAttrComment as String] as? String {
+                        slotComment.withValue { $0[account] = comment }
+                    }
+                    if let label = a[kSecAttrLabel as String] as? String {
+                        slotLabel.withValue { $0[account] = label }
+                    }
+                    return errSecSuccess
+                },
+                add: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String,
+                          let data = q[kSecValueData as String] as? Data else {
+                        return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        metaData.withValue { $0[account] = data }
+                        return errSecSuccess
+                    }
+                    slotData.withValue { $0[account] = data }
+                    if let comment = q[kSecAttrComment as String] as? String {
+                        slotComment.withValue { $0[account] = comment }
+                    }
+                    if let label = q[kSecAttrLabel as String] as? String {
+                        slotLabel.withValue { $0[account] = label }
+                    }
+                    return errSecSuccess
+                },
+                delete: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        metaData.withValue { $0.removeValue(forKey: account) }
+                        return errSecSuccess
+                    }
+                    slotData.withValue { $0.removeValue(forKey: account) }
+                    slotComment.withValue { $0.removeValue(forKey: account) }
+                    slotLabel.withValue { $0.removeValue(forKey: account) }
+                    return errSecSuccess
+                }
+            )
+            let context = LAContext()
+            let accessGroup = "TEAM.com.gravtice.ctrlx.vault"
+            let opsClient = VaultKeychainClient(
+                capabilityStatus: { .available(accessGroup: accessGroup, teamID: "TEAM") },
+                store: { record, _ in
+                    try LiveVaultKeychain.storeAuthenticated(record, expectedRevision: .any, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                storeChecked: { record, expectedRev, _ in
+                    try LiveVaultKeychain.storeAuthenticated(record, expectedRevision: expectedRev, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                load: { pluginID, providerID, _ in
+                    let acct = VaultLaunchSpec.keychainAccount(pluginID: pluginID, providerID: providerID, policy: .touchID)
+                    var ref: CFTypeRef?
+                    _ = ops.copyMatching([kSecAttrAccount as String: acct, kSecReturnData as String: true] as CFDictionary, &ref)
+                    return try JSONDecoder().decode(VaultProviderSecretRecord.self, from: #require(ref as? Data))
+                },
+                delete: { pluginID, providerID, _ in
+                    try LiveVaultKeychain.deleteAuthenticated(pluginID: pluginID, providerID: providerID, expectedRevision: .any, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                deleteChecked: { pluginID, providerID, expectedRev, _ in
+                    try LiveVaultKeychain.deleteAuthenticated(pluginID: pluginID, providerID: providerID, expectedRevision: expectedRev, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                exists: { pluginID, providerID in
+                    (try? LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)) != nil
+                },
+                existsThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops) != nil
+                },
+                storedPolicyThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                storedRevisionStateThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedRevisionState(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                storedBindingStateThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedBindingState(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                updatePolicy: { pluginID, providerID, newPolicy, _ in
+                    try LiveVaultKeychain.updatePolicyAuthenticated(pluginID: pluginID, providerID: providerID, newPolicy: newPolicy, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                updatePolicyChecked: { pluginID, providerID, newPolicy, expectedURL, expectedAuth, expectedRev, newRev, _ in
+                    try LiveVaultKeychain.updatePolicyAuthenticated(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        newPolicy: newPolicy,
+                        expectedBaseURL: expectedURL,
+                        expectedAuthHeader: expectedAuth,
+                        expectedRevision: expectedRev,
+                        newRevision: newRev,
+                        accessGroup: accessGroup,
+                        context: LAContext(),
+                        operations: ops
+                    )
+                },
+                preflightUnattendedBinding: { _, _ in throw VaultError.touchIDRequired("strict") }
+            )
+            let unreadableStore = VaultMetadataStore(ctrlxRootDirectory: dir.appendingPathComponent("unreadable", isDirectory: true))
+            // Seed index with `rev-A`, Keychain with `rev-B` (simulating `partialCommit`), then make attributes unreadable!
+            try unreadableStore.upsert(.init(
+                pluginID: "codex",
+                providerID: "unreadable-item",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                revision: "rev-A",
+                accessPolicy: .touchID
+            ))
+            try LiveVaultKeychain.storeAuthenticated(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "unreadable-item",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-B-protected",
+                    accessPolicy: .touchID,
+                    revision: "rev-B"
+                ),
+                accessGroup: accessGroup,
+                context: context,
+                operations: ops
+            )
+            forceAttrUnreadable.withValue { $0 = true }
+            #expect(try LiveVaultKeychain.storedRevisionState(pluginID: "codex", providerID: "unreadable-item", accessGroup: accessGroup, operations: ops) == .unreadable)
+
+            // (a) `VaultExistsEvaluator` fails closed on `.unreadable`!
+            let unreadableExists = try VaultExistsEvaluator.evaluate(
+                pluginID: "codex",
+                providerID: "unreadable-item",
+                expectedURL: "https://openrouter.ai/api/v1",
+                expectedAuth: .authorizationBearer,
+                expectedRevision: "rev-A",
+                expectedPolicy: .touchID,
+                keychain: opsClient,
+                metadataStore: unreadableStore
+            )
+            #expect(unreadableExists.metadataMatches == false)
+            #expect(unreadableExists.revisionUnreadable == true)
+
+            // (b) `inspectPolicies` flags `keychainRevisionUnreadable == true` & `isOutOfSync == true`; `syncPoliciesFromKeychain` marks unresolved!
+            let unreadableInspect = try unreadableStore.inspectPolicies(keychain: opsClient, pluginID: "codex")
+            #expect(unreadableInspect.first?.keychainRevisionUnreadable == true)
+            #expect(unreadableInspect.first?.isOutOfSync == true)
+            let unreadableSync = try unreadableStore.syncPoliciesFromKeychain(keychain: opsClient, pluginID: "codex")
+            #expect(unreadableSync.allResolved == false)
+
+            // (c) Stale `storeSecretAtomically`, `updatePolicyAtomically`, and `removeSecretAtomically` with `rev-A` ALL fail closed!
+            do {
+                _ = try await unreadableStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "unreadable-item",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-stale-overwrite",
+                        accessPolicy: .unattended
+                    ),
+                    reason: "stale-store",
+                    keychain: opsClient,
+                    expectedRevision: .exact("rev-A")
+                )
+                Issue.record("Expected revisionMismatch when attributes unreadable and encrypted payload holds rev-B")
+            } catch VaultError.revisionMismatch {
+                // Expected
+            }
+            do {
+                _ = try await unreadableStore.updatePolicyAtomically(
+                    pluginID: "codex",
+                    providerID: "unreadable-item",
+                    newPolicy: .unattended,
+                    reason: "stale-switch",
+                    keychain: opsClient,
+                    revisionExpectation: .exact("rev-A")
+                )
+                Issue.record("Expected revisionMismatch on updatePolicyAtomically when payload holds rev-B")
+            } catch VaultError.revisionMismatch {
+                // Expected
+            }
+            do {
+                try await unreadableStore.removeSecretAtomically(
+                    pluginID: "codex",
+                    providerID: "unreadable-item",
+                    reason: "stale-delete",
+                    keychain: opsClient,
+                    expectedRevision: "rev-A"
+                )
+                Issue.record("Expected revisionMismatch on removeSecretAtomically when payload holds rev-B")
+            } catch VaultError.revisionMismatch {
+                // Expected
+            }
+            #expect(try await opsClient.load("codex", "unreadable-item", "verify").secret == "sk-B-protected")
+
+            // (d) Preserved path: confirmed `.legacyNoRevision` (`errSecSuccess` + dict without `kSecAttrComment`)
+            //     still works seamlessly for pre-upgrade Keychain items!
+            forceAttrUnreadable.withValue { $0 = false }
+            try LiveVaultKeychain.storeAuthenticated(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "true-legacy",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-true-legacy",
+                    accessPolicy: .touchID,
+                    revision: nil
+                ),
+                accessGroup: accessGroup,
+                context: context,
+                operations: ops
+            )
+            #expect(try LiveVaultKeychain.storedRevisionState(pluginID: "codex", providerID: "true-legacy", accessGroup: accessGroup, operations: ops) == .legacyNoRevision)
+            try unreadableStore.upsert(.init(
+                pluginID: "codex",
+                providerID: "true-legacy",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                revision: "pre-rev-1",
+                accessPolicy: .touchID
+            ))
+            let legacyExists = try VaultExistsEvaluator.evaluate(
+                pluginID: "codex",
+                providerID: "true-legacy",
+                expectedURL: "https://openrouter.ai/api/v1",
+                expectedAuth: .authorizationBearer,
+                expectedRevision: "pre-rev-1",
+                expectedPolicy: .touchID,
+                keychain: opsClient,
+                metadataStore: unreadableStore
+            )
+            #expect(legacyExists.metadataMatches == true)
+            #expect(legacyExists.revisionUnreadable == false)
+        }
+
+        @Test("R03, R04, R05 & R06 (Round 6): Exists unreadable flag, dual-slot authoritative CAS rotation & delete, and URL/auth-header re-bind partialCommit sync guard")
+        func r03R04R05R06Round6ExistsUnreadableDualSlotCASAndBindingMismatchSyncRegressions() async throws {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-r6-core-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            // 1. R04 / R06: Real `LiveVaultKeychain` dual-slot residue (`strict: rev-A`, `remote: rev-B`)
+            //    MUST allow authoritative-revision GUI key rotation and conditional delete to heal both slots!
+            //    Also simulates real macOS Data Protection Keychain where `.touchID` (`!hasPrefix("agent-provider-remote.")`)
+            //    returns `errSecInteractionNotAllowed` for `kSecReturnAttributes` on the secret service while
+            //    companion `com.gravtice.ctrlx.vault.meta` remains non-interactively readable!
+            let slotData = LockedBox<[String: Data]>([:])
+            let metaData = LockedBox<[String: Data]>([:])
+            let slotComment = LockedBox<[String: String]>([:])
+            let slotLabel = LockedBox<[String: String]>([:])
+            let failDelete = LockedBox<[String: OSStatus]>([:])
+            let strictSecretReturnsInteractionNotAllowed = LockedBox(false)
+            let ops = LiveVaultKeychain.KeychainOperations(
+                copyMatching: { query, outResult in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        guard let data = metaData.value[account] else { return errSecItemNotFound }
+                        outResult?.pointee = data as CFData
+                        return errSecSuccess
+                    }
+                    guard let data = slotData.value[account] else { return errSecItemNotFound }
+                    if (q[kSecReturnData as String] as? Bool) == true {
+                        outResult?.pointee = data as CFData
+                        return errSecSuccess
+                    }
+                    if strictSecretReturnsInteractionNotAllowed.value && !account.hasPrefix("agent-provider-remote.") {
+                        return errSecInteractionNotAllowed
+                    }
+                    var dict: [String: Any] = [kSecAttrAccount as String: account]
+                    if let comment = slotComment.value[account] {
+                        dict[kSecAttrComment as String] = comment
+                    }
+                    if let label = slotLabel.value[account] {
+                        dict[kSecAttrLabel as String] = label
+                    }
+                    outResult?.pointee = dict as CFDictionary
+                    return errSecSuccess
+                },
+                update: { query, attrs in
+                    let q = query as NSDictionary
+                    let a = attrs as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String,
+                          let data = a[kSecValueData as String] as? Data else {
+                        return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaData.withValue { map in
+                            guard map[account] != nil else { return errSecItemNotFound }
+                            map[account] = data
+                            return errSecSuccess
+                        }
+                    }
+                    let existed = slotData.withValue { map -> Bool in
+                        guard map[account] != nil else { return false }
+                        map[account] = data
+                        return true
+                    }
+                    guard existed else { return errSecItemNotFound }
+                    if let comment = a[kSecAttrComment as String] as? String {
+                        slotComment.withValue { $0[account] = comment }
+                    }
+                    if let label = a[kSecAttrLabel as String] as? String {
+                        slotLabel.withValue { $0[account] = label }
+                    }
+                    return errSecSuccess
+                },
+                add: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String,
+                          let data = q[kSecValueData as String] as? Data else {
+                        return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaData.withValue { map in
+                            guard map[account] == nil else { return errSecDuplicateItem }
+                            map[account] = data
+                            return errSecSuccess
+                        }
+                    }
+                    let inserted = slotData.withValue { map -> Bool in
+                        guard map[account] == nil else { return false }
+                        map[account] = data
+                        return true
+                    }
+                    guard inserted else { return errSecDuplicateItem }
+                    if let comment = q[kSecAttrComment as String] as? String {
+                        slotComment.withValue { $0[account] = comment }
+                    }
+                    if let label = q[kSecAttrLabel as String] as? String {
+                        slotLabel.withValue { $0[account] = label }
+                    }
+                    return errSecSuccess
+                },
+                delete: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        let existed = metaData.withValue { $0.removeValue(forKey: account) != nil }
+                        return existed ? errSecSuccess : errSecItemNotFound
+                    }
+                    if let forced = failDelete.withValue({ $0.removeValue(forKey: account) }) {
+                        return forced
+                    }
+                    let existed = slotData.withValue { $0.removeValue(forKey: account) != nil }
+                    slotComment.withValue { $0.removeValue(forKey: account) }
+                    slotLabel.withValue { $0.removeValue(forKey: account) }
+                    return existed ? errSecSuccess : errSecItemNotFound
+                }
+            )
+            let accessGroup = "TEAM.com.gravtice.ctrlx.vault"
+            let strictSlot = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "dual-cas", policy: .touchID)
+            let remoteSlot = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "dual-cas", policy: .unattended)
+            let context = LAContext()
+
+            let opsClient = VaultKeychainClient(
+                capabilityStatus: { .available(accessGroup: accessGroup, teamID: "TEAM") },
+                store: { record, _ in
+                    try LiveVaultKeychain.storeAuthenticated(record, expectedRevision: .any, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                storeChecked: { record, expectedRev, _ in
+                    try LiveVaultKeychain.storeAuthenticated(record, expectedRevision: expectedRev, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                load: { pluginID, providerID, _ in
+                    let sAcct = VaultLaunchSpec.keychainAccount(pluginID: pluginID, providerID: providerID, policy: .touchID)
+                    let rAcct = VaultLaunchSpec.keychainAccount(pluginID: pluginID, providerID: providerID, policy: .unattended)
+                    var ref: CFTypeRef?
+                    if ops.copyMatching([kSecAttrAccount as String: sAcct, kSecReturnData as String: true] as CFDictionary, &ref) == errSecSuccess,
+                       let data = ref as? Data {
+                        return try JSONDecoder().decode(VaultProviderSecretRecord.self, from: data)
+                    }
+                    ref = nil
+                    if ops.copyMatching([kSecAttrAccount as String: rAcct, kSecReturnData as String: true] as CFDictionary, &ref) == errSecSuccess,
+                       let data = ref as? Data {
+                        return try JSONDecoder().decode(VaultProviderSecretRecord.self, from: data)
+                    }
+                    throw VaultError.notFound("missing")
+                },
+                delete: { pluginID, providerID, _ in
+                    try LiveVaultKeychain.deleteAuthenticated(pluginID: pluginID, providerID: providerID, expectedRevision: .any, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                deleteChecked: { pluginID, providerID, expectedRev, _ in
+                    try LiveVaultKeychain.deleteAuthenticated(pluginID: pluginID, providerID: providerID, expectedRevision: expectedRev, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                exists: { pluginID, providerID in
+                    (try? LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)) != nil
+                },
+                existsThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops) != nil
+                },
+                storedPolicyThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                storedRevisionStateThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedRevisionState(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                storedBindingStateThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedBindingState(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                updatePolicy: { pluginID, providerID, newPolicy, _ in
+                    try LiveVaultKeychain.updatePolicyAuthenticated(pluginID: pluginID, providerID: providerID, newPolicy: newPolicy, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                updatePolicyChecked: { pluginID, providerID, newPolicy, expectedURL, expectedAuth, expectedRev, newRev, _ in
+                    try LiveVaultKeychain.updatePolicyAuthenticated(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        newPolicy: newPolicy,
+                        expectedBaseURL: expectedURL,
+                        expectedAuthHeader: expectedAuth,
+                        expectedRevision: expectedRev,
+                        newRevision: newRev,
+                        accessGroup: accessGroup,
+                        context: LAContext(),
+                        operations: ops
+                    )
+                },
+                preflightUnattendedBinding: { pluginID, providerID in
+                    try LiveVaultKeychain.preflightUnattendedBindingWithOperations(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        accessGroup: accessGroup,
+                        operations: ops
+                    )
+                }
+            )
+
+            let dualStore = VaultMetadataStore(ctrlxRootDirectory: dir.appendingPathComponent("dual", isDirectory: true))
+            _ = try await dualStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "dual-cas",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-strict-A",
+                    accessPolicy: .touchID
+                ),
+                reason: "seed-strict",
+                keychain: opsClient,
+                revision: "rev-A"
+            )
+            // Trigger touchID -> unattended switch with BOTH old-slot delete & rollback delete failing -> dual-slot (`rev-A` strict + `rev-B` remote)!
+            failDelete.withValue { $0 = [strictSlot: errSecIO, remoteSlot: errSecIO] }
+            do {
+                _ = try LiveVaultKeychain.updatePolicyAuthenticated(
+                    pluginID: "codex",
+                    providerID: "dual-cas",
+                    newPolicy: .unattended,
+                    expectedRevision: .exact("rev-A"),
+                    newRevision: "rev-B",
+                    accessGroup: accessGroup,
+                    context: context,
+                    operations: ops
+                )
+                Issue.record("Expected partialCommit leaving dual slots")
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            #expect(slotData.value[strictSlot] != nil)
+            #expect(slotData.value[remoteSlot] != nil)
+            #expect(slotComment.value[strictSlot] == "rev-A")
+            #expect(slotComment.value[remoteSlot] == "rev-B")
+            #expect(try LiveVaultKeychain.storedPolicy(pluginID: "codex", providerID: "dual-cas", accessGroup: accessGroup, operations: ops) == .touchID)
+            #expect(try LiveVaultKeychain.storedRevisionState(pluginID: "codex", providerID: "dual-cas", accessGroup: accessGroup, operations: ops) == .revision("rev-A"))
+
+            // Preserved CAS guard: wrong expected revision (`rev-B` / `rev-stale`) MUST still reject against authoritative strict slot `rev-A`!
+            #expect(throws: VaultError.self) {
+                try LiveVaultKeychain.storeAuthenticated(
+                    VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "dual-cas",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-wrong-rev",
+                        accessPolicy: .touchID,
+                        revision: "rev-wrong"
+                    ),
+                    expectedRevision: .exact("rev-B"),
+                    accessGroup: accessGroup,
+                    context: context,
+                    operations: ops
+                )
+            }
+
+            // GUI rotation passing authoritative `rev-A` SUCCEEDS, writes `sk-healed-C`, and cleans stale remote slot!
+            let healedMeta = try await dualStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "dual-cas",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-healed-C",
+                    accessPolicy: .touchID
+                ),
+                reason: "gui-rotate-heal",
+                keychain: opsClient,
+                revision: "rev-C",
+                expectedRevision: .exact("rev-A"),
+                expectedKeychainRevision: .exact("rev-A"),
+                expectedCurrentPolicy: .exact(.touchID)
+            )
+            #expect(healedMeta.revision == "rev-C")
+            #expect(slotData.value[strictSlot] != nil)
+            #expect(slotData.value[remoteSlot] == nil)
+            #expect(try await opsClient.load("codex", "dual-cas", "verify").secret == "sk-healed-C")
+
+            // Sibling path: dual-slot residue (`strict: rev-C`, `remote: rev-D`) with conditional `deleteAuthenticated`!
+            failDelete.withValue { $0 = [strictSlot: errSecIO, remoteSlot: errSecIO] }
+            do {
+                _ = try LiveVaultKeychain.updatePolicyAuthenticated(
+                    pluginID: "codex",
+                    providerID: "dual-cas",
+                    newPolicy: .unattended,
+                    expectedRevision: .exact("rev-C"),
+                    newRevision: "rev-D",
+                    accessGroup: accessGroup,
+                    context: context,
+                    operations: ops
+                )
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            #expect(slotData.value[strictSlot] != nil && slotData.value[remoteSlot] != nil)
+            try await dualStore.removeSecretAtomically(
+                pluginID: "codex",
+                providerID: "dual-cas",
+                reason: "conditional-delete-dual",
+                keychain: opsClient,
+                expectedRevision: "rev-C"
+            )
+            #expect(slotData.value[strictSlot] == nil && slotData.value[remoteSlot] == nil)
+
+            // 2. R05: URL A -> URL B and Claude auth-header re-bind `partialCommit` MUST NOT be falsely synced!
+            let syncStore = VaultMetadataStore(ctrlxRootDirectory: dir.appendingPathComponent("rebind", isDirectory: true))
+            let memKeychain = VaultKeychainClient.inMemory()
+
+            // (a) Codex Remote URL A -> URL B `partialCommit`
+            let codexA = try await syncStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "url-rebind",
+                    allowedBaseUrl: "https://url-a.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-url-a",
+                    accessPolicy: .unattended
+                ),
+                reason: "seed-url-a",
+                keychain: memKeychain,
+                revision: "rev-url-A"
+            )
+            do {
+                _ = try await syncStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "url-rebind",
+                        allowedBaseUrl: "https://url-b.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-url-b",
+                        accessPolicy: .unattended
+                    ),
+                    reason: "rebind-url-b-partial",
+                    keychain: memKeychain,
+                    revision: "rev-url-B",
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+                Issue.record("Expected partialCommit on URL re-bind")
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            let urlInspected = try syncStore.inspectPolicies(keychain: memKeychain, pluginID: "codex")
+            let urlInspectEntry = try #require(urlInspected.first(where: { $0.providerID == "url-rebind" }))
+            #expect(urlInspectEntry.bindingMismatch == true)
+            #expect(urlInspectEntry.isOutOfSync == true)
+
+            let urlSync = try syncStore.syncPoliciesFromKeychain(keychain: memKeychain, pluginID: "codex", providerID: "url-rebind")
+            #expect(urlSync.allResolved == false)
+            #expect(urlSync.synced.isEmpty)
+            #expect(urlSync.unresolved.count == 1)
+            #expect(urlSync.unresolved.first?.bindingMismatch == true)
+            // Index MUST keep original `rev-url-A` & `url-a` (never adopt `rev-url-B` onto stale `url-a`!).
+            #expect(syncStore.metadata(pluginID: "codex", providerID: "url-rebind")?.revision == codexA.revision)
+            #expect(syncStore.metadata(pluginID: "codex", providerID: "url-rebind")?.allowedBaseUrl == "https://url-a.example/v1")
+
+            let existsAfterURLRebind = try VaultExistsEvaluator.evaluate(
+                pluginID: "codex",
+                providerID: "url-rebind",
+                expectedURL: "https://url-a.example/v1",
+                expectedAuth: .authorizationBearer,
+                expectedRevision: nil,
+                expectedPolicy: .unattended,
+                keychain: memKeychain,
+                metadataStore: syncStore
+            )
+            #expect(existsAfterURLRebind.metadataMatches == false)
+            #expect(existsAfterURLRebind.revisionUnreadable == false)
+
+            // (b) Claude Code `x_api_key` -> `anthropic_auth_token` (same URL!) `partialCommit`
+            _ = try await syncStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "claude-code",
+                    providerID: "auth-rebind",
+                    allowedBaseUrl: "https://claude-gw.example/v1",
+                    authHeader: .xAPIKey,
+                    secret: "sk-claude-1",
+                    accessPolicy: .touchID
+                ),
+                reason: "seed-claude",
+                keychain: memKeychain,
+                revision: "rev-cl-A"
+            )
+            do {
+                _ = try await syncStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "claude-code",
+                        providerID: "auth-rebind",
+                        allowedBaseUrl: "https://claude-gw.example/v1",
+                        authHeader: .anthropicAuthToken,
+                        secret: "sk-claude-2",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "rebind-claude-auth-partial",
+                    keychain: memKeychain,
+                    revision: "rev-cl-B",
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+                Issue.record("Expected partialCommit on Claude auth header re-bind")
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            let claudeSync = try syncStore.syncPoliciesFromKeychain(keychain: memKeychain, pluginID: "claude-code", providerID: "auth-rebind")
+            #expect(claudeSync.allResolved == false)
+            #expect(claudeSync.unresolved.first?.bindingMismatch == true)
+            #expect(syncStore.metadata(pluginID: "claude-code", providerID: "auth-rebind")?.revision == "rev-cl-A")
+            #expect(syncStore.metadata(pluginID: "claude-code", providerID: "auth-rebind")?.authHeader == .xAPIKey)
+
+            // (c) Pre-upgrade `.unattended` item without `kSecAttrLabel` falls back to `preflightUnattendedBinding`
+            //     and STILL detects URL mismatch without prompting Touch ID!
+            let preUpgradeStore = VaultMetadataStore(ctrlxRootDirectory: dir.appendingPathComponent("preupgrade", isDirectory: true))
+            _ = try await preUpgradeStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "pre-remote",
+                    allowedBaseUrl: "https://url-a.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-pre-a",
+                    accessPolicy: .unattended
+                ),
+                reason: "seed-pre-remote",
+                keychain: opsClient,
+                revision: "rev-pre-A"
+            )
+            do {
+                _ = try await preUpgradeStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "pre-remote",
+                        allowedBaseUrl: "https://url-b.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-pre-b",
+                        accessPolicy: .unattended
+                    ),
+                    reason: "rebind-pre-remote",
+                    keychain: opsClient,
+                    revision: "rev-pre-B",
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            // Strip companion metadata AND `kSecAttrLabel` to simulate a pre-upgrade `.unattended` Keychain entry.
+            let preRemoteAcct = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "pre-remote", policy: .unattended)
+            metaData.withValue { $0.removeValue(forKey: preRemoteAcct) }
+            slotLabel.withValue { $0.removeValue(forKey: preRemoteAcct) }
+            let preRemoteSync = try preUpgradeStore.syncPoliciesFromKeychain(keychain: opsClient, pluginID: "codex", providerID: "pre-remote")
+            #expect(preRemoteSync.allResolved == false)
+            #expect(preRemoteSync.unresolved.first?.bindingMismatch == true)
+
+            // (d) Pre-upgrade `.touchID` item without companion metadata / `kSecAttrLabel` (even when real macOS
+            //     Data Protection Keychain returns `errSecInteractionNotAllowed` for `kSecReturnAttributes` on the
+            //     `.userPresence` secret slot!): healthy unchanged stays synced (`isOutOfSync == false`), while
+            //     drifted revision without binding label fails closed (`bindingUnverifiable == true`), AND newly
+            //     saved `.touchID` items with companion metadata detect URL re-bind `partialCommit` non-interactively!
+            _ = try await preUpgradeStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "pre-touch",
+                    allowedBaseUrl: "https://url-a.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-pre-touch",
+                    accessPolicy: .touchID
+                ),
+                reason: "seed-pre-touch",
+                keychain: opsClient,
+                revision: "rev-pt-1"
+            )
+            let preTouchAcct = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "pre-touch", policy: .touchID)
+            metaData.withValue { $0.removeValue(forKey: preTouchAcct) }
+            slotLabel.withValue { $0.removeValue(forKey: preTouchAcct) }
+            // Simulate real macOS `.userPresence` behavior: `kSecReturnAttributes` returns `-25308` on strict slot!
+            strictSecretReturnsInteractionNotAllowed.withValue { $0 = true }
+            let realMacOSLegacyInspect = try preUpgradeStore.inspectPolicies(keychain: opsClient, pluginID: "codex")
+            let realMacOSLegacyEntry = try #require(realMacOSLegacyInspect.first(where: { $0.providerID == "pre-touch" }))
+            #expect(realMacOSLegacyEntry.keychainPolicy == .touchID)
+            #expect(realMacOSLegacyEntry.keychainRevisionUnreadable == false)
+            #expect(realMacOSLegacyEntry.isOutOfSync == false)
+            let realMacOSLegacySync = try preUpgradeStore.syncPoliciesFromKeychain(keychain: opsClient, pluginID: "codex", providerID: "pre-touch")
+            #expect(realMacOSLegacySync.allResolved == true)
+
+            // Now save a current `.touchID` item (writes companion metadata!) and trigger URL A -> URL B `partialCommit`
+            // while `.userPresence` secret slot STILL returns `-25308` for `kSecReturnAttributes`!
+            _ = try await preUpgradeStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "real-macos-touch",
+                    allowedBaseUrl: "https://url-a.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-rm-a",
+                    accessPolicy: .touchID
+                ),
+                reason: "seed-rm-a",
+                keychain: opsClient,
+                revision: "rev-rm-A"
+            )
+            do {
+                _ = try await preUpgradeStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "real-macos-touch",
+                        allowedBaseUrl: "https://url-b.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-rm-b",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "rebind-rm-b",
+                    keychain: opsClient,
+                    revision: "rev-rm-B",
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            let realMacOSTouchSync = try preUpgradeStore.syncPoliciesFromKeychain(keychain: opsClient, pluginID: "codex", providerID: "real-macos-touch")
+            #expect(realMacOSTouchSync.allResolved == false)
+            #expect(realMacOSTouchSync.unresolved.first?.bindingMismatch == true)
+            #expect(preUpgradeStore.metadata(pluginID: "codex", providerID: "real-macos-touch")?.revision == "rev-rm-A")
+
+            // Simulate revision drift on pre-upgrade `.touchID` entry with readable revision but no binding label: MUST NOT falsely sync!
+            strictSecretReturnsInteractionNotAllowed.withValue { $0 = false }
+            slotComment.withValue { $0[preTouchAcct] = "rev-pt-2" }
+            let driftedLegacySync = try preUpgradeStore.syncPoliciesFromKeychain(keychain: opsClient, pluginID: "codex", providerID: "pre-touch")
+            #expect(driftedLegacySync.allResolved == false)
+            #expect(driftedLegacySync.unresolved.first?.bindingUnverifiable == true)
+            #expect(preUpgradeStore.metadata(pluginID: "codex", providerID: "pre-touch")?.revision == "rev-pt-1")
+
+            // (e) Preserved normal path: same-URL + same-authHeader key rotation `partialCommit` STILL heals cleanly!
+            _ = try await syncStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "same-url-heal",
+                    allowedBaseUrl: "https://same-url.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-same-1",
+                    accessPolicy: .unattended
+                ),
+                reason: "seed-same",
+                keychain: memKeychain,
+                revision: "rev-same-1"
+            )
+            do {
+                _ = try await syncStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "same-url-heal",
+                        allowedBaseUrl: "https://same-url.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-same-2",
+                        accessPolicy: .unattended
+                    ),
+                    reason: "rotate-same-partial",
+                    keychain: memKeychain,
+                    revision: "rev-same-2",
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            let sameHealed = try syncStore.syncPoliciesFromKeychain(keychain: memKeychain, pluginID: "codex", providerID: "same-url-heal")
+            #expect(sameHealed.allResolved == true)
+            #expect(sameHealed.unresolved.isEmpty)
+            #expect(syncStore.metadata(pluginID: "codex", providerID: "same-url-heal")?.revision == "rev-same-2")
+        }
+
+        @Test("R03, R04 & R06 (Round 7): Companion metadata write-ahead pending marker fails closed on finalize errSecIO, and metadata delete failures surface explicitly with idempotent retry")
+        func r03R04R06Round7CompanionMetaWriteAheadAndDeleteCleanupRegressions() async throws {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-r7-meta-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let slotData = LockedBox<[String: Data]>([:])
+            let metaData = LockedBox<[String: Data]>([:])
+            // Fault injectors keyed by `(service, account)` or sequenced call counters.
+            let failMetaUpdateRemaining = LockedBox<[OSStatus?]>([])
+            let failSecretUpdate = LockedBox<OSStatus?>(nil)
+            let failSecretDelete = LockedBox<[String: OSStatus]>([:])
+            let failMetaDelete = LockedBox<[String: OSStatus]>([:])
+            let deleteOrder = LockedBox<[String]>([])
+
+            let ops = LiveVaultKeychain.KeychainOperations(
+                copyMatching: { query, outResult in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        guard let data = metaData.value[account] else { return errSecItemNotFound }
+                        outResult?.pointee = data as CFData
+                        return errSecSuccess
+                    }
+                    guard let data = slotData.value[account] else { return errSecItemNotFound }
+                    if (q[kSecReturnData as String] as? Bool) == true {
+                        outResult?.pointee = data as CFData
+                        return errSecSuccess
+                    }
+                    // Simulate real macOS `.userPresence` attribute behavior on strict slots.
+                    if !account.hasPrefix("agent-provider-remote.") {
+                        return errSecInteractionNotAllowed
+                    }
+                    outResult?.pointee = [kSecAttrAccount as String: account] as CFDictionary
+                    return errSecSuccess
+                },
+                update: { query, attrs in
+                    let q = query as NSDictionary
+                    let a = attrs as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String,
+                          let data = a[kSecValueData as String] as? Data else {
+                        return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        let injected = failMetaUpdateRemaining.withValue { queue -> OSStatus? in
+                            guard !queue.isEmpty else { return nil }
+                            return queue.removeFirst()
+                        }
+                        if let injected {
+                            return injected
+                        }
+                        return metaData.withValue { map in
+                            guard map[account] != nil else { return errSecItemNotFound }
+                            map[account] = data
+                            return errSecSuccess
+                        }
+                    }
+                    if let forced = failSecretUpdate.withValue({ let v = $0; $0 = nil; return v }) {
+                        return forced
+                    }
+                    return slotData.withValue { map in
+                        guard map[account] != nil else { return errSecItemNotFound }
+                        map[account] = data
+                        return errSecSuccess
+                    }
+                },
+                add: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String,
+                          let data = q[kSecValueData as String] as? Data else {
+                        return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaData.withValue { map in
+                            guard map[account] == nil else { return errSecDuplicateItem }
+                            map[account] = data
+                            return errSecSuccess
+                        }
+                    }
+                    return slotData.withValue { map in
+                        guard map[account] == nil else { return errSecDuplicateItem }
+                        map[account] = data
+                        return errSecSuccess
+                    }
+                },
+                delete: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        if let forced = failMetaDelete.withValue({ $0.removeValue(forKey: account) }) {
+                            deleteOrder.withValue { $0.append("meta-fail:\(account)") }
+                            return forced
+                        }
+                        let existed = metaData.withValue { $0.removeValue(forKey: account) != nil }
+                        deleteOrder.withValue { $0.append("meta:\(account)") }
+                        return existed ? errSecSuccess : errSecItemNotFound
+                    }
+                    if let forced = failSecretDelete.withValue({ $0.removeValue(forKey: account) }) {
+                        deleteOrder.withValue { $0.append("secret-fail:\(account)") }
+                        return forced
+                    }
+                    let existed = slotData.withValue { $0.removeValue(forKey: account) != nil }
+                    deleteOrder.withValue { $0.append("secret:\(account)") }
+                    return existed ? errSecSuccess : errSecItemNotFound
+                }
+            )
+
+            let accessGroup = "TEAM.com.gravtice.ctrlx.vault"
+            let opsClient = VaultKeychainClient(
+                capabilityStatus: { .available(accessGroup: accessGroup, teamID: "TEAM") },
+                store: { record, _ in
+                    try LiveVaultKeychain.storeAuthenticated(record, expectedRevision: .any, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                storeChecked: { record, expectedRev, _ in
+                    try LiveVaultKeychain.storeAuthenticated(record, expectedRevision: expectedRev, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                load: { pluginID, providerID, _ in
+                    for policy in [VaultAccessPolicy.touchID, .unattended] {
+                        let acct = VaultLaunchSpec.keychainAccount(pluginID: pluginID, providerID: providerID, policy: policy)
+                        var ref: CFTypeRef?
+                        if ops.copyMatching([kSecAttrService as String: VaultLaunchSpec.keychainService, kSecAttrAccount as String: acct, kSecReturnData as String: true] as CFDictionary, &ref) == errSecSuccess,
+                           let data = ref as? Data {
+                            return try JSONDecoder().decode(VaultProviderSecretRecord.self, from: data)
+                        }
+                    }
+                    throw VaultError.notFound("missing")
+                },
+                delete: { pluginID, providerID, _ in
+                    try LiveVaultKeychain.deleteAuthenticated(pluginID: pluginID, providerID: providerID, expectedRevision: .any, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                deleteChecked: { pluginID, providerID, expectedRev, _ in
+                    try LiveVaultKeychain.deleteAuthenticated(pluginID: pluginID, providerID: providerID, expectedRevision: expectedRev, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                exists: { pluginID, providerID in
+                    (try? LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)) != nil
+                },
+                existsThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops) != nil
+                },
+                storedPolicyThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                storedRevisionStateThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedRevisionState(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                storedBindingStateThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedBindingState(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                updatePolicy: { pluginID, providerID, newPolicy, _ in
+                    try LiveVaultKeychain.updatePolicyAuthenticated(pluginID: pluginID, providerID: providerID, newPolicy: newPolicy, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                updatePolicyChecked: { pluginID, providerID, newPolicy, expectedURL, expectedAuth, expectedRev, newRev, _ in
+                    try LiveVaultKeychain.updatePolicyAuthenticated(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        newPolicy: newPolicy,
+                        expectedBaseURL: expectedURL,
+                        expectedAuthHeader: expectedAuth,
+                        expectedRevision: expectedRev,
+                        newRevision: newRev,
+                        accessGroup: accessGroup,
+                        context: LAContext(),
+                        operations: ops
+                    )
+                },
+                preflightUnattendedBinding: { pluginID, providerID in
+                    try LiveVaultKeychain.preflightUnattendedBindingWithOperations(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        accessGroup: accessGroup,
+                        operations: ops
+                    )
+                }
+            )
+
+            let store = VaultMetadataStore(ctrlxRootDirectory: dir)
+            let strictAcct = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "meta-p1", policy: .touchID)
+            let remoteAcct = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "meta-p1", policy: .unattended)
+
+            // Seed committed `(sk-A, rev-A, .touchID)`.
+            _ = try await store.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "meta-p1",
+                    allowedBaseUrl: "https://url-a.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-A",
+                    accessPolicy: .touchID
+                ),
+                reason: "seed-A",
+                keychain: opsClient,
+                revision: "rev-A"
+            )
+
+            // 1a. Phase 1 write-ahead `keychainMetaService` update fails with `errSecIO` BEFORE secret mutation:
+            //     secret stays `sk-A`, index stays `rev-A`, throws `keychainFailure(errSecIO)` (no silent drift).
+            failMetaUpdateRemaining.withValue { $0 = [errSecIO] }
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "meta-p1",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-never-written",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "phase1-fail",
+                    keychain: opsClient,
+                    revision: "rev-fail1"
+                )
+                Issue.record("Expected keychainFailure on phase-1 meta write-ahead error")
+            } catch VaultError.keychainFailure(errSecIO) {
+                // Expected
+            }
+            #expect(try await opsClient.load("codex", "meta-p1", "verify").secret == "sk-A")
+            #expect(try opsClient.storedRevisionStateThrowing("codex", "meta-p1") == .revision("rev-A"))
+
+            // 1b. Phase 2 secret write fails after Phase 1 marked `pending: true` -> prior meta `rev-A` cleanly restored!
+            failSecretUpdate.withValue { $0 = errSecUserCanceled }
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "meta-p1",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-cancelled",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "phase2-cancel",
+                    keychain: opsClient,
+                    revision: "rev-cancel"
+                )
+                Issue.record("Expected userCancelled")
+            } catch VaultError.userCancelled {
+                // Expected
+            }
+            #expect(try await opsClient.load("codex", "meta-p1", "verify").secret == "sk-A")
+            #expect(try opsClient.storedRevisionStateThrowing("codex", "meta-p1") == .revision("rev-A"))
+            #expect(try store.inspectPolicies(keychain: opsClient, pluginID: "codex").allSatisfy { !$0.isOutOfSync })
+
+            // 1c. R03 / R06 P1 exact trigger: Phase 1 succeeds (`nil`), Phase 2 secret updates in-place to `sk-B`/`rev-B`,
+            //     then Phase 3 finalize `keychainMetaService` update returns `errSecIO`!
+            //     `exists` MUST NOT confirm stale `rev-A`, migration MUST keep checkpoint/Legacy Key, and `sync` MUST reject!
+            failMetaUpdateRemaining.withValue { $0 = [nil, errSecIO] }
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "meta-p1",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-B",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "phase3-finalize-fail",
+                    keychain: opsClient,
+                    revision: "rev-B"
+                )
+                Issue.record("Expected partialCommit when finalize meta update fails after in-place secret update")
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            // Secret is now `sk-B`, index still `rev-A`, companion metadata stays `pending: true` -> `.pending(target: rev-B, prior: rev-A)`!
+            #expect(try await opsClient.load("codex", "meta-p1", "verify").secret == "sk-B")
+            #expect(store.metadata(pluginID: "codex", providerID: "meta-p1")?.revision == "rev-A")
+            #expect(try opsClient.storedRevisionStateThrowing("codex", "meta-p1") == .pending(targetRevision: "rev-B", priorRevision: "rev-A"))
+            #expect(try opsClient.storedBindingStateThrowing("codex", "meta-p1") == .unreadable)
+
+            let existsAfterMetaFail = try VaultExistsEvaluator.evaluate(
+                pluginID: "codex",
+                providerID: "meta-p1",
+                expectedURL: "https://url-a.example/v1",
+                expectedAuth: .authorizationBearer,
+                expectedRevision: "rev-A",
+                expectedPolicy: .touchID,
+                keychain: opsClient,
+                metadataStore: store
+            )
+            #expect(existsAfterMetaFail.exists == true)
+            #expect(existsAfterMetaFail.metadataMatches == false)
+            #expect(existsAfterMetaFail.revisionUnreadable == true)
+            #expect(throws: VaultError.self) {
+                _ = try existsAfterMetaFail.requireVerifiedMatch(pluginID: "codex", providerID: "meta-p1")
+            }
+
+            let inspectAfterMetaFail = try store.inspectPolicies(keychain: opsClient, pluginID: "codex")
+            let desyncEntry = try #require(inspectAfterMetaFail.first(where: { $0.providerID == "meta-p1" }))
+            #expect(desyncEntry.isOutOfSync == true)
+            #expect(desyncEntry.keychainRevisionUnreadable == true)
+            #expect(desyncEntry.keychainPendingRevision == "rev-B")
+            #expect(desyncEntry.bindingUnverifiable == true)
+
+            let syncAfterMetaFail = try store.syncPoliciesFromKeychain(keychain: opsClient, pluginID: "codex", providerID: "meta-p1")
+            #expect(syncAfterMetaFail.allResolved == false)
+            #expect(syncAfterMetaFail.synced.isEmpty)
+
+            // R05 / R06: Re-saving using the REAL GUI Edit expectation derived from `inspectPolicies`
+            // cleanly commits `rev-C` (`pending: false`) and heals both Keychain metadata and index!
+            let guiKeychainExp = desyncEntry.editorKeychainRevisionExpectation(
+                indexMetadata: store.metadata(pluginID: "codex", providerID: "meta-p1")
+            )
+            #expect(guiKeychainExp == .exact("rev-B"))
+            let healedC = try await store.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "meta-p1",
+                    allowedBaseUrl: "https://url-a.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-C",
+                    accessPolicy: .touchID
+                ),
+                reason: "heal-C",
+                keychain: opsClient,
+                revision: "rev-C",
+                expectedRevision: .exact("rev-A"),
+                expectedKeychainRevision: guiKeychainExp,
+                expectedCurrentPolicy: .exact(.touchID)
+            )
+            #expect(healedC.revision == "rev-C")
+            #expect(try opsClient.storedRevisionStateThrowing("codex", "meta-p1") == .revision("rev-C"))
+            #expect(try store.inspectPolicies(keychain: opsClient, pluginID: "codex").allSatisfy { !$0.isOutOfSync })
+
+            // 1d. Sibling path: cross-slot `updatePolicyAuthenticated` finalize failure rolls back new secret & pending meta!
+            //     (`metaData[remoteAcct]` does not exist yet: Phase 1 calls `update` -> `errSecItemNotFound` then `add` succeeds;
+            //     Phase 3 calls `update` -> inject `errSecIO` on that update!)
+            failMetaUpdateRemaining.withValue { $0 = [nil, errSecIO] }
+            do {
+                _ = try await store.updatePolicyAtomically(
+                    pluginID: "codex",
+                    providerID: "meta-p1",
+                    newPolicy: .unattended,
+                    reason: "switch-finalize-fail",
+                    keychain: opsClient,
+                    expectedRevision: "rev-C"
+                )
+                Issue.record("Expected error when destination meta finalize fails on cross-slot switch")
+            } catch VaultError.keychainFailure(errSecIO) {
+                // Expected cleanly rolled back!
+            }
+            #expect(slotData.value[remoteAcct] == nil)
+            #expect(metaData.value[remoteAcct] == nil)
+            #expect(slotData.value[strictAcct] != nil)
+            #expect(try opsClient.storedPolicyThrowing("codex", "meta-p1") == .touchID)
+            #expect(try opsClient.storedRevisionStateThrowing("codex", "meta-p1") == .revision("rev-C"))
+
+            // 2a. R04 P3: Cross-slot `updatePolicyAuthenticated` where previous secret delete succeeds
+            //     but previous companion metadata delete returns `errSecIO` -> MUST throw `partialCommit`!
+            failMetaDelete.withValue { $0 = [strictAcct: errSecIO] }
+            do {
+                _ = try LiveVaultKeychain.updatePolicyAuthenticated(
+                    pluginID: "codex",
+                    providerID: "meta-p1",
+                    newPolicy: .unattended,
+                    expectedRevision: .exact("rev-C"),
+                    newRevision: "rev-D",
+                    accessGroup: accessGroup,
+                    context: LAContext(),
+                    operations: ops
+                )
+                Issue.record("Expected partialCommit when previous companion metadata delete fails")
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            #expect(slotData.value[strictAcct] == nil)
+            #expect(metaData.value[strictAcct] != nil)
+            #expect(slotData.value[remoteAcct] != nil)
+            // R04 P3: Retrying the SAME target policy (`.unattended`) MUST self-heal orphaned `metaData[strictAcct]`!
+            _ = try LiveVaultKeychain.updatePolicyAuthenticated(
+                pluginID: "codex",
+                providerID: "meta-p1",
+                newPolicy: .unattended,
+                expectedRevision: .exact("rev-D"),
+                newRevision: "rev-D",
+                accessGroup: accessGroup,
+                context: LAContext(),
+                operations: ops
+            )
+            #expect(metaData.value[strictAcct] == nil)
+            #expect(slotData.value[remoteAcct] != nil)
+
+            // 2b. R04 P3: Cross-slot `storeAuthenticated` rollback where previous secret delete fails ->
+            //     new destination secret rolled back, but destination metadata delete returns `errSecIO` -> MUST throw `partialCommit`!
+            failSecretDelete.withValue { $0 = [remoteAcct: errSecIO] }
+            failMetaDelete.withValue { $0 = [strictAcct: errSecIO] }
+            do {
+                try LiveVaultKeychain.storeAuthenticated(
+                    VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "meta-p1",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-E",
+                        accessPolicy: .touchID,
+                        revision: "rev-E"
+                    ),
+                    expectedRevision: .exact("rev-D"),
+                    accessGroup: accessGroup,
+                    context: LAContext(),
+                    operations: ops
+                )
+                Issue.record("Expected partialCommit when rollback metadata cleanup fails")
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            #expect(slotData.value[strictAcct] == nil)
+            #expect(slotData.value[remoteAcct] != nil)
+            #expect(metaData.value[strictAcct] != nil)
+            // R04 P3: Retrying `storeAuthenticated` with the SAME target policy (`.unattended`) self-heals orphaned `metaData[strictAcct]`!
+            try LiveVaultKeychain.storeAuthenticated(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "meta-p1",
+                    allowedBaseUrl: "https://url-a.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-D2",
+                    accessPolicy: .unattended,
+                    revision: "rev-D"
+                ),
+                expectedRevision: .exact("rev-D"),
+                accessGroup: accessGroup,
+                context: LAContext(),
+                operations: ops
+            )
+            #expect(metaData.value[strictAcct] == nil)
+
+            // 2c. R04 P3 + R01: `removeSecretAtomically` / `deleteAuthenticated` where companion metadata delete returns `errSecIO`:
+            //     preserves Remote-first order, explicitly throws `partialCommit`, and idempotent retry clears residual metadata & index!
+            try store.upsert(.init(
+                pluginID: "codex",
+                providerID: "meta-p1",
+                allowedBaseUrl: "https://url-a.example/v1",
+                authHeader: .authorizationBearer,
+                revision: "rev-D",
+                accessPolicy: .unattended
+            ))
+            deleteOrder.withValue { $0.removeAll() }
+            failMetaDelete.withValue { $0 = [remoteAcct: errSecIO] }
+            do {
+                try await store.removeSecretAtomically(
+                    pluginID: "codex",
+                    providerID: "meta-p1",
+                    reason: "delete-meta-fail",
+                    keychain: opsClient,
+                    expectedRevision: "rev-D"
+                )
+                Issue.record("Expected partialCommit when companion metadata delete fails")
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            // Secret removed, Remote-first delete order preserved, metadata still present, index preserved for idempotent retry!
+            #expect(slotData.value[remoteAcct] == nil)
+            #expect(metaData.value[remoteAcct] != nil)
+            #expect(deleteOrder.value.prefix(2) == ["secret:\(remoteAcct)", "meta-fail:\(remoteAcct)"])
+            #expect(store.metadata(pluginID: "codex", providerID: "meta-p1")?.revision == "rev-D")
+
+            // Idempotent retry completes cleanly and removes both orphaned metadata and index entry!
+            try await store.removeSecretAtomically(
+                pluginID: "codex",
+                providerID: "meta-p1",
+                reason: "delete-meta-retry",
+                keychain: opsClient,
+                expectedRevision: "rev-D"
+            )
+            #expect(slotData.value.isEmpty)
+            #expect(metaData.value.isEmpty)
+            #expect(store.metadata(pluginID: "codex", providerID: "meta-p1") == nil)
+        }
+
+        @Test("R03, R05 & R06 (Round 8): Exists serializes on providers.lock and catches mid-read swaps; pending GUI recovery enforces CAS across Phase 2/3 failures and concurrent CLI writes")
+        func r03R05R06Round8ExistsLockSerializationAndPendingRecoveryCASRegressions() async throws {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-r8-core-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            // 1a. R03 / R06 P1 (real `providers.lock` serialization):
+            //     `storeSecretAtomically` swaps A -> B (same policy/URL/auth) with `beforeCommit` failure
+            //     while holding `providers.lock`. A concurrent `VaultExistsEvaluator.evaluate` waits on
+            //     `providers.lock` and observes `rev-B`, rejecting stale `rev-A`!
+            let lockStore = VaultMetadataStore(ctrlxRootDirectory: dir.appendingPathComponent("lock-race", isDirectory: true))
+            let memKeychain = VaultKeychainClient.inMemory()
+            _ = try await lockStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "race-lock",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-A",
+                    accessPolicy: .unattended
+                ),
+                reason: "seed-A",
+                keychain: memKeychain,
+                revision: "rev-A"
+            )
+
+            actor AsyncGate {
+                private var signaled = false
+                private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+
+                func signal() {
+                    guard !signaled else { return }
+                    signaled = true
+                    let pending = waiters.values
+                    waiters.removeAll()
+                    for w in pending { w.resume(returning: true) }
+                }
+
+                private func cancelWaiter(_ id: UUID) {
+                    if let waiter = waiters.removeValue(forKey: id) {
+                        waiter.resume(returning: false)
+                    }
+                }
+
+                func wait(timeout: Duration = .seconds(5)) async throws {
+                    if signaled { return }
+                    let id = UUID()
+                    let timeoutTask = Task {
+                        try? await Task.sleep(for: timeout)
+                        self.cancelWaiter(id)
+                    }
+                    defer { timeoutTask.cancel() }
+                    let didSignal = await withTaskCancellationHandler {
+                        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                            if signaled {
+                                cont.resume(returning: true)
+                            } else {
+                                waiters[id] = cont
+                            }
+                        }
+                    } onCancel: {
+                        Task { await self.cancelWaiter(id) }
+                    }
+                    if !didSignal {
+                        throw VaultError.processFailure("Timed out or cancelled waiting on AsyncGate.")
+                    }
+                }
+            }
+            let enteredKeychainWrite = AsyncGate()
+            let releaseKeychainWrite = AsyncGate()
+            var gatedKeychain = memKeychain
+            gatedKeychain.store = { record, reason in
+                await enteredKeychainWrite.signal()
+                try await releaseKeychainWrite.wait()
+                try await memKeychain.store(record, reason)
+            }
+            let gatedSnapshot = gatedKeychain
+
+            let writerTask = Task.detached {
+                defer { Task { await enteredKeychainWrite.signal() } }
+                do {
+                    _ = try await lockStore.storeSecretAtomically(
+                        record: VaultProviderSecretRecord(
+                            pluginID: "codex",
+                            providerID: "race-lock",
+                            allowedBaseUrl: "https://openrouter.ai/api/v1",
+                            authHeader: .authorizationBearer,
+                            secret: "sk-B",
+                            accessPolicy: .unattended
+                        ),
+                        reason: "concurrent-swap-B",
+                        keychain: gatedSnapshot,
+                        revision: "rev-B",
+                        beforeCommit: { throw VaultError.processFailure("rename failed") }
+                    )
+                } catch VaultError.partialCommit {
+                    // Expected
+                }
+            }
+            defer { Task { await releaseKeychainWrite.signal() } }
+
+            // Wait until writer holds `providers.lock` inside `storeSecretAtomically`.
+            try await enteredKeychainWrite.wait()
+
+            let evalFinishedEarly = LockedBox(false)
+            let evalTask = Task.detached { () throws -> VaultExistsEvaluation in
+                let result = try VaultExistsEvaluator.evaluate(
+                    pluginID: "codex",
+                    providerID: "race-lock",
+                    expectedURL: "https://openrouter.ai/api/v1",
+                    expectedAuth: .authorizationBearer,
+                    expectedRevision: "rev-A",
+                    expectedPolicy: .unattended,
+                    keychain: memKeychain,
+                    metadataStore: lockStore
+                )
+                evalFinishedEarly.withValue { $0 = true }
+                return result
+            }
+
+            // While writer holds `providers.lock`, `evaluate` MUST stay blocked!
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(evalFinishedEarly.value == false)
+
+            // Release writer -> writes B, fails `beforeCommit` (index stays `rev-A`), releases `providers.lock`.
+            await releaseKeychainWrite.signal()
+            try await writerTask.value
+            let evalResult = try await evalTask.value
+            #expect(evalResult.exists == true)
+            #expect(evalResult.metadataMatches == false)
+            #expect(evalResult.revisionUnreadable == false)
+
+            // 1b. R03 / R06 P1 (lock-bypassing mid-read swap reproducer):
+            //     First `storedRevisionStateThrowing` call returns `rev-A`, then immediately swaps Keychain
+            //     to `rev-B` before `metadataThrowing` / final verification completes -> MUST reject `rev-A`!
+            let tornStore = VaultMetadataStore(ctrlxRootDirectory: dir.appendingPathComponent("torn-read", isDirectory: true))
+            let tornKeychainBase = VaultKeychainClient.inMemory()
+            _ = try await tornStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "torn-item",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-A",
+                    accessPolicy: .unattended
+                ),
+                reason: "seed-torn",
+                keychain: tornKeychainBase,
+                revision: "rev-A"
+            )
+            let revReadCount = LockedBox(0)
+            var tornKeychain = tornKeychainBase
+            tornKeychain.storedRevisionStateThrowing = { pluginID, providerID in
+                let callNum = revReadCount.withValue { n -> Int in
+                    n += 1
+                    return n
+                }
+                if callNum == 1 {
+                    return .revision("rev-A")
+                }
+                // Simulate concurrent B committed into Keychain before evaluation completed.
+                return .revision("rev-B")
+            }
+            let tornEval = try VaultExistsEvaluator.evaluate(
+                pluginID: "codex",
+                providerID: "torn-item",
+                expectedURL: "https://openrouter.ai/api/v1",
+                expectedAuth: .authorizationBearer,
+                expectedRevision: "rev-A",
+                expectedPolicy: .unattended,
+                keychain: tornKeychain,
+                metadataStore: tornStore
+            )
+            #expect(tornEval.metadataMatches == false)
+            #expect(tornEval.revisionUnreadable == false)
+
+            // 2. R05 / R06 P2: Phase 2 + meta-restore failure recovery (`secret == rev-A`, `meta == pending(rev-B, prior: rev-A)`),
+            //    concurrent CLI replacement (`rev-CLI`) blocking stale GUI recovery, and locked-Keychain preservation!
+            let slotData = LockedBox<[String: Data]>([:])
+            let metaData = LockedBox<[String: Data]>([:])
+            let failMetaUpdateQueue = LockedBox<[OSStatus?]>([])
+            let failSecretUpdate = LockedBox<OSStatus?>(nil)
+            let forceLocked = LockedBox(false)
+
+            let ops = LiveVaultKeychain.KeychainOperations(
+                copyMatching: { query, outResult in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        guard let data = metaData.value[account] else { return errSecItemNotFound }
+                        if forceLocked.value { return errSecInteractionNotAllowed }
+                        outResult?.pointee = data as CFData
+                        return errSecSuccess
+                    }
+                    guard let data = slotData.value[account] else { return errSecItemNotFound }
+                    if (q[kSecReturnData as String] as? Bool) == true {
+                        outResult?.pointee = data as CFData
+                        return errSecSuccess
+                    }
+                    return errSecInteractionNotAllowed
+                },
+                update: { query, attrs in
+                    let q = query as NSDictionary
+                    let a = attrs as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String,
+                          let data = a[kSecValueData as String] as? Data else {
+                        return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        let injected = failMetaUpdateQueue.withValue { queue -> OSStatus? in
+                            guard !queue.isEmpty else { return nil }
+                            return queue.removeFirst()
+                        }
+                        if let injected { return injected }
+                        return metaData.withValue { map in
+                            guard map[account] != nil else { return errSecItemNotFound }
+                            map[account] = data
+                            return errSecSuccess
+                        }
+                    }
+                    if let forced = failSecretUpdate.withValue({ let v = $0; $0 = nil; return v }) {
+                        return forced
+                    }
+                    return slotData.withValue { map in
+                        guard map[account] != nil else { return errSecItemNotFound }
+                        map[account] = data
+                        return errSecSuccess
+                    }
+                },
+                add: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String,
+                          let data = q[kSecValueData as String] as? Data else {
+                        return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaData.withValue { map in
+                            guard map[account] == nil else { return errSecDuplicateItem }
+                            map[account] = data
+                            return errSecSuccess
+                        }
+                    }
+                    return slotData.withValue { map in
+                        guard map[account] == nil else { return errSecDuplicateItem }
+                        map[account] = data
+                        return errSecSuccess
+                    }
+                },
+                delete: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaData.withValue { $0.removeValue(forKey: account) != nil ? errSecSuccess : errSecItemNotFound }
+                    }
+                    return slotData.withValue { $0.removeValue(forKey: account) != nil ? errSecSuccess : errSecItemNotFound }
+                }
+            )
+            let accessGroup = "TEAM.com.gravtice.ctrlx.vault"
+            let opsClient = VaultKeychainClient(
+                capabilityStatus: { .available(accessGroup: accessGroup, teamID: "TEAM") },
+                store: { record, _ in
+                    try LiveVaultKeychain.storeAuthenticated(record, expectedRevision: .any, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                storeChecked: { record, expectedRev, _ in
+                    try LiveVaultKeychain.storeAuthenticated(record, expectedRevision: expectedRev, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                load: { pluginID, providerID, _ in
+                    let acct = VaultLaunchSpec.keychainAccount(pluginID: pluginID, providerID: providerID, policy: .touchID)
+                    var ref: CFTypeRef?
+                    guard ops.copyMatching([kSecAttrService as String: VaultLaunchSpec.keychainService, kSecAttrAccount as String: acct, kSecReturnData as String: true] as CFDictionary, &ref) == errSecSuccess,
+                          let data = ref as? Data else { throw VaultError.notFound("missing") }
+                    return try JSONDecoder().decode(VaultProviderSecretRecord.self, from: data)
+                },
+                delete: { pluginID, providerID, _ in
+                    try LiveVaultKeychain.deleteAuthenticated(pluginID: pluginID, providerID: providerID, expectedRevision: .any, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                deleteChecked: { pluginID, providerID, expectedRev, _ in
+                    try LiveVaultKeychain.deleteAuthenticated(pluginID: pluginID, providerID: providerID, expectedRevision: expectedRev, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                exists: { pluginID, providerID in
+                    (try? LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)) != nil
+                },
+                existsThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops) != nil
+                },
+                storedPolicyThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                storedRevisionStateThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedRevisionState(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                storedBindingStateThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedBindingState(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                updatePolicy: { pluginID, providerID, newPolicy, _ in
+                    try LiveVaultKeychain.updatePolicyAuthenticated(pluginID: pluginID, providerID: providerID, newPolicy: newPolicy, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                updatePolicyChecked: { pluginID, providerID, newPolicy, expectedURL, expectedAuth, expectedRev, newRev, _ in
+                    try LiveVaultKeychain.updatePolicyAuthenticated(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        newPolicy: newPolicy,
+                        expectedBaseURL: expectedURL,
+                        expectedAuthHeader: expectedAuth,
+                        expectedRevision: expectedRev,
+                        newRevision: newRev,
+                        accessGroup: accessGroup,
+                        context: LAContext(),
+                        operations: ops
+                    )
+                },
+                preflightUnattendedBinding: { _, _ in throw VaultError.touchIDRequired("strict") }
+            )
+
+            let recStore = VaultMetadataStore(ctrlxRootDirectory: dir.appendingPathComponent("pending-rec", isDirectory: true))
+            _ = try await recStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "phase2-rec",
+                    allowedBaseUrl: "https://url-a.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-A",
+                    accessPolicy: .touchID
+                ),
+                reason: "seed",
+                keychain: opsClient,
+                revision: "rev-A"
+            )
+            // Phase 1 succeeds, Phase 2 secret write fails (`errSecIO`), AND restoring prior meta ALSO fails (`errSecIO`):
+            // secret is STILL `rev-A` while companion meta is `pending(target: rev-B, prior: rev-A)`!
+            failMetaUpdateQueue.withValue { $0 = [nil, errSecIO] }
+            failSecretUpdate.withValue { $0 = errSecIO }
+            do {
+                _ = try await recStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "phase2-rec",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-B",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "phase2-fail-meta-restore-fail",
+                    keychain: opsClient,
+                    revision: "rev-B"
+                )
+                Issue.record("Expected partialCommit")
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            let inspectedP2 = try #require(try recStore.inspectPolicies(keychain: opsClient, pluginID: "codex").first)
+            #expect(inspectedP2.keychainPendingRevision == "rev-B")
+            let p2GuiExp = inspectedP2.editorKeychainRevisionExpectation(indexMetadata: recStore.metadata(pluginID: "codex", providerID: "phase2-rec"))
+            #expect(p2GuiExp == .exact("rev-B"))
+
+            // GUI Edit recovery using `p2GuiExp` succeeds cleanly even though secret still held `rev-A`!
+            let recoveredP2 = try await recStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "phase2-rec",
+                    allowedBaseUrl: "https://url-a.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-recovered",
+                    accessPolicy: .touchID
+                ),
+                reason: "gui-recover-p2",
+                keychain: opsClient,
+                revision: "rev-C",
+                expectedRevision: .exact("rev-A"),
+                expectedKeychainRevision: p2GuiExp,
+                expectedCurrentPolicy: .exact(.touchID)
+            )
+            #expect(recoveredP2.revision == "rev-C")
+            #expect(try await opsClient.load("codex", "phase2-rec", "verify").secret == "sk-recovered")
+
+            // Now introduce Phase 3 pending (`rev-D`), open Edit (`guiExp == .exact("rev-D")`), then CLI overwrites to `rev-CLI`:
+            // stale Edit submission MUST be rejected with `revisionMismatch`!
+            failMetaUpdateQueue.withValue { $0 = [nil, errSecIO] }
+            do {
+                _ = try await recStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "phase2-rec",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-D",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "phase3-pending-D",
+                    keychain: opsClient,
+                    revision: "rev-D"
+                )
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            let stalePendingEntry = try #require(try recStore.inspectPolicies(keychain: opsClient, pluginID: "codex").first)
+            let staleGuiExp = stalePendingEntry.editorKeychainRevisionExpectation(indexMetadata: recStore.metadata(pluginID: "codex", providerID: "phase2-rec"))
+            #expect(staleGuiExp == .exact("rev-D"))
+
+            // Concurrent CLI unconditionally overwrites to `rev-CLI` (with `beforeCommit` failing so index STILL has `rev-C`!).
+            do {
+                _ = try await recStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "phase2-rec",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-CLI-new",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "cli-overwrite",
+                    keychain: opsClient,
+                    revision: "rev-CLI",
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            do {
+                _ = try await recStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "phase2-rec",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-stale-gui",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "stale-gui-blocked",
+                    keychain: opsClient,
+                    revision: "rev-stale",
+                    expectedRevision: .exact("rev-C"),
+                    expectedKeychainRevision: staleGuiExp,
+                    expectedCurrentPolicy: .exact(.touchID)
+                )
+                Issue.record("Expected stale GUI pending recovery to fail with revisionMismatch after concurrent CLI write")
+            } catch VaultError.revisionMismatch {
+                // Expected
+            }
+            #expect(try await opsClient.load("codex", "phase2-rec", "verify").secret == "sk-CLI-new")
+
+            // Preserved path: when Keychain is genuinely locked (`errSecInteractionNotAllowed`), `keychainPendingRevision` is `nil`
+            // and `editorKeychainRevisionExpectation` stays `.exact(indexRevision)`!
+            forceLocked.withValue { $0 = true }
+            let lockedEntry = try #require(try recStore.inspectPolicies(keychain: opsClient, pluginID: "codex").first)
+            #expect(lockedEntry.keychainRevisionUnreadable == true)
+            #expect(lockedEntry.keychainPendingRevision == nil)
+            #expect(lockedEntry.editorKeychainRevisionExpectation(indexMetadata: recStore.metadata(pluginID: "codex", providerID: "phase2-rec")) == .exact("rev-C"))
+        }
+
+        @Test("R04, R05, R06 & R08 (Round 9): Consecutive pending write failures stay GUI-recoverable, alternate meta probe errSecIO fails before commit, and parseHelperError normalizes [vault_partial_commit] prefix")
+        func r04R05R06R08Round9ConsecutivePendingRecoveryPreCommitProbeAndHelperErrorPrefixRegressions() async throws {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-r9-core-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let slotData = LockedBox<[String: Data]>([:])
+            let metaData = LockedBox<[String: Data]>([:])
+            let failMetaUpdateQueue = LockedBox<[OSStatus?]>([])
+            let failSecretUpdate = LockedBox<OSStatus?>(nil)
+            let failMetaReadAccount = LockedBox<[String: OSStatus]>([:])
+
+            let ops = LiveVaultKeychain.KeychainOperations(
+                copyMatching: { query, outResult in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        if let forced = failMetaReadAccount.withValue({ $0.removeValue(forKey: account) }) {
+                            return forced
+                        }
+                        guard let data = metaData.value[account] else { return errSecItemNotFound }
+                        outResult?.pointee = data as CFData
+                        return errSecSuccess
+                    }
+                    guard let data = slotData.value[account] else { return errSecItemNotFound }
+                    if (q[kSecReturnData as String] as? Bool) == true {
+                        outResult?.pointee = data as CFData
+                        return errSecSuccess
+                    }
+                    return errSecInteractionNotAllowed
+                },
+                update: { query, attrs in
+                    let q = query as NSDictionary
+                    let a = attrs as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String,
+                          let data = a[kSecValueData as String] as? Data else {
+                        return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        let injected = failMetaUpdateQueue.withValue { queue -> OSStatus? in
+                            guard !queue.isEmpty else { return nil }
+                            return queue.removeFirst()
+                        }
+                        if let injected { return injected }
+                        return metaData.withValue { map in
+                            guard map[account] != nil else { return errSecItemNotFound }
+                            map[account] = data
+                            return errSecSuccess
+                        }
+                    }
+                    if let forced = failSecretUpdate.withValue({ let v = $0; $0 = nil; return v }) {
+                        return forced
+                    }
+                    return slotData.withValue { map in
+                        guard map[account] != nil else { return errSecItemNotFound }
+                        map[account] = data
+                        return errSecSuccess
+                    }
+                },
+                add: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String,
+                          let data = q[kSecValueData as String] as? Data else {
+                        return errSecParam
+                    }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaData.withValue { map in
+                            guard map[account] == nil else { return errSecDuplicateItem }
+                            map[account] = data
+                            return errSecSuccess
+                        }
+                    }
+                    return slotData.withValue { map in
+                        guard map[account] == nil else { return errSecDuplicateItem }
+                        map[account] = data
+                        return errSecSuccess
+                    }
+                },
+                delete: { query in
+                    let q = query as NSDictionary
+                    let service = q[kSecAttrService as String] as? String
+                    guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                    if service == VaultLaunchSpec.keychainMetaService {
+                        return metaData.withValue { $0.removeValue(forKey: account) != nil ? errSecSuccess : errSecItemNotFound }
+                    }
+                    return slotData.withValue { $0.removeValue(forKey: account) != nil ? errSecSuccess : errSecItemNotFound }
+                }
+            )
+            let accessGroup = "TEAM.com.gravtice.ctrlx.vault"
+            let opsClient = VaultKeychainClient(
+                capabilityStatus: { .available(accessGroup: accessGroup, teamID: "TEAM") },
+                store: { record, _ in
+                    try LiveVaultKeychain.storeAuthenticated(record, expectedRevision: .any, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                storeChecked: { record, expectedRev, _ in
+                    try LiveVaultKeychain.storeAuthenticated(record, expectedRevision: expectedRev, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                load: { pluginID, providerID, _ in
+                    for policy in [VaultAccessPolicy.touchID, .unattended] {
+                        let acct = VaultLaunchSpec.keychainAccount(pluginID: pluginID, providerID: providerID, policy: policy)
+                        var ref: CFTypeRef?
+                        if ops.copyMatching([kSecAttrService as String: VaultLaunchSpec.keychainService, kSecAttrAccount as String: acct, kSecReturnData as String: true] as CFDictionary, &ref) == errSecSuccess,
+                           let data = ref as? Data {
+                            return try JSONDecoder().decode(VaultProviderSecretRecord.self, from: data)
+                        }
+                    }
+                    throw VaultError.notFound("missing")
+                },
+                delete: { pluginID, providerID, _ in
+                    try LiveVaultKeychain.deleteAuthenticated(pluginID: pluginID, providerID: providerID, expectedRevision: .any, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                deleteChecked: { pluginID, providerID, expectedRev, _ in
+                    try LiveVaultKeychain.deleteAuthenticated(pluginID: pluginID, providerID: providerID, expectedRevision: expectedRev, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                exists: { pluginID, providerID in
+                    (try? LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)) != nil
+                },
+                existsThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops) != nil
+                },
+                storedPolicyThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedPolicy(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                storedRevisionStateThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedRevisionState(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                storedBindingStateThrowing: { pluginID, providerID in
+                    try LiveVaultKeychain.storedBindingState(pluginID: pluginID, providerID: providerID, accessGroup: accessGroup, operations: ops)
+                },
+                updatePolicy: { pluginID, providerID, newPolicy, _ in
+                    try LiveVaultKeychain.updatePolicyAuthenticated(pluginID: pluginID, providerID: providerID, newPolicy: newPolicy, accessGroup: accessGroup, context: LAContext(), operations: ops)
+                },
+                updatePolicyChecked: { pluginID, providerID, newPolicy, expectedURL, expectedAuth, expectedRev, newRev, _ in
+                    try LiveVaultKeychain.updatePolicyAuthenticated(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        newPolicy: newPolicy,
+                        expectedBaseURL: expectedURL,
+                        expectedAuthHeader: expectedAuth,
+                        expectedRevision: expectedRev,
+                        newRevision: newRev,
+                        accessGroup: accessGroup,
+                        context: LAContext(),
+                        operations: ops
+                    )
+                },
+                preflightUnattendedBinding: { pluginID, providerID in
+                    try LiveVaultKeychain.preflightUnattendedBindingWithOperations(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        accessGroup: accessGroup,
+                        operations: ops
+                    )
+                }
+            )
+
+            let store = VaultMetadataStore(ctrlxRootDirectory: dir)
+
+            // 1. R05 / R06 P2: Consecutive write failures (A->B Phase 3 fail -> secret=B, meta=pending(B,A);
+            //    then GUI retry B->C Phase 2 fail -> secret=B, meta=pending(C,B); then GUI retry -> D succeeds!).
+            _ = try await store.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "consec-rec",
+                    allowedBaseUrl: "https://url-a.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-A",
+                    accessPolicy: .touchID
+                ),
+                reason: "seed-A",
+                keychain: opsClient,
+                revision: "rev-A"
+            )
+            // Failure 1: A -> B Phase 3 finalize fails.
+            failMetaUpdateQueue.withValue { $0 = [nil, errSecIO] }
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "consec-rec",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-B",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "fail1-phase3",
+                    keychain: opsClient,
+                    revision: "rev-B"
+                )
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+            let entry1 = try #require(try store.inspectPolicies(keychain: opsClient, pluginID: "codex").first(where: { $0.providerID == "consec-rec" }))
+            let guiExp1 = entry1.editorKeychainRevisionExpectation(indexMetadata: store.metadata(pluginID: "codex", providerID: "consec-rec"))
+            #expect(guiExp1 == .exact("rev-B"))
+
+            // Failure 2: Reopen Edit -> try writing C, Phase 2 secret write fails (`errSecIO`)!
+            failSecretUpdate.withValue { $0 = errSecIO }
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "consec-rec",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-C-failed",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "fail2-phase2",
+                    keychain: opsClient,
+                    revision: "rev-C",
+                    expectedRevision: .exact("rev-A"),
+                    expectedKeychainRevision: guiExp1,
+                    expectedCurrentPolicy: .exact(.touchID)
+                )
+                Issue.record("Expected keychainFailure on Phase 2 secret write error")
+            } catch VaultError.keychainFailure(errSecIO) {
+                // Expected
+            }
+            // Secret is STILL `sk-B` (`rev-B`), and companion metadata MUST now record `pending(rev-C, prior: rev-B)`!
+            #expect(try await opsClient.load("codex", "consec-rec", "verify").secret == "sk-B")
+            #expect(try opsClient.storedRevisionStateThrowing("codex", "consec-rec") == .pending(targetRevision: "rev-C", priorRevision: "rev-B"))
+
+            // Reopen Edit again (`guiExp2 == .exact("rev-C")`) and verify recovery to D succeeds cleanly!
+            let entry2 = try #require(try store.inspectPolicies(keychain: opsClient, pluginID: "codex").first(where: { $0.providerID == "consec-rec" }))
+            let guiExp2 = entry2.editorKeychainRevisionExpectation(indexMetadata: store.metadata(pluginID: "codex", providerID: "consec-rec"))
+            #expect(guiExp2 == .exact("rev-C"))
+            let recoveredD = try await store.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "consec-rec",
+                    allowedBaseUrl: "https://url-a.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-D-healed",
+                    accessPolicy: .touchID
+                ),
+                reason: "recover-D",
+                keychain: opsClient,
+                revision: "rev-D",
+                expectedRevision: .exact("rev-A"),
+                expectedKeychainRevision: guiExp2,
+                expectedCurrentPolicy: .exact(.touchID)
+            )
+            #expect(recoveredD.revision == "rev-D")
+            #expect(try await opsClient.load("codex", "consec-rec", "verify").secret == "sk-D-healed")
+            #expect(try store.inspectPolicies(keychain: opsClient, pluginID: "codex").allSatisfy { !$0.isOutOfSync })
+
+            // Concurrent replacement checks after consecutive failures:
+            // 1) A(rev-D) -> E Phase 3 fail (secret=sk-E-p3, pending(rev-E, rev-D)): stale form from rev-D MUST be rejected!
+            failMetaUpdateQueue.withValue { $0 = [nil, errSecIO] }
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "consec-rec",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-E-p3",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "consec2-p3",
+                    keychain: opsClient,
+                    revision: "rev-E"
+                )
+            } catch VaultError.partialCommit { }
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "consec-rec",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-stale-from-D",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "stale-d-rejected",
+                    keychain: opsClient,
+                    revision: "rev-stale-D",
+                    expectedRevision: .exact("rev-D"),
+                    expectedKeychainRevision: .exact("rev-D"),
+                    expectedCurrentPolicy: .exact(.touchID)
+                )
+                Issue.record("Expected stale rev-D form to be rejected after secret changed to rev-E")
+            } catch VaultError.revisionMismatch {
+                // Expected: secret actually changed to rev-E!
+            }
+            // 2) E -> F Phase 2 fail (secret=sk-E-p3, pending(rev-F, rev-E)), then concurrent CLI writes `sk-CLI-wins`
+            //    with `beforeCommit` fail (index still rev-D) -> stale GUI holding `rev-F` MUST be rejected!
+            failSecretUpdate.withValue { $0 = errSecIO }
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "consec-rec",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-F-p2",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "consec2-p2",
+                    keychain: opsClient,
+                    revision: "rev-F",
+                    expectedRevision: .exact("rev-D"),
+                    expectedKeychainRevision: .exact("rev-E"),
+                    expectedCurrentPolicy: .exact(.touchID)
+                )
+            } catch VaultError.keychainFailure(errSecIO) { }
+            // Concurrent CLI replaces secret with `sk-CLI` (`rev-CLI`) while index commit fails (still `rev-D`).
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "consec-rec",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-CLI-wins",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "cli-replace",
+                    keychain: opsClient,
+                    revision: "rev-CLI",
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+            } catch VaultError.partialCommit { }
+            // Stale GUI holding `rev-F` MUST be rejected and `sk-CLI-wins` preserved!
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "consec-rec",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-gui-must-fail",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "stale-gui-after-cli",
+                    keychain: opsClient,
+                    revision: "rev-G",
+                    expectedRevision: .exact("rev-D"),
+                    expectedKeychainRevision: .exact("rev-F"),
+                    expectedCurrentPolicy: .exact(.touchID)
+                )
+                Issue.record("Expected concurrent CLI replacement to reject stale GUI recovery")
+            } catch VaultError.revisionMismatch {
+                // Expected
+            }
+            #expect(try await opsClient.load("codex", "consec-rec", "verify").secret == "sk-CLI-wins")
+            // Cleanly sync/commit `rev-CLI` so downstream assertions start from committed `rev-CLI`.
+            let syncedCLI = try store.syncPoliciesFromKeychain(keychain: opsClient, pluginID: "codex", providerID: "consec-rec")
+            #expect(syncedCLI.allResolved == true)
+            #expect(store.metadata(pluginID: "codex", providerID: "consec-rec")?.revision == "rev-CLI")
+
+            // 2. R04 P2: Alternate companion metadata probe returning `errSecIO` MUST fail BEFORE writing the target slot
+            //    (so neither a new Remote credential, an in-place Touch ID rotation, nor a policy update leaves an unindexed live secret!).
+            let newRemoteStrictAcct = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "new-remote", policy: .touchID)
+            let newRemoteAcct = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "new-remote", policy: .unattended)
+            failMetaReadAccount.withValue { $0 = [newRemoteStrictAcct: errSecIO] }
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "new-remote",
+                        allowedBaseUrl: "https://remote.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-new-remote",
+                        accessPolicy: .unattended
+                    ),
+                    reason: "create-probe-fail",
+                    keychain: opsClient,
+                    revision: "rev-nr-1"
+                )
+                Issue.record("Expected keychainFailure when alternate meta probe returns errSecIO")
+            } catch VaultError.keychainFailure(errSecIO) {
+                // Expected: failed BEFORE mutating target slot!
+            }
+            #expect(slotData.value[newRemoteAcct] == nil)
+            #expect(metaData.value[newRemoteAcct] == nil)
+            #expect(store.metadata(pluginID: "codex", providerID: "new-remote") == nil)
+
+            // Same-slot rotation on existing `consec-rec`: alternate (remote) meta probe fails -> strict slot stays `sk-CLI-wins`!
+            let consecRemoteAcct = VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "consec-rec", policy: .unattended)
+            failMetaReadAccount.withValue { $0 = [consecRemoteAcct: errSecIO] }
+            do {
+                _ = try await store.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "consec-rec",
+                        allowedBaseUrl: "https://url-a.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-E-should-not-write",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "rotate-probe-fail",
+                    keychain: opsClient,
+                    revision: "rev-E2"
+                )
+                Issue.record("Expected keychainFailure when alternate meta probe fails on rotation")
+            } catch VaultError.keychainFailure(errSecIO) {
+                // Expected
+            }
+            #expect(try await opsClient.load("codex", "consec-rec", "verify").secret == "sk-CLI-wins")
+            #expect(store.metadata(pluginID: "codex", providerID: "consec-rec")?.revision == "rev-CLI")
+
+            // Sibling `updatePolicyAtomically` (same-policy re-commit): alternate meta probe fails BEFORE writing target slot!
+            failMetaReadAccount.withValue { $0 = [consecRemoteAcct: errSecIO] }
+            do {
+                _ = try await store.updatePolicyAtomically(
+                    pluginID: "codex",
+                    providerID: "consec-rec",
+                    newPolicy: .touchID,
+                    reason: "policy-probe-fail",
+                    keychain: opsClient,
+                    revision: "rev-P2"
+                )
+                Issue.record("Expected keychainFailure when alternate meta probe fails in updatePolicyAtomically")
+            } catch VaultError.keychainFailure(errSecIO) {
+                // Expected
+            }
+            #expect(try await opsClient.load("codex", "consec-rec", "verify").secret == "sk-CLI-wins")
+            #expect(store.metadata(pluginID: "codex", providerID: "consec-rec")?.revision == "rev-CLI")
+
+            // 3. R04 / R08 P3: Real cross-process `CtrlXVault` error prefix & JSON envelope normalize cleanly in `parseHelperError`!
+            let stderrCompanion = Data(
+                "[vault_partial_commit] Deleted Keychain secret for codex/or, but cleaning up its companion metadata failed (OSStatus -36). Retry delete to complete cleanup.\n".utf8
+            )
+            let parsedStderr = VaultHelperClient.parseHelperError(stderr: stderrCompanion, stdout: Data(), exitCode: 1)
+            #expect(parsedStderr.errorCode == "vault_partial_commit")
+            #expect(parsedStderr.isCompanionMetadataCleanupPartialCommit == true)
+
+            let jsonCompanion = Data(
+                #"{"id":"1","ok":false,"error":{"code":"vault_partial_commit","message":"Deleted Keychain secret for codex/or, but cleaning up its companion metadata failed (OSStatus -36). Retry delete to complete cleanup."}}"#.utf8
+            )
+            let parsedJSON = VaultHelperClient.parseHelperError(stderr: Data(), stdout: jsonCompanion, exitCode: 1)
+            #expect(parsedJSON.errorCode == "vault_partial_commit")
+            #expect(parsedJSON.isCompanionMetadataCleanupPartialCommit == true)
+
+            // Contrast: `providers.json` commit failure with `[vault_partial_commit]` prefix is NOT misclassified as companion metadata cleanup!
+            let stderrIndex = Data(
+                "[vault_partial_commit] Keychain was already modified to remove codex/or, but committing providers.json failed: EIO.\n".utf8
+            )
+            let parsedIndex = VaultHelperClient.parseHelperError(stderr: stderrIndex, stdout: Data(), exitCode: 1)
+            #expect(parsedIndex.errorCode == "vault_partial_commit")
+            #expect(parsedIndex.isCompanionMetadataCleanupPartialCommit == false)
+
+            // Preserved path: `[vault_partial_commit]` containing `(OSStatus -25308)` still parses as `.partialCommit`, NOT `.touchIDRequired`!
+            let stderrWith25308 = Data(
+                "[vault_partial_commit] Destination slot updated, but removing old slot failed (OSStatus -25308).\n".utf8
+            )
+            let parsed25308 = VaultHelperClient.parseHelperError(stderr: stderrWith25308, stdout: Data(), exitCode: 1)
+            #expect(parsed25308.errorCode == "vault_partial_commit")
+            #expect(parsed25308.isCompanionMetadataCleanupPartialCommit == false)
         }
     }
 

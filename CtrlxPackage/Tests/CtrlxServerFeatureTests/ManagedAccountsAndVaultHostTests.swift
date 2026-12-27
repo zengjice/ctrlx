@@ -2966,6 +2966,1855 @@
             }
         }
 
+        @Test("Provider-level access policy badges and AgentProviderSaveWorkflow policy switching")
+        func providerAccessPolicyBadgesAndSaveWorkflowPolicySwitching() async throws {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-policy-host-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state", isDirectory: true))
+            for pluginID in ["codex", "claude-code", "antigravity"] {
+                let dir = root.appendingPathComponent("state/plugins/\(pluginID)", isDirectory: true)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+
+            // 1. Badges across all 3 plugins reflect `.unattended` ("Vault · Remote") vs `.touchID` / nil ("Vault · Touch ID").
+            let codexRemote = CodexProviderProfile(
+                id: "or-remote",
+                name: "OpenRouter Remote",
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "gpt-5",
+                environmentKey: "OPENROUTER_API_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            let codexStrict = CodexProviderProfile(
+                id: "or-strict",
+                name: "OpenRouter Strict",
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "gpt-5",
+                environmentKey: "OPENROUTER_API_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            try JSONEncoder().encode(CodexSettings(providers: [codexRemote, codexStrict]))
+                .write(to: root.appendingPathComponent("state/plugins/codex/settings.json"))
+
+            let agyRemote = AntigravityProviderProfile(
+                id: "agy-remote",
+                name: "Gemini Remote",
+                baseURL: AntigravitySettings.officialGeminiBaseURL,
+                model: "gemini-2.5-pro",
+                environmentKey: "GEMINI_API_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            try JSONEncoder().encode(AntigravitySettings(providers: [agyRemote]))
+                .write(to: root.appendingPathComponent("state/plugins/antigravity/settings.json"))
+
+            try vaultStore.upsert(.init(
+                pluginID: "codex",
+                providerID: "or-remote",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                accessPolicy: .unattended
+            ))
+            // Legacy metadata without `accessPolicy` must show "Vault · Touch ID".
+            try vaultStore.upsert(.init(
+                pluginID: "codex",
+                providerID: "or-strict",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                accessPolicy: nil
+            ))
+            try vaultStore.upsert(.init(
+                pluginID: "antigravity",
+                providerID: "agy-remote",
+                allowedBaseUrl: AntigravitySettings.officialGeminiBaseURL,
+                authHeader: .xGoogAPIKey,
+                accessPolicy: .unattended
+            ))
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[SecretsService.self] = .inMemory()
+            } operation: {
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = paths
+
+                let codexPres = coordinator.enrichedProviderPresentation(id: "codex")
+                let remoteOpt = try #require(codexPres.options.first(where: { $0.id == "or-remote" }))
+                let strictOpt = try #require(codexPres.options.first(where: { $0.id == "or-strict" }))
+                #expect(remoteOpt.storageBadge == "Vault · Remote")
+                #expect(strictOpt.storageBadge == "Vault · Touch ID")
+                #expect(AgentLaunchProviderPicker.menuLabel(for: remoteOpt) == "OpenRouter Remote [Vault · Remote]")
+                #expect(AgentLaunchProviderPicker.menuLabel(for: strictOpt) == "OpenRouter Strict [Vault · Touch ID]")
+
+                let agyPres = coordinator.enrichedProviderPresentation(id: "antigravity")
+                let agyOpt = try #require(agyPres.options.first(where: { $0.id == "agy-remote" }))
+                #expect(agyOpt.storageBadge == "Vault · Remote")
+            }
+
+            // 2. AgentProviderSaveWorkflow: new HTTPS provider passes `.unattended` to `setSecretWithPolicy`.
+            let recordedSetPolicy = LockIsolated<VaultAccessPolicy?>(nil)
+            let recordedSetWithPolicyCalls = LockIsolated<Int>(0)
+            let recordedSetWithPolicyValue = LockIsolated<VaultAccessPolicy??>(nil)
+            let recordedSetWithPolicyRevision = LockIsolated<VaultRevisionExpectation?>(nil)
+            let recordedPolicySwitchCalls = LockIsolated<Int>(0)
+            let recordedPolicySwitchRevision = LockIsolated<VaultRevisionExpectation?>(nil)
+            let recordedPolicySwitchURL = LockIsolated<String?>(nil)
+            let failPolicySwitch = LockIsolated<VaultError?>(nil)
+            let partialCommitNotified = LockIsolated<Int>(0)
+            let rollbackCount = LockIsolated<Int>(0)
+
+            var helper = VaultHelperClient.testValue
+            helper.setSecretWithPolicyChecked = { pluginID, providerID, url, auth, _, policy, expectedRev, _, _ in
+                recordedSetWithPolicyCalls.withValue { $0 += 1 }
+                recordedSetWithPolicyValue.setValue(policy)
+                recordedSetWithPolicyRevision.setValue(expectedRev)
+                return VaultProviderMetadata(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    allowedBaseUrl: url,
+                    authHeader: auth,
+                    accessPolicy: policy ?? .unattended
+                )
+            }
+            helper.setPolicyChecked = { pluginID, providerID, policy, expectedRev, _, _, expectedURL, auth in
+                recordedPolicySwitchCalls.withValue { $0 += 1 }
+                recordedPolicySwitchRevision.setValue(expectedRev)
+                recordedPolicySwitchURL.setValue(expectedURL)
+                if let forced = failPolicySwitch.value {
+                    throw forced
+                }
+                recordedSetPolicy.setValue(policy)
+                return VaultProviderMetadata(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    allowedBaseUrl: expectedURL ?? "https://openrouter.ai/api/v1",
+                    authHeader: auth ?? .authorizationBearer,
+                    accessPolicy: policy
+                )
+            }
+
+            var newDraft = AgentProviderDraft(pluginID: "codex")
+            newDraft.name = "OpenRouter"
+            newDraft.baseURL = "https://openrouter.ai/api/v1"
+            newDraft.model = "gpt-5"
+            newDraft.environmentKey = "OPENROUTER_API_KEY"
+
+            let errCreate = await AgentProviderSaveWorkflow.commit(
+                pluginID: "codex",
+                original: nil,
+                draft: newDraft,
+                trimmedKey: "sk-new-key",
+                usesWriteOnlyVault: true,
+                isExistingVaultManaged: false,
+                isLoopback: false,
+                isClaude: false,
+                desiredAccessPolicy: .unattended,
+                existingAccessPolicy: nil,
+                secrets: .inMemory(),
+                vaultHelper: helper,
+                persistSettings: { _ in nil },
+                rollbackSettings: { _, _ in rollbackCount.withValue { $0 += 1 } }
+            )
+            #expect(errCreate == nil)
+            #expect(recordedSetWithPolicyCalls.value == 1)
+            #expect(recordedSetWithPolicyValue.value == .some(.unattended))
+
+            // 3. Existing Vault provider switching policy (`touchID -> unattended`) with BLANK key calls `setPolicyChecked` with CAS revision/URL without re-entering key!
+            var existingDraft = newDraft
+            existingDraft.storageMode = VaultProviderStorageMode.vaultDataProtection.rawValue
+            let errSwitch = await AgentProviderSaveWorkflow.commit(
+                pluginID: "codex",
+                original: existingDraft,
+                draft: existingDraft,
+                trimmedKey: "",
+                usesWriteOnlyVault: true,
+                isExistingVaultManaged: true,
+                isLoopback: false,
+                isClaude: false,
+                desiredAccessPolicy: .unattended,
+                existingAccessPolicy: .touchID,
+                expectedVaultRevision: .exact("rev-open-1"),
+                secrets: .inMemory(),
+                vaultHelper: helper,
+                persistSettings: { _ in nil },
+                rollbackSettings: { _, _ in rollbackCount.withValue { $0 += 1 } }
+            )
+            #expect(errSwitch == nil)
+            #expect(recordedPolicySwitchCalls.value == 1)
+            #expect(recordedSetPolicy.value == .unattended)
+            #expect(recordedPolicySwitchRevision.value == .exact("rev-open-1"))
+            #expect(recordedPolicySwitchURL.value == "https://openrouter.ai/api/v1")
+            #expect(rollbackCount.value == 0)
+
+            // 4. Touch ID cancellation during policy switch rolls back settings cleanly!
+            failPolicySwitch.setValue(.userCancelled)
+            let errCancel = await AgentProviderSaveWorkflow.commit(
+                pluginID: "codex",
+                original: existingDraft,
+                draft: existingDraft,
+                trimmedKey: "",
+                usesWriteOnlyVault: true,
+                isExistingVaultManaged: true,
+                isLoopback: false,
+                isClaude: false,
+                desiredAccessPolicy: .touchID,
+                existingAccessPolicy: .unattended,
+                expectedVaultRevision: .exact("rev-open-2"),
+                secrets: .inMemory(),
+                vaultHelper: helper,
+                persistSettings: { _ in nil },
+                rollbackSettings: { _, _ in rollbackCount.withValue { $0 += 1 } }
+            )
+            #expect(errCancel != nil)
+            #expect(rollbackCount.value == 1)
+
+            // 4b. R06: Concurrent replacement (`revisionMismatch`) rolls back settings and prompts reload!
+            failPolicySwitch.setValue(.revisionMismatch("stale revision"))
+            let errStale = await AgentProviderSaveWorkflow.commit(
+                pluginID: "codex",
+                original: existingDraft,
+                draft: existingDraft,
+                trimmedKey: "",
+                usesWriteOnlyVault: true,
+                isExistingVaultManaged: true,
+                isLoopback: false,
+                isClaude: false,
+                desiredAccessPolicy: .unattended,
+                existingAccessPolicy: .touchID,
+                expectedVaultRevision: .exact("rev-stale"),
+                secrets: .inMemory(),
+                vaultHelper: helper,
+                persistSettings: { _ in nil },
+                rollbackSettings: { _, _ in rollbackCount.withValue { $0 += 1 } }
+            )
+            #expect(errStale?.contains("Close and reopen Edit") == true)
+            #expect(rollbackCount.value == 2)
+
+            // 4c. R05: `partialCommit` triggers `onPartialCommit` callback so Host flags badge Out of Sync!
+            failPolicySwitch.setValue(.partialCommit("rename failed"))
+            let errPartial = await AgentProviderSaveWorkflow.commit(
+                pluginID: "codex",
+                original: existingDraft,
+                draft: existingDraft,
+                trimmedKey: "",
+                usesWriteOnlyVault: true,
+                isExistingVaultManaged: true,
+                isLoopback: false,
+                isClaude: false,
+                desiredAccessPolicy: .unattended,
+                existingAccessPolicy: .touchID,
+                expectedVaultRevision: .exact("rev-open-3"),
+                onPartialCommit: { _, _ in partialCommitNotified.withValue { $0 += 1 } },
+                secrets: .inMemory(),
+                vaultHelper: helper,
+                persistSettings: { _ in nil },
+                rollbackSettings: { _, _ in rollbackCount.withValue { $0 += 1 } }
+            )
+            #expect(errPartial != nil)
+            #expect(partialCommitNotified.value == 1)
+            failPolicySwitch.setValue(nil)
+
+            // 5. R02: Re-entering a key in GUI on a Vault-configured provider (e.g. after `ctrlx vault rm`
+            //    removed Keychain + metadata while keeping `storage_mode`) MUST honor the displayed `.touchID`
+            //    policy explicitly — never passing `nil` that would fall back to `.unattended`!
+            let errReenterTouchID = await AgentProviderSaveWorkflow.commit(
+                pluginID: "codex",
+                original: existingDraft,
+                draft: existingDraft,
+                trimmedKey: "sk-reentered",
+                usesWriteOnlyVault: true,
+                isExistingVaultManaged: true,
+                isLoopback: false,
+                isClaude: false,
+                desiredAccessPolicy: .touchID,
+                existingAccessPolicy: .touchID,
+                secrets: .inMemory(),
+                vaultHelper: helper,
+                persistSettings: { _ in nil },
+                rollbackSettings: { _, _ in rollbackCount.withValue { $0 += 1 } }
+            )
+            #expect(errReenterTouchID == nil)
+            #expect(recordedSetWithPolicyCalls.value == 2)
+            #expect(recordedSetWithPolicyValue.value == .some(.touchID))
+
+            // 6. Rotating key AND explicitly changing policy passes the new target policy!
+            let errRotateNewPolicy = await AgentProviderSaveWorkflow.commit(
+                pluginID: "codex",
+                original: existingDraft,
+                draft: existingDraft,
+                trimmedKey: "sk-rotated-2",
+                usesWriteOnlyVault: true,
+                isExistingVaultManaged: true,
+                isLoopback: false,
+                isClaude: false,
+                desiredAccessPolicy: .unattended,
+                existingAccessPolicy: .touchID,
+                secrets: .inMemory(),
+                vaultHelper: helper,
+                persistSettings: { _ in nil },
+                rollbackSettings: { _, _ in rollbackCount.withValue { $0 += 1 } }
+            )
+            #expect(errRotateNewPolicy == nil)
+            #expect(recordedSetWithPolicyCalls.value == 3)
+            #expect(recordedSetWithPolicyValue.value == .some(.unattended))
+
+            // 7. Changing Base URL with blank key is STILL blocked even if policy picker changed!
+            var changedURLDraft = existingDraft
+            changedURLDraft.baseURL = "https://other.example/api/v1"
+            let errURLChange = await AgentProviderSaveWorkflow.commit(
+                pluginID: "codex",
+                original: existingDraft,
+                draft: changedURLDraft,
+                trimmedKey: "",
+                usesWriteOnlyVault: true,
+                isExistingVaultManaged: true,
+                isLoopback: false,
+                isClaude: false,
+                desiredAccessPolicy: .unattended,
+                existingAccessPolicy: .touchID,
+                secrets: .inMemory(),
+                vaultHelper: helper,
+                persistSettings: { _ in nil },
+                rollbackSettings: { _, _ in rollbackCount.withValue { $0 += 1 } }
+            )
+            #expect(errURLChange != nil)
+            #expect(recordedPolicySwitchCalls.value == 4)
+        }
+
+        @Test("R05, R08 & R09: Host desync badges/sync recovery, migration rollback failure reporting, and standalone Gemini policy switch")
+        func r05R08R09HostDesyncMigrationRollbackFailureAndStandaloneGeminiSwitch() async throws {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-r05-r08-r09-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state", isDirectory: true))
+            for pluginID in ["codex", "antigravity"] {
+                try FileManager.default.createDirectory(
+                    at: root.appendingPathComponent("state/plugins/\(pluginID)", isDirectory: true),
+                    withIntermediateDirectories: true
+                )
+            }
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let secrets = SecretsService.inMemory()
+            let keychain = VaultKeychainClient.inMemory()
+
+            // Seed Codex provider (stale index `touch_id` vs Keychain `unattended`) and standalone Antigravity `gemini` (`touch_id`).
+            let codexProfile = CodexProviderProfile(
+                id: "or-1",
+                name: "OpenRouter",
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "gpt-5",
+                environmentKey: "OPENROUTER_API_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            try JSONEncoder().encode(CodexSettings(providers: [codexProfile]))
+                .write(to: root.appendingPathComponent("state/plugins/codex/settings.json"))
+            try JSONEncoder().encode(AntigravitySettings())
+                .write(to: root.appendingPathComponent("state/plugins/antigravity/settings.json"))
+
+            _ = try await vaultStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "or-1",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-or",
+                    accessPolicy: .unattended
+                ),
+                reason: "init",
+                keychain: keychain
+            )
+            // Corrupt index back to stale `.touchID` to simulate post-`partialCommit` restart.
+            try vaultStore.upsert(.init(
+                pluginID: "codex",
+                providerID: "or-1",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                revision: "rev-stale",
+                accessPolicy: .touchID
+            ))
+            let standaloneGemini = try await vaultStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "antigravity",
+                    providerID: "gemini",
+                    allowedBaseUrl: AntigravitySettings.officialGeminiBaseURL,
+                    authHeader: .xGoogAPIKey,
+                    secret: "AIza-standalone",
+                    accessPolicy: .touchID
+                ),
+                reason: "init-gemini",
+                keychain: keychain
+            )
+
+            // Seed legacy secret for R08 migration test (missing from codex settings so `markProviderStorageMode` fails!).
+            let missingLegacyAccount = AgentProviderKeychainAccount.account(pluginID: "codex", providerID: "orphan-mig")
+            try await secrets.storeSecret("sk-legacy-orphan", missingLegacyAccount)
+
+            var mockVault = VaultHelperClient.testValue
+            mockVault.inspectPolicies = { pluginID, additional in
+                try vaultStore.inspectPolicies(keychain: keychain, pluginID: pluginID, additionalProviders: additional)
+            }
+            mockVault.syncPolicies = { pluginID, providerID, additional in
+                try vaultStore.syncPoliciesFromKeychain(
+                    keychain: keychain,
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    additionalProviders: additional
+                )
+            }
+            mockVault.setPolicyChecked = { pluginID, providerID, policy, expectedRev, expectedKCRev, expectedCurrentPolicy, expectedURL, expectedAuth in
+                try await vaultStore.updatePolicyAtomically(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    newPolicy: policy,
+                    reason: "switch",
+                    keychain: keychain,
+                    revisionExpectation: expectedRev,
+                    expectedKeychainRevision: expectedKCRev,
+                    expectedCurrentPolicy: expectedCurrentPolicy,
+                    expectedBaseURL: expectedURL,
+                    expectedAuthHeader: expectedAuth
+                )
+            }
+            mockVault.setSecretIfAbsent = { pluginID, providerID, url, auth, secret in
+                try await vaultStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        allowedBaseUrl: url,
+                        authHeader: auth,
+                        secret: secret,
+                        accessPolicy: nil
+                    ),
+                    reason: "migrate",
+                    keychain: keychain,
+                    ifAbsent: true,
+                    defaultNewPolicyWhenUnset: .unattended
+                )
+            }
+            mockVault.removeSecretIfRevision = { _, _, _ in
+                throw VaultError.userCancelled
+            }
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[VaultHelperClient.self] = mockVault
+                $0[SecretsService.self] = secrets
+            } operation: {
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = paths
+
+                // R05: `refreshVaultPolicySyncStatus` detects stale index and replaces `Vault · Touch ID` with `Vault · Out of Sync`!
+                await coordinator.refreshVaultPolicySyncStatus()
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: "or-1") == true)
+                let desyncedOpt = try #require(
+                    coordinator.enrichedProviderPresentation(id: "codex").options.first(where: { $0.id == "or-1" })
+                )
+                #expect(desyncedOpt.storageBadge == "Vault · Out of Sync")
+
+                // `syncVaultPolicyIndex` heals `providers.json` and restores accurate `Vault · Remote` badge!
+                try await coordinator.syncVaultPolicyIndex(pluginID: "codex", providerID: "or-1")
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: "or-1") == false)
+                let syncedOpt = try #require(
+                    coordinator.enrichedProviderPresentation(id: "codex").options.first(where: { $0.id == "or-1" })
+                )
+                #expect(syncedOpt.storageBadge == "Vault · Remote")
+
+                // R09: Standalone Antigravity `gemini` policy switch via CAS updates Keychain + badge without re-entering key!
+                let beforeSwitch = try #require(
+                    coordinator.enrichedProviderPresentation(id: "antigravity").options.first(where: { $0.id == "gemini" })
+                )
+                #expect(beforeSwitch.storageBadge == "Vault · Touch ID")
+
+                _ = try await coordinator.switchVaultProviderPolicy(
+                    pluginID: "antigravity",
+                    providerID: "gemini",
+                    targetPolicy: .unattended,
+                    expectedRevision: standaloneGemini.revision.map { .exact($0) } ?? .legacyWithoutRevision,
+                    expectedBaseURL: standaloneGemini.allowedBaseUrl,
+                    expectedAuthHeader: standaloneGemini.authHeader
+                )
+                let afterSwitch = try #require(
+                    coordinator.enrichedProviderPresentation(id: "antigravity").options.first(where: { $0.id == "gemini" })
+                )
+                #expect(afterSwitch.storageBadge == "Vault · Remote")
+                #expect(try keychain.storedPolicyThrowing("antigravity", "gemini") == .unattended)
+
+                // R08: `migrateLegacyProviderToVault` when settings update fails AND rollback delete is cancelled
+                // MUST surface the lingering Vault credential & actual policy (`Vault · Remote`) and bump UI revision!
+                let revBefore = coordinator.pluginSettingsRevision
+                do {
+                    try await coordinator.migrateLegacyProviderToVault(
+                        pluginID: "codex",
+                        providerID: "orphan-mig",
+                        baseURL: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        deleteLegacy: false
+                    )
+                    Issue.record("Expected migrateLegacyProviderToVault to throw when settings update fails")
+                } catch {
+                    let message = error.localizedDescription
+                    #expect(message.contains("orphan-mig"))
+                    #expect(message.contains("Vault · Remote"))
+                    #expect(message.contains("ctrlx vault rm --plugin codex --provider orphan-mig --if-revision "))
+                }
+                #expect(coordinator.pluginSettingsRevision > revBefore)
+                #expect(vaultStore.metadata(pluginID: "codex", providerID: "orphan-mig")?.effectiveAccessPolicy == .unattended)
+            }
+        }
+
+        @Test("R02, R05, R06 & R08 (Round 2): Stale key rotation blocked by CAS, rename-only preserves desync, unilateral missing never shows Touch ID, and concurrent migration conflict avoids rm guidance")
+        func r02R05R06R08Round2HostRegressions() async throws {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-r2-host-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state", isDirectory: true))
+            try FileManager.default.createDirectory(
+                at: root.appendingPathComponent("state/plugins/codex", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let secrets = SecretsService.inMemory()
+            let keychain = VaultKeychainClient.inMemory()
+
+            // Seed three Codex providers:
+            // 1) `desync-rename`: Keychain `.unattended`, stale index `.touchID` (tests rename-only preserves desync & stale rotation CAS)
+            // 2) `missing-index`: `storage_mode == vault_data_protection`, Keychain `.unattended`, NO index entry
+            // 3) `missing-kc`: `storage_mode == vault_data_protection`, index `.touchID`, NO Keychain item
+            let p1 = CodexProviderProfile(
+                id: "desync-rename",
+                name: "OpenRouter",
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "gpt-5",
+                environmentKey: "OPENROUTER_API_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            let p2 = CodexProviderProfile(
+                id: "missing-index",
+                name: "Missing Index Remote",
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "gpt-5",
+                environmentKey: "OPENROUTER_API_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            let p3 = CodexProviderProfile(
+                id: "missing-kc",
+                name: "Missing Keychain",
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "gpt-5",
+                environmentKey: "OPENROUTER_API_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            try JSONEncoder().encode(CodexSettings(providers: [p1, p2, p3]))
+                .write(to: root.appendingPathComponent("state/plugins/codex/settings.json"))
+
+            let p1Meta = try await vaultStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "desync-rename",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-p1-initial",
+                    accessPolicy: .unattended
+                ),
+                reason: "seed-p1",
+                keychain: keychain
+            )
+            try vaultStore.upsert(.init(
+                pluginID: "codex",
+                providerID: "desync-rename",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                revision: p1Meta.revision,
+                accessPolicy: .touchID
+            ))
+            try await keychain.store(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "missing-index",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-p2-remote",
+                    accessPolicy: .unattended
+                ),
+                "seed-p2"
+            )
+            try vaultStore.upsert(.init(
+                pluginID: "codex",
+                providerID: "missing-kc",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                revision: "rev-p3",
+                accessPolicy: .touchID
+            ))
+
+            // Seed legacy secret for R08 concurrent conflict migration test (not in codex settings -> markProviderStorageMode fails).
+            let conflictMigAccount = AgentProviderKeychainAccount.account(pluginID: "codex", providerID: "conflict-mig")
+            try await secrets.storeSecret("sk-legacy-conflict", conflictMigAccount)
+
+            var mockVault = VaultHelperClient.testValue
+            mockVault.inspectPolicies = { pluginID, additional in
+                try vaultStore.inspectPolicies(keychain: keychain, pluginID: pluginID, additionalProviders: additional)
+            }
+            mockVault.syncPolicies = { pluginID, providerID, additional in
+                try vaultStore.syncPoliciesFromKeychain(
+                    keychain: keychain,
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    additionalProviders: additional
+                )
+            }
+            mockVault.setSecretWithPolicyChecked = { pluginID, providerID, url, auth, secret, policy, expectedRev, expectedKCRev, expectedCurrentPolicy in
+                try await vaultStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        allowedBaseUrl: url,
+                        authHeader: auth,
+                        secret: secret,
+                        accessPolicy: policy
+                    ),
+                    reason: "gui-save",
+                    keychain: keychain,
+                    expectedRevision: expectedRev,
+                    expectedKeychainRevision: expectedKCRev,
+                    expectedCurrentPolicy: expectedCurrentPolicy
+                )
+            }
+            mockVault.setPolicyChecked = { pluginID, providerID, policy, expectedRev, expectedKCRev, expectedCurrentPolicy, expectedURL, expectedAuth in
+                try await vaultStore.updatePolicyAtomically(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    newPolicy: policy,
+                    reason: "gui-switch",
+                    keychain: keychain,
+                    revisionExpectation: expectedRev,
+                    expectedKeychainRevision: expectedKCRev,
+                    expectedCurrentPolicy: expectedCurrentPolicy,
+                    expectedBaseURL: expectedURL,
+                    expectedAuthHeader: expectedAuth
+                )
+            }
+            mockVault.setSecretIfAbsent = { pluginID, providerID, url, auth, secret in
+                try await vaultStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        allowedBaseUrl: url,
+                        authHeader: auth,
+                        secret: secret,
+                        accessPolicy: nil
+                    ),
+                    reason: "migrate",
+                    keychain: keychain,
+                    ifAbsent: true,
+                    defaultNewPolicyWhenUnset: .unattended
+                )
+            }
+            mockVault.removeSecretIfRevision = { _, _, _ in
+                // Simulate another operation replacing the Vault credential concurrently (`R08`)!
+                false
+            }
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[VaultHelperClient.self] = mockVault
+                $0[SecretsService.self] = secrets
+            } operation: {
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = paths
+
+                // 1. R05 (unilateral missing): Even BEFORE refresh, `missing-index` NEVER falls back to `Vault · Touch ID`!
+                let preRefreshMissingIdx = try #require(
+                    coordinator.enrichedProviderPresentation(id: "codex").options.first(where: { $0.id == "missing-index" })
+                )
+                #expect(preRefreshMissingIdx.storageBadge == "Vault · Out of Sync")
+
+                // After refresh, ALL THREE desynced/missing providers show `Vault · Out of Sync`!
+                await coordinator.refreshVaultPolicySyncStatus()
+                for id in ["desync-rename", "missing-index", "missing-kc"] {
+                    #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: id) == true)
+                    let opt = try #require(coordinator.enrichedProviderPresentation(id: "codex").options.first(where: { $0.id == id }))
+                    #expect(opt.storageBadge == "Vault · Out of Sync")
+                }
+
+                // `syncVaultPolicyIndex` MUST throw for `missing-index` AND `missing-kc` while keeping both flagged Out of Sync!
+                do {
+                    try await coordinator.syncVaultPolicyIndex(pluginID: "codex", providerID: "missing-index")
+                    Issue.record("Expected syncVaultPolicyIndex to fail for missing-in-index entry")
+                } catch {
+                    #expect(error.localizedDescription.contains("missing in providers.json"))
+                }
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: "missing-index") == true)
+
+                do {
+                    try await coordinator.syncVaultPolicyIndex(pluginID: "codex", providerID: "missing-kc")
+                    Issue.record("Expected syncVaultPolicyIndex to fail for missing-in-keychain entry")
+                } catch {
+                    #expect(error.localizedDescription.contains("missing in Keychain"))
+                }
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: "missing-kc") == true)
+
+                // 2. R05 (rename-only edit): Editing ONLY name on `desync-rename` (blank key, unchanged policy `.unattended`)
+                //    MUST NOT call `onVaultMutated` and MUST keep `Vault · Out of Sync` instead of reverting to fake `Vault · Touch ID`!
+                let originalDraft = AgentProviderDraft(profile: p1, pluginID: "codex")
+                var renamedDraft = originalDraft
+                renamedDraft.name = "OpenRouter Renamed"
+                var vaultMutated = false
+                let renameErr = await AgentProviderSaveWorkflow.commit(
+                    pluginID: "codex",
+                    original: originalDraft,
+                    draft: renamedDraft,
+                    trimmedKey: "",
+                    usesWriteOnlyVault: true,
+                    isExistingVaultManaged: true,
+                    isLoopback: false,
+                    isClaude: false,
+                    desiredAccessPolicy: .unattended,
+                    existingAccessPolicy: .unattended,
+                    expectedVaultRevision: p1Meta.revision.map { .exact($0) } ?? .legacyWithoutRevision,
+                    onVaultMutated: { vaultMutated = true },
+                    secrets: secrets,
+                    vaultHelper: mockVault,
+                    persistSettings: { _ in nil },
+                    rollbackSettings: { _, _ in }
+                )
+                #expect(renameErr == nil)
+                #expect(vaultMutated == false)
+                // Mirror `AgentsSettingsView` `onCommitted(didMutateVault ? id : nil)`
+                if vaultMutated {
+                    coordinator.clearVaultPolicyDesync(pluginID: "codex", providerID: "desync-rename")
+                }
+                await coordinator.refreshVaultPolicySyncStatus(republish: false)
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: "desync-rename") == true)
+                let afterRenameOpt = try #require(
+                    coordinator.enrichedProviderPresentation(id: "codex").options.first(where: { $0.id == "desync-rename" })
+                )
+                #expect(afterRenameOpt.storageBadge == "Vault · Out of Sync")
+
+                // 3. R02 / R06: Stale GUI form rotating Key with `.unattended` after CLI upgraded `desync-rename` to `.touchID`
+                //    MUST fail with reload message, roll back settings, and preserve CLI's `.touchID` credential!
+                let staleRevision = try #require(p1Meta.revision)
+                _ = try await vaultStore.updatePolicyAtomically(
+                    pluginID: "codex",
+                    providerID: "desync-rename",
+                    newPolicy: .touchID,
+                    reason: "cli-upgrade-concurrent",
+                    keychain: keychain,
+                    revisionExpectation: .exact(staleRevision)
+                )
+                var rolledBack = false
+                var staleMutated = false
+                let staleRotateErr = await AgentProviderSaveWorkflow.commit(
+                    pluginID: "codex",
+                    original: originalDraft,
+                    draft: originalDraft,
+                    trimmedKey: "sk-stale-rotated",
+                    usesWriteOnlyVault: true,
+                    isExistingVaultManaged: true,
+                    isLoopback: false,
+                    isClaude: false,
+                    desiredAccessPolicy: .unattended,
+                    existingAccessPolicy: .unattended,
+                    expectedVaultRevision: .exact(staleRevision),
+                    onVaultMutated: { staleMutated = true },
+                    secrets: secrets,
+                    vaultHelper: mockVault,
+                    persistSettings: { _ in nil },
+                    rollbackSettings: { _, _ in rolledBack = true }
+                )
+                #expect(staleRotateErr?.contains("Close and reopen Edit") == true)
+                #expect(rolledBack == true)
+                #expect(staleMutated == false)
+                #expect(try keychain.storedPolicyThrowing("codex", "desync-rename") == .touchID)
+                #expect(try await keychain.load("codex", "desync-rename", "verify").secret == "sk-p1-initial")
+
+                // 4. R08: `migrateLegacyProviderToVault` when `removeSecretIfRevision` returns `false`
+                //    MUST report concurrent modification WITHOUT asserting stale `Vault · Remote` or suggesting `ctrlx vault rm`!
+                let revBefore = coordinator.pluginSettingsRevision
+                do {
+                    try await coordinator.migrateLegacyProviderToVault(
+                        pluginID: "codex",
+                        providerID: "conflict-mig",
+                        baseURL: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        deleteLegacy: false
+                    )
+                    Issue.record("Expected migrateLegacyProviderToVault to throw on settings failure")
+                } catch {
+                    let message = error.localizedDescription
+                    #expect(message.contains("conflict-mig"))
+                    #expect(message.contains("concurrently modified"))
+                    #expect(message.contains("ctrlx vault ls"))
+                    #expect(!message.contains("Vault · Remote"))
+                    #expect(!message.contains("ctrlx vault rm"))
+                }
+                #expect(coordinator.pluginSettingsRevision > revBefore)
+            }
+        }
+
+        @Test("R02, R05, R06 & R08 (Round 3): PartialCommit/missing-index GUI downgrade blocked, CLI-bound provider flagged on inspect failure, and rollback partialCommit distinguishes stale index")
+        func r02R05R06R08Round3HostRegressions() async throws {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-r3-host-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state", isDirectory: true))
+            try FileManager.default.createDirectory(
+                at: root.appendingPathComponent("state/plugins/codex", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let secrets = SecretsService.inMemory()
+            let keychain = VaultKeychainClient.inMemory()
+
+            // Provider `cli-bound` has `storageMode == nil` in settings.json, but IS bound in `providers.json` (CLI `vault set`).
+            let cliBoundProfile = CodexProviderProfile(
+                id: "cli-bound",
+                name: "CLI Bound Provider",
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "gpt-5",
+                environmentKey: "OPENROUTER_API_KEY",
+                storageMode: nil
+            )
+            let partialProfile = CodexProviderProfile(
+                id: "partial-gui",
+                name: "Partial GUI",
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "gpt-5",
+                environmentKey: "OPENROUTER_API_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            try JSONEncoder().encode(CodexSettings(providers: [cliBoundProfile, partialProfile]))
+                .write(to: root.appendingPathComponent("state/plugins/codex/settings.json"))
+
+            _ = try await vaultStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "cli-bound",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-cli-bound",
+                    accessPolicy: .touchID
+                ),
+                reason: "seed-cli-bound",
+                keychain: keychain
+            )
+            let partialSeed = try await vaultStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "partial-gui",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-partial-gui",
+                    accessPolicy: .unattended
+                ),
+                reason: "seed-partial-gui",
+                keychain: keychain
+            )
+            let partialRev = try #require(partialSeed.revision)
+
+            // Seed legacy secret for R08 rollback partialCommit test (missing from settings.json -> markProviderStorageMode fails).
+            let partialRollbackAccount = AgentProviderKeychainAccount.account(pluginID: "codex", providerID: "mig-partial-del")
+            try await secrets.storeSecret("sk-mig-partial", partialRollbackAccount)
+
+            let failInspect = LockIsolated(true)
+            var mockVault = VaultHelperClient.testValue
+            mockVault.inspectPolicies = { pluginID, additional in
+                if failInspect.value {
+                    throw VaultError.processFailure("helper crashed")
+                }
+                return try vaultStore.inspectPolicies(keychain: keychain, pluginID: pluginID, additionalProviders: additional)
+            }
+            mockVault.setSecretWithPolicyChecked = { pluginID, providerID, url, auth, secret, policy, expectedRev, expectedKCRev, expectedCurrentPolicy in
+                try await vaultStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        allowedBaseUrl: url,
+                        authHeader: auth,
+                        secret: secret,
+                        accessPolicy: policy
+                    ),
+                    reason: "gui-save",
+                    keychain: keychain,
+                    expectedRevision: expectedRev,
+                    expectedKeychainRevision: expectedKCRev,
+                    expectedCurrentPolicy: expectedCurrentPolicy
+                )
+            }
+            mockVault.setSecretIfAbsent = { pluginID, providerID, url, auth, secret in
+                try await vaultStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        allowedBaseUrl: url,
+                        authHeader: auth,
+                        secret: secret,
+                        accessPolicy: nil
+                    ),
+                    reason: "migrate",
+                    keychain: keychain,
+                    ifAbsent: true,
+                    defaultNewPolicyWhenUnset: .unattended
+                )
+            }
+            mockVault.removeSecretIfRevision = { pluginID, providerID, expectedRev in
+                // Inject real `removeSecretAtomically` `beforeCommit` rename failure (`VaultError.partialCommit`)!
+                try await vaultStore.removeSecretAtomically(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    reason: "rollback-partial",
+                    keychain: keychain,
+                    expectedRevision: expectedRev,
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+                return true
+            }
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[VaultHelperClient.self] = mockVault
+                $0[SecretsService.self] = secrets
+            } operation: {
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = paths
+
+                // 1. R05: When `inspectPolicies` fails, CLI-bound provider (`storageMode == nil`, indexed in `providers.json`)
+                //    MUST ALSO be marked `Vault · Out of Sync` (never falsely showing `Vault · Touch ID`)!
+                await coordinator.refreshVaultPolicySyncStatus()
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: "cli-bound") == true)
+                let failedInspectOpt = try #require(
+                    coordinator.enrichedProviderPresentation(id: "codex").options.first(where: { $0.id == "cli-bound" })
+                )
+                #expect(failedInspectOpt.storageBadge == "Vault · Out of Sync")
+
+                // Preserved path: once helper recovers, `cli-bound` returns to accurate `Vault · Touch ID`.
+                failInspect.setValue(false)
+                await coordinator.refreshVaultPolicySyncStatus()
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: "cli-bound") == false)
+                let recoveredOpt = try #require(
+                    coordinator.enrichedProviderPresentation(id: "codex").options.first(where: { $0.id == "cli-bound" })
+                )
+                #expect(recoveredOpt.storageBadge == "Vault · Touch ID")
+
+                // 2. R02 / R06: CLI upgrades `partial-gui` to `.touchID` with index `partialCommit` (revision stays `partialRev`).
+                //    Stale GUI rotating key with `(.exact(partialRev), .exact(.unattended))` MUST be rejected!
+                do {
+                    _ = try await vaultStore.updatePolicyAtomically(
+                        pluginID: "codex",
+                        providerID: "partial-gui",
+                        newPolicy: .touchID,
+                        reason: "cli-partial-upgrade",
+                        keychain: keychain,
+                        beforeCommit: { throw VaultError.processFailure("rename failed") }
+                    )
+                } catch VaultError.partialCommit {
+                    // Expected
+                }
+                let partialDraft = AgentProviderDraft(profile: partialProfile, pluginID: "codex")
+                var rolledBack = false
+                let errStalePartial = await AgentProviderSaveWorkflow.commit(
+                    pluginID: "codex",
+                    original: partialDraft,
+                    draft: partialDraft,
+                    trimmedKey: "sk-stale-downgrade",
+                    usesWriteOnlyVault: true,
+                    isExistingVaultManaged: true,
+                    isLoopback: false,
+                    isClaude: false,
+                    desiredAccessPolicy: .unattended,
+                    existingAccessPolicy: .unattended,
+                    expectedVaultRevision: .exact(partialRev),
+                    expectedCurrentPolicy: .exact(.unattended),
+                    secrets: secrets,
+                    vaultHelper: mockVault,
+                    persistSettings: { _ in nil },
+                    rollbackSettings: { _, _ in rolledBack = true }
+                )
+                #expect(errStalePartial?.contains("Close and reopen Edit") == true)
+                #expect(rolledBack == true)
+                #expect(try keychain.storedPolicyThrowing("codex", "partial-gui") == .touchID)
+                #expect(try await keychain.load("codex", "partial-gui", "verify").secret == "sk-partial-gui")
+
+                // 3. R08: `migrateLegacyProviderToVault` rollback hitting `removeSecretAtomically` `partialCommit`
+                //    MUST report that Keychain secret was already removed (stale index only) WITHOUT claiming
+                //    `Vault · Remote` remains or telling the user to run `ctrlx vault rm`!
+                let revBefore = coordinator.pluginSettingsRevision
+                do {
+                    try await coordinator.migrateLegacyProviderToVault(
+                        pluginID: "codex",
+                        providerID: "mig-partial-del",
+                        baseURL: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        deleteLegacy: false
+                    )
+                    Issue.record("Expected migrateLegacyProviderToVault to throw on settings failure")
+                } catch {
+                    let message = error.localizedDescription
+                    #expect(message.contains("mig-partial-del"))
+                    #expect(message.contains("removed the CtrlXVault Keychain credential"))
+                    #expect(message.contains("providers.json"))
+                    #expect(message.contains("ctrlx vault ls"))
+                    #expect(!message.contains("Vault · Remote"))
+                    #expect(!message.contains("ctrlx vault rm"))
+                }
+                #expect(try keychain.storedPolicyThrowing("codex", "mig-partial-del") == nil)
+                #expect(coordinator.pluginSettingsRevision > revBefore)
+            }
+        }
+
+        @Test("R02, R05 & R06 (Round 5): Host flags same-policy revision drift for Sync Index recovery, allows reopened Edit recovery, and enforces Keychain revision on missing-index edits")
+        func r02R05R06Round5HostSamePolicyRevisionDesyncAndMissingIndexRecovery() async throws {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-r5-host-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state", isDirectory: true))
+            try FileManager.default.createDirectory(
+                at: root.appendingPathComponent("state/plugins/codex", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let secrets = SecretsService.inMemory()
+            let keychain = VaultKeychainClient.inMemory()
+
+            let pDrift = CodexProviderProfile(
+                id: "rev-desync",
+                name: "Revision Drift",
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "gpt-5",
+                environmentKey: "OPENROUTER_API_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            let pMissing = CodexProviderProfile(
+                id: "missing-rev",
+                name: "Missing Index Rev",
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "gpt-5",
+                environmentKey: "OPENROUTER_API_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            try JSONEncoder().encode(CodexSettings(providers: [pDrift, pMissing]))
+                .write(to: root.appendingPathComponent("state/plugins/codex/settings.json"))
+
+            // 1. Same-policy `rev-A -> rev-B` partialCommit on `rev-desync`.
+            _ = try await vaultStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "rev-desync",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-A",
+                    accessPolicy: .touchID
+                ),
+                reason: "seed-A",
+                keychain: keychain,
+                revision: "rev-A"
+            )
+            do {
+                _ = try await vaultStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "rev-desync",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-B",
+                        accessPolicy: .touchID
+                    ),
+                    reason: "swap-B",
+                    keychain: keychain,
+                    revision: "rev-B",
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+
+            // 2. Missing index with Keychain `rev-M1` -> CLI swaps to `rev-M2` (same `.touchID`) with `partialCommit`.
+            try await keychain.store(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "missing-rev",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-M2",
+                    accessPolicy: .touchID,
+                    revision: "rev-M2"
+                ),
+                "seed-M2"
+            )
+
+            var mockVault = VaultHelperClient.testValue
+            mockVault.inspectPolicies = { pluginID, additional in
+                try vaultStore.inspectPolicies(keychain: keychain, pluginID: pluginID, additionalProviders: additional)
+            }
+            mockVault.syncPolicies = { pluginID, providerID, additional in
+                try vaultStore.syncPoliciesFromKeychain(
+                    keychain: keychain,
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    additionalProviders: additional
+                )
+            }
+            mockVault.setSecretWithPolicyChecked = { pluginID, providerID, url, auth, secret, policy, expectedRev, expectedKCRev, expectedCurrentPolicy in
+                try await vaultStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        allowedBaseUrl: url,
+                        authHeader: auth,
+                        secret: secret,
+                        accessPolicy: policy
+                    ),
+                    reason: "gui-save",
+                    keychain: keychain,
+                    expectedRevision: expectedRev,
+                    expectedKeychainRevision: expectedKCRev,
+                    expectedCurrentPolicy: expectedCurrentPolicy
+                )
+            }
+            mockVault.setPolicyChecked = { pluginID, providerID, policy, expectedRev, expectedKCRev, expectedCurrentPolicy, expectedURL, expectedAuth in
+                try await vaultStore.updatePolicyAtomically(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    newPolicy: policy,
+                    reason: "gui-switch",
+                    keychain: keychain,
+                    revisionExpectation: expectedRev,
+                    expectedKeychainRevision: expectedKCRev,
+                    expectedCurrentPolicy: expectedCurrentPolicy,
+                    expectedBaseURL: expectedURL,
+                    expectedAuthHeader: expectedAuth
+                )
+            }
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[VaultHelperClient.self] = mockVault
+                $0[SecretsService.self] = secrets
+            } operation: {
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = paths
+
+                // R05: Host detects same-policy revision drift and keeps `Vault · Out of Sync` (Sync Index visible)!
+                await coordinator.refreshVaultPolicySyncStatus()
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: "rev-desync") == true)
+                let driftOpt = try #require(
+                    coordinator.enrichedProviderPresentation(id: "codex").options.first(where: { $0.id == "rev-desync" })
+                )
+                #expect(driftOpt.storageBadge == "Vault · Out of Sync")
+
+                // Sync Index heals `providers.json` to `rev-B` and restores `Vault · Touch ID`!
+                try await coordinator.syncVaultPolicyIndex(pluginID: "codex", providerID: "rev-desync")
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: "rev-desync") == false)
+                #expect(vaultStore.metadata(pluginID: "codex", providerID: "rev-desync")?.revision == "rev-B")
+                let healedOpt = try #require(
+                    coordinator.enrichedProviderPresentation(id: "codex").options.first(where: { $0.id == "rev-desync" })
+                )
+                #expect(healedOpt.storageBadge == "Vault · Touch ID")
+
+                // Re-introduce `rev-B -> rev-C` drift and verify reopened Edit carrying `(index: rev-B, kc: rev-C)` recovers directly!
+                do {
+                    _ = try await vaultStore.storeSecretAtomically(
+                        record: VaultProviderSecretRecord(
+                            pluginID: "codex",
+                            providerID: "rev-desync",
+                            allowedBaseUrl: "https://openrouter.ai/api/v1",
+                            authHeader: .authorizationBearer,
+                            secret: "sk-C",
+                            accessPolicy: .touchID
+                        ),
+                        reason: "swap-C",
+                        keychain: keychain,
+                        revision: "rev-C",
+                        beforeCommit: { throw VaultError.processFailure("rename failed") }
+                    )
+                } catch VaultError.partialCommit {
+                    // Expected
+                }
+                let driftDraft = AgentProviderDraft(profile: pDrift, pluginID: "codex")
+                let directRecoverErr = await AgentProviderSaveWorkflow.commit(
+                    pluginID: "codex",
+                    original: driftDraft,
+                    draft: driftDraft,
+                    trimmedKey: "",
+                    usesWriteOnlyVault: true,
+                    isExistingVaultManaged: true,
+                    isLoopback: false,
+                    isClaude: false,
+                    desiredAccessPolicy: .unattended,
+                    existingAccessPolicy: .touchID,
+                    expectedVaultRevision: .exact("rev-B"),
+                    expectedKeychainRevision: .exact("rev-C"),
+                    expectedCurrentPolicy: .exact(.touchID),
+                    secrets: secrets,
+                    vaultHelper: mockVault,
+                    persistSettings: { _ in nil },
+                    rollbackSettings: { _, _ in }
+                )
+                #expect(directRecoverErr == nil)
+                #expect(try keychain.storedPolicyThrowing("codex", "rev-desync") == .unattended)
+
+                // R02 / R06: Missing-index Edit opened on `rev-M1` is blocked after CLI swapped to `rev-M2`!
+                let missingDraft = AgentProviderDraft(profile: pMissing, pluginID: "codex")
+                let errMissingSwitch = await AgentProviderSaveWorkflow.commit(
+                    pluginID: "codex",
+                    original: missingDraft,
+                    draft: missingDraft,
+                    trimmedKey: "",
+                    usesWriteOnlyVault: true,
+                    isExistingVaultManaged: true,
+                    isLoopback: false,
+                    isClaude: false,
+                    desiredAccessPolicy: .unattended,
+                    existingAccessPolicy: .touchID,
+                    expectedVaultRevision: .absent,
+                    expectedKeychainRevision: .exact("rev-M1"),
+                    expectedCurrentPolicy: .exact(.touchID),
+                    secrets: secrets,
+                    vaultHelper: mockVault,
+                    persistSettings: { _ in nil },
+                    rollbackSettings: { _, _ in }
+                )
+                #expect(errMissingSwitch?.contains("Close and reopen Edit") == true)
+                let errMissingRotate = await AgentProviderSaveWorkflow.commit(
+                    pluginID: "codex",
+                    original: missingDraft,
+                    draft: missingDraft,
+                    trimmedKey: "sk-stale-missing",
+                    usesWriteOnlyVault: true,
+                    isExistingVaultManaged: true,
+                    isLoopback: false,
+                    isClaude: false,
+                    desiredAccessPolicy: .unattended,
+                    existingAccessPolicy: .touchID,
+                    expectedVaultRevision: .absent,
+                    expectedKeychainRevision: .exact("rev-M1"),
+                    expectedCurrentPolicy: .exact(.touchID),
+                    secrets: secrets,
+                    vaultHelper: mockVault,
+                    persistSettings: { _ in nil },
+                    rollbackSettings: { _, _ in }
+                )
+                #expect(errMissingRotate?.contains("Close and reopen Edit") == true)
+                #expect(try keychain.storedPolicyThrowing("codex", "missing-rev") == .touchID)
+                #expect(try await keychain.load("codex", "missing-rev", "verify").secret == "sk-M2")
+            }
+        }
+
+        @Test("R05 (Round 6): Host keeps Vault Out of Sync and rejects Sync Index after URL re-bind partialCommit, then heals on re-entered key")
+        func r05Round6HostBindingMismatchKeepsOutOfSyncAndRejectsSyncIndex() async throws {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-host-r6-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state", isDirectory: true))
+            try FileManager.default.createDirectory(
+                at: root.appendingPathComponent("state/plugins/codex", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let keychain = VaultKeychainClient.inMemory()
+            let secrets = SecretsService.inMemory()
+
+            let originalProfile = CodexProviderProfile(
+                id: "rebind-gw",
+                name: "Rebind GW",
+                baseURL: "https://url-a.example/v1",
+                model: "gpt-5",
+                models: ["gpt-5"],
+                environmentKey: "REBIND_GW_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            try JSONEncoder().encode(CodexSettings(providers: [originalProfile]))
+                .write(to: root.appendingPathComponent("state/plugins/codex/settings.json"))
+
+            // Seed `(URL A, rev-A, .unattended)`, then trigger URL A -> URL B `partialCommit`!
+            _ = try await vaultStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "rebind-gw",
+                    allowedBaseUrl: "https://url-a.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-A",
+                    accessPolicy: .unattended
+                ),
+                reason: "seed-A",
+                keychain: keychain,
+                revision: "rev-A"
+            )
+            do {
+                _ = try await vaultStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "rebind-gw",
+                        allowedBaseUrl: "https://url-b.example/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-B",
+                        accessPolicy: .unattended
+                    ),
+                    reason: "rebind-B-partial",
+                    keychain: keychain,
+                    revision: "rev-B",
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+
+            var mockVault = VaultHelperClient.testValue
+            mockVault.status = { .available(accessGroup: "TEST.vault", teamID: "TEST") }
+            mockVault.inspectPolicies = { pluginID, additional in
+                try vaultStore.inspectPolicies(keychain: keychain, pluginID: pluginID, additionalProviders: additional)
+            }
+            mockVault.syncPolicies = { pluginID, providerID, additional in
+                try vaultStore.syncPoliciesFromKeychain(
+                    keychain: keychain,
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    additionalProviders: additional
+                )
+            }
+            mockVault.setSecretWithPolicyChecked = { pluginID, providerID, url, auth, secret, policy, expectedRev, expectedKCRev, expectedCurrentPolicy in
+                try await vaultStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        allowedBaseUrl: url,
+                        authHeader: auth,
+                        secret: secret,
+                        accessPolicy: policy ?? .defaultForNewProvider
+                    ),
+                    reason: "rebind-heal",
+                    keychain: keychain,
+                    expectedRevision: expectedRev,
+                    expectedKeychainRevision: expectedKCRev,
+                    expectedCurrentPolicy: expectedCurrentPolicy
+                )
+            }
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[VaultHelperClient.self] = mockVault
+                $0[SecretsService.self] = secrets
+            } operation: {
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = paths
+
+                await coordinator.refreshVaultPolicySyncStatus()
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: "rebind-gw") == true)
+                let beforeSyncOpt = try #require(
+                    coordinator.enrichedProviderPresentation(id: "codex").options.first(where: { $0.id == "rebind-gw" })
+                )
+                #expect(beforeSyncOpt.storageBadge == "Vault · Out of Sync")
+
+                // Clicking Sync Index MUST fail, preserve `Vault · Out of Sync`, and NOT overwrite `rev-A`!
+                var syncErrorMessage: String?
+                do {
+                    try await coordinator.syncVaultPolicyIndex(pluginID: "codex", providerID: "rebind-gw")
+                    Issue.record("Expected syncVaultPolicyIndex to reject URL binding mismatch")
+                } catch {
+                    syncErrorMessage = error.localizedDescription
+                }
+                #expect(syncErrorMessage?.contains("different Base URL or auth header") == true)
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: "rebind-gw") == true)
+                #expect(vaultStore.metadata(pluginID: "codex", providerID: "rebind-gw")?.revision == "rev-A")
+                let afterFailedSyncOpt = try #require(
+                    coordinator.enrichedProviderPresentation(id: "codex").options.first(where: { $0.id == "rebind-gw" })
+                )
+                #expect(afterFailedSyncOpt.storageBadge == "Vault · Out of Sync")
+
+                // Re-entering key from reopened Edit (`index: rev-A, kc: rev-B`) re-binds cleanly & clears Out of Sync!
+                let draft = AgentProviderDraft(profile: originalProfile, pluginID: "codex")
+                let healErr = await AgentProviderSaveWorkflow.commit(
+                    pluginID: "codex",
+                    original: draft,
+                    draft: draft,
+                    trimmedKey: "sk-rebound-clean",
+                    usesWriteOnlyVault: true,
+                    isExistingVaultManaged: true,
+                    isLoopback: false,
+                    isClaude: false,
+                    desiredAccessPolicy: .unattended,
+                    existingAccessPolicy: .unattended,
+                    expectedVaultRevision: .exact("rev-A"),
+                    expectedKeychainRevision: .exact("rev-B"),
+                    expectedCurrentPolicy: .exact(.unattended),
+                    secrets: secrets,
+                    vaultHelper: mockVault,
+                    persistSettings: { _ in nil },
+                    rollbackSettings: { _, _ in }
+                )
+                #expect(healErr == nil)
+                await coordinator.refreshVaultPolicySyncStatus()
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: "rebind-gw") == false)
+                let healedOpt = try #require(
+                    coordinator.enrichedProviderPresentation(id: "codex").options.first(where: { $0.id == "rebind-gw" })
+                )
+                #expect(healedOpt.storageBadge == "Vault · Remote")
+            }
+        }
+
+        @Test("R04, R05, R06 & R08 (Round 8): Host recovers pending dual-write via GUI editor expectation and distinguishes rollback companion metadata cleanup failure")
+        func r04R05R06R08Round8HostPendingGUIRecoveryAndRollbackMetadataCleanupMessage() async throws {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-host-r8-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state", isDirectory: true))
+            try FileManager.default.createDirectory(
+                at: root.appendingPathComponent("state/plugins/codex", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let secrets = SecretsService.inMemory()
+
+            let pendingProfile = CodexProviderProfile(
+                id: "pending-gw",
+                name: "Pending GW",
+                baseURL: "https://url-a.example/v1",
+                model: "gpt-5",
+                models: ["gpt-5"],
+                environmentKey: "PENDING_GW_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            let migrateProfile = CodexProviderProfile(
+                id: "mig-meta-err",
+                name: "Mig Meta Err",
+                baseURL: "https://mig.example/v1",
+                model: "gpt-5",
+                models: ["gpt-5"],
+                environmentKey: "MIG_META_KEY",
+                storageMode: VaultProviderStorageMode.legacyLoginKeychain.rawValue
+            )
+            try JSONEncoder().encode(CodexSettings(providers: [pendingProfile, migrateProfile]))
+                .write(to: root.appendingPathComponent("state/plugins/codex/settings.json"))
+            try await secrets.storeSecret(
+                "sk-legacy-mig",
+                AgentProviderKeychainAccount.account(pluginID: "codex", providerID: "mig-meta-err")
+            )
+
+            // Simulate pending dual-write: index holds `rev-A`, Keychain reports `.pending(target: "rev-B", prior: "rev-A")`
+            // while encrypted secret holds `rev-B`.
+            try vaultStore.upsert(.init(
+                pluginID: "codex",
+                providerID: "pending-gw",
+                allowedBaseUrl: "https://url-a.example/v1",
+                authHeader: .authorizationBearer,
+                revision: "rev-A",
+                accessPolicy: .touchID
+            ))
+            let baseKeychain = VaultKeychainClient.inMemory()
+            try await baseKeychain.store(
+                VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "pending-gw",
+                    allowedBaseUrl: "https://url-a.example/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-B",
+                    accessPolicy: .touchID,
+                    revision: "rev-B"
+                ),
+                "seed-B"
+            )
+            let isPending = LockIsolated(true)
+            var pendingKeychain = baseKeychain
+            pendingKeychain.storedRevisionStateThrowing = { pluginID, providerID in
+                if pluginID == "codex", providerID == "pending-gw", isPending.value {
+                    return .pending(targetRevision: "rev-B", priorRevision: "rev-A")
+                }
+                return try baseKeychain.storedRevisionStateThrowing(pluginID, providerID)
+            }
+            pendingKeychain.storedBindingStateThrowing = { pluginID, providerID in
+                if pluginID == "codex", providerID == "pending-gw", isPending.value {
+                    return .unreadable
+                }
+                return try baseKeychain.storedBindingStateThrowing(pluginID, providerID)
+            }
+            pendingKeychain.storeChecked = { record, expectedRev, reason in
+                try await baseKeychain.storeChecked(record, expectedRev, reason)
+                if record.pluginID == "codex", record.providerID == "pending-gw" {
+                    isPending.setValue(false)
+                }
+            }
+            let kcSnapshot = pendingKeychain
+
+            var mockVault = VaultHelperClient.testValue
+            mockVault.status = { .available(accessGroup: "TEST.vault", teamID: "TEST") }
+            mockVault.inspectPolicies = { pluginID, additional in
+                try vaultStore.inspectPolicies(keychain: kcSnapshot, pluginID: pluginID, additionalProviders: additional)
+            }
+            mockVault.setSecretWithPolicyChecked = { pluginID, providerID, url, auth, secret, policy, expectedRev, expectedKCRev, expectedCurrentPolicy in
+                try await vaultStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        allowedBaseUrl: url,
+                        authHeader: auth,
+                        secret: secret,
+                        accessPolicy: policy ?? .defaultForNewProvider
+                    ),
+                    reason: "host-gui-recover",
+                    keychain: kcSnapshot,
+                    expectedRevision: expectedRev,
+                    expectedKeychainRevision: expectedKCRev,
+                    expectedCurrentPolicy: expectedCurrentPolicy
+                )
+            }
+            mockVault.setSecretIfAbsent = { pluginID, providerID, url, auth, _ in
+                VaultProviderMetadata(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    allowedBaseUrl: url,
+                    authHeader: auth,
+                    revision: "rev-mig-1",
+                    accessPolicy: .defaultForNewProvider
+                )
+            }
+            mockVault.removeSecretIfRevision = { pluginID, providerID, _ in
+                throw VaultHelperClient.parseHelperError(
+                    stderr: Data("[vault_partial_commit] Deleted Keychain secret for \(pluginID)/\(providerID), but cleaning up its companion metadata failed (OSStatus -36). Retry delete to complete cleanup.\n".utf8),
+                    stdout: Data(),
+                    exitCode: 1
+                )
+            }
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[VaultHelperClient.self] = mockVault
+                $0[SecretsService.self] = secrets
+            } operation: {
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = paths
+
+                // 1. R05 / R06 P2: Host surfaces `Vault · Out of Sync` for pending dual-write,
+                //    and reopening Edit using `editorKeychainRevisionExpectation` heals cleanly!
+                await coordinator.refreshVaultPolicySyncStatus()
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: "pending-gw") == true)
+                let inspected = try await mockVault.inspectPolicies("codex", [("codex", "pending-gw")])
+                let match = try #require(inspected.first(where: { $0.providerID == "pending-gw" }))
+                #expect(match.keychainPendingRevision == "rev-B")
+                let editorKCExp = match.editorKeychainRevisionExpectation(
+                    indexMetadata: vaultStore.metadata(pluginID: "codex", providerID: "pending-gw")
+                )
+                #expect(editorKCExp == .exact("rev-B"))
+
+                let draft = AgentProviderDraft(profile: pendingProfile, pluginID: "codex")
+                let recoverErr = await AgentProviderSaveWorkflow.commit(
+                    pluginID: "codex",
+                    original: draft,
+                    draft: draft,
+                    trimmedKey: "sk-recovered-gui",
+                    usesWriteOnlyVault: true,
+                    isExistingVaultManaged: true,
+                    isLoopback: false,
+                    isClaude: false,
+                    desiredAccessPolicy: .touchID,
+                    existingAccessPolicy: .touchID,
+                    expectedVaultRevision: .exact("rev-A"),
+                    expectedKeychainRevision: editorKCExp,
+                    expectedCurrentPolicy: .exact(.touchID),
+                    secrets: secrets,
+                    vaultHelper: mockVault,
+                    persistSettings: { _ in nil },
+                    rollbackSettings: { _, _ in }
+                )
+                #expect(recoverErr == nil)
+                await coordinator.refreshVaultPolicySyncStatus()
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "codex", providerID: "pending-gw") == false)
+                let healedOpt = try #require(
+                    coordinator.enrichedProviderPresentation(id: "codex").options.first(where: { $0.id == "pending-gw" })
+                )
+                #expect(healedOpt.storageBadge == "Vault · Touch ID")
+
+                // 2. R04 / R08 P3: Host `migrateLegacyProviderToVault` distinguishes companion metadata cleanup
+                //    failure from `providers.json` commit failure and directs user to idempotent `ctrlx vault rm`!
+                //    Make settings directory unwritable so `markProviderStorageMode` fails and triggers rollback.
+                let settingsDir = root.appendingPathComponent("state/plugins/codex")
+                try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: settingsDir.path)
+                defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: settingsDir.path) }
+                var migErrMsg: String?
+                do {
+                    try await coordinator.migrateLegacyProviderToVault(
+                        pluginID: "codex",
+                        providerID: "mig-meta-err",
+                        baseURL: "https://mig.example/v1",
+                        authHeader: .authorizationBearer,
+                        deleteLegacy: false
+                    )
+                    Issue.record("Expected migrateLegacyProviderToVault to fail and report rollback companion metadata cleanup failure")
+                } catch {
+                    migErrMsg = error.localizedDescription
+                }
+                #expect(migErrMsg?.contains("cleaning up its companion metadata failed") == true)
+                #expect(migErrMsg?.contains("ctrlx vault rm --plugin codex --provider mig-meta-err --if-revision rev-mig-1") == true)
+                #expect(migErrMsg?.contains("updating providers.json failed") == false)
+            }
+        }
+
+        @Test("R05, R06 & R09 (Round 10): Standalone Antigravity Gemini recovers pending(B,A) via Settings switch snapshot and rejects concurrent CLI replacement")
+        func r05R06R09Round10StandaloneGeminiPendingRecoveryAndConcurrentRejection() async throws {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-r10-gemini-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state", isDirectory: true))
+            try FileManager.default.createDirectory(
+                at: root.appendingPathComponent("state/plugins/antigravity", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+            // Standalone Gemini: NO providers[] entry in antigravity settings.json.
+            try JSONEncoder().encode(AntigravitySettings())
+                .write(to: root.appendingPathComponent("state/plugins/antigravity/settings.json"))
+
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+            let baseKeychain = VaultKeychainClient.inMemory()
+            let secrets = SecretsService.inMemory()
+
+            // Seed standalone `antigravity/gemini` at `rev-A` (.touchID), then simulate same-policy
+            // rotation A -> B where Phase 3 finalize failed (secret is `rev-B`, companion meta is `pending(B, A)`, index is `rev-A`).
+            _ = try await vaultStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "antigravity",
+                    providerID: "gemini",
+                    allowedBaseUrl: AntigravitySettings.officialGeminiBaseURL,
+                    authHeader: .xGoogAPIKey,
+                    secret: "AIza-A",
+                    accessPolicy: .touchID
+                ),
+                reason: "seed-A",
+                keychain: baseKeychain,
+                revision: "rev-A"
+            )
+            try await baseKeychain.store(
+                VaultProviderSecretRecord(
+                    pluginID: "antigravity",
+                    providerID: "gemini",
+                    allowedBaseUrl: AntigravitySettings.officialGeminiBaseURL,
+                    authHeader: .xGoogAPIKey,
+                    secret: "AIza-B",
+                    accessPolicy: .touchID,
+                    revision: "rev-B"
+                ),
+                "phase2-B"
+            )
+            let pendingState = LockIsolated<(target: String, prior: String)?>(("rev-B", "rev-A"))
+            var pendingKeychain = baseKeychain
+            pendingKeychain.storedRevisionStateThrowing = { pluginID, providerID in
+                if pluginID == "antigravity", providerID == "gemini", let p = pendingState.value {
+                    return .pending(targetRevision: p.target, priorRevision: p.prior)
+                }
+                return try baseKeychain.storedRevisionStateThrowing(pluginID, providerID)
+            }
+            pendingKeychain.storedBindingStateThrowing = { pluginID, providerID in
+                if pluginID == "antigravity", providerID == "gemini", pendingState.value != nil {
+                    return .unreadable
+                }
+                return try baseKeychain.storedBindingStateThrowing(pluginID, providerID)
+            }
+            pendingKeychain.updatePolicyChecked = { pluginID, providerID, newPolicy, expectedURL, expectedAuth, expectedRev, newRev, reason in
+                let binding = try await baseKeychain.updatePolicyChecked(
+                    pluginID,
+                    providerID,
+                    newPolicy,
+                    expectedURL,
+                    expectedAuth,
+                    expectedRev,
+                    newRev,
+                    reason
+                )
+                if pluginID == "antigravity", providerID == "gemini" {
+                    pendingState.setValue(nil)
+                }
+                return binding
+            }
+            let kcSnapshot = pendingKeychain
+
+            var mockVault = VaultHelperClient.testValue
+            mockVault.status = { .available(accessGroup: "TEST.vault", teamID: "TEST") }
+            mockVault.inspectPolicies = { pluginID, additional in
+                try vaultStore.inspectPolicies(keychain: kcSnapshot, pluginID: pluginID, additionalProviders: additional)
+            }
+            mockVault.syncPolicies = { pluginID, providerID, additional in
+                try vaultStore.syncPoliciesFromKeychain(
+                    keychain: kcSnapshot,
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    additionalProviders: additional
+                )
+            }
+            mockVault.setPolicyChecked = { pluginID, providerID, policy, expectedRev, expectedKCRev, expectedCurrentPolicy, expectedURL, expectedAuth in
+                try await vaultStore.updatePolicyAtomically(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    newPolicy: policy,
+                    reason: "standalone-gemini-switch",
+                    keychain: kcSnapshot,
+                    revisionExpectation: expectedRev,
+                    expectedKeychainRevision: expectedKCRev,
+                    expectedCurrentPolicy: expectedCurrentPolicy,
+                    expectedBaseURL: expectedURL,
+                    expectedAuthHeader: expectedAuth
+                )
+            }
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[VaultHelperClient.self] = mockVault
+                $0[SecretsService.self] = secrets
+            } operation: {
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = paths
+
+                // 1. Settings loads and refreshes Vault sync status: standalone Gemini shows `Out of Sync`,
+                //    `Sync Index` refuses pending state, and `standaloneVaultSwitchExpectations` computes `.exact("rev-B")`!
+                await coordinator.refreshVaultPolicySyncStatus()
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "antigravity", providerID: "gemini") == true)
+                await #expect(throws: AgentProviderError.self) {
+                    try await coordinator.syncVaultPolicyIndex(pluginID: "antigravity", providerID: "gemini")
+                }
+
+                let metaA = try #require(coordinator.vaultProviderMetadata(pluginID: "antigravity", providerID: "gemini"))
+                // Reproducer contrast: passing only index revision `rev-A` (prior bug) fails on `pending(B, A)`!
+                await #expect(throws: VaultError.self) {
+                    _ = try await coordinator.switchVaultProviderPolicy(
+                        pluginID: "antigravity",
+                        providerID: "gemini",
+                        targetPolicy: .unattended,
+                        expectedRevision: .exact("rev-A"),
+                        expectedCurrentPolicy: .exact(.touchID),
+                        expectedBaseURL: metaA.allowedBaseUrl,
+                        expectedAuthHeader: metaA.authHeader
+                    )
+                }
+                let plan1 = coordinator.standaloneVaultSwitchExpectations(for: metaA)
+                #expect(plan1.targetPolicy == .unattended)
+                #expect(plan1.expectedRevision == .exact("rev-A"))
+                #expect(plan1.expectedKeychainRevision == .exact("rev-B"))
+                #expect(plan1.expectedCurrentPolicy == .exact(.touchID))
+
+                // Clicking Switch in Settings uses `plan1` -> heals pending(B, A), switches to Remote, and clears Out of Sync!
+                let healed = try await coordinator.switchVaultProviderPolicy(
+                    pluginID: "antigravity",
+                    providerID: "gemini",
+                    targetPolicy: plan1.targetPolicy,
+                    expectedRevision: plan1.expectedRevision,
+                    expectedKeychainRevision: plan1.expectedKeychainRevision,
+                    expectedCurrentPolicy: plan1.expectedCurrentPolicy,
+                    expectedBaseURL: metaA.allowedBaseUrl,
+                    expectedAuthHeader: metaA.authHeader
+                )
+                #expect(healed.effectiveAccessPolicy == .unattended)
+                #expect(coordinator.isVaultPolicyOutOfSync(pluginID: "antigravity", providerID: "gemini") == false)
+                let healedOpt = try #require(
+                    coordinator.enrichedProviderPresentation(id: "antigravity").options.first(where: { $0.id == "gemini" })
+                )
+                #expect(healedOpt.storageBadge == "Vault · Remote")
+                #expect(try await baseKeychain.load("antigravity", "gemini", "verify").secret == "AIza-B")
+
+                // 2. Concurrent CLI replacement after Settings loaded MUST still be rejected by CAS!
+                //    Re-enter a pending state (`rev-C` in Keychain, `pending(rev-C, healed.revision)`),
+                //    load Settings snapshot (`plan2` expects `rev-C`), then CLI replaces with `rev-CLI`
+                //    (keeping index unchanged via `beforeCommit` fail) -> clicking Switch with stale `plan2` MUST fail!
+                let healedRev = try #require(healed.revision)
+                try await baseKeychain.store(
+                    VaultProviderSecretRecord(
+                        pluginID: "antigravity",
+                        providerID: "gemini",
+                        allowedBaseUrl: AntigravitySettings.officialGeminiBaseURL,
+                        authHeader: .xGoogAPIKey,
+                        secret: "AIza-C",
+                        accessPolicy: .unattended,
+                        revision: "rev-C"
+                    ),
+                    "phase2-C"
+                )
+                pendingState.setValue(("rev-C", healedRev))
+                await coordinator.refreshVaultPolicySyncStatus()
+                let metaHealed = try #require(coordinator.vaultProviderMetadata(pluginID: "antigravity", providerID: "gemini"))
+                let plan2 = coordinator.standaloneVaultSwitchExpectations(for: metaHealed)
+                #expect(plan2.targetPolicy == .touchID)
+                #expect(plan2.expectedKeychainRevision == .exact("rev-C"))
+
+                // Concurrent CLI writes `AIza-CLI` (`rev-CLI`, clears pending), index commit fails so index stays `healedRev`.
+                try await baseKeychain.store(
+                    VaultProviderSecretRecord(
+                        pluginID: "antigravity",
+                        providerID: "gemini",
+                        allowedBaseUrl: AntigravitySettings.officialGeminiBaseURL,
+                        authHeader: .xGoogAPIKey,
+                        secret: "AIza-CLI-wins",
+                        accessPolicy: .unattended,
+                        revision: "rev-CLI"
+                    ),
+                    "cli-concurrent-replace"
+                )
+                pendingState.setValue(nil)
+
+                do {
+                    _ = try await coordinator.switchVaultProviderPolicy(
+                        pluginID: "antigravity",
+                        providerID: "gemini",
+                        targetPolicy: plan2.targetPolicy,
+                        expectedRevision: plan2.expectedRevision,
+                        expectedKeychainRevision: plan2.expectedKeychainRevision,
+                        expectedCurrentPolicy: plan2.expectedCurrentPolicy,
+                        expectedBaseURL: metaHealed.allowedBaseUrl,
+                        expectedAuthHeader: metaHealed.authHeader
+                    )
+                    Issue.record("Expected stale standalone Gemini switch snapshot to fail after concurrent CLI replacement")
+                } catch VaultError.revisionMismatch {
+                    // Expected
+                }
+                #expect(try await baseKeychain.load("antigravity", "gemini", "verify").secret == "AIza-CLI-wins")
+                #expect(try baseKeychain.storedPolicyThrowing("antigravity", "gemini") == .unattended)
+            }
+        }
+
         @Test("R01 & R02: removeLegacyAntigravityGeminiKey preserves key on save failure, rolls back on Keychain failure, and serializes with concurrent default switch")
         func removeLegacyAntigravityGeminiKeyFailureRollbackAndConcurrentSwitch() async throws {
             let root = FileManager.default.temporaryDirectory

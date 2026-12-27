@@ -138,6 +138,15 @@
         public let dashboardStore = DashboardStore()
         @ObservationIgnored var vaultDirectoryWatcher: VaultDirectoryWatcher?
         @ObservationIgnored var hasLegacyAntigravityGeminiKey = false
+        /// Tracks Vault entries (`"<pluginID>.<providerID>"`) whose on-disk
+        /// `providers.json` policy disagrees with Keychain's authoritative slot
+        /// (`R05`). Non-nil presence prevents displaying stale `Vault · Touch ID`.
+        @ObservationIgnored var vaultPolicyMismatches: [String: VaultAccessPolicy?] = [:]
+        /// Snapshot of the latest non-prompting `inspectPolicies` entries keyed
+        /// by `"<pluginID>.<providerID>"` (`R05` / `R06` / `R09`). Captured at
+        /// Settings load/refresh time so standalone Gemini policy switches
+        /// preserve CAS while recovering `pending` dual-writes cleanly.
+        @ObservationIgnored var vaultPolicySyncEntries: [String: VaultPolicySyncEntry] = [:]
         @ObservationIgnored let dashboardRefreshCoalescer = DashboardRefreshCoalescer()
         @ObservationIgnored let managedAccountLoginGate = ManagedAccountLoginCleanupGate()
 
