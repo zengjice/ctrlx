@@ -38,6 +38,8 @@ import SwiftUI
             editor.isAutomaticQuoteSubstitutionEnabled = false
             editor.isAutomaticDashSubstitutionEnabled = false
             editor.textStorage?.setAttributedString(RoomNoteRichText.attributed(content))
+            editor.refreshAttachmentState(hasAttachments: !content.images.isEmpty)
+            context.coordinator.lastSyncedContent = content
             editor.typingAttributes = RoomNoteRichText.textAttributes
             editor.selectOnFocus = selectAll
             editor.supportsImages = supportsImages
@@ -52,9 +54,15 @@ import SwiftUI
         func updateNSView(_ view: NSScrollView, context: Context) {
             context.coordinator.parent = self
             guard let editor = view.documentView as? AgentNoteNativeTextView else { return }
-            editor.isEditable = isEnabled
-            if (try? RoomNoteRichText.content(editor.attributedString())) != content, !editor.hasMarkedText() {
-                editor.textStorage?.setAttributedString(RoomNoteRichText.attributed(content, width: editor.imageWidth))
+            if editor.isEditable != isEnabled {
+                editor.isEditable = isEnabled
+            }
+            if context.coordinator.lastSyncedContent != content, !editor.hasMarkedText() {
+                if (try? RoomNoteRichText.content(editor.attributedString())) != content {
+                    editor.textStorage?.setAttributedString(RoomNoteRichText.attributed(content, width: editor.imageWidth))
+                    editor.refreshAttachmentState(hasAttachments: !content.images.isEmpty)
+                }
+                context.coordinator.lastSyncedContent = content
             }
             editor.supportsImages = supportsImages
             editor.onError = onError
@@ -69,15 +77,23 @@ import SwiftUI
         @MainActor
         final class Coordinator: NSObject, NSTextViewDelegate {
             var parent: AgentNoteTextEditor
+            var lastSyncedContent: RoomNoteContent
             init(_ parent: AgentNoteTextEditor) {
                 self.parent = parent
+                self.lastSyncedContent = parent.content
             }
 
             func textDidChange(_ notification: Notification) {
                 guard let editor = notification.object as? AgentNoteNativeTextView else { return }
-                do { parent.content = try RoomNoteRichText.content(editor.attributedString()) }
-                catch {
+                do {
+                    let parsed = try RoomNoteRichText.content(editor.attributedString())
+                    lastSyncedContent = parsed
+                    editor.refreshAttachmentState(hasAttachments: !parsed.images.isEmpty)
+                    parent.content = parsed
+                } catch {
                     editor.textStorage?.setAttributedString(RoomNoteRichText.attributed(parent.content, width: editor.imageWidth))
+                    editor.refreshAttachmentState(hasAttachments: !parent.content.images.isEmpty)
+                    lastSyncedContent = parent.content
                     parent.onError(error.localizedDescription)
                 }
             }
@@ -92,6 +108,17 @@ import SwiftUI
         var onEscape: (() -> Void)?
         var onCopyNote: (() -> Void)?
         private var focusTask: Task<Void, Never>?
+        private var hasAttachments = false
+        private var lastAttachmentLayoutWidth: CGFloat = 0
+
+        func refreshAttachmentState(hasAttachments: Bool) {
+            self.hasAttachments = hasAttachments
+            if hasAttachments {
+                lastAttachmentLayoutWidth = imageWidth
+            } else {
+                lastAttachmentLayoutWidth = 0
+            }
+        }
 
         var imageWidth: CGFloat {
             max(1, bounds.width - textContainerInset.width * 2 - (textContainer?.lineFragmentPadding ?? 5) * 2)
@@ -161,7 +188,23 @@ import SwiftUI
 
         override func layout() {
             super.layout()
-            if let textStorage, RoomNoteRichText.resizeAttachments(textStorage, width: imageWidth) {
+            guard hasAttachments, let textStorage else { return }
+            let width = imageWidth
+            let threshold: CGFloat = window?.inLiveResize == true ? 16 : 1
+            guard abs(width - lastAttachmentLayoutWidth) >= threshold else { return }
+            lastAttachmentLayoutWidth = width
+            if RoomNoteRichText.resizeAttachments(textStorage, width: width) {
+                layoutManager?.invalidateLayout(forCharacterRange: .init(location: 0, length: textStorage.length), actualCharacterRange: nil)
+            }
+        }
+
+        override func viewDidEndLiveResize() {
+            super.viewDidEndLiveResize()
+            guard hasAttachments, let textStorage else { return }
+            let width = imageWidth
+            guard abs(width - lastAttachmentLayoutWidth) >= 1 else { return }
+            lastAttachmentLayoutWidth = width
+            if RoomNoteRichText.resizeAttachments(textStorage, width: width) {
                 layoutManager?.invalidateLayout(forCharacterRange: .init(location: 0, length: textStorage.length), actualCharacterRange: nil)
             }
         }

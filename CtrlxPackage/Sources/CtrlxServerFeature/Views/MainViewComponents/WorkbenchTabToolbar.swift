@@ -14,8 +14,10 @@ struct WorkbenchTabToolbar: View {
     var sourceIsAgent = false
     var revealSource: (() -> Void)?
     var notesBadge: RoomNotesBadge?
+    var notesBadgeProvider: (() -> RoomNotesBadge?)?
     var showNotes: ((Bool) -> Void)?
     var archivedAgentsCount: Int?
+    var archivedAgentsCountProvider: (() -> Int?)?
     var showArchivedAgents: (() -> Void)?
     var showsTabLifecycleActions = false
     let select: (TabDragPayload) -> Void
@@ -30,18 +32,22 @@ struct WorkbenchTabToolbar: View {
                 }
                 .help("Return to this tab's source terminal")
             }
-            RoomNotesButton(badge: notesBadge) { showNotes?(false) }
-                .disabled(showNotes == nil)
-                .macShortcutHelp("Show this Room's notes", action: .showAgentNotes)
-                .accessibilityIdentifier("agent-notes-open")
+            ObservationScope {
+                RoomNotesButton(badge: notesBadgeProvider?() ?? notesBadge) { showNotes?(false) }
+                    .disabled(showNotes == nil)
+                    .macShortcutHelp("Show this Room's notes", action: .showAgentNotes)
+                    .accessibilityIdentifier("agent-notes-open")
+            }
             NewRoomNoteButton { showNotes?(true) }
                 .disabled(showNotes == nil)
                 .macShortcutHelp("New Note", action: .newAgentNote)
                 .accessibilityIdentifier("agent-notes-new")
-            ArchivedAgentsButton(count: archivedAgentsCount) { showArchivedAgents?() }
-                .disabled(showArchivedAgents == nil)
-                .help("Show this Room's archived Agent tabs")
-                .accessibilityIdentifier("archived-agents-open")
+            ObservationScope {
+                ArchivedAgentsButton(count: archivedAgentsCountProvider?() ?? archivedAgentsCount) { showArchivedAgents?() }
+                    .disabled(showArchivedAgents == nil)
+                    .help("Show this Room's archived Agent tabs")
+                    .accessibilityIdentifier("archived-agents-open")
+            }
             Divider()
                 .frame(height: 14)
                 .accessibilityHidden(true)

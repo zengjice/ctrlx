@@ -16,7 +16,7 @@ struct RoomReorderableRows<Session: Identifiable, Row: View>: View {
     var canReorder: (Session) -> Bool = { _ in true }
     @ViewBuilder let row: (Session) -> Row
 
-    @State private var rowFrames: [String: CGRect] = [:]
+    @State private var rowFrameCache = SidebarFrameCache()
     @State private var dragSource: String?
     @State private var dropTarget: RoomDropTarget?
 
@@ -80,12 +80,12 @@ struct RoomReorderableRows<Session: Identifiable, Row: View>: View {
             .onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .global)
             } action: { frame in
-                if rowFrames[name] != frame {
-                    rowFrames[name] = frame
+                if rowFrameCache.frames[name] != frame {
+                    rowFrameCache.frames[name] = frame
                 }
             }
             .onDisappear {
-                rowFrames.removeValue(forKey: name)
+                rowFrameCache.frames.removeValue(forKey: name)
                 if dragSource == name {
                     clearDrag()
                 }
@@ -122,7 +122,7 @@ struct RoomReorderableRows<Session: Identifiable, Row: View>: View {
     }
 
     private func target(for source: String, at location: CGPoint) -> RoomDropTarget? {
-        RoomDropTarget.resolve(at: location, sessionNames: sessionNames, rowFrames: rowFrames, excluding: source)
+        RoomDropTarget.resolve(at: location, sessionNames: sessionNames, rowFrames: rowFrameCache.frames, excluding: source)
     }
 
     private func move(_ name: String, by offset: Int) {

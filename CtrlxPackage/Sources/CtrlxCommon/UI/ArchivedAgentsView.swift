@@ -198,11 +198,7 @@ public struct ArchivedAgentsView: View {
             contentArea
         }
         #if os(macOS)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(Color.secondary.opacity(0.22), lineWidth: 1)
-        )
+        .background(Color(nsColor: .windowBackgroundColor))
         #endif
         .task {
             await loadInitial(preferCache: true)
@@ -246,18 +242,21 @@ public struct ArchivedAgentsView: View {
 
     private var headerBar: some View {
         HStack(spacing: 10) {
-            Symbols.archivebox.image
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Archived Agents")
-                    .font(.headline)
-                    .lineLimit(1)
-                Text(totalCount > 0 ? "\(title) · \(totalCount)" : title)
-                    .font(.caption)
+            HStack(spacing: 10) {
+                Symbols.archivebox.image
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Archived Agents")
+                        .font(.headline)
+                        .lineLimit(1)
+                    Text(totalCount > 0 ? "\(title) · \(totalCount)" : title)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
             }
-            Spacer(minLength: 8)
+            .allowsHitTesting(false)
             Button {
                 Task { await loadInitial(preferCache: false) }
             } label: {
@@ -282,6 +281,12 @@ public struct ArchivedAgentsView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+        #if os(macOS)
+            .background {
+                FloatingPanelDragArea()
+                    .help("Drag to move Archived Agents")
+            }
+        #endif
     }
 
     private var hiddenRoomBanner: some View {

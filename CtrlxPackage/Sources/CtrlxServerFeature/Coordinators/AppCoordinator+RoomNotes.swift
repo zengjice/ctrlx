@@ -74,6 +74,15 @@ extension AppCoordinator {
                     recordIfMutation(operation)
                     return result
                 },
+                loadBatch: local.loadBatch.map { localBatch in
+                    { operations in
+                        let result = try await localBatch(operations)
+                        if let mutation = operations.first(where: Self.isRoomNoteUserMutation) {
+                            recordIfMutation(mutation)
+                        }
+                        return result
+                    }
+                },
                 content: local.content,
                 thumbnail: local.thumbnail,
                 perform: { operation in

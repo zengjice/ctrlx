@@ -89,6 +89,7 @@
                     )
                 }
             }
+            .toolbarVisibility(.hidden, for: .tabBar)
             .onAppear {
                 if let sessionName {
                     settings.recordRoomVisit(hostID: destination.hostId, sessionName: sessionName)

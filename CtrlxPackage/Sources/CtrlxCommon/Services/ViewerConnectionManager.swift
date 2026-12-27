@@ -129,6 +129,11 @@ final public class ViewerConnectionManager {
         connections[hostId]
     }
 
+    package func registerConnectionForTesting(_ connection: ViewerConnection) {
+        setupConnectionCallbacks(connection)
+        connections[connection.id] = connection
+    }
+
     /// Connect to all paired hosts.
     ///
     /// - Parameters:

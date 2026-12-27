@@ -79,12 +79,27 @@ final public class ViewerRelayClient {
     private let logger = Logger(label: "com.jicezeng.ctrlx.viewerrelayclient")
     private let messageDecoder = WebSocketMessageDecoder()
     @ObservationIgnored private var quickPhraseSync: QuickPhraseSyncSession?
+    @ObservationIgnored package var testCommandHandler: (@MainActor @Sendable (CommandMessage) async -> CommandResponseMessage?)?
 
     package func configureQuickPhraseSync(store: QuickPhraseStore, pairID: String) {
         quickPhraseSync?.reset()
         quickPhraseSync = QuickPhraseSyncSession(store: store, pairID: pairID) { [weak self] message in
             await self?.sendEncrypted(.quickPhraseSync(message))
         }
+    }
+
+    package func simulateConnectedSessionStateForTesting(_ sessionState: SessionStateMessage) {
+        setState(.connected)
+        isHostConnected = true
+        hasReceivedSessionState = true
+        diagnosticSessionState = sessionState
+        diagnosticSessionStateAt = Date()
+        workspaceInputState.update(sessionState)
+        onSessionState?(sessionState)
+    }
+
+    package func deliverTerminalStreamForTesting(_ message: TerminalStreamMessage) {
+        terminalStreamHandlers.deliver(message)
     }
 
     /// Current connection state
@@ -1039,6 +1054,19 @@ final public class ViewerRelayClient {
             readLifetimeMilliseconds: Int(max(0, min(600, timeout)) * 1_000)
         )
         let commandStarted = ContinuousClock.now
+
+        if let testCommandHandler {
+            guard let response = await testCommandHandler(commandMessage) else {
+                return .failure(ViewerRelayClientError.notConnected)
+            }
+            guard response.success else {
+                return .failure(ViewerRelayClientError.commandFailed(response.error ?? "Command failed"))
+            }
+            if let typedResponse = response as? C.Response {
+                return .success(typedResponse)
+            }
+            return .failure(ViewerRelayClientError.transportFailed("Unexpected response type"))
+        }
 
         // Fire-and-forget: just write to the WebSocket and return a synthetic success.
         // The command type declares it doesn't need a response, so no handler or timeout.

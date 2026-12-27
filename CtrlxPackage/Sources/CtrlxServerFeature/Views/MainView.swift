@@ -418,6 +418,7 @@ public struct MainView: View {
     @State private var browserOpenTask: Task<Void, Never>?
     @State private var filesOpenTask: Task<Void, Never>?
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var sidebarVisibilityState = MainSidebarVisibilityState()
     @State private var projects: [AgentProject] = []
     @State private var isLoadingProjects = false
     @State private var creatingSelection: NewRoomCreatingState?
@@ -460,7 +461,7 @@ public struct MainView: View {
 
     /// Global frames let the remote Host drag handle resolve a destination
     /// without relying on data-drop support from `List` section headers.
-    @State private var remoteHostHeaderFrames: [String: CGRect] = [:]
+    @State private var remoteHostHeaderFrames = SidebarFrameCache()
     @State private var remoteHostDragSourceID: String?
     @State private var remoteHostDropTargetID: String?
 
@@ -642,10 +643,9 @@ public struct MainView: View {
     }
 
     private var isRoomWorkspaceVisible: Bool {
-        Self.allowsRoomWorkspaceActions(
-            hasDetachedWorkspace: detachedWorkspace != nil,
-            mainSidebarTab: coordinator.mainSidebarTab
-        )
+        // `allowsRoomWorkspaceActions` is invariant across sidebar tabs; avoid
+        // observing `coordinator.mainSidebarTab` in `MainView.body`.
+        true
     }
 
     private var workflowDetailSyncSnapshot: WorkflowDetailSyncSnapshot {
@@ -718,6 +718,7 @@ public struct MainView: View {
             currentTab: coordinator.mainSidebarTab
         )
         columnVisibility = next.columnVisibility
+        sidebarVisibilityState.isVisible = next.columnVisibility != .detailOnly
         if next.tab == .workflows {
             ensureWorkflowsHostRoute()
         }
@@ -731,22 +732,31 @@ public struct MainView: View {
                 .onGeometryChange(for: CGSize.self, of: { $0.size }) { detailPaneSize = $0 }
         } else {
             NavigationSplitView(columnVisibility: $columnVisibility) {
-                VStack(spacing: 0) {
-                    mainSidebarTabBar
-                    Divider()
-                    if coordinator.mainSidebarTab == .rooms {
-                        ObservationScope { sidebarContent }
-                            .ctrlxScrollEdgeEffect(for: .top)
-                    } else {
+                MainSidebarColumn(
+                    coordinator: coordinator,
+                    visibilityState: sidebarVisibilityState,
+                    workflowSummary: { globalWorkflowSummary },
+                    ensureWorkflowsRoute: {
+                        if coordinator.workflowNavigation.path.isEmpty {
+                            coordinator.workflowNavigation.openHost(
+                                route: selectedRemoteRoom?.hostId ?? "local",
+                                source: .userSelection
+                            )
+                        }
+                    },
+                    rooms: { sidebarContent },
+                    workflows: {
                         AgentWorkflowSidebarListView(
                             endpoints: workflowEndpoints,
                             openAgent: openWorkflowAgent,
                             createAgent: createWorkflowAgent,
-                            navigation: coordinator.workflowNavigation
+                            navigation: coordinator.workflowNavigation,
+                            isActive: { [coordinator, sidebarVisibilityState] in
+                                sidebarVisibilityState.isVisible && coordinator.mainSidebarTab == .workflows
+                            }
                         )
-                        .ctrlxScrollEdgeEffect(for: .top)
                     }
-                }
+                )
                 .background(
                     reduceTransparency
                         ? settings.theme.sidebarBackgroundColor
@@ -765,6 +775,12 @@ public struct MainView: View {
                     }
             }
             .navigationSplitViewStyle(.balanced)
+            .onChange(of: columnVisibility, initial: true) { _, newValue in
+                let visible = newValue != .detailOnly
+                if sidebarVisibilityState.isVisible != visible {
+                    sidebarVisibilityState.isVisible = visible
+                }
+            }
             .onChange(of: coordinator.revealMainSidebarRequest) { _, _ in
                 if columnVisibility == .detailOnly {
                     columnVisibility = .all
@@ -784,81 +800,6 @@ public struct MainView: View {
                 Button("OK") { workflowAgentOpenError = nil }
             } message: { Text(workflowAgentOpenError ?? "") }
         }
-    }
-
-    private var mainSidebarTabBar: some View {
-        let summary = globalWorkflowSummary
-        return HStack(spacing: 4) {
-            mainSidebarTabButton(
-                title: "Rooms",
-                symbol: .rectangleStack,
-                isSelected: coordinator.mainSidebarTab == .rooms,
-                badgeCount: 0,
-                badgeColor: .accentColor,
-                identifier: "main-sidebar-tab-rooms"
-            ) {
-                CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
-                    coordinator.mainSidebarTab = .rooms
-                }
-            }
-            mainSidebarTabButton(
-                title: "Workflows",
-                symbol: .flowchart,
-                isSelected: coordinator.mainSidebarTab == .workflows,
-                badgeCount: summary.badgeCount,
-                badgeColor: summary.hasAttention ? .orange : .accentColor,
-                identifier: "main-sidebar-tab-workflows"
-            ) {
-                if coordinator.workflowNavigation.path.isEmpty {
-                    coordinator.workflowNavigation.openHost(route: selectedRemoteRoom?.hostId ?? "local", source: .userSelection)
-                }
-                CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
-                    coordinator.mainSidebarTab = .workflows
-                }
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-    }
-
-    private func mainSidebarTabButton(
-        title: String,
-        symbol: Symbols,
-        isSelected: Bool,
-        badgeCount: Int,
-        badgeColor: Color,
-        identifier: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                symbol.image
-                    .font(.caption.weight(.medium))
-                Text(title)
-                    .font(.caption.weight(isSelected ? .semibold : .medium))
-                    .lineLimit(1)
-                if badgeCount > 0 {
-                    Text(badgeCount > 99 ? "99+" : String(badgeCount))
-                        .font(.caption2.weight(.semibold))
-                        .monospacedDigit()
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .foregroundStyle(.white)
-                        .background(badgeColor, in: .capsule)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 5)
-            .padding(.horizontal, 6)
-            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-            .background(
-                isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
-                in: RoundedRectangle(cornerRadius: CtrlxCornerRadius.xs, style: .continuous)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.ctrlxPressable(pressedScale: 0.97, showsHoverHighlight: true, cornerRadius: CtrlxCornerRadius.xs))
-        .accessibilityIdentifier(identifier)
     }
 
     private func workflowEndpoints() -> [AgentWorkflowEndpoint] {
@@ -1593,7 +1534,7 @@ public struct MainView: View {
             })
             .onChange(of: settings.pairedHosts.map(\.id)) { _, currentHostIds in
                 coordinator.retainWorkspaceRecoveryHosts()
-                remoteHostHeaderFrames = remoteHostHeaderFrames.filter { currentHostIds.contains($0.key) }
+                remoteHostHeaderFrames.frames = remoteHostHeaderFrames.frames.filter { currentHostIds.contains($0.key) }
                 if let targetID = remoteHostDropTargetID, !currentHostIds.contains(targetID) {
                     remoteHostDropTargetID = nil
                 }
@@ -2341,9 +2282,9 @@ public struct MainView: View {
                     },
                     onHeaderFrameChange: { frame in
                         if let frame {
-                            remoteHostHeaderFrames[host.id] = frame
+                            remoteHostHeaderFrames.frames[host.id] = frame
                         } else {
-                            remoteHostHeaderFrames.removeValue(forKey: host.id)
+                            remoteHostHeaderFrames.frames.removeValue(forKey: host.id)
                         }
                     },
                     onHostDragChanged: { location in
@@ -2402,7 +2343,7 @@ public struct MainView: View {
         RemoteHostDropTarget.hostID(
             at: location,
             orderedHostIDs: settings.pairedHosts.map(\.id),
-            headerFrames: remoteHostHeaderFrames,
+            headerFrames: remoteHostHeaderFrames.frames,
             excluding: sourceID
         )
     }
@@ -3917,9 +3858,9 @@ public struct MainView: View {
             isConnected: connected, showsTerminal: target != nil,
             canFit: hostID.map { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.hostSupportsTerminalFit == true } ?? true,
             sourceIsAgent: source?.agentSession != nil, revealSource: reveal,
-            notesBadge: roomNotesBadge,
+            notesBadgeProvider: { roomNotesBadge },
             showNotes: (roomNoteTarget != nil && hostSupportsRoomNotes) ? { showRoomNotes(newNote: $0) } : nil,
-            archivedAgentsCount: archivedAgentsCount,
+            archivedAgentsCountProvider: { archivedAgentsCount },
             showArchivedAgents: (roomNoteTarget != nil && hostSupportsArchivedAgents) ? { showArchivedAgents() } : nil,
             showsTabLifecycleActions: detachedWorkspace != nil,
             select: { payload in
