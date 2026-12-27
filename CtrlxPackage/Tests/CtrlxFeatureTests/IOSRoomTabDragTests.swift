@@ -338,7 +338,7 @@ struct IOSRoomTabDragTests {
             completion.finish()
         }
         let proposal = target.dropUpdated(position: position, height: 44)
-        try #require(proposal.operation == .copy)
+        try #require(proposal.operation == .move)
         let accepted = target.performDrop([provider], position: position, height: 44)
         try #require(accepted)
         var iterator = results.makeAsyncIterator()

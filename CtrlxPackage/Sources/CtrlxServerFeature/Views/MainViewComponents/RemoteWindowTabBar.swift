@@ -63,6 +63,7 @@ struct RemoteWindowTabBar: View {
     @State private var splitRowWidth: CGFloat = 0
 
     @State private var hoveredWindowId: String?
+    @State private var hoveredFileTabId: UUID?
 
     private var selectedRight: TabDragPayload? {
         sessionTabs?.selectedRight
@@ -126,13 +127,13 @@ struct RemoteWindowTabBar: View {
                 } action: { newWidth in
                     splitRowWidth = newWidth
                 }
-                .background(settings.theme.chromeBackgroundColor)
+                .background { Color.clear.ctrlxSurface(.chromeBar, cornerRadius: 0) }
                 .overlay(alignment: .bottom) {
                     tabBarDivider
                 }
             } else {
                 singleSection(order: tabOrder, panes: panes, paneOrder: paneOrder)
-                    .background(settings.theme.chromeBackgroundColor)
+                    .background { Color.clear.ctrlxSurface(.chromeBar, cornerRadius: 0) }
                     .overlay(alignment: .bottom) {
                         tabBarDivider
                     }
@@ -218,7 +219,7 @@ struct RemoteWindowTabBar: View {
         let id = right ? selectedRight?.windowId : (selectedBrowserTabId == nil && sessionTabs?.selectedFileTabId == nil ? selectedWindow?.stableId : nil)
         if let hostID = workbenchContext?.hostID, let window = windows.first(where: { $0.stableId == id }), let pane = window.activePane {
             MacAgentPaneControls(pane: pane, hostID: hostID, showsMode: window.isSinglePane)
-                .background(settings.theme.chromeBackgroundColor)
+                .ctrlxSurface(.chromeBar, cornerRadius: 0)
         }
     }
 
@@ -325,7 +326,7 @@ struct RemoteWindowTabBar: View {
                 .padding(.vertical, 6)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.ctrlxPressable(pressedScale: 0.99, showsHoverHighlight: true, cornerRadius: 0))
             .help(title)
             .accessibilityLabel(title)
             TabReturnToMainButton(tab: payload, name: title)
@@ -337,8 +338,15 @@ struct RemoteWindowTabBar: View {
                 tabName: title,
                 action: { onToggleSplit(payload) }
             )
-            TabCloseButton(isVisible: true, accessibilityLabel: "Close \(title)", action: { onCloseFileTab?(tab.id) })
+            TabCloseButton(isVisible: selected || hoveredFileTabId == tab.id, accessibilityLabel: "Close \(title)", action: { onCloseFileTab?(tab.id) })
                 .padding(.trailing, 6)
+        }
+        .onHover { hovering in
+            if hovering {
+                hoveredFileTabId = tab.id
+            } else if hoveredFileTabId == tab.id {
+                hoveredFileTabId = nil
+            }
         }
         .tabStripItemStyle(isSelected: selected, isOnRightSplit: onRight, isSplit: isSplit)
         .workbenchDraggable(payload, label: title) { TabDragPreview(label: title, symbol: .folder) }

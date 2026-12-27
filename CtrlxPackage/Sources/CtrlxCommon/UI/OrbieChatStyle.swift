@@ -1,7 +1,15 @@
 import SwiftUI
 
 public enum OrbieChatStyle {
-    public static let accent = Color(red: 0.67, green: 0.43, blue: 0.32)
+    /// Unified WCAG-verified warm copper foreground accent shared with `CtrlxColors`.
+    public static var accent: Color {
+        CtrlxColors.brandCopper
+    }
+
+    /// Filled button copper guaranteed >= 4.5:1 against white icons in both appearances.
+    public static var accentFill: Color {
+        CtrlxColors.brandCopperFill
+    }
 }
 
 public struct OrbieChatIdentity: View {
@@ -10,6 +18,9 @@ public struct OrbieChatIdentity: View {
     let isOrbiter: Bool
     let icon: String?
     let compact: Bool
+
+    @ScaledMetric(relativeTo: .body) private var regularAvatarSize: CGFloat = 34
+    @ScaledMetric(relativeTo: .subheadline) private var compactAvatarSize: CGFloat = 26
 
     public init(title: String, subtitle: String? = nil, isOrbiter: Bool = false, icon: String? = nil, compact: Bool = false) {
         self.title = title
@@ -44,20 +55,20 @@ public struct OrbieChatIdentity: View {
 
     public var body: some View {
         let resolved = isOrbiter ? Self.splitTitle(title, explicitIcon: icon) : (icon: nil as String?, displayTitle: title)
-        let avatarSize: CGFloat = compact ? 26 : 34
+        let avatarSize = min(compact ? compactAvatarSize : regularAvatarSize, compact ? 36 : 48)
         HStack(spacing: compact ? 8 : 10) {
             Group {
                 if let glyph = resolved.icon {
                     Text(glyph)
-                        .font(.system(size: compact ? 13 : 16))
+                        .font(compact ? .footnote : .callout)
                 } else {
                     (isOrbiter ? Symbols.arrowTriangleBranch : Symbols.sparkles).image
-                        .font(.system(size: compact ? 13 : 16, weight: .medium))
+                        .font(compact ? .footnote.weight(.medium) : .callout.weight(.medium))
                         .foregroundStyle(OrbieChatStyle.accent)
                 }
             }
             .frame(width: avatarSize, height: avatarSize)
-            .background(OrbieChatStyle.accent.opacity(0.13), in: Circle())
+            .background(OrbieChatStyle.accent.opacity(0.14), in: Circle())
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: compact ? 1 : 2) {
                 Text(resolved.displayTitle).font(compact ? .subheadline.weight(.semibold) : .headline).lineLimit(1)
@@ -83,24 +94,56 @@ public struct OrbieSendButton: View {
     }
 
     public var body: some View {
+        let visualSize: CGFloat = compact ? 28 : 38
+        #if os(iOS)
+            let hitSize = Self.minimumHitSize
+        #else
+            let hitSize: CGFloat = compact ? 32 : Self.minimumHitSize
+        #endif
         Button(action: send) {
-            Symbols.arrowUp.image.font(.system(size: compact ? 14 : 18, weight: .semibold))
+            Symbols.arrowUp.image
+                .font(compact ? .footnote.weight(.semibold) : .body.weight(.semibold))
                 .foregroundStyle(enabled ? Color.white : Color.secondary)
-                .frame(width: compact ? 24 : 40, height: compact ? 24 : 40)
-                .background(enabled ? OrbieChatStyle.accent : Color.secondary.opacity(0.1), in: Circle())
-                .frame(minWidth: Self.minimumHitSize, minHeight: Self.minimumHitSize)
+                .frame(width: visualSize, height: visualSize)
+                .background(enabled ? OrbieChatStyle.accentFill : Color.secondary.opacity(0.12), in: Circle())
+                .frame(minWidth: hitSize, minHeight: hitSize)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.ctrlxPressable(pressedScale: 0.92))
         .disabled(!enabled)
         .accessibilityLabel("Send message")
     }
 }
 
 public extension View {
-    func orbieComposerSurface() -> some View {
-        padding(10)
-            .background(.background, in: RoundedRectangle(cornerRadius: 24))
-            .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(.primary.opacity(0.12)))
+    func orbieComposerSurface(cornerRadius: CGFloat = CtrlxCornerRadius.lg) -> some View {
+        modifier(OrbieComposerSurfaceModifier(cornerRadius: cornerRadius))
+    }
+}
+
+private struct OrbieComposerSurfaceModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let cornerRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let borderWidth: CGFloat = contrast == .increased ? 1.5 : 0.75
+        content
+            .padding(10)
+            .background {
+                if reduceTransparency {
+                    shape.fill(.background)
+                } else {
+                    shape.fill(.background.opacity(colorScheme == .dark ? 0.92 : 0.96))
+                }
+            }
+            .overlay(
+                shape.strokeBorder(
+                    CtrlxColors.hairlineBorder(colorScheme: colorScheme, contrast: contrast),
+                    lineWidth: borderWidth
+                )
+            )
     }
 }

@@ -18,9 +18,11 @@ extension View {
     typealias TerminalVoiceInputContextProvider = @MainActor () -> VoiceInputContextSnapshot?
 
     private struct TerminalInputControlStyle: ViewModifier {
+        @Environment(\.colorSchemeContrast) private var contrast
         let isActive: Bool
         let fixedWidth: Bool
         @ScaledMetric(relativeTo: .caption) private var buttonWidth = TerminalInputControlMetrics.buttonWidth
+        @ScaledMetric(relativeTo: .caption) private var buttonHeight = TerminalInputControlMetrics.buttonHeight
 
         func body(content: Content) -> some View {
             content
@@ -28,14 +30,14 @@ extension View {
                 .foregroundStyle(isActive ? Color.red : Color.primary)
                 .padding(.horizontal, fixedWidth ? 6 : 10)
                 .frame(width: fixedWidth ? buttonWidth : nil)
-                .frame(minHeight: TerminalInputControlMetrics.buttonHeight)
+                .frame(minHeight: min(buttonHeight, 44))
                 .background(
                     Capsule()
-                        .fill(isActive ? Color.red.opacity(0.12) : Color.secondary.opacity(0.1))
+                        .fill(isActive ? Color.red.opacity(0.14) : Color.secondary.opacity(contrast == .increased ? 0.2 : 0.11))
                 )
                 .overlay {
                     Capsule()
-                        .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
+                        .stroke(Color.secondary.opacity(contrast == .increased ? 0.65 : 0.3), lineWidth: contrast == .increased ? 1.5 : 1)
                 }
         }
     }
@@ -44,9 +46,18 @@ extension View {
         func terminalInputControlStyle(isActive: Bool = false, fixedWidth: Bool = true) -> some View {
             modifier(TerminalInputControlStyle(isActive: isActive, fixedWidth: fixedWidth))
         }
+
+        /// Expands a compact visual capsule into a >= 44x44 pt touch target
+        /// without altering the capsule's intrinsic `terminalInputControlStyle` metrics.
+        func terminalInputHitTarget() -> some View {
+            padding(.vertical, 6)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
     }
 
     private struct VoiceInputControl: View {
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         let controller: VoiceInputController
         let isDisabled: Bool
         var showsLabel = false
@@ -58,12 +69,14 @@ extension View {
                 if usesControlStyle, !showsLabel {
                     buttonContent
                         .terminalInputControlStyle(isActive: controller.isRecording)
-                        .contentShape(Capsule())
+                        .terminalInputHitTarget()
                 } else {
-                    buttonContent.contentShape(.rect)
+                    buttonContent
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(.rect)
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.ctrlxPill)
             .disabled(isDisabled || controller.phase.tapAction == .none)
             .opacity(isDisabled ? 0.4 : 1)
             .accessibilityLabel("Voice Input")
@@ -95,19 +108,19 @@ extension View {
                     // Standalone accessory styling must not dim an enabled row button.
                     (controller.isRecording ? Symbols.micFill : Symbols.mic).image
                         .frame(width: 30, height: 30)
-                        .scaleEffect(controller.isRecording ? 1.08 : 1)
-                        .animation(.easeInOut(duration: 0.15), value: controller.isRecording)
+                        .scaleEffect(controller.isRecording && !reduceMotion ? 1.08 : 1)
+                        .ctrlxAnimation(.snappy, value: controller.isRecording)
                 } else {
                     (controller.isRecording ? Symbols.micFill : Symbols.mic).image
                         .font(.body)
                         .foregroundStyle(controller.isRecording ? .red : .secondary)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 32, height: 32)
                         .background(
                             Circle()
-                                .fill(controller.isRecording ? Color.red.opacity(0.12) : Color.clear)
+                                .fill(controller.isRecording ? Color.red.opacity(0.14) : Color.clear)
                         )
-                        .scaleEffect(controller.isRecording ? 1.08 : 1)
-                        .animation(.easeInOut(duration: 0.15), value: controller.isRecording)
+                        .scaleEffect(controller.isRecording && !reduceMotion ? 1.08 : 1)
+                        .ctrlxAnimation(.snappy, value: controller.isRecording)
                 }
             }
         }
@@ -118,8 +131,8 @@ extension View {
                 Text(controller.isRecording ? "Stop" : "Voice")
             }
             .terminalInputControlStyle(isActive: controller.isRecording, fixedWidth: false)
-            .scaleEffect(controller.isRecording ? 1.04 : 1)
-            .animation(.easeInOut(duration: 0.15), value: controller.isRecording)
+            .scaleEffect(controller.isRecording && !reduceMotion ? 1.04 : 1)
+            .ctrlxAnimation(.snappy, value: controller.isRecording)
         }
     }
 

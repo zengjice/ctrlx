@@ -38,13 +38,23 @@ final public class KeystrokeDebouncer {
     /// FIFO queue of operations for the send task.
     private struct PendingSend {
         let operation: SendOp
+        let momentumGeneration: UInt64?
         let onResult: (@MainActor (Bool) -> Void)?
+
+        var isMomentumScroll: Bool {
+            momentumGeneration != nil
+        }
     }
 
     private var sendQueue: [PendingSend] = []
     private var sendTask: Task<Void, Never>?
     private var sendContinuation: CheckedContinuation<Void, Never>?
     private var inFlightResult: (@MainActor (Bool) -> Void)?
+    private var momentumGeneration: UInt64 = 0
+
+    /// Re-checked at dequeue time before each inertial wheel packet is sent so
+    /// backgrounding, focus loss, or mode exit cannot drain stale momentum.
+    public var shouldSendMomentumScroll: @MainActor () -> Bool = { true }
 
     /// Operation queued for sending. Internal so tests can match against the
     /// values pulled out of the queue.
@@ -123,6 +133,7 @@ final public class KeystrokeDebouncer {
     /// moving its deadline, which keeps latency bounded during continuous typing.
     public func enqueue(_ keys: [TmuxKey]) {
         guard !keys.isEmpty else { return }
+        cancelPendingMomentumScroll()
         keyBuffer.append(contentsOf: keys)
 
         guard flushTask == nil else { return }
@@ -147,6 +158,7 @@ final public class KeystrokeDebouncer {
     /// batch to preserve FIFO ordering.
     public func enqueueImmediately(_ keys: [TmuxKey]) {
         guard !keys.isEmpty else { return }
+        cancelPendingMomentumScroll()
         flushTask?.cancel()
         flushTask = nil
         flushBuffer()
@@ -166,10 +178,36 @@ final public class KeystrokeDebouncer {
         enqueueSendOp(.rawInput(data))
     }
 
+    /// Sends an inertial mouse-scroll tick with a strict backlog cap so remote
+    /// TUIs stop promptly when the user touches down, switches panes, or types.
+    /// Never reorders or drops non-momentum keyboard/paste operations.
+    public func enqueueMomentumScrollInput(_ data: Data, maxQueued: Int = 3) {
+        guard !data.isEmpty, maxQueued > 0, shouldSendMomentumScroll() else { return }
+        flushTask?.cancel()
+        flushTask = nil
+        flushBuffer()
+        var queuedMomentum = sendQueue.count { $0.isMomentumScroll }
+        while
+            queuedMomentum >= maxQueued,
+            let oldestIndex = sendQueue.firstIndex(where: \.isMomentumScroll) {
+            sendQueue.remove(at: oldestIndex)
+            queuedMomentum -= 1
+        }
+        enqueueSendOp(.rawInput(data), momentumGeneration: momentumGeneration)
+    }
+
+    /// Drops unsent inertial scroll events without touching buffered or queued
+    /// keyboard, paste, note, or question operations.
+    public func cancelPendingMomentumScroll() {
+        momentumGeneration &+= 1
+        sendQueue.removeAll(where: \.isMomentumScroll)
+    }
+
     /// A paste follows already typed keys and precedes subsequent typing/Send.
     /// Keep the payload intact, including all hard line breaks.
     public func enqueuePasteText(_ text: String) {
         guard !text.isEmpty else { return }
+        cancelPendingMomentumScroll()
         flushTask?.cancel()
         flushTask = nil
         flushBuffer()
@@ -178,6 +216,7 @@ final public class KeystrokeDebouncer {
 
     public func enqueueRoomNote(_ content: RoomNoteContent) {
         guard !content.isEmpty else { return }
+        cancelPendingMomentumScroll()
         flushTask?.cancel()
         flushTask = nil
         flushBuffer()
@@ -187,6 +226,7 @@ final public class KeystrokeDebouncer {
     /// The guarded opener must follow already typed keys, not race them via a
     /// second relay send task. Report the Host result, including cancellation.
     public func enqueueCodexQuestionExpansion(expectedCount: Int, expectedQuestionID: String? = nil, onResult: @escaping @MainActor (Bool) -> Void = { _ in }) {
+        cancelPendingMomentumScroll()
         flushTask?.cancel()
         flushTask = nil
         flushBuffer()
@@ -223,8 +263,12 @@ final public class KeystrokeDebouncer {
     }
 
     /// Append an operation and wake the send loop.
-    private func enqueueSendOp(_ op: SendOp, onResult: (@MainActor (Bool) -> Void)? = nil) {
-        sendQueue.append(PendingSend(operation: op, onResult: onResult))
+    private func enqueueSendOp(
+        _ op: SendOp,
+        momentumGeneration: UInt64? = nil,
+        onResult: (@MainActor (Bool) -> Void)? = nil
+    ) {
+        sendQueue.append(PendingSend(operation: op, momentumGeneration: momentumGeneration, onResult: onResult))
         if sendTask == nil {
             startSendLoop()
             return
@@ -251,6 +295,11 @@ final public class KeystrokeDebouncer {
                 }
 
                 let pending = self.sendQueue.removeFirst()
+                if let generation = pending.momentumGeneration {
+                    guard generation == self.momentumGeneration, self.shouldSendMomentumScroll() else {
+                        continue
+                    }
+                }
                 self.inFlightResult = pending.onResult
                 let succeeded = await self.sendOp(pending.operation)
                 guard !Task.isCancelled else { return }

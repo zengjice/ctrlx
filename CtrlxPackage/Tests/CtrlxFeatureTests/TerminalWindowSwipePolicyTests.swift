@@ -67,4 +67,20 @@ struct TerminalWindowSwipePolicyTests {
     func deviceReportedDirection(x: Double) {
         #expect(TerminalWindowSwipePolicy.direction(translation: CGPoint(x: x, y: 0)) == .next)
     }
+
+    @Test("Quick flicks commit under 64 pt and reversed velocity cancels past-threshold drags", arguments: [-1, 1])
+    func velocityProjection(sign rawSign: Int) {
+        let sign = CGFloat(rawSign)
+        let direction: TerminalWindowSwipePolicy.Direction = sign < 0 ? .next : .previous
+        #expect(TerminalWindowSwipePolicy.shouldSwitch(
+            translation: CGPoint(x: sign * 24, y: 2),
+            velocity: CGPoint(x: sign * 600, y: 0),
+            startedDirection: direction
+        ))
+        #expect(!TerminalWindowSwipePolicy.shouldSwitch(
+            translation: CGPoint(x: sign * 70, y: 0),
+            velocity: CGPoint(x: sign * -800, y: 0),
+            startedDirection: direction
+        ))
+    }
 }

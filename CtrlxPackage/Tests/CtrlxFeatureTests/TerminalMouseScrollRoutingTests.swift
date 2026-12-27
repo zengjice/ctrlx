@@ -212,7 +212,7 @@
             #expect(text == String(repeating: "\u{1b}[<64;5;3M", count: 2))
         }
 
-        @Test("Gesture end consumes its last translation and only fullscreen Codex coasts", arguments: ["codex", "claude-code"])
+        @Test("Gesture end consumes its last translation and any mouse-reporting TUI coasts", arguments: ["codex", "claude-code"])
         func endGesture(agent: String) async {
             let fixture = TerminalSelectionRoutingTests()
             let (window, view) = await fixture.makeView()
@@ -229,7 +229,7 @@
             pan.speed.y = 1_000
             view.handleMouseModePan(pan)
             #expect(!raw.isEmpty)
-            #expect(view.isMouseScrollDecelerating == (agent == "codex"))
+            #expect(view.isMouseScrollDecelerating)
         }
 
         @Test("Touch, input, pane changes, selection, mode changes and detach stop coasting", arguments: [
@@ -262,6 +262,45 @@
             default: view.handleContentTap(at: .zero)
             }
             #expect(!view.isMouseScrollDecelerating)
+        }
+
+        @Test("Abnormal animator stop on background, inactive iPad scene, or ineligible emit fires cancellation callback")
+        func abnormalAnimatorStopFiresCancelCallback() {
+            var cancelCount = 0
+            var emitCount = 0
+            var allowEmit = true
+            var sceneActive = true
+            let animator = TerminalMouseScrollAnimator(
+                emit: { _ in
+                    emitCount += 1
+                    return allowEmit
+                },
+                isSceneActive: { sceneActive },
+                onAbnormalStop: { cancelCount += 1 }
+            )
+
+            animator.start(velocity: 1_000)
+            #expect(animator.isActive)
+            animator.tick(at: CACurrentMediaTime() + 0.016, applicationState: .background)
+            #expect(!animator.isActive)
+            #expect(cancelCount == 1)
+
+            // iPad multi-window: app remains `.active` via another scene, while this scene is inactive.
+            sceneActive = false
+            animator.start(velocity: 1_000)
+            #expect(animator.isActive)
+            animator.tick(at: CACurrentMediaTime() + 0.016, applicationState: .active)
+            #expect(!animator.isActive)
+            #expect(emitCount == 0)
+            #expect(cancelCount == 2)
+
+            sceneActive = true
+            allowEmit = false
+            animator.start(velocity: 1_000)
+            #expect(animator.isActive)
+            animator.tick(at: CACurrentMediaTime() + 0.016, applicationState: .active)
+            #expect(!animator.isActive)
+            #expect(cancelCount == 3)
         }
 
         final private class TestTerminalPan: UIPanGestureRecognizer {

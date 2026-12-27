@@ -9,6 +9,8 @@
         var acceptsUpdates = false
         var revision: String?
         var scroll = CGPoint.zero
+        var isZoomed = false
+        var isContentPannedOrZoomed: (() -> Bool)?
         var pdfPage = 0
         var pdfPoint: CGPoint?
         var videoSeconds = 0.0
@@ -16,9 +18,15 @@
         var videoMuted = FileBrowserVideoPlayback.defaultMuted
         var capturePDF: (() -> Void)?
 
+        var allowsLeadingEdgeSwipeBack: Bool {
+            scroll.x <= 1 && !isZoomed && (isContentPannedOrZoomed?() != true)
+        }
+
         func validate(revision: String) {
             if let previous = self.revision, previous != revision {
                 scroll = .zero
+                isZoomed = false
+                isContentPannedOrZoomed = nil
                 pdfPage = 0
                 pdfPoint = nil
                 videoSeconds = 0

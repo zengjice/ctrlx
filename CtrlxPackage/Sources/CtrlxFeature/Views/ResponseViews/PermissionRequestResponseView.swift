@@ -15,6 +15,8 @@ struct PermissionRequestResponseView: View {
     @Bindable var state: ResponseState
 
     @FocusState private var isTextFieldFocused: Bool
+    @State private var acceptFeedbackTrigger = 0
+    @State private var rejectFeedbackTrigger = 0
 
     private var suggestions: [PermissionSuggestionOption] {
         request.suggestions
@@ -25,19 +27,23 @@ struct PermissionRequestResponseView: View {
     }
 
     var body: some View {
-        if request.requiresNativeApproval == true {
-            Text(request.description).foregroundStyle(.secondary)
-        } else if let response = state.response {
-            if case .rejected = response {
-                VStack(spacing: 12) {
+        Group {
+            if request.requiresNativeApproval == true {
+                Text(request.description).foregroundStyle(.secondary)
+            } else if let response = state.response {
+                if case .rejected = response {
+                    VStack(spacing: 12) {
+                        responseFeedback(response)
+                    }
+                } else {
                     responseFeedback(response)
                 }
             } else {
-                responseFeedback(response)
+                permissionContent
             }
-        } else {
-            permissionContent
         }
+        .sensoryFeedback(.success, trigger: acceptFeedbackTrigger)
+        .sensoryFeedback(.warning, trigger: rejectFeedbackTrigger)
     }
 
     private func responseFeedback(_ response: ResponseType) -> some View {
@@ -101,7 +107,7 @@ struct PermissionRequestResponseView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.gray.opacity(0.1)))
+        .ctrlxSurface(.card, cornerRadius: CtrlxCornerRadius.sm)
     }
 
     // MARK: - Action Buttons
@@ -114,6 +120,7 @@ struct PermissionRequestResponseView: View {
                     state.isSending = true
                     defer { state.isSending = false }
                     guard await submit(.permission(decision: .deny, appliedSuggestionID: nil)) else { return }
+                    rejectFeedbackTrigger &+= 1
                     state.response = .rejected
                 }
             } label: {
@@ -131,6 +138,7 @@ struct PermissionRequestResponseView: View {
                     state.isSending = true
                     defer { state.isSending = false }
                     guard await submit(.permission(decision: .allow, appliedSuggestionID: nil)) else { return }
+                    acceptFeedbackTrigger &+= 1
                     state.response = .accepted
                 }
             } label: {
@@ -163,6 +171,7 @@ struct PermissionRequestResponseView: View {
                         state.isSending = true
                         defer { state.isSending = false }
                         guard await submit(.permission(decision: .allow, appliedSuggestionID: suggestion.id)) else { return }
+                        acceptFeedbackTrigger &+= 1
                         state.response = .acceptedWithSuggestion
                     }
                 }
@@ -225,6 +234,7 @@ struct PermissionRequestResponseView: View {
         let sentText = state.replyDraft
         defer { state.isSending = false }
         guard await submit(.permission(decision: .denyWithFeedback(trimmed), appliedSuggestionID: nil)) else { return }
+        rejectFeedbackTrigger &+= 1
         state.response = .customInstructions(sentText)
     }
 }

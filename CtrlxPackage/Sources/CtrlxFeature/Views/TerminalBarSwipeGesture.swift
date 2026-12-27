@@ -1,14 +1,16 @@
 #if os(iOS)
+    import CtrlxCommon
     import SwiftUI
     import UIKit
 
     /// Attached only to native chrome, never the terminal or keyboard accessory.
     struct TerminalBarSwipeGesture: UIGestureRecognizerRepresentable {
         var isEnabled: Bool
+        var onProgress: ((CGFloat, CGFloat) -> Void)?
         var onSwipe: (TerminalBarSwipePolicy.Direction) -> Void
 
         func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
-            Coordinator(onSwipe: onSwipe)
+            Coordinator(onSwipe: onSwipe, onProgress: onProgress)
         }
 
         func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
@@ -23,6 +25,7 @@
 
         func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
             context.coordinator.onSwipe = onSwipe
+            context.coordinator.onProgress = onProgress
             recognizer.isEnabled = isEnabled
         }
 
@@ -33,11 +36,13 @@
         @MainActor
         final class Coordinator: NSObject, UIGestureRecognizerDelegate {
             var onSwipe: (TerminalBarSwipePolicy.Direction) -> Void
+            var onProgress: ((CGFloat, CGFloat) -> Void)?
             private var touchStartedAt: TimeInterval = 0
             private var pending: (direction: TerminalBarSwipePolicy.Direction, action: (TerminalBarSwipePolicy.Direction) -> Void)?
 
-            init(onSwipe: @escaping (TerminalBarSwipePolicy.Direction) -> Void) {
+            init(onSwipe: @escaping (TerminalBarSwipePolicy.Direction) -> Void, onProgress: ((CGFloat, CGFloat) -> Void)?) {
                 self.onSwipe = onSwipe
+                self.onProgress = onProgress
             }
 
             func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -68,18 +73,31 @@
 
             func handle(_ recognizer: UIPanGestureRecognizer) {
                 switch recognizer.state {
+                case .began,
+                     .changed:
+                    guard recognizer.isEnabled, pending != nil else {
+                        onProgress?(0, 0)
+                        return
+                    }
+                    onProgress?(recognizer.translation(in: recognizer.view?.window).y, 0)
                 case .ended:
-                    defer { pending = nil }
+                    let velocity = recognizer.velocity(in: recognizer.view?.window)
+                    defer {
+                        pending = nil
+                        onProgress?(0, velocity.y)
+                    }
                     guard
                         recognizer.isEnabled, let pending,
                         TerminalBarSwipePolicy.completes(
                             translation: recognizer.translation(in: recognizer.view?.window),
+                            velocity: velocity,
                             startedDirection: pending.direction
                         ) else { return }
                     pending.action(pending.direction)
                 case .cancelled,
                      .failed:
                     pending = nil
+                    onProgress?(0, 0)
                 default:
                     break
                 }

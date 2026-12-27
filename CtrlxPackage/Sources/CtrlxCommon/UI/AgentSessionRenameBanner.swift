@@ -114,17 +114,12 @@ public struct AgentSessionRenameBannerView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.ctrlxToolbarIcon)
             .accessibilityIdentifier("agent-rename-dismiss-notice")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(.primary.opacity(0.12), lineWidth: 1)
-        }
-        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+        .ctrlxSurface(.popoverCard, cornerRadius: CtrlxCornerRadius.md)
         .task(id: notice.id) {
             // Auto-dismiss non-retryable notices; keep retryable notices visible until user acts or dismisses.
             guard notice.retryRequest == nil else { return }

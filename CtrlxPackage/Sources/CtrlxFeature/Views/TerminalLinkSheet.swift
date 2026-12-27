@@ -13,6 +13,7 @@
         @Environment(\.dismiss) private var dismiss
         @Dependency(URLOpener.self) private var urlOpener
         @Dependency(ClipboardClient.self) private var clipboard
+        @State private var copyFeedbackTrigger = 0
 
         private var thisDeviceName: String {
             UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
@@ -67,10 +68,12 @@
                         .accessibilityIdentifier("terminal-link-open-device")
                         Button {
                             clipboard.setString(url.absoluteString)
+                            copyFeedbackTrigger &+= 1
                             dismiss()
                         } label: {
                             Label("Copy Link", symbol: .docOnClipboard)
                         }
+                        .sensoryFeedback(.success, trigger: copyFeedbackTrigger)
                         .accessibilityIdentifier("terminal-link-copy")
                     }
                 }

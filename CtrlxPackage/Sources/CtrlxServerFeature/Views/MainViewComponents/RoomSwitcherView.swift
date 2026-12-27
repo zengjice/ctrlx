@@ -62,8 +62,10 @@ struct RoomSwitcherView: View {
     var archivedSearchDebounce: Duration = .milliseconds(150)
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var query = ""
     @State private var selection: SelectionTarget?
+    @State private var hoveredTarget: SelectionTarget?
     @State private var archivedResults: [RoomSwitcherArchivedResult] = []
     @State private var archivedResultsQuery = ""
     @State private var isSearchingArchived = false
@@ -190,6 +192,8 @@ struct RoomSwitcherView: View {
 
     private func roomRow(_ item: RoomSwitcherItem) -> some View {
         let target = SelectionTarget.room(item.id)
+        let isSelected = selection == target
+        let isHovered = hoveredTarget == target
         return Button { openRoom(item) } label: {
             HStack(spacing: 8) {
                 Group {
@@ -221,10 +225,31 @@ struct RoomSwitcherView: View {
             }
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selection == target ? Color.accentColor.opacity(0.15) : .clear, in: .rect(cornerRadius: 6))
+            .background(
+                isSelected
+                    ? Color.accentColor.opacity(contrast == .increased ? 0.28 : 0.16)
+                    : (isHovered ? Color.primary.opacity(0.06) : .clear),
+                in: RoundedRectangle(cornerRadius: CtrlxCornerRadius.xs, style: .continuous)
+            )
+            .overlay {
+                if isSelected, contrast == .increased {
+                    RoundedRectangle(cornerRadius: CtrlxCornerRadius.xs, style: .continuous)
+                        .strokeBorder(Color.accentColor, lineWidth: 1.25)
+                }
+            }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.ctrlxPressable(pressedScale: 0.99))
+        .onHover { hovering in
+            if hovering {
+                hoveredTarget = target
+                if item.isAvailable {
+                    selection = target
+                }
+            } else if hoveredTarget == target {
+                hoveredTarget = nil
+            }
+        }
         .disabled(!item.isAvailable)
         .id(target)
         .accessibilityIdentifier(item.accessibilityID)

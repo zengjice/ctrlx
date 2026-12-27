@@ -82,9 +82,11 @@
             }
             .sheet(isPresented: $showPairingSheet) {
                 AddHostSheet()
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
             .sheet(item: $hostToEdit) { host in
                 EditHostSheet(host: host)
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
             .confirmationDialog(
                 "Remove Pairing",

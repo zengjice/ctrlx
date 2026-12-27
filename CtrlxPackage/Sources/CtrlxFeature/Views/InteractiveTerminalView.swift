@@ -158,6 +158,12 @@ enum TerminalCursorTapNavigation {
         /// Callback invoked for raw escape sequences (e.g., SGR mouse events) that must be
         /// sent to tmux as-is, bypassing TmuxKey conversion.
         var onRawInput: (@MainActor (Data) -> Void)?
+        /// Optional bounded channel for inertial mouse-scroll events so stopping
+        /// coasting drops queued momentum packets without disturbing keys/paste.
+        var onMomentumScrollInput: (@MainActor (Data) -> Void)?
+        /// Invoked whenever mouse-scroll coasting is cancelled so the debouncer
+        /// drops any unsent momentum ticks immediately.
+        var onCancelMomentumScroll: (@MainActor () -> Void)?
         /// Invalidate pending voice input before an IME candidate commits bytes.
         var onCompositionStart: (@MainActor () -> Void)?
         var onPasteText: (@MainActor (String) -> Void)?
@@ -341,19 +347,53 @@ enum TerminalCursorTapNavigation {
 
         private var mouseScrollAccumulator = TerminalMouseScrollAccumulator()
         private var mouseScrollLocation: CGPoint = .zero
-        private lazy var mouseScrollAnimator = TerminalMouseScrollAnimator { [weak self] delta in
-            guard
-                let self, self.inputEnabled, self.window != nil,
-                !self.isHidden, !self.selectionActive, self.isCodexFullscreenScroll,
-                self.isMouseModeActive else { return false }
-            self.emitMouseModeScrollEvents(deltaY: delta, at: self.mouseScrollLocation)
+        private let bellFeedbackGenerator = UINotificationFeedbackGenerator()
+        private var lastBellFeedbackAt: TimeInterval = 0
+        var isSceneActive = true {
+            didSet {
+                if !isSceneActive {
+                    cancelMouseScroll()
+                }
+            }
+        }
+
+        private var isOwningSceneActive: Bool {
+            guard isSceneActive else { return false }
+            if let scene = window?.windowScene {
+                return scene.activationState == .foregroundActive
+            }
             return true
         }
 
+        private lazy var mouseScrollAnimator = TerminalMouseScrollAnimator(
+            emit: { [weak self] delta in
+                guard let self, self.canCoastRemoteMouseScroll else { return false }
+                self.emitMouseModeScrollEvents(deltaY: delta, at: self.mouseScrollLocation, isMomentum: true)
+                return true
+            },
+            isSceneActive: { [weak self] in
+                self?.isOwningSceneActive ?? false
+            },
+            onAbnormalStop: { [weak self] in
+                self?.mouseScrollAccumulator.reset()
+                self?.onCancelMomentumScroll?()
+            }
+        )
+
+        /// Codex fullscreen TUI anchors wheel coordinates to the initial touch
+        /// and scales 3 rows per wheel event.
         private var isCodexFullscreenScroll: Bool {
             TerminalMouseScroll.rowsPerEvent(
                 pluginID: scrollingPluginID, alternateScreen: getTerminal().isCurrentBufferAlternate
             ) == 3
+        }
+
+        /// Any mouse-reporting TUI (Codex, Claude Code, vim, tmux copy-mode,
+        /// htop, etc.) is eligible for interruptible inertial wheel coasting
+        /// while live input is enabled and no local selection/history is active.
+        private var canCoastRemoteMouseScroll: Bool {
+            isOwningSceneActive && inputEnabled && window != nil && !isHidden && !selectionActive
+                && !inputFocusUpdates.isInvalidated && usesRemoteMouseScrolling && isMouseModeActive
         }
 
         var isMouseScrollDecelerating: Bool {
@@ -460,7 +500,7 @@ enum TerminalCursorTapNavigation {
             restoreTerminalCursor()
             feedPreservingSelection(bytes)
             updateInputCursor()
-            if mouseScrollAnimator.isActive, !isCodexFullscreenScroll {
+            if mouseScrollAnimator.isActive, !canCoastRemoteMouseScroll {
                 cancelMouseScroll()
             }
             extractAndClearPayloads(afterFeeding: bytes)
@@ -944,7 +984,8 @@ enum TerminalCursorTapNavigation {
                 let location = isCodexFullscreenScroll ? mouseScrollLocation : gesture.location(in: self)
                 emitMouseModeScrollEvents(deltaY: Double(translation.y), at: location)
                 if gesture.state == .ended {
-                    if inputEnabled, window != nil, !selectionActive, usesRemoteMouseScrolling, isCodexFullscreenScroll {
+                    if canCoastRemoteMouseScroll {
+                        mouseScrollLocation = location
                         mouseScrollAnimator.start(velocity: Double(gesture.velocity(in: self).y))
                     } else {
                         cancelMouseScroll()
@@ -967,7 +1008,7 @@ enum TerminalCursorTapNavigation {
         /// "Drag finger down" (translation.y > 0) reveals older content above —
         /// that's a scroll-up event (button 64). "Drag finger up" sends scroll
         /// down (button 65). This matches natural-scrolling expectations.
-        private func emitMouseModeScrollEvents(deltaY: Double, at location: CGPoint) {
+        private func emitMouseModeScrollEvents(deltaY: Double, at location: CGPoint, isMomentum: Bool = false) {
             guard
                 deltaY != 0, window != nil, !inputFocusUpdates.isInvalidated,
                 usesRemoteMouseScrolling else { return }
@@ -992,12 +1033,18 @@ enum TerminalCursorTapNavigation {
             // SGR format: ESC [ < Cb ; Cx ; Cy M  (1-indexed coordinates)
             let singleEvent = "\u{1b}[<\(button);\(col + 1);\(row + 1)M"
             let batch = String(repeating: singleEvent, count: lines)
-            onRawInput?(Data(batch.utf8))
+            let data = Data(batch.utf8)
+            if isMomentum, let onMomentumScrollInput {
+                onMomentumScrollInput(data)
+            } else {
+                onRawInput?(data)
+            }
         }
 
         func cancelMouseScroll() {
             mouseScrollAnimator.cancel()
             mouseScrollAccumulator.reset()
+            onCancelMomentumScroll?()
         }
 
         /// Converts a content-space point to a grid position (col, absoluteRow).
@@ -1528,8 +1575,11 @@ enum TerminalCursorTapNavigation {
         }
 
         func bell(source: TerminalView) {
-            let generator = UINotificationFeedbackGenerator()
-            generator.notificationOccurred(.warning)
+            let now = CACurrentMediaTime()
+            guard now - lastBellFeedbackAt >= 0.15 else { return }
+            lastBellFeedbackAt = now
+            bellFeedbackGenerator.notificationOccurred(.warning)
+            bellFeedbackGenerator.prepare()
         }
 
         func clipboardCopy(source: TerminalView, content: Data) {

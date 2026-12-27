@@ -49,11 +49,19 @@ public struct RemoteSimulatorView: View {
                         Menu {
                             Button("Copy Selection", action: session.copy)
                             Button("Get Simulator Clipboard", action: session.readClipboard)
-                        } label: { Label("Copy", symbol: .docOnDoc).labelStyle(.iconOnly) }
-                            primaryAction: { session.copy() }
-                            .help("Copy the selection; open the menu to retrieve content copied inside the simulator")
-                            .accessibilityIdentifier("simulator-copy")
+                        } label: {
+                            Label("Copy", symbol: .docOnDoc)
+                                .labelStyle(.iconOnly)
+                            #if os(iOS)
+                                .frame(minWidth: 44, minHeight: 44)
+                            #endif
+                        } primaryAction: {
+                            session.copy()
+                        }
+                        .help("Copy the selection; open the menu to retrieve content copied inside the simulator")
+                        .accessibilityIdentifier("simulator-copy")
                         Button(action: session.paste) { Label("Paste", symbol: .docOnClipboard).labelStyle(.iconOnly) }
+                            .buttonStyle(.ctrlxToolbarIcon)
                             .help("Paste from this device")
                             .accessibilityIdentifier("simulator-paste")
                     } else {

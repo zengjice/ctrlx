@@ -11,12 +11,12 @@ struct TabReturnToMainButton: View {
             Button {
                 returnToMain(context.drag(tab))
             } label: {
-                Symbols.minus.image
-                    .font(.system(size: 9, weight: .bold))
-                    .frame(width: 18, height: 18)
+                Symbols.arrowDownRightAndArrowUpLeft.image
+                    .font(.caption2.weight(.semibold))
+                    .frame(width: 16, height: 16)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.ctrlxPressable(pressedScale: 0.9, showsHoverHighlight: true, cornerRadius: 4))
             .foregroundStyle(.secondary)
             .help("Return to Main Window")
             .accessibilityLabel("Return tab to main window: \(name)")

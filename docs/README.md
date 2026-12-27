@@ -60,6 +60,13 @@ defines the shared cross-host activity model, iOS and macOS Rooms/sidebar
 redesign (without top filter pills), cross-device `@ctrlx-pinned` persistence
 and Host-side `lastUserInteractionAt` recency forwarding.
 
+The [Apple Design cross-platform UX overhaul](apple-design-ux-overhaul-design.md)
+records the v3.1.58 (`db79ef1b`) UI baseline across Mac, iOS and `CtrlxCommon`,
+confirmed decisions (progressive macOS 26 / iOS 26 Liquid Glass with OS 18/15
+native fallbacks, full four-stage rollout, four HIG interaction fixes and
+default repo verification), explicit exclusions, the four-stage engineering
+design and acceptance gates.
+
 [Moving Agent Tabs](agent-tab-room-move-design.md) covers Mac sidebar drag and drop,
 the Mac and iOS menus, same-Host movement of running Agents, resource ownership,
 recovery and verification.

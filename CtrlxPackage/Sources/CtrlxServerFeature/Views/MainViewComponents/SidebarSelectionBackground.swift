@@ -1,12 +1,15 @@
 import AppKit
 import SwiftUI
 
-/// Keep native List selection for navigation, but let the existing theme-aware
-/// row background be the only highlight (and obey the sidebar appearance setting).
+/// Keeps native List selection for navigation and exposes room drop identity
+/// to `SidebarAgentTabDrop`. When `suppressNativeHighlight` is false, restores
+/// macOS native `.regular` sidebar selection highlighting; when true, leaves
+/// selection background transparent so a custom non-background indicator renders.
 @MainActor
 struct SidebarSelectionBackground: NSViewRepresentable {
     let room: SidebarRoomSelection
     let roomID: UUID?
+    var suppressNativeHighlight = true
 
     func makeNSView(context: Context) -> SidebarSelectionBackgroundView {
         SidebarSelectionBackgroundView()
@@ -15,7 +18,8 @@ struct SidebarSelectionBackground: NSViewRepresentable {
     func updateNSView(_ view: SidebarSelectionBackgroundView, context: Context) {
         view.room = room
         view.roomID = roomID
-        view.suppressNativeHighlight()
+        view.suppressesNativeHighlight = suppressNativeHighlight
+        view.applyHighlightStyle()
     }
 }
 
@@ -23,6 +27,7 @@ struct SidebarSelectionBackground: NSViewRepresentable {
 final class SidebarSelectionBackgroundView: NSView {
     var room: SidebarRoomSelection?
     var roomID: UUID?
+    var suppressesNativeHighlight = true
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         nil
@@ -30,25 +35,31 @@ final class SidebarSelectionBackgroundView: NSView {
 
     override func viewDidMoveToSuperview() {
         super.viewDidMoveToSuperview()
-        suppressNativeHighlight()
+        applyHighlightStyle()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        suppressNativeHighlight()
+        applyHighlightStyle()
     }
 
     override func layout() {
         super.layout()
-        suppressNativeHighlight()
+        applyHighlightStyle()
     }
 
     func suppressNativeHighlight() {
+        suppressesNativeHighlight = true
+        applyHighlightStyle()
+    }
+
+    func applyHighlightStyle() {
         var ancestor = superview
         while let view = ancestor {
             if let table = view as? NSTableView {
-                if table.selectionHighlightStyle != .none {
-                    table.selectionHighlightStyle = .none
+                let desired: NSTableView.SelectionHighlightStyle = suppressesNativeHighlight ? .none : .regular
+                if table.selectionHighlightStyle != desired {
+                    table.selectionHighlightStyle = desired
                 }
                 return
             }

@@ -12,6 +12,7 @@ struct MacVoiceInputButton: View {
     let contextProvider: @MainActor () -> VoiceInputContextSnapshot?
     let willStart: @MainActor () -> Void
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var voice: VoiceInputController {
         session.voice
     }
@@ -19,6 +20,7 @@ struct MacVoiceInputButton: View {
     @State private var request: TerminalVoiceInputRequest?
     @State private var heldRequestID: UUID?
     @State private var pointerHoldID: UUID?
+    @State private var isPointerPressed = false
 
     var body: some View {
         let token = router.token
@@ -28,10 +30,16 @@ struct MacVoiceInputButton: View {
                     ProgressView().controlSize(.mini)
                 } else {
                     Symbols.micFill.image
-                        .foregroundStyle(voice.isRecording ? Color.red : Color.primary)
+                        .foregroundStyle(voice.isRecording ? Color.red : (isPointerPressed ? Color.accentColor : Color.primary))
                 }
             }
             .frame(minWidth: 16, idealWidth: 32, maxWidth: 32, minHeight: 24)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isPointerPressed ? Color.primary.opacity(0.12) : .clear)
+            )
+            .scaleEffect(isPointerPressed && !reduceMotion ? 0.92 : 1)
+            .animation(.easeOut(duration: 0.08), value: isPointerPressed)
         }
         .background {
             MacVoiceInputPressTarget(onTap: {
@@ -46,6 +54,8 @@ struct MacVoiceInputButton: View {
                 guard let id = pointerHoldID else { return }
                 pointerHoldID = nil
                 router.endVoiceInputHold(id, cancelled: cancelled)
+            }, onPressStateChange: { pressed in
+                isPointerPressed = pressed
             })
             .accessibilityHidden(true)
         }

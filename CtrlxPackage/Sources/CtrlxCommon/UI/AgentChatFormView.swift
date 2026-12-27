@@ -54,6 +54,10 @@ public struct AgentChatFormView: View {
                                     Text(option.description).font(.caption).foregroundStyle(.secondary)
                                 }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            #if os(iOS)
+                                .frame(minHeight: 36)
+                            #endif
                         }
                         .toggleStyle(.button)
                     }
@@ -72,6 +76,7 @@ public struct AgentChatFormView: View {
                         .init(questionID: $0.id, selectedOptionIDs: (selections[$0.id] ?? []).sorted(), freeText: freeText[$0.id]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
                     }))
                 }
+                .buttonStyle(.borderedProminent)
                 .disabled(!request.questions.allSatisfy { !(selections[$0.id] ?? []).isEmpty || !(freeText[$0.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
             case let .permission(request):
                 Text(request.title).font(.headline)
@@ -88,12 +93,16 @@ public struct AgentChatFormView: View {
                 if request.allowsCustomInstructions {
                     TextField("Optional feedback when denying", text: $feedback, axis: .vertical).textFieldStyle(.roundedBorder).lineLimit(1...4)
                 }
-                HStack {
-                    Button("Deny") {
+                HStack(spacing: 10) {
+                    Button("Deny", role: .destructive) {
                         let text = feedback.trimmingCharacters(in: .whitespacesAndNewlines)
                         submit(.permission(decision: request.allowsCustomInstructions && !text.isEmpty ? .denyWithFeedback(text) : .deny, appliedSuggestionID: nil))
                     }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
                     Button("Allow") { submit(.permission(decision: .allow, appliedSuggestionID: suggestion)) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
                 }
             case let .approvePlan(request):
                 Text(request.title).font(.headline)
@@ -110,9 +119,13 @@ public struct AgentChatFormView: View {
                 } else {
                     ScrollView { Text(request.plan).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 220)
                 }
-                HStack {
-                    Button("Reject Plan") { submit(.approvePlan(decision: .reject, editedPlan: nil)) }
+                HStack(spacing: 10) {
+                    Button("Reject Plan", role: .destructive) { submit(.approvePlan(decision: .reject, editedPlan: nil)) }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
                     Button("Approve Plan") { submit(.approvePlan(decision: .approve, editedPlan: editsPlan ? editedPlan : nil)) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
                 }
             case .prompt,
                  .replyAfterStop:
@@ -121,8 +134,7 @@ public struct AgentChatFormView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.12)))
+        .ctrlxSurface(.card, cornerRadius: CtrlxCornerRadius.md)
         .disabled(!enabled || requiresNativeApproval)
         .id(form.requestID)
         .accessibilityIdentifier("agent-chat-response-form")

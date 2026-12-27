@@ -156,13 +156,13 @@ struct WindowTabBar: View {
                 } action: { newWidth in
                     splitRowWidth = newWidth
                 }
-                .background(settings.theme.chromeBackgroundColor)
+                .background { Color.clear.ctrlxSurface(.chromeBar, cornerRadius: 0) }
                 .overlay(alignment: .bottom) {
                     tabBarDivider
                 }
             } else {
                 singleSection(order: tabOrder, panes: panes, paneOrder: paneOrder)
-                    .background(settings.theme.chromeBackgroundColor)
+                    .background { Color.clear.ctrlxSurface(.chromeBar, cornerRadius: 0) }
                     .overlay(alignment: .bottom) {
                         tabBarDivider
                     }
@@ -254,7 +254,7 @@ struct WindowTabBar: View {
             let window = session.windows.first(where: { $0.stableId == id }),
             let info = window.activePane, let pane = windowManager.paneStates[info.paneId] {
             MacAgentPaneControls(pane: pane, showsMode: window.isSinglePane)
-                .background(settings.theme.chromeBackgroundColor)
+                .ctrlxSurface(.chromeBar, cornerRadius: 0)
         }
     }
 

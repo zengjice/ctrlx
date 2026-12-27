@@ -51,13 +51,13 @@
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.secondary)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.ctrlxToolbarIcon)
                                 .accessibilityLabel("Dismiss error")
                             }
                         }
                         .padding(.horizontal)
-                        .padding(.vertical, 10)
-                        .background(.regularMaterial)
+                        .padding(.vertical, 6)
+                        .ctrlxSurface(.banner, cornerRadius: 0)
                         .overlay(alignment: .bottom) { Divider() }
                     }
                 }

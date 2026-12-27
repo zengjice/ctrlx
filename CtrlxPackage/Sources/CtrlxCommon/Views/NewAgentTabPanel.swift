@@ -129,7 +129,7 @@ public struct NewAgentTabPanel: View {
                 }
             }
             #if os(macOS)
-            .frame(height: 420)
+            .frame(minHeight: 280, idealHeight: 420, maxHeight: 440)
             #endif
             if let errorMessage {
                 Text(errorMessage).font(.callout).foregroundStyle(.red)
@@ -138,7 +138,7 @@ public struct NewAgentTabPanel: View {
         }
         .padding()
         #if os(macOS)
-            .frame(width: 480)
+            .frame(minWidth: 440, idealWidth: 480)
         #endif
             .interactiveDismissDisabled(launchingPluginID != nil)
             .accessibilityIdentifier("new-agent-tab-panel")

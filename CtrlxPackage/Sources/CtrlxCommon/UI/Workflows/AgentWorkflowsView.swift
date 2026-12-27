@@ -224,7 +224,7 @@ public struct AgentWorkflowsView: View {
                 )
             }
         } else {
-            ContentUnavailableView("Host unavailable", image: Symbols.exclamationmarkTriangle.rawValue)
+            ContentUnavailableView("Host unavailable", symbol: .exclamationmarkTriangle)
         }
     }
 }
@@ -1008,7 +1008,6 @@ private struct AgentWorkflowHostView: View {
 
     private func runRow(_ run: AgentWorkflowRunSummary, hostID: UUID, allowRerun: Bool) -> some View {
         let destination = AgentWorkflowNavigation.Destination.run(route: endpoint.id, hostID: hostID, id: run.id)
-        let isSelected = selectionMode.selectedDestination == destination
         let canRerun = allowRerun && (configurations?.items.contains { $0.id == run.definitionID } == true)
         return HStack {
             AgentWorkflowListLink(destination: destination, navigation: navigation, replacesDetail: selectionMode.isSplit) {
@@ -1084,7 +1083,7 @@ private struct AgentWorkflowHostView: View {
                     .accessibilityIdentifier("workflow-delete-run-\(run.id)")
             }
         }
-        .listRowBackground(isSelected ? Color.accentColor.opacity(0.14) : nil)
+        .tag(destination)
         .contextMenu {
             if canRerun {
                 Button {
@@ -1105,6 +1104,154 @@ private struct AgentWorkflowHostView: View {
             if run.status.isTerminal {
                 deleteButton(run)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func hostListSections(
+        active: [AgentWorkflowRunSummary],
+        history: [AgentWorkflowRunSummary],
+        attentionCount: Int
+    ) -> some View {
+        if let configurations {
+            if !active.isEmpty {
+                Section(attentionCount > 0 ? "Needs attention & active · \(active.count)" : "Active · \(active.count)") {
+                    ForEach(active) { run in
+                        runRow(run, hostID: configurations.hostID, allowRerun: false)
+                    }
+                }
+            }
+            Section("Configurations") {
+                ForEach(filteredDefinitions) { definition in
+                    let destination = AgentWorkflowNavigation.Destination.configuration(route: endpoint.id, hostID: configurations.hostID, id: definition.id)
+                    HStack {
+                        AgentWorkflowListLink(
+                            destination: destination,
+                            navigation: navigation,
+                            replacesDetail: selectionMode.isSplit,
+                            configurationPresentation: .quickStart
+                        ) {
+                            definitionLabel(definition)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityIdentifier("workflow-open-configuration-\(definition.id)")
+                        Button {
+                            if selectionMode.isSplit {
+                                navigation.requestNavigation(
+                                    to: [.host(endpoint.id), destination],
+                                    source: .userSelection,
+                                    configurationPresentation: .quickStart,
+                                    focusTaskInput: true
+                                )
+                            } else {
+                                starting = StartRequest(definitionID: definition.id, expectedRevision: definition.revision)
+                            }
+                        } label: { Label("Start workflow", symbol: .playFill).labelStyle(.iconOnly) }
+                            .buttonStyle(.borderless)
+                        #if os(iOS)
+                            .frame(minWidth: 44, minHeight: 44)
+                        #endif
+                            .disabled(duplicating || !endpoint.isConnected)
+                            .help("Start workflow")
+                            .accessibilityIdentifier("workflow-quick-start-\(definition.id)")
+                        Button { duplicate(definition) } label: { Label("Duplicate configuration", symbol: .docOnDoc).labelStyle(.iconOnly) }
+                            .buttonStyle(.borderless)
+                        #if os(iOS)
+                            .frame(minWidth: 44, minHeight: 44)
+                        #endif
+                            .disabled(loading || deleting || duplicating || !endpoint.isConnected)
+                            .help("Duplicate configuration")
+                            .accessibilityIdentifier("workflow-duplicate-\(definition.id)")
+                    }
+                    .tag(destination)
+                }
+                if configurations.items.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Create your first workflow from a built-in template or start from scratch.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        ForEach(Self.featuredScenarios) { scenario in
+                            Button { openQuickTemplate(scenario, hostID: configurations.hostID) } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(scenario.title).font(.subheadline.weight(.medium))
+                                        Text(scenario.goal).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Symbols.chevronRight.image.font(.caption).foregroundStyle(.tertiary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(duplicating || !endpoint.isConnected || !endpoint.isSupported)
+                            .accessibilityIdentifier("workflow-quick-template-\(scenario.id)")
+                        }
+                        HStack(spacing: 12) {
+                            Button("Browse all templates…") {
+                                if selectionMode.isSplit, navigation.blocksUserSidebarActions {
+                                    navigation.bringDetailToFront()
+                                    return
+                                }
+                                showingNewWorkflowPicker = true
+                            }
+                            .accessibilityIdentifier("workflow-browse-templates")
+                            Button("Blank workflow") { openBlankDraft(hostID: configurations.hostID) }
+                                .accessibilityIdentifier("workflow-empty-blank")
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(duplicating || !endpoint.isConnected || !endpoint.isSupported)
+                    }
+                    .padding(.vertical, 4)
+                } else if filteredDefinitions.isEmpty {
+                    Text("No workflows match “\(searchQuery)”.").foregroundStyle(.secondary)
+                } else {
+                    Button {
+                        if selectionMode.isSplit, navigation.blocksUserSidebarActions {
+                            navigation.bringDetailToFront()
+                            return
+                        }
+                        showingNewWorkflowPicker = true
+                    } label: {
+                        Label("New from template…", symbol: .sparkles)
+                            .font(.callout)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(duplicating || !endpoint.isConnected || !endpoint.isSupported)
+                    .accessibilityIdentifier("workflow-from-template")
+                }
+            }
+            Section {
+                if runs == nil, loading {
+                    ProgressView("Loading runs…")
+                } else if history.isEmpty {
+                    if active.isEmpty {
+                        Text("No runs yet").foregroundStyle(.secondary)
+                    } else {
+                        Text("No completed runs yet").foregroundStyle(.secondary)
+                    }
+                } else if showingHistory {
+                    ForEach(history) { run in
+                        runRow(run, hostID: configurations.hostID, allowRerun: true)
+                    }
+                }
+            } header: {
+                HStack {
+                    Text(history.isEmpty ? "History" : "History · \(history.count)")
+                    Spacer()
+                    if !history.isEmpty {
+                        Button(showingHistory ? "Hide" : "Show") { showingHistory.toggle() }
+                            .font(.caption)
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("workflow-history-toggle")
+                    }
+                }
+            }
+        } else if error == nil {
+            ProgressView("Loading workflows…")
+        }
+        if let error {
+            Section { Text(error).foregroundStyle(.red) }
         }
     }
 
@@ -1138,146 +1285,25 @@ private struct AgentWorkflowHostView: View {
             let active = activeRuns
             let history = historyRuns
             let attentionCount = active.count { $0.pendingApprovalID != nil || $0.awaitingStepCompletion == true || $0.stalledStep == true || $0.status == .paused }
-            List {
-                if let configurations {
-                    if !active.isEmpty {
-                        Section(attentionCount > 0 ? "Needs attention & active · \(active.count)" : "Active · \(active.count)") {
-                            ForEach(active) { run in
-                                runRow(run, hostID: configurations.hostID, allowRerun: false)
-                            }
-                        }
+            if selectionMode.isSplit {
+                List(selection: Binding<AgentWorkflowNavigation.Destination?>(
+                    get: { selectionMode.selectedDestination },
+                    set: { destination in
+                        guard let destination else { return }
+                        navigation.requestNavigation(
+                            to: [.host(endpoint.id), destination],
+                            source: .userSelection
+                        )
                     }
-                    Section("Configurations") {
-                        if !configurations.items.isEmpty {
-                            TextField("Search by name or tag", text: $searchQuery)
-                                .accessibilityIdentifier("workflow-search-configurations")
-                        }
-                        ForEach(filteredDefinitions) { definition in
-                            let destination = AgentWorkflowNavigation.Destination.configuration(route: endpoint.id, hostID: configurations.hostID, id: definition.id)
-                            let isSelected = selectionMode.selectedDestination == destination
-                            HStack {
-                                AgentWorkflowListLink(
-                                    destination: destination,
-                                    navigation: navigation,
-                                    replacesDetail: selectionMode.isSplit,
-                                    configurationPresentation: .quickStart
-                                ) {
-                                    definitionLabel(definition)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .contentShape(Rectangle())
-                                }
-                                .accessibilityIdentifier("workflow-open-configuration-\(definition.id)")
-                                Button {
-                                    if selectionMode.isSplit {
-                                        navigation.requestNavigation(
-                                            to: [.host(endpoint.id), destination],
-                                            source: .userSelection,
-                                            configurationPresentation: .quickStart,
-                                            focusTaskInput: true
-                                        )
-                                    } else {
-                                        starting = StartRequest(definitionID: definition.id, expectedRevision: definition.revision)
-                                    }
-                                } label: { Label("Start workflow", symbol: .playFill).labelStyle(.iconOnly) }
-                                    .buttonStyle(.borderless)
-                                    .disabled(duplicating || !endpoint.isConnected)
-                                    .help("Start workflow")
-                                    .accessibilityIdentifier("workflow-quick-start-\(definition.id)")
-                                Button { duplicate(definition) } label: { Label("Duplicate configuration", symbol: .docOnDoc).labelStyle(.iconOnly) }
-                                    .buttonStyle(.borderless)
-                                    .disabled(loading || deleting || duplicating || !endpoint.isConnected)
-                                    .help("Duplicate configuration")
-                                    .accessibilityIdentifier("workflow-duplicate-\(definition.id)")
-                            }
-                            .listRowBackground(isSelected ? Color.accentColor.opacity(0.14) : nil)
-                        }
-                        if configurations.items.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("Create your first workflow from a built-in template or start from scratch.")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                ForEach(Self.featuredScenarios) { scenario in
-                                    Button { openQuickTemplate(scenario, hostID: configurations.hostID) } label: {
-                                        HStack {
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(scenario.title).font(.subheadline.weight(.medium))
-                                                Text(scenario.goal).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                            }
-                                            Spacer()
-                                            Symbols.chevronRight.image.font(.caption).foregroundStyle(.tertiary)
-                                        }
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(duplicating || !endpoint.isConnected || !endpoint.isSupported)
-                                    .accessibilityIdentifier("workflow-quick-template-\(scenario.id)")
-                                }
-                                HStack(spacing: 12) {
-                                    Button("Browse all templates…") {
-                                        if selectionMode.isSplit, navigation.blocksUserSidebarActions {
-                                            navigation.bringDetailToFront()
-                                            return
-                                        }
-                                        showingNewWorkflowPicker = true
-                                    }
-                                    .accessibilityIdentifier("workflow-browse-templates")
-                                    Button("Blank workflow") { openBlankDraft(hostID: configurations.hostID) }
-                                        .accessibilityIdentifier("workflow-empty-blank")
-                                }
-                                .buttonStyle(.borderless)
-                                .disabled(duplicating || !endpoint.isConnected || !endpoint.isSupported)
-                            }
-                            .padding(.vertical, 4)
-                        } else if filteredDefinitions.isEmpty {
-                            Text("No workflows match “\(searchQuery)”.").foregroundStyle(.secondary)
-                        } else {
-                            Button {
-                                if selectionMode.isSplit, navigation.blocksUserSidebarActions {
-                                    navigation.bringDetailToFront()
-                                    return
-                                }
-                                showingNewWorkflowPicker = true
-                            } label: {
-                                Label("New from template…", symbol: .sparkles)
-                                    .font(.callout)
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(duplicating || !endpoint.isConnected || !endpoint.isSupported)
-                            .accessibilityIdentifier("workflow-from-template")
-                        }
-                    }
-                    Section {
-                        if runs == nil, loading {
-                            ProgressView("Loading runs…")
-                        } else if history.isEmpty {
-                            if active.isEmpty {
-                                Text("No runs yet").foregroundStyle(.secondary)
-                            } else {
-                                Text("No completed runs yet").foregroundStyle(.secondary)
-                            }
-                        } else if showingHistory {
-                            ForEach(history) { run in
-                                runRow(run, hostID: configurations.hostID, allowRerun: true)
-                            }
-                        }
-                    } header: {
-                        HStack {
-                            Text(history.isEmpty ? "History" : "History · \(history.count)")
-                            Spacer()
-                            if !history.isEmpty {
-                                Button(showingHistory ? "Hide" : "Show") { showingHistory.toggle() }
-                                    .font(.caption)
-                                    .buttonStyle(.borderless)
-                                    .accessibilityIdentifier("workflow-history-toggle")
-                            }
-                        }
-                    }
-                } else if error == nil {
-                    ProgressView("Loading workflows…")
+                )) {
+                    hostListSections(active: active, history: history, attentionCount: attentionCount)
                 }
-                if let error {
-                    Section { Text(error).foregroundStyle(.red) }
+                .searchable(text: $searchQuery, prompt: "Search by name or tag")
+            } else {
+                List {
+                    hostListSections(active: active, history: history, attentionCount: attentionCount)
                 }
+                .searchable(text: $searchQuery, prompt: "Search by name or tag")
             }
         }
         .navigationTitle(hostSwitcher != nil ? "Workflows" : endpoint.name)

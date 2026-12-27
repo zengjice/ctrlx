@@ -251,12 +251,12 @@ struct AgentModelStatusBar: View {
             Button { showsCustomization = true } label: {
                 Symbols.ellipsisCircle.image
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.ctrlxPressable(pressedScale: 0.92, showsHoverHighlight: true, cornerRadius: 4))
             .fixedSize()
             .help(unavailableReason ?? "Customize model shortcuts for this tab · selected pane")
             .accessibilityLabel("Customize Model Shortcuts")
             .accessibilityIdentifier("model-shortcuts-customize")
-            .popover(isPresented: $showsCustomization, arrowEdge: .bottom) {
+            .popover(isPresented: $showsCustomization, arrowEdge: .top) {
                 AgentModelCustomization(
                     snapshot: snapshot,
                     hidden: Binding(get: { hidden }, set: saveShortcuts),

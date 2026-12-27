@@ -2098,6 +2098,33 @@ private struct LiveFileContentView: View {
                             url: fileSystemService.resolveFileURL(filePath) ?? URL(fileURLWithPath: filePath),
                             savedScrollY: scrollOffsetY
                         )
+                    } else if let text {
+                        VStack(spacing: 0) {
+                            HStack(spacing: 6) {
+                                Symbols.infoCircle.image
+                                    .foregroundStyle(.secondary)
+                                Text("Rich HTML preview requires macOS 26. Showing source text.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .ctrlxSurface(.chromeBar)
+                            Divider()
+                            PlainTextContentView(
+                                text: text,
+                                savedScrollY: scrollOffsetY,
+                                highlightLine: highlightLine
+                            )
+                        }
+                    } else {
+                        ContentUnavailableView(
+                            "Unable to Read HTML File",
+                            symbol: .docPlaintextFill,
+                            description: "This HTML file could not be loaded as text."
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 case .markdown:
                     if let text {
@@ -2150,9 +2177,17 @@ private struct LiveFileContentView: View {
             if text == nil {
                 kind = .unsupported
             }
+        case .html:
+            if #available(macOS 26, *) {
+                break // Handled natively by ScrollableWebView
+            } else {
+                text = await fileSystemService.readTextFile(filePath)
+                if text == nil {
+                    kind = .unsupported
+                }
+            }
         case .pdf,
-             .video,
-             .html:
+             .video:
             break // Handled natively by their views
         case .unsupported:
             break

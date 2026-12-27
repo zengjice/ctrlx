@@ -9,22 +9,27 @@
     @MainActor
     struct TerminalQuickActionOverlay: ViewModifier {
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+        @Environment(\.colorScheme) private var colorScheme
         @Binding var presentation: TerminalQuickActionPresentation
         let store: QuickPhraseStore
         let customButtonStore: TerminalCustomButtonStore
         let phraseContext: TerminalPhraseContext
         let sendPhrase: @MainActor (TerminalPhraseRequest) -> Bool
-        var commandContext: AgentCommandContext? = nil
+        var commandContext: AgentCommandContext?
         var sendCommand: @MainActor (AgentCommandRequest) -> Bool = { _ in false }
-        var modelPane: WorkspacePaneIdentity? = nil
-        var modelPluginID: String? = nil
+        var modelPane: WorkspacePaneIdentity?
+        var modelPluginID: String?
         var modelShortcuts = AgentModelShortcuts()
-        var modelUnavailableReason: String? = nil
+        var modelUnavailableReason: String?
         var modelNeedsHumanResponse = false
         var modelIsActiveWorking = false
         var requestModels: @MainActor (TerminalAgentModelPresentation, AgentModelControls) async throws -> AgentModelSnapshot = { _, _ in
             throw CancellationError()
         }
+
+        @State private var dismissDragOffset: CGFloat = 0
+        @State private var dismissDragAxis: TerminalQuickActionDismissPolicy.AxisDecision = .undecided
 
         func body(content: Content) -> some View {
             content
@@ -35,7 +40,7 @@
                         ZStack(alignment: .bottom) {
                             if let panel = presentation.panel {
                                 Button(action: close) {
-                                    Color.black.opacity(0.08)
+                                    CtrlxColors.modalScrim(colorScheme: colorScheme, reduceTransparency: reduceTransparency)
                                         .contentShape(.rect)
                                 }
                                 .buttonStyle(.plain)
@@ -48,13 +53,15 @@
                                         width: max(0, min(560, geometry.size.width - 24)),
                                         height: max(0, min(420, geometry.size.height - 24))
                                     )
-                                    .modifier(TerminalQuickActionPanelSurface())
+                                    .ctrlxSurface(.floatingPanel, cornerRadius: CtrlxCornerRadius.sheet)
+                                    .offset(y: reduceMotion ? 0 : dismissDragOffset)
+                                    .gesture(dismissDragGesture)
                                     .padding(12)
                                     .accessibilityAddTraits(.isModal)
                                     .accessibilityIdentifier("terminal-quick-action-panel")
                                     // Avoid sweeping a full-height live glass
                                     // surface over the continuously updating terminal.
-                                    .transition(reduceMotion ? .opacity : .offset(y: 24).combined(with: .opacity))
+                                    .transition(reduceMotion ? .opacity : .offset(y: 28).combined(with: .scale(scale: 0.97, anchor: .bottom)).combined(with: .opacity))
                                     .zIndex(1)
                             }
                         }
@@ -62,7 +69,7 @@
                         // Keep animation transactions inside the overlay. The
                         // terminal, safe-area bar and responder must not animate.
                         .animation(
-                            .easeOut(duration: reduceMotion ? 0.15 : 0.2),
+                            CtrlxMotion.animation(.standard, reduceMotion: reduceMotion),
                             value: presentation.isPresented
                         )
                         .allowsHitTesting(presentation.isPresented)
@@ -70,11 +77,61 @@
                     // Sliding out must not cover the fixed keyboard rows.
                     .clipped()
                 }
+                .onChange(of: presentation.isPresented) { _, presented in
+                    if !presented {
+                        dismissDragOffset = 0
+                        dismissDragAxis = .undecided
+                    }
+                }
+                .onChange(of: presentation.suspendsTerminalInput) { _, editing in
+                    if editing {
+                        dismissDragOffset = 0
+                        dismissDragAxis = .undecided
+                    }
+                }
                 .onChange(of: phraseContext) { validate() }
                 .onChange(of: commandContext) { validate() }
                 .onChange(of: modelPane) { validate() }
                 .onChange(of: modelPluginID) { validate() }
                 .onDisappear(perform: close)
+        }
+
+        private var dismissDragGesture: some Gesture {
+            DragGesture(minimumDistance: 12)
+                .onChanged { value in
+                    let isEditing = presentation.suspendsTerminalInput
+                    if dismissDragAxis == .undecided {
+                        dismissDragAxis = TerminalQuickActionDismissPolicy.classifyAxis(
+                            translation: value.translation,
+                            isEditing: isEditing
+                        )
+                    }
+                    guard dismissDragAxis == .downward, !isEditing else { return }
+                    dismissDragOffset = max(0, value.translation.height)
+                }
+                .onEnded { value in
+                    let wasLocked = dismissDragAxis == .downward
+                    dismissDragAxis = .undecided
+                    if
+                        TerminalQuickActionDismissPolicy.shouldCommit(
+                            wasLockedDownward: wasLocked,
+                            isEditing: presentation.suspendsTerminalInput,
+                            translation: value.translation,
+                            velocity: value.velocity
+                        ) {
+                        dismissDragOffset = 0
+                        close()
+                    } else {
+                        let remaining = max(24, dismissDragOffset)
+                        CtrlxMotion.withMomentumAnimation(
+                            gestureVelocity: -value.velocity.height,
+                            remainingDistance: remaining,
+                            reduceMotion: reduceMotion
+                        ) {
+                            dismissDragOffset = 0
+                        }
+                    }
+                }
         }
 
         @ViewBuilder
@@ -119,6 +176,8 @@
                 )
             case .addCustomButton:
                 TerminalCustomButtonEditor(store: customButtonStore, close: close)
+            case let .editCustomButton(button, _):
+                TerminalCustomButtonEditor(store: customButtonStore, editing: button, close: close)
             }
         }
 
@@ -131,27 +190,6 @@
         }
     }
 
-    /// One glass surface for the whole panel. Buttons retain their existing
-    /// styling; stacking glass layers makes text-heavy terminal content noisy.
-    @MainActor
-    private struct TerminalQuickActionPanelSurface: ViewModifier {
-        @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-        private let shape = RoundedRectangle(cornerRadius: 28)
-
-        func body(content: Content) -> some View {
-            if reduceTransparency {
-                content.background(Color(uiColor: .secondarySystemBackground), in: shape)
-                    .clipShape(shape)
-            } else if #available(iOS 26, *) {
-                content.clipShape(shape)
-                    .glassEffect(.regular, in: shape)
-            } else {
-                content.background(.ultraThinMaterial, in: shape)
-                    .clipShape(shape)
-            }
-        }
-    }
-
     /// A panel-local header, not a navigation bar. Overlays inherit the session's
     /// navigation environment, so they must not introduce another NavigationStack
     /// or use the environment dismiss action to implement panel-local navigation.
@@ -161,15 +199,24 @@
         let close: () -> Void
 
         var body: some View {
-            HStack {
-                Text(title).font(.headline)
-                Spacer()
-                Button(action: close) {
-                    Label("Close", symbol: .xmark).labelStyle(.iconOnly)
+            VStack(spacing: 4) {
+                Capsule()
+                    .fill(.secondary.opacity(0.45))
+                    .frame(width: 36, height: 4)
+                    .padding(.top, 8)
+                    .accessibilityHidden(true)
+                HStack {
+                    Text(title).font(.headline)
+                    Spacer()
+                    Button(action: close) {
+                        Label("Close", symbol: .xmark).labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.ctrlxToolbarIcon)
+                    .accessibilityIdentifier("terminal-quick-action-close")
                 }
-                .accessibilityIdentifier("terminal-quick-action-close")
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
             }
-            .padding(16)
         }
     }
 #endif

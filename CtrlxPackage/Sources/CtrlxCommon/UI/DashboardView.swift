@@ -51,21 +51,19 @@ public struct DashboardView: View {
     public var body: some View {
         NavigationStack(path: $path) {
             List {
+                #if os(macOS)
+                    Section {
+                        macOverviewMetricStrip
+                            .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                            .listRowBackground(Color.clear)
+                    }
+                #endif
                 Section("Accounts") {
                     let accounts = accountGroups
                     if accounts.isEmpty {
                         Text("Account information appears when a supported Host is reachable.").foregroundStyle(.secondary)
                     }
                     ForEach(accounts) { account in DashboardAccountRow(group: account) }
-                }
-                Section {
-                    Toggle("Low quota alerts", isOn: Binding(get: { store.lowQuotaAlertsEnabled }, set: { store.lowQuotaAlertsEnabled = $0 }))
-                    if let error = store.notificationError {
-                        Text(error).font(.caption).foregroundStyle(.secondary)
-                    }
-                } footer: {
-                    Text("Alerts at 10% remaining. Recovered-quota notices stay until marked read. On iPhone, checks only while the app is open.")
-                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Section("Hosts") {
                     ForEach(hosts) { host in
@@ -76,14 +74,21 @@ public struct DashboardView: View {
                     }
                 }
                 Section("Today · observed by CtrlX") {
-                    let usage = DashboardOverview.usage(in: hosts, at: Date())
-                    if hosts.contains(where: { $0.currentUsage(at: Date()) != nil }) {
-                        LabeledContent("Tokens", value: usage.tokens.formatted(.number.notation(.compactName)))
-                        LabeledContent("Rooms", value: usage.sessions.formatted())
+                    let usage = DashboardOverview.todayUsageSummary(in: hosts, at: Date())
+                    if usage.hasAnyData {
+                        LabeledContent("Tokens") {
+                            Text(usage.tokens.formatted(.number.notation(.compactName)))
+                                .ctrlxNumericReadoutStyle()
+                                .fontWeight(.semibold)
+                        }
+                        LabeledContent("Observed sessions") {
+                            Text(usage.observedSessions.formatted())
+                                .ctrlxNumericReadoutStyle()
+                        }
                     } else {
                         Text("Waiting for usage data").foregroundStyle(.secondary)
                     }
-                    Text("\(usage.currentHosts) / \(hosts.count) Hosts updated · each Host’s local date")
+                    Text("\(usage.currentHosts) / \(usage.totalHosts) Hosts updated · each Host’s local date")
                         .font(.caption).foregroundStyle(.secondary)
                     DisclosureGroup("Last 7 days and projects") {
                         ForEach(hosts) { host in
@@ -93,10 +98,20 @@ public struct DashboardView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                Section {
+                    Toggle("Low quota alerts", isOn: Binding(get: { store.lowQuotaAlertsEnabled }, set: { store.lowQuotaAlertsEnabled = $0 }))
+                    if let error = store.notificationError {
+                        Text(error).font(.caption).foregroundStyle(.secondary)
+                    }
+                } footer: {
+                    Text("Alerts at 10% remaining. Recovered-quota notices stay until marked read. On iPhone, checks only while the app is open.")
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let error = store.cacheError {
                     Text(error).font(.caption).foregroundStyle(.secondary)
                 }
             }
+            .ctrlxScrollEdgeEffect(for: .top)
             .navigationTitle("Dashboard")
             .navigationDestination(for: String.self) { id in
                 if let host = hosts.first(where: { $0.id == id }) {
@@ -144,6 +159,56 @@ public struct DashboardView: View {
         }
         .accessibilityIdentifier("dashboard")
     }
+
+    #if os(macOS)
+        private var macOverviewMetricStrip: some View {
+            let now = Date()
+            let onlineCount = hosts.count(where: \.isConnected)
+            let usage = DashboardOverview.todayUsageSummary(in: hosts, at: now)
+            let workingAgents = hosts.compactMap { $0.isConnected ? $0.snapshot?.workingAgentCount : nil }.reduce(0, +)
+            let tokenValue = usage.hasAnyData ? usage.tokens.formatted(.number.notation(.compactName)) : "—"
+            let tokenDetail = if !usage.hasAnyData {
+                "Waiting for usage data"
+            } else if usage.isPartialCoverage {
+                "\(usage.observedSessions) observed · \(usage.validHosts)/\(usage.totalHosts) Hosts · local date"
+            } else {
+                "\(usage.observedSessions) observed today · local date"
+            }
+            return LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
+                overviewMetricCard(
+                    eyebrow: "HOSTS ONLINE",
+                    value: "\(onlineCount) / \(hosts.count)",
+                    detail: workingAgents > 0 ? "\(workingAgents) Agents working" : "Ready"
+                )
+                overviewMetricCard(
+                    eyebrow: "ACCOUNTS",
+                    value: "\(accountGroups.count)",
+                    detail: "Shared quota pools"
+                )
+                overviewMetricCard(
+                    eyebrow: "TODAY TOKENS",
+                    value: tokenValue,
+                    detail: tokenDetail
+                )
+            }
+        }
+
+        private func overviewMetricCard(eyebrow: String, value: String, detail: String) -> some View {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(eyebrow)
+                    .ctrlxEyebrowStyle()
+                Text(value)
+                    .ctrlxDisplayMetricStyle()
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .ctrlxSurface(.card, cornerRadius: CtrlxCornerRadius.sm)
+        }
+    #endif
 
     private func hostDetail(_ host: DashboardHost) -> some View {
         List {
@@ -278,7 +343,8 @@ private struct DashboardAccountRow: View {
                 }
                 .font(.subheadline)
                 if let remaining {
-                    ProgressView(value: remaining, total: 100).tint(remaining <= 10 ? .orange : .accentColor)
+                    ProgressView(value: remaining, total: 100)
+                        .tint(CtrlxColors.quotaTint(remainingPercent: remaining))
                 }
                 if let reset = window.resetsAt, reset > Date() {
                     let delta = reset.timeIntervalSinceNow
@@ -312,31 +378,39 @@ private struct DashboardHostSummary: View {
     let host: DashboardHost
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(host.name).font(.headline)
-                Spacer()
-                Text(host.isConnected ? "Online" : "Offline").font(.caption).foregroundStyle(host.isConnected ? .green : .secondary)
-            }
-            if host.isConnected && !host.isSupported {
-                Text("Update the Host to view Dashboard data.").font(.caption).foregroundStyle(.secondary)
-            }
-            if let count = host.snapshot?.workingAgentCount, host.isConnected {
-                Text("\(count) Agents working").font(.caption).foregroundStyle(.secondary)
-            }
-            if let memory = host.snapshot?.resources?.memory {
-                Text("Memory \(dashboardBytes(memory.usedBytes)) / \(dashboardBytes(memory.totalBytes)) · \(memory.pressure.rawValue)")
-                    .font(.subheadline).foregroundStyle(memory.pressure == .critical || memory.pressure == .warning ? .orange : .secondary)
-            }
-            if let disk = host.snapshot?.resources?.disks.min(by: { $0.availableBytes < $1.availableBytes }) {
-                Text("\(disk.name) · \(dashboardBytes(disk.availableBytes)) free")
-                    .font(.subheadline).foregroundStyle(disk.availableBytes < 20 * 1_024 * 1_024 * 1_024 ? .orange : .secondary)
-            }
-            if let received = host.receivedAt {
-                Text("Received \(received, style: .relative) ago").font(.caption).foregroundStyle(.secondary)
-            }
-            if let error = host.error {
-                Text(error).font(.caption).foregroundStyle(.orange)
+        TimelineView(.periodic(from: .now, by: 30)) { _ in
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(host.name).font(.headline)
+                    Spacer()
+                    Text(host.isConnected ? "Online" : "Offline")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(host.isConnected ? .green : .secondary)
+                }
+                if host.isConnected && !host.isSupported {
+                    Text("Update the Host to view Dashboard data.").font(.caption).foregroundStyle(.secondary)
+                }
+                if let count = host.snapshot?.workingAgentCount, host.isConnected {
+                    Text("\(count) Agents working").font(.caption).foregroundStyle(.secondary)
+                }
+                if let memory = host.snapshot?.resources?.memory {
+                    Text("Memory \(dashboardBytes(memory.usedBytes)) / \(dashboardBytes(memory.totalBytes)) · \(memory.pressure.rawValue)")
+                        .font(.subheadline)
+                        .ctrlxNumericReadoutStyle()
+                        .foregroundStyle(memory.pressure == .critical || memory.pressure == .warning ? .orange : .secondary)
+                }
+                if let disk = host.snapshot?.resources?.disks.min(by: { $0.availableBytes < $1.availableBytes }) {
+                    Text("\(disk.name) · \(dashboardBytes(disk.availableBytes)) free")
+                        .font(.subheadline)
+                        .ctrlxNumericReadoutStyle()
+                        .foregroundStyle(disk.availableBytes < 20 * 1_024 * 1_024 * 1_024 ? .orange : .secondary)
+                }
+                if let received = host.receivedAt {
+                    Text("Received \(received, style: .relative) ago").font(.caption).foregroundStyle(.secondary)
+                }
+                if let error = host.error {
+                    Text(error).font(.caption).foregroundStyle(.orange)
+                }
             }
         }
         .accessibilityElement(children: .combine)

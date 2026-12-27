@@ -295,22 +295,27 @@ private struct WorkbenchDropModifier: ViewModifier, DropDelegate {
 }
 
 struct WorkbenchTabDropNotice: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var presentationID: UUID?
 
     func body(content: Content) -> some View {
         content
             .overlay(alignment: .top) {
-                if presentationID != nil {
-                    Text("Only tabs from the same host and room can be combined.")
-                        .font(.callout)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-                        .padding(12)
-                        .allowsHitTesting(false)
-                        .accessibilityIdentifier("workbench-tab-drop-notice")
+                Group {
+                    if presentationID != nil {
+                        Text("Only tabs from the same host and room can be combined.")
+                            .font(.callout)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .ctrlxSurface(.floatingPanel, cornerRadius: CtrlxCornerRadius.sm)
+                            .padding(12)
+                            .allowsHitTesting(false)
+                            .accessibilityIdentifier("workbench-tab-drop-notice")
+                            .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                    }
                 }
+                .ctrlxAnimation(.snappy, value: presentationID)
             }
             .task(id: presentationID) {
                 guard let id = presentationID else { return }

@@ -13,7 +13,11 @@ struct ExitPlanModeResponseView: View {
     let submit: ResponseSender
     let state: ResponseState
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .body) private var maxPlanHeight: CGFloat = 300
     @State private var isPlanExpanded = true
+    @State private var approveTrigger = 0
+    @State private var rejectTrigger = 0
 
     var body: some View {
         if let response = state.response {
@@ -81,7 +85,7 @@ struct ExitPlanModeResponseView: View {
     private func planSection(_ plan: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
                     isPlanExpanded.toggle()
                 }
             } label: {
@@ -96,8 +100,10 @@ struct ExitPlanModeResponseView: View {
                         .foregroundStyle(.secondary)
                         .font(.caption)
                 }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.ctrlxPressable(pressedScale: 0.99))
 
             if isPlanExpanded {
                 ScrollView {
@@ -107,9 +113,9 @@ struct ExitPlanModeResponseView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
                 }
-                .frame(maxHeight: 300)
+                .frame(maxHeight: maxPlanHeight)
                 .padding(10)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.gray.opacity(0.1)))
+                .ctrlxSurface(.card, cornerRadius: CtrlxCornerRadius.sm)
             }
         }
     }
@@ -146,6 +152,8 @@ struct ExitPlanModeResponseView: View {
             .tint(.green)
             .disabled(!isConnected || state.isSending)
         }
+        .sensoryFeedback(.success, trigger: approveTrigger)
+        .sensoryFeedback(.warning, trigger: rejectTrigger)
     }
 
     // MARK: - Actions
@@ -154,6 +162,11 @@ struct ExitPlanModeResponseView: View {
         state.isSending = true
         defer { state.isSending = false }
         guard await submit(.approvePlan(decision: decision, editedPlan: nil)) else { return }
+        if decision == .approve {
+            approveTrigger &+= 1
+        } else {
+            rejectTrigger &+= 1
+        }
         state.response = decision == .approve ? .accepted : .rejected
     }
 }

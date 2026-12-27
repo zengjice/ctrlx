@@ -11,7 +11,9 @@ struct StopResponseView: View {
     let submit: ResponseSender
     let state: ResponseState
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var isTextFieldFocused: Bool
+    @State private var sendFeedbackTrigger = 0
 
     /// Max height for the expanded, scrollable summary. Caps how much of the
     /// screen a long message can take so the reply field and the terminal below
@@ -38,8 +40,10 @@ struct StopResponseView: View {
                         .controlSize(.small)
                 } else {
                     Button("Send") {
+                        sendFeedbackTrigger &+= 1
                         sendReply()
                     }
+                    .sensoryFeedback(.impact(weight: .light), trigger: sendFeedbackTrigger)
                     .disabled(!isConnected)
                 }
             }
@@ -53,8 +57,7 @@ struct StopResponseView: View {
             .lineLimit(3...6)
             .voiceInputAccessory(text: $state.replyDraft, isDisabled: state.isSending || !isConnected)
             .padding(12)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color.gray.opacity(0.1)))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.gray.opacity(0.3), lineWidth: 1))
+            .ctrlxSurface(.card, cornerRadius: CtrlxCornerRadius.md)
             .focused($isTextFieldFocused)
             .disabled(state.isSending || !isConnected)
             .accessibilityLabel(placeholder)
@@ -78,12 +81,12 @@ struct StopResponseView: View {
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
-            .padding(.vertical, 8)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
             // Note: Using onTapGesture instead of Button because .buttonStyle(.plain)
             // doesn't respond to XCUITest runner's synthetic touch events in E2E tests.
             .onTapGesture {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
                     state.isSummaryExpanded.toggle()
                 }
             }

@@ -55,7 +55,7 @@ struct TerminalCustomButtonTests {
         } operation: {
             let store = TerminalCustomButtonStore()
             #expect(store.loadError == nil)
-            #expect(store.buttons.map { $0.action.keys } == [[.text("draft")], [.text("send"), .delay(200), .enter]])
+            #expect(store.buttons.map(\.action.keys) == [[.text("draft")], [.text("send"), .delay(200), .enter]])
             #expect(preferences.data(TerminalCustomButtonStore.storageKey) == saved)
             let original = store.buttons
             try store.add(name: "New", action: .text("new"))
@@ -80,7 +80,7 @@ struct TerminalCustomButtonTests {
             for key in TerminalCustomButton.Key.allCases {
                 try store.add(name: key.title, action: .key(key))
             }
-            #expect(store.buttons.map { $0.action.keys } == expected.map { [$0] })
+            #expect(store.buttons.map(\.action.keys) == expected.map { [$0] })
             #expect(TerminalCustomButtonStore().buttons == store.buttons)
         }
     }
@@ -108,10 +108,12 @@ struct TerminalCustomButtonTests {
     @Test("Unreadable or invalid saved data is reported without being overwritten")
     func corruptStorage() throws {
         let button = TerminalCustomButton(name: "Test", action: .key(.tab))
-        for data in [Data("broken".utf8),
-                     try JSONEncoder().encode([button, button]),
-                     try JSONEncoder().encode([TerminalCustomButton(name: "\n", action: .key(.tab))]),
-                     try JSONEncoder().encode([TerminalCustomButton(name: "Test", action: .text("a\nb"))])] {
+        for data in try [
+            Data("broken".utf8),
+            JSONEncoder().encode([button, button]),
+            JSONEncoder().encode([TerminalCustomButton(name: "\n", action: .key(.tab))]),
+            JSONEncoder().encode([TerminalCustomButton(name: "Test", action: .text("a\nb"))]),
+        ] {
             let preferences = PreferencesService.inMemory()
             preferences.setData(data, TerminalCustomButtonStore.storageKey)
             withDependencies {
@@ -135,18 +137,30 @@ struct TerminalCustomButtonTests {
             let buttons = TerminalCustomButtonStore()
             try phrases.add("继续")
             try buttons.add(name: "Tab", action: .key(.tab))
-            try buttons.remove(try #require(buttons.buttons.first).id)
+            try buttons.remove(#require(buttons.buttons.first).id)
             #expect(QuickPhraseStore().phrases == phrases.phrases)
             #expect(TerminalCustomButtonStore().buttons.isEmpty)
         }
     }
 
-    private func context(host: String = "host", pane: String? = "%1", revision: UInt64 = 0,
-                         connected: Bool = true, ready: Bool = true,
-                         editor: Bool = false, form: Bool = false) -> TerminalPhraseContext {
-        TerminalPhraseContext(hostID: host, paneID: pane, inputRevision: revision,
-                              isConnected: connected, isInputAvailable: ready,
-                              hasExternalEditor: editor, hasBlockingForm: form)
+    private func context(
+        host: String = "host",
+        pane: String? = "%1",
+        revision: UInt64 = 0,
+        connected: Bool = true,
+        ready: Bool = true,
+        editor: Bool = false,
+        form: Bool = false
+    ) -> TerminalPhraseContext {
+        TerminalPhraseContext(
+            hostID: host,
+            paneID: pane,
+            inputRevision: revision,
+            isConnected: connected,
+            isInputAvailable: ready,
+            hasExternalEditor: editor,
+            hasBlockingForm: form
+        )
     }
 
     @Test("Both send modes share the same target and readiness checks", arguments: [false, true])
@@ -154,9 +168,16 @@ struct TerminalCustomButtonTests {
         let button = TerminalCustomButton(name: "Continue", action: .text("继续", sendReturn: sendReturn))
         let request = TerminalCustomButtonRequest(button: button, context: context())
         #expect(request.isValid(in: context(), savedButtons: [button]))
-        for invalid in [context(host: "other"), context(pane: "%2"), context(revision: 1),
-                        context(pane: nil), context(connected: false), context(ready: false),
-                        context(editor: true), context(form: true)] {
+        for invalid in [
+            context(host: "other"),
+            context(pane: "%2"),
+            context(revision: 1),
+            context(pane: nil),
+            context(connected: false),
+            context(ready: false),
+            context(editor: true),
+            context(form: true),
+        ] {
             #expect(!request.isValid(in: invalid, savedButtons: [button]))
             let blocked = TerminalCustomButtonRequest(button: button, context: invalid)
             #expect(!blocked.isValid(in: context(), savedButtons: [button]))
@@ -164,5 +185,107 @@ struct TerminalCustomButtonTests {
         #expect(!request.isValid(in: context(), savedButtons: []))
         #expect(!request.isValid(in: context(), savedButtons: [TerminalCustomButton(name: button.name, action: button.action)]))
         #expect(!request.isValid(in: context(), savedButtons: [TerminalCustomButton(id: button.id, name: button.name, action: .key(.enter))]))
+    }
+
+    @Test("Editing a custom button preserves UUID, order, action mode, and send preference")
+    func updatePreservesIdentityAndOrder() throws {
+        try withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+        } operation: {
+            let store = TerminalCustomButtonStore()
+            try store.add(name: "First", action: .key(.tab))
+            try store.add(name: "Second", action: .text("draft", sendReturn: false))
+            try store.add(name: "Third", action: .key(.escape))
+            let originalIDs = store.buttons.map(\.id)
+
+            try store.update(
+                id: originalIDs[1],
+                name: "  Updated Second  ",
+                action: .text("updated", sendReturn: true)
+            )
+            #expect(store.buttons.map(\.id) == originalIDs)
+            #expect(store.buttons[1].name == "Updated Second")
+            #expect(store.buttons[1].action == .text("updated", sendReturn: true))
+            #expect(TerminalCustomButtonStore().buttons == store.buttons)
+
+            // Invalid edit must fail without mutating the saved list.
+            let snapshot = store.buttons
+            #expect(throws: (any Error).self) {
+                try store.update(id: originalIDs[1], name: "   ", action: .key(.enter))
+            }
+            #expect(store.buttons == snapshot)
+        }
+    }
+
+    @Test("Multi-window stores reload authoritative data before writing or sending, preventing overwrites and stale commands")
+    func multiWindowInterleavedEditsAndStaleSendRejection() throws {
+        let sharedPreferences = PreferencesService.inMemory()
+        try withDependencies {
+            $0[PreferencesService.self] = sharedPreferences
+        } operation: {
+            let windowA = TerminalCustomButtonStore()
+            let windowB = TerminalCustomButtonStore()
+            try windowA.add(name: "Build", action: .text("swift build"))
+            let button = try #require(windowA.buttons.first)
+            let staleRequestFromWindowB = TerminalCustomButtonRequest(button: button, context: context())
+
+            // Window A edits button 1; Window B adds button 2 without overwriting A's edit.
+            try windowA.update(id: button.id, name: "Build Release", action: .text("swift build -c release"))
+            try windowB.add(name: "Test", action: .key(.ctrlC))
+
+            let latest = windowB.currentButtons()
+            #expect(latest.count == 2)
+            #expect(latest[0].name == "Build Release")
+            #expect(latest[0].action == .text("swift build -c release"))
+            #expect(latest[1].name == "Test")
+
+            // Stale command request captured before Window A's edit must be rejected.
+            #expect(!staleRequestFromWindowB.isValid(in: context(), savedButtons: windowB.currentButtons()))
+
+            // Window A deletes button 1; Window B trying to update it must fail and never revive it.
+            try windowA.remove(button.id)
+            #expect(throws: TerminalCustomButton.ValidationError.self) {
+                try windowB.update(id: button.id, name: "Revived", action: .text("echo nope"))
+            }
+            #expect(windowB.currentButtons().map(\.name) == ["Test"])
+        }
+    }
+
+    @Test("Concurrent edits to the same custom button reject stale overwrite while preserving latest command")
+    func concurrentSameButtonEditRejectsStaleDraft() throws {
+        let sharedPreferences = PreferencesService.inMemory()
+        try withDependencies {
+            $0[PreferencesService.self] = sharedPreferences
+        } operation: {
+            let windowA = TerminalCustomButtonStore()
+            let windowB = TerminalCustomButtonStore()
+            try windowA.add(name: "Deploy", action: .text("deploy --dry-run", sendReturn: true))
+            let original = try #require(windowA.buttons.first)
+            _ = windowB.currentButtons()
+
+            // Window A edits the command and disables auto-send first.
+            try windowA.update(
+                id: original.id,
+                expected: original,
+                name: "Deploy",
+                action: .text("deploy --staging", sendReturn: false)
+            )
+
+            // Window B still holds the pre-edit snapshot and tries to rename with the old command.
+            #expect(throws: TerminalCustomButton.ValidationError.buttonModifiedExternally) {
+                try windowB.update(
+                    id: original.id,
+                    expected: original,
+                    name: "Deploy Staging",
+                    action: original.action
+                )
+            }
+
+            // Authoritative storage keeps Window A's newer command and auto-send preference.
+            let latest = try #require(windowB.currentButtons().first)
+            #expect(latest.id == original.id)
+            #expect(latest.name == "Deploy")
+            #expect(latest.action == .text("deploy --staging", sendReturn: false))
+        }
     }
 }

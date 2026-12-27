@@ -667,7 +667,7 @@
                                 if reduceMotion {
                                     proxy.scrollTo(target.photoID, anchor: .center)
                                 } else {
-                                    withAnimation(.easeOut(duration: 0.2)) {
+                                    withAnimation(CtrlxMotion.Preset.snappy.animation) {
                                         proxy.scrollTo(target.photoID, anchor: .center)
                                     }
                                 }
@@ -896,7 +896,7 @@
                                 if reduceMotion {
                                     previewChromeVisible.toggle()
                                 } else {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                    withAnimation(CtrlxMotion.Preset.snappy.animation) {
                                         previewChromeVisible.toggle()
                                     }
                                 }
@@ -1113,7 +1113,7 @@
                         if reduceMotion {
                             proxy.scrollTo(id, anchor: .center)
                         } else {
-                            withAnimation(.easeOut(duration: 0.2)) {
+                            withAnimation(CtrlxMotion.Preset.snappy.animation) {
                                 proxy.scrollTo(id, anchor: .center)
                             }
                         }

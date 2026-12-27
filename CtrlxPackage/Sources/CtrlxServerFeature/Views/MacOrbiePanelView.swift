@@ -8,6 +8,7 @@ import SwiftUI
 public struct MacOrbiePanelView: View {
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var selectedID: String? {
         get { coordinator.orbiePanel.selectedChatID }
         nonmutating set { coordinator.orbiePanel.selectedChatID = newValue }
@@ -247,7 +248,8 @@ public struct MacOrbiePanelView: View {
     private var localBody: some View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
-                if showsSidebar, geometry.size.width >= 840 {
+                let sidebarVisible = showsSidebar && geometry.size.width >= 840
+                if sidebarVisible {
                     OrbieChatSidebar(
                         items: conversations,
                         selection: selectedID ?? OrbieChatWire.mainConversation,
@@ -256,11 +258,13 @@ public struct MacOrbiePanelView: View {
                         selectedHostID: OrbiePanelController.localHostID,
                         selectHost: selectHost,
                         create: coordinator.orbie?.record?.enabled == true ? { showOrbiters(.create) } : nil,
-                        manage: coordinator.orbie?.record != nil ? { showOrbiters() } : nil
+                        manage: coordinator.orbie?.record != nil ? { showOrbiters() } : nil,
+                        topTitlebarClearance: 28
                     )
+                    .transition(reduceMotion ? .opacity : .move(edge: .leading).combined(with: .opacity))
                 }
                 VStack(spacing: 0) {
-                    header(sidebarAvailable: geometry.size.width >= 840)
+                    header(sidebarAvailable: geometry.size.width >= 840, sidebarVisible: sidebarVisible)
                     if isServiceReady {
                         OrbieChatShell(
                             endpoint: endpoint,
@@ -453,11 +457,15 @@ public struct MacOrbiePanelView: View {
         }
     }
 
-    private func header(sidebarAvailable: Bool) -> some View {
+    private func header(sidebarAvailable: Bool, sidebarVisible: Bool) -> some View {
         HStack(spacing: 12) {
             if sidebarAvailable {
-                Button { showsSidebar.toggle() } label: { Label("Toggle conversations", symbol: .sidebarLeft) }
-                    .labelStyle(.iconOnly).buttonStyle(.borderless)
+                Button {
+                    CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
+                        showsSidebar.toggle()
+                    }
+                } label: { Label("Toggle conversations", symbol: .sidebarLeft) }
+                    .labelStyle(.iconOnly).buttonStyle(.ctrlxToolbarIcon)
             }
             Button {
                 showsSwitcher.toggle()
@@ -471,7 +479,8 @@ public struct MacOrbiePanelView: View {
                     )
                     Symbols.chevronDown.image.font(.caption2).foregroundStyle(.secondary)
                 }
-            }.buttonStyle(.plain).help("Switch Orbie or Orbiter").accessibilityIdentifier("orbie-panel-switcher")
+            }.buttonStyle(.ctrlxPressable(pressedScale: 0.98, showsHoverHighlight: true, cornerRadius: CtrlxCornerRadius.sm))
+                .help("Switch Orbie or Orbiter").accessibilityIdentifier("orbie-panel-switcher")
                 .popover(isPresented: $showsSwitcher, arrowEdge: .bottom) { switcher }
             Spacer(minLength: 0)
             if let record, record.bot != nil {
@@ -484,7 +493,12 @@ public struct MacOrbiePanelView: View {
                 .help(canOpenTerminal ? openTabTitle : "The terminal is unavailable. Use the recovery controls below.")
                 .disabled(!canOpenTerminal).accessibilityIdentifier("orbie-panel-terminal")
             actionsButton
-        }.labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 20).padding(.vertical, 12)
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .padding(.leading, sidebarVisible ? 20 : 76)
+        .padding(.trailing, 20)
+        .padding(.vertical, 12)
     }
 
     private var actionsButton: some View {

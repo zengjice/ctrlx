@@ -22,6 +22,10 @@ public struct BrowserDownloadsButton: View {
                     ProgressView().controlSize(.mini)
                 }
             }
+            #if os(iOS)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            #endif
         }
         .labelStyle(.iconOnly)
         .help("Downloads on Host")

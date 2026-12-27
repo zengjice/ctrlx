@@ -63,7 +63,10 @@
                         }
                     }
                 }
-                Section { windowActions.closeTabAction }
+                Section {
+                    windowActions.renameTabAction
+                    windowActions.closeTabAction
+                }
             }
             .accessibilityIdentifier("window-actions-panel")
         }
