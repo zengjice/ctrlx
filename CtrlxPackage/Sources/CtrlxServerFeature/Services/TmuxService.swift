@@ -1529,6 +1529,73 @@ final public class TmuxService {
         return true
     }
 
+    /// Captures workspace metadata and stable identities for all requested panes in
+    /// one `list-panes -a` subprocess instead of N serial `display-message` calls.
+    /// Malformed lines from unrelated panes are skipped; any missing or malformed
+    /// target pane is absent from the returned map so callers preserve verified
+    /// `observedByPane` entries and retry safely.
+    func captureWorkspacePanes(
+        targets: Set<String>,
+        preferredSessionNames: [String: String] = [:]
+    ) async throws -> [String: (info: PaneInfo, identity: WorkspacePaneIdentity)] {
+        guard !targets.isEmpty else { return [:] }
+        func readAll() async throws -> [String: [PaneInfo]] {
+            let result = try await runTmuxCommand(["list-panes", "-a", "-F", Self.paneListFormat])
+            guard result.isSuccess else { throw TmuxError.commandFailed(message: result.stderrString) }
+            let trimmed = result.stdoutString.trimmingCharacters(in: .newlines)
+            guard !trimmed.isEmpty else { return [:] }
+            var grouped: [String: [PaneInfo]] = [:]
+            for rawLine in trimmed.split(separator: "\n", omittingEmptySubsequences: false) {
+                let line = String(rawLine)
+                guard !line.isEmpty, let pane = PaneInfo(fromTmuxOutput: line) else { continue }
+                grouped[pane.paneId, default: []].append(pane)
+            }
+            return grouped
+        }
+
+        func pickPane(for paneID: String, in grouped: [String: [PaneInfo]]) -> PaneInfo? {
+            guard let candidates = grouped[paneID], !candidates.isEmpty else { return nil }
+            if let preferred = preferredSessionNames[paneID], let match = candidates.first(where: { $0.sessionName == preferred }) {
+                return match
+            }
+            return candidates.first
+        }
+
+        let initial = try await readAll()
+        var selected: [String: PaneInfo] = [:]
+        var missingIdentities: [PaneInfo] = []
+        for target in targets {
+            guard let pane = pickPane(for: target, in: initial) else { continue }
+            selected[target] = pane
+            if pane.workspaceIdentity == nil {
+                missingIdentities.append(pane)
+            }
+        }
+        if !missingIdentities.isEmpty {
+            _ = try await assignWorkspaceIdentities(missingIdentities)
+            let refreshed = try await readAll()
+            for original in missingIdentities {
+                guard
+                    let current = pickPane(for: original.paneId, in: refreshed),
+                    current.tmuxServerID == original.tmuxServerID,
+                    current.tmuxSessionID == original.tmuxSessionID,
+                    current.tmuxWindowId == original.tmuxWindowId,
+                    current.workspaceIdentity != nil else {
+                    selected.removeValue(forKey: original.paneId)
+                    continue
+                }
+                selected[original.paneId] = current
+            }
+        }
+        var resolved: [String: (info: PaneInfo, identity: WorkspacePaneIdentity)] = [:]
+        resolved.reserveCapacity(selected.count)
+        for (paneID, pane) in selected {
+            guard let identity = pane.workspaceIdentity else { continue }
+            resolved[paneID] = (pane, identity)
+        }
+        return resolved
+    }
+
     /// Resolve a CLI operation once; subsequent awaits must retain this identity.
     func captureWorkspacePane(target: String, expectedServerID: String? = nil) async throws -> (info: PaneInfo, identity: WorkspacePaneIdentity) {
         func read(_ target: String) async throws -> PaneInfo {
@@ -1902,7 +1969,7 @@ final public class TmuxService {
             }
         }
 
-        let tree = paneInfo.isEmpty ? nil : try await processTree()
+        let tree = paneInfo.isEmpty ? nil : try await processTree(panePIDs: Set(paneInfo.values.map(\.pid)))
         guard paneInfo.isEmpty || tree != nil else { return nil }
         return AgentProcessSnapshot(
             capturedAt: capturedAt,
@@ -4553,13 +4620,15 @@ final public class TmuxService {
     }
 
     /// Builds a `ProcessTree` from the current system state.
-    private func processTree() async throws -> ProcessTree? {
-        let psResult = try await processRunner.run(
-            executable: "/bin/ps",
-            arguments: ["-eo", "pid,ppid,comm"],
-            environment: nil,
-            timeout: 5
-        )
+    private func processTree(panePIDs: Set<String>? = nil) async throws -> ProcessTree? {
+        let psResult = try await ProcessRunner.$nativeProcessTreeRoots.withValue(panePIDs) {
+            try await processRunner.run(
+                executable: "/bin/ps",
+                arguments: ["-eo", "pid,ppid,comm"],
+                environment: nil,
+                timeout: 5
+            )
+        }
         guard psResult.isSuccess else { return nil }
         return try await ProcessTree.parse(psOutput: psResult.stdoutString)
     }
@@ -4616,7 +4685,7 @@ final public class TmuxService {
 
             guard !entries.isEmpty else { return [] }
 
-            let tree = try await processTree()
+            let tree = try await processTree(panePIDs: Set(entries.map(\.pid)))
             guard let tree else { return [] }
 
             var running: [RunningProcess] = []

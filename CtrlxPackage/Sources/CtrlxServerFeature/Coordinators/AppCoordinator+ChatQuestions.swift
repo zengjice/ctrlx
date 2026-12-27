@@ -18,11 +18,11 @@ extension AppCoordinator {
             let terminal = PluginQuestionTerminal(capture: { [self] in
                 try gate.validate(claim)
                 let capture = try await captureChatQuestion(instance, context: context)
-                return await AgentWorkflowComposerInspection.questionScreen(capture)
+                return AgentWorkflowComposerInspection.questionScreen(capture)
             }, send: { [self] input, expected in
                 try gate.validate(claim)
                 let capture = try await captureChatQuestion(instance, context: context)
-                let screen = await AgentWorkflowComposerInspection.questionScreen(capture)
+                let screen = AgentWorkflowComposerInspection.questionScreen(capture)
                 guard screen.matchesInput(expected) else {
                     throw AgentWorkflowError("The question changed before delivery. Check its terminal before trying again.")
                 }

@@ -115,19 +115,24 @@ extension AppCoordinator {
 
     func workflowLaunchCatalog(pluginID: String?, providerID: String?, refresh: Bool) async throws -> AgentWorkflowLaunchCatalog {
         let launchOptions = workflowAgentLaunchOptions()
-        var engines: [AgentWorkflowLaunchCatalog.Engine] = []
-        for option in launchOptions {
+        let supportsModelsByID: [String: Bool] = Dictionary(uniqueKeysWithValues: launchOptions.map { option in
             let core = pluginRegistry?.core(option.id)
-            let supportsModels = (core as? any AgentModelProviding)?.supportsLaunchModelSelection == true
-            let readiness = await inspectOrbieEngineReadiness(pluginID: option.id)
-            engines.append(.init(
-                id: option.id,
-                name: option.name,
-                providers: option.providers.map { .init(id: $0.id, name: $0.name) },
-                defaultProviderID: option.defaultProviderID,
-                supportsLaunchModelSelection: supportsModels,
-                unavailableReason: readiness.launchIssue
-            ))
+            return (option.id, (core as? any AgentModelProviding)?.supportsLaunchModelSelection == true)
+        })
+        async let readinessByID: [String: String?] = withTaskGroup(of: (String, String?).self) { group in
+            for option in launchOptions {
+                let id = option.id
+                group.addTask {
+                    let readiness = await self.inspectOrbieEngineReadiness(pluginID: id, refresh: refresh)
+                    return (id, readiness.launchIssue)
+                }
+            }
+            var issues: [String: String?] = [:]
+            issues.reserveCapacity(launchOptions.count)
+            for await (id, issue) in group {
+                issues[id] = issue
+            }
+            return issues
         }
         let sessionPanes: [PaneInfo]
         if refresh {
@@ -136,6 +141,17 @@ extension AppCoordinator {
             sessionPanes = liveRoutes
         } else {
             sessionPanes = tmuxService.panes
+        }
+        let resolvedIssues = await readinessByID
+        let engines: [AgentWorkflowLaunchCatalog.Engine] = launchOptions.map { option in
+            .init(
+                id: option.id,
+                name: option.name,
+                providers: option.providers.map { .init(id: $0.id, name: $0.name) },
+                defaultProviderID: option.defaultProviderID,
+                supportsLaunchModelSelection: supportsModelsByID[option.id] == true,
+                unavailableReason: resolvedIssues[option.id] ?? nil
+            )
         }
         let sessions = Self.workflowLaunchSessions(from: sessionPanes)
 

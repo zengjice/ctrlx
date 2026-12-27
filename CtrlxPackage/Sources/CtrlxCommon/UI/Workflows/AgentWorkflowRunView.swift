@@ -805,7 +805,10 @@ struct AgentWorkflowRunView: View {
     private func refresh() async {
         guard !changing, continuePrompt == nil, endpoint.isReady else { return }
         do {
-            let response = try await endpoint.request(.run(runID), hostID: hostID)
+            let previousRevision = state?.summary.revision
+            async let runTask = endpoint.request(.run(runID), hostID: hostID)
+            async let invocationsTask = endpoint.invocations(runID: runID, hostID: hostID)
+            let response = try await runTask
             guard var updated = response.run else { throw AgentWorkflowError("The Host did not return this workflow.") }
             try Task.checkCancellation()
             guard !changing, continuePrompt == nil, updated.summary.revision >= (state?.summary.revision ?? 0) else { return }
@@ -822,7 +825,16 @@ struct AgentWorkflowRunView: View {
                 viewedCompletion = true
             }
             syncInlineRoundLimit(with: updated, force: !hadState || updated.summary.status != .paused)
-            let invocations = try await endpoint.invocations(runID: runID, hostID: hostID)
+            var invocations = try await invocationsTask
+            let invocationsByID = Dictionary(invocations.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            let historyMayLagRun = (previousRevision != nil && updated.summary.revision != previousRevision)
+                || updated.nodes.contains { node in
+                    guard let latest = node.invocation else { return false }
+                    return invocationsByID[latest.id] != latest
+                }
+            if historyMayLagRun {
+                invocations = try await endpoint.invocations(runID: runID, hostID: hostID)
+            }
             try Task.checkCancellation()
             guard !changing, continuePrompt == nil, updated.summary.revision >= (state?.summary.revision ?? 0) else { return }
             history = invocations

@@ -9865,6 +9865,7 @@ public struct MainView: View {
             hostSupportsForkModelCustomization: hostID.map { store?.hostsSupportingAgentForkModelCustomization.contains($0) == true } ?? true,
             hostForkModelCustomizationPluginIDs: hostID.map { store?.forkModelCustomizationPluginIDs(for: $0) ?? [] } ?? ["codex", "claude-code", "antigravity"],
             prepare: { source in
+                let includePreview = !source.supportsFork
                 if let hostID {
                     if let reason = agentForkUnavailableReason(hostID: hostID) {
                         throw AgentForkError(reason)
@@ -9872,11 +9873,35 @@ public struct MainView: View {
                     guard let connection = coordinator.viewerConnectionManager?.connection(for: hostID) else {
                         throw AgentForkError("Viewer connection is unavailable.")
                     }
-                    let response = try await connection.sendCommand(PrepareAgentFork(source: source), paneId: "", timeout: PrepareAgentFork.commandTimeout, inputBinding: inputState?.binding(paneID: source.paneID) ?? .unavailable).get()
+                    let response = try await connection.sendCommand(
+                        PrepareAgentFork(source: source, includeHandoffPreview: includePreview),
+                        paneId: "",
+                        timeout: PrepareAgentFork.commandTimeout,
+                        inputBinding: inputState?.binding(paneID: source.paneID) ?? .unavailable
+                    ).get()
                     guard let preparation = response.forkPreparation else { throw AgentForkError("Host returned no Fork preparation.") }
                     return preparation
                 }
-                return try await coordinator.prepareAgentFork(source)
+                return try await coordinator.prepareAgentFork(source, includeHandoffPreview: includePreview)
+            },
+            prepareHandoffPreview: { source in
+                if let hostID {
+                    if let reason = agentForkUnavailableReason(hostID: hostID) {
+                        throw AgentForkError(reason)
+                    }
+                    guard let connection = coordinator.viewerConnectionManager?.connection(for: hostID) else {
+                        throw AgentForkError("Viewer connection is unavailable.")
+                    }
+                    let response = try await connection.sendCommand(
+                        PrepareAgentFork(source: source, includeHandoffPreview: true),
+                        paneId: "",
+                        timeout: PrepareAgentFork.commandTimeout,
+                        inputBinding: inputState?.binding(paneID: source.paneID) ?? .unavailable
+                    ).get()
+                    guard let preparation = response.forkPreparation else { throw AgentForkError("Host returned no Fork preparation.") }
+                    return preparation
+                }
+                return try await coordinator.prepareAgentFork(source, includeHandoffPreview: true)
             },
             fork: { request in try await createAgentFork(request, hostID: hostID, inputState: inputState) }
         )

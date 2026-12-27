@@ -468,6 +468,291 @@
             #expect(listRequests.last == ListRoomDirectories(path: "/repo/child-0/", includeHidden: false))
         }
 
+        @Test("Deferred Handoff preview loads on demand only when switching to Context Fork")
+        func deferredHandoffPreviewLoadsOnDemand() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let source = try #require(AgentForkSource(pane: .init(
+                paneId: "%9", sessionName: "fixture", currentPath: "/repo",
+                agentSession: .init(paneId: "%9", pluginID: "codex"), claudeSessionID: UUID().uuidString
+            )))
+            let lightPrep = AgentForkPreparation(
+                source: source,
+                worktree: nil,
+                handoffTargets: [.init(pluginID: "codex", displayName: "Codex", isNativeFork: true)],
+                handoffPreview: nil
+            )
+            let fullPrep = AgentForkPreparation(
+                source: source,
+                worktree: nil,
+                handoffTargets: [.init(pluginID: "codex", displayName: "Codex", isNativeFork: true)],
+                handoffPreview: .init(
+                    sourcePluginID: "codex",
+                    sourceDisplayName: "Codex",
+                    totalItemCount: 4,
+                    includedItemCount: 4,
+                    omittedItemCount: 0,
+                    estimatedBytes: 256,
+                    targetMaximumInputBytes: 65_536,
+                    truncated: false
+                )
+            )
+            var prepareCalls = 0
+            var previewCalls = 0
+            let configuration = AgentForkConfiguration(
+                sources: [source],
+                hostSupportsHandoff: true,
+                hostSupportsSameAgentContextFork: true,
+                prepare: { _ in
+                    prepareCalls += 1
+                    return lightPrep
+                },
+                prepareHandoffPreview: { _ in
+                    previewCalls += 1
+                    return fullPrep
+                },
+                fork: { _ in }
+            )
+            let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+            host.sizingOptions = []
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+
+            try await wait("native mode ready without preview") { values(host).contains("Codex (Native Fork)") }
+            #expect(prepareCalls == 1)
+            #expect(previewCalls == 0)
+
+            let toggle = try #require(nodes(host).first { attribute("accessibilityLabel", $0) as? String == "Use Context Fork" })
+            #expect(action("accessibilityPerformPress", on: toggle))
+            try await wait("deferred preview loaded") { previewCalls == 1 && values(host).contains("Continuation Instruction") }
+            #expect(previewCalls == 1)
+        }
+
+        @Test("R03: Deferred Handoff preview merges Handoff fields without overwriting confirmed Worktree HEAD")
+        func deferredPreviewPreservesConfirmedWorktreeBaseline() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let source = try #require(AgentForkSource(pane: .init(
+                paneId: "%10", sessionName: "fixture", currentPath: "/repo",
+                agentSession: .init(paneId: "%10", pluginID: "codex"), claudeSessionID: UUID().uuidString
+            )))
+            let lightPrep = AgentForkPreparation(
+                source: source,
+                worktree: .init(repositoryRoot: "/repo", primaryRoot: "/repo", head: "head-A", relativeDirectory: "", hasUncommittedChanges: true),
+                handoffTargets: [.init(pluginID: "codex", displayName: "Codex", isNativeFork: true)],
+                handoffPreview: nil
+            )
+            let fullPrepWithMovedHead = AgentForkPreparation(
+                source: source,
+                worktree: .init(repositoryRoot: "/repo", primaryRoot: "/repo", head: "head-B", relativeDirectory: "", hasUncommittedChanges: true),
+                handoffTargets: [.init(pluginID: "codex", displayName: "Codex", isNativeFork: true)],
+                handoffPreview: .init(
+                    sourcePluginID: "codex", sourceDisplayName: "Codex",
+                    totalItemCount: 2, includedItemCount: 2, omittedItemCount: 0,
+                    estimatedBytes: 128, targetMaximumInputBytes: 65_536, truncated: false
+                )
+            )
+            // Pure helper check first.
+            let merged = AgentForkPanel.mergingDeferredHandoffPreview(fullPrepWithMovedHead, into: lightPrep)
+            #expect(merged.worktree?.head == "head-A")
+            #expect(merged.handoffPreview?.totalItemCount == 2)
+
+            // End-to-end panel check: confirm dirty worktree at HEAD A, load deferred preview returning HEAD B,
+            // switch back to Native Fork and submit -> expectedHead must remain HEAD A.
+            var submitted: ForkAgentSession?
+            var previewCalls = 0
+            let configuration = AgentForkConfiguration(
+                sources: [source],
+                hostSupportsHandoff: true,
+                hostSupportsSameAgentContextFork: true,
+                prepare: { _ in lightPrep },
+                prepareHandoffPreview: { _ in
+                    previewCalls += 1
+                    return fullPrepWithMovedHead
+                },
+                fork: { submitted = $0 }
+            )
+            let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+            host.sizingOptions = []
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+
+            try await wait("native loaded") { values(host).contains("Codex (Native Fork)") }
+            let wtToggle = try #require(nodes(host).first {
+                attribute("accessibilityLabel", $0) as? String == "In New Worktree"
+                    || attribute("accessibilityIdentifier", $0) as? String == "agentFork.worktree"
+            })
+            #expect(action("accessibilityPerformPress", on: wtToggle))
+            try await wait("dirty ack shown") {
+                nodes(host).contains {
+                    attribute("accessibilityLabel", $0) as? String == "I understand the source has changes that will not be copied"
+                }
+            }
+            let ack = try #require(nodes(host).first {
+                attribute("accessibilityLabel", $0) as? String == "I understand the source has changes that will not be copied"
+            })
+            #expect(action("accessibilityPerformPress", on: ack))
+            try await wait("dirty ack checked") {
+                (attribute("accessibilityValue", ack) as? NSNumber)?.intValue == 1
+            }
+
+            let ctxToggle = try #require(nodes(host).first { attribute("accessibilityLabel", $0) as? String == "Use Context Fork" })
+            #expect(action("accessibilityPerformPress", on: ctxToggle))
+            try await wait("deferred preview merged") { previewCalls == 1 && values(host).contains("Continuation Instruction") }
+
+            // Toggle back to Native Fork, enter branch name, submit, and confirm HEAD A is preserved.
+            let ctxToggleOff = try #require(nodes(host).first { attribute("accessibilityLabel", $0) as? String == "Use Context Fork" })
+            #expect(action("accessibilityPerformPress", on: ctxToggleOff))
+            try await wait("back to native") { values(host).contains("Codex (Native Fork)") }
+            let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+            name.stringValue = "wt-head-a"
+            name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+            try await wait("submit enabled") {
+                nodes(host).contains {
+                    (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork")
+                        && action("isAccessibilityEnabled", on: $0)
+                }
+            }
+            let create = try #require(nodes(host).first {
+                attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                    || attribute("accessibilityLabel", $0) as? String == "Fork"
+            })
+            #expect(action("accessibilityPerformPress", on: create))
+            try await wait("submitted") { submitted != nil }
+            #expect(submitted?.worktree?.expectedHead == "head-A")
+            #expect(submitted?.worktree?.allowUncommittedChanges == true)
+        }
+
+        @Test("R04: Deferred preview dropping a selected return target clears returnToHandoffID and restores actionable controls", arguments: [nil, "Wait for the source Agent to finish its current turn."] as [String?])
+        func deferredPreviewDroppingReturnTargetRestoresForm(unavailableReason: String?) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let source = try #require(AgentForkSource(pane: .init(
+                paneId: "%11", sessionName: "fixture", currentPath: "/repo",
+                agentSession: .init(paneId: "%11", pluginID: "codex"), claudeSessionID: UUID().uuidString
+            )))
+            let priorSource = try #require(AgentForkSource(pane: .init(
+                paneId: "%2", sessionName: "fixture", currentPath: "/repo",
+                agentSession: .init(paneId: "%2", pluginID: "codex"), claudeSessionID: UUID().uuidString
+            )))
+            let returnID = UUID()
+            let lightPrep = AgentForkPreparation(
+                source: source,
+                worktree: nil,
+                handoffTargets: [.init(pluginID: "codex", displayName: "Codex", isNativeFork: true)],
+                handoffPreview: nil,
+                handoffReturnTargets: [.init(id: returnID, source: priorSource, unavailableReason: nil)]
+            )
+            let fullPrepWithoutReturn = AgentForkPreparation(
+                source: source,
+                worktree: nil,
+                handoffTargets: [.init(pluginID: "codex", displayName: "Codex", isNativeFork: true)],
+                handoffPreview: unavailableReason == nil ? .init(
+                    sourcePluginID: "codex", sourceDisplayName: "Codex",
+                    totalItemCount: 2, includedItemCount: 2, omittedItemCount: 0,
+                    estimatedBytes: 128, targetMaximumInputBytes: 65_536, truncated: false
+                ) : nil,
+                handoffUnavailableReason: unavailableReason,
+                handoffReturnTargets: []
+            )
+            var previewCalls = 0
+            var submitted: ForkAgentSession?
+            let configuration = AgentForkConfiguration(
+                sources: [source],
+                hostSupportsHandoff: true,
+                hostSupportsSameAgentContextFork: true,
+                prepare: { _ in lightPrep },
+                prepareHandoffPreview: { _ in
+                    previewCalls += 1
+                    return fullPrepWithoutReturn
+                },
+                fork: { submitted = $0 }
+            )
+            let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+            host.sizingOptions = []
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+
+            try await wait("return picker shown") {
+                values(host).contains("New conversation")
+            }
+
+            final class ReturnMenuSelector: NSObject {
+                let targetTitle: String
+                var selected = false
+                init(_ targetTitle: String) { self.targetTitle = targetTitle }
+                @objc func opened(_ notification: Notification) {
+                    guard let menu = notification.object as? NSMenu,
+                          let item = menu.items.first(where: { $0.title.contains(targetTitle) }) else { return }
+                    let idx = menu.index(of: item)
+                    if idx >= 0 {
+                        menu.performActionForItem(at: idx)
+                        selected = true
+                    }
+                    menu.cancelTrackingWithoutAnimation()
+                }
+            }
+            let selector = ReturnMenuSelector("Previous conversation · pane %2")
+            NotificationCenter.default.addObserver(
+                selector,
+                selector: #selector(ReturnMenuSelector.opened(_:)),
+                name: NSMenu.didBeginTrackingNotification,
+                object: nil
+            )
+            defer { NotificationCenter.default.removeObserver(selector) }
+            let pickerControl = try #require(nodes(host).first {
+                attribute("accessibilityValue", $0) as? String == "New conversation"
+                    && ($0.responds(to: NSSelectorFromString("accessibilityPerformPress"))
+                        || $0.responds(to: NSSelectorFromString("accessibilityPerformShowMenu")))
+            })
+            _ = action("accessibilityPerformPress", on: pickerControl)
+            if !selector.selected {
+                _ = action("accessibilityPerformShowMenu", on: pickerControl)
+            }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(selector.selected)
+
+            try await wait("return target cleared and form restored") {
+                previewCalls == 1
+                    && nodes(host).contains { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" }
+            }
+            let expectedReasonFragment = unavailableReason ?? "previous conversation can no longer be continued"
+            try await wait("stale return reason shown") {
+                values(host).contains { $0.contains(expectedReasonFragment) }
+            }
+            #expect(values(host).contains { $0.contains(expectedReasonFragment) })
+
+            // Verify the restored Native Fork form can actually submit.
+            let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+            name.stringValue = "recovered-fork"
+            name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+            try await wait("recovered submit enabled") {
+                nodes(host).contains {
+                    (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork")
+                        && action("isAccessibilityEnabled", on: $0)
+                }
+            }
+            let create = try #require(nodes(host).first {
+                attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                    || attribute("accessibilityLabel", $0) as? String == "Fork"
+            })
+            #expect(action("accessibilityPerformPress", on: create))
+            try await wait("submitted") { submitted != nil }
+            #expect(submitted?.returnToHandoffID == nil)
+            #expect(submitted?.windowName == "recovered-fork")
+        }
+
         private func wait(_ stage: String, _ condition: () -> Bool) async throws {
             for _ in 0..<100 {
                 if condition() {

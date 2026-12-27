@@ -200,8 +200,14 @@ public struct PrepareAgentFork: CommandSpec, Equatable {
     /// Large native transcripts require a complete streamed integrity check.
     public static let commandTimeout: TimeInterval = 180
     public let source: AgentForkSource
-    public init(source: AgentForkSource) {
+    /// When `false`, the Host returns lightweight cross-Agent target options
+    /// without exporting and parsing the full native transcript for preview.
+    /// `nil` (older Viewers and CLI) defaults to `true` for full compatibility.
+    public let includeHandoffPreview: Bool?
+
+    public init(source: AgentForkSource, includeHandoffPreview: Bool? = nil) {
         self.source = source
+        self.includeHandoffPreview = includeHandoffPreview
     }
 
     public var commandType: CommandType {

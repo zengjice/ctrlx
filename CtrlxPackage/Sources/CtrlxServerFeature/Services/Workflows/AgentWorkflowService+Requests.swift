@@ -8,8 +8,10 @@ extension AgentWorkflowService {
         guard request.version == AgentWorkflowWire.version else {
             throw AgentWorkflowError("Update CtrlX to use this workflow protocol version.")
         }
-        guard try JSONEncoder().encode(request).count <= request.maximumEncodedBytes else {
-            throw AgentWorkflowError("The workflow request is too large.")
+        if !request.operation.isFixedSizeRead {
+            guard try JSONEncoder().encode(request).count <= request.maximumEncodedBytes else {
+                throw AgentWorkflowError("The workflow request is too large.")
+            }
         }
         let archive = try await snapshot()
         guard (request.expectedHostID == nil && !request.operation.isMutation) || request.expectedHostID == archive.hostID else {
@@ -36,7 +38,13 @@ extension AgentWorkflowService {
             let instances = offset == 0 ? try await refreshInstancesCatalog() : archive.instances
             response.instances = try Self.page(instances, offset: offset)
         case let .definitions(offset):
-            response.definitions = try Self.page(archive.definitions.map { AgentWorkflowDefinitionSummary($0.resolvingAgents(in: archive.instances), includingAgents: true) }, offset: offset)
+            let total = archive.definitions.count
+            guard (0...total).contains(offset) else { throw AgentWorkflowError("The workflow list changed. Reload it.") }
+            let slice = archive.definitions
+                .dropFirst(offset)
+                .prefix(AgentWorkflowWire.maximumPageItems)
+                .map { AgentWorkflowDefinitionSummary($0.resolvingAgents(in: archive.instances), includingAgents: true) }
+            response.definitions = try Self.pageSlice(slice, totalCount: total, offset: offset)
         case let .definition(id):
             guard let definition = archive.definitions.first(where: { $0.id == id }) else {
                 throw AgentWorkflowError("This workflow configuration no longer exists.")
@@ -73,15 +81,21 @@ extension AgentWorkflowService {
                 backgroundWaitingInvocationIDs: current.backgroundWaitingInvocationIDs(in: run)
             )
         case let .runs(offset):
+            let total = archive.runs.count
+            guard (0...total).contains(offset) else { throw AgentWorkflowError("The workflow list changed. Reload it.") }
             let configuration = await retryConfiguration()
-            response.runs = try Self.page(archive.runs.reversed().map {
-                AgentWorkflowRunSummary(
-                    $0,
-                    includingAgents: true,
-                    automaticRetry: retryStatus(for: $0, in: archive, configuration: configuration),
-                    backgroundWaitingInvocationIDs: archive.backgroundWaitingInvocationIDs(in: $0)
-                )
-            }, offset: offset)
+            let slice = archive.runs.reversed()
+                .dropFirst(offset)
+                .prefix(AgentWorkflowWire.maximumPageItems)
+                .map {
+                    AgentWorkflowRunSummary(
+                        $0,
+                        includingAgents: true,
+                        automaticRetry: retryStatus(for: $0, in: archive, configuration: configuration),
+                        backgroundWaitingInvocationIDs: archive.backgroundWaitingInvocationIDs(in: $0)
+                    )
+                }
+            response.runs = try Self.pageSlice(slice, totalCount: total, offset: offset)
         case let .run(id):
             response.run = try await runState(Self.run(id, in: archive), in: archive)
         case let .acknowledgeNotification(runID, eventID):
@@ -94,11 +108,14 @@ extension AgentWorkflowService {
             response.definition = try Self.run(id, in: archive).definition
         case let .invocations(runID, offset):
             let run = try Self.run(runID, in: archive)
+            let total = run.invocations.count
+            guard (0...total).contains(offset) else { throw AgentWorkflowError("The workflow list changed. Reload it.") }
             let backgroundWaiting = archive.backgroundWaitingInvocationIDs(in: run)
-            response.invocations = try Self.page(
-                run.invocations.map { AgentWorkflowInvocationSummary($0, waitingForBackgroundWork: backgroundWaiting.contains($0.id)) },
-                offset: offset
-            )
+            let slice = run.invocations
+                .dropFirst(offset)
+                .prefix(AgentWorkflowWire.maximumPageItems)
+                .map { AgentWorkflowInvocationSummary($0, waitingForBackgroundWork: backgroundWaiting.contains($0.id)) }
+            response.invocations = try Self.pageSlice(slice, totalCount: total, offset: offset)
         case let .text(runID, invocationID, part, offset):
             let run = try Self.run(runID, in: archive)
             guard let invocation = run.invocations.first(where: { $0.id == invocationID }) else {
@@ -254,15 +271,28 @@ extension AgentWorkflowService {
 
     private static func page<Item>(_ items: [Item], offset: Int) throws -> AgentWorkflowPage<Item> {
         guard (0...items.count).contains(offset) else { throw AgentWorkflowError("The workflow list changed. Reload it.") }
+        let slice = Array(items.dropFirst(offset).prefix(AgentWorkflowWire.maximumPageItems))
+        return try pageSlice(slice, totalCount: items.count, offset: offset)
+    }
+
+    private static func pageSlice<Item>(_ slice: [Item], totalCount: Int, offset: Int) throws -> AgentWorkflowPage<Item> {
+        guard (0...totalCount).contains(offset) else { throw AgentWorkflowError("The workflow list changed. Reload it.") }
+        let encoder = JSONEncoder()
+        let budget = AgentWorkflowWire.maximumEncodedBytes / 2
         var selected: [Item] = []
-        for item in items.dropFirst(offset).prefix(AgentWorkflowWire.maximumPageItems) {
-            let proposed = selected + [item]
-            guard try JSONEncoder().encode(proposed).count <= AgentWorkflowWire.maximumEncodedBytes / 2 else { break }
-            selected = proposed
+        selected.reserveCapacity(slice.count)
+        // Exact compact JSON array length: "[" + items joined by "," + "]".
+        var encodedBytes = 2
+        for item in slice {
+            let itemBytes = try encoder.encode(item).count
+            let nextBytes = encodedBytes + (selected.isEmpty ? 0 : 1) + itemBytes
+            guard nextBytes <= budget else { break }
+            selected.append(item)
+            encodedBytes = nextBytes
         }
-        guard !selected.isEmpty || offset == items.count else { throw AgentWorkflowError("A workflow list entry is too large.") }
+        guard !selected.isEmpty || offset == totalCount else { throw AgentWorkflowError("A workflow list entry is too large.") }
         let next = offset + selected.count
-        return .init(items: selected, nextOffset: next < items.count ? next : nil)
+        return .init(items: selected, nextOffset: next < totalCount ? next : nil)
     }
 
     private static func textPage(_ text: String, offset: Int) throws -> AgentWorkflowTextPage {

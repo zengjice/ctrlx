@@ -738,4 +738,62 @@ struct AgentWorkflowWireTests {
         ompSession.markHandled()
         #expect(ompSession.state == .idle && ompSession.completionID == nil)
     }
+
+    @Test("Workflow UI reads and responses schedule at state priority with independent read ordering while bulk attachments stay background")
+    func workflowTrafficPriorityAndOrdering() {
+        let hostID = UUID()
+        let runID = UUID()
+        let pane = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let readOps: [ManageAgentWorkflows.Operation] = [
+            .definitions(offset: 0),
+            .runs(offset: 0),
+            .run(runID),
+            .catalog(offset: 0),
+            .launchCatalog(pluginID: nil, providerID: nil, refresh: false),
+            .models(instanceID: UUID(), refresh: false),
+            .terminal(pane),
+            .invocations(runID: runID, offset: 0),
+            .attachments([UUID()]),
+        ]
+        for op in readOps {
+            let cmd = CommandMessage(paneId: "", command: .manageAgentWorkflows(.init(op, expectedHostID: hostID)))
+            let msg = WebSocketMessage.command(cmd)
+            #expect(msg.transportSchedulingPriority == RelayTrafficClass.state.priority)
+            #expect(msg.transportOrderingKey == "read:\(cmd.id.uuidString)")
+        }
+
+        let attachmentRead = CommandMessage(paneId: "", command: .manageAgentWorkflows(.init(.attachmentChunk(id: UUID(), offset: 0), expectedHostID: hostID)))
+        #expect(WebSocketMessage.command(attachmentRead).transportSchedulingPriority == RelayTrafficClass.background.priority)
+        #expect(WebSocketMessage.command(attachmentRead).transportOrderingKey == "read:\(attachmentRead.id.uuidString)")
+
+        let uploadID = UUID()
+        let attachmentUpload = CommandMessage(
+            paneId: "",
+            command: .manageAgentWorkflows(.init(.uploadAttachment(.append(id: uploadID, offset: 0, data: Data([1, 2, 3]))), expectedHostID: hostID))
+        )
+        let uploadMessage = WebSocketMessage.command(attachmentUpload)
+        #expect(uploadMessage.trafficClass == .background)
+        #expect(uploadMessage.transportSchedulingPriority == RelayTrafficClass.background.priority)
+        #expect(uploadMessage.transportOrderingKey == "workflow-upload:\(uploadID.uuidString)")
+
+        let mutation = CommandMessage(paneId: "", command: .manageAgentWorkflows(.init(.pause(runID, expectedRevision: 1), expectedHostID: hostID)))
+        #expect(WebSocketMessage.command(mutation).trafficClass == .interactive)
+        #expect(WebSocketMessage.command(mutation).transportSchedulingPriority == RelayTrafficClass.interactive.priority)
+        #expect(WebSocketMessage.command(mutation).transportOrderingKey == "commands")
+
+        let uiResponse = WebSocketMessage.commandResponse(.init(commandId: UUID(), success: true, agentWorkflow: .init(hostID: hostID)))
+        #expect(uiResponse.transportSchedulingPriority == RelayTrafficClass.state.priority)
+
+        var chunkPayload = AgentWorkflowResponse(hostID: hostID)
+        chunkPayload.attachmentChunk = .init(id: UUID(), offset: 0, data: Data([1, 2, 3]))
+        let chunkResponse = WebSocketMessage.commandResponse(.init(commandId: UUID(), success: true, agentWorkflow: chunkPayload))
+        #expect(chunkResponse.transportSchedulingPriority == RelayTrafficClass.background.priority)
+
+        #expect(ManageAgentWorkflows.Operation.catalog(offset: 0).isFixedSizeRead)
+        #expect(ManageAgentWorkflows.Operation.runs(offset: 0).isFixedSizeRead)
+        #expect(!ManageAgentWorkflows.Operation.launchCatalog(pluginID: nil, providerID: nil, refresh: false).isFixedSizeRead)
+        #expect(!ManageAgentWorkflows.Operation.models(instanceID: UUID(), refresh: false).isFixedSizeRead)
+        #expect(!ManageAgentWorkflows.Operation.terminal(pane).isFixedSizeRead)
+        #expect(!ManageAgentWorkflows.Operation.pause(runID, expectedRevision: 1).isFixedSizeRead)
+    }
 }

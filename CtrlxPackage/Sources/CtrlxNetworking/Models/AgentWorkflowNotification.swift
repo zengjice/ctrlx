@@ -64,8 +64,8 @@ public struct AgentWorkflowCompletedAlert: Codable, Equatable, Hashable, Sendabl
     public static let maximumSnapshotBytes = 32 * 1_024
 
     /// Maximum number of individual completed workflow items carried in one
-    /// snapshot (matches `AgentWorkflowWire.maximumPageItems`).
-    public static let maximumSnapshotItems = AgentWorkflowWire.maximumPageItems
+    /// snapshot so `SessionStateMessage` frames stay compact and bounded.
+    public static let maximumSnapshotItems = 40
 
     /// Safety margin reserved for `withPairId(_:)` substitution and framing.
     public static let frameHeadroomMarginBytes = 512

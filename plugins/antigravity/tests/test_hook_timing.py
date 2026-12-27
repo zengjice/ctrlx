@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import stat
 import struct
 import tempfile
@@ -101,6 +102,76 @@ class HookTimingTests(unittest.TestCase):
                 self.assertNotIn('nativeTurnID', frame['payload'])
                 self.assertNotIn('input', frame['payload'])
                 self.assertNotIn('CTRLX_NATIVE_TOOL_PERMISSION', frame['context'])
+
+    def test_subagent_session_start_is_dropped_without_forwarding(self):
+        parent_id = str(uuid.uuid4())
+        db_path = self.root/'conversation_summaries.db'
+        connection = sqlite3.connect(db_path)
+        connection.execute(
+            'CREATE TABLE conversation_summaries('
+            'conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, '
+            'spawner_conversation_id TEXT, nesting_depth INTEGER, non_top_level INTEGER, battle_id TEXT)'
+        )
+        connection.commit()
+        try:
+            for case in ('summary_subagent', 'summary_battle', 'system_message_transcript', 'user_implicit_transcript', 'payload_subagent'):
+                with self.subTest(case=case):
+                    sub_id = str(uuid.uuid4())
+                    artifact = self.root/'brain'/sub_id
+                    artifact.mkdir(parents=True, exist_ok=True)
+                    transcript = artifact/'transcript.jsonl'
+                    if transcript.exists():
+                        transcript.unlink()
+                    self.payload = dict(
+                        conversationId=sub_id,
+                        artifactDirectoryPath=str(artifact),
+                        transcriptPath=str(transcript),
+                        hookEventName='SessionStart',
+                    )
+                    if case == 'summary_subagent':
+                        connection.execute(
+                            'INSERT INTO conversation_summaries VALUES(?, ?, ?, 1, 1, ?)',
+                            (sub_id, parent_id, parent_id, ''),
+                        )
+                        connection.commit()
+                    elif case == 'summary_battle':
+                        connection.execute(
+                            'INSERT INTO conversation_summaries VALUES(?, ?, ?, 0, 0, ?)',
+                            (sub_id, '', '', 'battle-arm-1'),
+                        )
+                        connection.commit()
+                    elif case == 'system_message_transcript':
+                        transcript.write_text(json.dumps(dict(step_index=0, type='SYSTEM_MESSAGE', source='SYSTEM', content='Subagent prompt')) + '\n')
+                    elif case == 'user_implicit_transcript':
+                        transcript.write_text(json.dumps(dict(step_index=0, type='USER_INPUT', source='USER_IMPLICIT', content='Subagent task')) + '\n')
+                    elif case == 'payload_subagent':
+                        self.payload['isSubagent'] = True
+                    # No socket exists at SOCKET_PATH: forwarding would raise FileNotFoundError.
+                    self.invoke()
+                    self.assertEqual(self.records()[-1]['stage'], 'dropped_non_top_level')
+
+            # Preserved working path: top-level root conversation still forwards SessionStart before first input.
+            root_id = str(uuid.uuid4())
+            root_artifact = self.root/'brain'/root_id
+            root_artifact.mkdir(parents=True, exist_ok=True)
+            root_transcript = root_artifact/'transcript.jsonl'
+            connection.execute(
+                'INSERT INTO conversation_summaries VALUES(?, ?, ?, 0, 0, ?)',
+                (root_id, '', '', ''),
+            )
+            connection.commit()
+            Path(self.hook.SOCKET_PATH).unlink(missing_ok=True)
+            self.payload = dict(
+                conversationId=root_id,
+                artifactDirectoryPath=str(root_artifact),
+                transcriptPath=str(root_transcript),
+                hookEventName='SessionStart',
+            )
+            frame = self.receive()
+            self.assertEqual(frame['payload']['conversationId'], root_id)
+            self.assertNotIn('nativeTurnID', frame['payload'])
+        finally:
+            connection.close()
 
     def records(self):
         return [json.loads(line) for line in (self.logs/'hook-timing.jsonl').read_text().splitlines()]

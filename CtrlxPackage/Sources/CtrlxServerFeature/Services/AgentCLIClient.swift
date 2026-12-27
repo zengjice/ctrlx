@@ -125,6 +125,7 @@
         }
 
         var latestVersionForSource: (@Sendable (InstallableAgentCLI, AgentCLIReleaseSource) async throws -> String)?
+        var resolveExecutable: (@Sendable (InstallableAgentCLI, _ command: String) async -> String?)?
     }
 
     extension AgentCLIClient {
@@ -144,7 +145,8 @@
                 releaseSource: { agent, installation in
                     Self.releaseSource(for: agent, installation: installation)
                 },
-                latestVersionForSource: nil
+                latestVersionForSource: nil,
+                resolveExecutable: nil
             )
         }
 
@@ -163,7 +165,8 @@
                 maintain: maintain,
                 latestVersion: latestVersion,
                 releaseSource: releaseSource,
-                latestVersionForSource: nil
+                latestVersionForSource: nil,
+                resolveExecutable: nil
             )
         }
     }
@@ -200,8 +203,18 @@
                 },
                 latestVersionForSource: { agent, source in
                     try await latestVersion(for: agent, source: source)
+                },
+                resolveExecutable: { agent, command in
+                    await resolveExecutablePath(agent, command: command)
                 }
             )
+        }
+
+        @concurrent
+        private static func resolveExecutablePath(_ agent: InstallableAgentCLI, command: String) async -> String? {
+            @Dependency(LoginShellPath.self) var loginPath
+            let path = ProcessRunner.effectivePath(resolved: loginPath.resolve(), inherited: ProcessInfo.processInfo.environment["PATH"])
+            return executable(agent, command: command, searchPath: path)?.path
         }
 
         private static let claudeManagedControlKeys: Set = [

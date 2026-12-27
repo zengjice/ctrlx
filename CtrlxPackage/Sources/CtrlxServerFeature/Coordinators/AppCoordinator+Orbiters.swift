@@ -34,7 +34,7 @@ extension AppCoordinator {
                 // A targeted Fork inherits the invocation directly, like Quick Fork.
                 // It needs no provider choices, worktree scan or handoff preview.
                 if task.orbieForkCaller == nil {
-                    _ = try await prepareAgentFork(source, expectedWorkspacePane: current.workspacePane)
+                    _ = try await prepareAgentFork(source, expectedWorkspacePane: current.workspacePane, includeHandoffPreview: false)
                     let verified = try await verifiedRoleForkSource(expected, task: task)
                     guard current.matchesBinding(verified) else { throw AgentWorkflowError("The source conversation changed during Fork preparation.") }
                 }

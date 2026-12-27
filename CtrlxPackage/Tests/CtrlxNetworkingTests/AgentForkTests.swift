@@ -471,4 +471,31 @@ struct AgentForkTests {
         #expect(forwarded.supportsAgentForkModelCustomization == true)
         #expect(forwarded.agentForkModelCustomizationPluginIDs == ["codex", "claude-code", "antigravity"])
     }
+
+    @Test("PrepareAgentFork includeHandoffPreview preserves legacy nil default and explicit false/true round-trip")
+    func prepareAgentForkIncludeHandoffPreviewWireCompatibility() throws {
+        let codex = try #require(AgentForkSource(pane: PaneState(
+            paneId: "%1", sessionName: "work", tmuxWindowId: "@1", currentPath: "/repo",
+            agentSession: .init(paneId: "%1", pluginID: "codex"), claudeSessionID: UUID().uuidString
+        )))
+
+        // Legacy payload omits `includeHandoffPreview` -> decodes as nil (Host defaults to true).
+        let legacy = PrepareAgentFork(source: codex)
+        #expect(legacy.includeHandoffPreview == nil)
+        let decodedLegacy = try JSONDecoder().decode(PrepareAgentFork.self, from: JSONEncoder().encode(legacy))
+        #expect(decodedLegacy == legacy)
+        #expect(decodedLegacy.includeHandoffPreview == nil)
+
+        // Lightweight native prepare passes explicit false.
+        let lightweight = PrepareAgentFork(source: codex, includeHandoffPreview: false)
+        let decodedLight = try JSONDecoder().decode(PrepareAgentFork.self, from: JSONEncoder().encode(lightweight))
+        #expect(decodedLight == lightweight)
+        #expect(decodedLight.includeHandoffPreview == false)
+
+        // On-demand Handoff preview passes explicit true.
+        let full = PrepareAgentFork(source: codex, includeHandoffPreview: true)
+        let decodedFull = try JSONDecoder().decode(PrepareAgentFork.self, from: JSONEncoder().encode(full))
+        #expect(decodedFull == full)
+        #expect(decodedFull.includeHandoffPreview == true)
+    }
 }

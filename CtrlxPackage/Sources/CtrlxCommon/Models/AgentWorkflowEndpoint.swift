@@ -100,8 +100,10 @@ public struct AgentWorkflowEndpoint: Identifiable {
             throw AgentWorkflowError("Update CtrlX on the Host Mac to confirm cross-directory workflow starts.")
         }
         let command = ManageAgentWorkflows(operation, expectedHostID: hostID)
-        guard try JSONEncoder().encode(command).count <= command.maximumEncodedBytes else {
-            throw AgentWorkflowError("The workflow request is too large.")
+        if !operation.isFixedSizeRead {
+            guard try JSONEncoder().encode(command).count <= command.maximumEncodedBytes else {
+                throw AgentWorkflowError("The workflow request is too large.")
+            }
         }
         return command
     }

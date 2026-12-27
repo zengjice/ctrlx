@@ -98,19 +98,41 @@ extension AppCoordinator {
         try await captureAgentCommandIdentity(request.source, workspace: workspace) { request.matches($0, runtimeID: $1) }
     }
 
-    func captureAgentForkIdentity(_ source: AgentForkSource, runtimeID: String? = nil) async throws -> AgentSessionIdentity {
-        try await captureAgentCommandIdentity(source, workspace: source.workspaceIdentity) {
+    func captureAgentForkIdentity(
+        _ source: AgentForkSource,
+        runtimeID: String? = nil,
+        scanMode: AgentCommandScanMode = .fresh
+    ) async throws -> AgentSessionIdentity {
+        try await captureAgentCommandIdentity(
+            source,
+            workspace: source.workspaceIdentity,
+            scanMode: scanMode
+        ) {
             source.matches($0) && (runtimeID == nil || runtimeID == $1)
         }
     }
 
-    private func captureAgentCommandIdentity(_ source: AgentForkSource, workspace: WorkspacePaneIdentity?, matches: (AgentForkSource, String) -> Bool) async throws -> AgentSessionIdentity {
+    private func captureAgentCommandIdentity(
+        _ source: AgentForkSource,
+        workspace: WorkspacePaneIdentity?,
+        scanMode: AgentCommandScanMode = .fresh,
+        matches: (AgentForkSource, String) -> Bool
+    ) async throws -> AgentSessionIdentity {
         @Dependency(AgentSessionIdentityClient.self) var identities
-        windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
-        await refreshAgentCommandIdentity()
+        let detected: [String: TmuxService.DetectedAgentPane]?
+        switch scanMode {
+        case let .preloaded(scanned):
+            // Consume only the scan produced by this request's immediately
+            // preceding forced refresh; `nil` fails closed without ever falling
+            // back to `TmuxService`'s 1s cached snapshot or racing concurrent requests (R02).
+            detected = scanned
+        case .fresh:
+            windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
+            detected = await refreshAgentCommandIdentity()
+        }
         guard
             let registry = pluginRegistry,
-            let detected = await tmuxService.detectAgentPanesIfAvailable(processNamesByPlugin: registry.processNamesByPlugin, refreshSnapshot: true),
+            let detected,
             let process = detected[source.paneID], let state = windowManager.paneStates[source.paneID],
             let native = await identities.currentIdentity(in: state, detected: process), matches(native.source, native.runtimeID),
             workspace == nil || workspace?.isSamePane(as: native.source.workspaceIdentity) == true else {

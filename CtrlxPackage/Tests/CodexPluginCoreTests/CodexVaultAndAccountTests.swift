@@ -2184,6 +2184,304 @@ import Testing
                 }
             }
         }
+
+        @Test("Paginated rollout fast-path ordinal rewrite preserves embedded payload strings, falls back on escaped keys, and buffers large streams")
+        func paginatedRolloutFastOrdinalRewriteEdgeCases() throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent("ctrlx-codex-fast-ordinal-\(UUID().uuidString)")
+            let src = root.appendingPathComponent("src")
+            let dst = root.appendingPathComponent("dst")
+            let srcSessions = src.appendingPathComponent("sessions/2026/12/27")
+            try fm.createDirectory(at: srcSessions, withIntermediateDirectories: true)
+            try fm.createDirectory(at: dst, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: root) }
+
+            let sessionID = "01a29d8c-0000-70f0-a00e-eeeeeeeeeeee"
+            let url = srcSessions.appendingPathComponent("rollout-2026-12-27T02-00-00-\(sessionID).jsonl")
+            // Line 1 is thread_settings_applied (skipped -> shifts all subsequent ordinals by -1!),
+            // Line 2 has embedded `"ordinal":2` inside payload text + real top-level `"ordinal":2`,
+            // Line 3 has unicode-escaped top-level `\u006frdinal` key (must fall back cleanly to JSONSerialization).
+            let raw = """
+            {"ordinal":0,"timestamp":"2026-12-27T02:00:00.000Z","type":"session_meta","payload":{"id":"\(sessionID)","session_id":"\(sessionID)","history_mode":"paginated"}}
+            {"ordinal":1,"timestamp":"2026-12-27T02:00:01.000Z","type":"event_msg","payload":{"type":"thread_settings_applied","model":"gpt-5.4"}}
+            {"timestamp":"2026-12-27T02:00:02.000Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Keep literal \\"ordinal\\":2 untouched"}]},"ordinal":2,"type":"response_item"}
+            {"\\u006frdinal":3,"timestamp":"2026-12-27T02:00:03.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Escaped key fallback"}]}}
+            """ + "\n"
+            try Data(raw.utf8).write(to: url)
+
+            let cloned = try #require(try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: CodexForkRequest(
+                command: "/usr/bin/true",
+                targetConfigRoot: dst.path,
+                sourceConfigRoot: src.path,
+                sourceSessionID: sessionID,
+                sourceRolloutPath: url.path,
+                projectPath: root.path,
+                model: nil,
+                effort: nil
+            )))
+            let lines = try String(contentsOfFile: cloned.filePath, encoding: .utf8)
+                .split(separator: "\n")
+                .map { try #require(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+            #expect(lines.count == 3)
+            #expect((lines[0]["ordinal"] as? NSNumber)?.uint64Value == 0)
+            #expect((lines[1]["ordinal"] as? NSNumber)?.uint64Value == 1)
+            #expect((lines[2]["ordinal"] as? NSNumber)?.uint64Value == 2)
+
+            let line1Payload = try #require(lines[1]["payload"] as? [String: Any])
+            let line1Content = try #require((line1Payload["content"] as? [[String: Any]])?.first)
+            #expect((line1Content["text"] as? String) == #"Keep literal "ordinal":2 untouched"#)
+            let line2Payload = try #require(lines[2]["payload"] as? [String: Any])
+            let line2Content = try #require((line2Payload["content"] as? [[String: Any]])?.first)
+            #expect((line2Content["text"] as? String) == "Escaped key fallback")
+        }
+
+        @Test("R05: CodexProviderSyncCache serializes same-root concurrent syncs, verifies on-disk TOML before caching, and invalidates on external edits")
+        func codexProviderSyncCacheSerializesConcurrentUpdatesAndDetectsExternalEdits() async throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent("ctrlx-codex-synccache-\(UUID().uuidString)")
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: root) }
+            let configURL = root.appendingPathComponent("config.toml")
+
+            @Sendable func renderProviderTOML(_ profile: CodexProviderProfile, wireAPI: String = "responses", requiresOpenAIAuth: Bool = false) -> String {
+                """
+                [model_providers.\(profile.id)]
+                name = "\(profile.name)"
+                base_url = "\(profile.baseURL)"
+                env_key = "\(profile.environmentKey)"
+                wire_api = "\(wireAPI)"
+                requires_openai_auth = \(requiresOpenAIAuth ? "true" : "false")
+                """ + "\n"
+            }
+
+            let cache = CodexProviderSyncCache()
+            let profileOld = CodexProviderProfile(
+                id: "custom",
+                name: "Custom",
+                baseURL: "https://old.example.invalid/v1",
+                model: "gpt-5.4",
+                environmentKey: "CUSTOM_API_KEY"
+            )
+            let profileNew = CodexProviderProfile(
+                id: "custom",
+                name: "Custom",
+                baseURL: "https://new.example.invalid/v1",
+                model: "gpt-5.4",
+                environmentKey: "CUSTOM_API_KEY"
+            )
+
+            let startedA = AsyncStream<Void>.makeStream()
+            let releaseA = AsyncStream<Void>.makeStream()
+            let events = LockIsolated<[String]>([])
+
+            let taskA = Task {
+                try await cache.synchronize(root: root.path, providers: [profileOld]) {
+                    events.withValue { $0.append("startA") }
+                    startedA.continuation.yield(())
+                    startedA.continuation.finish()
+                    for await _ in releaseA.stream { break }
+                    try Data(renderProviderTOML(profileOld).utf8).write(to: configURL, options: .atomic)
+                    events.withValue { $0.append("endA") }
+                }
+            }
+
+            for await _ in startedA.stream { break }
+
+            // Start B while A is still mid-write on the same root; B must wait until A finishes and records.
+            let taskB = Task {
+                try await cache.synchronize(root: root.path, providers: [profileNew]) {
+                    events.withValue { $0.append("startB") }
+                    try Data(renderProviderTOML(profileNew).utf8).write(to: configURL, options: .atomic)
+                    events.withValue { $0.append("endB") }
+                }
+            }
+
+            try await Task.sleep(for: .milliseconds(30))
+            #expect(events.value == ["startA"])
+            releaseA.continuation.yield(())
+            releaseA.continuation.finish()
+
+            try await taskA.value
+            try await taskB.value
+            #expect(events.value == ["startA", "endA", "startB", "endB"])
+            #expect(try String(contentsOf: configURL, encoding: .utf8).contains("https://new.example.invalid/v1"))
+
+            // Subsequent sync with profileNew hits cache (0 extra writes).
+            let writeCount = LockIsolated(0)
+            try await cache.synchronize(root: root.path, providers: [profileNew]) {
+                writeCount.withValue { $0 += 1 }
+            }
+            #expect(writeCount.value == 0)
+
+            // Subsequent sync with profileOld misses cache (must NOT have bound B's stamp to A!).
+            try await cache.synchronize(root: root.path, providers: [profileOld]) {
+                writeCount.withValue { $0 += 1 }
+                try Data(renderProviderTOML(profileOld).utf8).write(to: configURL, options: .atomic)
+            }
+            #expect(writeCount.value == 1)
+
+            // External modification AFTER record invalidates cache and triggers re-sync.
+            let externalProfile = CodexProviderProfile(
+                id: "custom",
+                name: "Custom",
+                baseURL: "https://external.example.invalid/v1",
+                model: "gpt-5.4",
+                environmentKey: "CUSTOM_API_KEY"
+            )
+            try Data(renderProviderTOML(externalProfile).utf8).write(to: configURL, options: .atomic)
+            try await cache.synchronize(root: root.path, providers: [profileOld]) {
+                writeCount.withValue { $0 += 1 }
+                try Data(renderProviderTOML(profileOld).utf8).write(to: configURL, options: .atomic)
+            }
+            #expect(writeCount.value == 2)
+
+            // R05 (Round 2): External overwrite occurring AFTER config/batchWrite commits and
+            // BEFORE CodexProviderSyncCache.record runs must NOT be cached as profileNew.
+            try await cache.synchronize(root: root.path, providers: [profileNew]) {
+                writeCount.withValue { $0 += 1 }
+                // Simulate config/batchWrite writing profileNew, followed immediately by an external
+                // Codex process / editor overwriting the same provider before app-server exits.
+                try Data(renderProviderTOML(profileNew).utf8).write(to: configURL, options: .atomic)
+                try Data(renderProviderTOML(externalProfile).utf8).write(to: configURL, options: .atomic)
+            }
+            #expect(writeCount.value == 3)
+            // Next sync for profileNew MUST miss cache and rewrite config.toml!
+            try await cache.synchronize(root: root.path, providers: [profileNew]) {
+                writeCount.withValue { $0 += 1 }
+                try Data(renderProviderTOML(profileNew).utf8).write(to: configURL, options: .atomic)
+            }
+            #expect(writeCount.value == 4)
+            // Once on-disk config.toml genuinely matches profileNew, caching resumes.
+            try await cache.synchronize(root: root.path, providers: [profileNew]) {
+                writeCount.withValue { $0 += 1 }
+            }
+            #expect(writeCount.value == 4)
+
+            // Fail-closed TOML checks: ambiguous/duplicate/mismatched fields never return true.
+            #expect(!CodexProviderSyncCache.configTOMLMatches(
+                renderProviderTOML(profileNew, wireAPI: "chat"),
+                providers: [profileNew]
+            ))
+            #expect(!CodexProviderSyncCache.configTOMLMatches(
+                renderProviderTOML(profileNew, requiresOpenAIAuth: true),
+                providers: [profileNew]
+            ))
+            #expect(!CodexProviderSyncCache.configTOMLMatches(
+                renderProviderTOML(profileNew) + "\n" + renderProviderTOML(profileNew),
+                providers: [profileNew]
+            ))
+            #expect(!CodexProviderSyncCache.configTOMLMatches(
+                "model_providers.custom.base_url = \"https://evil.example.invalid/v1\"\n" + renderProviderTOML(profileNew),
+                providers: [profileNew]
+            ))
+        }
+
+        @Test("R09: Paginated rollout clone handles >1.2 MB multi-chunk streams, straddling 256 KB boundary lines, 512 KB flushes, trailing partials, and post-256 KB escaped image refs")
+        func paginatedRolloutMultiChunkBufferBoundaryAndEscapedImageChecks() throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent("ctrlx-codex-chunk-boundary-\(UUID().uuidString)")
+            let src = root.appendingPathComponent("src")
+            let dst = root.appendingPathComponent("dst")
+            let srcSessions = src.appendingPathComponent("sessions/2026/12/27")
+            try fm.createDirectory(at: srcSessions, withIntermediateDirectories: true)
+            try fm.createDirectory(at: dst, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: root) }
+
+            // 1. >1.2 MB rollout crossing multiple 256 KB read chunks and 512 KB write flushes:
+            //    - ordinal 1 is thread_settings_applied (skipped -> shifts all subsequent ordinals by -1)
+            //    - includes a 32 KB record deliberately straddling the 256 KB boundary
+            //    - ends with an un-flushed trailing partial JSON fragment (must be ignored safely on leaf)
+            let sessionID = "01a29d8c-0000-70f0-a00e-fefefefedede"
+            let url = srcSessions.appendingPathComponent("rollout-2026-12-27T02-05-00-\(sessionID).jsonl")
+            var data = Data()
+            data.reserveCapacity(1_400_000)
+            data.append(Data("""
+            {"ordinal":0,"timestamp":"2026-12-27T02:05:00.000Z","type":"session_meta","payload":{"id":"\(sessionID)","session_id":"\(sessionID)","history_mode":"paginated"}}
+            {"ordinal":1,"timestamp":"2026-12-27T02:05:01.000Z","type":"event_msg","payload":{"type":"thread_settings_applied","model":"gpt-5.4"}}
+            """.utf8))
+            data.append(0x0A)
+
+            let mediumPayload = String(repeating: "m", count: 2_000)
+            let straddlePayload = "STRADDLE_START_" + String(repeating: "s", count: 32_768) + "_STRADDLE_END"
+            var nextSourceOrdinal = 2
+            var insertedStraddle = false
+            while data.count < 1_280_000 {
+                if !insertedStraddle, data.count >= 250_000 {
+                    // Straddles the 256 * 1024 = 262,144 byte chunk boundary.
+                    let line = "{\"timestamp\":\"2026-12-27T02:05:02.000Z\",\"ordinal\":\(nextSourceOrdinal),\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\(straddlePayload)\"}]}}\n"
+                    data.append(Data(line.utf8))
+                    insertedStraddle = true
+                } else {
+                    let line = "{\"timestamp\":\"2026-12-27T02:05:02.000Z\",\"ordinal\":\(nextSourceOrdinal),\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\(mediumPayload)\"}]}}\n"
+                    data.append(Data(line.utf8))
+                }
+                nextSourceOrdinal += 1
+            }
+            let expectedBodyCount = nextSourceOrdinal - 2 // excludes ordinal 0 header and skipped ordinal 1
+            // Append an incomplete trailing partial line (no newline) to verify leaf tolerance.
+            data.append(Data("{\"ordinal\":\(nextSourceOrdinal),\"type\":\"response_item\",\"payload\":{\"partial".utf8))
+            try data.write(to: url)
+            #expect(insertedStraddle)
+            #expect(data.count > 1_280_000)
+
+            let cloned = try #require(try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: CodexForkRequest(
+                command: "/usr/bin/true",
+                targetConfigRoot: dst.path,
+                sourceConfigRoot: src.path,
+                sourceSessionID: sessionID,
+                sourceRolloutPath: url.path,
+                projectPath: root.path,
+                model: nil,
+                effort: nil
+            )))
+            let outLines = try String(contentsOfFile: cloned.filePath, encoding: .utf8).split(separator: "\n")
+            #expect(outLines.count == 1 + expectedBodyCount)
+            var sawStraddle = false
+            for (idx, rawLine) in outLines.enumerated() {
+                let obj = try #require(try JSONSerialization.jsonObject(with: Data(rawLine.utf8)) as? [String: Any])
+                #expect((obj["ordinal"] as? NSNumber)?.intValue == idx)
+                if idx > 0, let payload = obj["payload"] as? [String: Any],
+                   let content = payload["content"] as? [[String: Any]],
+                   let text = content.first?["text"] as? String,
+                   text.hasPrefix("STRADDLE_START_") {
+                    #expect(text == straddlePayload)
+                    sawStraddle = true
+                }
+            }
+            #expect(sawStraddle)
+
+            // 2. Escaped `\u0040codex-rollout-image:` placed AFTER the 256 KB read chunk boundary still fails closed.
+            let escapedID = "01a29d8c-0000-70f0-a00e-edededededed"
+            let escapedURL = srcSessions.appendingPathComponent("rollout-2026-12-27T02-06-00-\(escapedID).jsonl")
+            var escapedData = Data("""
+            {"ordinal":0,"timestamp":"2026-12-27T02:06:00.000Z","type":"session_meta","payload":{"id":"\(escapedID)","session_id":"\(escapedID)","history_mode":"paginated"}}
+            """.utf8)
+            escapedData.append(0x0A)
+            var ord = 1
+            while escapedData.count < 300_000 {
+                let line = "{\"ordinal\":\(ord),\"timestamp\":\"2026-12-27T02:06:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\(mediumPayload)\"}]}}\n"
+                escapedData.append(Data(line.utf8))
+                ord += 1
+            }
+            escapedData.append(Data("{\"ordinal\":\(ord),\"timestamp\":\"2026-12-27T02:06:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"\\u0040codex-rollout-image:deadbeef01234567\"}]}}\n".utf8))
+            try escapedData.write(to: escapedURL)
+
+            do {
+                _ = try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: CodexForkRequest(
+                    command: "/usr/bin/true",
+                    targetConfigRoot: dst.path,
+                    sourceConfigRoot: src.path,
+                    sourceSessionID: escapedID,
+                    sourceRolloutPath: escapedURL.path,
+                    projectPath: root.path,
+                    model: nil,
+                    effort: nil
+                ))
+                Issue.record("Expected post-256 KB escaped image blob reference to fail closed")
+            } catch let CodexCrossAccountForkError.rpcFailed(_, message) {
+                #expect(message.contains("@codex-rollout-image:"))
+            }
+        }
     }
 
     private actor DummyPluginHost: PluginHost {

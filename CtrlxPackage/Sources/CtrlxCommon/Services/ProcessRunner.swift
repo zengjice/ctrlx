@@ -64,6 +64,10 @@ public enum ProcessRunnerError: Error, LocalizedError {
 /// Use `@Dependency(ProcessRunner.self)` to access it.
 @DependencyClient
 public struct ProcessRunner: Sendable {
+    /// Optional root PIDs (e.g., tmux pane shell PIDs) for which `liveValue`'s
+    /// fast native `/bin/ps -eo pid,ppid,comm` implementation resolves full
+    /// `KERN_PROCARGS2` `argv[0]` names instead of scanning every system process.
+    @TaskLocal public static var nativeProcessTreeRoots: Set<String>?
     /// Runs a command and returns the result.
     public var run: @Sendable (
         _ executable: String,
@@ -252,7 +256,27 @@ extension ProcessRunner: DependencyKey {
     public static var liveValue: ProcessRunner {
         #if os(macOS)
             return ProcessRunner(
-                run: { try await execute($0, $1, $2, $3, maximumBytes: nil) },
+                run: { executable, arguments, environment, timeout in
+                    if
+                        executable == "/bin/ps",
+                        arguments == ["-eo", "pid,ppid,comm"],
+                        environment == nil {
+                        if let roots = nativeProcessTreeRoots {
+                            if let output = try await readNativeProcessTreeOutput(resolveFullNameForRoots: roots) {
+                                return ProcessResult(exitCode: 0, stdout: output, stderr: Data())
+                            }
+                        } else {
+                            try Task.checkCancellation()
+                            if
+                                let fast = await Task.detached(priority: .userInitiated, operation: {
+                                    DarwinProcessTable.psOutput()
+                                }).value {
+                                return ProcessResult(exitCode: 0, stdout: fast, stderr: Data())
+                            }
+                        }
+                    }
+                    return try await execute(executable, arguments, environment, timeout, maximumBytes: nil)
+                },
                 runWithLaunch: { executable, arguments, environment, timeout, launch in
                     try await execute(executable, arguments, environment, timeout, maximumBytes: nil, launch: launch)
                 },
@@ -574,6 +598,310 @@ extension ProcessRunner: DependencyKey {
 
         func markTimedOut() {
             lock.withLock { _timedOut = true }
+        }
+    }
+
+    /// Fast in-process equivalent of `/bin/ps -eo pid,ppid,comm` backed by
+    /// Darwin `sysctl(KERN_PROC_ALL)`. Used when callers do not supply explicit
+    /// `ProcessRunner.nativeProcessTreeRoots`; avoids spawning `/bin/ps` while
+    /// preserving `argv[0]` / `process.title` fidelity via `KERN_PROCARGS2` for
+    /// terminal/tmux-attached process subtrees.
+    enum DarwinProcessTable {
+        static func psOutput() -> Data? {
+            var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+            var procs: [kinfo_proc] = []
+            var actualCount = 0
+
+            for _ in 0..<3 {
+                var size = 0
+                guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+                let stride = MemoryLayout<kinfo_proc>.stride
+                let capacity = (size / stride) + 64
+                procs = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
+                var actualSize = capacity * stride
+                if sysctl(&mib, 4, &procs, &actualSize, nil, 0) == 0 {
+                    actualCount = actualSize / stride
+                    break
+                }
+                if errno != ENOMEM {
+                    return nil
+                }
+            }
+            guard actualCount > 0 else { return nil }
+
+            struct Entry {
+                let pid: Int32
+                let ppid: Int32
+                let uid: uid_t
+                let hasTTY: Bool
+                let pcomm: String
+            }
+
+            var entries: [Entry] = []
+            entries.reserveCapacity(actualCount)
+            var childrenOf: [Int32: [Int32]] = [:]
+            childrenOf.reserveCapacity(actualCount)
+            var rootPIDs: [Int32] = []
+            rootPIDs.reserveCapacity(128)
+
+            for i in 0..<actualCount {
+                let pid = procs[i].kp_proc.p_pid
+                let ppid = procs[i].kp_eproc.e_ppid
+                let uid = procs[i].kp_eproc.e_ucred.cr_uid
+                let hasTTY = procs[i].kp_eproc.e_tdev != -1
+                let pcomm = withUnsafeBytes(of: procs[i].kp_proc.p_comm) { raw -> String in
+                    let bytes = raw.prefix { $0 != 0 }
+                    return String(decoding: bytes, as: UTF8.self)
+                }
+                entries.append(Entry(pid: pid, ppid: ppid, uid: uid, hasTTY: hasTTY, pcomm: pcomm))
+                childrenOf[ppid, default: []].append(pid)
+                if hasTTY || pcomm == "tmux" || pcomm.hasPrefix("tmux:") {
+                    rootPIDs.append(pid)
+                }
+            }
+
+            // Mark every process attached to a TTY or descended from a TTY/tmux
+            // process (including children that called `setsid()`). Only those
+            // same-UID PIDs need `KERN_PROCARGS2` to resolve `argv[0]` / Node
+            // `process.title` overrides such as `pi` or `claude`.
+            var resolveArgv0: Set<Int32> = []
+            resolveArgv0.reserveCapacity(rootPIDs.count * 2)
+            var stack = rootPIDs
+            while let pid = stack.popLast() {
+                guard resolveArgv0.insert(pid).inserted else { continue }
+                if let children = childrenOf[pid] {
+                    stack.append(contentsOf: children)
+                }
+            }
+
+            // Only resolve `KERN_PROCARGS2` for same-UID TTY/tmux-subtree processes
+            // whose kernel `p_comm` can differ from `argv[0]` / `process.title`
+            // (interpreters/runtimes such as `node`/`bun`/`MainThread`, `/bin/sh`
+            // running as `bash`, versioned native binaries such as Claude Code's
+            // `versions/2.1.x`, or `p_comm` truncated at MAXCOMLEN-1 = 15 bytes).
+            let mayOverrideArgv0: Set = [
+                "node", "bun", "deno", "python", "python3", "ruby", "perl",
+                "env", "bash", "sh", "MainThread", "Electron",
+            ]
+            let myUID = getuid()
+            var output = "  PID  PPID COMM\n"
+            output.reserveCapacity(actualCount * 28)
+            for entry in entries {
+                var comm = entry.pcomm
+                if
+                    entry.uid == myUID,
+                    resolveArgv0.contains(entry.pid),
+                    entry.pcomm.utf8.count >= 15
+                    || mayOverrideArgv0.contains(entry.pcomm)
+                    || isVersionedBinaryName(entry.pcomm),
+                    let resolved = ProcessRunner.readProcessArgv0(entry.pid) {
+                    comm = resolved
+                }
+                if comm.isEmpty {
+                    comm = "-"
+                }
+                output += "\(entry.pid) \(entry.ppid) \(comm)\n"
+            }
+            return Data(output.utf8)
+        }
+
+        private static func isVersionedBinaryName(_ name: String) -> Bool {
+            guard let first = name.utf8.first else { return false }
+            if first >= 0x30, first <= 0x39 {
+                return true
+            }
+            if first == 0x76 || first == 0x56, name.utf8.count >= 2 {
+                let second = name.utf8[name.utf8.index(after: name.utf8.startIndex)]
+                return second >= 0x30 && second <= 0x39
+            }
+            return false
+        }
+    }
+
+    extension ProcessRunner {
+        enum NativeProcessShortInfo: Sendable {
+            case info(ppid: pid_t, shortComm: String)
+            case exited
+            case failed(Int32)
+        }
+
+        struct NativeProcessTreeSyscalls: Sendable {
+            let listAllPIDs: @Sendable () -> (pids: [pid_t], truncated: Bool)?
+            let shortInfo: @Sendable (_ pid: pid_t) -> NativeProcessShortInfo
+            let isLiveOwnedProcess: @Sendable (_ pid: pid_t) -> Bool
+            let argv0: @Sendable (_ pid: pid_t) -> String?
+
+            static let live = Self(
+                listAllPIDs: {
+                    let estimated = proc_listallpids(nil, 0)
+                    guard estimated > 0 else { return nil }
+                    var pids = [pid_t](repeating: 0, count: max(Int(estimated) * 2, 2_048))
+                    var count: Int32 = 0
+                    for _ in 0..<3 {
+                        count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
+                        if count <= 0 {
+                            return nil
+                        }
+                        if Int(count) < pids.count {
+                            return (Array(pids.prefix(Int(count))), false)
+                        }
+                        pids = [pid_t](repeating: 0, count: pids.count * 2)
+                    }
+                    return (Array(pids.prefix(min(Int(count), pids.count))), true)
+                },
+                shortInfo: { pid in
+                    var info = proc_bsdshortinfo()
+                    let size = Int32(MemoryLayout<proc_bsdshortinfo>.stride)
+                    errno = 0
+                    let readBytes = proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &info, size)
+                    guard readBytes == size else {
+                        let code = errno
+                        // XNU returns `ESRCH` for both exited processes and unreaped `<defunct>` zombies.
+                        return code == ESRCH ? .exited : .failed(code)
+                    }
+                    let shortComm = withUnsafeBytes(of: info.pbsi_comm) { buffer -> String in
+                        let bytes = buffer.bindMemory(to: UInt8.self)
+                        let length = bytes.firstIndex(of: 0) ?? bytes.count
+                        return String(decoding: bytes.prefix(length), as: UTF8.self)
+                    }
+                    return .info(ppid: pid_t(info.pbsi_ppid), shortComm: shortComm)
+                },
+                isLiveOwnedProcess: { pid in
+                    // `kill(pid, 0)` returns 0 only for processes owned by the current user;
+                    // other users' processes fail with EPERM and exited processes fail with ESRCH.
+                    kill(pid, 0) == 0
+                },
+                argv0: { pid in
+                    ProcessRunner.readProcessArgv0(pid)
+                }
+            )
+        }
+
+        @concurrent
+        static func readNativeProcessTreeOutput(
+            resolveFullNameForRoots: Set<String>?,
+            syscalls: NativeProcessTreeSyscalls = .live
+        ) async throws -> Data? {
+            try Task.checkCancellation()
+            guard let listed = syscalls.listAllPIDs(), !listed.truncated else { return nil }
+            struct RawProcess {
+                let pid: pid_t
+                let ppid: pid_t
+                let shortComm: String
+            }
+            var raw: [RawProcess] = []
+            raw.reserveCapacity(listed.pids.count)
+            var seenPIDs: Set<pid_t> = []
+            seenPIDs.reserveCapacity(listed.pids.count)
+            var childrenOf: [pid_t: [pid_t]] = [:]
+            var parentOf: [pid_t: pid_t] = [:]
+            for pid in listed.pids {
+                guard pid > 0 else { continue }
+                switch syscalls.shortInfo(pid) {
+                case let .info(ppid, shortComm):
+                    raw.append(RawProcess(pid: pid, ppid: ppid, shortComm: shortComm))
+                    seenPIDs.insert(pid)
+                    childrenOf[ppid, default: []].append(pid)
+                    parentOf[pid] = ppid
+                case .exited:
+                    continue
+                case .failed:
+                    // If a same-user non-zombie process is still alive yet `proc_pidinfo` failed,
+                    // reject the partial snapshot so callers fall back to `/bin/ps`
+                    // instead of treating a live Agent as exited.
+                    if syscalls.isLiveOwnedProcess(pid) {
+                        return nil
+                    }
+                    continue
+                }
+            }
+            guard !raw.isEmpty else { return nil }
+
+            let pidsNeedingArgv0: Set<pid_t>?
+            if let roots = resolveFullNameForRoots {
+                var needed: Set<pid_t> = []
+                var stack: [pid_t] = []
+                for root in roots {
+                    guard let rootPID = pid_t(root), rootPID > 0 else { continue }
+                    if !seenPIDs.contains(rootPID) {
+                        switch syscalls.shortInfo(rootPID) {
+                        case .exited:
+                            continue
+                        case .info:
+                            return nil
+                        case .failed:
+                            if syscalls.isLiveOwnedProcess(rootPID) {
+                                return nil
+                            }
+                            continue
+                        }
+                    }
+                    if needed.insert(rootPID).inserted {
+                        stack.append(rootPID)
+                    }
+                    if let parent = parentOf[rootPID], parent > 0 {
+                        needed.insert(parent)
+                    }
+                }
+                while let current = stack.popLast() {
+                    for child in childrenOf[current] ?? [] where needed.insert(child).inserted {
+                        stack.append(child)
+                    }
+                }
+                pidsNeedingArgv0 = needed
+            } else {
+                pidsNeedingArgv0 = nil
+            }
+
+            var output = "PID PPID COMM\n"
+            output.reserveCapacity(raw.count * 24)
+            for item in raw {
+                try Task.checkCancellation()
+                let resolved: String
+                if
+                    pidsNeedingArgv0 == nil || pidsNeedingArgv0?.contains(item.pid) == true,
+                    let argv0 = syscalls.argv0(item.pid), !argv0.isEmpty {
+                    let lastToken = argv0.split(whereSeparator: \.isWhitespace).last.map(String.init) ?? argv0
+                    resolved = lastToken
+                } else {
+                    resolved = item.shortComm
+                }
+                let basename = resolved.split(separator: "/").last.map(String.init) ?? resolved
+                guard !basename.isEmpty else { continue }
+                output += "\(item.pid) \(item.ppid) \(basename)\n"
+            }
+            return Data(output.utf8)
+        }
+
+        static func readProcessArgv0(_ pid: pid_t) -> String? {
+            var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+            var size = 0
+            guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > 4, size <= 2 * 1_024 * 1_024 else {
+                return nil
+            }
+            var buffer = [UInt8](repeating: 0, count: size)
+            guard sysctl(&mib, UInt32(mib.count), &buffer, &size, nil, 0) == 0, size > 4 else {
+                return nil
+            }
+            // KERN_PROCARGS2 layout: int32 argc, exec_path\0, NUL padding, argv[0]\0
+            var index = 4
+            while index < size, buffer[index] != 0 {
+                index += 1
+            }
+            while index < size, buffer[index] == 0 {
+                index += 1
+            }
+            let start = index
+            while index < size, buffer[index] != 0 {
+                index += 1
+            }
+            guard index > start else { return nil }
+            // Never allow control-character line breaks in argv[0] to inject fake rows.
+            for byte in buffer[start..<index] where byte == 0x0A || byte == 0x0D {
+                return nil
+            }
+            let raw = String(decoding: buffer[start..<index], as: UTF8.self)
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : raw
         }
     }
 #endif

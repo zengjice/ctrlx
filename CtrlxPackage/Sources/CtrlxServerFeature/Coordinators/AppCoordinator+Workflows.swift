@@ -630,10 +630,18 @@ extension AppCoordinator {
         try await inspectWorkflowReadinessDetailed(instance, chatFollowUp: chatFollowUp).instance
     }
 
-    func inspectWorkflowReadinessDetailed(_ instance: AgentWorkflowInstance, chatFollowUp: Bool = false) async throws -> (instance: AgentWorkflowInstance, isStartupSplashSkeleton: Bool) {
+    enum WorkflowReadinessPreparation {
+        case resolved(AgentWorkflowInstance, isStartupSplashSkeleton: Bool)
+        case needsTerminalCapture(AgentWorkflowInstance, composer: AgentWorkflowComposer)
+    }
+
+    func prepareWorkflowReadinessInspection(
+        _ instance: AgentWorkflowInstance,
+        chatFollowUp: Bool = false
+    ) async throws -> WorkflowReadinessPreparation {
         var live = instance
         live.inputIssue = nil
-        guard live.capabilityIssue == nil else { return (live, false) }
+        guard live.capabilityIssue == nil else { return .resolved(live, isStartupSplashSkeleton: false) }
         if
             !chatFollowUp, CodexProcessSessionReader.supports(pluginID: live.pluginID),
             windowManager.paneStates[live.paneID]?.agentSession?.state == .working,
@@ -654,19 +662,24 @@ extension AppCoordinator {
         guard let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else {
             throw AgentWorkflowError("The Agent is no longer available.")
         }
-        var isStartupSplashSkeleton = false
         if pane.agentSession?.state.openForm != nil || (chatFollowUp && pane.agentSession?.hasPendingQuestions == true) {
             live.readiness = .awaitingHuman
+            return .resolved(live, isStartupSplashSkeleton: false)
         } else if pane.agentSession?.hasPendingQuestions == true {
             live.readiness = .busy
+            return .resolved(live, isStartupSplashSkeleton: false)
         } else if try await agentWorkflowStore?.hasAskedQuestion(for: live) == true {
             live.readiness = .busy
+            return .resolved(live, isStartupSplashSkeleton: false)
         } else if try await agentWorkflowStore?.isStagingInput(for: live) == true {
             live.readiness = .busy
+            return .resolved(live, isStartupSplashSkeleton: false)
         } else if !chatFollowUp && pane.agentSession?.state.isActiveWorking == true {
             live.readiness = .busy
+            return .resolved(live, isStartupSplashSkeleton: false)
         } else if pane.editorSession != nil || !recoveredWorkspaceDrafts.localDrafts(paneID: instance.paneID).isEmpty {
             live.readiness = .draft
+            return .resolved(live, isStartupSplashSkeleton: false)
         } else {
             @Dependency(AgentSessionIdentityClient.self) var identities
             let workflowAllowsBinding = try await agentWorkflowStore?.allowsInitialConversationBinding(for: live) == true
@@ -676,19 +689,83 @@ extension AppCoordinator {
             if let issue {
                 live.readiness = .unavailable
                 live.capabilityIssue = issue
-                return (live, false)
+                return .resolved(live, isStartupSplashSkeleton: false)
             }
-            let capture = try await tmuxService.captureWorkflowTerminal(instance, composer: provider.workflowComposer)
-            let inspection = AgentWorkflowComposerInspection.inspect(
+            return .needsTerminalCapture(live, composer: provider.workflowComposer)
+        }
+    }
+
+    func inspectWorkflowReadinessDetailed(_ instance: AgentWorkflowInstance, chatFollowUp: Bool = false) async throws -> (instance: AgentWorkflowInstance, isStartupSplashSkeleton: Bool) {
+        switch try await prepareWorkflowReadinessInspection(instance, chatFollowUp: chatFollowUp) {
+        case let .resolved(live, isSplash):
+            return (live, isSplash)
+        case let .needsTerminalCapture(live, composer):
+            var updated = live
+            let capture = try await tmuxService.captureWorkflowTerminal(instance, composer: composer)
+            let inspection = await Self.inspectWorkflowComposerOffMainActor(
                 capture,
-                composer: provider.workflowComposer,
+                composer: composer,
                 requireIdleFooter: !chatFollowUp
             )
+            updated.readiness = inspection.readiness
+            updated.inputIssue = inspection.issue
+            return (updated, inspection.isStartupSplashSkeleton)
+        }
+    }
+
+    @concurrent
+    nonisolated static func inspectWorkflowComposerOffMainActor(
+        _ capture: AgentWorkflowTerminalCapture,
+        composer: AgentWorkflowComposer,
+        requireIdleFooter: Bool
+    ) async -> AgentWorkflowComposerInspection.Result {
+        AgentWorkflowComposerInspection.inspect(
+            capture,
+            composer: composer,
+            requireIdleFooter: requireIdleFooter
+        )
+    }
+
+    @concurrent
+    nonisolated static func settleAndInspectWorkflowCaptureOffMainActor(
+        instance: AgentWorkflowInstance,
+        initialOutcome: Result<AgentWorkflowTerminalCapture, any Error>?,
+        composer: AgentWorkflowComposer,
+        tmux: TmuxService
+    ) async -> Result<(instance: AgentWorkflowInstance, isStartupSplashSkeleton: Bool), any Error> {
+        do {
+            let initial: AgentWorkflowTerminalCapture = switch initialOutcome {
+            case let .success(capture):
+                capture
+            case let .failure(error):
+                throw error
+            case nil:
+                try await tmux.captureAgentTerminal(
+                    paneID: instance.paneID,
+                    identity: instance.workspacePane
+                )
+            }
+            let settled = try await AgentWorkflowComposerInspection.settleCapture(
+                initial: initial,
+                composer: composer
+            ) {
+                try await tmux.captureAgentTerminal(
+                    paneID: instance.paneID,
+                    identity: instance.workspacePane
+                )
+            }
+            let inspection = AgentWorkflowComposerInspection.inspect(
+                settled,
+                composer: composer,
+                requireIdleFooter: true
+            )
+            var live = instance
             live.readiness = inspection.readiness
             live.inputIssue = inspection.issue
-            isStartupSplashSkeleton = inspection.isStartupSplashSkeleton
+            return .success((live, inspection.isStartupSplashSkeleton))
+        } catch {
+            return .failure(error)
         }
-        return (live, isStartupSplashSkeleton)
     }
 
     func handleWorkflowAgentCommand(_ request: JSONRPCRequest, peer: PluginIngressPeer?) async -> JSONRPCResponse {
