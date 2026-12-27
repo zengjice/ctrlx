@@ -126,6 +126,7 @@
             )
             .safeAreaInset(edge: .top, spacing: 0) { SharedItemsNotice() }
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarVisibility(.visible, for: .tabBar)
             .navigationDestination(for: RoomNavigation.self) { destination in
                 RoomWorkspaceDestination(
                     destination: destination, initialSessionFit: $initialSessionFit,
@@ -136,6 +137,7 @@
                     }
                 )
                 .id(destination)
+                .toolbarVisibility(.hidden, for: .tabBar)
             }
             .onChange(of: fileWorkspaces.catalogs, initial: true) {
                 guard

@@ -431,6 +431,7 @@
                     isEmbeddedTab: true
                 )
                 .environment(\.isWorkflowWorkspaceVisible, selectedTab == .workflows)
+                .toolbarVisibility(.visible, for: .tabBar)
                 .tabItem {
                     Label("Workflows", symbol: .flowchart)
                 }
