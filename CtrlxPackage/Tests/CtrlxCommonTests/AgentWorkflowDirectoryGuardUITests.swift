@@ -178,11 +178,15 @@
             try await wait("Collapsed Roles directory warning appears") {
                 containsText("Role directories differ from the workflow target directory.", in: window)
             }
-            // Expanding Roles shows the detailed directory warning banner too.
+            // Expanding Roles shows the detailed directory warning banner too, including per-role paths.
             _ = try press(#require(element("workflow-agents-toggle", in: window)))
             try await wait("Expanded Roles directory warning banner appears") {
                 element("workflow-directory-warning", in: window) != nil
             }
+            let editorWarning = try #require(element("workflow-directory-warning", in: window))
+            #expect(containsText("Target: /Users/alice/ctrlx", in: editorWarning))
+            #expect(containsText("Developer: /Users/alice/ctrlx", in: editorWarning))
+            #expect(containsText("Reviewer: /Users/alice/ctrlx/.worktrees/perf", in: editorWarning))
             let saveButton = try #require(element("workflow-editor-save", in: window))
             #expect(isEnabled(saveButton))
 
@@ -293,6 +297,15 @@
                 element("workflow-directory-warning", in: window) != nil
                     && element("workflow-start-confirm-directory-mismatch", in: window) != nil
             }
+            let warningBanner = try #require(element("workflow-directory-warning", in: window))
+            #expect(containsText("Roles are in different directories", in: warningBanner))
+            #expect(containsText("Choose Agents in the same directory or confirm running across different directories below.", in: warningBanner))
+            #expect(!containsText("Developer: /Users/alice/ctrlx", in: warningBanner))
+            #expect(!containsText("Reviewer: /Users/alice/ctrlx/.worktrees/perf", in: warningBanner))
+            let devRoleDir = try #require(element("workflow-role-directory-\(devRole)", in: window))
+            let revRoleDir = try #require(element("workflow-role-directory-\(revRole)", in: window))
+            #expect(containsText("~/ctrlx", in: devRoleDir))
+            #expect(containsText("~/ctrlx/.worktrees/perf", in: revRoleDir))
             let startButton = try #require(element("workflow-start-confirm", in: window))
             #expect(!isEnabled(startButton))
 
@@ -1051,6 +1064,75 @@
             try await wait("Confirmed Room start succeeds") { starts == 2 }
             #expect(receivedFingerprints[0] == nil)
             #expect(receivedFingerprints[1] != nil)
+        }
+
+        @Test
+        func directoryWarningBannerHidesPerRolePathsOnlyInStartContextWhileKeepingTargetAndOtherContexts() async throws {
+            enableAccessibility()
+            let check = AgentWorkflowDirectoryCheck(
+                targetDirectory: "/Users/alice/ctrlx",
+                normalizedTargetDirectory: "/Users/alice/ctrlx",
+                roles: [
+                    .init(
+                        roleID: UUID(),
+                        roleName: "Developer",
+                        source: .boundAgent,
+                        rawDirectory: "/Users/alice/ctrlx/.worktrees/workflow",
+                        normalizedDirectory: "/Users/alice/ctrlx/.worktrees/workflow",
+                        differsFromTarget: true,
+                        differsFromPeers: true
+                    ),
+                    .init(
+                        roleID: UUID(),
+                        roleName: "Reviewer",
+                        source: .unresolved,
+                        rawDirectory: nil,
+                        normalizedDirectory: nil,
+                        differsFromTarget: false,
+                        differsFromPeers: false
+                    ),
+                ],
+                distinctDirectories: ["/Users/alice/ctrlx/.worktrees/workflow"],
+                isStrictScenario: true,
+                deviatesFromTargetDirectory: true,
+                hasCrossRoleMismatch: false,
+                hasUnresolvedRoles: true,
+                fingerprint: "fp-test"
+            )
+
+            func makeWindow(context: AgentWorkflowDirectoryWarningBanner.Context) -> NSWindow {
+                let window = NSWindow(
+                    contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 320),
+                    styleMask: .titled,
+                    backing: .buffered,
+                    defer: false
+                )
+                window.isReleasedWhenClosed = false
+                window.contentView = NSHostingView(rootView: AgentWorkflowDirectoryWarningBanner(check: check, context: context))
+                window.orderBack(nil)
+                return window
+            }
+
+            let startWindow = makeWindow(context: .start)
+            defer { startWindow.close() }
+            try await wait("Start banner renders") { element("workflow-directory-warning", in: startWindow) != nil }
+            let startBanner = try #require(element("workflow-directory-warning", in: startWindow))
+            #expect(containsText("Role directories differ from workflow target", in: startBanner))
+            #expect(containsText("Target: /Users/alice/ctrlx", in: startBanner))
+            #expect(containsText("Choose Agents in the same directory or confirm running across different directories below.", in: startBanner))
+            #expect(!containsText("Developer: /Users/alice/ctrlx/.worktrees/workflow", in: startBanner))
+            #expect(!containsText("Reviewer: Directory unknown (resolved on Host)", in: startBanner))
+
+            for context in [AgentWorkflowDirectoryWarningBanner.Context.editor, .detail] {
+                let window = makeWindow(context: context)
+                defer { window.close() }
+                try await wait("Banner renders for \(context)") { element("workflow-directory-warning", in: window) != nil }
+                let banner = try #require(element("workflow-directory-warning", in: window))
+                #expect(containsText("Role directories differ from workflow target", in: banner))
+                #expect(containsText("Target: /Users/alice/ctrlx", in: banner))
+                #expect(containsText("Developer: /Users/alice/ctrlx/.worktrees/workflow", in: banner))
+                #expect(containsText("Reviewer: Directory unknown (resolved on Host)", in: banner))
+            }
         }
     }
 #endif
