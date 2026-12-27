@@ -46,6 +46,14 @@ public struct AntigravityLSEndpointDiscoveryClient: Sendable {
     ) -> Bool = { _, _, _, _, _ in
         true
     }
+
+    public var livePresence: @Sendable (
+        _ processID: String,
+        _ runtimeID: String,
+        _ configurationRoot: String
+    ) async -> AntigravityPresenceOwnershipState = { _, _, _ in
+        .unknown
+    }
 }
 
 extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
@@ -55,6 +63,9 @@ extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
         },
         verifyAtLaunch: { _, _, _, _, _ in
             true
+        },
+        livePresence: { _, _, _ in
+            .unknown
         }
     )
 
@@ -84,6 +95,19 @@ extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
                 )
             #else
                 return false
+            #endif
+        },
+        livePresence: { processID, runtimeID, configurationRoot in
+            #if os(macOS)
+                await Task.detached(priority: .userInitiated) {
+                    AntigravityDaemonDiscovery.livePresenceOwnership(
+                        processID: processID,
+                        runtimeID: runtimeID,
+                        configurationRoot: configurationRoot
+                    )
+                }.value
+            #else
+                return .unknown
             #endif
         }
     )

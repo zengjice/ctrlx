@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import struct
 import sys
 import time
@@ -164,6 +165,63 @@ def matches_invocation(record, payload, boundary=None):
     return True
 
 
+NON_TOP_LEVEL_COLUMNS = (
+    'parent_conversation_id',
+    'spawner_conversation_id',
+    'nesting_depth',
+    'non_top_level',
+    'battle_id',
+)
+
+
+def is_non_top_level_conversation(artifact, conversation, payload):
+    if payload.get('isSubagent') is True:
+        return True
+    for key in ('parentConversationId', 'spawnerConversationId'):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return True
+    database = artifact.parent.parent/'conversation_summaries.db'
+    if not database.is_file():
+        return False
+    connection = None
+    try:
+        try:
+            connection = sqlite3.connect(database.as_uri()+'?mode=rw', uri=True, timeout=0)
+            connection.execute('PRAGMA query_only=ON')
+        except sqlite3.OperationalError:
+            if connection is not None:
+                connection.close()
+            connection = sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=0)
+        columns = [
+            row[1] for row in connection.execute('PRAGMA table_info(conversation_summaries)').fetchall()
+            if row[1] in NON_TOP_LEVEL_COLUMNS
+        ]
+        if not columns:
+            return False
+        query = 'SELECT ' + ','.join(columns) + ' FROM conversation_summaries WHERE LOWER(conversation_id)=LOWER(?)'
+        row = connection.execute(query, (conversation,)).fetchone()
+        if not row:
+            return False
+        for name, value in zip(columns, row):
+            if name in ('parent_conversation_id', 'spawner_conversation_id', 'battle_id'):
+                if isinstance(value, str) and value.strip():
+                    return True
+            elif value:
+                try:
+                    if int(value) > 0:
+                        return True
+                except (TypeError, ValueError):
+                    if isinstance(value, str) and value.strip().lower() in ('true', '1', 'yes'):
+                        return True
+        return False
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+    finally:
+        if connection is not None:
+            connection.close()
+
+
 def forward(pane, sequence, timing):
     payload = json.load(sys.stdin)
     conversation = str(uuid.UUID(payload['conversationId']))
@@ -190,6 +248,10 @@ def forward(pane, sequence, timing):
     if selected is None and event != 'SessionStart':
         timing.record('dropped_turn_not_found', tail_step=boundary.get('step'))
         return
+    if event == 'SessionStart':
+        if (selected is None and boundary) or is_non_top_level_conversation(artifact, conversation, payload):
+            timing.record('dropped_non_top_level', tail_step=boundary.get('step'))
+            return
     index = None
     if selected is not None:
         record, answer = selected

@@ -64,6 +64,62 @@ class AntigravityTests(unittest.TestCase):
             self.assertNotIn(field,event)
         self.assertIn('%1',self.sidecar.QUESTIONS)
 
+    def test_subagent_session_start_is_ignored_while_top_level_root_starts_conversation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)/'antigravity-cli'
+            parent_id = 'f1ba20e4-7492-40c0-89d4-93f9096a82e1'
+            sub_id = '5ef5a0a4-969d-4da8-a0c7-6d8db60efe42'
+            battle_id = 'a1111111-1111-4111-8111-111111111111'
+            for cid in (parent_id, sub_id, battle_id):
+                (root/'brain'/cid).mkdir(parents=True, exist_ok=True)
+            connection = sqlite3.connect(root/'conversation_summaries.db')
+            connection.execute(
+                'CREATE TABLE conversation_summaries('
+                'conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, '
+                'spawner_conversation_id TEXT, nesting_depth INTEGER, non_top_level INTEGER, battle_id TEXT)'
+            )
+            connection.execute('INSERT INTO conversation_summaries VALUES(?, ?, ?, 0, 0, ?)', (parent_id, '', '', ''))
+            connection.execute('INSERT INTO conversation_summaries VALUES(?, ?, ?, 1, 1, ?)', (sub_id, parent_id, parent_id, ''))
+            connection.execute('INSERT INTO conversation_summaries VALUES(?, ?, ?, 0, 0, ?)', (battle_id, '', '', 'battle-1'))
+            connection.commit()
+            connection.close()
+
+            for cid, turn in ((sub_id, None), (sub_id, 'step-0'), (battle_id, None)):
+                with self.subTest(cid=cid, turn=turn):
+                    payload = dict(
+                        hookEventName='SessionStart',
+                        conversationId=cid,
+                        artifactDirectoryPath=str(root/'brain'/cid),
+                        transcriptPath=str(root/'brain'/cid/'transcript.jsonl'),
+                        sourceSequence=2,
+                    )
+                    if turn is not None:
+                        payload['nativeTurnID'] = turn
+                    self.sidecar.handle_translate_event(
+                        1,
+                        dict(context={'TMUX_PANE':'%87', 'CTRLX_INGRESS_ACK':'1', 'CTRLX_WORKFLOW_VERSION':'1'}, payload=payload),
+                    )
+                    self.assertIsNone(self.results[-1])
+
+            # Preserved working path: top-level root SessionStart still sets conversationStarted.
+            self.sidecar.handle_translate_event(
+                2,
+                dict(
+                    context={'TMUX_PANE':'%87', 'CTRLX_INGRESS_ACK':'1', 'CTRLX_WORKFLOW_VERSION':'1'},
+                    payload=dict(
+                        hookEventName='SessionStart',
+                        conversationId=parent_id,
+                        artifactDirectoryPath=str(root/'brain'/parent_id),
+                        transcriptPath=str(root/'brain'/parent_id/'transcript.jsonl'),
+                        sourceSequence=3,
+                    ),
+                ),
+            )
+            event = self.results[-1]
+            self.assertIsNotNone(event)
+            self.assertEqual(event['sessionID'], parent_id)
+            self.assertTrue(event['conversationStarted'])
+
     def test_recent_projects_are_read_from_the_native_summary_without_a_hook_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             home=Path(tmp);project=home/'project';project.mkdir()
@@ -1029,6 +1085,107 @@ class AntigravityTests(unittest.TestCase):
             self.assertEqual(superseded_event['workflow']['text'], 'Complete answer')
             self.assertNotIn('state', superseded_event)
             connection.close()
+
+    def test_historical_stop_preserves_other_conversation_question_deduplication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conv_a = '11111111-1111-4111-8111-111111111111'
+            conv_b = '22222222-2222-4222-8222-222222222222'
+            art_a = root / 'brain' / conv_a
+            art_b = root / 'brain' / conv_b
+            art_a.mkdir(parents=True)
+            art_b.mkdir(parents=True)
+            file_a = art_a / 'transcript.jsonl'
+            file_b = art_b / 'transcript.jsonl'
+            user_a = dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nTask A\n</USER_REQUEST>')
+            reply_a = dict(step_index=1, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='Done A', tool_calls=[])
+            user_b = dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nTask B\n</USER_REQUEST>')
+            reply_b = dict(step_index=1, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='Done B', tool_calls=[])
+            file_a.write_text(''.join(json.dumps(r) + '\n' for r in (user_a, reply_a)))
+            file_b.write_text(''.join(json.dumps(r) + '\n' for r in (user_b, reply_b)))
+
+            db = root / 'conversation_summaries.db'
+            conn = sqlite3.connect(db)
+            conn.execute('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, step_count INTEGER, last_modified_time TEXT)')
+            conn.execute("INSERT INTO conversation_summaries VALUES (?, 'CASCADE_RUN_STATUS_IDLE', 0, 2, '1')", (conv_a,))
+            conn.execute("INSERT INTO conversation_summaries VALUES (?, 'CASCADE_RUN_STATUS_IDLE', 0, 2, '2')", (conv_b,))
+            conn.commit()
+            conn.close()
+
+            base_ctx = {'TMUX_PANE': '%1', 'CTRLX_INGRESS_ACK': '1', 'CTRLX_WORKFLOW_VERSION': '1'}
+            question_b_payload = dict(
+                hookEventName='PreToolUse',
+                conversationId=conv_b,
+                nativeTurnID='step-0',
+                artifactDirectoryPath=str(art_b),
+                transcriptPath=str(file_b),
+                toolCall=dict(id='call-b', name='ask_question', args=dict(questions=[dict(question='Ship it?')])),
+                sourceSequence=10,
+            )
+            stop_a_payload = dict(
+                hookEventName='Stop',
+                conversationId=conv_a,
+                nativeTurnID='step-0',
+                artifactDirectoryPath=str(art_a),
+                transcriptPath=str(file_a),
+                input='Task A',
+                answer='Done A',
+                fullyIdle=True,
+                terminationReason='NO_TOOL_CALL',
+                nativeTranscriptTail=self.bridge.record_boundary(reply_a),
+                sourceSequence=5,
+            )
+            stop_b_payload = dict(
+                hookEventName='Stop',
+                conversationId=conv_b,
+                nativeTurnID='step-0',
+                artifactDirectoryPath=str(art_b),
+                transcriptPath=str(file_b),
+                input='Task B',
+                answer='Done B',
+                fullyIdle=True,
+                terminationReason='NO_TOOL_CALL',
+                nativeTranscriptTail=self.bridge.record_boundary(reply_b),
+                sourceSequence=12,
+            )
+
+            # 1. Conversation B opens a pending question on pane %1.
+            self.sidecar.handle_translate_event(1, dict(context=base_ctx, payload=question_b_payload))
+            first_q = self.results[-1]
+            self.assertIsNotNone(first_q)
+            self.assertEqual(first_q['notification']['questionID'], f'{conv_b}:step-0:call-b')
+
+            # 2a. Historical Stop for A with CTRLX_HISTORICAL_WORKFLOW_ONLY='1' leaves B's question dedup intact.
+            hist_ctx = dict(base_ctx, CTRLX_HISTORICAL_WORKFLOW_ONLY='1')
+            self.sidecar.handle_translate_event(2, dict(context=hist_ctx, payload=stop_a_payload))
+            hist_event = self.results[-1]
+            self.assertIsNotNone(hist_event)
+            self.assertEqual(hist_event['workflow']['text'], 'Done A')
+            self.assertNotIn('state', hist_event)
+            self.assertNotIn('notification', hist_event)
+            self.assertNotIn('allQuestionsResolved', hist_event)
+            self.assertIn(f'{conv_b}:step-0:call-b', self.sidecar.QUESTIONS.get('%1', set()))
+
+            # 2b. Even a raw Stop for A (without historical flag, e.g. already queued before switch)
+            # clears only A's question prefix and preserves B's question dedup entry.
+            self.sidecar.handle_translate_event(3, dict(context=base_ctx, payload=stop_a_payload))
+            raw_a_event = self.results[-1]
+            self.assertIsNotNone(raw_a_event)
+            self.assertEqual(raw_a_event['workflow']['text'], 'Done A')
+            self.assertNotIn('resolvedQuestionIDs', raw_a_event)
+            self.assertIn(f'{conv_b}:step-0:call-b', self.sidecar.QUESTIONS.get('%1', set()))
+
+            # 3. Re-receiving B's identical ask_question is still deduplicated (returns None).
+            self.sidecar.handle_translate_event(4, dict(context=base_ctx, payload=question_b_payload))
+            self.assertIsNone(self.results[-1])
+
+            # 4. Preserved path: B's own final Stop clears B's question and reports resolvedQuestionIDs.
+            self.sidecar.handle_translate_event(5, dict(context=base_ctx, payload=stop_b_payload))
+            stop_b_event = self.results[-1]
+            self.assertIsNotNone(stop_b_event)
+            self.assertTrue(stop_b_event['allQuestionsResolved'])
+            self.assertEqual(stop_b_event['resolvedQuestionIDs'], [f'{conv_b}:step-0:call-b'])
+            self.assertNotIn('%1', self.sidecar.QUESTIONS)
 
     def test_bundle_matches_canonical_plugin(self):
         bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'

@@ -41,8 +41,33 @@ extension AppCoordinator {
             peer.contains(processID: pid, runtimeID: binding.runtimeID) else { return false }
         @Dependency(AgentSessionIdentityClient.self) var identities
         var nativeConversationID: String?
-        if CodexProcessSessionReader.supports(pluginID: event.pluginID), windowManager.paneStates[paneID]?.claudeSessionID != event.sessionID {
+        let currentPaneConversation = windowManager.paneStates[paneID]?.claudeSessionID
+        if CodexProcessSessionReader.supports(pluginID: event.pluginID), currentPaneConversation != event.sessionID {
             nativeConversationID = await identities.codexSessionID(binding.processID, binding.runtimeID)
+        }
+        if event.pluginID == "antigravity", currentPaneConversation != event.sessionID {
+            // R3: Read-only prechecks (recordSequence == false) must never establish
+            // or switch a pane's conversation binding.
+            guard recordSequence else { return false }
+            @Dependency(AntigravityProcessSessionClient.self) var antigravity
+            let presence = await antigravity.livePresence(binding.processID, binding.runtimeID)
+            let refreshedConversation = windowManager.paneStates[paneID]?.claudeSessionID
+            if refreshedConversation != event.sessionID {
+                switch presence {
+                case let .verified(liveID, _):
+                    // R3: Check ownership conflict without setting nativeConversationID,
+                    // so ordinary events cannot bypass start/submit switch semantics.
+                    guard liveID.caseInsensitiveCompare(event.sessionID) == .orderedSame else { return false }
+                case .unknown,
+                     .absent:
+                    // R1 & R3: Without verified top-level presence ownership, neither
+                    // SessionStart nor ordinary events may claim an unbound pane or switch.
+                    // Only an explicit USER_EXPLICIT submission (.submitted) may proceed.
+                    guard event.workflow?.kind == .submitted else { return false }
+                case .unavailable:
+                    break
+                }
+            }
         }
         guard
             let context = windowManager.acceptCurrentEvent(
