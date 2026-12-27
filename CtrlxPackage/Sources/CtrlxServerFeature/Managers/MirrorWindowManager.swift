@@ -1516,6 +1516,11 @@ final public class MirrorWindowManager {
         var changed = false
         var probedInThisRefresh: Set<String> = []
         for (paneID, info) in detected {
+            // Resource authorization only needs the calling process's pane;
+            // avoid probing unrelated Antigravity/Codex panes on its critical path.
+            if let targetProcessID = verifyingConversationForProcessID, info.processIDs != [targetProcessID] {
+                continue
+            }
             // Read after pending writes. Keep the last write ID even after it
             // finishes so an earlier read cannot restore an obsolete record.
             let write = identityWrites[paneID]

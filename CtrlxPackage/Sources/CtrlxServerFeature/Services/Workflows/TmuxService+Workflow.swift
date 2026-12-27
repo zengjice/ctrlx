@@ -39,7 +39,8 @@ extension TmuxService {
         if targets.count == 1 {
             let target = targets[0]
             do {
-                return try await [target.paneID: .success(captureAgentTerminal(paneID: target.paneID, identity: target.identity))]
+                let capture = try await captureAgentTerminal(paneID: target.paneID, identity: target.identity)
+                return [target.paneID: .success(capture)]
             } catch {
                 return [target.paneID: .failure(error)]
             }
@@ -64,7 +65,8 @@ extension TmuxService {
                 nextChunkIndex += 1
                 let chunk = chunks[index]
                 group.addTask {
-                    await (index, self.tryCaptureAgentTerminalChunkBatched(chunk))
+                    let batched = await self.tryCaptureAgentTerminalChunkBatched(chunk)
+                    return (index, batched)
                 }
             }
             for await (index, batched) in group {
@@ -80,7 +82,8 @@ extension TmuxService {
                     nextChunkIndex += 1
                     let chunk = chunks[next]
                     group.addTask {
-                        await (next, self.tryCaptureAgentTerminalChunkBatched(chunk))
+                        let batched = await self.tryCaptureAgentTerminalChunkBatched(chunk)
+                        return (next, batched)
                     }
                 }
             }
@@ -94,11 +97,7 @@ extension TmuxService {
                     let target = fallbackTargets[nextIndex]
                     nextIndex += 1
                     group.addTask {
-                        do {
-                            return try await (target.paneID, .success(self.captureAgentTerminal(paneID: target.paneID, identity: target.identity)))
-                        } catch {
-                            return (target.paneID, .failure(error))
-                        }
+                        await self.captureAgentTerminalOutcome(target)
                     }
                 }
                 for await (paneID, result) in group {
@@ -107,17 +106,26 @@ extension TmuxService {
                         let target = fallbackTargets[nextIndex]
                         nextIndex += 1
                         group.addTask {
-                            do {
-                                return try await (target.paneID, .success(self.captureAgentTerminal(paneID: target.paneID, identity: target.identity)))
-                            } catch {
-                                return (target.paneID, .failure(error))
-                            }
+                            await self.captureAgentTerminalOutcome(target)
                         }
                     }
                 }
             }
         }
         return combined
+    }
+
+    /// Bind the awaited capture before returning the `(String, Result)` tuple so
+    /// Swift 6.4 `-O` cannot elide the `paneID` store across the throwing suspension.
+    private nonisolated func captureAgentTerminalOutcome(
+        _ target: (paneID: String, identity: WorkspacePaneIdentity)
+    ) async -> (String, Result<AgentWorkflowTerminalCapture, any Error>) {
+        do {
+            let capture = try await captureAgentTerminal(paneID: target.paneID, identity: target.identity)
+            return (target.paneID, .success(capture))
+        } catch {
+            return (target.paneID, .failure(error))
+        }
     }
 
     private nonisolated func tryCaptureAgentTerminalChunkBatched(
@@ -141,9 +149,11 @@ extension TmuxService {
             }
             let condition = "#{&&:#{==:#{pid}:#{start_time},\(target.identity.serverID)},#{==:#{\(WorkspaceTmuxRecovery.paneKey)},\(target.identity.paneID.uuidString)}}"
             let quotedPane = target.paneID.posixSingleQuoted
-            let headerFormat = "\(nonce)\(sep)\(target.paneID)\(sep)\(metadata)".posixSingleQuoted
+            // Escape `%` as `%%` so `tmux display-message -p`'s strftime expansion preserves literal `%N` pane IDs.
+            let escapedPane = target.paneID.replacingOccurrences(of: "%", with: "%%")
+            let headerFormat = "\(nonce)\(sep)\(escapedPane)\(sep)\(metadata)".posixSingleQuoted
             let body = "display-message -p -t \(quotedPane) \(headerFormat) ; capture-pane -p -e -N -t \(quotedPane)"
-            let rejectFormat = "\(nonce)\(sep)\(target.paneID)\(sep)\(WorkspaceTerminalInputGuard.rejection)".posixSingleQuoted
+            let rejectFormat = "\(nonce)\(sep)\(escapedPane)\(sep)\(WorkspaceTerminalInputGuard.rejection)".posixSingleQuoted
             let failure = "display-message -p \(rejectFormat)"
             arguments += ["if-shell", "-F", "-t", target.paneID, condition, body, failure]
         }

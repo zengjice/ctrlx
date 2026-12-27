@@ -158,7 +158,7 @@ extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
 
         /// XNU `FHASLOCK` (`fg_flag` in `sys/fcntl.h`): set on an open file description
         /// once it has acquired a BSD `flock`. Combined with `F_GETLK == F_WRLCK` and
-        /// `proc_listpidspath` competitor verification, proves exclusive lock ownership.
+        /// same-UID `PROC_PIDFDVNODEINFO` competitor verification, proves exclusive lock ownership.
         private static let fhaslockFlag: UInt32 = 0x4000
         private static let maxDiscoveryFileBytes = 65_536
         private static let maxFileDescriptors = 65_536
@@ -684,8 +684,8 @@ extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
         /// Proves that `pid` itself is the exclusive `F_WRLCK` owner of `path` (`device`, `inode`) (R3):
         /// - POSIX `fcntl` record locks (`l_pid > 0`): directly verifies `l_pid == pid`.
         /// - BSD `flock` OFD locks (`l_pid == -1`, used by `agy`): requires both `FHASLOCK`
-        ///   on `pid`'s open file description AND `proc_listpidspath` proving no other
-        ///   process holds a `FHASLOCK` file description on `(device, inode)`.
+        ///   on `pid`'s open file description AND same-UID FD inspection proving no other
+        ///   live process holds a `FHASLOCK` file description on `(device, inode)`.
         private static func verifyExclusiveLockOwner(
             pid: Int32,
             path: String,
@@ -693,25 +693,24 @@ extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
             inode: UInt64,
             targetHasFlockFlag: Bool
         ) -> LockOwnership {
+            let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+            guard fd >= 0 else { return .unlocked }
+            defer { Darwin.close(fd) }
+            var info = stat()
+            guard
+                fstat(fd, &info) == 0,
+                info.st_mode & S_IFMT == S_IFREG,
+                info.st_uid == getuid(),
+                UInt32(bitPattern: info.st_dev) == device,
+                info.st_ino == inode else {
+                return .unlocked
+            }
             var lock = flock()
-            let observed: Bool = {
-                let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
-                guard fd >= 0 else { return false }
-                defer { Darwin.close(fd) }
-                var info = stat()
-                guard
-                    fstat(fd, &info) == 0,
-                    info.st_mode & S_IFMT == S_IFREG,
-                    UInt32(bitPattern: info.st_dev) == device,
-                    info.st_ino == inode else {
-                    return false
-                }
-                lock.l_type = Int16(F_RDLCK)
-                lock.l_whence = Int16(SEEK_SET)
-                return fcntl(fd, F_GETLK, &lock) == 0
-            }()
-            guard observed else { return .unlocked }
-            guard lock.l_type == F_WRLCK else { return .unlocked }
+            lock.l_type = Int16(F_RDLCK)
+            lock.l_whence = Int16(SEEK_SET)
+            guard fcntl(fd, F_GETLK, &lock) == 0, lock.l_type == F_WRLCK else {
+                return .unlocked
+            }
 
             if lock.l_pid > 0 {
                 return lock.l_pid == pid ? .ownedByTarget : .competingOrAmbiguous
@@ -720,33 +719,44 @@ extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
             guard targetHasFlockFlag else { return .competingOrAmbiguous }
 
             // Close the sticky-FHASLOCK (LOCK_EX -> LOCK_UN) competitor loophole:
-            // confirm no other live process holds a FHASLOCK FD on this (device, inode).
-            guard let holders = pidsHoldingPath(path), holders.contains(pid) else {
+            // confirm no other live same-UID process holds a FHASLOCK FD on `(device, inode)`.
+            // Inspecting open vnode FDs via `PROC_PIDFDVNODEINFO` avoids `proc_listpidspath`'s
+            // kernel-wide VM mmap walk (~300ms per call); holding `fd` open keeps this vnode
+            // pinned live and readable throughout the scan.
+            guard let pids = sameUIDProcessIDs(), pids.contains(pid) else {
                 return .competingOrAmbiguous
             }
-            for otherPID in holders where otherPID != pid {
-                if otherProcessMayHoldFlock(pid: otherPID, device: device, inode: inode) {
+            var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: 256)
+            for otherPID in pids where otherPID > 1 && otherPID != pid {
+                if otherProcessMayHoldFlock(pid: otherPID, device: device, inode: inode, descriptors: &descriptors) {
                     return .competingOrAmbiguous
                 }
+            }
+            // Re-check `F_GETLK` after the scan so a competitor that released its lock
+            // before its PID was inspected cannot leave a sticky-FHASLOCK target accepted.
+            var postLock = flock()
+            postLock.l_type = Int16(F_RDLCK)
+            postLock.l_whence = Int16(SEEK_SET)
+            guard fcntl(fd, F_GETLK, &postLock) == 0, postLock.l_type == F_WRLCK else {
+                return .unlocked
+            }
+            if postLock.l_pid > 0 {
+                return postLock.l_pid == pid ? .ownedByTarget : .competingOrAmbiguous
             }
             return .ownedByTarget
         }
 
-        private static func pidsHoldingPath(_ path: String) -> [Int32]? {
+        private static func sameUIDProcessIDs() -> [Int32]? {
             let pidStride = MemoryLayout<pid_t>.stride
-            var slotCount = 64
-            while slotCount <= 4_096 {
+            let uid = getuid()
+            let estimated = proc_listpids(UInt32(PROC_UID_ONLY), uid, nil, 0)
+            guard estimated > 0 else { return nil }
+            var slotCount = max(Int(estimated) / pidStride * 2, 1_024)
+            while slotCount <= 65_536 {
                 var pids = [pid_t](repeating: 0, count: slotCount)
                 let capacity = Int32(pids.count * pidStride)
                 let bytes = pids.withUnsafeMutableBytes {
-                    proc_listpidspath(
-                        UInt32(PROC_ALL_PIDS),
-                        0,
-                        path,
-                        UInt32(PROC_LISTPIDSPATH_EXCLUDE_EVTONLY),
-                        $0.baseAddress,
-                        capacity
-                    )
+                    proc_listpids(UInt32(PROC_UID_ONLY), uid, $0.baseAddress, capacity)
                 }
                 guard bytes > 0, Int(bytes) % pidStride == 0 else { return nil }
                 if bytes < capacity {
@@ -757,34 +767,73 @@ extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
             return nil
         }
 
+        private static func isExitedOrZombie(_ pid: Int32) -> Bool {
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            errno = 0
+            let readBytes = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+            if readBytes == size {
+                return info.pbi_status == UInt32(SZOMB)
+            }
+            return errno == ESRCH
+        }
+
         /// Returns `true` if `pid` holds an FD for `(device, inode)` with `FHASLOCK` set,
         /// or if `pid`'s FDs cannot be safely inspected (fail closed).
-        private static func otherProcessMayHoldFlock(pid: Int32, device: UInt32, inode: UInt64) -> Bool {
+        private static func otherProcessMayHoldFlock(
+            pid: Int32,
+            device: UInt32,
+            inode: UInt64,
+            descriptors: inout [proc_fdinfo]
+        ) -> Bool {
             let stride = MemoryLayout<proc_fdinfo>.stride
-            let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-            if needed <= 0 {
-                // Only ignore if the process has already exited.
-                return !(kill(pid, 0) == -1 && errno == ESRCH)
+            var size: Int32 = 0
+            while true {
+                let capacity = Int32(descriptors.count * stride)
+                errno = 0
+                size = descriptors.withUnsafeMutableBytes {
+                    proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, capacity)
+                }
+                if size < 0 {
+                    return !isExitedOrZombie(pid)
+                }
+                if size == 0 {
+                    // XNU returns 0 both for an empty FD table (errno == 0) and on error/exited PID.
+                    return errno != 0 && !isExitedOrZombie(pid)
+                }
+                guard Int(size) % stride == 0 else {
+                    return !isExitedOrZombie(pid)
+                }
+                if size < capacity {
+                    break
+                }
+                let nextCount = min(descriptors.count * 2, maxFileDescriptors)
+                guard nextCount > descriptors.count else {
+                    return !isExitedOrZombie(pid)
+                }
+                descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: nextCount)
             }
-            let slotCount = min(max(Int(needed) / stride * 2, 256), maxFileDescriptors)
-            var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: slotCount)
-            let capacity = descriptors.count * stride
-            let size = descriptors.withUnsafeMutableBytes {
-                proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
-            }
-            guard size > 0, size < capacity, Int(size) % stride == 0 else {
-                return !(kill(pid, 0) == -1 && errno == ESRCH)
-            }
+
+            let infoSize = Int32(MemoryLayout<vnode_fdinfo>.size)
             for descriptor in descriptors.prefix(Int(size) / stride) where descriptor.proc_fdtype == PROX_FDTYPE_VNODE {
-                var info = vnode_fdinfowithpath()
-                let infoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
-                guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, infoSize) == infoSize else {
-                    // Fail closed if another process's vnode FD is unreadable.
+                var info = vnode_fdinfo()
+                errno = 0
+                guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEINFO, &info, infoSize) == infoSize else {
+                    let code = errno
+                    if code == ESRCH {
+                        return false
+                    }
+                    // EPERM is per-vnode DataVault/MAC denial (impossible for the target lock
+                    // file already opened above); EBADF/ENOENT mean this FD closed or its vnode
+                    // was revoked/unlinked while our pinned lock file remains live.
+                    if code == EPERM || code == EBADF || code == ENOENT {
+                        continue
+                    }
                     return true
                 }
                 guard
-                    info.pvip.vip_vi.vi_stat.vst_dev == device,
-                    info.pvip.vip_vi.vi_stat.vst_ino == inode else {
+                    info.pvi.vi_stat.vst_dev == device,
+                    info.pvi.vi_stat.vst_ino == inode else {
                     continue
                 }
                 if (info.pfi.fi_openflags & fhaslockFlag) != 0 {

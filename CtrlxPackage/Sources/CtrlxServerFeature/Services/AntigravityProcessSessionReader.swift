@@ -94,9 +94,10 @@ extension AntigravityProcessSessionClient: DependencyKey {
 /// The native CLI keeps an exclusive presence handle for its current conversation,
 /// including an idle Resume. Startup arguments and saved history are not ownership.
 actor AntigravityProcessSessionReader {
-    func sessionID(processID: String, runtimeID: String, configurationRoot: String) -> String? {
+    @concurrent
+    nonisolated func sessionID(processID: String, runtimeID: String, configurationRoot: String) async -> String? {
         guard
-            case let .verified(id) = presenceState(
+            case let .verified(id) = await presenceState(
                 processID: processID,
                 runtimeID: runtimeID,
                 configurationRoot: configurationRoot
@@ -104,11 +105,12 @@ actor AntigravityProcessSessionReader {
         return id
     }
 
-    func presenceState(
+    @concurrent
+    nonisolated func presenceState(
         processID: String,
         runtimeID: String,
         configurationRoot: String
-    ) -> AntigravityPresenceOwnershipState {
+    ) async -> AntigravityPresenceOwnershipState {
         AntigravityDaemonDiscovery.livePresenceOwnership(
             processID: processID,
             runtimeID: runtimeID,

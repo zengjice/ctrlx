@@ -129,7 +129,8 @@ extension AppCoordinator {
                 for (localIndex, entry) in slice.enumerated() {
                     group.addTask {
                         do {
-                            return try await (localIndex, .success(self.inspectWorkflowCapabilities(entry.instance, provider: entry.provider)))
+                            let inspected = try await self.inspectWorkflowCapabilities(entry.instance, provider: entry.provider)
+                            return (localIndex, .success(inspected))
                         } catch {
                             return (localIndex, .failure(error))
                         }

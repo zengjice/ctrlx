@@ -266,6 +266,99 @@ struct AgentSessionIdentityTests {
         }
     }
 
+    @Test("Targeted resource verification skips unrelated Antigravity and Codex panes while untargeted refresh still probes Antigravity")
+    func targetedResourceVerificationSkipsUnrelatedPanes() async throws {
+        let sep = PaneInfo.fieldSeparator
+        let codexSession = UUID().uuidString.lowercased()
+        let agySession1 = UUID().uuidString.lowercased()
+        let agySession2 = UUID().uuidString.lowercased()
+        let codexProbed = LockIsolated<[String]>([])
+        let agyProbed = LockIsolated<[String]>([])
+        let currentAgySession = LockIsolated<String?>(agySession1)
+        let stored = LockIsolated<[String: AgentSessionIdentity]>([:])
+
+        var client = AgentSessionIdentityClient.previewValue
+        client.runtimeID = { "runtime-\($0)" }
+        client.load = { paneID in stored.value[paneID] }
+        client.save = { identity in
+            stored.withValue { $0[identity.source.paneID] = identity }
+            return true
+        }
+        client.codexSessionID = { pid, _ in
+            codexProbed.withValue { $0.append(pid) }
+            return pid == "101" ? codexSession : nil
+        }
+
+        var antigravity = AntigravityProcessSessionClient.testValue
+        antigravity.sessionID = { pid, _ in
+            agyProbed.withValue { $0.append(pid) }
+            return pid == "201" ? currentAgySession.value : nil
+        }
+
+        var customRunner = ProcessRunner.previewValue
+        customRunner.run = { executable, arguments, _, _ in
+            let output: String
+            if executable == "/bin/ps" {
+                output = "100 1 zsh\n101 100 codex\n200 1 zsh\n201 200 agy\n"
+            } else if arguments.contains("list-panes") {
+                output = "%5\(sep)100\(sep)/repo\n%6\(sep)200\(sep)/repo\n"
+            } else {
+                throw AgentForkError("Unexpected process request")
+            }
+            return .init(exitCode: 0, stdout: Data(output.utf8), stderr: Data())
+        }
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[LoginItemService.self] = .previewValue
+            $0[ProcessRunner.self] = customRunner
+            $0[AgentSessionIdentityClient.self] = client
+            $0[AntigravityProcessSessionClient.self] = antigravity
+        } operation: {
+            let tmux = TmuxService(tmuxPath: "/usr/bin/tmux")
+            let manager = MirrorWindowManager(
+                settings: AppSettings(), tmuxService: tmux,
+                paneStreamManager: PaneStreamManager(tmuxService: tmux, controlClientManager: TmuxControlClientManager()),
+                editorSessionManager: EditorSessionManager()
+            )
+            manager.updatePaneStates(from: [
+                .init(paneId: "%5", target: "work:0.0", sessionName: "work", windowIndex: 0, tmuxWindowId: "@7", paneIndex: 0, command: "zsh", currentPath: "/repo", width: 80, height: 24, isActive: true),
+                .init(paneId: "%6", target: "work:1.0", sessionName: "work", windowIndex: 1, tmuxWindowId: "@8", paneIndex: 0, command: "zsh", currentPath: "/repo", width: 80, height: 24, isActive: false),
+            ])
+            let processNames = ["codex": ["codex"], "antigravity": ["agy"]]
+
+            // 1. Targeted verification for Codex PID 101 must NOT probe unrelated Antigravity PID 201.
+            await manager.refreshDetectedAgentSessions(
+                processNamesByPlugin: processNames, refreshSnapshot: true,
+                verifyingConversationForProcessID: "101"
+            )
+            #expect(codexProbed.value == ["101"])
+            #expect(agyProbed.value.isEmpty)
+            #expect(manager.paneStates["%5"]?.claudeSessionID == codexSession)
+
+            // 2. Targeted verification for Antigravity PID 201 must probe only 201 and skip Codex 101.
+            codexProbed.setValue([])
+            agyProbed.setValue([])
+            await manager.refreshDetectedAgentSessions(
+                processNamesByPlugin: processNames, refreshSnapshot: true,
+                verifyingConversationForProcessID: "201"
+            )
+            #expect(codexProbed.value.isEmpty)
+            #expect(agyProbed.value == ["201"])
+            #expect(manager.paneStates["%6"]?.claudeSessionID == agySession1)
+
+            // 3. Untargeted periodic refresh (nil) still re-verifies Antigravity to catch /new switches.
+            currentAgySession.setValue(agySession2)
+            codexProbed.setValue([])
+            agyProbed.setValue([])
+            await manager.refreshDetectedAgentSessions(
+                processNamesByPlugin: processNames, refreshSnapshot: true
+            )
+            #expect(agyProbed.value == ["201"])
+            #expect(manager.paneStates["%6"]?.claudeSessionID == agySession2)
+        }
+    }
+
     @Test("Workflow input requires the current native writer and stable runtime", arguments: ["current", "switched", "missing", "runtime-before", "runtime-during", "claude"], ["codex", "traex"])
     func workflowInputRevalidatesTheActiveConversation(scenario: String, pluginID: String) async {
         let runtime = LockIsolated(scenario == "runtime-before" ? "replaced" : "runtime")

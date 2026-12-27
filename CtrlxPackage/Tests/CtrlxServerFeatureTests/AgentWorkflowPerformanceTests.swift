@@ -833,4 +833,110 @@ struct AgentWorkflowPerformanceTests {
             #expect(partial["%11"] == nil)
         }
     }
+
+    @Test("Real isolated tmux batched capture preserves %N pane IDs through display-message strftime and falls back cleanly on missing pane")
+    func realTmuxBatchedCaptureEscapesPercentAndFallsBackCleanly() async throws {
+        let fm = FileManager.default
+        let tmuxCandidates = ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"]
+        guard let tmuxPath = tmuxCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) else {
+            return
+        }
+
+        let socketPath = "/tmp/ctrlx-wf-batch-\(UUID().uuidString.prefix(8)).sock"
+        defer {
+            let kill = Process()
+            kill.executableURL = URL(fileURLWithPath: tmuxPath)
+            kill.arguments = ["-S", socketPath, "kill-server"]
+            kill.standardOutput = FileHandle.nullDevice
+            kill.standardError = FileHandle.nullDevice
+            try? kill.run()
+            kill.waitUntilExit()
+            try? fm.removeItem(atPath: socketPath)
+        }
+
+        func runTmux(_ arguments: [String]) async throws -> String {
+            let result = try await withDependencies {
+                $0.continuousClock = ContinuousClock()
+            } operation: {
+                try await ProcessRunner.liveValue.run(tmuxPath, ["-S", socketPath] + arguments, nil, 10)
+            }
+            guard result.isSuccess else {
+                throw TmuxError.commandFailed(message: result.stderrString)
+            }
+            return result.stdoutString
+        }
+
+        _ = try await runTmux(["new-session", "-d", "-s", "batch"])
+        _ = try await runTmux(["new-window", "-d", "-t", "batch:"])
+        _ = try await runTmux(["new-window", "-d", "-t", "batch:"])
+        let paneIDs = try await runTmux(["list-panes", "-a", "-F", "#{pane_id}"])
+            .split(separator: "\n")
+            .map(String.init)
+        #expect(paneIDs.count == 3)
+        let serverID = try await runTmux(["display-message", "-p", "#{pid}:#{start_time}"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let sessionID = UUID()
+        let windowID = UUID()
+        let id0 = UUID()
+        let id1 = UUID()
+        let id2 = UUID()
+        _ = try await runTmux(["set-option", "-p", "-t", paneIDs[0], WorkspaceTmuxRecovery.paneKey, id0.uuidString])
+        _ = try await runTmux(["set-option", "-p", "-t", paneIDs[1], WorkspaceTmuxRecovery.paneKey, UUID().uuidString])
+        _ = try await runTmux(["set-option", "-p", "-t", paneIDs[2], WorkspaceTmuxRecovery.paneKey, id2.uuidString])
+
+        let targets: [(paneID: String, identity: WorkspacePaneIdentity)] = [
+            (paneIDs[0], .init(serverID: serverID, sessionID: sessionID, windowID: windowID, paneID: id0)),
+            (paneIDs[1], .init(serverID: serverID, sessionID: sessionID, windowID: windowID, paneID: id1)),
+            (paneIDs[2], .init(serverID: serverID, sessionID: sessionID, windowID: windowID, paneID: id2)),
+        ]
+
+        let liveRun = ProcessRunner.liveValue.run
+        let spawns = LockIsolated(0)
+        try await withDependencies {
+            $0.continuousClock = ContinuousClock()
+            $0[ProcessRunner.self].run = { executable, arguments, environment, timeout in
+                spawns.withValue { $0 += 1 }
+                return try await liveRun(executable, arguments, environment, timeout)
+            }
+        } operation: {
+            let service = await MainActor.run { TmuxService(tmuxPath: tmuxPath, socketPath: socketPath) }
+            // 1. Batched path must succeed in a single tmux spawn without falling back.
+            let results = await service.captureAgentTerminals(targets)
+            #expect(spawns.value == 1)
+            #expect(results.count == 3)
+            if case .success = results[paneIDs[0]] {
+                // Expected healthy pane capture.
+            } else {
+                Issue.record("Expected batched capture of \(paneIDs[0]) to succeed")
+            }
+            if case let .failure(error) = results[paneIDs[1]] {
+                #expect((error as? TmuxError)?.indicatesMissingOrChangedPane == true)
+            } else {
+                Issue.record("Expected mismatched pane \(paneIDs[1]) to report guard rejection")
+            }
+            if case .success = results[paneIDs[2]] {
+                // Expected healthy pane capture.
+            } else {
+                Issue.record("Expected batched capture of \(paneIDs[2]) to succeed")
+            }
+
+            // 2. Missing pane triggers per-pane fallback: healthy panes still succeed, missing pane fails cleanly.
+            let withMissing = targets + [
+                ("%999", .init(serverID: serverID, sessionID: sessionID, windowID: windowID, paneID: UUID())),
+            ]
+            let fallbackResults = await service.captureAgentTerminals(withMissing)
+            #expect(fallbackResults.count == 4)
+            if case .success = fallbackResults[paneIDs[0]] {
+                // Expected healthy pane capture after fallback.
+            } else {
+                Issue.record("Expected fallback capture of \(paneIDs[0]) to succeed")
+            }
+            if case .failure = fallbackResults["%999"] {
+                // Expected missing pane failure.
+            } else {
+                Issue.record("Expected missing pane %999 to fail")
+            }
+        }
+    }
 }
