@@ -1,4 +1,5 @@
 import ConcurrencyExtras
+import CSQLite
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -12,10 +13,16 @@ import Testing
 struct AntigravityNativeRenameTests {
     private actor InvocationHost: PluginHost {
         let invocation: AgentResumeInvocation?
+        let currentOrigin: PluginEventOrigin?
         var seenOrigins: [PluginEventOrigin] = []
 
-        init(invocation: AgentResumeInvocation?) {
+        init(invocation: AgentResumeInvocation?, origin: PluginEventOrigin? = nil) {
             self.invocation = invocation
+            self.currentOrigin = origin
+        }
+
+        func eventOrigin(paneID _: String) async -> PluginEventOrigin? {
+            currentOrigin
         }
 
         func setProjects(_: [AgentProject]) async { }
@@ -979,5 +986,688 @@ struct AntigravityNativeRenameTests {
         _ = try runTmux(["send-keys", "-l", "--", suffix])
         let appendedScreen = try await waitForScreen(matching: { $0.contains("> \(draft)\(suffix)") }, timeoutSeconds: 5)
         #expect(appendedScreen.contains("> \(draft)\(suffix)"))
+    }
+
+    private func writeSummaryRow(
+        databaseURL: URL,
+        conversationID: String,
+        parentID: String,
+        spawnerID: String,
+        nestingDepth: Int,
+        nonTopLevel: Int,
+        battleID: String
+    ) throws {
+        var db: OpaquePointer?
+        try #require(sqlite3_open_v2(databaseURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let createSQL = """
+        CREATE TABLE IF NOT EXISTS conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            spawner_conversation_id TEXT NOT NULL DEFAULT '',
+            nesting_depth INTEGER NOT NULL DEFAULT 0,
+            non_top_level NUMERIC NOT NULL DEFAULT 0,
+            battle_id TEXT NOT NULL DEFAULT ''
+        );
+        """
+        try #require(sqlite3_exec(db, createSQL, nil, nil, nil) == SQLITE_OK)
+        let insertSQL = """
+        INSERT OR REPLACE INTO conversation_summaries
+            (conversation_id, parent_conversation_id, spawner_conversation_id, nesting_depth, non_top_level, battle_id)
+        VALUES (?, ?, ?, ?, ?, ?);
+        """
+        var stmt: OpaquePointer?
+        try #require(sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        conversationID.withCString { _ = sqlite3_bind_text(stmt, 1, $0, -1, transient) }
+        parentID.withCString { _ = sqlite3_bind_text(stmt, 2, $0, -1, transient) }
+        spawnerID.withCString { _ = sqlite3_bind_text(stmt, 3, $0, -1, transient) }
+        sqlite3_bind_int64(stmt, 4, Int64(nestingDepth))
+        sqlite3_bind_int64(stmt, 5, Int64(nonTopLevel))
+        battleID.withCString { _ = sqlite3_bind_text(stmt, 6, $0, -1, transient) }
+        try #require(sqlite3_step(stmt) == SQLITE_DONE)
+    }
+
+    @Test(
+        "Subagent SessionStart is dropped before polluting LS endpoints, knownConversationRoots, or pending Stops while root /new still succeeds",
+        arguments: [
+            "presence-before-summary",
+            "presence-before-summary-nil-origin",
+            "missing-peer-before-summary",
+            "unknown-presence-before-summary",
+            "no-lock-before-summary",
+            "sqlite-busy-unknown-presence",
+            "summary-subagent",
+            "summary-battle",
+            "root-new-switch",
+            "root-new-switch-nil-origin",
+        ]
+    )
+    func subagentSessionStartDroppedInCore(scenario: String) async throws {
+        let fixture = try LoopbackDaemonFixture()
+        defer { fixture.close() }
+        let convA = UUID().uuidString.lowercased()
+        let convSub = UUID().uuidString.lowercased()
+        let convB = UUID().uuidString.lowercased()
+        let lockA = try fixture.lockPresence(convA)
+
+        let cliDir = fixture.root.appendingPathComponent("antigravity-cli")
+        let artifactA = cliDir.appendingPathComponent("brain/\(convA)")
+        let artifactSub = cliDir.appendingPathComponent("brain/\(convSub)")
+        let artifactB = cliDir.appendingPathComponent("brain/\(convB)")
+        try FileManager.default.createDirectory(at: artifactA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: artifactSub, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: artifactB, withIntermediateDirectories: true)
+
+        let summaryDB = cliDir.appendingPathComponent("conversation_summaries.db")
+        var busyLockDB: OpaquePointer?
+        defer {
+            if let busyLockDB {
+                _ = sqlite3_exec(busyLockDB, "ROLLBACK;", nil, nil, nil)
+                sqlite3_close(busyLockDB)
+            }
+        }
+        switch scenario {
+        case "summary-subagent":
+            try writeSummaryRow(databaseURL: summaryDB, conversationID: convSub, parentID: convA, spawnerID: convA, nestingDepth: 1, nonTopLevel: 1, battleID: "")
+        case "summary-battle":
+            try writeSummaryRow(databaseURL: summaryDB, conversationID: convSub, parentID: "", spawnerID: "", nestingDepth: 0, nonTopLevel: 0, battleID: "arm-1")
+        case "root-new-switch",
+             "root-new-switch-nil-origin":
+            try writeSummaryRow(databaseURL: summaryDB, conversationID: convB, parentID: "", spawnerID: "", nestingDepth: 0, nonTopLevel: 0, battleID: "")
+        case "sqlite-busy-unknown-presence":
+            try writeSummaryRow(databaseURL: summaryDB, conversationID: convSub, parentID: convA, spawnerID: convA, nestingDepth: 1, nonTopLevel: 1, battleID: "")
+            try #require(sqlite3_open_v2(summaryDB.path, &busyLockDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+            try #require(sqlite3_exec(busyLockDB, "BEGIN EXCLUSIVE;", nil, nil, nil) == SQLITE_OK)
+        default:
+            break
+        }
+
+        let workspace = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let originA = PluginEventOrigin(
+            pluginID: "antigravity",
+            paneID: "%1",
+            workspacePane: workspace,
+            conversationID: convA,
+            processID: fixture.processID,
+            runtimeID: fixture.runtimeID
+        )
+        let invocation = AgentResumeInvocation(
+            executable: "/usr/local/bin/agy",
+            arguments: ["--no-server"],
+            configurationRoots: ["ANTIGRAVITY_GEMINI_DIR": fixture.root.path],
+            version: "1.6.4"
+        )
+        let usesNilOrigin = [
+            "summary-subagent",
+            "summary-battle",
+            "presence-before-summary-nil-origin",
+            "root-new-switch-nil-origin",
+        ].contains(scenario)
+        let host = InvocationHost(invocation: invocation, origin: usesNilOrigin ? nil : originA)
+        let sidecarCalls = LockIsolated(0)
+        actor CountingSidecar: PluginCore {
+            static let pluginID = "antigravity"
+            let calls: LockIsolated<Int>
+            init(calls: LockIsolated<Int>) { self.calls = calls }
+            func initialize(_: PluginEnv, host _: any PluginHost) async throws { }
+            func handleIngress(_ frame: IngressFrame) async -> PluginEvent? {
+                let payload = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any]
+                // Keep deferred parent Stops unsettled so we can verify subagent
+                // SessionStart does not cancel them while root /new does.
+                if payload?["hookEventName"] as? String == "Stop" {
+                    return nil
+                }
+                calls.withValue { $0 += 1 }
+                let id = payload?["conversationId"] as? String ?? "unknown"
+                return PluginEvent(pluginID: "antigravity", sessionID: id, tmuxPane: frame.tmuxPane, conversationStarted: true)
+            }
+            func deliverResponse(sessionID _: String, requestID _: String, _: AgentResponse) async { }
+            func refreshProjects() async { }
+            func commandForLaunch(projectPath _: String) async -> LaunchCommand? { nil }
+            func install(configRoot _: String?) async throws -> InstallResult { .alreadyInstalled }
+            func uninstall(configRoot _: String?) async throws { }
+            func installStatus(configRoot _: String?) async -> PluginInstallStatus { .installed(version: "test") }
+            func applySettings(_: Data) async -> SettingsResult { .applied }
+            func shutdown() async { }
+        }
+        let core = AntigravityPluginCore(sidecar: CountingSidecar(calls: sidecarCalls))
+        let settingsPayload = try JSONSerialization.data(withJSONObject: [
+            "additional_config_folders": [fixture.root.path],
+        ])
+        try await core.initialize(
+            .init(pluginRoot: fixture.root, stateDir: fixture.root, appVersion: "test", settings: settingsPayload, marketplaceSource: fixture.root),
+            host: host
+        )
+        defer { Task { await core.shutdown() } }
+
+        let runtimeComponents = fixture.runtimeID.split(separator: ":")
+        let peer = try #require(PluginIngressPeer.capture(peerPID: fixture.pid, userID: getuid()) { pid in
+            guard pid == fixture.pid else { return nil }
+            return .init(
+                processID: fixture.pid,
+                parentProcessID: 1,
+                userID: getuid(),
+                startSeconds: UInt64(runtimeComponents[2]) ?? 1,
+                startMicroseconds: UInt64(runtimeComponents[3]) ?? 0
+            )
+        })
+
+        // Seed parent convA LS endpoint + active pendingStop before incoming SessionStart.
+        let parentStart = try IngressFrame(
+            pluginID: "antigravity",
+            context: [
+                "TMUX_PANE": "%1",
+                "CTRLX_AGY_LS_ADDRESS": "127.0.0.1:5387",
+                "CTRLX_AGY_CSRF_TOKEN": "parent-csrf",
+            ],
+            payload: JSONSerialization.data(withJSONObject: [
+                "hookEventName": "SessionStart",
+                "conversationId": convA,
+                "artifactDirectoryPath": artifactA.path,
+                "sourceSequence": 1,
+            ])
+        )
+        let parentStop = try IngressFrame(
+            pluginID: "antigravity",
+            context: ["TMUX_PANE": "%1"],
+            payload: JSONSerialization.data(withJSONObject: [
+                "hookEventName": "Stop",
+                "conversationId": convA,
+                "nativeTurnID": "step-0",
+                "fullyIdle": true,
+                "terminationReason": "NO_TOOL_CALL",
+                "sourceSequence": 2,
+            ])
+        )
+
+        let isRootSwitch = scenario == "root-new-switch" || scenario == "root-new-switch-nil-origin"
+        let incomingID = isRootSwitch ? convB : convSub
+        let incomingArtifact = isRootSwitch ? artifactB : artifactSub
+        let incomingFrame = try IngressFrame(
+            pluginID: "antigravity",
+            context: [
+                "TMUX_PANE": "%1",
+                "CTRLX_AGY_LS_ADDRESS": "127.0.0.1:5388",
+                "CTRLX_AGY_CSRF_TOKEN": "incoming-csrf",
+            ],
+            payload: JSONSerialization.data(withJSONObject: [
+                "hookEventName": "SessionStart",
+                "conversationId": incomingID,
+                "artifactDirectoryPath": incomingArtifact.path,
+                "sourceSequence": 3,
+            ])
+        )
+
+        let forcePresenceOverride = LockIsolated<AntigravityPresenceOwnershipState?>(nil)
+        let emitted = LockIsolated(0)
+        try await withDependencies {
+            var discovery = AntigravityLSEndpointDiscoveryClient.liveValue
+            let liveCheck = discovery.livePresence
+            discovery.livePresence = { pid, runtime, root in
+                if let forced = forcePresenceOverride.value {
+                    return forced
+                }
+                return await liveCheck(pid, runtime, root)
+            }
+            $0[AntigravityLSEndpointDiscoveryClient.self] = discovery
+        } operation: {
+            try await PluginIngressPeer.$current.withValue(peer) {
+                let deferredParentStart = await core.deferIngress(parentStart) { _ in }
+                #expect(deferredParentStart == false)
+                let deferredParentStop = await core.deferIngress(parentStop) { _ in }
+                #expect(deferredParentStop == true)
+
+                if isRootSwitch {
+                    fixture.closeLock(lockA)
+                    _ = try fixture.lockPresence(convB)
+                } else if scenario == "no-lock-before-summary" {
+                    fixture.closeLock(lockA)
+                } else if scenario == "unknown-presence-before-summary" || scenario == "sqlite-busy-unknown-presence" {
+                    forcePresenceOverride.setValue(.unknown)
+                }
+
+                let deferredIncoming: Bool
+                let directHandled: PluginEvent?
+                if scenario == "missing-peer-before-summary" {
+                    (deferredIncoming, directHandled) = await PluginIngressPeer.$current.withValue(nil) {
+                        let d = await core.deferIngress(incomingFrame) { _ in
+                            emitted.withValue { $0 += 1 }
+                        }
+                        let h = await core.handleIngress(incomingFrame)
+                        return (d, h)
+                    }
+                } else {
+                    deferredIncoming = await core.deferIngress(incomingFrame) { _ in
+                        emitted.withValue { $0 += 1 }
+                    }
+                    directHandled = await core.handleIngress(incomingFrame)
+                }
+
+                if isRootSwitch {
+                    #expect(deferredIncoming == false)
+                    #expect(directHandled?.sessionID == convB)
+                    #expect(sidecarCalls.value == 1)
+                    let endpointB = await core.resolvedLSEndpoint(paneID: "%1", processID: fixture.processID, runtimeID: fixture.runtimeID, conversationID: convB)
+                    #expect(endpointB == AntigravityLSEndpoint(address: "127.0.0.1:5388", csrfToken: "incoming-csrf"))
+                    #expect(await core.pendingStops["%1"] == nil)
+                } else {
+                    #expect(deferredIncoming == true)
+                    #expect(directHandled == nil)
+                    #expect(emitted.value == 0)
+                    #expect(sidecarCalls.value == 0)
+                    let endpointA = await core.resolvedLSEndpoint(paneID: "%1", processID: fixture.processID, runtimeID: fixture.runtimeID, conversationID: convA)
+                    #expect(endpointA == AntigravityLSEndpoint(address: "127.0.0.1:5387", csrfToken: "parent-csrf"))
+                    #expect(await core.pendingStops["%1"]?.conversationID == convA)
+                    #expect(await core.supersededStops["%1"] == nil)
+                    #expect(await core.knownConversationRoots[convSub] == nil)
+                }
+            }
+        }
+    }
+
+    @Test("R4: Historical top-level Stop after switching to B still settles as workflow-only without mutating B state while confirmed subagent Stop is dropped")
+    func historicalTopLevelStopAfterSwitchSettlesAsWorkflowOnlyWhileSubagentStopDropped() async throws {
+        let fixture = try LoopbackDaemonFixture()
+        defer { fixture.close() }
+        let convA = UUID().uuidString.lowercased()
+        let convB = UUID().uuidString.lowercased()
+        let convSub = UUID().uuidString.lowercased()
+        _ = try fixture.lockPresence(convB)
+
+        let cliDir = fixture.root.appendingPathComponent("antigravity-cli")
+        let artifactA = cliDir.appendingPathComponent("brain/\(convA)")
+        let artifactB = cliDir.appendingPathComponent("brain/\(convB)")
+        let artifactSub = cliDir.appendingPathComponent("brain/\(convSub)")
+        try FileManager.default.createDirectory(at: artifactA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: artifactB, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: artifactSub, withIntermediateDirectories: true)
+
+        let summaryDB = cliDir.appendingPathComponent("conversation_summaries.db")
+        try writeSummaryRow(databaseURL: summaryDB, conversationID: convA, parentID: "", spawnerID: "", nestingDepth: 0, nonTopLevel: 0, battleID: "")
+        try writeSummaryRow(databaseURL: summaryDB, conversationID: convB, parentID: "", spawnerID: "", nestingDepth: 0, nonTopLevel: 0, battleID: "")
+        try writeSummaryRow(databaseURL: summaryDB, conversationID: convSub, parentID: convA, spawnerID: convA, nestingDepth: 1, nonTopLevel: 1, battleID: "")
+
+        let workspace = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let originB = PluginEventOrigin(
+            pluginID: "antigravity",
+            paneID: "%1",
+            workspacePane: workspace,
+            conversationID: convB,
+            processID: fixture.processID,
+            runtimeID: fixture.runtimeID
+        )
+        let invocation = AgentResumeInvocation(
+            executable: "/usr/local/bin/agy",
+            arguments: ["--no-server"],
+            configurationRoots: ["ANTIGRAVITY_GEMINI_DIR": fixture.root.path],
+            version: "1.6.4"
+        )
+        let host = InvocationHost(invocation: invocation, origin: originB)
+
+        actor HistoricalStopSidecar: PluginCore {
+            static let pluginID = "antigravity"
+            let convB: String
+            init(convB: String) { self.convB = convB }
+            func initialize(_: PluginEnv, host _: any PluginHost) async throws { }
+            func handleIngress(_ frame: IngressFrame) async -> PluginEvent? {
+                let payload = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any]
+                let eventName = payload?["hookEventName"] as? String
+                let id = payload?["conversationId"] as? String ?? "unknown"
+                if eventName == "Stop", id == convB {
+                    // Keep B's own pendingStop unsettled while A's historical Stop settles.
+                    return nil
+                }
+                guard eventName == "Stop" else {
+                    return PluginEvent(pluginID: "antigravity", sessionID: id, tmuxPane: frame.tmuxPane, conversationStarted: true)
+                }
+                let reason = payload?["terminationReason"] as? String ?? "NO_TOOL_CALL"
+                let turnID = payload?["nativeTurnID"] as? String ?? "step-0"
+                let kind: PluginWorkflowEvent.Kind = reason == "ERROR" ? .failed : .stopCandidate
+                var event = PluginEvent(
+                    pluginID: "antigravity",
+                    sessionID: id,
+                    state: .doneWorking(summary: "Historical \(reason)"),
+                    notification: .init(title: "Antigravity CLI", body: "Historical \(reason)", kind: .replyEnded),
+                    tmuxPane: frame.tmuxPane,
+                    workflow: .init(kind: kind, nativeTurnID: turnID, transcriptPath: "/fixture/\(id)/transcript.jsonl", text: "Historical \(reason)"),
+                    workflowBridgeVersion: 1,
+                    sourceSequence: payload?["sourceSequence"] as? UInt64
+                )
+                event.allQuestionsResolved = true
+                return event
+            }
+            func deliverResponse(sessionID _: String, requestID _: String, _: AgentResponse) async { }
+            func refreshProjects() async { }
+            func commandForLaunch(projectPath _: String) async -> LaunchCommand? { nil }
+            func install(configRoot _: String?) async throws -> InstallResult { .alreadyInstalled }
+            func uninstall(configRoot _: String?) async throws { }
+            func installStatus(configRoot _: String?) async -> PluginInstallStatus { .installed(version: "test") }
+            func applySettings(_: Data) async -> SettingsResult { .applied }
+            func shutdown() async { }
+        }
+
+        let core = AntigravityPluginCore(sidecar: HistoricalStopSidecar(convB: convB))
+        let settingsPayload = try JSONSerialization.data(withJSONObject: [
+            "additional_config_folders": [fixture.root.path],
+        ])
+        try await core.initialize(
+            .init(pluginRoot: fixture.root, stateDir: fixture.root, appVersion: "test", settings: settingsPayload, marketplaceSource: fixture.root),
+            host: host
+        )
+        defer { Task { await core.shutdown() } }
+
+        let runtimeComponents = fixture.runtimeID.split(separator: ":")
+        let peer = try #require(PluginIngressPeer.capture(peerPID: fixture.pid, userID: getuid()) { pid in
+            guard pid == fixture.pid else { return nil }
+            return .init(
+                processID: fixture.pid,
+                parentProcessID: 1,
+                userID: getuid(),
+                startSeconds: UInt64(runtimeComponents[2]) ?? 1,
+                startMicroseconds: UInt64(runtimeComponents[3]) ?? 0
+            )
+        })
+
+        // Seed B's active LS endpoint and pendingStop.
+        let startB = try IngressFrame(
+            pluginID: "antigravity",
+            context: [
+                "TMUX_PANE": "%1",
+                "CTRLX_AGY_LS_ADDRESS": "127.0.0.1:5490",
+                "CTRLX_AGY_CSRF_TOKEN": "csrf-b",
+            ],
+            payload: JSONSerialization.data(withJSONObject: [
+                "hookEventName": "SessionStart",
+                "conversationId": convB,
+                "artifactDirectoryPath": artifactB.path,
+                "sourceSequence": 10,
+            ])
+        )
+        let pendingStopB = try IngressFrame(
+            pluginID: "antigravity",
+            context: ["TMUX_PANE": "%1"],
+            payload: JSONSerialization.data(withJSONObject: [
+                "hookEventName": "Stop",
+                "conversationId": convB,
+                "nativeTurnID": "step-0",
+                "fullyIdle": true,
+                "terminationReason": "NO_TOOL_CALL",
+                "sourceSequence": 11,
+            ])
+        )
+        let historicalFinalStopA = try IngressFrame(
+            pluginID: "antigravity",
+            context: [
+                "TMUX_PANE": "%1",
+                "CTRLX_AGY_LS_ADDRESS": "127.0.0.1:5300",
+                "CTRLX_AGY_CSRF_TOKEN": "stale-csrf-a",
+            ],
+            payload: JSONSerialization.data(withJSONObject: [
+                "hookEventName": "Stop",
+                "conversationId": convA,
+                "artifactDirectoryPath": artifactA.path,
+                "nativeTurnID": "step-0",
+                "fullyIdle": true,
+                "terminationReason": "NO_TOOL_CALL",
+                "sourceSequence": 5,
+            ])
+        )
+        let historicalFailedStopA = try IngressFrame(
+            pluginID: "antigravity",
+            context: [
+                "TMUX_PANE": "%1",
+                "CTRLX_AGY_LS_ADDRESS": "127.0.0.1:5301",
+                "CTRLX_AGY_CSRF_TOKEN": "stale-csrf-a-err",
+            ],
+            payload: JSONSerialization.data(withJSONObject: [
+                "hookEventName": "Stop",
+                "conversationId": convA,
+                "artifactDirectoryPath": artifactA.path,
+                "nativeTurnID": "step-0",
+                "fullyIdle": true,
+                "terminationReason": "ERROR",
+                "sourceSequence": 6,
+            ])
+        )
+        let subagentStop = try IngressFrame(
+            pluginID: "antigravity",
+            context: ["TMUX_PANE": "%1"],
+            payload: JSONSerialization.data(withJSONObject: [
+                "hookEventName": "Stop",
+                "conversationId": convSub,
+                "artifactDirectoryPath": artifactSub.path,
+                "nativeTurnID": "step-0",
+                "fullyIdle": true,
+                "terminationReason": "NO_TOOL_CALL",
+                "sourceSequence": 12,
+            ])
+        )
+
+        let emitted = LockIsolated<[PluginEvent]>([])
+        try await withDependencies {
+            $0[AntigravityLSEndpointDiscoveryClient.self] = .liveValue
+        } operation: {
+            try await PluginIngressPeer.$current.withValue(peer) {
+                #expect(await core.deferIngress(startB) { _ in } == false)
+                #expect(await core.deferIngress(pendingStopB) { _ in } == true)
+
+                // 1. Delayed top-level A Stop settles in supersededStops and emits workflow-only evidence.
+                #expect(await core.deferIngress(historicalFinalStopA) { event in
+                    emitted.withValue { $0.append(event) }
+                } == true)
+                for _ in 0..<50 where emitted.value.isEmpty {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                let settledA = try #require(emitted.value.first)
+                #expect(settledA.sessionID == convA)
+                #expect(settledA.workflow?.kind == .stopCandidate)
+                #expect(settledA.workflow?.nativeTurnID == "step-0")
+                #expect(settledA.state == nil)
+                #expect(settledA.notification == nil)
+                #expect(settledA.allQuestionsResolved == nil)
+
+                // 2. Direct historical failed Stop through handleIngress returns workflow-only without touching B.
+                let directFailed = try #require(await core.handleIngress(historicalFailedStopA))
+                #expect(directFailed.sessionID == convA)
+                #expect(directFailed.workflow?.kind == .failed)
+                #expect(directFailed.state == nil)
+                #expect(directFailed.notification == nil)
+
+                // 3. Confirmed subagent Stop is still dropped on both deferIngress and handleIngress.
+                let subEmitted = LockIsolated(0)
+                #expect(await core.deferIngress(subagentStop) { _ in subEmitted.withValue { $0 += 1 } } == true)
+                #expect(await core.handleIngress(subagentStop) == nil)
+                try await Task.sleep(for: .milliseconds(50))
+                #expect(subEmitted.value == 0)
+
+                // 4. B's LS endpoint and active pendingStop remain completely untouched.
+                let endpointB = await core.resolvedLSEndpoint(paneID: "%1", processID: fixture.processID, runtimeID: fixture.runtimeID, conversationID: convB)
+                #expect(endpointB == AntigravityLSEndpoint(address: "127.0.0.1:5490", csrfToken: "csrf-b"))
+                #expect(await core.pendingStops["%1"]?.conversationID == convB)
+            }
+        }
+    }
+
+    @Test("R4: No-SessionStart /new via PreInvocation retains A's settling Stop once as workflow-only while B proceeds cleanly")
+    func preInvocationSwitchWithoutSessionStartRetainsPriorSettlingStop() async throws {
+        let fixture = try LoopbackDaemonFixture()
+        defer { fixture.close() }
+        let convA = UUID().uuidString.lowercased()
+        let convB = UUID().uuidString.lowercased()
+        let lockA = try fixture.lockPresence(convA)
+
+        let cliDir = fixture.root.appendingPathComponent("antigravity-cli")
+        let artifactA = cliDir.appendingPathComponent("brain/\(convA)")
+        let artifactB = cliDir.appendingPathComponent("brain/\(convB)")
+        try FileManager.default.createDirectory(at: artifactA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: artifactB, withIntermediateDirectories: true)
+
+        let summaryDB = cliDir.appendingPathComponent("conversation_summaries.db")
+        try writeSummaryRow(databaseURL: summaryDB, conversationID: convA, parentID: "", spawnerID: "", nestingDepth: 0, nonTopLevel: 0, battleID: "")
+        try writeSummaryRow(databaseURL: summaryDB, conversationID: convB, parentID: "", spawnerID: "", nestingDepth: 0, nonTopLevel: 0, battleID: "")
+
+        let workspace = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let originA = PluginEventOrigin(
+            pluginID: "antigravity",
+            paneID: "%1",
+            workspacePane: workspace,
+            conversationID: convA,
+            processID: fixture.processID,
+            runtimeID: fixture.runtimeID
+        )
+        let invocation = AgentResumeInvocation(
+            executable: "/usr/local/bin/agy",
+            arguments: ["--no-server"],
+            configurationRoots: ["ANTIGRAVITY_GEMINI_DIR": fixture.root.path],
+            version: "1.6.4"
+        )
+        let host = InvocationHost(invocation: invocation, origin: originA)
+        let releaseStopA = LockIsolated(false)
+        let sawSpoofedFlag = LockIsolated(false)
+
+        actor GatedStopSidecar: PluginCore {
+            static let pluginID = "antigravity"
+            let releaseStopA: LockIsolated<Bool>
+            let sawSpoofedFlag: LockIsolated<Bool>
+            init(releaseStopA: LockIsolated<Bool>, sawSpoofedFlag: LockIsolated<Bool>) {
+                self.releaseStopA = releaseStopA
+                self.sawSpoofedFlag = sawSpoofedFlag
+            }
+            func initialize(_: PluginEnv, host _: any PluginHost) async throws { }
+            func handleIngress(_ frame: IngressFrame) async -> PluginEvent? {
+                let payload = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any]
+                let eventName = payload?["hookEventName"] as? String
+                let id = payload?["conversationId"] as? String ?? "unknown"
+                if eventName == "PreInvocation" {
+                    if frame.context["CTRLX_HISTORICAL_WORKFLOW_ONLY"] != nil {
+                        sawSpoofedFlag.setValue(true)
+                    }
+                    return PluginEvent(
+                        pluginID: "antigravity",
+                        sessionID: id,
+                        state: .working,
+                        tmuxPane: frame.tmuxPane,
+                        workflow: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: "/fixture/\(id)/transcript.jsonl", text: "Task B"),
+                        workflowBridgeVersion: 1,
+                        sourceSequence: payload?["sourceSequence"] as? UInt64
+                    )
+                }
+                guard eventName == "Stop", releaseStopA.value else { return nil }
+                var event = PluginEvent(
+                    pluginID: "antigravity",
+                    sessionID: id,
+                    state: .doneWorking(summary: "A done"),
+                    notification: .init(title: "Antigravity CLI", body: "A done", kind: .replyEnded),
+                    tmuxPane: frame.tmuxPane,
+                    workflow: .init(kind: .stopCandidate, nativeTurnID: "step-0", transcriptPath: "/fixture/\(id)/transcript.jsonl", text: "A done"),
+                    workflowBridgeVersion: 1,
+                    sourceSequence: payload?["sourceSequence"] as? UInt64
+                )
+                event.allQuestionsResolved = true
+                return event
+            }
+            func deliverResponse(sessionID _: String, requestID _: String, _: AgentResponse) async { }
+            func refreshProjects() async { }
+            func commandForLaunch(projectPath _: String) async -> LaunchCommand? { nil }
+            func install(configRoot _: String?) async throws -> InstallResult { .alreadyInstalled }
+            func uninstall(configRoot _: String?) async throws { }
+            func installStatus(configRoot _: String?) async -> PluginInstallStatus { .installed(version: "test") }
+            func applySettings(_: Data) async -> SettingsResult { .applied }
+            func shutdown() async { }
+        }
+
+        let core = AntigravityPluginCore(sidecar: GatedStopSidecar(releaseStopA: releaseStopA, sawSpoofedFlag: sawSpoofedFlag))
+        let settingsPayload = try JSONSerialization.data(withJSONObject: [
+            "additional_config_folders": [fixture.root.path],
+        ])
+        try await core.initialize(
+            .init(pluginRoot: fixture.root, stateDir: fixture.root, appVersion: "test", settings: settingsPayload, marketplaceSource: fixture.root),
+            host: host
+        )
+        defer { Task { await core.shutdown() } }
+
+        let runtimeComponents = fixture.runtimeID.split(separator: ":")
+        let peer = try #require(PluginIngressPeer.capture(peerPID: fixture.pid, userID: getuid()) { pid in
+            guard pid == fixture.pid else { return nil }
+            return .init(
+                processID: fixture.pid,
+                parentProcessID: 1,
+                userID: getuid(),
+                startSeconds: UInt64(runtimeComponents[2]) ?? 1,
+                startMicroseconds: UInt64(runtimeComponents[3]) ?? 0
+            )
+        })
+
+        let stopA = try IngressFrame(
+            pluginID: "antigravity",
+            context: ["TMUX_PANE": "%1"],
+            payload: JSONSerialization.data(withJSONObject: [
+                "hookEventName": "Stop",
+                "conversationId": convA,
+                "artifactDirectoryPath": artifactA.path,
+                "nativeTurnID": "step-0",
+                "fullyIdle": true,
+                "terminationReason": "NO_TOOL_CALL",
+                "sourceSequence": 1,
+            ])
+        )
+        let preInvocationB = try IngressFrame(
+            pluginID: "antigravity",
+            context: [
+                "TMUX_PANE": "%1",
+                "CTRLX_AGY_LS_ADDRESS": "127.0.0.1:5510",
+                "CTRLX_AGY_CSRF_TOKEN": "csrf-b-nosessionstart",
+                "CTRLX_HISTORICAL_WORKFLOW_ONLY": "1",
+            ],
+            payload: JSONSerialization.data(withJSONObject: [
+                "hookEventName": "PreInvocation",
+                "conversationId": convB,
+                "artifactDirectoryPath": artifactB.path,
+                "nativeTurnID": "step-0",
+                "sourceSequence": 2,
+            ])
+        )
+
+        let emitted = LockIsolated<[PluginEvent]>([])
+        try await withDependencies {
+            $0[AntigravityLSEndpointDiscoveryClient.self] = .liveValue
+        } operation: {
+            try await PluginIngressPeer.$current.withValue(peer) {
+                // 1. A's final Stop starts settling in pendingStops.
+                #expect(await core.deferIngress(stopA) { event in
+                    emitted.withValue { $0.append(event) }
+                } == true)
+                #expect(await core.pendingStops["%1"]?.conversationID == convA)
+
+                // 2. Process switches to B (/new without SessionStart), and B's PreInvocation arrives.
+                fixture.closeLock(lockA)
+                _ = try fixture.lockPresence(convB)
+                #expect(await core.deferIngress(preInvocationB) { _ in } == false)
+                let handledB = try #require(await core.handleIngress(preInvocationB))
+                #expect(handledB.sessionID == convB)
+                #expect(handledB.state == .working)
+                #expect(sawSpoofedFlag.value == false)
+                #expect(await core.pendingStops["%1"] == nil)
+                #expect(await core.supersededStops["%1"]?.map(\.conversationID) == [convA])
+
+                // 3. Releasing A's Stop settles exactly once as workflow-only without touching B's endpoint.
+                releaseStopA.setValue(true)
+                for _ in 0..<50 where emitted.value.isEmpty {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                try await Task.sleep(for: .milliseconds(120))
+                #expect(emitted.value.count == 1)
+                let settledA = try #require(emitted.value.first)
+                #expect(settledA.sessionID == convA)
+                #expect(settledA.workflow?.kind == .stopCandidate)
+                #expect(settledA.state == nil)
+                #expect(settledA.notification == nil)
+                #expect(settledA.allQuestionsResolved == nil)
+                let endpointB = await core.resolvedLSEndpoint(paneID: "%1", processID: fixture.processID, runtimeID: fixture.runtimeID, conversationID: convB)
+                #expect(endpointB == AntigravityLSEndpoint(address: "127.0.0.1:5510", csrfToken: "csrf-b-nosessionstart"))
+            }
+        }
     }
 }

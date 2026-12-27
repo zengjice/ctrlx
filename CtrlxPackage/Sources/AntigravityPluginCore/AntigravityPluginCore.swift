@@ -1,3 +1,4 @@
+import CSQLite
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -100,15 +101,24 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     var pendingStops: [String: PendingStop] = [:]
     var supersededStops: [String: [PendingStop]] = [:]
 
-    /// Always strips loopback LS credentials before any frame reaches the sidecar.
+    /// Always strips loopback LS credentials and internal core-only flags before
+    /// any frame reaches the sidecar.
     private func stripLSEndpointCredentials(from frame: IngressFrame) -> (stripped: IngressFrame, address: String?, csrf: String?) {
         let addr = frame.context["CTRLX_AGY_LS_ADDRESS"]
         let csrf = frame.context["CTRLX_AGY_CSRF_TOKEN"]
-        guard addr != nil || csrf != nil else { return (frame, nil, nil) }
+        let hadInternalFlag = frame.context["CTRLX_HISTORICAL_WORKFLOW_ONLY"] != nil
+        guard addr != nil || csrf != nil || hadInternalFlag else { return (frame, nil, nil) }
         var stripped = frame.context
         stripped.removeValue(forKey: "CTRLX_AGY_LS_ADDRESS")
         stripped.removeValue(forKey: "CTRLX_AGY_CSRF_TOKEN")
+        stripped.removeValue(forKey: "CTRLX_HISTORICAL_WORKFLOW_ONLY")
         return (IngressFrame(pluginID: frame.pluginID, context: stripped, payload: frame.payload), addr, csrf)
+    }
+
+    private func withHistoricalWorkflowOnlyContext(_ frame: IngressFrame) -> IngressFrame {
+        var context = frame.context
+        context["CTRLX_HISTORICAL_WORKFLOW_ONLY"] = "1"
+        return IngressFrame(pluginID: frame.pluginID, context: context, payload: frame.payload)
     }
 
     /// Registers or clears the LS endpoint for the sending process instance ONLY
@@ -246,6 +256,380 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             .path
     }
 
+    nonisolated static func verifiedAppDataRoot(from invocation: AgentResumeInvocation) -> String? {
+        if let appData = invocation.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] {
+            guard appData.hasPrefix("/"), !appData.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                return nil
+            }
+            return URL(fileURLWithPath: appData).resolvingSymlinksInPath().path
+        }
+        return verifiedConfigurationRoot(from: invocation).map {
+            URL(fileURLWithPath: $0).appendingPathComponent("antigravity-cli").resolvingSymlinksInPath().path
+        }
+    }
+
+    /// Detects non-top-level Antigravity conversations (subagents / Best-of-N arms)
+    /// via native summary metadata or live kernel presence lock contradiction on the
+    /// sending process so they never hijack pane bindings, LS endpoints, or pending Stops.
+    static func summaryMarksNonTopLevel(databasePath: String, conversationID: String) -> Bool {
+        var info = stat()
+        guard lstat(databasePath, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return false }
+        var handle: OpaquePointer?
+        var openStatus = sqlite3_open_v2(databasePath, &handle, SQLITE_OPEN_READWRITE, nil)
+        if openStatus != SQLITE_OK {
+            if let handle {
+                sqlite3_close(handle)
+            }
+            handle = nil
+            openStatus = sqlite3_open_v2(databasePath, &handle, SQLITE_OPEN_READONLY, nil)
+        }
+        guard openStatus == SQLITE_OK, let handle else {
+            if let handle {
+                sqlite3_close(handle)
+            }
+            return false
+        }
+        defer { sqlite3_close(handle) }
+        sqlite3_busy_timeout(handle, 50)
+        guard sqlite3_exec(handle, "PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;", nil, nil, nil) == SQLITE_OK else {
+            return false
+        }
+
+        let candidateSet: Set<String> = [
+            "parent_conversation_id",
+            "spawner_conversation_id",
+            "nesting_depth",
+            "non_top_level",
+            "battle_id",
+        ]
+        var availableColumns: [String] = []
+        do {
+            var infoStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(handle, "PRAGMA table_info(conversation_summaries);", -1, &infoStmt, nil) == SQLITE_OK, let infoStmt else {
+                return false
+            }
+            defer { sqlite3_finalize(infoStmt) }
+            while sqlite3_step(infoStmt) == SQLITE_ROW {
+                if let namePtr = sqlite3_column_text(infoStmt, 1) {
+                    let name = String(cString: namePtr)
+                    if candidateSet.contains(name) {
+                        availableColumns.append(name)
+                    }
+                }
+            }
+        }
+        guard !availableColumns.isEmpty else { return false }
+
+        let sql = "SELECT \(availableColumns.joined(separator: ", ")) FROM conversation_summaries WHERE LOWER(conversation_id) = LOWER(?)"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard conversationID.withCString({ sqlite3_bind_text(stmt, 1, $0, -1, transient) }) == SQLITE_OK else {
+            return false
+        }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return false }
+
+        for (index, column) in availableColumns.enumerated() {
+            let col = Int32(index)
+            let type = sqlite3_column_type(stmt, col)
+            guard type != SQLITE_NULL else { continue }
+            switch column {
+            case "parent_conversation_id",
+                 "spawner_conversation_id",
+                 "battle_id":
+                if let ptr = sqlite3_column_text(stmt, col) {
+                    let value = String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !value.isEmpty {
+                        return true
+                    }
+                }
+            default:
+                if type == SQLITE_INTEGER {
+                    if sqlite3_column_int64(stmt, col) > 0 {
+                        return true
+                    }
+                } else if type == SQLITE_FLOAT {
+                    if sqlite3_column_double(stmt, col) > 0 {
+                        return true
+                    }
+                } else if let ptr = sqlite3_column_text(stmt, col) {
+                    let value = String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if value == "true" || value == "yes" || (Int(value) ?? 0) > 0 {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private enum IngressConversationDisposition {
+        case allow
+        case drop
+        case historicalWorkflowOnly
+    }
+
+    private static func peerParentChainKey(_ peer: PluginIngressPeer?) -> [String]? {
+        guard let peer else { return nil }
+        let parents = peer.processes.dropFirst().map(\.runtimeID)
+        return parents.isEmpty ? peer.processes.map(\.runtimeID) : parents
+    }
+
+    private static func hasSameProcessParentChain(_ lhs: PluginIngressPeer?, _ rhs: PluginIngressPeer?) -> Bool {
+        guard let lhsKey = peerParentChainKey(lhs), let rhsKey = peerParentChainKey(rhs) else {
+            return false
+        }
+        return lhsKey == rhsKey
+    }
+
+    private func sameProcessPriorConversation(pane: String, peer: PluginIngressPeer, incomingConversation: String) -> String? {
+        if
+            let pending = pendingStops[pane],
+            Self.hasSameProcessParentChain(peer, pending.peer),
+            let conv = pending.conversationID, !conv.isEmpty,
+            conv.caseInsensitiveCompare(incomingConversation) != .orderedSame {
+            return conv
+        }
+        if let superseded = supersededStops[pane] {
+            for entry in superseded where Self.hasSameProcessParentChain(peer, entry.peer) {
+                if let conv = entry.conversationID, !conv.isEmpty,
+                   conv.caseInsensitiveCompare(incomingConversation) != .orderedSame {
+                    return conv
+                }
+            }
+        }
+        if let slots = lsEndpointsByPane[pane] {
+            for slot in slots where Self.hasSameProcessParentChain(peer, slot.peer) {
+                if !slot.conversationID.isEmpty,
+                   slot.conversationID.caseInsensitiveCompare(incomingConversation) != .orderedSame {
+                    return slot.conversationID
+                }
+            }
+        }
+        return nil
+    }
+
+    private func resolveLivePresence(
+        peer: PluginIngressPeer?,
+        matchedOrigin: PluginEventOrigin?,
+        configurationRoot: String
+    ) async -> AntigravityPresenceOwnershipState {
+        @Dependency(AntigravityLSEndpointDiscoveryClient.self) var discovery
+        if let matchedOrigin {
+            return await discovery.livePresence(
+                matchedOrigin.processID,
+                matchedOrigin.runtimeID,
+                configurationRoot
+            )
+        }
+        guard let peer else { return .unknown }
+        let candidates: [PluginIngressPeer.Process] = if peer.processes.count > 1 {
+            Array(peer.processes.dropFirst().prefix(3))
+        } else {
+            peer.processes
+        }
+        var sawUnknown = false
+        for candidate in candidates {
+            let state = await discovery.livePresence(
+                String(candidate.processID),
+                candidate.runtimeID,
+                configurationRoot
+            )
+            switch state {
+            case .verified:
+                return state
+            case .unknown:
+                sawUnknown = true
+            case .none:
+                break
+            }
+        }
+        return sawUnknown ? .unknown : .none
+    }
+
+    private static func workflowOnlyEvent(from event: PluginEvent) -> PluginEvent? {
+        guard event.workflow != nil || event.emptyStopTurn != nil else { return nil }
+        var workflowOnly = PluginEvent(
+            pluginID: event.pluginID,
+            sessionID: event.sessionID,
+            state: nil,
+            notification: nil,
+            appActions: [],
+            tmuxPane: event.tmuxPane,
+            projectPath: event.projectPath,
+            permissionMode: nil,
+            workflow: event.workflow,
+            workflowBridgeVersion: event.workflowBridgeVersion,
+            conversationStarted: nil,
+            sourceSequence: event.sourceSequence
+        )
+        workflowOnly.nativeStateRevision = event.nativeStateRevision
+        workflowOnly.emptyStopTurn = event.emptyStopTurn
+        return workflowOnly
+    }
+
+    private func classifyIngressConversation(pane: String?, event: String?, payload: [String: Any]) async -> IngressConversationDisposition {
+        if (payload["isSubagent"] as? Bool) == true {
+            return .drop
+        }
+        for key in ["parentConversationId", "spawnerConversationId"] {
+            if let value = payload[key] as? String, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .drop
+            }
+        }
+        guard
+            let rawConversation = payload["conversationId"] as? String,
+            let conversationUUID = UUID(uuidString: rawConversation) else {
+            return .allow
+        }
+        let incomingConversation = conversationUUID.uuidString.lowercased()
+        let peer = PluginIngressPeer.current
+
+        let matchedOrigin: PluginEventOrigin?
+        if
+            let pane, !pane.isEmpty,
+            let peer,
+            let origin = await host?.eventOrigin(paneID: pane),
+            let originPID = Int32(origin.processID),
+            peer.contains(processID: originPID, runtimeID: origin.runtimeID) {
+            matchedOrigin = origin
+        } else {
+            matchedOrigin = nil
+        }
+        let matchesActiveOrigin = matchedOrigin?.conversationID.caseInsensitiveCompare(incomingConversation) == .orderedSame
+        if event != "SessionStart", matchesActiveOrigin {
+            return .allow
+        }
+
+        let priorConversation: String? = if let pane, !pane.isEmpty, let peer, matchedOrigin == nil {
+            sameProcessPriorConversation(pane: pane, peer: peer, incomingConversation: incomingConversation)
+        } else {
+            nil
+        }
+        let hasSameProcessDifferentConversation = (matchedOrigin != nil && !matchesActiveOrigin) || priorConversation != nil
+
+        let invocation: AgentResumeInvocation? = if let matchedOrigin {
+            await host?.processInvocation(matching: matchedOrigin)
+        } else {
+            nil
+        }
+
+        var trustedAppDataRoots = Set(
+            allConfigRoots().map {
+                URL(fileURLWithPath: $0).appendingPathComponent("antigravity-cli").resolvingSymlinksInPath().path
+            }
+        )
+        if let verifiedAppData = invocation.flatMap(Self.verifiedAppDataRoot(from:)) {
+            trustedAppDataRoots.insert(verifiedAppData)
+        }
+
+        var summaryDatabases: [String] = []
+        if let artifactPath = payload["artifactDirectoryPath"] as? String, artifactPath.hasPrefix("/") {
+            let artifact = URL(fileURLWithPath: artifactPath).resolvingSymlinksInPath()
+            let brainDir = artifact.deletingLastPathComponent()
+            let appDataDir = brainDir.deletingLastPathComponent()
+            if
+                artifact.lastPathComponent.caseInsensitiveCompare(incomingConversation) == .orderedSame,
+                brainDir.lastPathComponent == "brain",
+                trustedAppDataRoots.contains(appDataDir.path) {
+                summaryDatabases.append(appDataDir.appendingPathComponent("conversation_summaries.db").path)
+            }
+        }
+        if let verifiedAppData = invocation.flatMap(Self.verifiedAppDataRoot(from:)) {
+            let dbPath = URL(fileURLWithPath: verifiedAppData).appendingPathComponent("conversation_summaries.db").path
+            if !summaryDatabases.contains(dbPath) {
+                summaryDatabases.append(dbPath)
+            }
+        }
+        if summaryDatabases.contains(where: { Self.summaryMarksNonTopLevel(databasePath: $0, conversationID: incomingConversation) }) {
+            return .drop
+        }
+
+        let configurationRoot: String?
+        if let invocation {
+            configurationRoot = Self.verifiedConfigurationRoot(from: invocation)
+        } else if let artifactPath = payload["artifactDirectoryPath"] as? String, artifactPath.hasPrefix("/") {
+            let resolvedArtifact = URL(fileURLWithPath: artifactPath).resolvingSymlinksInPath()
+            configurationRoot = allConfigRoots().first { root in
+                let expected = URL(fileURLWithPath: root)
+                    .appendingPathComponent("antigravity-cli/brain/" + incomingConversation)
+                    .resolvingSymlinksInPath()
+                return resolvedArtifact == expected
+            }
+        } else {
+            configurationRoot = nil
+        }
+
+        if event == "SessionStart" {
+            // R2: A UUID SessionStart without a kernel-captured ingress peer has no
+            // process-ownership proof and will always be rejected by the Host; drop it
+            // before it can clear active forms or mutate knownConversationRoots/pendingStops.
+            guard let peer else {
+                return .drop
+            }
+            let hasArtifactPath = (payload["artifactDirectoryPath"] as? String)?.isEmpty == false
+            // R1 & R2: A SessionStart that would switch away from a live same-process
+            // conversation—or any SessionStart carrying an artifact path while
+            // Host origin is absent—must prove top-level ownership via live presence.
+            guard hasSameProcessDifferentConversation || configurationRoot != nil || hasArtifactPath else {
+                return .allow
+            }
+            guard let configurationRoot else {
+                return .drop
+            }
+            let presence = await resolveLivePresence(
+                peer: peer,
+                matchedOrigin: matchedOrigin,
+                configurationRoot: configurationRoot
+            )
+            if case let .verified(liveRoot) = presence,
+               liveRoot.caseInsensitiveCompare(incomingConversation) == .orderedSame {
+                return .allow
+            }
+            return .drop
+        }
+
+        guard hasSameProcessDifferentConversation else {
+            return .allow
+        }
+
+        let nativeTurnID = (payload["nativeTurnID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if event == "Stop", !nativeTurnID.isEmpty {
+            // R4: After the process moved to another top-level conversation, a
+            // non-subagent historical Stop must still settle and reach workflow
+            // routing without overwriting the active conversation's plugin state.
+            if let configurationRoot {
+                let presence = await resolveLivePresence(
+                    peer: peer,
+                    matchedOrigin: matchedOrigin,
+                    configurationRoot: configurationRoot
+                )
+                if case let .verified(liveRoot) = presence,
+                   liveRoot.caseInsensitiveCompare(incomingConversation) == .orderedSame {
+                    return .allow
+                }
+            }
+            return .historicalWorkflowOnly
+        }
+
+        guard let configurationRoot else {
+            return .allow
+        }
+        let presence = await resolveLivePresence(
+            peer: peer,
+            matchedOrigin: matchedOrigin,
+            configurationRoot: configurationRoot
+        )
+        if case let .verified(liveRoot) = presence,
+           liveRoot.caseInsensitiveCompare(incomingConversation) != .orderedSame {
+            return .drop
+        }
+        return .allow
+    }
+
     public func deferIngress(_ frame: IngressFrame, emit: @escaping @Sendable (PluginEvent) async -> Void) async -> Bool {
         let strippedResult = stripLSEndpointCredentials(from: frame)
         let strippedFrame = strippedResult.stripped
@@ -253,6 +637,52 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             let payload = try? JSONSerialization.jsonObject(with: strippedFrame.payload) as? [String: Any],
             let event = payload["hookEventName"] as? String,
             let pane = strippedFrame.tmuxPane, let sequence = payload["sourceSequence"] as? UInt64, sequence > 0 else { return false }
+        let disposition = await classifyIngressConversation(pane: pane, event: event, payload: payload)
+        switch disposition {
+        case .drop:
+            return true
+        case .historicalWorkflowOnly:
+            let isSuccess = ["NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "INJECTED_RESPONSE"].contains(payload["terminationReason"] as? String ?? "")
+            let needsFinalDecision = event == "Stop" && (payload["fullyIdle"] as? Bool == true || !isSuccess)
+            guard needsFinalDecision else { return false }
+            let incomingConversation = (payload["conversationId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let incomingTurn = (payload["nativeTurnID"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let historicalFrame = withHistoricalWorkflowOnlyContext(strippedFrame)
+            let sidecar = sidecar
+            let clock = ContinuousClock()
+            let task = Task { [weak self] in
+                let deadline = clock.now.advanced(by: .seconds(60))
+                while !Task.isCancelled, clock.now < deadline {
+                    if let settled = await sidecar.handleIngress(historicalFrame) {
+                        guard !Task.isCancelled else { return }
+                        await self?.emitHistoricalSettled(
+                            settled,
+                            pane: pane,
+                            sequence: sequence,
+                            conversationID: incomingConversation,
+                            emit: emit
+                        )
+                        return
+                    }
+                    try? await clock.sleep(for: .milliseconds(100))
+                }
+                await self?.expireHistoricalStop(pane: pane, sequence: sequence, conversationID: incomingConversation)
+            }
+            retainSupersededStop(
+                .init(
+                    sequence: sequence,
+                    conversationID: incomingConversation,
+                    nativeTurnID: incomingTurn,
+                    peer: PluginIngressPeer.current,
+                    recordedAt: .now,
+                    task: task
+                ),
+                pane: pane
+            )
+            return true
+        case .allow:
+            break
+        }
         await updateLSEndpoint(pane: pane, address: strippedResult.address, csrf: strippedResult.csrf, payload: payload)
         let frame = strippedFrame
         if
@@ -294,14 +724,21 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
                     && existing.nativeTurnID != nil
                     && incomingTurn != nil
                     && existing.nativeTurnID != incomingTurn
-                if isDistinctNextTurn {
+                // R4: Retain an unsettled prior conversation's Stop whether the
+                // verified switch arrived via SessionStart, PreInvocation (/new
+                // without SessionStart), or Stop.
+                let isDistinctConversationSwitch = existing.conversationID != nil
+                    && incomingConversation != nil
+                    && existing.conversationID != incomingConversation
+                    && existing.nativeTurnID != nil
+                if isDistinctNextTurn || isDistinctConversationSwitch {
                     retainSupersededStop(existing, pane: pane)
                 } else {
                     existing.task.cancel()
                 }
             }
             if event == "SessionStart" {
-                cancelSupersededStops(pane: pane)
+                cancelSupersededStops(pane: pane, retainingDistinctFrom: incomingConversation)
             } else if let incomingConversation, let incomingTurn {
                 cancelSupersededStops(pane: pane, conversationID: incomingConversation, nativeTurnID: incomingTurn)
             }
@@ -341,10 +778,22 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         supersededStops[pane] = list
     }
 
-    private func cancelSupersededStops(pane: String, conversationID: String? = nil, nativeTurnID: String? = nil) {
+    private func cancelSupersededStops(
+        pane: String,
+        conversationID: String? = nil,
+        nativeTurnID: String? = nil,
+        retainingDistinctFrom incomingConversation: String? = nil
+    ) {
         guard let list = supersededStops[pane] else { return }
         var remaining: [PendingStop] = []
         for entry in list {
+            if let incomingConversation,
+               let entryConversation = entry.conversationID,
+               entry.nativeTurnID != nil,
+               entryConversation != incomingConversation {
+                remaining.append(entry)
+                continue
+            }
             let matches = conversationID == nil
                 || (entry.conversationID == conversationID && entry.nativeTurnID == nativeTurnID)
             if matches {
@@ -369,23 +818,25 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         }
         // A newer explicit turn already owns live pane state and questions.
         // Deliver only the prior turn's workflow completion evidence.
-        guard event.workflow != nil || event.emptyStopTurn != nil else { return }
-        var workflowOnly = PluginEvent(
-            pluginID: event.pluginID,
-            sessionID: event.sessionID,
-            state: nil,
-            notification: nil,
-            appActions: [],
-            tmuxPane: event.tmuxPane,
-            projectPath: event.projectPath,
-            permissionMode: nil,
-            workflow: event.workflow,
-            workflowBridgeVersion: event.workflowBridgeVersion,
-            conversationStarted: nil,
-            sourceSequence: event.sourceSequence
-        )
-        workflowOnly.nativeStateRevision = event.nativeStateRevision
-        workflowOnly.emptyStopTurn = event.emptyStopTurn
+        guard let workflowOnly = Self.workflowOnlyEvent(from: event) else { return }
+        await emit(workflowOnly)
+    }
+
+    private func emitHistoricalSettled(
+        _ event: PluginEvent,
+        pane: String,
+        sequence: UInt64,
+        conversationID: String?,
+        emit: @Sendable (PluginEvent) async -> Void
+    ) async {
+        guard let index = supersededStops[pane]?.firstIndex(where: {
+            $0.sequence == sequence && $0.conversationID == conversationID
+        }) else { return }
+        supersededStops[pane]?.remove(at: index)
+        if supersededStops[pane]?.isEmpty == true {
+            supersededStops.removeValue(forKey: pane)
+        }
+        guard let workflowOnly = Self.workflowOnlyEvent(from: event) else { return }
         await emit(workflowOnly)
     }
 
@@ -398,6 +849,16 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             if supersededStops[pane]?.isEmpty == true {
                 supersededStops.removeValue(forKey: pane)
             }
+        }
+    }
+
+    private func expireHistoricalStop(pane: String, sequence: UInt64, conversationID: String?) {
+        guard let index = supersededStops[pane]?.firstIndex(where: {
+            $0.sequence == sequence && $0.conversationID == conversationID
+        }) else { return }
+        supersededStops[pane]?.remove(at: index)
+        if supersededStops[pane]?.isEmpty == true {
+            supersededStops.removeValue(forKey: pane)
         }
     }
 
@@ -423,8 +884,26 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
 
     public func handleIngress(_ frame: IngressFrame) async -> PluginEvent? {
         let strippedResult = stripLSEndpointCredentials(from: frame)
+        let payload = try? JSONSerialization.jsonObject(with: strippedResult.stripped.payload) as? [String: Any]
+        if let payload {
+            let disposition = await classifyIngressConversation(
+                pane: strippedResult.stripped.tmuxPane,
+                event: payload["hookEventName"] as? String,
+                payload: payload
+            )
+            switch disposition {
+            case .drop:
+                return nil
+            case .historicalWorkflowOnly:
+                guard let settled = await sidecar.handleIngress(withHistoricalWorkflowOnlyContext(strippedResult.stripped)) else {
+                    return nil
+                }
+                return Self.workflowOnlyEvent(from: settled)
+            case .allow:
+                break
+            }
+        }
         if !PluginIngressPeer.isReadOnlyPrecheck {
-            let payload = try? JSONSerialization.jsonObject(with: strippedResult.stripped.payload) as? [String: Any]
             await updateLSEndpoint(pane: strippedResult.stripped.tmuxPane, address: strippedResult.address, csrf: strippedResult.csrf, payload: payload)
         }
         return await sidecar.handleIngress(strippedResult.stripped)
