@@ -1515,7 +1515,7 @@ import Testing
                 try await secrets.deleteSecret(AntigravityAuthentication.geminiKeychainAccount)
                 #expect(!(await core.providerOptions()).contains(where: { $0.id == "gemini" }))
 
-                // 5. Standalone Vault binding for "gemini" exposes it with Vault badge.
+                // 5. Standalone Vault binding for "gemini" exposes it with Vault badge (legacy nil policy -> Touch ID, explicit unattended -> Remote).
                 try vaultStore.upsert(.init(
                     pluginID: "antigravity",
                     providerID: "gemini",
@@ -1525,6 +1525,17 @@ import Testing
                 let withVaultBinding = await core.providerOptions()
                 let vaultOpt = try #require(withVaultBinding.first(where: { $0.id == "gemini" }))
                 #expect(vaultOpt.storageBadge == "Vault · Touch ID")
+
+                try vaultStore.upsert(.init(
+                    pluginID: "antigravity",
+                    providerID: "gemini",
+                    allowedBaseUrl: AntigravitySettings.officialGeminiBaseURL,
+                    authHeader: .xGoogAPIKey,
+                    accessPolicy: .unattended
+                ))
+                let withRemoteVaultBinding = await core.providerOptions()
+                let remoteVaultOpt = try #require(withRemoteVaultBinding.first(where: { $0.id == "gemini" }))
+                #expect(remoteVaultOpt.storageBadge == "Vault · Remote")
             }
         }
     }

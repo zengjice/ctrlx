@@ -3271,4 +3271,1646 @@ struct AccountVaultCommandTests {
             Issue.record("Expected login_not_verified outcome")
         }
     }
+
+    @Test("Vault CLI supports --policy on set/migrate, vault policy subcommand, and remote-host rejection")
+    func vaultCLIPolicyCommandsAndMigrationDefaultPolicy() async throws {
+        // 1. Parse `vault policy` subcommand.
+        let parsedPolicyCmd = try VaultCommand.parseAsRoot([
+            "policy",
+            "--plugin", "codex",
+            "--provider", "openrouter",
+            "--policy", "touch-id",
+            "--json",
+        ])
+        let policyCmd = try #require(parsedPolicyCmd as? VaultPolicyCommand)
+        #expect(policyCmd.plugin == "codex")
+        #expect(policyCmd.provider == "openrouter")
+        #expect(policyCmd.policy == "touch-id")
+        #expect(policyCmd.options.json == true)
+
+        // 2. `vault policy` MUST reject `--host` (all mutations stay strictly local).
+        let remotePolicyCmd = try VaultCommand.parseAsRoot([
+            "policy",
+            "--plugin", "codex",
+            "--provider", "openrouter",
+            "--policy", "unattended",
+            "--host", "remote-mac",
+        ])
+        let remotePolicy = try #require(remotePolicyCmd as? VaultPolicyCommand)
+        await #expect(throws: Error.self) {
+            try await remotePolicy.run()
+        }
+
+        // 3. `vault set` accepts optional `--policy` (omitted preserves existing / defaults new to unattended).
+        let setDefault = try #require(try VaultCommand.parseAsRoot([
+            "set", "--plugin", "codex", "--provider", "openrouter", "--url", "https://openrouter.ai/api/v1", "--auth", "bearer",
+        ]) as? VaultSetCommand)
+        #expect(setDefault.policy == nil)
+
+        let setStrict = try #require(try VaultCommand.parseAsRoot([
+            "set", "--plugin", "codex", "--provider", "openrouter", "--url", "https://openrouter.ai/api/v1", "--auth", "bearer", "--policy", "touch-id",
+        ]) as? VaultSetCommand)
+        #expect(setStrict.policy == "touch-id")
+
+        // 4. `vault migrate` parses optional `--policy` and emits `access_policy` in migration outcome.
+        let migrateCmd = try #require(try VaultCommand.parseAsRoot([
+            "migrate", "--plugin", "codex", "--policy", "touch-id",
+        ]) as? VaultMigrateCommand)
+        #expect(migrateCmd.policy == "touch-id")
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctrlx-cli-policy-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let settingsURL = root.appendingPathComponent("codex-settings.json")
+        try Data(#"""
+        {
+          "providers": [
+            {
+              "id": "openrouter",
+              "name": "OpenRouter",
+              "base_url": "https://openrouter.ai/api/v1",
+              "model": "gpt-5",
+              "environment_key": "OPENROUTER_API_KEY"
+            }
+          ]
+        }
+        """#.utf8).write(to: settingsURL)
+
+        let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root)
+        let keychain = VaultKeychainClient.inMemory()
+        let engine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in settingsURL },
+            metadataForProvider: { pluginID, providerID in
+                try vaultStore.metadataThrowing(pluginID: pluginID, providerID: providerID)
+            },
+            verifyVaultExists: { pluginID, providerID, url, auth, expectedRev in
+                guard let meta = try vaultStore.metadataThrowing(pluginID: pluginID, providerID: providerID) else {
+                    return false
+                }
+                return try keychain.existsThrowing(pluginID, providerID)
+                    && meta.allowedBaseUrl == url
+                    && meta.authHeader == auth
+                    && (expectedRev == nil || meta.revision == expectedRev)
+            },
+            storeVaultSecret: { pluginID, providerID, url, auth, secret in
+                try await vaultStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        allowedBaseUrl: url,
+                        authHeader: auth,
+                        secret: secret,
+                        accessPolicy: nil
+                    ),
+                    reason: "migrate",
+                    keychain: keychain,
+                    ifAbsent: true,
+                    defaultNewPolicyWhenUnset: .unattended
+                )
+            },
+            readLegacySecret: { _ in "sk-legacy-migrate" },
+            deleteLegacySecret: { _ in errSecSuccess },
+            checkpointFileURL: root.appendingPathComponent(".migrate-pending.json"),
+            logProgress: { _ in }
+        )
+
+        let outcome = try await engine.migrate(plugins: [.codex], deleteLegacy: false)
+        #expect(outcome.migrated.count == 1)
+        #expect(outcome.migrated.first?.objectValue?["access_policy"]?.stringValue == "unattended")
+        #expect(try keychain.storedPolicyThrowing("codex", "openrouter") == .unattended)
+        #expect(vaultStore.metadata(pluginID: "codex", providerID: "openrouter")?.effectiveAccessPolicy == .unattended)
+    }
+
+    @Test("R03, R05 & R08: Migration preserves --policy across retries/checkpoints, vault sync rejects --host, and vault ls surfaces index desync")
+    func r03R05R08MigrationPolicyCheckpointsVaultSyncAndDesyncListing() async throws {
+        // 1. R03: Retry summary MUST preserve `--policy touch-id` and R08 sibling warns on `vault_rollback_failed`.
+        let retryOutcome = VaultMigrationEngine.Outcome(
+            migrated: [],
+            skipped: [
+                .object([
+                    "plugin_id": .string("codex"),
+                    "provider_id": .string("openrouter"),
+                    "reason": .string("vault_verification_failed"),
+                ]),
+                .object([
+                    "plugin_id": .string("codex"),
+                    "provider_id": .string("other"),
+                    "reason": .string("settings_changed_concurrently"),
+                    "rolled_back_vault": .bool(false),
+                    "vault_rollback_failed": .bool(true),
+                ]),
+            ]
+        )
+        let summary = VaultMigrateCommand.formatTextSummary(
+            retryOutcome,
+            pluginFilter: "codex",
+            policy: .touchID,
+            deleteLegacy: true
+        )
+        #expect(summary.contains("ctrlx vault migrate --plugin codex --policy touch-id --delete-legacy"))
+        #expect(summary.contains("failed to roll back"))
+
+        // 2. R03: Resuming an interrupted `.unattended` checkpoint under `--policy touch-id`
+        //    MUST skip as `vault_binding_conflict` and preserve the legacy Keychain secret!
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctrlx-cli-r03-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let settingsURL = root.appendingPathComponent("codex-settings.json")
+        try Data(#"""
+        {
+          "providers": [
+            {
+              "id": "openrouter",
+              "name": "OpenRouter",
+              "base_url": "https://openrouter.ai/api/v1",
+              "model": "gpt-5",
+              "environment_key": "OPENROUTER_API_KEY"
+            }
+          ]
+        }
+        """#.utf8).write(to: settingsURL)
+
+        let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root)
+        let keychain = VaultKeychainClient.inMemory()
+        let committedRemote = try await vaultStore.storeSecretAtomically(
+            record: VaultProviderSecretRecord(
+                pluginID: "codex",
+                providerID: "openrouter",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                secret: "sk-legacy-r03",
+                accessPolicy: .unattended
+            ),
+            reason: "interrupted-remote",
+            keychain: keychain
+        )
+        let checkpointURL = root.appendingPathComponent(".migrate-pending.json")
+        let checkpoint = VaultMigrationEngine.PendingMigrationEntry(
+            pluginID: "codex",
+            providerID: "openrouter",
+            allowedBaseURL: "https://openrouter.ai/api/v1",
+            authHeader: .authorizationBearer,
+            legacySecretSHA256: VaultMigrationEngine.sha256Hex("sk-legacy-r03"),
+            vaultRevision: try #require(committedRemote.revision),
+            accessPolicy: .unattended
+        )
+        let cpData = try JSONEncoder().encode([checkpoint.key: checkpoint])
+        try cpData.write(to: checkpointURL)
+
+        final class ResumeProbeState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var deleted = false
+            private var policies: [VaultAccessPolicy?] = []
+            func markDeleted() { lock.withLock { deleted = true } }
+            func appendPolicy(_ p: VaultAccessPolicy?) { lock.withLock { policies.append(p) } }
+            var legacyDeleted: Bool { lock.withLock { deleted } }
+            var verifiedPolicies: [VaultAccessPolicy?] { lock.withLock { policies } }
+        }
+        let probeState = ResumeProbeState()
+        let strictResumeEngine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in settingsURL },
+            metadataForProvider: { pluginID, providerID in
+                try vaultStore.metadataThrowing(pluginID: pluginID, providerID: providerID)
+            },
+            verifyVaultExists: { _, _, _, _, _ in true },
+            verifyVaultExistsWithPolicy: { pluginID, providerID, url, auth, expectedRev, expectedPolicy in
+                probeState.appendPolicy(expectedPolicy)
+                guard let meta = try vaultStore.metadataThrowing(pluginID: pluginID, providerID: providerID),
+                      let livePolicy = try keychain.storedPolicyThrowing(pluginID, providerID) else {
+                    return false
+                }
+                return meta.allowedBaseUrl == url
+                    && meta.authHeader == auth
+                    && (expectedRev == nil || meta.revision == expectedRev)
+                    && (expectedPolicy == nil || (livePolicy == expectedPolicy && meta.effectiveAccessPolicy == expectedPolicy))
+            },
+            storeVaultSecret: { _, _, _, _, _ in
+                Issue.record("Should not store new secret on checkpoint conflict")
+                throw VaultError.entryAlreadyExists("unexpected")
+            },
+            readLegacySecret: { _ in "sk-legacy-r03" },
+            deleteLegacySecret: { _ in
+                probeState.markDeleted()
+                return errSecSuccess
+            },
+            targetPolicy: .touchID,
+            explicitPolicyRequested: true,
+            checkpointFileURL: checkpointURL,
+            logProgress: { _ in }
+        )
+
+        let conflictOutcome = try await strictResumeEngine.migrate(plugins: [.codex], deleteLegacy: true)
+        #expect(conflictOutcome.migrated.isEmpty)
+        #expect(conflictOutcome.skipped.first?.objectValue?["reason"]?.stringValue == "vault_binding_conflict")
+        #expect(probeState.legacyDeleted == false)
+
+        // Matching policy (`--policy unattended`) resumes cleanly and passes `.unattended` to `verifyVaultExistsWithPolicy`!
+        let matchingResumeEngine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in settingsURL },
+            metadataForProvider: { pluginID, providerID in
+                try vaultStore.metadataThrowing(pluginID: pluginID, providerID: providerID)
+            },
+            verifyVaultExists: { _, _, _, _, _ in true },
+            verifyVaultExistsWithPolicy: { pluginID, providerID, url, auth, expectedRev, expectedPolicy in
+                probeState.appendPolicy(expectedPolicy)
+                guard let meta = try vaultStore.metadataThrowing(pluginID: pluginID, providerID: providerID),
+                      let livePolicy = try keychain.storedPolicyThrowing(pluginID, providerID) else {
+                    return false
+                }
+                return meta.allowedBaseUrl == url
+                    && meta.authHeader == auth
+                    && (expectedRev == nil || meta.revision == expectedRev)
+                    && (expectedPolicy == nil || (livePolicy == expectedPolicy && meta.effectiveAccessPolicy == expectedPolicy))
+            },
+            storeVaultSecret: { _, _, _, _, _ in throw VaultError.entryAlreadyExists("unexpected") },
+            readLegacySecret: { _ in "sk-legacy-r03" },
+            deleteLegacySecret: { _ in
+                probeState.markDeleted()
+                return errSecSuccess
+            },
+            targetPolicy: .unattended,
+            explicitPolicyRequested: true,
+            checkpointFileURL: checkpointURL,
+            logProgress: { _ in }
+        )
+        let resumed = try await matchingResumeEngine.migrate(plugins: [.codex], deleteLegacy: true)
+        #expect(resumed.migrated.count == 1)
+        #expect(resumed.migrated.first?.objectValue?["access_policy"]?.stringValue == "unattended")
+        #expect(probeState.legacyDeleted == true)
+        #expect(probeState.verifiedPolicies.contains(.unattended))
+
+        // 3. R05: `ctrlx vault sync` parses cleanly and rejects `--host`; `vault ls` flags out-of-sync index.
+        let syncCmd = try #require(try VaultCommand.parseAsRoot(["sync", "--plugin", "codex", "--host", "remote"]) as? VaultSyncCommand)
+        await #expect(throws: Error.self) {
+            try await syncCmd.run()
+        }
+
+        let staleMeta = VaultProviderMetadata(
+            pluginID: "codex",
+            providerID: "openrouter",
+            allowedBaseUrl: "https://openrouter.ai/api/v1",
+            authHeader: .authorizationBearer,
+            accessPolicy: .touchID
+        )
+        let mismatch = VaultPolicySyncEntry(
+            pluginID: "codex",
+            providerID: "openrouter",
+            indexPolicy: .touchID,
+            keychainPolicy: .unattended
+        )
+        let listing = VaultListCommand.formatListing(entries: [staleMeta], livePolicies: [mismatch])
+        #expect(listing.hasOutOfSync == true)
+        let listedObj = try #require(listing.items.first?.objectValue)
+        #expect(listedObj["access_policy"]?.stringValue == "unattended")
+        #expect(listedObj["index_access_policy"]?.stringValue == "touch_id")
+        #expect(listedObj["keychain_access_policy"]?.stringValue == "unattended")
+        #expect(listedObj["index_out_of_sync"]?.boolValue == true)
+        #expect(listing.textLines.joined(separator: "\n").contains("out_of_sync(keychain=unattended,index=touch_id)"))
+        #expect(listing.textLines.joined(separator: "\n").contains("ctrlx vault sync"))
+    }
+
+    @Test("R03, R05 & R11: Deferred legacy-delete checkpoint survives policy conflict, vault sync reports unresolved entries honestly, and vault ls handles missing-index and duplicate live policies safely")
+    func r03R05R11Round2CLIRegressions() async throws {
+        // 1. R03: When `storage_mode` is ALREADY `vault_data_protection` and a deferred `--delete-legacy`
+        //    checkpoint exists, retrying with a conflicting `--policy` MUST preserve the checkpoint so
+        //    retrying with the matching `--policy` succeeds and cleans up the legacy key!
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctrlx-cli-r2-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let settingsURL = root.appendingPathComponent("codex/settings.json")
+        try FileManager.default.createDirectory(at: settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"""
+        {
+          "providers": [
+            {
+              "id": "openrouter",
+              "name": "OpenRouter",
+              "base_url": "https://openrouter.ai/api/v1",
+              "model": "gpt-5",
+              "environment_key": "OPENROUTER_API_KEY",
+              "storage_mode": "vault_data_protection"
+            }
+          ]
+        }
+        """#.utf8).write(to: settingsURL)
+
+        let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root)
+        let keychain = VaultKeychainClient.inMemory()
+        let committedRemote = try await vaultStore.storeSecretAtomically(
+            record: VaultProviderSecretRecord(
+                pluginID: "codex",
+                providerID: "openrouter",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                secret: "sk-deferred-legacy",
+                accessPolicy: .unattended
+            ),
+            reason: "deferred-cleanup-seed",
+            keychain: keychain
+        )
+        let checkpointURL = root.appendingPathComponent(".migrate-pending.json")
+        let checkpoint = VaultMigrationEngine.PendingMigrationEntry(
+            pluginID: "codex",
+            providerID: "openrouter",
+            allowedBaseURL: "https://openrouter.ai/api/v1",
+            authHeader: .authorizationBearer,
+            legacySecretSHA256: VaultMigrationEngine.sha256Hex("sk-deferred-legacy"),
+            vaultRevision: try #require(committedRemote.revision),
+            accessPolicy: .unattended
+        )
+        try JSONEncoder().encode([checkpoint.key: checkpoint]).write(to: checkpointURL)
+
+        final class DeferredProbe: @unchecked Sendable {
+            private let lock = NSLock()
+            private var deleted = false
+            func markDeleted() { lock.withLock { deleted = true } }
+            var legacyDeleted: Bool { lock.withLock { deleted } }
+        }
+        let deferredProbe = DeferredProbe()
+
+        let makeEngine: (VaultAccessPolicy) -> VaultMigrationEngine = { requestedPolicy in
+            VaultMigrationEngine(
+                settingsURLForPlugin: { _ in settingsURL },
+                metadataForProvider: { pluginID, providerID in
+                    try vaultStore.metadataThrowing(pluginID: pluginID, providerID: providerID)
+                },
+                verifyVaultExists: { _, _, _, _, _ in true },
+                verifyVaultExistsWithPolicy: { pluginID, providerID, url, auth, expectedRev, expectedPolicy in
+                    guard let meta = try vaultStore.metadataThrowing(pluginID: pluginID, providerID: providerID),
+                          let livePolicy = try keychain.storedPolicyThrowing(pluginID, providerID) else {
+                        return false
+                    }
+                    return meta.allowedBaseUrl == url
+                        && meta.authHeader == auth
+                        && (expectedRev == nil || meta.revision == expectedRev)
+                        && (expectedPolicy == nil || (livePolicy == expectedPolicy && meta.effectiveAccessPolicy == expectedPolicy))
+                },
+                storeVaultSecret: { _, _, _, _, _ in throw VaultError.entryAlreadyExists("unexpected") },
+                readLegacySecret: { _ in deferredProbe.legacyDeleted ? nil : "sk-deferred-legacy" },
+                deleteLegacySecret: { _ in
+                    deferredProbe.markDeleted()
+                    return errSecSuccess
+                },
+                targetPolicy: requestedPolicy,
+                explicitPolicyRequested: true,
+                checkpointFileURL: checkpointURL,
+                logProgress: { _ in }
+            )
+        }
+
+        // Wrong `--policy touch-id` skips with `vault_binding_conflict`, keeps legacy secret, AND keeps checkpoint!
+        let wrongPolicyOutcome = try await makeEngine(.touchID).migrate(plugins: [.codex], deleteLegacy: true)
+        #expect(wrongPolicyOutcome.migrated.isEmpty)
+        #expect(wrongPolicyOutcome.skipped.first?.objectValue?["reason"]?.stringValue == "vault_binding_conflict")
+        #expect(deferredProbe.legacyDeleted == false)
+        #expect(FileManager.default.fileExists(atPath: checkpointURL.path))
+
+        // Retrying with matching `--policy unattended` STILL finds the preserved checkpoint and deletes legacy secret!
+        let matchedOutcome = try await makeEngine(.unattended).migrate(plugins: [.codex], deleteLegacy: true)
+        #expect(matchedOutcome.migrated.count == 1)
+        #expect(matchedOutcome.migrated.first?.objectValue?["completed_legacy_cleanup"]?.boolValue == true)
+        #expect(matchedOutcome.migrated.first?.objectValue?["deleted_legacy"]?.boolValue == true)
+        #expect(deferredProbe.legacyDeleted == true)
+
+        // 2. R05: `configuredVaultProviders` finds configured Vault providers, and `formatSyncOutcome`
+        //    reports `synced: false` + `unresolved` when entries are missing in Keychain or missing in index!
+        let configured = VaultSyncCommand.configuredVaultProviders(pluginFilter: "codex", stateRoot: root)
+        #expect(configured.count == 1)
+        #expect(configured.first?.pluginID == "codex")
+        #expect(configured.first?.providerID == "openrouter")
+
+        let partialSync = VaultPolicySyncResult(
+            synced: [],
+            unresolved: [
+                VaultPolicySyncEntry(pluginID: "codex", providerID: "missing-kc", indexPolicy: .touchID, keychainPolicy: nil),
+                VaultPolicySyncEntry(pluginID: "codex", providerID: "missing-idx", indexPolicy: nil, keychainPolicy: .unattended),
+            ]
+        )
+        let formattedSync = VaultSyncCommand.formatSyncOutcome(partialSync)
+        #expect(formattedSync.payload["synced"]?.boolValue == false)
+        let unresolvedPayload = try #require(formattedSync.payload["unresolved"]?.arrayValue)
+        #expect(unresolvedPayload.count == 2)
+        #expect(unresolvedPayload[0].objectValue?["reason"]?.stringValue == "missing_in_keychain")
+        #expect(unresolvedPayload[1].objectValue?["reason"]?.stringValue == "missing_in_index")
+        #expect(formattedSync.text.contains("missing in Keychain"))
+        #expect(formattedSync.text.contains("missing in providers.json"))
+
+        // 3. R05 + R11: `formatListing` surfaces missing-in-index entries AND never crashes on duplicate `livePolicies`!
+        let missingIndexLive = VaultPolicySyncEntry(
+            pluginID: "codex",
+            providerID: "missing-idx",
+            indexPolicy: nil,
+            keychainPolicy: .unattended
+        )
+        let dupLiveA = VaultPolicySyncEntry(pluginID: "codex", providerID: "dup", indexPolicy: .touchID, keychainPolicy: .touchID)
+        let dupLiveB = VaultPolicySyncEntry(pluginID: "codex", providerID: "dup", indexPolicy: .unattended, keychainPolicy: .unattended)
+        let dupMeta = VaultProviderMetadata(
+            pluginID: "codex",
+            providerID: "dup",
+            allowedBaseUrl: "https://openrouter.ai/api/v1",
+            authHeader: .authorizationBearer,
+            accessPolicy: .touchID
+        )
+        let listing = VaultListCommand.formatListing(entries: [dupMeta], livePolicies: [dupLiveA, dupLiveB, missingIndexLive])
+        #expect(listing.hasOutOfSync == true)
+        #expect(listing.items.count == 2)
+        let missingObj = try #require(listing.items.first(where: { $0.objectValue?["provider_id"]?.stringValue == "missing-idx" })?.objectValue)
+        #expect(missingObj["index_access_policy"] == .null)
+        #expect(missingObj["keychain_access_policy"]?.stringValue == "unattended")
+        #expect(missingObj["index_out_of_sync"]?.boolValue == true)
+        #expect(listing.textLines.joined(separator: "\n").contains("out_of_sync(keychain=unattended,index=missing)"))
+    }
+
+    @Test("R05 & R08 (Round 3): Unverified vault ls never promises touch_id, and CLI rollback partialCommit reports stale index without vault rm guidance")
+    func r05R08Round3CLIUnverifiedListingAndRollbackPartialCommit() async throws {
+        // 1. R05: When `inspectPolicies` fails (`livePolicies == nil`), `vault ls` MUST mark entries
+        //    as `unverified` (`keychain_verified: false`) instead of echoing `touch_id`!
+        let indexedTouchID = VaultProviderMetadata(
+            pluginID: "codex",
+            providerID: "openrouter",
+            allowedBaseUrl: "https://openrouter.ai/api/v1",
+            authHeader: .authorizationBearer,
+            accessPolicy: .touchID
+        )
+        let unverified = VaultListCommand.formatListing(
+            entries: [indexedTouchID],
+            livePolicies: nil,
+            verificationError: "helper unavailable"
+        )
+        #expect(unverified.isUnverified == true)
+        #expect(unverified.hasOutOfSync == false)
+        let unverifiedObj = try #require(unverified.items.first?.objectValue)
+        #expect(unverifiedObj["access_policy"]?.stringValue == "unverified")
+        #expect(unverifiedObj["index_access_policy"]?.stringValue == "touch_id")
+        #expect(unverifiedObj["keychain_access_policy"] == .null)
+        #expect(unverifiedObj["keychain_verified"]?.boolValue == false)
+        let unverifiedText = unverified.textLines.joined(separator: "\n")
+        #expect(unverifiedText.contains("unverified(index=touch_id)"))
+        #expect(unverifiedText.contains("Could not verify Keychain policies"))
+        #expect(unverifiedText.contains("helper unavailable"))
+
+        // Preserved path: verified matching entry still reports `touch_id` with `keychain_verified: true`.
+        let verified = VaultListCommand.formatListing(
+            entries: [indexedTouchID],
+            livePolicies: [VaultPolicySyncEntry(pluginID: "codex", providerID: "openrouter", indexPolicy: .touchID, keychainPolicy: .touchID)]
+        )
+        #expect(verified.isUnverified == false)
+        #expect(verified.hasOutOfSync == false)
+        #expect(verified.items.first?.objectValue?["access_policy"]?.stringValue == "touch_id")
+        #expect(verified.items.first?.objectValue?["keychain_verified"]?.boolValue == true)
+
+        // 2. R08 (CLI sibling): Migration rollback hitting `removeSecretAtomically` `partialCommit`
+        //    (Keychain deleted, `providers.json` rename failed) reports `vault_rollback_index_stale`
+        //    and avoids instructing `ctrlx vault rm`!
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctrlx-cli-r3-r08-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let settingsURL = root.appendingPathComponent("codex-settings.json")
+        try Data(#"""
+        {
+          "providers": [
+            {
+              "id": "or-rollback",
+              "name": "OpenRouter",
+              "base_url": "https://openrouter.ai/api/v1",
+              "model": "gpt-5",
+              "environment_key": "OPENROUTER_API_KEY"
+            }
+          ]
+        }
+        """#.utf8).write(to: settingsURL)
+
+        let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root)
+        let keychain = VaultKeychainClient.inMemory()
+        let engine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in settingsURL },
+            metadataForProvider: { pluginID, providerID in
+                try vaultStore.metadataThrowing(pluginID: pluginID, providerID: providerID)
+            },
+            verifyVaultExists: { _, _, _, _, _ in true },
+            storeVaultSecret: { pluginID, providerID, url, auth, secret in
+                let written = try await vaultStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        allowedBaseUrl: url,
+                        authHeader: auth,
+                        secret: secret,
+                        accessPolicy: .unattended
+                    ),
+                    reason: "migrate-r08",
+                    keychain: keychain,
+                    ifAbsent: true
+                )
+                // Simulate concurrent settings edit changing URL so engine triggers rollback!
+                try Data(#"""
+                {
+                  "providers": [
+                    {
+                      "id": "or-rollback",
+                      "name": "OpenRouter",
+                      "base_url": "https://other.example/v1",
+                      "model": "gpt-5",
+                      "environment_key": "OPENROUTER_API_KEY"
+                    }
+                  ]
+                }
+                """#.utf8).write(to: settingsURL)
+                return written
+            },
+            removeVaultSecretIfRevision: { pluginID, providerID, expectedRev in
+                try await vaultStore.removeSecretAtomically(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    reason: "rollback-partial",
+                    keychain: keychain,
+                    expectedRevision: expectedRev,
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+                return true
+            },
+            readLegacySecret: { _ in "sk-legacy-r08" },
+            deleteLegacySecret: { _ in errSecSuccess },
+            checkpointFileURL: root.appendingPathComponent(".migrate-pending.json"),
+            logProgress: { _ in }
+        )
+
+        let outcome = try await engine.migrate(plugins: [.codex], deleteLegacy: false)
+        #expect(outcome.migrated.isEmpty)
+        let skippedObj = try #require(outcome.skipped.first?.objectValue)
+        #expect(skippedObj["reason"]?.stringValue == "settings_changed_concurrently")
+        #expect(skippedObj["vault_rollback_index_stale"]?.boolValue == true)
+        #expect(skippedObj["vault_rollback_failed"] == nil)
+        #expect(try keychain.storedPolicyThrowing("codex", "or-rollback") == nil)
+
+        let summary = VaultMigrateCommand.formatTextSummary(outcome, pluginFilter: "codex", policy: .unattended, deleteLegacy: false)
+        #expect(summary.contains("removed the rolled-back Keychain credential"))
+        #expect(summary.contains("providers.json"))
+        #expect(summary.contains("ctrlx vault ls"))
+        #expect(!summary.contains("ctrlx vault rm"))
+    }
+
+    @Test("R05 (Round 4): vault ls keeps missing-index configured providers visible when helper verification fails, and cross-plugin sync formats missing_in_keychain_and_index")
+    func r05Round4UnverifiedMissingIndexListingAndCrossPluginSyncFormat() throws {
+        // 1. R05 (Item 3): When `inspectPolicies` fails (`livePolicies == nil`), a configured Vault provider
+        //    missing from `providers.json` MUST still appear as unverified + out-of-sync (never disappear)!
+        let listing = VaultListCommand.formatListing(
+            entries: [],
+            livePolicies: nil,
+            configuredProviders: [(pluginID: "codex", providerID: "missing-idx")],
+            verificationError: "helper crashed"
+        )
+        #expect(listing.isUnverified == true)
+        #expect(listing.hasOutOfSync == true)
+        #expect(listing.items.count == 1)
+        let obj = try #require(listing.items.first?.objectValue)
+        #expect(obj["plugin_id"]?.stringValue == "codex")
+        #expect(obj["provider_id"]?.stringValue == "missing-idx")
+        #expect(obj["access_policy"]?.stringValue == "unverified")
+        #expect(obj["index_access_policy"] == .null)
+        #expect(obj["keychain_access_policy"] == .null)
+        #expect(obj["index_out_of_sync"]?.boolValue == true)
+        #expect(obj["keychain_verified"]?.boolValue == false)
+        let text = listing.textLines.joined(separator: "\n")
+        #expect(text.contains("codex\tmissing-idx\t-\tunverified(keychain=unverified,index=missing)\t-"))
+        #expect(text.contains("Could not verify Keychain policies"))
+
+        // Preserved path: when `livePolicies` succeeds, passing `configuredProviders` does NOT duplicate the entry.
+        let verifiedMissing = VaultListCommand.formatListing(
+            entries: [],
+            livePolicies: [VaultPolicySyncEntry(pluginID: "codex", providerID: "missing-idx", indexPolicy: nil, keychainPolicy: .unattended)],
+            configuredProviders: [(pluginID: "codex", providerID: "missing-idx")]
+        )
+        #expect(verifiedMissing.isUnverified == false)
+        #expect(verifiedMissing.hasOutOfSync == true)
+        #expect(verifiedMissing.items.count == 1)
+        #expect(verifiedMissing.items.first?.objectValue?["keychain_verified"]?.boolValue == true)
+
+        // 2. R05 (Item 2): Cross-plugin sync outcome with Codex synced + Claude Code missing in both Keychain & index
+        //    reports `synced: false` and `reason: "missing_in_keychain_and_index"`.
+        let crossResult = VaultPolicySyncResult(
+            synced: [
+                VaultProviderMetadata(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    accessPolicy: .unattended
+                ),
+            ],
+            unresolved: [
+                VaultPolicySyncEntry(pluginID: "claude-code", providerID: "openrouter", indexPolicy: nil, keychainPolicy: nil),
+            ]
+        )
+        let formatted = VaultSyncCommand.formatSyncOutcome(crossResult)
+        #expect(formatted.payload["synced"]?.boolValue == false)
+        let unresolvedObj = try #require(formatted.payload["unresolved"]?.arrayValue?.first?.objectValue)
+        #expect(unresolvedObj["plugin_id"]?.stringValue == "claude-code")
+        #expect(unresolvedObj["reason"]?.stringValue == "missing_in_keychain_and_index")
+        #expect(formatted.text.contains("missing in both Keychain and providers.json"))
+    }
+
+    @Test("R03, R05 & R06 (Round 5): Both migration resume paths preserve Legacy Key after same-policy partialCommit swap, and vault ls surfaces same-policy revision mismatch")
+    func r03R05Round5MigrationSamePolicyPartialCommitAndRevisionDesyncListing() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctrlx-cli-r5-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        final class LegacyState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var deletedCount = 0
+            func markDeleted() { lock.withLock { deletedCount += 1 } }
+            var count: Int { lock.withLock { deletedCount } }
+        }
+
+        // Test BOTH migration resume paths (`storage_mode == vault_data_protection` deferred `--delete-legacy`
+        // AND `storage_mode == nil` interrupted pre-settings-merge resume) when CLI swapped A -> B (same policy)
+        // with `beforeCommit` failure (`partialCommit` -> index still holds `rev-A`).
+        for (caseName, storageModeLine) in [
+            ("deferred-cleanup", #""storage_mode": "vault_data_protection""#),
+            ("interrupted-merge", #""storage_mode": "legacy_login_keychain""#),
+        ] {
+            let subRoot = root.appendingPathComponent(caseName, isDirectory: true)
+            try FileManager.default.createDirectory(at: subRoot, withIntermediateDirectories: true)
+            let settingsURL = subRoot.appendingPathComponent("codex-settings.json")
+            try Data("""
+            {
+              "providers": [
+                {
+                  "id": "openrouter",
+                  "name": "OpenRouter",
+                  "base_url": "https://openrouter.ai/api/v1",
+                  "model": "gpt-5",
+                  "environment_key": "OPENROUTER_API_KEY",
+                  \(storageModeLine)
+                }
+              ]
+            }
+            """.utf8).write(to: settingsURL)
+
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: subRoot)
+            let keychain = VaultKeychainClient.inMemory()
+            let committedA = try await vaultStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-legacy-A",
+                    accessPolicy: .unattended
+                ),
+                reason: "migrate-A",
+                keychain: keychain,
+                revision: "rev-A"
+            )
+            let checkpointURL = subRoot.appendingPathComponent(".migrate-pending.json")
+            let cp = VaultMigrationEngine.PendingMigrationEntry(
+                pluginID: "codex",
+                providerID: "openrouter",
+                allowedBaseURL: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                legacySecretSHA256: VaultMigrationEngine.sha256Hex("sk-legacy-A"),
+                vaultRevision: try #require(committedA.revision),
+                accessPolicy: .unattended
+            )
+            try JSONEncoder().encode([cp.key: cp]).write(to: checkpointURL)
+
+            // Concurrently CLI swaps A -> B (same `.unattended` policy) with `partialCommit` (index STILL has `rev-A`)!
+            do {
+                _ = try await vaultStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "openrouter",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-new-B",
+                        accessPolicy: .unattended
+                    ),
+                    reason: "cli-swap-B",
+                    keychain: keychain,
+                    revision: "rev-B",
+                    beforeCommit: { throw VaultError.processFailure("rename failed") }
+                )
+            } catch VaultError.partialCommit {
+                // Expected
+            }
+
+            let legacyState = LegacyState()
+            let engine = VaultMigrationEngine(
+                settingsURLForPlugin: { _ in settingsURL },
+                metadataForProvider: { pluginID, providerID in
+                    try vaultStore.metadataThrowing(pluginID: pluginID, providerID: providerID)
+                },
+                verifyVaultExists: { _, _, _, _, _ in true },
+                verifyVaultExistsWithPolicy: { pluginID, providerID, url, auth, expectedRev, expectedPolicy in
+                    let eval = try VaultExistsEvaluator.evaluate(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        expectedURL: url,
+                        expectedAuth: auth,
+                        expectedRevision: expectedRev,
+                        expectedPolicy: expectedPolicy,
+                        keychain: keychain,
+                        metadataStore: vaultStore
+                    )
+                    return eval.exists && eval.metadataMatches
+                },
+                storeVaultSecret: { _, _, _, _, _ in throw VaultError.entryAlreadyExists("unexpected") },
+                readLegacySecret: { _ in "sk-legacy-A" },
+                deleteLegacySecret: { _ in
+                    legacyState.markDeleted()
+                    return errSecSuccess
+                },
+                targetPolicy: .unattended,
+                explicitPolicyRequested: true,
+                checkpointFileURL: checkpointURL,
+                logProgress: { _ in }
+            )
+
+            let outcome = try await engine.migrate(plugins: [.codex], deleteLegacy: true)
+            #expect(outcome.migrated.isEmpty)
+            #expect(outcome.skipped.first?.objectValue?["reason"]?.stringValue == "vault_binding_conflict")
+            #expect(legacyState.count == 0)
+            #expect(try await keychain.load("codex", "openrouter", "verify").secret == "sk-new-B")
+        }
+
+        // 2. R05: `vault ls` surfaces same-policy revision mismatch (`rev-A` vs `rev-B`) with `ctrlx vault sync` recovery hint!
+        let metaA = VaultProviderMetadata(
+            pluginID: "codex",
+            providerID: "openrouter",
+            allowedBaseUrl: "https://openrouter.ai/api/v1",
+            authHeader: .authorizationBearer,
+            revision: "rev-A",
+            accessPolicy: .touchID
+        )
+        let drift = VaultPolicySyncEntry(
+            pluginID: "codex",
+            providerID: "openrouter",
+            indexPolicy: .touchID,
+            keychainPolicy: .touchID,
+            indexRevision: "rev-A",
+            keychainRevision: "rev-B"
+        )
+        let listing = VaultListCommand.formatListing(entries: [metaA], livePolicies: [drift])
+        #expect(listing.hasOutOfSync == true)
+        #expect(listing.isUnverified == false)
+        let obj = try #require(listing.items.first?.objectValue)
+        #expect(obj["index_out_of_sync"]?.boolValue == true)
+        #expect(obj["index_revision"]?.stringValue == "rev-A")
+        #expect(obj["keychain_revision"]?.stringValue == "rev-B")
+        let text = listing.textLines.joined(separator: "\n")
+        #expect(text.contains("out_of_sync(keychain=touch_id,index=touch_id,revision_mismatch)"))
+        #expect(text.contains("ctrlx vault sync"))
+    }
+
+    @Test("R03, R05 & R06 (Round 6): Transient Keychain revision unreadability preserves migration checkpoint across both resume paths, and vault sync/ls report binding mismatch")
+    func r03R05Round6MigrationUnreadableRetryAndBindingMismatchFormatting() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctrlx-cli-r6-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        final class FlagBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Bool
+            init(_ initial: Bool) { self.value = initial }
+            func get() -> Bool { lock.withLock { value } }
+            func set(_ next: Bool) { lock.withLock { value = next } }
+        }
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            func increment() { lock.withLock { count += 1 } }
+            var value: Int { lock.withLock { count } }
+        }
+
+        // 1. R03 / R06: Inject ONE transient `.unreadable` on BOTH resume paths (`deferred-cleanup`
+        //    and `interrupted-merge`), verify checkpoint + Legacy Key stay intact (`vault_verification_failed`),
+        //    then restore readable matching revision and verify retry completes cleanly!
+        for (caseName, storageModeLine) in [
+            ("deferred-cleanup", #""storage_mode": "vault_data_protection""#),
+            ("interrupted-merge", #""storage_mode": "legacy_login_keychain""#),
+        ] {
+            let subRoot = root.appendingPathComponent(caseName, isDirectory: true)
+            try FileManager.default.createDirectory(at: subRoot, withIntermediateDirectories: true)
+            let settingsURL = subRoot.appendingPathComponent("codex-settings.json")
+            try Data("""
+            {
+              "providers": [
+                {
+                  "id": "openrouter",
+                  "name": "OpenRouter",
+                  "base_url": "https://openrouter.ai/api/v1",
+                  "model": "gpt-5",
+                  "environment_key": "OPENROUTER_API_KEY",
+                  \(storageModeLine)
+                }
+              ]
+            }
+            """.utf8).write(to: settingsURL)
+
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: subRoot)
+            let baseKeychain = VaultKeychainClient.inMemory()
+            let committed = try await vaultStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-legacy-A",
+                    accessPolicy: .touchID
+                ),
+                reason: "migrate-A",
+                keychain: baseKeychain,
+                revision: "rev-A"
+            )
+            let checkpointURL = subRoot.appendingPathComponent(".migrate-pending.json")
+            let cp = VaultMigrationEngine.PendingMigrationEntry(
+                pluginID: "codex",
+                providerID: "openrouter",
+                allowedBaseURL: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                legacySecretSHA256: VaultMigrationEngine.sha256Hex("sk-legacy-A"),
+                vaultRevision: try #require(committed.revision),
+                accessPolicy: .touchID
+            )
+            try JSONEncoder().encode([cp.key: cp]).write(to: checkpointURL)
+
+            let unreadableFlag = FlagBox(true)
+            let legacyDeleted = CounterBox()
+            var mutableKeychain = baseKeychain
+            mutableKeychain.storedRevisionStateThrowing = { pluginID, providerID in
+                if unreadableFlag.get() {
+                    return .unreadable
+                }
+                return try baseKeychain.storedRevisionStateThrowing(pluginID, providerID)
+            }
+            mutableKeychain.storedBindingStateThrowing = { pluginID, providerID in
+                if unreadableFlag.get() {
+                    return .unreadable
+                }
+                return try baseKeychain.storedBindingStateThrowing(pluginID, providerID)
+            }
+            let togglingKeychain = mutableKeychain
+
+            let engine = VaultMigrationEngine(
+                settingsURLForPlugin: { _ in settingsURL },
+                metadataForProvider: { pluginID, providerID in
+                    try vaultStore.metadataThrowing(pluginID: pluginID, providerID: providerID)
+                },
+                verifyVaultExists: { _, _, _, _, _ in true },
+                verifyVaultExistsWithPolicy: { pluginID, providerID, url, auth, expectedRev, expectedPolicy in
+                    let eval = try VaultExistsEvaluator.evaluate(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        expectedURL: url,
+                        expectedAuth: auth,
+                        expectedRevision: expectedRev,
+                        expectedPolicy: expectedPolicy,
+                        keychain: togglingKeychain,
+                        metadataStore: vaultStore
+                    )
+                    return try eval.requireVerifiedMatch(pluginID: pluginID, providerID: providerID)
+                },
+                storeVaultSecret: { _, _, _, _, _ in throw VaultError.entryAlreadyExists("unexpected") },
+                readLegacySecret: { _ in legacyDeleted.value > 0 ? nil : "sk-legacy-A" },
+                deleteLegacySecret: { _ in
+                    legacyDeleted.increment()
+                    return errSecSuccess
+                },
+                targetPolicy: .touchID,
+                explicitPolicyRequested: true,
+                checkpointFileURL: checkpointURL,
+                logProgress: { _ in }
+            )
+
+            // Attempt 1: Keychain attributes transiently unreadable -> retryable `vault_verification_failed`,
+            // Legacy Key untouched, and checkpoint file preserved!
+            let attempt1 = try await engine.migrate(plugins: [.codex], deleteLegacy: true)
+            #expect(attempt1.migrated.isEmpty)
+            #expect(attempt1.skipped.first?.objectValue?["reason"]?.stringValue == "vault_verification_failed")
+            #expect(legacyDeleted.value == 0)
+            #expect(FileManager.default.fileExists(atPath: checkpointURL.path) == true)
+
+            // Attempt 2: Keychain attributes readable again (same `rev-A`) -> succeeds and deletes Legacy Key!
+            unreadableFlag.set(false)
+            let attempt2 = try await engine.migrate(plugins: [.codex], deleteLegacy: true)
+            #expect(attempt2.migrated.count == 1)
+            #expect(attempt2.migrated.first?.objectValue?["deleted_legacy"]?.boolValue == true)
+            #expect(legacyDeleted.value == 1)
+        }
+
+        // 2. R05: `vault sync` and `vault ls` formatters accurately surface `binding_mismatch` & `binding_unverifiable`.
+        let mismatchEntry = VaultPolicySyncEntry(
+            pluginID: "codex",
+            providerID: "url-rebind",
+            indexPolicy: .unattended,
+            keychainPolicy: .unattended,
+            indexRevision: "rev-A",
+            keychainRevision: "rev-B",
+            bindingMismatch: true
+        )
+        let syncFormatted = VaultSyncCommand.formatSyncOutcome(
+            VaultPolicySyncResult(synced: [], unresolved: [mismatchEntry])
+        )
+        #expect(syncFormatted.payload["synced"]?.boolValue == false)
+        let unresolvedObj = try #require(syncFormatted.payload["unresolved"]?.arrayValue?.first?.objectValue)
+        #expect(unresolvedObj["reason"]?.stringValue == "binding_mismatch")
+        #expect(syncFormatted.text.contains("different Base URL or auth header"))
+
+        let meta = VaultProviderMetadata(
+            pluginID: "codex",
+            providerID: "url-rebind",
+            allowedBaseUrl: "https://url-a.example/v1",
+            authHeader: .authorizationBearer,
+            revision: "rev-A",
+            accessPolicy: .unattended
+        )
+        let lsFormatted = VaultListCommand.formatListing(entries: [meta], livePolicies: [mismatchEntry])
+        #expect(lsFormatted.hasOutOfSync == true)
+        #expect(lsFormatted.items.first?.objectValue?["binding_mismatch"]?.boolValue == true)
+        #expect(lsFormatted.textLines.joined(separator: "\n").contains("out_of_sync(keychain=unattended,index=unattended,binding_mismatch)"))
+    }
+
+    @Test("R04 & R08 (Round 8): Migration rollback distinguishes companion metadata cleanup failure from providers.json commit failure")
+    func r04R08Round8MigrationRollbackMetadataCleanupDistinction() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctrlx-cli-r8-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        for (caseName, rollbackError, expectedKey, expectedSummarySnippet) in [
+            (
+                "companion-meta-cleanup",
+                VaultError.partialCommit("Deleted Keychain secret for codex/openrouter, but cleaning up its companion metadata failed (OSStatus -36). Retry delete to complete cleanup."),
+                "vault_rollback_metadata_cleanup_failed",
+                "companion Keychain metadata failed; run `ctrlx vault rm --plugin codex --provider openrouter --if-revision rev-written`"
+            ),
+            (
+                "providers-json-stale",
+                VaultError.partialCommit("Keychain was already modified to remove codex/openrouter, but committing providers.json failed: EIO."),
+                "vault_rollback_index_stale",
+                "updating providers.json failed"
+            ),
+        ] {
+            let subRoot = root.appendingPathComponent(caseName, isDirectory: true)
+            try FileManager.default.createDirectory(at: subRoot, withIntermediateDirectories: true)
+            let settingsURL = subRoot.appendingPathComponent("codex-settings.json")
+            try Data("""
+            {
+              "providers": [
+                {
+                  "id": "openrouter",
+                  "name": "OpenRouter",
+                  "base_url": "https://openrouter.ai/api/v1",
+                  "model": "gpt-5",
+                  "environment_key": "OPENROUTER_API_KEY",
+                  "storage_mode": "legacy_login_keychain"
+                }
+              ]
+            }
+            """.utf8).write(to: settingsURL)
+
+            let engine = VaultMigrationEngine(
+                settingsURLForPlugin: { _ in settingsURL },
+                metadataForProvider: { _, _ in nil },
+                verifyVaultExists: { _, _, _, _, _ in false },
+                storeVaultSecret: { pluginID, providerID, url, auth, _ in
+                    // Concurrently modify settings URL while Vault store ran -> triggers `.conflict` rollback!
+                    try Data("""
+                    {
+                      "providers": [
+                        {
+                          "id": "openrouter",
+                          "name": "OpenRouter",
+                          "base_url": "https://changed.example/v1",
+                          "model": "gpt-5",
+                          "environment_key": "OPENROUTER_API_KEY",
+                          "storage_mode": "legacy_login_keychain"
+                        }
+                      ]
+                    }
+                    """.utf8).write(to: settingsURL)
+                    return VaultProviderMetadata(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        allowedBaseUrl: url,
+                        authHeader: auth,
+                        revision: "rev-written",
+                        accessPolicy: .unattended
+                    )
+                },
+                removeVaultSecretIfRevision: { _, _, _ in
+                    throw rollbackError
+                },
+                readLegacySecret: { _ in "sk-legacy" },
+                deleteLegacySecret: { _ in errSecSuccess },
+                checkpointFileURL: subRoot.appendingPathComponent(".migrate-pending.json"),
+                logProgress: { _ in }
+            )
+
+            let outcome = try await engine.migrate(plugins: [.codex], deleteLegacy: false)
+            let skippedObj = try #require(outcome.skipped.first?.objectValue)
+            #expect(skippedObj["reason"]?.stringValue == "settings_changed_concurrently")
+            #expect(skippedObj[expectedKey]?.boolValue == true)
+            let otherKey = expectedKey == "vault_rollback_index_stale"
+                ? "vault_rollback_metadata_cleanup_failed"
+                : "vault_rollback_index_stale"
+            #expect(skippedObj[otherKey] == nil)
+            let summary = VaultMigrateCommand.formatTextSummary(outcome)
+            #expect(summary.contains(expectedSummarySnippet))
+        }
+    }
+
+    @Test("R03, R06 & R08 (Round 9): Outer operation.lock serializes migration exists+deleteLegacy against concurrent Vault swap on both resume paths, and real parseHelperError classifies rollback metadata cleanup")
+    func r03R06R08Round9OperationLockSerializesMigrationDeleteAndParsedHelperError() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctrlx-cli-r9-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        actor AsyncGate {
+            private var signaled = false
+            private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+
+            func signal() {
+                guard !signaled else { return }
+                signaled = true
+                let pending = waiters.values
+                waiters.removeAll()
+                for w in pending { w.resume(returning: true) }
+            }
+
+            private func cancelWaiter(_ id: UUID) {
+                if let waiter = waiters.removeValue(forKey: id) {
+                    waiter.resume(returning: false)
+                }
+            }
+
+            func wait(timeout: Duration = .seconds(5)) async throws {
+                if signaled { return }
+                let id = UUID()
+                let timeoutTask = Task {
+                    try? await Task.sleep(for: timeout)
+                    self.cancelWaiter(id)
+                }
+                defer { timeoutTask.cancel() }
+                let didSignal = await withTaskCancellationHandler {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                        if signaled {
+                            cont.resume(returning: true)
+                        } else {
+                            waiters[id] = cont
+                        }
+                    }
+                } onCancel: {
+                    Task { await self.cancelWaiter(id) }
+                }
+                if !didSignal {
+                    throw VaultError.processFailure("Timed out or cancelled waiting on AsyncGate.")
+                }
+            }
+        }
+        final class EventRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var events: [String] = []
+            func append(_ event: String) { lock.withLock { events.append(event) } }
+            var value: [String] { lock.withLock { events } }
+        }
+
+        // 1a. Migration enters critical section (`operation.lock`) first on BOTH resume paths
+        //     (`deferred-cleanup` AND `interrupted-merge`). After `exists` confirms `rev-A`,
+        //     pause inside the critical section and fire a concurrent `storeSecretAtomically`
+        //     swapping A -> B. The writer MUST block on `operation.lock` until `deleteLegacySecret`
+        //     completes (Vault still holds A at deletion time; zero deadlock with inner `providers.lock`!).
+        for (caseName, storageModeLine) in [
+            ("deferred-cleanup-first", #""storage_mode": "vault_data_protection""#),
+            ("interrupted-merge-first", #""storage_mode": "legacy_login_keychain""#),
+        ] {
+            let subRoot = root.appendingPathComponent(caseName, isDirectory: true)
+            try FileManager.default.createDirectory(at: subRoot, withIntermediateDirectories: true)
+            let settingsURL = subRoot.appendingPathComponent("codex-settings.json")
+            try Data("""
+            {
+              "providers": [
+                {
+                  "id": "openrouter",
+                  "name": "OpenRouter",
+                  "base_url": "https://openrouter.ai/api/v1",
+                  "model": "gpt-5",
+                  "environment_key": "OPENROUTER_API_KEY",
+                  \(storageModeLine)
+                }
+              ]
+            }
+            """.utf8).write(to: settingsURL)
+
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: subRoot)
+            let keychain = VaultKeychainClient.inMemory()
+            let committedA = try await vaultStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-A",
+                    accessPolicy: .unattended
+                ),
+                reason: "seed-A",
+                keychain: keychain,
+                revision: "rev-A"
+            )
+            let checkpointURL = subRoot.appendingPathComponent(".migrate-pending.json")
+            let cp = VaultMigrationEngine.PendingMigrationEntry(
+                pluginID: "codex",
+                providerID: "openrouter",
+                allowedBaseURL: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                legacySecretSHA256: VaultMigrationEngine.sha256Hex("sk-A"),
+                vaultRevision: try #require(committedA.revision),
+                accessPolicy: .unattended
+            )
+            try JSONEncoder().encode([cp.key: cp]).write(to: checkpointURL)
+
+            let verifiedGate = AsyncGate()
+            let allowLegacyDelete = AsyncGate()
+            let events = EventRecorder()
+            let writerFinished = EventRecorder()
+            let verifyCallCount = EventRecorder()
+
+            let engine = VaultMigrationEngine(
+                settingsURLForPlugin: { _ in settingsURL },
+                metadataForProvider: { pluginID, providerID in
+                    try vaultStore.metadataThrowing(pluginID: pluginID, providerID: providerID)
+                },
+                verifyVaultExists: { _, _, _, _, _ in true },
+                verifyVaultExistsWithPolicy: { pluginID, providerID, url, auth, expectedRev, expectedPolicy in
+                    let eval = try VaultExistsEvaluator.evaluate(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        expectedURL: url,
+                        expectedAuth: auth,
+                        expectedRevision: expectedRev,
+                        expectedPolicy: expectedPolicy,
+                        keychain: keychain,
+                        metadataStore: vaultStore
+                    )
+                    let ok = try eval.requireVerifiedMatch(pluginID: pluginID, providerID: providerID)
+                    verifyCallCount.append("v")
+                    // For `interrupted-merge`, the first `verifyCommittedRevision` runs BEFORE settings merge;
+                    // the second runs inside `verifyAndDeleteLegacyAtomically` holding `operation.lock`!
+                    let isFinalCheck = (caseName == "deferred-cleanup-first") || (verifyCallCount.value.count >= 2)
+                    if ok && isFinalCheck {
+                        events.append("exists-confirmed")
+                        await verifiedGate.signal()
+                        try await allowLegacyDelete.wait()
+                    }
+                    return ok
+                },
+                storeVaultSecret: { _, _, _, _, _ in throw VaultError.entryAlreadyExists("unexpected") },
+                readLegacySecret: { _ in "sk-A" },
+                deleteLegacySecret: { _ in
+                    events.append("legacy-deleted")
+                    return errSecSuccess
+                },
+                targetPolicy: .unattended,
+                explicitPolicyRequested: true,
+                checkpointFileURL: checkpointURL,
+                operationLockDirectoryURL: vaultStore.fileURL.deletingLastPathComponent(),
+                logProgress: { _ in }
+            )
+
+            let migrateTask = Task.detached {
+                defer { Task { await verifiedGate.signal() } }
+                return try await engine.migrate(plugins: [.codex], deleteLegacy: true)
+            }
+            defer { Task { await allowLegacyDelete.signal() } }
+
+            try await verifiedGate.wait()
+            // Start concurrent writer swapping A -> B while migration holds `operation.lock`.
+            let writerTask = Task.detached {
+                _ = try await vaultStore.storeSecretAtomically(
+                    record: VaultProviderSecretRecord(
+                        pluginID: "codex",
+                        providerID: "openrouter",
+                        allowedBaseUrl: "https://openrouter.ai/api/v1",
+                        authHeader: .authorizationBearer,
+                        secret: "sk-B",
+                        accessPolicy: .unattended
+                    ),
+                    reason: "concurrent-swap-B",
+                    keychain: keychain,
+                    revision: "rev-B"
+                )
+                events.append("writer-committed-B")
+                writerFinished.append("done")
+            }
+
+            // Writer MUST stay blocked on `operation.lock` until migration completes `deleteLegacySecret`!
+            try await Task.sleep(for: .milliseconds(60))
+            #expect(writerFinished.value.isEmpty)
+            #expect(try await keychain.load("codex", "openrouter", "verify").secret == "sk-A")
+
+            await allowLegacyDelete.signal()
+            let outcome = try await migrateTask.value
+            try await writerTask.value
+            #expect(outcome.migrated.count == 1)
+            #expect(events.value == ["exists-confirmed", "legacy-deleted", "writer-committed-B"])
+        }
+
+        // 1b. Writer enters `operation.lock` first, swaps A -> B with `beforeCommit` failure (index stays `rev-A`),
+        //     and concurrent migration waits on `operation.lock` -> then observes `rev-B` and preserves Legacy Key A!
+        do {
+            let subRoot = root.appendingPathComponent("writer-first", isDirectory: true)
+            try FileManager.default.createDirectory(at: subRoot, withIntermediateDirectories: true)
+            let settingsURL = subRoot.appendingPathComponent("codex-settings.json")
+            try Data("""
+            {
+              "providers": [
+                {
+                  "id": "openrouter",
+                  "name": "OpenRouter",
+                  "base_url": "https://openrouter.ai/api/v1",
+                  "model": "gpt-5",
+                  "environment_key": "OPENROUTER_API_KEY",
+                  "storage_mode": "vault_data_protection"
+                }
+              ]
+            }
+            """.utf8).write(to: settingsURL)
+
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: subRoot)
+            let memKeychain = VaultKeychainClient.inMemory()
+            let committedA = try await vaultStore.storeSecretAtomically(
+                record: VaultProviderSecretRecord(
+                    pluginID: "codex",
+                    providerID: "openrouter",
+                    allowedBaseUrl: "https://openrouter.ai/api/v1",
+                    authHeader: .authorizationBearer,
+                    secret: "sk-A",
+                    accessPolicy: .unattended
+                ),
+                reason: "seed-A",
+                keychain: memKeychain,
+                revision: "rev-A"
+            )
+            let checkpointURL = subRoot.appendingPathComponent(".migrate-pending.json")
+            let cp = VaultMigrationEngine.PendingMigrationEntry(
+                pluginID: "codex",
+                providerID: "openrouter",
+                allowedBaseURL: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                legacySecretSHA256: VaultMigrationEngine.sha256Hex("sk-A"),
+                vaultRevision: try #require(committedA.revision),
+                accessPolicy: .unattended
+            )
+            try JSONEncoder().encode([cp.key: cp]).write(to: checkpointURL)
+
+            let writerEntered = AsyncGate()
+            let releaseWriter = AsyncGate()
+            var gatedKC = memKeychain
+            gatedKC.store = { record, reason in
+                await writerEntered.signal()
+                try await releaseWriter.wait()
+                try await memKeychain.store(record, reason)
+            }
+            let gatedSnapshot = gatedKC
+
+            let writerTask = Task.detached {
+                defer { Task { await writerEntered.signal() } }
+                do {
+                    _ = try await vaultStore.storeSecretAtomically(
+                        record: VaultProviderSecretRecord(
+                            pluginID: "codex",
+                            providerID: "openrouter",
+                            allowedBaseUrl: "https://openrouter.ai/api/v1",
+                            authHeader: .authorizationBearer,
+                            secret: "sk-B",
+                            accessPolicy: .unattended
+                        ),
+                        reason: "writer-first-B",
+                        keychain: gatedSnapshot,
+                        revision: "rev-B",
+                        beforeCommit: { throw VaultError.processFailure("rename failed") }
+                    )
+                } catch VaultError.partialCommit {
+                    // Expected
+                }
+            }
+            defer { Task { await releaseWriter.signal() } }
+            try await writerEntered.wait()
+
+            let legacyDeletes = EventRecorder()
+            let engine = VaultMigrationEngine(
+                settingsURLForPlugin: { _ in settingsURL },
+                metadataForProvider: { pluginID, providerID in
+                    try vaultStore.metadataThrowing(pluginID: pluginID, providerID: providerID)
+                },
+                verifyVaultExists: { _, _, _, _, _ in true },
+                verifyVaultExistsWithPolicy: { pluginID, providerID, url, auth, expectedRev, expectedPolicy in
+                    let eval = try VaultExistsEvaluator.evaluate(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        expectedURL: url,
+                        expectedAuth: auth,
+                        expectedRevision: expectedRev,
+                        expectedPolicy: expectedPolicy,
+                        keychain: memKeychain,
+                        metadataStore: vaultStore
+                    )
+                    return try eval.requireVerifiedMatch(pluginID: pluginID, providerID: providerID)
+                },
+                storeVaultSecret: { _, _, _, _, _ in throw VaultError.entryAlreadyExists("unexpected") },
+                readLegacySecret: { _ in "sk-A" },
+                deleteLegacySecret: { _ in
+                    legacyDeletes.append("deleted")
+                    return errSecSuccess
+                },
+                targetPolicy: .unattended,
+                explicitPolicyRequested: true,
+                checkpointFileURL: checkpointURL,
+                operationLockDirectoryURL: vaultStore.fileURL.deletingLastPathComponent(),
+                logProgress: { _ in }
+            )
+
+            let migrateTask = Task.detached {
+                try await engine.migrate(plugins: [.codex], deleteLegacy: true)
+            }
+            try await Task.sleep(for: .milliseconds(50))
+            await releaseWriter.signal()
+            try await writerTask.value
+            let outcome = try await migrateTask.value
+            #expect(outcome.migrated.isEmpty)
+            #expect(outcome.skipped.first?.objectValue?["reason"]?.stringValue == "vault_binding_conflict")
+            #expect(legacyDeletes.value.isEmpty)
+        }
+
+        // 2. R04 / R08 P3: Real `VaultHelperClient.parseHelperError` output with `[vault_partial_commit]` prefix
+        //    is accurately classified as `vault_rollback_metadata_cleanup_failed` in `VaultMigrationEngine`!
+        let parsedSubRoot = root.appendingPathComponent("parsed-helper-err", isDirectory: true)
+        try FileManager.default.createDirectory(at: parsedSubRoot, withIntermediateDirectories: true)
+        let parsedSettingsURL = parsedSubRoot.appendingPathComponent("codex-settings.json")
+        try Data("""
+        {
+          "providers": [
+            {
+              "id": "openrouter",
+              "name": "OpenRouter",
+              "base_url": "https://openrouter.ai/api/v1",
+              "model": "gpt-5",
+              "environment_key": "OPENROUTER_API_KEY",
+              "storage_mode": "legacy_login_keychain"
+            }
+          ]
+        }
+        """.utf8).write(to: parsedSettingsURL)
+
+        let parsedRollbackError = VaultHelperClient.parseHelperError(
+            stderr: Data("[vault_partial_commit] Deleted Keychain secret for codex/openrouter, but cleaning up its companion metadata failed (OSStatus -36). Retry delete to complete cleanup.\n".utf8),
+            stdout: Data(),
+            exitCode: 1
+        )
+        let parsedEngine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in parsedSettingsURL },
+            metadataForProvider: { _, _ in nil },
+            verifyVaultExists: { _, _, _, _, _ in false },
+            storeVaultSecret: { pluginID, providerID, url, auth, _ in
+                try Data("""
+                {
+                  "providers": [
+                    {
+                      "id": "openrouter",
+                      "name": "OpenRouter",
+                      "base_url": "https://changed.example/v1",
+                      "model": "gpt-5",
+                      "environment_key": "OPENROUTER_API_KEY",
+                      "storage_mode": "legacy_login_keychain"
+                    }
+                  ]
+                }
+                """.utf8).write(to: parsedSettingsURL)
+                return VaultProviderMetadata(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    allowedBaseUrl: url,
+                    authHeader: auth,
+                    revision: "rev-w",
+                    accessPolicy: .unattended
+                )
+            },
+            removeVaultSecretIfRevision: { _, _, _ in
+                throw parsedRollbackError
+            },
+            readLegacySecret: { _ in "sk-legacy" },
+            deleteLegacySecret: { _ in errSecSuccess },
+            checkpointFileURL: parsedSubRoot.appendingPathComponent(".migrate-pending.json"),
+            logProgress: { _ in }
+        )
+        let parsedOutcome = try await parsedEngine.migrate(plugins: [.codex], deleteLegacy: false)
+        let parsedSkipped = try #require(parsedOutcome.skipped.first?.objectValue)
+        #expect(parsedSkipped["vault_rollback_metadata_cleanup_failed"]?.boolValue == true)
+        #expect(parsedSkipped["vault_rollback_revision"]?.stringValue == "rev-w")
+        #expect(parsedSkipped["vault_rollback_index_stale"] == nil)
+        #expect(VaultMigrateCommand.formatTextSummary(parsedOutcome).contains("ctrlx vault rm --plugin codex --provider openrouter --if-revision rev-w"))
+    }
+
+    @Test("R04 & R08 (Round 10): Revision-guarded `ctrlx vault rm --if-revision` cleans orphaned metadata safely and protects concurrently written credentials")
+    func r04R08Round10RevisionGuardedVaultRemoveProtectsConcurrentReplacement() async throws {
+        // 1. CLI parsing for `--if-revision` and rejection of blank revision flag.
+        let parsedConditional = try #require(try VaultCommand.parseAsRoot([
+            "rm", "--plugin", "codex", "--provider", "openrouter", "--if-revision", "rev-A",
+        ]) as? VaultRemoveCommand)
+        #expect(parsedConditional.ifRevision == "rev-A")
+
+        let parsedUnconditional = try #require(try VaultCommand.parseAsRoot([
+            "rm", "--plugin", "codex", "--provider", "openrouter",
+        ]) as? VaultRemoveCommand)
+        #expect(parsedUnconditional.ifRevision == nil)
+
+        await #expect(throws: ValidationError.self) {
+            try await VaultRemoveCommand.executeRemove(
+                plugin: "codex",
+                provider: "openrouter",
+                ifRevision: "   ",
+                removeSecret: { _, _ in Issue.record("Blank --if-revision must not fall back to unconditional delete") },
+                removeSecretIfRevision: { _, _, _ in Issue.record("Blank --if-revision must fail validation"); return false }
+            )
+        }
+
+        // 2. End-to-end against real `VaultMetadataStore.removeSecretAtomically`:
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctrlx-cli-r10-rm-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VaultMetadataStore(ctrlxRootDirectory: root)
+        let keychain = VaultKeychainClient.inMemory()
+
+        // 2a. Idempotent cleanup when secret A was already deleted (only stale index `rev-A` left, no concurrent replacement).
+        try store.upsert(.init(
+            pluginID: "codex",
+            providerID: "openrouter",
+            allowedBaseUrl: "https://openrouter.ai/api/v1",
+            authHeader: .authorizationBearer,
+            revision: "rev-A",
+            accessPolicy: .unattended
+        ))
+        try await VaultRemoveCommand.executeRemove(
+            plugin: "codex",
+            provider: "openrouter",
+            ifRevision: "rev-A",
+            removeSecret: { _, _ in Issue.record("Must use conditional remove when --if-revision is provided") },
+            removeSecretIfRevision: { plugin, provider, expectedRev in
+                do {
+                    try await store.removeSecretAtomically(
+                        pluginID: plugin,
+                        providerID: provider,
+                        reason: "cli-rm-conditional",
+                        keychain: keychain,
+                        expectedRevision: expectedRev
+                    )
+                    return true
+                } catch VaultError.revisionMismatch {
+                    return false
+                }
+            }
+        )
+        #expect(store.metadata(pluginID: "codex", providerID: "openrouter") == nil)
+
+        // 2b. Concurrent replacement B (`rev-B`, committed) before user runs guided `ctrlx vault rm --if-revision rev-A`
+        //     MUST throw `revisionMismatch` and leave credential B untouched!
+        _ = try await store.storeSecretAtomically(
+            record: VaultProviderSecretRecord(
+                pluginID: "codex",
+                providerID: "openrouter",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer,
+                secret: "sk-B-live",
+                accessPolicy: .touchID
+            ),
+            reason: "concurrent-B",
+            keychain: keychain,
+            revision: "rev-B"
+        )
+        do {
+            try await VaultRemoveCommand.executeRemove(
+                plugin: "codex",
+                provider: "openrouter",
+                ifRevision: "rev-A",
+                removeSecret: { _, _ in Issue.record("Must not delete unconditionally") },
+                removeSecretIfRevision: { plugin, provider, expectedRev in
+                    do {
+                        try await store.removeSecretAtomically(
+                            pluginID: plugin,
+                            providerID: provider,
+                            reason: "cli-rm-stale",
+                            keychain: keychain,
+                            expectedRevision: expectedRev
+                        )
+                        return true
+                    } catch VaultError.revisionMismatch {
+                        return false
+                    }
+                }
+            )
+            Issue.record("Expected VaultError.revisionMismatch protecting concurrent credential B")
+        } catch VaultError.revisionMismatch {
+            // Expected
+        }
+        #expect(try await keychain.load("codex", "openrouter", "verify").secret == "sk-B-live")
+        #expect(store.metadata(pluginID: "codex", providerID: "openrouter")?.revision == "rev-B")
+
+        // 2c. Even if concurrent B hit `beforeCommit` failure (index still `rev-A`, Keychain holds `rev-B`),
+        //     `--if-revision rev-A` MUST still reject and keep Keychain secret B intact!
+        try store.upsert(.init(
+            pluginID: "codex",
+            providerID: "openrouter",
+            allowedBaseUrl: "https://openrouter.ai/api/v1",
+            authHeader: .authorizationBearer,
+            revision: "rev-A",
+            accessPolicy: .touchID
+        ))
+        do {
+            try await VaultRemoveCommand.executeRemove(
+                plugin: "codex",
+                provider: "openrouter",
+                ifRevision: "rev-A",
+                removeSecret: { _, _ in Issue.record("Must not delete unconditionally") },
+                removeSecretIfRevision: { plugin, provider, expectedRev in
+                    do {
+                        try await store.removeSecretAtomically(
+                            pluginID: plugin,
+                            providerID: provider,
+                            reason: "cli-rm-stale-partial-index",
+                            keychain: keychain,
+                            expectedRevision: expectedRev
+                        )
+                        return true
+                    } catch VaultError.revisionMismatch {
+                        return false
+                    }
+                }
+            )
+            Issue.record("Expected revisionMismatch when Keychain holds rev-B despite stale index rev-A")
+        } catch VaultError.revisionMismatch {
+            // Expected
+        }
+        #expect(try await keychain.load("codex", "openrouter", "verify").secret == "sk-B-live")
+
+        // 2d. Preserved path: omitting `--if-revision` invokes unconditional `removeSecret`.
+        final class FlagBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var flag = false
+            func set() { lock.withLock { flag = true } }
+            var value: Bool { lock.withLock { flag } }
+        }
+        let unconditionalCalled = FlagBox()
+        try await VaultRemoveCommand.executeRemove(
+            plugin: "codex",
+            provider: "openrouter",
+            ifRevision: nil,
+            removeSecret: { _, _ in unconditionalCalled.set() },
+            removeSecretIfRevision: { _, _, _ in Issue.record("Should not call conditional path when nil"); return false }
+        )
+        #expect(unconditionalCalled.value == true)
+
+        // 3. `VaultMigrateCommand.formatTextSummary` emits `--if-revision` for rollback failures with revision,
+        //    and NEVER recommends unconditional `ctrlx vault rm` when revision is absent!
+        let withRevSummary = VaultMigrateCommand.formatTextSummary(.init(
+            migrated: [],
+            skipped: [
+                .object([
+                    "plugin_id": .string("codex"),
+                    "provider_id": .string("p1"),
+                    "reason": .string("settings_changed_concurrently"),
+                    "vault_rollback_failed": .bool(true),
+                    "vault_rollback_revision": .string("rev-fail-1"),
+                ]),
+            ]
+        ))
+        #expect(withRevSummary.contains("ctrlx vault rm --plugin codex --provider p1 --if-revision rev-fail-1"))
+
+        let withoutRevSummary = VaultMigrateCommand.formatTextSummary(.init(
+            migrated: [],
+            skipped: [
+                .object([
+                    "plugin_id": .string("codex"),
+                    "provider_id": .string("p2"),
+                    "reason": .string("settings_changed_concurrently"),
+                    "vault_rollback_metadata_cleanup_failed": .bool(true),
+                ]),
+            ]
+        ))
+        #expect(withoutRevSummary.contains("ctrlx vault ls"))
+        #expect(!withoutRevSummary.contains("ctrlx vault rm"))
+    }
 }

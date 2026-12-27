@@ -62,6 +62,8 @@ struct VaultCommand: AsyncParsableCommand {
         subcommands: [
             VaultStatusCommand.self,
             VaultSetCommand.self,
+            VaultPolicyCommand.self,
+            VaultSyncCommand.self,
             VaultListCommand.self,
             VaultRemoveCommand.self,
             VaultMigrateCommand.self,
@@ -116,6 +118,7 @@ struct VaultSetCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Custom provider ID (must not use reserved subscription prefixes)") var provider: String
     @Option(name: .long, help: "Pinned upstream HTTPS base URL") var url: String
     @Option(name: .long, help: "Auth header: bearer, api-key, auth-token, or x-goog-api-key") var auth: String
+    @Option(name: .long, help: "Access policy: unattended (default for new) or touch-id (omit when rotating to preserve current policy)") var policy: String?
     @OptionGroup var options: GlobalOptions
 
     func run() async throws {
@@ -128,6 +131,15 @@ struct VaultSetCommand: AsyncParsableCommand {
         }
         guard let parsedAuth = VaultAuthHeader.fromCLIFlag(auth) else {
             throw ValidationError("Unsupported --auth '\(auth)'. Use bearer, api-key, auth-token, or x-goog-api-key.")
+        }
+        let parsedPolicy: VaultAccessPolicy?
+        if let policy {
+            guard let resolvedPolicy = VaultAccessPolicy.fromCLIFlag(policy) else {
+                throw ValidationError("Unsupported --policy '\(policy)'. Use unattended or touch-id.")
+            }
+            parsedPolicy = resolvedPolicy
+        } else {
+            parsedPolicy = nil
         }
         let authHeader: VaultAuthHeader
         switch resolvedPlugin {
@@ -177,18 +189,202 @@ struct VaultSetCommand: AsyncParsableCommand {
         }
 
         do {
-            let metadata = try await VaultHelperClient.liveValue.setSecret(plugin, provider, normalizedURL, authHeader, secret)
+            let metadata: VaultProviderMetadata = if let parsedPolicy {
+                try await VaultHelperClient.liveValue.setSecretWithPolicy(
+                    plugin,
+                    provider,
+                    normalizedURL,
+                    authHeader,
+                    secret,
+                    parsedPolicy,
+                    false
+                )
+            } else {
+                try await VaultHelperClient.liveValue.setSecret(plugin, provider, normalizedURL, authHeader, secret)
+            }
             let resp = JSONRPCResponse(id: UUID().uuidString, result: [
                 "stored": .bool(true),
                 "plugin_id": .string(metadata.pluginID),
                 "provider_id": .string(metadata.providerID),
                 "allowed_base_url": .string(metadata.allowedBaseUrl),
                 "auth_header": .string(metadata.authHeader.rawValue),
+                "access_policy": .string(metadata.effectiveAccessPolicy.rawValue),
             ])
             if options.json {
                 printResponse(resp, json: true)
             } else {
-                print("Stored \(metadata.pluginID)/\(metadata.providerID) -> \(metadata.allowedBaseUrl) in CtrlXVault.")
+                print("Stored \(metadata.pluginID)/\(metadata.providerID) -> \(metadata.allowedBaseUrl) in CtrlXVault (\(metadata.effectiveAccessPolicy.badgeTitle)).")
+            }
+        } catch let error as VaultError {
+            try emitCLIError(code: error.errorCode, message: error.localizedDescription, json: options.json)
+        }
+    }
+}
+
+struct VaultPolicyCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "policy",
+        abstract: "Switch a stored CtrlXVault provider's access policy between unattended (Remote) and touch-id (requires local Touch ID)"
+    )
+    @Option(name: .long, help: "Plugin ID: codex, claude-code, or antigravity") var plugin: String
+    @Option(name: .long, help: "Provider ID") var provider: String
+    @Option(name: .long, help: "Target access policy: unattended or touch-id") var policy: String
+    @OptionGroup var options: GlobalOptions
+
+    func run() async throws {
+        try rejectRemoteHost(options, command: "vault policy")
+        guard ManagedAccountPlugin(rawValue: plugin) != nil else {
+            throw ValidationError(VaultError.unsupportedPlugin(plugin).localizedDescription)
+        }
+        guard !provider.isEmpty else {
+            throw ValidationError("Provider ID cannot be empty.")
+        }
+        guard let parsedPolicy = VaultAccessPolicy.fromCLIFlag(policy) else {
+            throw ValidationError("Unsupported --policy '\(policy)'. Use unattended or touch-id.")
+        }
+
+        do {
+            let metadata = try await VaultHelperClient.liveValue.setPolicy(plugin, provider, parsedPolicy)
+            var result: [String: JSONValue] = [
+                "updated": .bool(true),
+                "plugin_id": .string(metadata.pluginID),
+                "provider_id": .string(metadata.providerID),
+                "allowed_base_url": .string(metadata.allowedBaseUrl),
+                "auth_header": .string(metadata.authHeader.rawValue),
+                "access_policy": .string(metadata.effectiveAccessPolicy.rawValue),
+            ]
+            if let revision = metadata.revision {
+                result["revision"] = .string(revision)
+            }
+            let resp = JSONRPCResponse(id: UUID().uuidString, result: result)
+            if options.json {
+                printResponse(resp, json: true)
+            } else {
+                print("Updated \(metadata.pluginID)/\(metadata.providerID) access policy to \(metadata.effectiveAccessPolicy.badgeTitle).")
+            }
+        } catch let error as VaultError {
+            try emitCLIError(code: error.errorCode, message: error.localizedDescription, json: options.json)
+        }
+    }
+}
+
+struct VaultSyncCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "sync",
+        abstract: "Reconcile CtrlXVault metadata index policies with Data Protection Keychain without prompting Touch ID"
+    )
+    @Option(name: .long, help: "Optional plugin filter: codex, claude-code, or antigravity") var plugin: String?
+    @Option(name: .long, help: "Optional provider ID filter") var provider: String?
+    @OptionGroup var options: GlobalOptions
+
+    static func configuredVaultProviders(
+        pluginFilter: String?,
+        stateRoot: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ctrlx/state/plugins", isDirectory: true)
+    ) -> [(pluginID: String, providerID: String)] {
+        let plugins: [ManagedAccountPlugin] = if let pluginFilter, let resolved = ManagedAccountPlugin(rawValue: pluginFilter) {
+            [resolved]
+        } else {
+            ManagedAccountPlugin.allCases
+        }
+        var result: [(pluginID: String, providerID: String)] = []
+        for item in plugins {
+            let url = stateRoot.appendingPathComponent("\(item.pluginID)/settings.json")
+            guard let data = try? Data(contentsOf: url),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let providers = root["providers"] as? [[String: Any]] else {
+                continue
+            }
+            for entry in providers {
+                if (entry["storage_mode"] as? String) == VaultProviderStorageMode.vaultDataProtection.rawValue,
+                   let id = entry["id"] as? String, !id.isEmpty {
+                    result.append((pluginID: item.pluginID, providerID: id))
+                }
+            }
+        }
+        return result
+    }
+
+    static func formatSyncOutcome(_ result: VaultPolicySyncResult) -> (payload: [String: JSONValue], text: String) {
+        let syncedItems: [JSONValue] = result.synced.map { entry in
+            .object([
+                "plugin_id": .string(entry.pluginID),
+                "provider_id": .string(entry.providerID),
+                "allowed_base_url": .string(entry.allowedBaseUrl),
+                "auth_header": .string(entry.authHeader.rawValue),
+                "access_policy": .string(entry.effectiveAccessPolicy.rawValue),
+            ])
+        }
+        let unresolvedItems: [JSONValue] = result.unresolved.map { entry in
+            let reason: String = if entry.bindingMismatch {
+                "binding_mismatch"
+            } else if entry.keychainRevisionUnreadable {
+                "keychain_revision_unreadable"
+            } else if entry.bindingUnverifiable {
+                "binding_unverifiable"
+            } else if entry.keychainPolicy == nil && entry.indexPolicy == nil {
+                "missing_in_keychain_and_index"
+            } else if entry.keychainPolicy == nil {
+                "missing_in_keychain"
+            } else {
+                "missing_in_index"
+            }
+            return .object([
+                "plugin_id": .string(entry.pluginID),
+                "provider_id": .string(entry.providerID),
+                "index_access_policy": entry.indexPolicy.map { .string($0.rawValue) } ?? .null,
+                "keychain_access_policy": entry.keychainPolicy.map { .string($0.rawValue) } ?? .null,
+                "reason": .string(reason),
+            ])
+        }
+        var payload: [String: JSONValue] = [
+            "synced": .bool(result.allResolved),
+            "providers": .array(syncedItems),
+        ]
+        if !unresolvedItems.isEmpty {
+            payload["unresolved"] = .array(unresolvedItems)
+        }
+        var lines = [
+            "Synchronized \(result.synced.count) CtrlXVault metadata entr\(result.synced.count == 1 ? "y" : "ies") from Keychain.",
+        ]
+        if !result.unresolved.isEmpty {
+            lines.append("Warning: \(result.unresolved.count) entr\(result.unresolved.count == 1 ? "y" : "ies") could not be reconciled automatically:")
+            for item in result.unresolved {
+                let detail: String = if item.bindingMismatch {
+                    "Keychain credential is bound to a different Base URL or auth header (re-save via `ctrlx vault set` or Edit to re-bind)"
+                } else if item.keychainRevisionUnreadable {
+                    "Keychain revision could not be read non-interactively (unlock Mac or rewrite via `ctrlx vault set` / `ctrlx vault policy`)"
+                } else if item.bindingUnverifiable {
+                    "Keychain URL/auth binding could not be verified non-interactively (re-save via `ctrlx vault set` or Edit)"
+                } else if let kc = item.keychainPolicy {
+                    "missing in providers.json while Keychain holds \(kc.badgeTitle) (re-save via `ctrlx vault set` or `ctrlx vault policy`)"
+                } else if item.indexPolicy != nil {
+                    "missing in Keychain (re-enter key with `ctrlx vault set` or remove stale entry)"
+                } else {
+                    "missing in both Keychain and providers.json (re-enter key with `ctrlx vault set`)"
+                }
+                lines.append("  - \(item.pluginID)/\(item.providerID): \(detail)")
+            }
+        }
+        return (payload, lines.joined(separator: "\n"))
+    }
+
+    func run() async throws {
+        try rejectRemoteHost(options, command: "vault sync")
+        if let plugin, ManagedAccountPlugin(rawValue: plugin) == nil {
+            throw ValidationError(VaultError.unsupportedPlugin(plugin).localizedDescription)
+        }
+        do {
+            let configured = Self.configuredVaultProviders(pluginFilter: plugin)
+            let result = try await VaultHelperClient.liveValue.syncPolicies(plugin, provider, configured)
+            let formatted = Self.formatSyncOutcome(result)
+            let resp = JSONRPCResponse(id: UUID().uuidString, result: formatted.payload)
+            if options.json {
+                printResponse(resp, json: true)
+            } else {
+                print(formatted.text)
+            }
+            if !result.allResolved {
+                throw ExitCode(1)
             }
         } catch let error as VaultError {
             try emitCLIError(code: error.errorCode, message: error.localizedDescription, json: options.json)
@@ -204,28 +400,190 @@ struct VaultListCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Filter by plugin ID: codex, claude-code, or antigravity") var plugin: String?
     @OptionGroup var options: GlobalOptions
 
+    static func formatListing(
+        entries: [VaultProviderMetadata],
+        livePolicies: [VaultPolicySyncEntry]?,
+        configuredProviders: [(pluginID: String, providerID: String)] = [],
+        verificationError: String? = nil
+    ) -> (items: [JSONValue], textLines: [String], hasOutOfSync: Bool, isUnverified: Bool) {
+        // R11: Never trap via `Dictionary(uniqueKeysWithValues:)` if malformed
+        // live policy entries contain duplicates; preserve first & flag out-of-sync.
+        var liveByID: [String: VaultPolicySyncEntry] = [:]
+        var duplicateLiveIDs = Set<String>()
+        for entry in livePolicies ?? [] {
+            if liveByID[entry.id] != nil {
+                duplicateLiveIDs.insert(entry.id)
+            } else {
+                liveByID[entry.id] = entry
+            }
+        }
+        var items: [JSONValue] = []
+        var textLines: [String] = []
+        var hasOutOfSync = !duplicateLiveIDs.isEmpty
+        var isUnverified = (livePolicies == nil) && (!entries.isEmpty || verificationError != nil)
+        var seenIDs = Set<String>()
+
+        for entry in entries {
+            seenIDs.insert(entry.id)
+            let live = liveByID[entry.id]
+            if livePolicies == nil || live == nil {
+                // R05: Never present unverified index policies as confirmed
+                // Keychain enforcement (`touch_id`) when helper inspection fails.
+                isUnverified = true
+                items.append(.object([
+                    "plugin_id": .string(entry.pluginID),
+                    "provider_id": .string(entry.providerID),
+                    "allowed_base_url": .string(entry.allowedBaseUrl),
+                    "auth_header": .string(entry.authHeader.rawValue),
+                    "access_policy": .string("unverified"),
+                    "index_access_policy": .string(entry.effectiveAccessPolicy.rawValue),
+                    "keychain_access_policy": .null,
+                    "keychain_verified": .bool(false),
+                ]))
+                textLines.append("\(entry.pluginID)\t\(entry.providerID)\t\(entry.authHeader.rawValue)\tunverified(index=\(entry.effectiveAccessPolicy.rawValue))\t\(entry.allowedBaseUrl)")
+                continue
+            }
+            let outOfSync = live?.isOutOfSync == true || duplicateLiveIDs.contains(entry.id)
+            if outOfSync {
+                hasOutOfSync = true
+            }
+            let reportedPolicy = live?.keychainPolicy?.rawValue ?? "missing"
+            var obj: [String: JSONValue] = [
+                "plugin_id": .string(entry.pluginID),
+                "provider_id": .string(entry.providerID),
+                "allowed_base_url": .string(entry.allowedBaseUrl),
+                "auth_header": .string(entry.authHeader.rawValue),
+                "access_policy": .string(reportedPolicy),
+                "keychain_verified": .bool(true),
+            ]
+            if outOfSync {
+                obj["index_access_policy"] = .string(entry.effectiveAccessPolicy.rawValue)
+                obj["keychain_access_policy"] = live?.keychainPolicy.map { .string($0.rawValue) } ?? .null
+                obj["index_out_of_sync"] = .bool(true)
+                if live?.isRevisionOutOfSync == true {
+                    obj["index_revision"] = entry.revision.map { .string($0) } ?? .null
+                    obj["keychain_revision"] = live?.keychainRevision.map { .string($0) } ?? .null
+                    if live?.keychainRevisionUnreadable == true {
+                        obj["keychain_revision_unreadable"] = .bool(true)
+                    }
+                }
+                if live?.bindingMismatch == true {
+                    obj["binding_mismatch"] = .bool(true)
+                }
+                if live?.bindingUnverifiable == true {
+                    obj["binding_unverifiable"] = .bool(true)
+                }
+            }
+            items.append(.object(obj))
+
+            let policyColumn: String = if outOfSync {
+                if live?.bindingMismatch == true {
+                    "out_of_sync(keychain=\(reportedPolicy),index=\(entry.effectiveAccessPolicy.rawValue),binding_mismatch)"
+                } else if live?.bindingUnverifiable == true && live?.keychainRevisionUnreadable != true {
+                    "out_of_sync(keychain=\(reportedPolicy),index=\(entry.effectiveAccessPolicy.rawValue),binding_unverifiable)"
+                } else if live?.isRevisionOutOfSync == true && live?.keychainPolicy == entry.effectiveAccessPolicy {
+                    "out_of_sync(keychain=\(reportedPolicy),index=\(entry.effectiveAccessPolicy.rawValue),\(live?.keychainRevisionUnreadable == true ? "revision_unreadable" : "revision_mismatch"))"
+                } else {
+                    "out_of_sync(keychain=\(reportedPolicy),index=\(entry.effectiveAccessPolicy.rawValue))"
+                }
+            } else {
+                reportedPolicy
+            }
+            textLines.append("\(entry.pluginID)\t\(entry.providerID)\t\(entry.authHeader.rawValue)\t\(policyColumn)\t\(entry.allowedBaseUrl)")
+        }
+
+        // R05: Surface configured Vault providers missing from `providers.json`,
+        // both when live inspection succeeded AND when inspection failed (`livePolicies == nil`).
+        if let livePolicies {
+            for live in livePolicies where !seenIDs.contains(live.id) && live.isOutOfSync {
+                seenIDs.insert(live.id)
+                hasOutOfSync = true
+                let kc = live.keychainPolicy?.rawValue ?? "missing"
+                items.append(.object([
+                    "plugin_id": .string(live.pluginID),
+                    "provider_id": .string(live.providerID),
+                    "access_policy": .string(kc),
+                    "index_access_policy": .null,
+                    "keychain_access_policy": live.keychainPolicy.map { .string($0.rawValue) } ?? .null,
+                    "index_out_of_sync": .bool(true),
+                    "keychain_verified": .bool(true),
+                ]))
+                textLines.append("\(live.pluginID)\t\(live.providerID)\t-\tout_of_sync(keychain=\(kc),index=missing)\t-")
+            }
+        } else {
+            for configured in configuredProviders {
+                let key = "\(configured.pluginID).\(configured.providerID)"
+                guard seenIDs.insert(key).inserted else { continue }
+                hasOutOfSync = true
+                isUnverified = true
+                items.append(.object([
+                    "plugin_id": .string(configured.pluginID),
+                    "provider_id": .string(configured.providerID),
+                    "access_policy": .string("unverified"),
+                    "index_access_policy": .null,
+                    "keychain_access_policy": .null,
+                    "index_out_of_sync": .bool(true),
+                    "keychain_verified": .bool(false),
+                ]))
+                textLines.append("\(configured.pluginID)\t\(configured.providerID)\t-\tunverified(keychain=unverified,index=missing)\t-")
+            }
+        }
+
+        if hasOutOfSync {
+            textLines.append("Warning: Vault metadata index is out of sync with Keychain; run `ctrlx vault sync` to reconcile.")
+        }
+        if isUnverified {
+            let reasonSuffix = verificationError.map { " (\($0))" } ?? ""
+            textLines.append("Warning: Could not verify Keychain policies against the Vault index\(reasonSuffix); displayed index policies are unverified.")
+        }
+        return (items, textLines, hasOutOfSync, isUnverified)
+    }
+
     func run() async throws {
         try rejectRemoteHost(options, command: "vault ls")
         if let plugin, ManagedAccountPlugin(rawValue: plugin) == nil {
             throw ValidationError(VaultError.unsupportedPlugin(plugin).localizedDescription)
         }
         let entries = try VaultMetadataStore().list().filter { plugin == nil || $0.pluginID == plugin }
-        let items: [JSONValue] = entries.map { entry in
-            .object([
-                "plugin_id": .string(entry.pluginID),
-                "provider_id": .string(entry.providerID),
-                "allowed_base_url": .string(entry.allowedBaseUrl),
-                "auth_header": .string(entry.authHeader.rawValue),
-            ])
+        let configured = VaultSyncCommand.configuredVaultProviders(pluginFilter: plugin)
+        // R05: Non-prompting Keychain slot check; never swallow inspection
+        // failures into silent `touch_id` promises.
+        let livePolicies: [VaultPolicySyncEntry]?
+        let verificationError: String?
+        do {
+            livePolicies = try await VaultHelperClient.liveValue.inspectPolicies(plugin, configured)
+            verificationError = nil
+        } catch {
+            livePolicies = nil
+            verificationError = error.localizedDescription
         }
-        let resp = JSONRPCResponse(id: UUID().uuidString, result: ["providers": .array(items)])
+        let formatted = Self.formatListing(
+            entries: entries,
+            livePolicies: livePolicies,
+            configuredProviders: configured,
+            verificationError: verificationError
+        )
+        var result: [String: JSONValue] = [
+            "providers": .array(formatted.items),
+            "keychain_verified": .bool(!formatted.isUnverified),
+        ]
+        if formatted.hasOutOfSync {
+            result["index_out_of_sync"] = .bool(true)
+        }
+        if let verificationError {
+            result["verification_error"] = .string(verificationError)
+        }
+        let resp = JSONRPCResponse(id: UUID().uuidString, result: result)
         if options.json {
             printResponse(resp, json: true)
-        } else if entries.isEmpty {
+        } else if formatted.items.isEmpty && formatted.textLines.isEmpty {
             print("No providers stored in CtrlXVault.")
         } else {
-            for entry in entries {
-                print("\(entry.pluginID)\t\(entry.providerID)\t\(entry.authHeader.rawValue)\t\(entry.allowedBaseUrl)")
+            if formatted.items.isEmpty {
+                print("No providers listed in Vault index.")
+            }
+            for line in formatted.textLines {
+                print(line)
             }
         }
     }
@@ -238,7 +596,31 @@ struct VaultRemoveCommand: AsyncParsableCommand {
     )
     @Option(name: .long, help: "Plugin ID: codex, claude-code, or antigravity") var plugin: String
     @Option(name: .long, help: "Provider ID") var provider: String
+    @Option(name: .long, help: "Only delete if the stored Vault revision still matches this token") var ifRevision: String?
     @OptionGroup var options: GlobalOptions
+
+    static func executeRemove(
+        plugin: String,
+        provider: String,
+        ifRevision: String?,
+        removeSecret: @Sendable (String, String) async throws -> Void,
+        removeSecretIfRevision: @Sendable (String, String, String) async throws -> Bool
+    ) async throws {
+        if let rawRevision = ifRevision {
+            let trimmed = rawRevision.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw ValidationError("Provide a non-empty value for --if-revision.")
+            }
+            let removed = try await removeSecretIfRevision(plugin, provider, trimmed)
+            guard removed else {
+                throw VaultError.revisionMismatch(
+                    "Refusing to remove \(plugin)/\(provider): stored Vault revision no longer matches '\(trimmed)'. Inspect with `ctrlx vault ls` before retrying."
+                )
+            }
+        } else {
+            try await removeSecret(plugin, provider)
+        }
+    }
 
     func run() async throws {
         try rejectRemoteHost(options, command: "vault rm")
@@ -246,7 +628,13 @@ struct VaultRemoveCommand: AsyncParsableCommand {
             throw ValidationError(VaultError.unsupportedPlugin(plugin).localizedDescription)
         }
         do {
-            try await VaultHelperClient.liveValue.removeSecret(plugin, provider)
+            try await Self.executeRemove(
+                plugin: plugin,
+                provider: provider,
+                ifRevision: ifRevision,
+                removeSecret: VaultHelperClient.liveValue.removeSecret,
+                removeSecretIfRevision: VaultHelperClient.liveValue.removeSecretIfRevision
+            )
             let resp = JSONRPCResponse(id: UUID().uuidString, result: [
                 "removed": .bool(true),
                 "plugin_id": .string(plugin),
@@ -269,11 +657,21 @@ struct VaultMigrateCommand: AsyncParsableCommand {
         abstract: "Interactively migrate legacy login.keychain-db provider API keys into CtrlXVault"
     )
     @Option(name: .long, help: "Optional plugin filter: codex, claude-code, or antigravity") var plugin: String?
+    @Option(name: .long, help: "Access policy for migrated providers: unattended (default) or touch-id") var policy: String?
     @Flag(name: .customLong("delete-legacy"), help: "Delete legacy login Keychain entry after confirmed Vault migration") var deleteLegacy = false
     @OptionGroup var options: GlobalOptions
 
     func run() async throws {
         try rejectRemoteHost(options, command: "vault migrate")
+        let parsedPolicy: VaultAccessPolicy?
+        if let policy {
+            guard let resolvedPolicy = VaultAccessPolicy.fromCLIFlag(policy) else {
+                throw ValidationError("Unsupported --policy '\(policy)'. Use unattended or touch-id.")
+            }
+            parsedPolicy = resolvedPolicy
+        } else {
+            parsedPolicy = nil
+        }
         let plugins: [ManagedAccountPlugin]
         if let plugin {
             guard let resolved = ManagedAccountPlugin(rawValue: plugin) else {
@@ -284,6 +682,7 @@ struct VaultMigrateCommand: AsyncParsableCommand {
             plugins = ManagedAccountPlugin.allCases
         }
 
+        let targetPolicy = parsedPolicy ?? .defaultForNewProvider
         let engine = VaultMigrationEngine(
             settingsURLForPlugin: { pluginID in
                 FileManager.default.homeDirectoryForCurrentUser
@@ -293,10 +692,35 @@ struct VaultMigrateCommand: AsyncParsableCommand {
                 try VaultMetadataStore().metadataThrowing(pluginID: pluginID, providerID: providerID)
             },
             verifyVaultExists: { pluginID, providerID, url, auth, expectedRevision in
-                try await VaultHelperClient.liveValue.existsWithRevision(pluginID, providerID, url, auth, expectedRevision)
+                try await VaultHelperClient.liveValue.existsWithRevisionAndPolicy(
+                    pluginID,
+                    providerID,
+                    url,
+                    auth,
+                    expectedRevision,
+                    targetPolicy
+                )
+            },
+            verifyVaultExistsWithPolicy: { pluginID, providerID, url, auth, expectedRevision, expectedPolicy in
+                try await VaultHelperClient.liveValue.existsWithRevisionAndPolicy(
+                    pluginID,
+                    providerID,
+                    url,
+                    auth,
+                    expectedRevision,
+                    expectedPolicy
+                )
             },
             storeVaultSecret: { pluginID, providerID, url, auth, secret in
-                try await VaultHelperClient.liveValue.setSecretIfAbsent(pluginID, providerID, url, auth, secret)
+                try await VaultHelperClient.liveValue.setSecretWithPolicy(
+                    pluginID,
+                    providerID,
+                    url,
+                    auth,
+                    secret,
+                    targetPolicy,
+                    true
+                )
             },
             removeVaultSecretIfRevision: { pluginID, providerID, expectedRevision in
                 try await VaultHelperClient.liveValue.removeSecretIfRevision(pluginID, providerID, expectedRevision)
@@ -310,8 +734,11 @@ struct VaultMigrateCommand: AsyncParsableCommand {
             deleteLegacySecret: { account in
                 LegacyLoginKeychain.deleteSecret(account: account)
             },
+            targetPolicy: targetPolicy,
+            explicitPolicyRequested: parsedPolicy != nil,
             checkpointFileURL: FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".ctrlx/vault/.migrate-pending.json"),
+            operationLockDirectoryURL: VaultMetadataStore().fileURL.deletingLastPathComponent(),
             logProgress: { message in
                 if !options.json {
                     print(message)
@@ -335,18 +762,24 @@ struct VaultMigrateCommand: AsyncParsableCommand {
         if options.json {
             printResponse(resp, json: true)
         } else {
-            print(Self.formatTextSummary(outcome, pluginFilter: plugin, deleteLegacy: deleteLegacy))
+            print(Self.formatTextSummary(outcome, pluginFilter: plugin, policy: parsedPolicy, deleteLegacy: deleteLegacy))
         }
     }
 
     static func formatTextSummary(
         _ outcome: VaultMigrationEngine.Outcome,
         pluginFilter: String? = nil,
+        policy: VaultAccessPolicy? = nil,
         deleteLegacy: Bool = false
     ) -> String {
         var lines = ["Migrated \(outcome.migrated.count) provider(s), skipped \(outcome.skipped.count)."]
         var retryablePending = 0
         var changedSkipped = 0
+        var rollbackFailedCount = 0
+        var rollbackFailedCommands: [String] = []
+        var rollbackIndexStaleCount = 0
+        var rollbackMetadataCleanupFailedCount = 0
+        var rollbackMetadataCleanupCommands: [String] = []
 
         for item in outcome.migrated {
             guard let obj = item.objectValue else { continue }
@@ -358,7 +791,29 @@ struct VaultMigrateCommand: AsyncParsableCommand {
             }
         }
         for item in outcome.skipped {
-            guard let reason = item.objectValue?["reason"]?.stringValue else { continue }
+            guard let obj = item.objectValue else { continue }
+            let revisionGuardedRM: String? = if let p = obj["plugin_id"]?.stringValue,
+                                                let id = obj["provider_id"]?.stringValue,
+                                                let rev = obj["vault_rollback_revision"]?.stringValue,
+                                                !p.isEmpty, !id.isEmpty, !rev.isEmpty {
+                "ctrlx vault rm --plugin \(p) --provider \(id) --if-revision \(rev)"
+            } else {
+                nil
+            }
+            if obj["vault_rollback_metadata_cleanup_failed"]?.boolValue == true {
+                rollbackMetadataCleanupFailedCount += 1
+                if let cmd = revisionGuardedRM {
+                    rollbackMetadataCleanupCommands.append(cmd)
+                }
+            } else if obj["vault_rollback_index_stale"]?.boolValue == true {
+                rollbackIndexStaleCount += 1
+            } else if obj["vault_rollback_failed"]?.boolValue == true {
+                rollbackFailedCount += 1
+                if let cmd = revisionGuardedRM {
+                    rollbackFailedCommands.append(cmd)
+                }
+            }
+            guard let reason = obj["reason"]?.stringValue else { continue }
             if reason == "legacy_delete_failed"
                 || reason == "vault_verification_failed"
                 || reason == "legacy_read_failed" {
@@ -373,6 +828,9 @@ struct VaultMigrateCommand: AsyncParsableCommand {
             if let pluginFilter, !pluginFilter.isEmpty {
                 retryParts.append("--plugin \(pluginFilter)")
             }
+            if let policy {
+                retryParts.append("--policy \(policy.cliFlagValue)")
+            }
             if deleteLegacy {
                 retryParts.append("--delete-legacy")
             }
@@ -381,6 +839,25 @@ struct VaultMigrateCommand: AsyncParsableCommand {
                 ? "pending verification or legacy Keychain cleanup"
                 : "pending verification"
             lines.append("Warning: \(retryablePending) provider(s) still have \(pendingKind); re-run `\(retryCmd)` to retry.")
+        }
+        if rollbackMetadataCleanupFailedCount > 0 {
+            if rollbackMetadataCleanupCommands.count == rollbackMetadataCleanupFailedCount {
+                let cmds = rollbackMetadataCleanupCommands.map { "`\($0)`" }.joined(separator: ", ")
+                lines.append("Warning: \(rollbackMetadataCleanupFailedCount) provider(s) removed the rolled-back Keychain secret after a settings conflict, but cleaning up its companion Keychain metadata failed; run \(cmds) to complete revision-guarded cleanup without affecting newer credentials.")
+            } else {
+                lines.append("Warning: \(rollbackMetadataCleanupFailedCount) provider(s) removed the rolled-back Keychain secret after a settings conflict, but cleaning up its companion Keychain metadata failed; inspect with `ctrlx vault ls` before removing any stale entry.")
+            }
+        }
+        if rollbackIndexStaleCount > 0 {
+            lines.append("Warning: \(rollbackIndexStaleCount) provider(s) removed the rolled-back Keychain credential after a settings conflict, but updating providers.json failed; inspect with `ctrlx vault ls` and repair ~/.ctrlx/vault/providers.json to remove any stale index entry.")
+        }
+        if rollbackFailedCount > 0 {
+            if rollbackFailedCommands.count == rollbackFailedCount {
+                let cmds = rollbackFailedCommands.map { "`\($0)`" }.joined(separator: ", ")
+                lines.append("Warning: \(rollbackFailedCount) provider(s) failed to roll back newly written CtrlXVault credentials after a settings conflict; inspect with `ctrlx vault ls` or remove with \(cmds) if unchanged.")
+            } else {
+                lines.append("Warning: \(rollbackFailedCount) provider(s) failed to roll back newly written CtrlXVault credentials after a settings conflict; inspect with `ctrlx vault ls` before removing any unwanted entry.")
+            }
         }
         if changedSkipped > 0 {
             lines.append("Note: \(changedSkipped) provider(s) kept their legacy Keychain entry because the legacy secret changed during migration.")
@@ -424,6 +901,31 @@ struct VaultMigrationEngine: Sendable {
         /// during this migration (`R23`). Any independent `vault set` or `rm`
         /// changes/clears `revision` and immediately invalidates this checkpoint.
         let vaultRevision: String
+        /// Access policy written during this migration (`R03`). `nil` on legacy
+        /// pre-policy checkpoints fails closed to `.touchID`.
+        let accessPolicy: VaultAccessPolicy?
+
+        var effectiveAccessPolicy: VaultAccessPolicy {
+            accessPolicy ?? .touchID
+        }
+
+        init(
+            pluginID: String,
+            providerID: String,
+            allowedBaseURL: String,
+            authHeader: VaultAuthHeader,
+            legacySecretSHA256: String,
+            vaultRevision: String,
+            accessPolicy: VaultAccessPolicy? = nil
+        ) {
+            self.pluginID = pluginID
+            self.providerID = providerID
+            self.allowedBaseURL = allowedBaseURL
+            self.authHeader = authHeader
+            self.legacySecretSHA256 = legacySecretSHA256
+            self.vaultRevision = vaultRevision
+            self.accessPolicy = accessPolicy
+        }
 
         var key: String {
             "\(pluginID)/\(providerID)"
@@ -433,35 +935,47 @@ struct VaultMigrationEngine: Sendable {
     let settingsURLForPlugin: @Sendable (String) -> URL
     let metadataForProvider: @Sendable (String, String) throws -> VaultProviderMetadata?
     let verifyVaultExists: @Sendable (String, String, String, VaultAuthHeader, String?) async throws -> Bool
+    let verifyVaultExistsWithPolicy: (@Sendable (String, String, String, VaultAuthHeader, String?, VaultAccessPolicy?) async throws -> Bool)?
     let storeVaultSecret: @Sendable (String, String, String, VaultAuthHeader, String) async throws -> VaultProviderMetadata
     let removeVaultSecretIfRevision: @Sendable (String, String, String) async throws -> Bool
     let readLegacySecret: @Sendable (String) -> String?
     var readLegacySecretResult: (@Sendable (String) -> LegacyLoginKeychain.ReadResult)?
     let deleteLegacySecret: @Sendable (String) -> OSStatus
+    let targetPolicy: VaultAccessPolicy
+    let explicitPolicyRequested: Bool
     let checkpointFileURL: URL?
+    let operationLockDirectoryURL: URL?
     let logProgress: @Sendable (String) -> Void
 
     init(
         settingsURLForPlugin: @escaping @Sendable (String) -> URL,
         metadataForProvider: @escaping @Sendable (String, String) throws -> VaultProviderMetadata?,
         verifyVaultExists: @escaping @Sendable (String, String, String, VaultAuthHeader, String?) async throws -> Bool,
+        verifyVaultExistsWithPolicy: (@Sendable (String, String, String, VaultAuthHeader, String?, VaultAccessPolicy?) async throws -> Bool)? = nil,
         storeVaultSecret: @escaping @Sendable (String, String, String, VaultAuthHeader, String) async throws -> VaultProviderMetadata,
         removeVaultSecretIfRevision: @escaping @Sendable (String, String, String) async throws -> Bool = { _, _, _ in false },
         readLegacySecret: @escaping @Sendable (String) -> String?,
         readLegacySecretResult: (@Sendable (String) -> LegacyLoginKeychain.ReadResult)? = nil,
         deleteLegacySecret: @escaping @Sendable (String) -> OSStatus,
+        targetPolicy: VaultAccessPolicy = .defaultForNewProvider,
+        explicitPolicyRequested: Bool = false,
         checkpointFileURL: URL? = nil,
+        operationLockDirectoryURL: URL? = nil,
         logProgress: @escaping @Sendable (String) -> Void
     ) {
         self.settingsURLForPlugin = settingsURLForPlugin
         self.metadataForProvider = metadataForProvider
         self.verifyVaultExists = verifyVaultExists
+        self.verifyVaultExistsWithPolicy = verifyVaultExistsWithPolicy
         self.storeVaultSecret = storeVaultSecret
         self.removeVaultSecretIfRevision = removeVaultSecretIfRevision
         self.readLegacySecret = readLegacySecret
         self.readLegacySecretResult = readLegacySecretResult
         self.deleteLegacySecret = deleteLegacySecret
+        self.targetPolicy = targetPolicy
+        self.explicitPolicyRequested = explicitPolicyRequested
         self.checkpointFileURL = checkpointFileURL
+        self.operationLockDirectoryURL = operationLockDirectoryURL
         self.logProgress = logProgress
     }
 
@@ -574,8 +1088,16 @@ struct VaultMigrationEngine: Sendable {
                     let boundNormalized = try? VaultLaunchSpec.normalizedBaseURLString(existingMeta.allowedBaseUrl)
                     let metadataConsistent = boundNormalized == normalized && existingMeta.authHeader == expectedAuth
                     let checkpoint = loadCheckpoint(pluginID: item.pluginID, providerID: providerID)
-                    let checkpointMatchesBinding = checkpoint?.allowedBaseURL == normalized
+                    let checkpointPolicy: VaultAccessPolicy? = checkpoint?.effectiveAccessPolicy
+                    // R03: Separate whether the checkpoint matches the actual
+                    // Vault entry from whether the caller's `--policy` matches
+                    // the checkpoint so a mistaken `--policy` retry never
+                    // destroys a still-recoverable migration checkpoint.
+                    let checkpointMatchesVaultBinding = checkpoint?.allowedBaseURL == normalized
                         && checkpoint?.authHeader == expectedAuth
+                        && checkpointPolicy != nil
+                        && existingMeta.effectiveAccessPolicy == checkpointPolicy
+                    let requestedPolicyMatchesCheckpoint = !explicitPolicyRequested || checkpointPolicy == targetPolicy
                     let revisionMatches: Bool = if let checkpoint, !checkpoint.vaultRevision.isEmpty,
                                                    let currentRev = existingMeta.revision, !currentRev.isEmpty {
                         currentRev == checkpoint.vaultRevision
@@ -606,8 +1128,16 @@ struct VaultMigrationEngine: Sendable {
                             case let .found(currentLegacy):
                                 if currentLegacy.isEmpty {
                                     removeCheckpoint(pluginID: item.pluginID, providerID: providerID)
-                                } else if !metadataConsistent || !checkpointMatchesBinding || !revisionMatches {
+                                } else if !metadataConsistent || !checkpointMatchesVaultBinding || !revisionMatches {
                                     removeCheckpoint(pluginID: item.pluginID, providerID: providerID)
+                                    skipped.append(.object([
+                                        "plugin_id": .string(item.pluginID),
+                                        "provider_id": .string(providerID),
+                                        "reason": .string("vault_binding_conflict"),
+                                    ]))
+                                    continue
+                                } else if !requestedPolicyMatchesCheckpoint {
+                                    // Preserve the still-valid checkpoint so retrying with the matching `--policy` succeeds (`R03`).
                                     skipped.append(.object([
                                         "plugin_id": .string(item.pluginID),
                                         "provider_id": .string(providerID),
@@ -626,19 +1156,21 @@ struct VaultMigrationEngine: Sendable {
                                     ]))
                                     continue
                                 } else {
-                                    switch await verifyCommittedRevision(
+                                    // R03 / R06: Serialize final Vault verification + legacy Keychain
+                                    // deletion under outer `operation.lock` so a concurrent Vault
+                                    // replacement cannot slip between `exists` and `deleteLegacySecret`.
+                                    switch await verifyAndDeleteLegacyAtomically(
                                         pluginID: item.pluginID,
                                         providerID: providerID,
                                         normalizedURL: normalized,
                                         authHeader: expectedAuth,
-                                        expectedRevision: checkpoint.vaultRevision
+                                        expectedRevision: checkpoint.vaultRevision,
+                                        expectedPolicy: checkpoint.effectiveAccessPolicy,
+                                        account: account,
+                                        expectedLegacySHA256: checkpoint.legacySecretSHA256
                                     ) {
-                                    case .confirmed:
-                                        switch maybeDeleteLegacy(
-                                            account: account,
-                                            deleteLegacy: true,
-                                            expectedLegacySHA256: checkpoint.legacySecretSHA256
-                                        ) {
+                                    case let .confirmed(deleteOutcome):
+                                        switch deleteOutcome {
                                         case .deleted:
                                             removeCheckpoint(pluginID: item.pluginID, providerID: providerID)
                                             migrated.append(.object([
@@ -734,12 +1266,18 @@ struct VaultMigrationEngine: Sendable {
                         false
                     }
 
-                    guard metadataConsistent && checkpointMatchesBinding && revisionMatches && checkpointMatchesLegacy,
+                    guard metadataConsistent
+                        && checkpointMatchesVaultBinding
+                        && revisionMatches
+                        && checkpointMatchesLegacy
+                        && requestedPolicyMatchesCheckpoint,
                           let expectedLegacySHA = checkpoint?.legacySecretSHA256,
-                          let expectedRev = checkpoint?.vaultRevision else {
-                        if checkpoint != nil && !revisionMatches {
+                          let expectedRev = checkpoint?.vaultRevision,
+                          let expectedCheckpointPolicy = checkpoint?.effectiveAccessPolicy else {
+                        if checkpoint != nil && (!revisionMatches || !metadataConsistent || !checkpointMatchesVaultBinding) {
                             // An independent `vault set` or `rm` superseded the
                             // interrupted migration — retire the stale checkpoint.
+                            // Never retire when ONLY `requestedPolicyMatchesCheckpoint` failed (`R03`).
                             removeCheckpoint(pluginID: item.pluginID, providerID: providerID)
                         }
                         skipped.append(.object([
@@ -755,7 +1293,8 @@ struct VaultMigrationEngine: Sendable {
                         providerID: providerID,
                         normalizedURL: normalized,
                         authHeader: expectedAuth,
-                        expectedRevision: expectedRev
+                        expectedRevision: expectedRev,
+                        expectedPolicy: expectedCheckpointPolicy
                     ) {
                     case .confirmed:
                         break
@@ -792,6 +1331,7 @@ struct VaultMigrationEngine: Sendable {
                             normalizedURL: normalized,
                             authHeader: expectedAuth,
                             expectedRevision: expectedRev,
+                            accessPolicy: existingMeta.effectiveAccessPolicy,
                             account: account,
                             deleteLegacy: deleteLegacy,
                             expectedLegacySHA256: expectedLegacySHA,
@@ -879,6 +1419,7 @@ struct VaultMigrationEngine: Sendable {
                     continue
                 }
                 let writtenRevision = committedMetadata.revision ?? ""
+                let writtenPolicy = committedMetadata.effectiveAccessPolicy
                 if !writtenRevision.isEmpty {
                     saveCheckpoint(PendingMigrationEntry(
                         pluginID: item.pluginID,
@@ -886,12 +1427,13 @@ struct VaultMigrationEngine: Sendable {
                         allowedBaseURL: normalized,
                         authHeader: expectedAuth,
                         legacySecretSHA256: legacyDigest,
-                        vaultRevision: writtenRevision
+                        vaultRevision: writtenRevision,
+                        accessPolicy: writtenPolicy
                     ))
                 }
 
                 // Step 4: Re-read fresh settings AND verify the exact written
-                // Vault revision AFTER Touch ID (`R23`, `R36`).
+                // Vault revision & policy AFTER Touch ID (`R23`, `R36`, `R03`).
                 // - If settings changed concurrently, roll back ONLY our exact
                 //   `writtenRevision` via CAS.
                 // - If settings stayed unchanged but Vault was concurrently
@@ -911,7 +1453,8 @@ struct VaultMigrationEngine: Sendable {
                         providerID: providerID,
                         normalizedURL: normalized,
                         authHeader: expectedAuth,
-                        expectedRevision: writtenRevision
+                        expectedRevision: writtenRevision,
+                        expectedPolicy: writtenPolicy
                     ) {
                     case .confirmed:
                         break
@@ -949,6 +1492,7 @@ struct VaultMigrationEngine: Sendable {
                         normalizedURL: normalized,
                         authHeader: expectedAuth,
                         expectedRevision: writtenRevision,
+                        accessPolicy: committedMetadata.effectiveAccessPolicy,
                         account: account,
                         deleteLegacy: deleteLegacy,
                         expectedLegacySHA256: legacyDigest,
@@ -959,12 +1503,22 @@ struct VaultMigrationEngine: Sendable {
                     removeCheckpoint(pluginID: item.pluginID, providerID: providerID)
                     var rolledBack = false
                     var rollbackFailed = false
+                    var rollbackIndexStale = false
+                    var rollbackMetadataCleanupFailed = false
                     // Atomic compare-and-delete under `providers.lock` by exact
                     // `writtenRevision` (`R36`): never deletes a newer Vault
                     // write even if it targets the exact same URL & auth header.
                     if !writtenRevision.isEmpty {
                         do {
                             rolledBack = try await removeVaultSecretIfRevision(item.pluginID, providerID, writtenRevision)
+                        } catch let error as VaultError where error.isCompanionMetadataCleanupPartialCommit {
+                            // R04 / R08: Keychain secret was deleted, but companion metadata
+                            // deletion failed before `providers.json` was updated; idempotent
+                            // `ctrlx vault rm` cleans up both remaining records.
+                            rollbackMetadataCleanupFailed = true
+                        } catch VaultError.partialCommit {
+                            // R08: Keychain secret was already deleted; only providers.json rename failed.
+                            rollbackIndexStale = true
                         } catch {
                             rollbackFailed = true
                         }
@@ -975,8 +1529,18 @@ struct VaultMigrationEngine: Sendable {
                         "reason": .string("settings_changed_concurrently"),
                         "rolled_back_vault": .bool(rolledBack),
                     ]
-                    if rollbackFailed {
+                    if rollbackMetadataCleanupFailed {
+                        skippedEntry["vault_rollback_metadata_cleanup_failed"] = .bool(true)
+                        if !writtenRevision.isEmpty {
+                            skippedEntry["vault_rollback_revision"] = .string(writtenRevision)
+                        }
+                    } else if rollbackIndexStale {
+                        skippedEntry["vault_rollback_index_stale"] = .bool(true)
+                    } else if rollbackFailed {
                         skippedEntry["vault_rollback_failed"] = .bool(true)
+                        if !writtenRevision.isEmpty {
+                            skippedEntry["vault_rollback_revision"] = .string(writtenRevision)
+                        }
                     }
                     skipped.append(.object(skippedEntry))
                 }
@@ -997,7 +1561,8 @@ struct VaultMigrationEngine: Sendable {
         providerID: String,
         normalizedURL: String,
         authHeader: VaultAuthHeader,
-        expectedRevision: String
+        expectedRevision: String,
+        expectedPolicy: VaultAccessPolicy? = nil
     ) async -> RevisionVerification {
         guard !expectedRevision.isEmpty else { return .mismatch }
         let meta: VaultProviderMetadata?
@@ -1006,17 +1571,22 @@ struct VaultMigrationEngine: Sendable {
         } catch {
             return .verificationFailed(error.localizedDescription)
         }
+        let policyMatches = expectedPolicy == nil || meta?.effectiveAccessPolicy == expectedPolicy
         guard let meta,
               meta.revision == expectedRevision,
               let boundURL = try? VaultLaunchSpec.normalizedBaseURLString(meta.allowedBaseUrl),
               boundURL == normalizedURL,
-              meta.authHeader == authHeader else {
+              meta.authHeader == authHeader,
+              policyMatches else {
             return .mismatch
         }
         do {
-            return try await verifyVaultExists(pluginID, providerID, normalizedURL, authHeader, expectedRevision)
-                ? .confirmed
-                : .mismatch
+            let exists: Bool = if let verifyVaultExistsWithPolicy {
+                try await verifyVaultExistsWithPolicy(pluginID, providerID, normalizedURL, authHeader, expectedRevision, expectedPolicy)
+            } else {
+                try await verifyVaultExists(pluginID, providerID, normalizedURL, authHeader, expectedRevision)
+            }
+            return exists ? .confirmed : .mismatch
         } catch {
             return .verificationFailed(error.localizedDescription)
         }
@@ -1028,6 +1598,7 @@ struct VaultMigrationEngine: Sendable {
         normalizedURL: String,
         authHeader: VaultAuthHeader,
         expectedRevision: String,
+        accessPolicy: VaultAccessPolicy,
         account: String,
         deleteLegacy: Bool,
         expectedLegacySHA256: String,
@@ -1037,6 +1608,7 @@ struct VaultMigrationEngine: Sendable {
             "plugin_id": .string(pluginID),
             "provider_id": .string(providerID),
             "allowed_base_url": .string(normalizedURL),
+            "access_policy": .string(accessPolicy.rawValue),
         ]
         if repairedSettings {
             entry["repaired_settings"] = .bool(true)
@@ -1047,19 +1619,21 @@ struct VaultMigrationEngine: Sendable {
             return entry
         }
 
-        switch await verifyCommittedRevision(
+        // R03 / R06: Serialize final Vault verification + legacy Keychain
+        // deletion under outer `operation.lock` so a concurrent Vault
+        // replacement cannot slip between `exists` and `deleteLegacySecret`.
+        switch await verifyAndDeleteLegacyAtomically(
             pluginID: pluginID,
             providerID: providerID,
             normalizedURL: normalizedURL,
             authHeader: authHeader,
-            expectedRevision: expectedRevision
+            expectedRevision: expectedRevision,
+            expectedPolicy: accessPolicy,
+            account: account,
+            expectedLegacySHA256: expectedLegacySHA256
         ) {
-        case .confirmed:
-            switch maybeDeleteLegacy(
-                account: account,
-                deleteLegacy: true,
-                expectedLegacySHA256: expectedLegacySHA256
-            ) {
+        case let .confirmed(deleteOutcome):
+            switch deleteOutcome {
             case .deleted:
                 removeCheckpoint(pluginID: pluginID, providerID: providerID)
                 entry["deleted_legacy"] = .bool(true)
@@ -1087,6 +1661,55 @@ struct VaultMigrationEngine: Sendable {
             entry["legacy_delete_error"] = .string(message)
         }
         return entry
+    }
+
+    private enum VerifiedLegacyDeleteResult: Equatable {
+        case confirmed(LegacyDeleteOutcome)
+        case mismatch
+        case verificationFailed(String)
+    }
+
+    private func verifyAndDeleteLegacyAtomically(
+        pluginID: String,
+        providerID: String,
+        normalizedURL: String,
+        authHeader: VaultAuthHeader,
+        expectedRevision: String,
+        expectedPolicy: VaultAccessPolicy?,
+        account: String,
+        expectedLegacySHA256: String
+    ) async -> VerifiedLegacyDeleteResult {
+        let executeBody: () async -> VerifiedLegacyDeleteResult = {
+            switch await verifyCommittedRevision(
+                pluginID: pluginID,
+                providerID: providerID,
+                normalizedURL: normalizedURL,
+                authHeader: authHeader,
+                expectedRevision: expectedRevision,
+                expectedPolicy: expectedPolicy
+            ) {
+            case .confirmed:
+                return .confirmed(maybeDeleteLegacy(
+                    account: account,
+                    deleteLegacy: true,
+                    expectedLegacySHA256: expectedLegacySHA256
+                ))
+            case .mismatch:
+                return .mismatch
+            case let .verificationFailed(message):
+                return .verificationFailed(message)
+            }
+        }
+        guard let lockDir = operationLockDirectoryURL ?? checkpointFileURL?.deletingLastPathComponent() else {
+            return await executeBody()
+        }
+        do {
+            return try await VaultMetadataStore.withOperationLock(in: lockDir) {
+                await executeBody()
+            }
+        } catch {
+            return .verificationFailed(error.localizedDescription)
+        }
     }
 
     private static let legacyGeminiProviderID = "gemini"

@@ -187,12 +187,13 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
     public func providerOptions(
         managedAccounts: [AgentProviderOption],
         includeLegacyGemini: Bool = false,
-        legacyGeminiVaultBacked: Bool = false
+        legacyGeminiVaultBacked: Bool = false,
+        vaultBadges: [String: String] = [:]
     ) -> [AgentProviderOption] {
         var seen = Set<String>()
         let custom = providers.map { profile in
             let badge: String? = switch profile.storageMode {
-            case "vault_data_protection": "Vault · Touch ID"
+            case "vault_data_protection": vaultBadges[profile.id] ?? "Vault · Touch ID"
             case "direct_loopback": "Local"
             default: "Legacy"
             }
@@ -206,7 +207,9 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
                     id: Self.legacyGeminiProviderID,
                     name: Self.legacyGeminiProvider.name,
                     kind: .customAPI,
-                    storageBadge: legacyGeminiVaultBacked ? "Vault · Touch ID" : "Legacy"
+                    storageBadge: legacyGeminiVaultBacked
+                        ? (vaultBadges[Self.legacyGeminiProviderID] ?? "Vault · Touch ID")
+                        : "Legacy"
                 ),
             ]
         } else {
