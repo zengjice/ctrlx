@@ -7,6 +7,14 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.60 — Workflow capture and browser reliability
+
+- Fix a crash when capturing multiple Workflow terminal panes in Release builds,
+  and preserve pane IDs in batched tmux lookups.
+- Prevent browser opens from timing out while resolving unrelated Agent sessions
+  and make Antigravity daemon discovery more reliable.
+- Show the shared start directory once in the Workflow directory warning.
+
 ## 3.1.59 — Interface updates and faster Agent controls
 
 - Refresh the Mac and iOS interfaces and improve transitions, navigation, and
