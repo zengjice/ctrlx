@@ -24,6 +24,7 @@ struct AgentWorkflowAgentListView: View {
     let openAgent: (AgentWorkflowInstance) -> Void
     let createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?
     var openAllWorkflows: (() -> Void)?
+    @Environment(\.isWorkflowWorkspaceVisible) private var isWorkflowWorkspaceVisible
     @Environment(\.scenePhase) private var scenePhase
     @State private var definitions: [AgentWorkflowDefinitionSummary]?
     @State private var catalogHostID: UUID?
@@ -465,7 +466,7 @@ struct AgentWorkflowAgentListView: View {
         .onChange(of: matchingAutoOpenToken?.id) { _, newTokenID in
             guard let newTokenID else { return }
             userInteractedSinceOpen = false
-            guard scenePhase == .active, endpoint.isConnected else { return }
+            guard scenePhase == .active, isWorkflowWorkspaceVisible, endpoint.isConnected else { return }
             Task { await refreshCurrentRun(autoOpenTokenID: newTokenID, force: true) }
         }
         .sheet(isPresented: $showingNewWorkflowPicker, onDismiss: {
@@ -616,8 +617,8 @@ struct AgentWorkflowAgentListView: View {
             navigation.unregisterInternalSheet(backgroundSheetID)
             navigation.unregisterInternalSheet(continueSheetID)
         }
-        .task(id: "\(scenePhase):\(endpoint.isConnected)") {
-            guard scenePhase == .active, endpoint.isConnected else { return }
+        .task(id: "\(scenePhase):\(isWorkflowWorkspaceVisible):\(endpoint.isConnected)") {
+            guard scenePhase == .active, isWorkflowWorkspaceVisible, endpoint.isConnected else { return }
             var initialAutoOpenTokenID = matchingAutoOpenToken?.id
             while !Task.isCancelled {
                 await refresh(autoOpenTokenID: initialAutoOpenTokenID)
@@ -659,6 +660,7 @@ struct AgentWorkflowAgentListView: View {
                 let canAutoOpen = !userInteractedSinceOpen
                     && !changing
                     && !hasActiveModal
+                    && isWorkflowWorkspaceVisible
                     && navigation.isPresented
                     && navigation.path.last == .agent(route: endpoint.id, pane: pane)
                 let consumed = navigation.consumePendingAutoOpenActiveRun(

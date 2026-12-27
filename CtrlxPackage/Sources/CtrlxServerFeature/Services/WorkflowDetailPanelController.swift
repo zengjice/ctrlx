@@ -15,6 +15,9 @@ final class WorkflowDetailPanelState {
     var isVisible = false
     /// True while the floating panel itself or any sheet attached to it is key.
     var isPanelOrSheetKey = false
+    /// Live `ScenePhase` forwarded from the hosting main window's SwiftUI scene.
+    /// AppKit-hosted `NSHostingView` panels otherwise remain at `.background`.
+    var scenePhase: ScenePhase = .background
 }
 
 /// Manages the non-modal floating `NSPanel` that presents Workflow Quick Start,
@@ -267,6 +270,14 @@ final class WorkflowDetailPanelController: NSObject, NSWindowDelegate {
             captureMainWindowResponderIfValid(from: parentWindow)
         }
         state.isPanelOrSheetKey = isPanelKey
+    }
+
+    /// Forwards the hosting SwiftUI scene's live `ScenePhase` into the floating
+    /// panel so hosted views (`AgentWorkflowRunView`, `AgentWorkflowTaskInput`,
+    /// `AgentWorkflowAgentListView`) run and pause with the main window.
+    func updateScenePhase(_ phase: ScenePhase) {
+        guard state.scenePhase != phase else { return }
+        state.scenePhase = phase
     }
 
     // MARK: - Parent Sheet & Miniaturize Lifecycle (Internal for Tests)
@@ -634,9 +645,10 @@ final class WorkflowDetailPanel: NSPanel {
     }
 }
 
-/// Reactive environment wrapper so toggling `state.isVisible` updates hosted
-/// SwiftUI views (`AgentWorkflowRunView` / `AgentWorkflowStartView`) without
-/// rebuilding the panel's view hierarchy or losing in-progress drafts.
+/// Reactive environment wrapper so toggling `state.isVisible` or
+/// `state.scenePhase` updates hosted SwiftUI views (`AgentWorkflowRunView` /
+/// `AgentWorkflowStartView`) without rebuilding the panel's view hierarchy or
+/// losing in-progress drafts.
 @MainActor
 private struct WorkflowDetailPanelHostView: View {
     let state: WorkflowDetailPanelState
@@ -645,34 +657,48 @@ private struct WorkflowDetailPanelHostView: View {
     var body: some View {
         content
             .environment(\.isWorkflowWorkspaceVisible, state.isVisible)
+            .environment(\.scenePhase, state.scenePhase)
     }
 }
 
-/// Captures the hosting `NSWindow` for `WorkflowDetailPanelController`.
-struct WorkflowDetailWindowAnchor: NSViewRepresentable {
+/// Captures the hosting `NSWindow` and forwards its SwiftUI `ScenePhase` into
+/// `WorkflowDetailPanelController`.
+struct WorkflowDetailWindowAnchor: View {
     let controller: WorkflowDetailPanelController
+    @Environment(\.scenePhase) private var scenePhase
 
-    func makeNSView(context _: Context) -> Anchor {
-        let view = Anchor()
-        view.controller = controller
-        return view
+    var body: some View {
+        AnchorRepresentable(controller: controller)
+            .onChange(of: scenePhase, initial: true) { _, newPhase in
+                controller.updateScenePhase(newPhase)
+            }
     }
 
-    func updateNSView(_ view: Anchor, context _: Context) {
-        view.controller = controller
-        controller.attach(to: view.window)
-    }
+    private struct AnchorRepresentable: NSViewRepresentable {
+        let controller: WorkflowDetailPanelController
 
-    final class Anchor: NSView {
-        weak var controller: WorkflowDetailPanelController?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            controller?.attach(to: window)
+        func makeNSView(context _: Context) -> Anchor {
+            let view = Anchor()
+            view.controller = controller
+            return view
         }
 
-        override func hitTest(_: NSPoint) -> NSView? {
-            nil
+        func updateNSView(_ view: Anchor, context _: Context) {
+            view.controller = controller
+            controller.attach(to: view.window)
+        }
+
+        final class Anchor: NSView {
+            weak var controller: WorkflowDetailPanelController?
+
+            override func viewDidMoveToWindow() {
+                super.viewDidMoveToWindow()
+                controller?.attach(to: window)
+            }
+
+            override func hitTest(_: NSPoint) -> NSView? {
+                nil
+            }
         }
     }
 }

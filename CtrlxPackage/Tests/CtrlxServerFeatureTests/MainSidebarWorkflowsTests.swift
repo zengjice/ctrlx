@@ -1,6 +1,5 @@
 import AppKit
 import Clocks
-import CtrlxCommon
 import CtrlxEncryption
 import CtrlxNetworking
 import Dependencies
@@ -8,6 +7,7 @@ import Foundation
 import Observation
 import SwiftUI
 import Testing
+@testable import CtrlxCommon
 @testable import CtrlxServerFeature
 
 @MainActor
@@ -3480,5 +3480,618 @@ struct MainSidebarWorkflowsTests {
                 && nav.path == [.host("local")]
                 && nav.activeStartDraft == nil
         }
+    }
+
+    @MainActor @Observable
+    final class HostScenePhaseBox {
+        var phase: ScenePhase = .active
+    }
+
+    @MainActor
+    private struct HostScenePhaseWindowView: View {
+        let controller: WorkflowDetailPanelController
+        let phaseBox: HostScenePhaseBox
+
+        var body: some View {
+            Color.clear
+                .frame(width: 200, height: 200)
+                .background(
+                    WorkflowDetailWindowAnchor(controller: controller)
+                        .frame(width: 0, height: 0)
+                )
+                .environment(\.scenePhase, phaseBox.phase)
+        }
+    }
+
+    @Test("Floating workflow panel forwards host scenePhase so RunView loads, polls, acknowledges completion, pauses in background, and reloads after reopen")
+    func floatingPanelForwardsHostScenePhaseForRunLoadingAndReopen() async throws {
+        _ = NSApplication.shared
+        NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+
+        func containsText(_ needle: String, in root: Any) -> Bool {
+            var visited: Set<ObjectIdentifier> = []
+            func search(_ node: Any) -> Bool {
+                guard let object = node as? NSObject else { return false }
+                guard visited.insert(ObjectIdentifier(object)).inserted else { return false }
+                for attr in ["accessibilityLabel", "accessibilityValue", "accessibilityTitle"] {
+                    let sel = NSSelectorFromString(attr)
+                    if
+                        object.responds(to: sel),
+                        let value = object.perform(sel)?.takeUnretainedValue() as? String,
+                        value.contains(needle) {
+                        return true
+                    }
+                }
+                let childrenSel = NSSelectorFromString("accessibilityChildren")
+                if
+                    object.responds(to: childrenSel),
+                    let children = object.perform(childrenSel)?.takeUnretainedValue() as? [Any] {
+                    for child in children where search(child) {
+                        return true
+                    }
+                }
+                if let view = object as? NSView {
+                    for subview in view.subviews where search(subview) {
+                        return true
+                    }
+                }
+                if let window = object as? NSWindow, let content = window.contentView {
+                    return search(content)
+                }
+                return false
+            }
+            return search(root)
+        }
+
+        func waitFor(_ description: String, timeout: Duration = .seconds(2), _ condition: () -> Bool) async throws -> Bool {
+            let deadline = ContinuousClock.now.advanced(by: timeout)
+            while !condition() {
+                if ContinuousClock.now >= deadline {
+                    return false
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            return true
+        }
+
+        let hostID = UUID()
+        let runID1 = UUID()
+        let runID2 = UUID()
+        let devRole = UUID()
+        let entryNode = AgentWorkflowNode(name: "Implement", agentInstanceID: devRole)
+        let agent = AgentWorkflowInstance(
+            hostID: hostID,
+            pluginID: "codex",
+            processID: 401,
+            processRuntimeID: "rt-401",
+            workspacePane: .init(serverID: "s1", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%401",
+            conversationID: UUID().uuidString,
+            displayName: "room-a · codex",
+            workingDirectory: "/Users/dev/ctrlx",
+            capabilities: .init(maximumInputBytes: 256 * 1_024),
+            readiness: .ready
+        )
+        var definition = AgentWorkflowDefinition(
+            name: "Floating Panel Run",
+            hostID: hostID,
+            nodes: [entryNode],
+            edges: [],
+            entryNodeID: entryNode.id,
+            initialInput: .init(text: "Verify floating panel scenePhase")
+        )
+        definition.participants = [.init(agentInstanceID: devRole, name: "Developer")]
+        definition.usesRoles = true
+        definition.bind(agent.target, to: devRole)
+
+        var run1 = AgentWorkflowRun(
+            id: runID1,
+            definition: definition,
+            instances: [agent],
+            createdAt: Date(timeIntervalSince1970: 1_000),
+            authorizationExpiresAt: Date(timeIntervalSince1970: 4_600)
+        )
+        run1.status = .completed
+        let notif1 = AgentWorkflowNotification(run: run1, hostID: hostID, kind: .completed)
+
+        var run2 = AgentWorkflowRun(
+            id: runID2,
+            definition: definition,
+            instances: [agent],
+            createdAt: Date(timeIntervalSince1970: 2_000),
+            authorizationExpiresAt: Date(timeIntervalSince1970: 5_600)
+        )
+        run2.status = .running
+
+        @MainActor
+        final class FixtureBox {
+            var runReads: [UUID: Int] = [:]
+            var invocationReads: [UUID: Int] = [:]
+            var runDefinitionReads: [UUID: Int] = [:]
+            var ackAttempts: [UUID: Int] = [:]
+            var failAckForEvents: Set<UUID> = []
+            var acknowledgedEvents: [UUID] = []
+            var runs: [UUID: AgentWorkflowRun]
+            var notifications: [UUID: AgentWorkflowNotification]
+
+            init(runs: [UUID: AgentWorkflowRun], notifications: [UUID: AgentWorkflowNotification]) {
+                self.runs = runs
+                self.notifications = notifications
+            }
+        }
+        let box = FixtureBox(runs: [runID1: run1, runID2: run2], notifications: [runID1: notif1])
+
+        let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+            var response = AgentWorkflowResponse(hostID: hostID)
+            response.supportsNotificationRead = true
+            switch request.operation {
+            case let .run(id):
+                box.runReads[id, default: 0] += 1
+                if let run = box.runs[id] {
+                    var state = AgentWorkflowRunState(run, currentInstances: [agent])
+                    state.notification = box.notifications[id]
+                    response.run = state
+                }
+            case let .invocations(id, _):
+                box.invocationReads[id, default: 0] += 1
+                response.invocations = .init(items: [], nextOffset: nil)
+            case let .runDefinition(id):
+                box.runDefinitionReads[id, default: 0] += 1
+                response.definition = box.runs[id]?.definition
+            case let .acknowledgeNotification(ackedRunID, eventID):
+                box.ackAttempts[eventID, default: 0] += 1
+                if box.failAckForEvents.contains(eventID) {
+                    throw AgentWorkflowError("Transient ack failure")
+                }
+                if box.notifications[ackedRunID]?.target.eventID == eventID {
+                    box.notifications[ackedRunID]?.viewedAt = Date(timeIntervalSince1970: 1_100)
+                    box.acknowledgedEvents.append(eventID)
+                }
+                if let run = box.runs[ackedRunID] {
+                    var state = AgentWorkflowRunState(run, currentInstances: [agent])
+                    state.notification = box.notifications[ackedRunID]
+                    response.run = state
+                }
+            default:
+                break
+            }
+            return response
+        }
+
+        let phaseBox = HostScenePhaseBox()
+        let controller = WorkflowDetailPanelController()
+        let mainWindow = NSWindow(
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 1_040, height: 740),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        mainWindow.isReleasedWhenClosed = false
+        mainWindow.contentView = NSHostingView(rootView: HostScenePhaseWindowView(controller: controller, phaseBox: phaseBox))
+        mainWindow.orderBack(nil)
+        defer {
+            controller.disposePanel(restoreFocus: false)
+            mainWindow.close()
+        }
+
+        let attached = try await waitFor("WorkflowDetailWindowAnchor attached to mainWindow") {
+            controller.attachedParentWindow === mainWindow
+        }
+        try #require(attached, "WorkflowDetailWindowAnchor did not attach to mainWindow")
+
+        let clock = TestClock()
+        let nav = AgentWorkflowNavigation()
+        let runDest1 = AgentWorkflowNavigation.Destination.run(route: "local", hostID: hostID, id: runID1)
+        let runDest2 = AgentWorkflowNavigation.Destination.run(route: "local", hostID: hostID, id: runID2)
+
+        // Mirrors production MainView.syncWorkflowDetailPanel: NO hardcoded `.environment(\.scenePhase, .active)`!
+        func makeProductionLikeContent() -> AnyView {
+            AnyView(
+                AgentWorkflowDetailPaneView(
+                    endpoints: { [endpoint] },
+                    openAgent: { _, _ in },
+                    navigation: nav
+                )
+                .dependency(\.continuousClock, clock)
+            )
+        }
+
+        nav.applyNavigationImmediately(to: [.host("local"), runDest1])
+        controller.sync(
+            detail: runDest1,
+            hostRoute: "local",
+            requestToken: nav.detailPresentationRequestToken,
+            navigation: nav,
+            makeContent: makeProductionLikeContent
+        )
+        let panel1 = try #require(controller.window)
+
+        // Initial task always loads (does not gate on scenePhase), matching the reported symptom.
+        let initialTaskLoaded = try await waitFor("Initial task loaded inside floating panel") {
+            box.runDefinitionReads[runID1, default: 0] >= 1
+        }
+        try #require(initialTaskLoaded, "Expected AgentWorkflowRunTaskView to load initial task")
+
+        // The run itself must also load automatically (not stay stuck on "Loading workflow…") and acknowledge completion.
+        let run1Loaded = try await waitFor("RunView automatically loaded inside floating panel without hardcoded scenePhase") {
+            box.runReads[runID1, default: 0] >= 1
+                && box.invocationReads[runID1, default: 0] >= 1
+                && box.acknowledgedEvents == [notif1.target.eventID]
+                && !containsText("Loading workflow…", in: panel1)
+        }
+        try #require(run1Loaded, "RunView stayed stuck on Loading workflow… (runReads=\(box.runReads[runID1, default: 0]), runDefinitionReads=\(box.runDefinitionReads[runID1, default: 0]))")
+
+        // Periodic 3-second polling runs while host scenePhase is .active.
+        let readsBeforePoll = box.runReads[runID1, default: 0]
+        await clock.advance(by: .seconds(4))
+        let polledActive = try await waitFor("RunView polled on TestClock while host scenePhase is .active") {
+            box.runReads[runID1, default: 0] > readsBeforePoll
+        }
+        try #require(polledActive, "RunView did not poll while active")
+
+        // Deliver a second unread notification while STILL active and fail its initial ack so
+        // RunView holds `viewedAt == nil` in state and enters its 3-second retry sleep on `clock`.
+        let notifAfterBackground = AgentWorkflowNotification(run: run1, hostID: hostID, kind: .completed)
+        box.notifications[runID1] = notifAfterBackground
+        box.failAckForEvents.insert(notifAfterBackground.target.eventID)
+        await clock.advance(by: .seconds(4))
+        let initialAckAttempted = try await waitFor("RunView loaded second unread notification and attempted initial ack while active") {
+            box.ackAttempts[notifAfterBackground.target.eventID, default: 0] >= 1
+                && !box.acknowledgedEvents.contains(notifAfterBackground.target.eventID)
+        }
+        try #require(initialAckAttempted, "Expected initial failed ack attempt before moving to background")
+
+        // Host scenePhase -> .background pauses polling AND cancels pending notification ack retries without disposing panel.
+        phaseBox.phase = .background
+        let enteredBackground = try await waitFor("Controller observed host scenePhase == .background") {
+            controller.state.scenePhase == .background
+        }
+        try #require(enteredBackground, "Controller did not observe .background scenePhase")
+        box.failAckForEvents.remove(notifAfterBackground.target.eventID)
+        let readsWhileBackground = box.runReads[runID1, default: 0]
+        let ackAttemptsWhileBackground = box.ackAttempts[notifAfterBackground.target.eventID, default: 0]
+        await clock.advance(by: .seconds(4))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(box.runReads[runID1, default: 0] == readsWhileBackground)
+        #expect(box.ackAttempts[notifAfterBackground.target.eventID, default: 0] == ackAttemptsWhileBackground)
+        #expect(!box.acknowledgedEvents.contains(notifAfterBackground.target.eventID))
+        #expect(controller.window === panel1)
+
+        // Host scenePhase -> .active resumes polling & retries/acknowledges the unread notification on the same panel.
+        phaseBox.phase = .active
+        let resumedActive = try await waitFor("RunView resumed polling and acknowledged notification when host scenePhase returned to .active") {
+            controller.state.scenePhase == .active
+                && box.runReads[runID1, default: 0] > readsWhileBackground
+                && box.acknowledgedEvents.contains(notifAfterBackground.target.eventID)
+                && controller.window === panel1
+        }
+        try #require(resumedActive, "RunView did not resume after host scenePhase returned to .active")
+
+        // Parent sheet suspension (isVisible = false) still pauses polling even while host scenePhase == .active.
+        controller.handleParentWillBeginSheet()
+        let suspendedForSheet = try await waitFor("Controller hid floating panel for parent sheet") {
+            !controller.state.isVisible
+        }
+        try #require(suspendedForSheet, "Controller did not mark panel hidden for parent sheet")
+        let readsWhileSheetSuspended = box.runReads[runID1, default: 0]
+        await clock.advance(by: .seconds(4))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(box.runReads[runID1, default: 0] == readsWhileSheetSuspended)
+        controller.handleParentDidEndSheet()
+        let resumedAfterSheet = try await waitFor("RunView resumed polling after parent sheet ended") {
+            box.runReads[runID1, default: 0] > readsWhileSheetSuspended
+        }
+        try #require(resumedAfterSheet, "RunView did not resume after parent sheet ended")
+
+        // Closing and reopening a second run while host scenePhase remains .active must still load automatically.
+        controller.requestClose()
+        #expect(controller.window == nil)
+        nav.applyNavigationImmediately(to: [.host("local"), runDest2])
+        controller.sync(
+            detail: runDest2,
+            hostRoute: "local",
+            requestToken: nav.detailPresentationRequestToken,
+            navigation: nav,
+            makeContent: makeProductionLikeContent
+        )
+        let panel2 = try #require(controller.window)
+        let run2Loaded = try await waitFor("Second reopened RunView automatically loaded while host scenePhase remained .active") {
+            box.runReads[runID2, default: 0] >= 1
+                && box.invocationReads[runID2, default: 0] >= 1
+                && !containsText("Loading workflow…", in: panel2)
+        }
+        try #require(run2Loaded, "Reopened RunView stayed stuck on Loading workflow…")
+    }
+
+    @MainActor @Observable
+    final class PanelVoiceDraftBox {
+        var text = "Initial"
+    }
+
+    @MainActor
+    private struct PanelVoiceHarnessView: View {
+        @Bindable var box: PanelVoiceDraftBox
+        let voice: VoiceInputController
+
+        var body: some View {
+            AgentWorkflowTaskInput(
+                title: "Task for this run",
+                text: $box.text,
+                ids: [],
+                attachments: [:],
+                add: { },
+                photos: { },
+                canAddPhotos: false,
+                receive: { _ in },
+                remove: { _ in },
+                progress: nil,
+                error: nil,
+                voice: voice
+            )
+            .padding()
+        }
+    }
+
+    final private class PanelMockVoiceRecorder: VoiceInputRecognitionSession {
+        var result: CheckedContinuation<VoiceRecognitionResult, Never>?
+        var cancelled = false
+
+        func start(
+            localeIdentifier _: String,
+            canStart: @escaping @MainActor @Sendable () -> Bool,
+            onFailure _: @escaping @MainActor @Sendable (String) -> Void,
+            onUpdate: @escaping @MainActor @Sendable (String) -> Void
+        ) async throws {
+            guard canStart() else { throw VoiceInputStartError.targetChanged }
+            onUpdate("panel draft")
+        }
+
+        func finish(onStage _: (VoiceInputStage) -> Void) async throws -> VoiceRecognitionResult {
+            await withCheckedContinuation { result = $0 }
+        }
+
+        func cancel() async {
+            cancelled = true
+        }
+    }
+
+    @Test("Hiding floating workflow panel behind a parent sheet cancels Quick Start voice recording, releases microphone ownership, and pauses AgentList polling")
+    func floatingPanelParentSheetCancelsVoiceAndPausesAgentListPolling() async throws {
+        _ = NSApplication.shared
+        NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+
+        func findAX(_ identifier: String, in root: Any) -> NSObject? {
+            var visited: Set<ObjectIdentifier> = []
+            func search(_ node: Any) -> NSObject? {
+                guard let object = node as? NSObject else { return nil }
+                guard visited.insert(ObjectIdentifier(object)).inserted else { return nil }
+                let idSel = NSSelectorFromString("accessibilityIdentifier")
+                if
+                    object.responds(to: idSel),
+                    let value = object.perform(idSel)?.takeUnretainedValue() as? String,
+                    value == identifier {
+                    return object
+                }
+                let childrenSel = NSSelectorFromString("accessibilityChildren")
+                if
+                    object.responds(to: childrenSel),
+                    let children = object.perform(childrenSel)?.takeUnretainedValue() as? [Any] {
+                    for child in children {
+                        if let match = search(child) {
+                            return match
+                        }
+                    }
+                }
+                if let view = object as? NSView {
+                    for subview in view.subviews {
+                        if let match = search(subview) {
+                            return match
+                        }
+                    }
+                }
+                if let window = object as? NSWindow, let content = window.contentView {
+                    return search(content)
+                }
+                return nil
+            }
+            return search(root)
+        }
+
+        func pressAX(_ node: NSObject) -> Bool {
+            let sel = NSSelectorFromString("accessibilityPerformPress")
+            guard node.responds(to: sel) else { return false }
+            _ = node.perform(sel)
+            return true
+        }
+
+        func isAXEnabled(_ object: NSObject?) -> Bool {
+            let selector = NSSelectorFromString("isAccessibilityEnabled")
+            guard let object, let method = object.method(for: selector) else { return false }
+            return unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(object, selector)
+        }
+
+        func waitFor(_ description: String, timeout: Duration = .seconds(2), _ condition: () -> Bool) async throws -> Bool {
+            let deadline = ContinuousClock.now.advanced(by: timeout)
+            while !condition() {
+                if ContinuousClock.now >= deadline {
+                    return false
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            return true
+        }
+
+        let phaseBox = HostScenePhaseBox()
+        let controller = WorkflowDetailPanelController()
+        let mainWindow = NSWindow(
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 1_040, height: 740),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        mainWindow.isReleasedWhenClosed = false
+        mainWindow.contentView = NSHostingView(rootView: HostScenePhaseWindowView(controller: controller, phaseBox: phaseBox))
+        mainWindow.orderBack(nil)
+        defer {
+            controller.disposePanel(restoreFocus: false)
+            mainWindow.close()
+        }
+
+        let attached = try await waitFor("WorkflowDetailWindowAnchor attached to mainWindow") {
+            controller.attachedParentWindow === mainWindow && controller.state.scenePhase == .active
+        }
+        try #require(attached, "WorkflowDetailWindowAnchor did not attach with .active scenePhase")
+
+        let hostID = UUID()
+        let pane = WorkspacePaneIdentity(serverID: "s1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let nav = AgentWorkflowNavigation()
+
+        // Part A: Real WorkflowDetailPanelController hiding for parent sheet cancels Quick Start voice recording and releases mic ownership.
+        if #available(macOS 26, *) {
+            let first = PanelMockVoiceRecorder()
+            let second = PanelMockVoiceRecorder()
+            var queue = [first, second]
+            let ownership = VoiceInputRecordingOwnership()
+            let draftBox = PanelVoiceDraftBox()
+
+            func canAcquireMicrophone() -> Bool {
+                guard let lease = ownership.acquire() else { return false }
+                ownership.release(lease)
+                return true
+            }
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+            } operation: {
+                let voice = VoiceInputController(
+                    ownership: ownership,
+                    makeSession: { _, _ in queue.removeFirst() },
+                    correct: { result, _, _, _, _ in .init(text: result.bestAvailableTranscript, outcome: .accepted) }
+                )
+                let configDest = AgentWorkflowNavigation.Destination.configuration(route: "local", hostID: hostID, id: UUID())
+                nav.applyNavigationImmediately(to: [.host("local"), configDest])
+                controller.sync(
+                    detail: configDest,
+                    hostRoute: "local",
+                    requestToken: nav.detailPresentationRequestToken,
+                    navigation: nav
+                ) {
+                    AnyView(PanelVoiceHarnessView(box: draftBox, voice: voice))
+                }
+                let panel = try #require(controller.window)
+                let buttonReady = try await waitFor("Voice button mounted in floating panel") {
+                    findAX("workflow-task-voice-input", in: panel) != nil
+                }
+                try #require(buttonReady)
+                let button = try #require(findAX("workflow-task-voice-input", in: panel))
+                #expect(pressAX(button))
+                let recordingStarted = try await waitFor("Voice recording active in floating panel") {
+                    voice.phase == .recording && !canAcquireMicrophone()
+                }
+                try #require(recordingStarted, "Voice recording did not start in floating panel")
+
+                controller.handleParentWillBeginSheet()
+                let cancelledOnSheet = try await waitFor("Parent sheet hides floating panel, cancels recording, and releases microphone") {
+                    !controller.state.isVisible
+                        && controller.state.scenePhase == .active
+                        && voice.phase == .idle
+                        && first.cancelled
+                        && canAcquireMicrophone()
+                }
+                try #require(cancelledOnSheet, "Hiding floating panel behind parent sheet did not cancel recording and release microphone")
+                #expect(draftBox.text == "Initial")
+
+                // Ending parent sheet restores normal dictation in the same floating panel.
+                controller.handleParentDidEndSheet()
+                let restoredVisible = try await waitFor("Floating panel visible and voice button re-enabled after parent sheet ended") {
+                    controller.state.isVisible && isAXEnabled(findAX("workflow-task-voice-input", in: panel))
+                }
+                try #require(restoredVisible)
+                let restoredButton = try #require(findAX("workflow-task-voice-input", in: panel))
+                #expect(pressAX(restoredButton))
+                let secondStarted = try await waitFor("Second recording started after sheet ended") {
+                    voice.phase == .recording
+                }
+                try #require(secondStarted)
+                #expect(pressAX(restoredButton))
+                let secondFinalizing = try await waitFor("Second recording finalizing") {
+                    second.result != nil
+                }
+                try #require(secondFinalizing)
+                second.result?.resume(returning: .init(primaryTranscript: "after sheet"))
+                second.result = nil
+                let secondDelivered = try await waitFor("Second recording delivered transcript") {
+                    draftBox.text == "Initial after sheet" && voice.phase == .idle && canAcquireMicrophone()
+                }
+                try #require(secondDelivered)
+            }
+            controller.disposePanel(restoreFocus: false)
+        }
+
+        // Part B: Sibling AgentWorkflowAgentListView inside floating panel pauses 5-second polling when hidden behind parent sheet.
+        @MainActor
+        final class OverviewCounter {
+            var reads = 0
+        }
+        let overviewCounter = OverviewCounter()
+        let clock = TestClock()
+        let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+            var response = AgentWorkflowResponse(hostID: hostID)
+            switch request.operation {
+            case .definitions:
+                overviewCounter.reads += 1
+                response.definitions = .init(items: [], nextOffset: nil)
+            case .runs:
+                response.runs = .init(items: [], nextOffset: nil)
+            default:
+                break
+            }
+            return response
+        }
+        let agentDest = AgentWorkflowNavigation.Destination.agent(route: "local", pane: pane)
+        nav.applyNavigationImmediately(to: [.host("local"), agentDest])
+        controller.sync(
+            detail: agentDest,
+            hostRoute: "local",
+            requestToken: nav.detailPresentationRequestToken,
+            navigation: nav
+        ) {
+            AnyView(
+                AgentWorkflowDetailPaneView(
+                    endpoints: { [endpoint] },
+                    openAgent: { _, _ in },
+                    navigation: nav
+                )
+                .dependency(\.continuousClock, clock)
+            )
+        }
+        let initialOverviewLoaded = try await waitFor("AgentWorkflowAgentListView loaded inside floating panel") {
+            overviewCounter.reads >= 1
+        }
+        try #require(initialOverviewLoaded, "AgentWorkflowAgentListView did not load inside floating panel")
+
+        let readsBeforeActivePoll = overviewCounter.reads
+        await clock.advance(by: .seconds(6))
+        let polledWhileVisible = try await waitFor("AgentWorkflowAgentListView polled while visible") {
+            overviewCounter.reads > readsBeforeActivePoll
+        }
+        try #require(polledWhileVisible, "AgentWorkflowAgentListView did not poll while visible")
+
+        controller.handleParentWillBeginSheet()
+        let hiddenForSheet = try await waitFor("Floating panel hidden for parent sheet") {
+            !controller.state.isVisible && controller.state.scenePhase == .active
+        }
+        try #require(hiddenForSheet)
+        let readsWhileHidden = overviewCounter.reads
+        await clock.advance(by: .seconds(6))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(overviewCounter.reads == readsWhileHidden)
+
+        controller.handleParentDidEndSheet()
+        let resumedPolling = try await waitFor("AgentWorkflowAgentListView resumed after parent sheet ended") {
+            controller.state.isVisible && overviewCounter.reads > readsWhileHidden
+        }
+        try #require(resumedPolling, "AgentWorkflowAgentListView did not resume after parent sheet ended")
     }
 }

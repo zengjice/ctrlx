@@ -22,6 +22,7 @@ struct AgentWorkflowTaskInput: View {
     var focusRequestToken = 0
     var onFocusConsumed: (Int) -> Void = { _ in }
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isWorkflowWorkspaceVisible) private var isWorkflowWorkspaceVisible
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.agentChatVoiceCorrection) private var voiceCorrection
     @Dependency(ClipboardClient.self) private var clipboard
@@ -152,6 +153,11 @@ struct AgentWorkflowTaskInput: View {
                 cancelVoice()
             }
         }
+        .onChange(of: isVoiceInputVisible) {
+            if !isVoiceInputVisible {
+                cancelVoice()
+            }
+        }
         .onChange(of: scenePhase) {
             if scenePhase != .active {
                 cancelVoice()
@@ -161,18 +167,22 @@ struct AgentWorkflowTaskInput: View {
         .modifier(VoiceInputErrorAlert(voice: voice))
     }
 
+    private var isVoiceInputVisible: Bool {
+        isVisible && isWorkflowWorkspaceVisible
+    }
+
     private var voiceButton: some View {
         Button {
             let starting = voice.phase == .idle
             if starting {
-                guard isEnabled, !isComposing, scenePhase == .active else { return }
+                guard isEnabled, !isComposing, isVoiceInputVisible, scenePhase == .active else { return }
                 recordingBaseText = text
             }
             voice.toggleRecording(
                 context: starting ? .init(paneMetadata: [title], inputDraft: recordingBaseText) : nil,
                 correctionSelection: starting ? voiceCorrection?.selection : nil
             ) {
-                isEnabled && !isComposing && scenePhase == .active && text == recordingBaseText
+                isEnabled && !isComposing && isVoiceInputVisible && scenePhase == .active && text == recordingBaseText
             }
         } label: {
             if voice.phase == .requestingPermission || voice.phase == .finalizing {
@@ -185,7 +195,7 @@ struct AgentWorkflowTaskInput: View {
                     .foregroundStyle(voice.isRecording ? Color.red : .accentColor)
             }
         }
-        .disabled(((!isEnabled || isComposing) && voice.phase == .idle) || voice.phase.tapAction == .none)
+        .disabled(((!isEnabled || isComposing || !isVoiceInputVisible) && voice.phase == .idle) || voice.phase.tapAction == .none)
         .accessibilityLabel(voice.isRecording ? "Finish Voice Input" : "Voice Input")
         .accessibilityValue(voice.phase.accessibilityValue)
         .accessibilityIdentifier("workflow-task-voice-input")
@@ -195,7 +205,7 @@ struct AgentWorkflowTaskInput: View {
         guard let result = voice.takeCompletedTranscript() else { return }
         let baseText = recordingBaseText
         let trimmed = VoiceInputTextComposer.terminalTranscript(result)
-        let valid = !trimmed.isEmpty && !isComposing && text == baseText && isEnabled && scenePhase == .active
+        let valid = !trimmed.isEmpty && !isComposing && text == baseText && isEnabled && isVoiceInputVisible && scenePhase == .active
         if valid {
             text = VoiceInputTextComposer.appending(trimmed, to: baseText)
         }
