@@ -189,6 +189,7 @@ struct RemoteWindowPaneLayoutView: View {
 
         @Environment(AppCoordinator.self) private var coordinator
         @Environment(\.openWindow) private var openWindow
+        @Environment(\.colorSchemeContrast) private var colorSchemeContrast
         @State private var isHovering = false
 
         var body: some View {
@@ -227,7 +228,9 @@ struct RemoteWindowPaneLayoutView: View {
                         )
                     }
                     .opacity(isHovering ? 1 : 0)
-                    .animation(.easeInOut(duration: 0.15), value: isHovering)
+                    .allowsHitTesting(isHovering)
+                    .accessibilityHidden(!isHovering)
+                    .ctrlxAnimation(.snappy, value: isHovering, skipWhenReduced: true)
                 }
             }
             .modifier(VisiblePaneAttentionModifier(paneId: paneState.paneId, connection: connection))
@@ -239,7 +242,15 @@ struct RemoteWindowPaneLayoutView: View {
             .overlay {
                 if !isSingle {
                     Rectangle()
-                        .strokeBorder(Color.white.opacity(0.3), lineWidth: 1)
+                        .strokeBorder(
+                            CtrlxColors.paneSplitBorder(
+                                terminalIsDark: settings.theme.isDarkCanvas,
+                                isActive: isActiveInTmux,
+                                highContrast: colorSchemeContrast == .increased
+                            ),
+                            lineWidth: isActiveInTmux ? 1.5 : 1
+                        )
+                        .allowsHitTesting(false)
                 }
             }
             .overlay {

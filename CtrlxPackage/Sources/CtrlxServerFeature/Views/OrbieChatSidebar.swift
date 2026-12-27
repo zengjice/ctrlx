@@ -26,6 +26,7 @@ struct OrbieChatSidebar: View {
     var selectHost: ((String) -> Void)? = nil
     var create: (() -> Void)? = nil
     var manage: (() -> Void)? = nil
+    var topTitlebarClearance: CGFloat = 0
     @State private var query = ""
 
     var body: some View {
@@ -59,10 +60,10 @@ struct OrbieChatSidebar: View {
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 6)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(isSelected ? OrbieChatStyle.accent.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                                    .background(isSelected ? OrbieChatStyle.accent.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: CtrlxCornerRadius.xs, style: .continuous))
                                     .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.ctrlxPressable(pressedScale: 0.98, showsHoverHighlight: true, cornerRadius: CtrlxCornerRadius.xs))
                                 .accessibilityAddTraits(isSelected ? .isSelected : [])
                                 .accessibilityIdentifier("orbie-host-\(host.id)")
                             }
@@ -111,10 +112,10 @@ struct OrbieChatSidebar: View {
                                 }
                                 Spacer(minLength: 0)
                             }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                                .background(item.id == selection ? OrbieChatStyle.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 12))
+                                .background(item.id == selection ? OrbieChatStyle.accent.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: CtrlxCornerRadius.sm, style: .continuous))
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.ctrlxPressable(pressedScale: 0.98, showsHoverHighlight: true, cornerRadius: CtrlxCornerRadius.sm))
                         .accessibilityAddTraits(item.id == selection ? .isSelected : [])
                         .accessibilityIdentifier("orbie-sidebar-\(item.id)")
                     }
@@ -129,8 +130,13 @@ struct OrbieChatSidebar: View {
                     Button("Manage Orbiters…", action: manage).buttonStyle(.plain).padding(.vertical, 6)
                 }
             }
-        }.padding(12).frame(width: 224).background(.quaternary.opacity(0.25))
-            .accessibilityIdentifier("orbie-sidebar")
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 12)
+        .padding(.top, 12 + topTitlebarClearance)
+        .frame(width: 224)
+        .ctrlxSurface(.chromeBar)
+        .accessibilityIdentifier("orbie-sidebar")
     }
 }
 

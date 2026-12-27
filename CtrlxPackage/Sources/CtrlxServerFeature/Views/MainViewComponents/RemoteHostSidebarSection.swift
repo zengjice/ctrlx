@@ -99,6 +99,11 @@ struct RemoteHostSidebarSection: View {
                         selection: { .remote(hostID: host.id, sessionName: $0.sessionName) },
                         roomID: { $0.resourceRoom?.id ?? $0.windows.first?.panes.first?.workspaceIdentity?.sessionID },
                         onMove: moveSession, rowBackground: sessionBackground,
+                        isSelected: {
+                            selectedRemoteRoom?.sessionName == $0.sessionName
+                                && selectedRemoteRoom?.hostId == host.id
+                        },
+                        usesNativeHighlight: settings.highlightSelectedSidebarSession,
                         onDetach: connection?.isHostConnected == true ? { session, point in onDetachSession(session.sessionName, point) } : nil,
                         canReorder: { !$0.isOrbie }
                     ) { session in

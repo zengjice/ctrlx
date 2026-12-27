@@ -22,6 +22,7 @@ private actor WebSocketMessageDecoder {
 public enum ViewerRelayClientError: Error, LocalizedError {
     case notConnected
     case timeout
+    case transportFailed(String)
     case commandFailed(String)
 
     public var errorDescription: String? {
@@ -30,6 +31,8 @@ public enum ViewerRelayClientError: Error, LocalizedError {
             return "Not connected to relay server"
         case .timeout:
             return "Request timed out"
+        case let .transportFailed(message):
+            return "Relay transport failed: \(message)"
         case let .commandFailed(message):
             return "Command failed: \(message)"
         }
@@ -150,6 +153,7 @@ final public class ViewerRelayClient {
         guard hostSupportsAgentForkModelCustomization else { return false }
         return hostAgentForkModelCustomizationPluginIDs.contains(pluginID)
     }
+
     public private(set) var hostSupportsWorkspaceClipboard = false
     public private(set) var hostSupportsBrowserAudio = false
     public private(set) var hostSupportsBrowserSharing = false
@@ -1041,14 +1045,14 @@ final public class ViewerRelayClient {
         guard command.commandType.requiresResponse else {
             guard await sendEncrypted(.command(commandMessage), expectedHostConnectionEpoch: expectedEpoch) else {
                 return .failure(
-                    ViewerRelayClientError.commandFailed("Unable to send relay message")
+                    ViewerRelayClientError.transportFailed("Unable to send relay message")
                 )
             }
             // All fire-and-forget commands currently use CommandResponseMessage as Response
             if let response = CommandResponseMessage.success(for: commandMessage.id) as? C.Response {
                 return .success(response)
             }
-            return .failure(ViewerRelayClientError.commandFailed("Unexpected response type"))
+            return .failure(ViewerRelayClientError.transportFailed("Unexpected response type"))
         }
 
         let generation = connectionGeneration.current
@@ -1090,7 +1094,7 @@ final public class ViewerRelayClient {
                         if let typedResponse = restored as? C.Response {
                             continuation.resume(returning: .success(typedResponse))
                         } else {
-                            continuation.resume(returning: .failure(ViewerRelayClientError.commandFailed("Unexpected response type")))
+                            continuation.resume(returning: .failure(ViewerRelayClientError.transportFailed("Unexpected response type")))
                         }
                     case let .failure(error):
                         continuation.resume(returning: .failure(error))
@@ -1138,7 +1142,7 @@ final public class ViewerRelayClient {
                         self.directoryRequests.release(commandMessage.id)
                         self.timeoutTasks.removeValue(forKey: commandMessage.id)?.cancel()
                         if let handler = self.pendingCommands.removeValue(forKey: commandMessage.id) {
-                            handler(.failure(ViewerRelayClientError.commandFailed("Unable to send relay message")))
+                            handler(.failure(ViewerRelayClientError.transportFailed("Unable to send relay message")))
                         }
                         return
                     }

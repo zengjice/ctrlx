@@ -1142,6 +1142,7 @@ private struct AgentWorkflowEditorDisclosureStyle: DisclosureGroupStyle {
     let id: String
     let disabled: Bool
     var remove: (() -> Void)? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var steps: [AgentWorkflowNode] = []
     var stepID: UUID?
     var move: ((Int) -> Void)?
@@ -1149,7 +1150,11 @@ private struct AgentWorkflowEditorDisclosureStyle: DisclosureGroupStyle {
     func makeBody(configuration: Configuration) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Button { configuration.isExpanded.toggle() } label: {
+                Button {
+                    CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
+                        configuration.isExpanded.toggle()
+                    }
+                } label: {
                     HStack(spacing: 8) {
                         Symbols.chevronRight.image
                             .font(.caption).foregroundStyle(.secondary)
@@ -1159,10 +1164,13 @@ private struct AgentWorkflowEditorDisclosureStyle: DisclosureGroupStyle {
                         Spacer(minLength: 0)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .multilineTextAlignment(.leading)
-                    .contentShape(Rectangle())
+                    #if os(iOS)
+                        .frame(minHeight: 40)
+                    #endif
+                        .multilineTextAlignment(.leading)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.ctrlxPressable(pressedScale: 0.99))
                 .disabled(disabled)
                 .accessibilityValue(configuration.isExpanded ? "Expanded" : "Collapsed")
                 .accessibilityIdentifier(id)
@@ -1195,12 +1203,17 @@ private struct AgentWorkflowEditorDisclosureStyle: DisclosureGroupStyle {
                     .accessibilityIdentifier("\(id)-reorder")
                 }
                 if let remove {
-                    Button(role: .destructive, action: remove) { Label("Remove step", symbol: .trash) }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
-                        .help("Remove step")
-                        .disabled(disabled)
-                        .accessibilityIdentifier("\(id)-remove")
+                    Button(role: .destructive, action: remove) {
+                        Label("Remove step", symbol: .trash)
+                            .labelStyle(.iconOnly)
+                        #if os(iOS)
+                            .frame(minWidth: 44, minHeight: 44)
+                        #endif
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Remove step")
+                    .disabled(disabled)
+                    .accessibilityIdentifier("\(id)-remove")
                 }
             }
             if configuration.isExpanded {

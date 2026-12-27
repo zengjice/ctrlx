@@ -67,7 +67,10 @@
                     }
                 }
             }
-            .sheet(isPresented: $showingPrivacyPolicy) { PrivacyPolicyView() }
+            .sheet(isPresented: $showingPrivacyPolicy) {
+                PrivacyPolicyView()
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
+            }
             .navigationTitle("About CtrlX")
             .navigationBarTitleDisplayMode(.inline)
         }

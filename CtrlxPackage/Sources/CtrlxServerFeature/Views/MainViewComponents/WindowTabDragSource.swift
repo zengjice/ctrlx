@@ -82,8 +82,12 @@ struct WindowTabDragSource: NSViewRepresentable {
         let background = CGRect(origin: .zero, size: size)
         if !truncatesTail {
             return NSImage(size: size, flipped: false) { _ in
+                let path = NSBezierPath(roundedRect: background.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
                 NSColor.windowBackgroundColor.setFill()
-                NSBezierPath(roundedRect: background, xRadius: 5, yRadius: 5).fill()
+                path.fill()
+                NSColor.separatorColor.setStroke()
+                path.lineWidth = 1
+                path.stroke()
                 (label as NSString).draw(at: NSPoint(x: 8, y: 5), withAttributes: [
                     .font: font,
                     .foregroundColor: NSColor.labelColor,
@@ -101,8 +105,12 @@ struct WindowTabDragSource: NSViewRepresentable {
         let lineHeight = ceil(font.ascender - font.descender + font.leading)
         let textRect = dragPreviewTextRect(for: size, lineHeight: lineHeight)
         return NSImage(size: size, flipped: true) { _ in
+            let path = NSBezierPath(roundedRect: background.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
             NSColor.windowBackgroundColor.setFill()
-            NSBezierPath(roundedRect: background, xRadius: 5, yRadius: 5).fill()
+            path.fill()
+            NSColor.separatorColor.setStroke()
+            path.lineWidth = 1
+            path.stroke()
             (label as NSString).draw(
                 with: textRect,
                 options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
@@ -166,6 +174,7 @@ struct WindowTabDragSource: NSViewRepresentable {
             if event.type == .keyDown, event.keyCode == 53 {
                 cancelled = true
                 mouseDown = nil
+                dragSession?.animatesToStartingPositionsOnCancelOrFail = true
                 return event
             }
             if dragSession != nil {
@@ -233,7 +242,23 @@ struct WindowTabDragSource: NSViewRepresentable {
                 tabFrame: window.convertToScreen(convert(bounds, to: nil)), windowFrame: window.frame, isSession: sessionName != nil
             )
             dragSession = beginDraggingSession(with: [draggingItem], event: event, source: self)
-            dragSession?.animatesToStartingPositionsOnCancelOrFail = false
+            // Start with spring-back enabled; dynamically disable while outside
+            // the tab strip for detachable drags so detaching never flies back.
+            dragSession?.animatesToStartingPositionsOnCancelOrFail = true
+        }
+
+        func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
+            let canDetachHere = detach != nil
+                && !cancelled
+                && sidebar?.containsScreenPoint(screenPoint) != true
+                && WindowTabDragSource.shouldDetach(
+                    operation: [],
+                    cancelled: false,
+                    mouseReleased: true,
+                    point: screenPoint,
+                    tabStripFrame: tabStripFrame
+                )
+            session.animatesToStartingPositionsOnCancelOrFail = !canDetachHere
         }
 
         func beginTabDrag(_ drag: WorkbenchTabDrag?) {

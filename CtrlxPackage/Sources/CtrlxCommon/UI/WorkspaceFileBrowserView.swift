@@ -16,6 +16,7 @@
         @FocusState private var searchFocused: Bool
         @Dependency(ClipboardClient.self) private var clipboard
         @Environment(\.scenePhase) private var scenePhase
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @State private var destination: Destination?
         @State private var showsImporter = false
         @State private var showsFolderPrompt = false
@@ -26,7 +27,12 @@
         #if os(macOS)
             @Environment(\.colorScheme) private var colorScheme
         #else
+            @Environment(\.horizontalSizeClass) private var horizontalSizeClass
             @State private var markdownEdit: MarkdownEdit?
+            @State private var showsSearchBar = false
+            @State private var previewSwipeBackOffset: CGFloat = 0
+            @State private var previewSwipeBackTracker = FileBrowserPreviewSwipeTracker()
+            @GestureState private var isPreviewSwipeGestureLive = false
 
             private struct MarkdownEdit: Identifiable {
                 let id = UUID()
@@ -96,11 +102,7 @@
                         preview
                     }
                 #else
-                    if tab.selectedFile == nil {
-                        directory
-                    } else {
-                        preview
-                    }
+                    iosContentPane
                 #endif
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -136,12 +138,35 @@
                 .onChange(of: source.connectionID) { _, _ in sourceChanged() }
                 .onChange(of: scenePhase) { _, phase in
                     #if os(iOS)
+                        if phase != .active {
+                            resetPreviewSwipeBack(animated: false)
+                        }
                         if phase == .background {
                             tab.cancelUploads()
                             cancelPendingActions()
                         }
                     #endif
                 }
+            #if os(iOS)
+                .onChange(of: tab.selectedFile) { _, _ in
+                    resetPreviewSwipeBack(animated: false)
+                }
+                .onChange(of: isAnnotating) { _, annotating in
+                    if annotating {
+                        if isPreviewSwipeGestureLive {
+                            previewSwipeBackTracker.reject()
+                            previewSwipeBackOffset = 0
+                        } else {
+                            resetPreviewSwipeBack(animated: false)
+                        }
+                    }
+                }
+                .onChange(of: isPreviewSwipeGestureLive) { _, live in
+                    if !live, previewSwipeBackTracker.phase != .undecided {
+                        resetPreviewSwipeBack(animated: previewSwipeBackOffset != 0)
+                    }
+                }
+            #endif
                 .alert("New Folder", isPresented: $showsFolderPrompt) {
                     TextField("Folder name", text: $folderName)
                     #if os(iOS)
@@ -170,6 +195,9 @@
                 }
                 .onChange(of: tab.searchFocusRequest, initial: true) { _, value in
                     if value > 0 {
+                        #if os(iOS)
+                            showsSearchBar = true
+                        #endif
                         searchFocused = true
                     }
                 }
@@ -197,33 +225,155 @@
             #endif
         }
 
+        #if os(iOS)
+            private func resetPreviewSwipeBack(animated: Bool) {
+                previewSwipeBackTracker.reset()
+                guard previewSwipeBackOffset != 0 else { return }
+                if animated {
+                    CtrlxMotion.withAnimation(.momentum, reduceMotion: reduceMotion) {
+                        previewSwipeBackOffset = 0
+                    }
+                } else {
+                    previewSwipeBackOffset = 0
+                }
+            }
+
+            private var iosContentPane: some View {
+                let directoryTransition: AnyTransition = reduceMotion ? .opacity : .move(edge: .leading).combined(with: .opacity)
+                let previewTransition: AnyTransition = reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity)
+                return ZStack {
+                    if tab.selectedFile == nil {
+                        directory
+                            .transition(directoryTransition)
+                    } else {
+                        preview
+                            .offset(x: reduceMotion ? 0 : previewSwipeBackOffset)
+                            .simultaneousGesture(previewSwipeBackGesture)
+                            .transition(previewTransition)
+                    }
+                }
+                .animation(CtrlxMotion.animation(.snappy, reduceMotion: reduceMotion), value: tab.selectedFile)
+            }
+
+            private var previewSwipeBackGesture: some Gesture {
+                DragGesture(minimumDistance: 14, coordinateSpace: .local)
+                    .updating($isPreviewSwipeGestureLive) { _, state, _ in
+                        state = true
+                    }
+                    .onChanged { value in
+                        let position = tab.previewSession.position
+                        let previousPhase = previewSwipeBackTracker.phase
+                        let nextOffset = previewSwipeBackTracker.update(
+                            startX: value.startLocation.x,
+                            translation: value.translation,
+                            isAnnotating: isAnnotating,
+                            allowsLeadingEdgeSwipeBack: position.allowsLeadingEdgeSwipeBack
+                        )
+                        if previousPhase == .active, previewSwipeBackTracker.phase == .rejected {
+                            CtrlxMotion.withAnimation(.momentum, reduceMotion: reduceMotion) {
+                                previewSwipeBackOffset = 0
+                            }
+                        } else {
+                            previewSwipeBackOffset = nextOffset
+                        }
+                    }
+                    .onEnded { value in
+                        let position = tab.previewSession.position
+                        guard
+                            let settlement = previewSwipeBackTracker.end(
+                                translationX: value.translation.width,
+                                velocityX: value.velocity.width,
+                                isAnnotating: isAnnotating,
+                                allowsLeadingEdgeSwipeBack: position.allowsLeadingEdgeSwipeBack
+                            ) else {
+                            previewSwipeBackOffset = 0
+                            return
+                        }
+                        CtrlxMotion.withMomentumAnimation(
+                            gestureVelocity: settlement.shouldDismiss ? value.velocity.width : -value.velocity.width,
+                            remainingDistance: settlement.remainingOffset,
+                            reduceMotion: reduceMotion
+                        ) {
+                            previewSwipeBackOffset = 0
+                            if settlement.shouldDismiss {
+                                tab.selectedFile = nil
+                            }
+                        }
+                    }
+            }
+        #endif
+
         private var navigation: some View {
-            VStack(spacing: 8) {
-                HStack {
+            #if os(iOS)
+                let isCompactWidth = horizontalSizeClass == .compact
+            #else
+                let isCompactWidth = false
+            #endif
+            return VStack(spacing: 8) {
+                HStack(spacing: 4) {
                     Button { tab.navigate(tab.path.map { ($0 as NSString).deletingLastPathComponent }) } label: {
                         Label("Parent Directory", symbol: .arrowTurnLeftUp).labelStyle(.iconOnly)
                     }
+                    .buttonStyle(.ctrlxToolbarIcon)
                     .disabled(tab.path == nil || tab.path == "/")
                     .help("Go to Parent Directory")
-                    Button { tab.navigate(tab.homeDirectory) } label: { Label("Home", symbol: .house).labelStyle(.iconOnly) }
+                    if !isCompactWidth {
+                        Button { tab.navigate(tab.homeDirectory) } label: { Label("Home", symbol: .house).labelStyle(.iconOnly) }
+                            .buttonStyle(.ctrlxToolbarIcon)
+                    }
                     TextField("Host directory", text: $tab.pathInput)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { tab.navigate(tab.pathInput) }
                     #if os(iOS)
+                        .frame(minWidth: 90)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                    #endif
+                    #if os(iOS)
+                        Button {
+                            CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
+                                if showsSearchBar || !tab.query.isEmpty {
+                                    updateSearch(query: "", mode: tab.searchMode)
+                                    showsSearchBar = false
+                                    searchFocused = false
+                                } else {
+                                    showsSearchBar = true
+                                    searchFocused = true
+                                }
+                            }
+                        } label: {
+                            Label(
+                                showsSearchBar || !tab.query.isEmpty ? "Close Search" : "Search Files",
+                                symbol: showsSearchBar || !tab.query.isEmpty ? .xmarkCircleFill : .magnifyingglass
+                            )
+                            .labelStyle(.iconOnly)
+                        }
+                        .buttonStyle(.ctrlxToolbarIcon)
+                        .accessibilityIdentifier("file-search-toggle")
                     #endif
                     if
                         let descriptor = tab.hostTab, let sessionID = descriptor.resourceSessionID,
                         let path = tab.selectedFile ?? tab.path, let actions = resourceActions {
                         ResourceAgentMenu(kind: .files, tabID: descriptor.id, sessionID: sessionID, grant: nil, path: path, request: actions.request)
                     }
-                    Button { tab.refresh += 1 } label: { Label("Refresh", symbol: .arrowClockwise).labelStyle(.iconOnly) }
+                    if !isCompactWidth {
+                        Button { tab.refresh += 1 } label: { Label("Refresh", symbol: .arrowClockwise).labelStyle(.iconOnly) }
+                            .buttonStyle(.ctrlxToolbarIcon)
+                    }
                     #if os(macOS)
                         fileWriteActions.labelStyle(.iconOnly)
                     #endif
                     Menu {
                         #if os(iOS)
+                            if isCompactWidth {
+                                Button { tab.navigate(tab.homeDirectory) } label: {
+                                    Label("Home Directory", symbol: .house)
+                                }
+                                Button { tab.refresh += 1 } label: {
+                                    Label("Refresh", symbol: .arrowClockwise)
+                                }
+                                Divider()
+                            }
                             fileWriteActions
                         #endif
                         if let reason = source.creationUnavailableReason ?? source.uploadUnavailableReason {
@@ -243,31 +393,50 @@
                                 }
                             }
                         #endif
-                    } label: { Label("File Browser Options", symbol: .ellipsisCircle).labelStyle(.iconOnly) }
-                }
-                HStack {
-                    TextField("Search files", text: Binding(
-                        get: { tab.query },
-                        set: { updateSearch(query: $0, mode: tab.searchMode) }
-                    )).textFieldStyle(.roundedBorder)
-                        .focused($searchFocused)
-                    #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    #endif
-                    Picker("Search", selection: Binding(
-                        get: { tab.searchMode },
-                        set: { updateSearch(query: tab.query, mode: $0) }
-                    )) {
-                        Text("Name").tag(FileBrowserSearchMode.name)
-                        Text("Text").tag(FileBrowserSearchMode.content)
+                    } label: {
+                        Label("File Browser Options", symbol: .ellipsisCircle)
+                            .labelStyle(.iconOnly)
+                        #if os(iOS)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(.rect)
+                        #endif
                     }
-                    .labelsHidden()
-                    .fixedSize()
                 }
+                #if os(macOS)
+                    searchBarRow
+                #else
+                    if showsSearchBar || !tab.query.isEmpty {
+                        searchBarRow
+                            .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                    }
+                #endif
             }
             .padding(10)
+            .ctrlxSurface(.chromeBar, cornerRadius: 0)
             .disabled(source.unavailableReason != nil)
+        }
+
+        private var searchBarRow: some View {
+            HStack {
+                TextField("Search files", text: Binding(
+                    get: { tab.query },
+                    set: { updateSearch(query: $0, mode: tab.searchMode) }
+                )).textFieldStyle(.roundedBorder)
+                    .focused($searchFocused)
+                #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                #endif
+                Picker("Search", selection: Binding(
+                    get: { tab.searchMode },
+                    set: { updateSearch(query: tab.query, mode: $0) }
+                )) {
+                    Text("Name").tag(FileBrowserSearchMode.name)
+                    Text("Text").tag(FileBrowserSearchMode.content)
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
         }
 
         @ViewBuilder
@@ -570,7 +739,13 @@
         @ViewBuilder
         private func heading(_ path: String) -> some View {
             #if os(iOS)
-                Button { tab.selectedFile = nil } label: { Label("Files", symbol: .chevronLeft) }
+                Button {
+                    tab.selectedFile = nil
+                } label: {
+                    Label("Files", symbol: .chevronLeft)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
             #endif
             Text((path as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle)
         }
@@ -617,7 +792,14 @@
                     Text(reason)
                 }
                 Button("Refresh Preview") { tab.refresh += 1 }
-            } label: { Label("File Actions", symbol: .ellipsisCircle).labelStyle(.iconOnly) }
+            } label: {
+                Label("File Actions", symbol: .ellipsisCircle)
+                    .labelStyle(.iconOnly)
+                #if os(iOS)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                #endif
+            }
         }
 
         private func supportsAnnotation(_ path: String) -> Bool {
@@ -678,11 +860,17 @@
 
     @MainActor
     private struct FileBrowserTreeRow: View {
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.colorSchemeContrast) private var contrast
         let item: FileBrowserEntry
         @Bindable var tab: FileBrowserTab
         let source: FileBrowserSource
         let depth: Int
         @Dependency(ClipboardClient.self) private var clipboard
+
+        private var isSelectedFile: Bool {
+            item.kind != .directory && tab.selectedFile == item.path
+        }
 
         var body: some View {
             VStack(alignment: .leading, spacing: 6) {
@@ -690,15 +878,19 @@
                     #if os(macOS)
                         if item.kind == .directory, depth < 20 {
                             Button {
-                                if tab.expanded.contains(item.path) {
-                                    tab.expanded.remove(item.path)
-                                } else {
-                                    tab.expanded.insert(item.path)
+                                CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) {
+                                    if tab.expanded.contains(item.path) {
+                                        tab.expanded.remove(item.path)
+                                    } else {
+                                        tab.expanded.insert(item.path)
+                                    }
                                 }
                             } label: {
                                 (tab.expanded.contains(item.path) ? Symbols.chevronDown : Symbols.chevronRight).image
+                                    .frame(width: 18, height: 18)
+                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.ctrlxPressable(pressedScale: 0.9, showsHoverHighlight: true, cornerRadius: 4))
                             .accessibilityLabel("Expand \(item.name)")
                         }
                     #endif
@@ -710,9 +902,29 @@
                         }
                     } label: {
                         Label(item.name, symbol: item.kind == .directory ? .folder : .docPlaintextFill)
-                            .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                        #if os(iOS)
+                            .frame(minHeight: 44)
+                        #endif
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                isSelectedFile
+                                    ? Color.accentColor.opacity(contrast == .increased ? 0.24 : 0.14)
+                                    : .clear,
+                                in: RoundedRectangle(cornerRadius: CtrlxCornerRadius.xs, style: .continuous)
+                            )
+                            .overlay {
+                                if isSelectedFile, contrast == .increased {
+                                    RoundedRectangle(cornerRadius: CtrlxCornerRadius.xs, style: .continuous)
+                                        .strokeBorder(Color.accentColor, lineWidth: 1.25)
+                                }
+                            }
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.ctrlxPressable(pressedScale: 0.99, showsHoverHighlight: true, cornerRadius: CtrlxCornerRadius.xs))
+                    .accessibilityAddTraits(isSelectedFile ? .isSelected : [])
                 }
                 .contextMenu { Button("Copy Path") { clipboard.setString(item.path) } }
                 #if os(macOS)
@@ -793,15 +1005,13 @@
                                 recordsScroll = true
                             }
                         }
-                        .task {
-                            guard !restoredScroll else { return }
+                        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                            geometry.contentSize.height
+                        } action: { _, contentHeight in
+                            guard !restoredScroll, contentHeight > 0 else { return }
                             let saved = position.scroll
                             if saved != .zero {
-                                // Restore after the first text layout.
-                                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-                                guard !restoredScroll else { return }
                                 scrollPosition.scrollTo(point: saved)
-                                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
                             }
                             restoredScroll = true
                             recordsScroll = true
@@ -809,15 +1019,21 @@
                         #if os(iOS)
                         .simultaneousGesture(MagnifyGesture()
                             .updating($magnification) { value, scale, _ in scale = value.magnification }
-                            .onEnded { value in readingScale = min(3, max(1, readingScale * value.magnification)) })
-                        .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in readingScale = 1 }
+                            .onEnded { value in
+                                readingScale = min(3, max(1, readingScale * value.magnification))
+                                position.isZoomed = readingScale > 1.01
+                            })
+                        .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in
+                            readingScale = 1
+                            position.isZoomed = false
+                        }
                         #endif
                     }
                 case .image:
                     if let image {
                         FilePreviewSnapshotView(capture: capture) {
                             #if os(iOS)
-                                LocalImagePreview(image: image).padding()
+                                LocalImagePreview(image: image, onZoomChange: { position.isZoomed = $0 }).padding()
                             #else
                                 Image(decorative: image, scale: 1).resizable().scaledToFit().padding()
                                     .focusable()
@@ -929,12 +1145,136 @@
                 view.go(to: page)
             }
         }
+        position.isContentPannedOrZoomed = { [weak view] in
+            guard let view else { return false }
+            let fitScale = view.scaleFactorForSizeToFit
+            return fitScale > 0 && view.scaleFactor > fitScale * 1.05
+        }
         position.capturePDF = { [weak view, weak position] in
             guard
                 let position, let view, let document = view.document, let destination = view.currentDestination,
                 let page = destination.page else { return }
             position.pdfPage = document.index(for: page)
             position.pdfPoint = destination.point
+        }
+    }
+
+    /// Pure policy governing iOS in-page preview swipe-back so horizontally scrolled
+    /// documents, zoomed images/PDFs, annotations, and the system Back edge (<32 pt)
+    /// always keep gesture priority.
+    enum FileBrowserPreviewSwipePolicy {
+        static let minimumStartX: CGFloat = 32
+        static let maximumStartX: CGFloat = 88
+        static let commitDistance: CGFloat = 72
+
+        static func shouldBegin(
+            startX: CGFloat,
+            translation: CGSize,
+            isAnnotating: Bool,
+            allowsLeadingEdgeSwipeBack: Bool
+        ) -> Bool {
+            guard !isAnnotating, allowsLeadingEdgeSwipeBack else { return false }
+            guard startX > minimumStartX, startX <= maximumStartX else { return false }
+            return translation.width > 0 && translation.width > abs(translation.height) * 1.5
+        }
+
+        static func shouldDismiss(translationX: CGFloat, velocityX: CGFloat) -> Bool {
+            FluidPhysics.projectedDirection(
+                offset: max(0, translationX),
+                velocity: velocityX,
+                commitDistance: commitDistance,
+                decelerationRate: FluidPhysics.snappyDecelerationRate
+            ) == 1
+        }
+    }
+
+    /// Per-gesture tri-state tracker for iOS in-page preview swipe-back.
+    /// Once a drag is rejected (because content owns horizontal/vertical scrolling, zoom,
+    /// annotation, or out-of-edge start), it stays `.rejected` until lift-off or reset so
+    /// scrolling back to the leading edge within the same drag never triggers dismissal.
+    struct FileBrowserPreviewSwipeTracker: Equatable {
+        enum Phase: Equatable {
+            case undecided
+            case active
+            case rejected
+        }
+
+        struct Settlement: Equatable {
+            let shouldDismiss: Bool
+            let remainingOffset: CGFloat
+        }
+
+        private(set) var phase: Phase = .undecided
+        private(set) var offset: CGFloat = 0
+
+        mutating func update(
+            startX: CGFloat,
+            translation: CGSize,
+            isAnnotating: Bool,
+            allowsLeadingEdgeSwipeBack: Bool
+        ) -> CGFloat {
+            switch phase {
+            case .undecided:
+                guard
+                    FileBrowserPreviewSwipePolicy.shouldBegin(
+                        startX: startX,
+                        translation: translation,
+                        isAnnotating: isAnnotating,
+                        allowsLeadingEdgeSwipeBack: allowsLeadingEdgeSwipeBack
+                    ) else {
+                    phase = .rejected
+                    offset = 0
+                    return 0
+                }
+                phase = .active
+            case .active:
+                guard !isAnnotating, allowsLeadingEdgeSwipeBack else {
+                    phase = .rejected
+                    offset = 0
+                    return 0
+                }
+            case .rejected:
+                offset = 0
+                return 0
+            }
+
+            offset = FluidPhysics.previewOffset(
+                translation: max(0, translation.width),
+                hasTargetInDirection: true,
+                dimension: 220,
+                maxFreeShift: 180
+            )
+            return offset
+        }
+
+        mutating func end(
+            translationX: CGFloat,
+            velocityX: CGFloat,
+            isAnnotating: Bool,
+            allowsLeadingEdgeSwipeBack: Bool
+        ) -> Settlement? {
+            let wasActive = phase == .active
+            let remaining = max(24, offset)
+            phase = .undecided
+            offset = 0
+            guard wasActive else { return nil }
+            let shouldDismiss = !isAnnotating
+                && allowsLeadingEdgeSwipeBack
+                && FileBrowserPreviewSwipePolicy.shouldDismiss(
+                    translationX: translationX,
+                    velocityX: velocityX
+                )
+            return Settlement(shouldDismiss: shouldDismiss, remainingOffset: remaining)
+        }
+
+        mutating func reject() {
+            phase = .rejected
+            offset = 0
+        }
+
+        mutating func reset() {
+            phase = .undecided
+            offset = 0
         }
     }
 

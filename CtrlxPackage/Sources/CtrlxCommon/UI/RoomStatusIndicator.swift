@@ -129,24 +129,37 @@ public struct RoomStatusIndicator: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .contentTransition(.symbolEffect(.replace))
         .accessibilityLabel(status.label)
     }
 }
 
 private struct WorkingSpinner: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .caption) private var diameter: CGFloat = 12
+
     private static let refreshInterval: TimeInterval = 1.0 / 12.0
     private static let cycleDuration: TimeInterval = 1.0
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: Self.refreshInterval)) { context in
-            let phase = context.date.timeIntervalSinceReferenceDate
-                .truncatingRemainder(dividingBy: Self.cycleDuration)
-                / Self.cycleDuration
-            Circle()
-                .trim(from: 0.12, to: 0.82)
-                .stroke(.secondary, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                .rotationEffect(.degrees(phase * 360))
+        let size = min(max(diameter, 12), 20)
+        Group {
+            if reduceMotion {
+                Circle()
+                    .trim(from: 0.12, to: 0.82)
+                    .stroke(.secondary, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+            } else {
+                TimelineView(.periodic(from: .now, by: Self.refreshInterval)) { context in
+                    let phase = context.date.timeIntervalSinceReferenceDate
+                        .truncatingRemainder(dividingBy: Self.cycleDuration)
+                        / Self.cycleDuration
+                    Circle()
+                        .trim(from: 0.12, to: 0.82)
+                        .stroke(.secondary, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                        .rotationEffect(.degrees(phase * 360))
+                }
+            }
         }
-        .frame(width: 12, height: 12)
+        .frame(width: size, height: size)
     }
 }

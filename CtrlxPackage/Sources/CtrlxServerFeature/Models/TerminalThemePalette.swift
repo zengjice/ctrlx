@@ -87,7 +87,7 @@ extension TerminalTheme {
     }
 
     var workspaceAccentColor: SwiftUI.Color {
-        self == .codexLight ? SwiftUI.Color(nsColor: TerminalRGB(hex: 0x0169CC).nativeColor) : .accentColor
+        .accentColor
     }
 
     var usesSubtleTabBorder: Bool {

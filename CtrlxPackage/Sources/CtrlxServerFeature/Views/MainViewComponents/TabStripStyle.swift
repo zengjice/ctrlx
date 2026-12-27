@@ -66,13 +66,16 @@ struct TabCloseButton: View {
     var body: some View {
         Button(action: action) {
             Symbols.xmark.image
-                .font(.system(size: 8, weight: .bold))
-                .frame(width: 14, height: 14)
+                .font(.caption2.weight(.bold))
+                .frame(width: 16, height: 16)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.ctrlxPressable(pressedScale: 0.9, showsHoverHighlight: true, cornerRadius: 4))
         .foregroundStyle(.secondary)
         .opacity(isVisible ? 1 : 0)
+        .allowsHitTesting(isVisible)
+        .accessibilityHidden(!isVisible)
+        .ctrlxAnimation(.snappy, value: isVisible, skipWhenReduced: true)
         .help(helpText)
         .accessibilityLabel(accessibilityLabel)
         .disabled(isDisabled)
@@ -114,11 +117,11 @@ struct TabSplitToggleButton: View {
     var body: some View {
         Button(action: action) {
             symbol.image
-                .font(.system(size: 9, weight: .bold))
-                .frame(width: 14, height: 14)
+                .font(.caption2.weight(.semibold))
+                .frame(width: 16, height: 16)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.ctrlxPressable(pressedScale: 0.9, showsHoverHighlight: true, cornerRadius: 4))
         .foregroundStyle(.secondary)
         .help(helpText)
         .accessibilityLabel(accessibility)

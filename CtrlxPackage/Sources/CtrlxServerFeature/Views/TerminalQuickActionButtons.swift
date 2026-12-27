@@ -54,7 +54,7 @@ struct TerminalQuickActionButtons: View {
         .help("Agent commands for the focused terminal")
         .accessibilityLabel("Agent Commands")
         .accessibilityIdentifier("terminal-agent-command-control")
-        .popover(item: $commandPanel, arrowEdge: .bottom) { captured in
+        .popover(item: $commandPanel, arrowEdge: .top) { captured in
             MacAgentCommandPanel(
                 commands: captured.command?.commands ?? [],
                 pluginID: captured.command?.target.pluginID ?? "",
@@ -88,7 +88,7 @@ struct TerminalQuickActionButtons: View {
         .help("Quick phrases for the focused terminal")
         .accessibilityLabel("Quick Phrases")
         .accessibilityIdentifier("terminal-quick-phrase-control")
-        .popover(item: $phrasePanel, arrowEdge: .bottom) { captured in
+        .popover(item: $phrasePanel, arrowEdge: .top) { captured in
             MacQuickPhrasePanel(
                 store: settings.quickPhrases,
                 targetLabel: captured.label,

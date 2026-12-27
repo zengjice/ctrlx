@@ -12,6 +12,7 @@ import SwiftUI
 /// - `.warning`:         full yellow bar.
 /// - `.removed`:         the parent decides not to render this view at all.
 public struct TerminalProgressBar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let state: TerminalProgressState
 
     private static let height: CGFloat = 3
@@ -40,7 +41,7 @@ public struct TerminalProgressBar: View {
             Capsule()
                 .fill(.blue)
                 .frame(width: size.width * CGFloat(percent) / 100)
-                .animation(.easeOut(duration: 0.15), value: percent)
+                .animation(CtrlxMotion.optionalAnimation(.snappy, reduceMotion: reduceMotion, skipWhenReduced: true), value: percent)
         case .error:
             Capsule().fill(.red)
         case .warning:
@@ -59,6 +60,7 @@ public struct TerminalProgressBar: View {
 /// `@State` animation flag to forget to start, and SwiftUI tears it down
 /// cleanly when the parent disappears (the bar removal flow).
 private struct ScannerBar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let width: CGFloat
     let height: CGFloat
 
@@ -72,22 +74,28 @@ private struct ScannerBar: View {
     private static let refreshInterval: TimeInterval = 1.0 / 12.0
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: Self.refreshInterval)) { context in
-            let segmentWidth = width * Self.segmentFraction
-            let travel = max(0, width - segmentWidth)
-            let phase = context.date.timeIntervalSinceReferenceDate
-                .truncatingRemainder(dividingBy: Self.cycleDuration) / Self.cycleDuration
-            // Triangle wave: 0 → 1 → 0 over the cycle.
-            let linear = phase < 0.5 ? phase * 2 : (1 - phase) * 2
-            // Smoothstep easing so velocity tapers to zero at both edges,
-            // softening the direction reversal instead of snapping.
-            let eased = linear * linear * (3 - 2 * linear)
-            let x = travel * eased
-
+        if reduceMotion {
             Capsule()
-                .fill(.blue)
-                .frame(width: segmentWidth, height: height)
-                .offset(x: x)
+                .fill(.blue.opacity(0.65))
+                .frame(width: width * 0.45, height: height)
+        } else {
+            TimelineView(.periodic(from: .now, by: Self.refreshInterval)) { context in
+                let segmentWidth = width * Self.segmentFraction
+                let travel = max(0, width - segmentWidth)
+                let phase = context.date.timeIntervalSinceReferenceDate
+                    .truncatingRemainder(dividingBy: Self.cycleDuration) / Self.cycleDuration
+                // Triangle wave: 0 → 1 → 0 over the cycle.
+                let linear = phase < 0.5 ? phase * 2 : (1 - phase) * 2
+                // Smoothstep easing so velocity tapers to zero at both edges,
+                // softening the direction reversal instead of snapping.
+                let eased = linear * linear * (3 - 2 * linear)
+                let x = travel * eased
+
+                Capsule()
+                    .fill(.blue)
+                    .frame(width: segmentWidth, height: height)
+                    .offset(x: x)
+            }
         }
     }
 }

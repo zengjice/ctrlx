@@ -42,7 +42,7 @@ public struct ChatModelPicker: View {
                                 choice(.init(model: model.id, effort: nil), title: model.name, snapshot: snapshot)
                             } else {
                                 ForEach(model.efforts, id: \.self) { effort in
-                                    choice(.init(model: model.id, effort: effort), title: effort, snapshot: snapshot)
+                                    choice(.init(model: model.id, effort: effort), title: effort.capitalized, snapshot: snapshot)
                                 }
                             }
                         }

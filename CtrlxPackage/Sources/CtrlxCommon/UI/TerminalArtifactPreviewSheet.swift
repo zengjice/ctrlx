@@ -397,7 +397,13 @@
 
             final class SheetWindowView: NSView {
                 private weak var configuredWindow: NSWindow?
-                private var configurationTask: Task<Void, Never>?
+                private nonisolated(unsafe) var windowObserver: NSObjectProtocol?
+
+                deinit {
+                    if let windowObserver {
+                        NotificationCenter.default.removeObserver(windowObserver)
+                    }
+                }
 
                 override func viewDidMoveToWindow() {
                     super.viewDidMoveToWindow()
@@ -405,19 +411,30 @@
                 }
 
                 func configureIfNeeded() {
-                    guard configurationTask == nil, window !== configuredWindow else { return }
-                    configurationTask = Task { @MainActor [weak self] in
-                        for attempt in 0..<40 {
-                            guard !Task.isCancelled, let self else { return }
+                    guard window !== configuredWindow else { return }
+                    if configureWindowIfReady() {
+                        stopObservingWindow()
+                        return
+                    }
+                    guard let window, windowObserver == nil else { return }
+                    windowObserver = NotificationCenter.default.addObserver(
+                        forName: NSWindow.didUpdateNotification,
+                        object: window,
+                        queue: .main
+                    ) { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
                             if self.configureWindowIfReady() {
-                                self.configurationTask = nil
-                                return
-                            }
-                            if attempt < 39 {
-                                try? await Task.sleep(for: .milliseconds(25))
+                                self.stopObservingWindow()
                             }
                         }
-                        self?.configurationTask = nil
+                    }
+                }
+
+                private func stopObservingWindow() {
+                    if let windowObserver {
+                        NotificationCenter.default.removeObserver(windowObserver)
+                        self.windowObserver = nil
                     }
                 }
 

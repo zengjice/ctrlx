@@ -12,7 +12,9 @@
     /// A dedicated terminal-input control that stays outside terminal content.
     struct TerminalKeyboardBar: View {
         @Environment(IOSShareInbox.self) private var shareInbox
+        @Environment(IOSSettings.self) private var settings
         @State private var shareReceiverID = UUID()
+        @State private var sendFeedbackTrigger = 0
         let voiceSession: TerminalVoiceInputSession
         let relayClient: ViewerRelayClient
         @Binding var clipboardPaste: TerminalImagePasteRequest?
@@ -48,8 +50,16 @@
                     // Keep Send visible even on narrow screens or large text sizes.
                     ScrollView(.horizontal) {
                         inputControls
+                            .padding(.trailing, 10)
                     }
                     .scrollIndicators(.hidden)
+                    .mask(
+                        HStack(spacing: 0) {
+                            Rectangle()
+                            LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                                .frame(width: 14)
+                        }
+                    )
                     .fixedSize(horizontal: false, vertical: true)
 
                     Button(action: sendReturn) {
@@ -57,19 +67,20 @@
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
                             .terminalInputControlStyle()
-                            .contentShape(Capsule())
+                            .terminalInputHitTarget()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.ctrlxPill)
                     .disabled(!terminalInputEnabled)
                     .opacity(terminalInputEnabled ? 1 : 0.4)
+                    .sensoryFeedback(.impact(weight: .light), trigger: sendFeedbackTrigger)
                     .accessibilityLabel("Send Return")
                     .accessibilityIdentifier("terminal-return-control")
                 }
             }
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background(.bar)
+            .padding(.vertical, 1)
+            .ctrlxSurface(.chromeBar)
             .overlay(alignment: .top) {
                 Divider()
             }
@@ -131,9 +142,9 @@
                     Button(action: sendSpace) {
                         Text("␣")
                             .terminalInputControlStyle()
-                            .contentShape(Capsule())
+                            .terminalInputHitTarget()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.ctrlxPill)
                     .disabled(!terminalInputEnabled)
                     .opacity(terminalInputEnabled ? 1 : 0.4)
                     .accessibilityLabel("Space")
@@ -153,9 +164,9 @@
                 Button(action: sendEscape) {
                     Text("esc")
                         .terminalInputControlStyle()
-                        .contentShape(Capsule())
+                        .terminalInputHitTarget()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.ctrlxPill)
                 .disabled(!terminalInputEnabled)
                 .opacity(terminalInputEnabled ? 1 : 0.4)
                 .accessibilityLabel("Escape")
@@ -164,9 +175,9 @@
                 Button(action: sendDollar) {
                     Text("$")
                         .terminalInputControlStyle()
-                        .contentShape(Capsule())
+                        .terminalInputHitTarget()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.ctrlxPill)
                 .disabled(!terminalInputEnabled)
                 .opacity(terminalInputEnabled ? 1 : 0.4)
                 .accessibilityLabel("Dollar Sign")
@@ -188,8 +199,13 @@
 
                 ForEach(customButtonStore.buttons) { button in
                     TerminalCustomButtonControl(
-                        button: button, store: customButtonStore,
-                        context: phraseContext, isInputEnabled: terminalInputEnabled,
+                        button: button,
+                        store: customButtonStore,
+                        context: phraseContext,
+                        isInputEnabled: terminalInputEnabled,
+                        onEdit: { target in
+                            quickActionPresentation.show(.editCustomButton(target, phraseContext))
+                        },
                         send: sendCustomButton
                     )
                 }
@@ -201,14 +217,15 @@
                     Label("Add Button", symbol: .plus)
                         .labelStyle(.iconOnly)
                         .terminalInputControlStyle()
-                        .contentShape(Capsule())
+                        .terminalInputHitTarget()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.ctrlxPill)
                 .accessibilityIdentifier("terminal-add-custom-button")
             }
         }
 
         private func sendReturn() {
+            sendFeedbackTrigger &+= 1
             sendKeys([.enter])
         }
 
@@ -237,9 +254,9 @@
             Button(action: sendKey) {
                 Text(title)
                     .terminalInputControlStyle()
-                    .contentShape(Capsule())
+                    .terminalInputHitTarget()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.ctrlxPill)
             .buttonRepeatBehavior(.enabled)
             .disabled(!isEnabled)
             .opacity(isEnabled ? 1 : 0.4)

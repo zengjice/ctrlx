@@ -147,7 +147,9 @@ struct WindowPaneLayoutView: View {
         @Environment(MirrorWindowManager.self) private var windowManager
         @Environment(TmuxService.self) private var tmuxService
         @Environment(AppCoordinator.self) private var coordinator
+        @Environment(AppSettings.self) private var settings
         @Environment(\.openWindow) private var openWindow
+        @Environment(\.colorSchemeContrast) private var colorSchemeContrast
         @State private var isHovering = false
 
         var body: some View {
@@ -232,7 +234,9 @@ struct WindowPaneLayoutView: View {
                         }
                     }
                     .opacity(isHovering ? 1 : 0)
-                    .animation(.easeInOut(duration: 0.15), value: isHovering)
+                    .allowsHitTesting(isHovering)
+                    .accessibilityHidden(!isHovering)
+                    .ctrlxAnimation(.snappy, value: isHovering, skipWhenReduced: true)
                 }
             }
             .id("\(paneInfo.tmuxServerID ?? ""):\(paneState.workspaceIdentity?.paneID.uuidString ?? paneState.paneId)")
@@ -265,7 +269,15 @@ struct WindowPaneLayoutView: View {
             .overlay {
                 if !isSingle {
                     Rectangle()
-                        .strokeBorder(Color.white.opacity(0.3), lineWidth: 1)
+                        .strokeBorder(
+                            CtrlxColors.paneSplitBorder(
+                                terminalIsDark: settings.theme.isDarkCanvas,
+                                isActive: isActiveInTmux,
+                                highContrast: colorSchemeContrast == .increased
+                            ),
+                            lineWidth: isActiveInTmux ? 1.5 : 1
+                        )
+                        .allowsHitTesting(false)
                 }
             }
             .overlay {

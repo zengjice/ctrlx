@@ -114,7 +114,7 @@ struct TerminalArtifactPreviewTests {
         #expect(paths.count == 3)
     }
 
-    @Test(arguments: [ViewerRelayClientError.notConnected, .timeout, .commandFailed("File missing")])
+    @Test(arguments: [ViewerRelayClientError.notConnected, .timeout, .transportFailed("Unable to send relay message"), .commandFailed("File missing")])
     func documentImageKeepsTransportFailuresRetryable(failure: ViewerRelayClientError) async throws {
         let context = RepositoryFileContext(pluginID: "codex", sessionID: "doc", projectDirectory: "/Host/repo")
         let info = FileBrowserEntry(path: "/Host/repo/image.png", name: "image.png", kind: .image, size: 8, revision: "1")
@@ -133,7 +133,8 @@ struct TerminalArtifactPreviewTests {
         let preview = TerminalArtifactPreview(link: .init(path: "README.md", paneID: "%1", hostID: "Host A"), context: context, path: "/Host/repo/README.md", connectionGeneration: { epoch }) { source }
         switch failure {
         case .notConnected,
-             .timeout:
+             .timeout,
+             .transportFailed:
             await #expect(throws: TerminalArtifactPreview.ConnectionUnavailable.self) { try await preview.loadDocumentImage("image.png") }
         case .commandFailed:
             await #expect(throws: ViewerRelayClientError.self) { try await preview.loadDocumentImage("image.png") }

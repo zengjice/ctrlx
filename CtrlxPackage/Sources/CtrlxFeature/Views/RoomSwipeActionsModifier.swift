@@ -31,6 +31,7 @@
         @State private var isEditingEmoji = false
         @State private var editedEmoji = ""
         @State private var pendingEmoji: ((String?) -> Void)?
+        @Environment(IOSSettings.self) private var settings
 
         private enum MoreAction {
             case setPinned(Bool)
@@ -44,7 +45,42 @@
 
         func body(content: Content) -> some View {
             content
-                .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                // Leading swipe (finger right): Pin/Unpin with full-swipe convenience.
+                .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                    if supportsPinning, !isDisabled {
+                        Button {
+                            let target = RemoteRoomPinTarget.capture(session: session, inputState: inputState)
+                            onSetPinned(target, !session.isPinned)
+                        } label: {
+                            Label(session.isPinned ? "Unpin" : "Pin", symbol: session.isPinned ? .pinSlash : .pin)
+                        }
+                        .tint(.orange)
+                        .accessibilityLabel(session.isPinned ? "Unpin Room" : "Pin Room")
+                        .accessibilityIdentifier("toggle-pin-session")
+                    }
+                }
+                // Trailing swipe (finger left): explicit tap required for destructive Close.
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    // Closing is asynchronous and may need confirmation; don't optimistically remove the row.
+                    Button {
+                        onClose(session.sessionName)
+                    } label: {
+                        Label("Close", symbol: .rectangleStackBadgeMinus)
+                    }
+                    .tint(.red)
+                    .disabled(isDisabled || isClosingRoom)
+                    .accessibilityLabel("Close Room")
+                    .accessibilityIdentifier("close-session")
+
+                    Button {
+                        beginMoreActions()
+                    } label: {
+                        Label("More", symbol: .ellipsisCircle)
+                    }
+                    .tint(.gray)
+                    .disabled(isDisabled)
+                    .accessibilityIdentifier("session-more-actions")
+
                     Button {
                         editedName = session.sessionName
                         pendingRename = { [sessionName = session.sessionName, onRename] name in
@@ -59,42 +95,10 @@
                     .disabled(isDisabled)
                     .accessibilityLabel("Rename Room")
                     .accessibilityIdentifier("rename-session")
-
-                    Button {
-                        beginMoreActions()
-                    } label: {
-                        Label("More", symbol: .ellipsisCircle)
-                    }
-                    .tint(.gray)
-                    .disabled(isDisabled)
-                    .accessibilityIdentifier("session-more-actions")
-
-                    // Closing is asynchronous and may need confirmation; don't optimistically remove the row.
-                    Button {
-                        onClose(session.sessionName)
-                    } label: {
-                        Label("Close", symbol: .rectangleStackBadgeMinus)
-                    }
-                    .tint(.red)
-                    .disabled(isDisabled || isClosingRoom)
-                    .accessibilityLabel("Close Room")
-                    .accessibilityIdentifier("close-session")
-                }
-                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                    if supportsPinning, !isDisabled {
-                        Button {
-                            let target = RemoteRoomPinTarget.capture(session: session, inputState: inputState)
-                            onSetPinned(target, !session.isPinned)
-                        } label: {
-                            Label(session.isPinned ? "Unpin" : "Pin", symbol: session.isPinned ? .pinSlash : .pin)
-                        }
-                        .tint(.orange)
-                        .accessibilityLabel(session.isPinned ? "Unpin Room" : "Pin Room")
-                        .accessibilityIdentifier("toggle-pin-session")
-                    }
                 }
                 .sheet(isPresented: $isShowingMore, onDismiss: performPendingAction) {
                     moreActions
+                        .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
                 .modifier(TextEntryPresentation(
                     isPresented: $isEditingName,
@@ -134,6 +138,7 @@
                     ))
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
         }
 

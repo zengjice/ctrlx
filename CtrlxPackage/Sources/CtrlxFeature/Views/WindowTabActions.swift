@@ -65,6 +65,16 @@
             }
         }
 
+        @ViewBuilder var renameTabAction: some View {
+            if !resourcesOnly, includesWindowManagement, let window {
+                Button { choose(.window(stableID: window.stableId, operation: .rename)) } label: {
+                    Label("Rename Tab…", symbol: .pencil)
+                }
+                .disabled(!isConnected)
+                .accessibilityIdentifier("window-rename-tab")
+            }
+        }
+
         @ViewBuilder var closeTabAction: some View {
             if !resourcesOnly, includesWindowManagement, let window {
                 if hostSupportsArchivedAgents {

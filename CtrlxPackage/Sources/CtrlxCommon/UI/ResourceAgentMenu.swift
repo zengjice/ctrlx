@@ -8,15 +8,8 @@ public struct ResourceTabActions: Sendable {
     }
 }
 
-private struct ResourceTabActionsKey: EnvironmentKey {
-    static let defaultValue: ResourceTabActions? = nil
-}
-
 public extension EnvironmentValues {
-    var resourceTabActions: ResourceTabActions? {
-        get { self[ResourceTabActionsKey.self] }
-        set { self[ResourceTabActionsKey.self] = newValue }
-    }
+    @Entry var resourceTabActions: ResourceTabActions?
 }
 
 /// Authorization stays separate from ownership and the Viewer input lease.
@@ -58,7 +51,12 @@ public struct ResourceAgentMenu: View {
                 Button("Allow Agent to Use…") { choosing = true }
             }
         } label: {
-            Label(path != nil ? "Send Path to Agent" : (grant?.agent.title ?? "Allow Agent to Use"), symbol: .sparkles).labelStyle(.iconOnly)
+            Label(path != nil ? "Send Path to Agent" : (grant?.agent.title ?? "Allow Agent to Use"), symbol: .sparkles)
+                .labelStyle(.iconOnly)
+            #if os(iOS)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+            #endif
         }
         .disabled(operation != nil)
         .help(path != nil ? "Insert the current path into a chosen Agent's input" : grant.map { "\($0.agent.title) · \($0.canWrite ? "Agent control" : "Paused")" } ?? "Allow one running Agent to use this tab")
@@ -70,48 +68,17 @@ public struct ResourceAgentMenu: View {
             catch is CancellationError { }
             catch { self.error = error.localizedDescription }
         }
-        .sheet(isPresented: $choosing) {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Text(path == nil ? "Allow Agent to Use" : "Send Path to Agent").font(.headline)
-                    Spacer()
-                    Button("Cancel") { choosing = false }
-                }
-                Text(path == nil ? "Choose a running Agent in this room. It can observe and operate this tab until you revoke access. Human input pauses Agent control." : "Choose the recipient. The path is inserted into its input without sending Return.")
-                    .font(.callout).foregroundStyle(.secondary)
-                if loading {
-                    ProgressView()
-                } else if agents.isEmpty {
-                    Text("No running Agent is available in this room.").foregroundStyle(.secondary)
-                } else {
-                    List(agents) { agent in
-                        Button(agent.title) {
-                            choosing = false
-                            if let path {
-                                operation = .sendPath(tabID: tabID, path: path, agentID: agent.id)
-                            } else {
-                                operation = .authorize(kind: kind, tabID: tabID, agentID: agent.id)
-                            }
-                        }
-                    }
-                }
-            }
-            .padding()
-            #if os(macOS)
-                .frame(width: 440, height: 320)
-            #else
-                .presentationDetents([.medium, .large])
-            #endif
-                .task {
-                    loading = true
-                    defer { loading = false }
-                    do { agents = try await request(.init(sessionID: sessionID, operation: .agents)).agents ?? [] }
-                    catch is CancellationError { }
-                    catch { choosing = false
-                        self.error = error.localizedDescription
-                    }
-                }
+        #if os(macOS)
+        .popover(isPresented: $choosing, arrowEdge: .bottom) {
+            agentChooserContent
+                .frame(width: 340, height: 260)
         }
+        #else
+        .sheet(isPresented: $choosing) {
+            agentChooserContent
+                .presentationDetents([.medium, .large])
+        }
+        #endif
         .alert("Agent Access", isPresented: .init(get: { error != nil }, set: {
             if !$0 {
                 error = nil
@@ -119,5 +86,45 @@ public struct ResourceAgentMenu: View {
         })) {
             Button("OK") { error = nil }
         } message: { Text(error ?? "") }
+    }
+
+    private var agentChooserContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text(path == nil ? "Allow Agent to Use" : "Send Path to Agent").font(.headline)
+                Spacer()
+                Button("Cancel") { choosing = false }
+            }
+            Text(path == nil ? "Choose a running Agent in this room. It can observe and operate this tab until you revoke access. Human input pauses Agent control." : "Choose the recipient. The path is inserted into its input without sending Return.")
+                .font(.callout).foregroundStyle(.secondary)
+            if loading {
+                ProgressView()
+            } else if agents.isEmpty {
+                Text("No running Agent is available in this room.").foregroundStyle(.secondary)
+            } else {
+                List(agents) { agent in
+                    Button(agent.title) {
+                        choosing = false
+                        if let path {
+                            operation = .sendPath(tabID: tabID, path: path, agentID: agent.id)
+                        } else {
+                            operation = .authorize(kind: kind, tabID: tabID, agentID: agent.id)
+                        }
+                    }
+                }
+            }
+        }
+        .padding()
+        .task {
+            loading = true
+            defer { loading = false }
+            do {
+                agents = try await request(.init(sessionID: sessionID, operation: .agents)).agents ?? []
+            } catch is CancellationError {
+            } catch {
+                choosing = false
+                self.error = error.localizedDescription
+            }
+        }
     }
 }

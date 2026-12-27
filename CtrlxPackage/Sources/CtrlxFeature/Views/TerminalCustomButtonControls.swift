@@ -8,9 +8,10 @@
         let store: TerminalCustomButtonStore
         let context: TerminalPhraseContext
         let isInputEnabled: Bool
+        var onEdit: ((TerminalCustomButton) -> Void)?
         let send: (TerminalCustomButtonRequest) -> Bool
-        @State private var didLongPress = false
         @State private var errorMessage: String?
+        @State private var sendFeedbackTrigger = 0
 
         var body: some View {
             Button(action: sendButton) {
@@ -18,16 +19,26 @@
                     .lineLimit(1)
                     .frame(minWidth: 20)
                     .terminalInputControlStyle(fixedWidth: false)
-                    .contentShape(Capsule())
+                    .terminalInputHitTarget()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.ctrlxPill)
             // Keep management available offline; only the tap action is gated.
             .opacity(isInputEnabled && context.canSend ? 1 : 0.4)
-            .simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.7, maximumDistance: 10)
-                    .onEnded { _ in deleteButton() }
-            )
-            .accessibilityHint("Tap to execute. Long-press to delete.")
+            .sensoryFeedback(.impact(weight: .light), trigger: sendFeedbackTrigger)
+            .contextMenu {
+                if let onEdit {
+                    Button {
+                        onEdit(button)
+                    } label: {
+                        Label("Edit Button…", symbol: .pencil)
+                    }
+                }
+                Button(role: .destructive, action: deleteButton) {
+                    Label("Delete Button", symbol: .trash)
+                }
+            }
+            .accessibilityHint("Tap to execute. Press and hold for options to edit or delete.")
+            .accessibilityAction(named: "Edit") { onEdit?(button) }
             .accessibilityAction(named: "Delete", deleteButton)
             .accessibilityIdentifier("terminal-custom-button-\(button.id)")
             .alert("Could Not Delete Button", isPresented: Binding(
@@ -35,7 +46,6 @@
                 set: { presented in
                     if !presented {
                         errorMessage = nil
-                        didLongPress = false
                     }
                 }
             )) {
@@ -46,14 +56,13 @@
         }
 
         private func sendButton() {
-            guard !didLongPress, isInputEnabled else { return }
-            _ = send(TerminalCustomButtonRequest(button: button, context: context))
+            guard isInputEnabled else { return }
+            if send(TerminalCustomButtonRequest(button: button, context: context)) {
+                sendFeedbackTrigger &+= 1
+            }
         }
 
         private func deleteButton() {
-            // Set before removal: releasing a recognized long press must never
-            // run the Button's normal tap action, even if saving fails.
-            didLongPress = true
             do { try store.remove(button.id) }
             catch { errorMessage = error.localizedDescription }
         }
@@ -62,26 +71,55 @@
     @MainActor
     struct TerminalCustomButtonEditor: View {
         let store: TerminalCustomButtonStore
+        let editing: TerminalCustomButton?
         let close: () -> Void
-        @State private var name = ""
-        @State private var text = ""
-        @State private var usesKey = false
-        @State private var key: TerminalCustomButton.Key = .tab
-        @State private var sendReturn = true
+        @State private var name: String
+        @State private var text: String
+        @State private var usesKey: Bool
+        @State private var key: TerminalCustomButton.Key
+        @State private var sendReturn: Bool
         @State private var errorMessage: String?
         @FocusState private var nameFocused: Bool
+
+        init(store: TerminalCustomButtonStore, editing: TerminalCustomButton? = nil, close: @escaping () -> Void) {
+            self.store = store
+            self.editing = editing
+            self.close = close
+            self._name = State(initialValue: editing?.name ?? "")
+            switch editing?.action {
+            case let .text(initialText, initialSendReturn):
+                self._text = State(initialValue: initialText)
+                self._usesKey = State(initialValue: false)
+                self._key = State(initialValue: .tab)
+                self._sendReturn = State(initialValue: initialSendReturn)
+            case let .key(initialKey):
+                self._text = State(initialValue: "")
+                self._usesKey = State(initialValue: true)
+                self._key = State(initialValue: initialKey)
+                self._sendReturn = State(initialValue: true)
+            case nil:
+                self._text = State(initialValue: "")
+                self._usesKey = State(initialValue: false)
+                self._key = State(initialValue: .tab)
+                self._sendReturn = State(initialValue: true)
+            }
+        }
 
         var body: some View {
             VStack(spacing: 0) {
                 HStack {
                     Button("Cancel", action: close)
+                        .frame(minHeight: 44)
                     Spacer()
-                    Text("Add Button").font(.headline)
+                    Text(editing == nil ? "Add Button" : "Edit Button").font(.headline)
                     Spacer()
                     Button("Save", action: save)
+                        .fontWeight(.semibold)
+                        .frame(minHeight: 44)
                         .disabled(store.loadError != nil)
                 }
-                .padding(16)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
                 Divider()
                 Form {
                     Section {
@@ -117,7 +155,7 @@
                                     ? "Tapping this button enters the text and presses Return."
                                     : "Tapping this button only enters the text. Continue editing, then tap Send when ready.")
                             }
-                            Text("Saved on this device for all windows. Saving does not send input. Long-press a custom button to delete it.")
+                            Text("Saved on this device for all windows. Saving does not send input. Press and hold a custom button to edit or delete it.")
                         }
                     }
                     if let error = store.loadError ?? errorMessage {
@@ -131,7 +169,12 @@
 
         private func save() {
             do {
-                try store.add(name: name, action: usesKey ? .key(key) : .text(text, sendReturn: sendReturn))
+                let action: TerminalCustomButton.Action = usesKey ? .key(key) : .text(text, sendReturn: sendReturn)
+                if let editing {
+                    try store.update(id: editing.id, expected: editing, name: name, action: action)
+                } else {
+                    try store.add(name: name, action: action)
+                }
                 close()
             } catch {
                 errorMessage = error.localizedDescription

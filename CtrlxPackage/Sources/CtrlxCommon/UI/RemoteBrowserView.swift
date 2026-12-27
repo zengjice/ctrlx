@@ -32,6 +32,9 @@
         @Environment(\.scenePhase) private var scenePhase
         @Environment(\.displayScale) private var displayScale
         @Environment(\.browserAnnotationContext) private var annotationContext
+        #if os(iOS)
+            @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+        #endif
         private let client: ViewerRelayClient
 
         public init(tab: RemoteBrowserTab, client: ViewerRelayClient, onOpenFile: @escaping (String) -> Void, onOpenBrowser: @escaping (RemoteBrowserTab) -> Void) {
@@ -43,17 +46,20 @@
 
         public var body: some View {
             VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    HStack(spacing: 12) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                         Button { session.submit(.back) } label: { Label("Back", symbol: .chevronLeft) }
+                            .buttonStyle(.ctrlxToolbarIcon)
                         #if os(macOS)
                             .macShortcutHelp("Back", action: .browserBack)
                         #endif
                         Button { session.submit(.forward) } label: { Label("Forward", symbol: .chevronRight) }
+                            .buttonStyle(.ctrlxToolbarIcon)
                         #if os(macOS)
                             .macShortcutHelp("Forward", action: .browserForward)
                         #endif
                         Button { session.submit(.reload) } label: { Label("Reload", symbol: .arrowClockwise) }
+                            .buttonStyle(.ctrlxToolbarIcon)
                         #if os(macOS)
                             .macShortcutHelp("Reload", action: .refresh)
                         #endif
@@ -80,6 +86,7 @@
                                 height: Int(max(240, min(viewport.height, 2_560)))
                             ))
                         } label: { Label("Fit to This Device", symbol: .arrowUpLeftAndArrowDownRight) }
+                            .buttonStyle(.ctrlxToolbarIcon)
                             .help("Changes the page viewport on the Host and all Viewers")
                     }
                     .disabled(session.controlID == nil)
@@ -99,20 +106,44 @@
                 }
                 .labelStyle(.iconOnly)
                 .disabled(isAnnotating)
-                .padding(8)
-                ViewThatFits(in: .horizontal) {
-                    HStack {
-                        browserControls
-                        annotationButton
-                    }
-                    VStack(alignment: .trailing, spacing: 6) {
-                        browserControls
-                        annotationButton
-                    }
-                }
-                .disabled(isAnnotating)
                 .padding(.horizontal, 8)
-                .padding(.bottom, 8)
+                .padding(.vertical, 4)
+                .ctrlxSurface(.chromeBar)
+                #if os(iOS)
+                    if horizontalSizeClass == .compact {
+                        compactBrowserControls
+                            .disabled(isAnnotating)
+                            .padding(.horizontal, 8)
+                            .padding(.bottom, 6)
+                            .ctrlxSurface(.chromeBar)
+                    } else {
+                        ScrollView(.horizontal) {
+                            HStack(spacing: 8) {
+                                browserControls
+                                annotationButton
+                            }
+                            .padding(.horizontal, 8)
+                        }
+                        .scrollIndicators(.hidden)
+                        .scrollBounceBehavior(.basedOnSize)
+                        .disabled(isAnnotating)
+                        .padding(.bottom, 6)
+                        .ctrlxSurface(.chromeBar)
+                    }
+                #else
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 8) {
+                            browserControls
+                            annotationButton
+                        }
+                        .padding(.horizontal, 8)
+                    }
+                    .scrollIndicators(.hidden)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .disabled(isAnnotating)
+                    .padding(.bottom, 6)
+                    .ctrlxSurface(.chromeBar)
+                #endif
                 if client.hostSupportsBrowserExtensions, let id = BrowserExtensionStoreURL.extensionID(from: session.tab.url) {
                     HStack {
                         Text("Chrome Web Store").font(.caption).foregroundStyle(.secondary)
@@ -280,6 +311,110 @@
             }
         #endif
 
+        #if os(iOS)
+            private var compactBrowserControls: some View {
+                HStack(spacing: 4) {
+                    controlButton
+                        .layoutPriority(1)
+                    if session.tab.isExtensionWindow != true {
+                        Button(action: requestKeyboard) {
+                            Label("Keyboard", symbol: .keyboard).labelStyle(.iconOnly)
+                        }
+                        .buttonStyle(.ctrlxToolbarIcon)
+                        .disabled(!client.isHostConnected || session.frame == nil || session.isTakingControl)
+                        .accessibilityHint(session.controlID == nil
+                            ? "Take control and show the keyboard."
+                            : "Show or hide the keyboard.")
+                        .accessibilityIdentifier("remote-browser-keyboard")
+                    }
+                    Spacer(minLength: 2)
+                    if let downloads = session.tab.downloads, !downloads.isEmpty {
+                        BrowserDownloadsButton(downloads: downloads, open: onOpenFile)
+                    }
+                    if client.hostSupportsResourceAuthorization, let sessionID = session.tab.resourceSessionID {
+                        ResourceAgentMenu(kind: .browser, tabID: session.tab.id, sessionID: sessionID, grant: session.tab.grant) {
+                            try await ResourceTabClient.request($0, client: client)
+                        }
+                    }
+                    compactOverflowMenu
+                }
+            }
+
+            private var compactOverflowMenu: some View {
+                Menu {
+                    if session.tab.isExtensionWindow != true {
+                        Button {
+                            captureRequest = UUID()
+                        } label: {
+                            Label("Annotate Screenshot", symbol: .highlighter)
+                        }
+                        .disabled(annotationContext?.isAvailable != true)
+                        .accessibilityIdentifier("remote-browser-annotate")
+                    }
+                    if client.hostSupportsBrowserAudio, session.tab.isExtensionWindow != true {
+                        Button {
+                            audioEnabled = !session.audioEnabled
+                            session.setAudioEnabled(audioEnabled)
+                        } label: {
+                            Label(
+                                session.audioEnabled ? "Mute Page Sound" : "Enable Page Sound",
+                                symbol: session.audioEnabled ? .speakerWave2Fill : .speakerSlashFill
+                            )
+                        }
+                        .disabled(session.controlID == nil)
+                        .accessibilityIdentifier("remote-browser-audio")
+                    }
+                    if client.hostSupportsBrowserExtensions {
+                        Button {
+                            session.releaseControl()
+                            extensionRequest = ExtensionRequest(storeID: nil)
+                        } label: {
+                            Label("Browser Extensions", symbol: .puzzlepiece)
+                        }
+                        .accessibilityIdentifier("remote-browser-extensions")
+                    }
+                    if session.controlID != nil {
+                        Divider()
+                        if session.supportsClipboard {
+                            Button(action: session.copy) {
+                                Label("Copy", symbol: .docOnDoc)
+                            }
+                        }
+                        Button(action: session.paste) {
+                            Label("Paste", symbol: .docOnClipboard)
+                        }
+                    }
+                } label: {
+                    Label("More Browser Actions", symbol: .ellipsisCircle)
+                        .labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("remote-browser-overflow")
+            }
+        #endif
+
+        @ViewBuilder
+        private var controlButton: some View {
+            if session.controlID != nil {
+                RemoteControlButton(
+                    title: session.tab.isAgentOwned ? "Return to Agent" : "Release Control",
+                    isControlled: true
+                ) {
+                    keyboardRequested = false
+                    session.releaseControl()
+                }
+            } else if session.tab.isExtensionWindow != true {
+                RemoteControlButton(
+                    title: "Take Control",
+                    isControlled: false,
+                    isDisabled: session.isTakingControl || !client.isHostConnected || session.frame == nil
+                ) {
+                    takeControl()
+                }
+            }
+        }
+
         private var browserControls: some View {
             HStack {
                 Label("Host · Chromium", symbol: .globe).font(.caption).foregroundStyle(.secondary)
@@ -302,6 +437,7 @@
                             symbol: session.audioEnabled ? .speakerWave2Fill : .speakerSlashFill
                         ).labelStyle(.iconOnly)
                     }
+                    .buttonStyle(.ctrlxToolbarIcon)
                     .disabled(session.controlID == nil)
                     .help(session.controlID == nil ? "Take Control to receive page sound" : "Play this page's sound on this device")
                     .accessibilityIdentifier("remote-browser-audio")
@@ -313,6 +449,7 @@
                                 session.releaseControl()
                                 extensionRequest = ExtensionRequest(storeID: nil, initialView: .window)
                             } label: { Label("Open Page as Chrome Window", symbol: .arrowUpRightSquare).labelStyle(.iconOnly) }
+                                .buttonStyle(.ctrlxToolbarIcon)
                                 .accessibilityIdentifier("remote-browser-extension-window")
                         #endif
                     }
@@ -320,19 +457,23 @@
                         session.releaseControl()
                         extensionRequest = ExtensionRequest(storeID: nil)
                     } label: { Label("Browser Extensions", symbol: .puzzlepiece).labelStyle(.iconOnly) }
+                        .buttonStyle(.ctrlxToolbarIcon)
                         .accessibilityIdentifier("remote-browser-extensions")
                 }
                 if session.controlID != nil {
                     if session.supportsClipboard {
                         Button(action: session.copy) { Label("Copy", symbol: .docOnDoc).labelStyle(.iconOnly) }
+                            .buttonStyle(.ctrlxToolbarIcon)
                     }
                     Button(action: session.paste) { Label("Paste", symbol: .docOnClipboard).labelStyle(.iconOnly) }
+                        .buttonStyle(.ctrlxToolbarIcon)
                 }
                 #if os(iOS)
                     if session.tab.isExtensionWindow != true {
                         Button(action: requestKeyboard) {
                             Label("Keyboard", symbol: .keyboard).labelStyle(.iconOnly)
                         }
+                        .buttonStyle(.ctrlxToolbarIcon)
                         .disabled(!client.isHostConnected || session.frame == nil || session.isTakingControl)
                         .accessibilityHint(session.controlID == nil
                             ? "Take control and show the keyboard."
@@ -340,23 +481,7 @@
                         .accessibilityIdentifier("remote-browser-keyboard")
                     }
                 #endif
-                if session.controlID != nil {
-                    RemoteControlButton(
-                        title: session.tab.isAgentOwned ? "Return to Agent" : "Release Control",
-                        isControlled: true
-                    ) {
-                        keyboardRequested = false
-                        session.releaseControl()
-                    }
-                } else if session.tab.isExtensionWindow != true {
-                    RemoteControlButton(
-                        title: "Take Control",
-                        isControlled: false,
-                        isDisabled: session.isTakingControl || !client.isHostConnected || session.frame == nil
-                    ) {
-                        takeControl()
-                    }
-                }
+                controlButton
             }
         }
 

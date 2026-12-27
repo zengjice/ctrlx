@@ -52,14 +52,8 @@
                 Button(action: dismiss) {
                     Label(voice.correctionNotice == nil ? "Cancel Voice Input" : "Dismiss Voice Notice", symbol: .xmark)
                         .labelStyle(.iconOnly)
-                    #if os(iOS)
-                        .frame(width: 44, height: 44)
-                    #else
-                        .frame(width: 28, height: 28)
-                    #endif
-                        .contentShape(.rect)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.ctrlxToolbarIcon)
                 #if os(iOS)
                     .keyboardShortcut(voice.correctionNotice == nil ? .cancelAction : nil)
                 #endif
@@ -69,7 +63,7 @@
             .padding(.vertical, 8)
             .padding(.leading, 12)
             .padding(.trailing, 4)
-            .background(.regularMaterial, in: .rect(cornerRadius: 10))
+            .ctrlxSurface(.floatingPanel, cornerRadius: CtrlxCornerRadius.sm)
             .accessibilityIdentifier("voice-input-preview")
         }
 

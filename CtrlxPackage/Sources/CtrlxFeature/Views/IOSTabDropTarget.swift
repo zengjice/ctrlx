@@ -56,8 +56,10 @@ struct IOSTabDropTarget: ViewModifier, DropDelegate {
             isGrouping = grouping
         }
         onHover(hover)
-        // Hover is advisory. The provider identifies the source when the user drops.
-        return DropProposal(operation: .copy)
+        // Hover is advisory and may be absent across windows. Re-validate from
+        // the provider on drop, while reporting `.move` instead of `.copy` so
+        // iOS never renders a misleading green "+" copy badge during reorders.
+        return DropProposal(operation: .move)
     }
 
     func dropExited(info: DropInfo) {

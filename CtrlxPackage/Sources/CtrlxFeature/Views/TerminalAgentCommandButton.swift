@@ -12,9 +12,9 @@
             Button(action: togglePanel) {
                 Text("/")
                     .terminalInputControlStyle()
-                    .contentShape(Capsule())
+                    .terminalInputHitTarget()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.ctrlxPill)
             .accessibilityLabel("Agent Commands")
             .accessibilityHint(context == nil
                 ? "Show why agent commands are unavailable"

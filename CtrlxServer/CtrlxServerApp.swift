@@ -764,22 +764,26 @@ private struct InstallCLIMenuItem: View {
     var body: some View {
         Group {
             Button(installer.isInstalled ? "Reinstall Command Line Tool..." : "Install Command Line Tool...") {
-                let completion = installer.userShellIsZsh && askAboutZshCompletion()
-                Task {
+                Task { @MainActor in
+                    let completion: Bool = if installer.userShellIsZsh {
+                        await askAboutZshCompletion()
+                    } else {
+                        false
+                    }
                     if let result = await installer.install(installZshCompletion: completion) {
                         if result.completionRequested, !result.completionInstalled {
-                            showCompletionFailureAlert(reason: result.completionFailureReason)
+                            await showCompletionFailureAlert(reason: result.completionFailureReason)
                         }
                     } else {
-                        showInstallationFailureAlert()
+                        await showInstallationFailureAlert()
                     }
                 }
             }
             if installer.isInstalled {
                 Button("Uninstall Command Line Tool...") {
-                    Task {
+                    Task { @MainActor in
                         if !(await installer.uninstall()) {
-                            showInstallationFailureAlert()
+                            await showInstallationFailureAlert()
                         }
                     }
                 }
@@ -789,37 +793,39 @@ private struct InstallCLIMenuItem: View {
         .help(installer.errorMessage ?? "Manage the command-line tool for your user account")
     }
 
-    private func showInstallationFailureAlert() {
-        let alert = NSAlert()
-        alert.messageText = "Command Line Tool Setup Failed"
-        alert.informativeText = installer.errorMessage ?? "Try again from the CtrlX menu."
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
+    private func showInstallationFailureAlert() async {
+        _ = await MacNonBlockingAlert.present(
+            title: "Command Line Tool Setup Failed",
+            message: installer.errorMessage ?? "Try again from the CtrlX menu.",
+            style: .warning,
+            primaryButton: "OK"
+        )
     }
 
-    /// Shows a confirmation alert asking whether to install the zsh completion script.
-    private func askAboutZshCompletion() -> Bool {
-        let alert = NSAlert()
-        alert.messageText = "Install zsh tab completion?"
-        alert.informativeText = """
-        Your login shell is zsh. Also install tab completion for \
-        the ctrlx command? It will be installed for your user account \
-        without administrator permission.
-        """
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "Install Completion")
-        alert.addButton(withTitle: "Skip")
-        return alert.runModal() == .alertFirstButtonReturn
+    /// Shows a non-blocking confirmation asking whether to install the zsh completion script.
+    private func askAboutZshCompletion() async -> Bool {
+        await MacNonBlockingAlert.present(
+            title: "Install zsh tab completion?",
+            message: """
+            Your login shell is zsh. Also install tab completion for \
+            the ctrlx command? It will be installed for your user account \
+            without administrator permission.
+            """,
+            style: .informational,
+            primaryButton: "Install Completion",
+            secondaryButton: "Skip"
+        )
     }
 
     /// Notifies the user that the CLI installed but completion didn't.
-    private func showCompletionFailureAlert(reason: String?) {
-        let alert = NSAlert()
-        alert.messageText = "Zsh completion was not installed"
-        alert.informativeText = reason.map { "The CLI is installed, but completion failed: \($0)." }
+    private func showCompletionFailureAlert(reason: String?) async {
+        let message = reason.map { "The CLI is installed, but completion failed: \($0)." }
             ?? "The CLI is installed, but completion could not be generated."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
+        _ = await MacNonBlockingAlert.present(
+            title: "Zsh completion was not installed",
+            message: message,
+            style: .warning,
+            primaryButton: "OK"
+        )
     }
 }

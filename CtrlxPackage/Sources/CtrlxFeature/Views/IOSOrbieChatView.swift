@@ -12,6 +12,7 @@
         @Environment(RoomStore.self) private var sessions
         @Environment(ViewerConnectionManager.self) private var connections
         @Environment(IOSFileBrowserWorkspaceStore.self) private var workspaces
+        @Environment(IOSSettings.self) private var settings
         @Environment(\.dismiss) private var dismiss
         @State private var drafts = OrbieChatDrafts()
         @State private var conversation = OrbieChatWire.mainConversation
@@ -160,7 +161,10 @@
                     }
                     ToolbarItem(placement: .topBarTrailing) { options }
                 }
-                .sheet(item: $creation) { NewAgentTabPanel(configuration: $0, destinationDescription: "Choose the engine and Provider on \(host.displayName).", title: "Create Orbie") }
+                .sheet(item: $creation) {
+                    NewAgentTabPanel(configuration: $0, destinationDescription: "Choose the engine and Provider on \(host.displayName).", title: "Create Orbie")
+                        .preferredColorScheme(settings.appearanceMode.colorScheme)
+                }
                 .sheet(item: $artifact, onDismiss: {
                     if let preview = pendingPreviewFiles, let link = pendingPreviewLink {
                         pendingPreviewFiles = nil
@@ -174,6 +178,7 @@
                         pendingPreviewLink = link
                         artifact = nil
                     }
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
                 .sheet(item: $files) { presentation in
                     NavigationStack {
@@ -182,6 +187,7 @@
                             .navigationBarTitleDisplayMode(.inline)
                             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { files = nil } } }
                     }
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
                 .sheet(isPresented: Binding(get: { attachmentList != nil }, set: {
                     if !$0 {
@@ -205,6 +211,7 @@
                         .navigationTitle("Saved Attachments")
                         .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { attachmentList = nil } } }
                     }
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
                 .sheet(item: $botRoute, onDismiss: { refreshRevision += 1 }) { route in
                     if let snapshot {
@@ -219,6 +226,7 @@
                             select(id)
                             refreshRevision += 1
                         }
+                        .preferredColorScheme(settings.appearanceMode.colorScheme)
                     }
                 }
                 .confirmationDialog("Set up Orbie again?", isPresented: $confirmsReset, titleVisibility: .visible) {

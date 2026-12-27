@@ -6,6 +6,7 @@ import SwiftUI
 struct DashboardQuotaPopover<Content: View>: NSViewRepresentable {
     @Binding var width: CGFloat
     @Binding var isPresented: Bool
+    var anchorRect: CGRect?
     @ViewBuilder var content: () -> Content
 
     func makeNSView(context: Context) -> Anchor {
@@ -24,7 +25,8 @@ struct DashboardQuotaPopover<Content: View>: NSViewRepresentable {
             }
         }
         let colorScheme = context.environment.colorScheme
-        view.update(presented: isPresented) {
+        let reduceMotion = context.environment.accessibilityReduceMotion
+        view.update(presented: isPresented, anchorRect: anchorRect, animates: !reduceMotion) {
             AnyView(content().environment(\.colorScheme, colorScheme))
         }
     }
@@ -45,7 +47,7 @@ struct DashboardQuotaPopover<Content: View>: NSViewRepresentable {
         override init(frame: NSRect) {
             super.init(frame: frame)
             popover.behavior = .semitransient
-            popover.animates = false
+            popover.animates = true
             popover.contentViewController = host
             popover.delegate = self
         }
@@ -82,7 +84,8 @@ struct DashboardQuotaPopover<Content: View>: NSViewRepresentable {
             widthChanged?(newWidth)
         }
 
-        func update(presented: Bool, content: () -> AnyView) {
+        func update(presented: Bool, anchorRect: CGRect? = nil, animates: Bool = true, content: () -> AnyView) {
+            popover.animates = animates
             guard presented else {
                 if popover.isShown {
                     popover.close()
@@ -90,8 +93,18 @@ struct DashboardQuotaPopover<Content: View>: NSViewRepresentable {
                 return
             }
             host.rootView = content()
-            guard !popover.isShown, window != nil else { return }
-            popover.show(relativeTo: bounds, of: self, preferredEdge: .minY)
+            let resolvedRect = anchorRect.flatMap { rect in
+                rect.width > 0 && rect.height > 0 ? bounds.intersection(rect) : nil
+            }
+            let targetRect = (resolvedRect?.isEmpty == false ? resolvedRect : nil) ?? bounds
+            if popover.isShown {
+                if popover.positioningRect != targetRect {
+                    popover.positioningRect = targetRect
+                }
+                return
+            }
+            guard window != nil else { return }
+            popover.show(relativeTo: targetRect, of: self, preferredEdge: .minY)
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
                 let consumed = MainActor.assumeIsolated {
                     guard let self, self.popover.isShown else { return false }

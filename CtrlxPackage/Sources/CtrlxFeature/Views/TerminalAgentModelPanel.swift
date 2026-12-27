@@ -18,9 +18,9 @@
                 Text("Model")
                     .lineLimit(1)
                     .terminalInputControlStyle(fixedWidth: false)
-                    .contentShape(Capsule())
+                    .terminalInputHitTarget()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.ctrlxPill)
             .disabled(context.target.paneID == nil || pane == nil)
             .accessibilityHint("Choose the current Agent's model or reasoning effort")
             .accessibilityIdentifier("terminal-agent-model-control")

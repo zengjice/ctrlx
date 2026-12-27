@@ -6,28 +6,35 @@
     package struct LocalImagePreview: UIViewRepresentable {
         let image: UIImage
         let identity: String
+        var onZoomChange: ((Bool) -> Void)?
 
-        package init(image: CGImage, identity: String = "file") {
+        package init(image: CGImage, identity: String = "file", onZoomChange: ((Bool) -> Void)? = nil) {
             self.image = UIImage(cgImage: image)
             self.identity = identity
+            self.onZoomChange = onZoomChange
         }
 
-        package init(photo: UIImage, identity: String = "file") {
+        package init(photo: UIImage, identity: String = "file", onZoomChange: ((Bool) -> Void)? = nil) {
             self.image = photo
             self.identity = identity
+            self.onZoomChange = onZoomChange
         }
 
         package func makeUIView(context: Context) -> LocalImageScrollView {
-            LocalImageScrollView()
+            let view = LocalImageScrollView()
+            view.onZoomChange = onZoomChange
+            return view
         }
 
         package func updateUIView(_ view: LocalImageScrollView, context: Context) {
+            view.onZoomChange = onZoomChange
             view.update(photo: image, identity: identity)
         }
     }
 
     final package class LocalImageScrollView: UIScrollView, UIScrollViewDelegate {
         package let picture = UIImageView()
+        var onZoomChange: ((Bool) -> Void)?
         private var identity = ""
         private var aspectRatio: CGFloat = 0
         private var layoutAspectRatio: CGFloat = 0
@@ -105,6 +112,7 @@
             contentSize = size
             centerPicture()
             setContentOffset(CGPoint(x: -contentInset.left, y: -contentInset.top), animated: false)
+            onZoomChange?(false)
         }
 
         private func centerPicture() {
@@ -121,6 +129,7 @@
 
         package func scrollViewDidZoom(_: UIScrollView) {
             centerPicture()
+            onZoomChange?(zoomScale > 1.01)
         }
 
         @objc

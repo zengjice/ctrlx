@@ -213,7 +213,8 @@ public struct TerminalArtifactPreview: Identifiable {
             if let transport = error as? ViewerRelayClientError {
                 switch transport {
                 case .notConnected,
-                     .timeout:
+                     .timeout,
+                     .transportFailed:
                     throw ConnectionUnavailable(message: error.localizedDescription)
                 case .commandFailed: break
                 }

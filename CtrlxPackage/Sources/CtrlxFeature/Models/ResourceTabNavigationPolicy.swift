@@ -16,10 +16,14 @@ enum ResourceTabNavigationPolicy {
     }
 
     static func completes(translation: CGPoint, action: Action) -> Bool {
+        completes(translation: translation, velocity: .zero, action: action)
+    }
+
+    static func completes(translation: CGPoint, velocity: CGPoint, action: Action) -> Bool {
         switch action {
-        case .previous: TerminalWindowSwipePolicy.shouldSwitch(translation: translation, startedDirection: .previous)
-        case .next: TerminalWindowSwipePolicy.shouldSwitch(translation: translation, startedDirection: .next)
-        case .tabs: TerminalBarSwipePolicy.completes(translation: translation, startedDirection: .up)
+        case .previous: TerminalWindowSwipePolicy.shouldSwitch(translation: translation, velocity: velocity, startedDirection: .previous)
+        case .next: TerminalWindowSwipePolicy.shouldSwitch(translation: translation, velocity: velocity, startedDirection: .next)
+        case .tabs: TerminalBarSwipePolicy.completes(translation: translation, velocity: velocity, startedDirection: .up)
         case .source: false
         }
     }

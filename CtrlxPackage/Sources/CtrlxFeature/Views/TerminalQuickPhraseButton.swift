@@ -11,9 +11,9 @@
             Button(action: togglePanel) {
                 Symbols.textBubbleFill.image
                     .terminalInputControlStyle()
-                    .contentShape(Capsule())
+                    .terminalInputHitTarget()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.ctrlxPill)
             .accessibilityLabel("Quick Phrases")
             .accessibilityIdentifier("terminal-quick-phrase-control")
         }
