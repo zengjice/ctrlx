@@ -10,7 +10,13 @@ public struct AgentWorkflowOverview: Equatable, Sendable {
 
 public extension AgentWorkflowEndpoint {
     func overview(hostID: UUID? = nil) async throws -> AgentWorkflowOverview {
-        let configurations = try await configurations(hostID: hostID)
+        if let hostID {
+            async let definitionsTask = configurations(hostID: hostID)
+            async let runsTask = runs(hostID: hostID)
+            let (definitions, runs) = try await (definitionsTask, runsTask)
+            return .init(hostID: definitions.hostID, definitions: definitions.items, runs: runs)
+        }
+        let configurations = try await configurations(hostID: nil)
         return try await .init(hostID: configurations.hostID, definitions: configurations.items, runs: runs(hostID: configurations.hostID))
     }
 

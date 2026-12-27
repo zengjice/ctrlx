@@ -816,6 +816,7 @@ actor AgentWorkflowStore {
     private var feedbackWrites: [UUID: (revision: Int, instance: AgentWorkflowInstance, authorization: AgentWorkflowWriteAuthorization)] = [:]
     private var resumedInputs: [UUID: (controlRevision: Int?, round: Int, inputs: [UUID: AutomaticInput])] = [:]
     private var archive: AgentWorkflowArchive?
+    private var hasPersistedArchive = false
     private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
     enum CheckInAuthorizationResult: Sendable {
         case authorized(AgentWorkflowWriteAuthorization)
@@ -1710,12 +1711,31 @@ actor AgentWorkflowStore {
                     )
                 }
             } catch let error as AgentWorkflowError { execution.pause(reason: error.localizedDescription) }
-            updated.runs[index] = execution.run
+            if execution.run != updated.runs[index] {
+                updated.runs[index] = execution.run
+            }
         }
         if updated != previous {
             try commit(updated)
         }
         return updated.instances
+    }
+
+    private static func hasSameDurableArchive(_ lhs: AgentWorkflowArchive, _ rhs: AgentWorkflowArchive) -> Bool {
+        var normalizedLHS = lhs
+        var normalizedRHS = rhs
+        // `load()` unconditionally resets `instances[].readiness` to `.unavailable`
+        // and `inputIssue` to `nil` on startup, so pure live-readiness transitions
+        // do not alter durable on-disk state.
+        for index in normalizedLHS.instances.indices {
+            normalizedLHS.instances[index].readiness = .unavailable
+            normalizedLHS.instances[index].inputIssue = nil
+        }
+        for index in normalizedRHS.instances.indices {
+            normalizedRHS.instances[index].readiness = .unavailable
+            normalizedRHS.instances[index].inputIssue = nil
+        }
+        return normalizedLHS == normalizedRHS
     }
 
     @discardableResult
@@ -2971,13 +2991,17 @@ actor AgentWorkflowStore {
                 claims[call.id] = inputGate.claim(paneID: instance.paneID)
             }
         }
-        let data = try JSONEncoder().encode(updated)
-        try FileManager.default.createDirectory(
-            at: fileURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        try data.write(to: fileURL, options: .atomic)
+        let needsDiskWrite = !hasPersistedArchive || archive.map { !Self.hasSameDurableArchive(updated, $0) } ?? true
+        if needsDiskWrite {
+            let data = try JSONEncoder().encode(updated)
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try data.write(to: fileURL, options: .atomic)
+            hasPersistedArchive = true
+        }
         // Automatic recovery already runs while paused. An operator pause changes
         // the control revision even though the run's status stays the same.
         for (id, pending) in folderTrustWrites {

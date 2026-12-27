@@ -59,6 +59,7 @@
         let standaloneWorkflowNavigation: AgentWorkflowNavigation
         let completedAttentionClear = CompletedAttentionClearController()
         @ObservationIgnored var orbieModelCatalogCache: [String: OrbieModelCatalogCacheEntry] = [:]
+        @ObservationIgnored var orbieEngineReadinessCache: [String: OrbieEngineReadinessCacheEntry] = [:]
         @ObservationIgnored lazy var orbiePanel = OrbiePanelController(settings: settings) { [weak self] in self?.orbie?.record?.enabled == true }
         var showsOrbitersRequested = false
         var remoteOrbieChat: OrbieChatNavigation?

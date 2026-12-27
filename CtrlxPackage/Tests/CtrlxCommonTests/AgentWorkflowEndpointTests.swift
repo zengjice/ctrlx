@@ -219,4 +219,101 @@ struct AgentWorkflowEndpointTests {
         transport.response.instances = .init(items: [moved], nextOffset: nil)
         await #expect(throws: AgentWorkflowError.self) { try await transport.endpoint.currentInstance(instance) }
     }
+
+    @Test
+    func overviewWithKnownHostIDFetchesDefinitionsAndRunsConcurrently() async throws {
+        @MainActor
+        final class Barrier {
+            var inFlightCount = 0
+            var bothInFlight = false
+            var timedOut = false
+            var waitContinuation: CheckedContinuation<Void, Never>?
+            var timeoutTask: Task<Void, Never>?
+
+            func releaseIfWaiting() {
+                timeoutTask?.cancel()
+                timeoutTask = nil
+                waitContinuation?.resume()
+                waitContinuation = nil
+            }
+        }
+
+        let hostID = UUID()
+        let barrier = Barrier()
+
+        let endpoint = AgentWorkflowEndpoint(
+            id: "concurrent-overview",
+            name: "Host",
+            connected: { true },
+            supported: { true }
+        ) { command in
+            barrier.inFlightCount += 1
+            defer { barrier.inFlightCount -= 1 }
+
+            var response = AgentWorkflowResponse(hostID: hostID)
+            switch command.operation {
+            case .definitions,
+                 .runs:
+                if barrier.inFlightCount >= 2 {
+                    barrier.bothInFlight = true
+                    barrier.releaseIfWaiting()
+                } else {
+                    await withCheckedContinuation { continuation in
+                        barrier.waitContinuation = continuation
+                        barrier.timeoutTask = Task { @MainActor in
+                            do {
+                                try await Task.sleep(for: .seconds(2))
+                            } catch {
+                                return
+                            }
+                            if barrier.waitContinuation != nil {
+                                barrier.timedOut = true
+                                barrier.releaseIfWaiting()
+                            }
+                        }
+                    }
+                }
+                if case .definitions = command.operation {
+                    response.definitions = .init(items: [], nextOffset: nil)
+                } else {
+                    response.runs = .init(items: [], nextOffset: nil)
+                }
+            default:
+                Issue.record("Unexpected operation: \(command.operation)")
+            }
+            return response
+        }
+
+        let overview = try await endpoint.overview(hostID: hostID)
+        #expect(overview.hostID == hostID)
+        #expect(!barrier.timedOut)
+        #expect(barrier.bothInFlight)
+
+        // Preserved path: when hostID is unknown (nil), definitions is fetched first to resolve hostID before runs.
+        var sequentialOrder: [String] = []
+        let sequentialEndpoint = AgentWorkflowEndpoint(
+            id: "sequential-overview",
+            name: "Host",
+            connected: { true },
+            supported: { true }
+        ) { command in
+            var response = AgentWorkflowResponse(hostID: hostID)
+            switch command.operation {
+            case .definitions:
+                #expect(command.expectedHostID == nil)
+                sequentialOrder.append("definitions")
+                response.definitions = .init(items: [], nextOffset: nil)
+            case .runs:
+                #expect(command.expectedHostID == hostID)
+                sequentialOrder.append("runs")
+                response.runs = .init(items: [], nextOffset: nil)
+            default:
+                Issue.record("Unexpected operation: \(command.operation)")
+            }
+            return response
+        }
+        let discovered = try await sequentialEndpoint.overview(hostID: nil)
+        #expect(discovered.hostID == hostID)
+        #expect(sequentialOrder == ["definitions", "runs"])
+    }
 }

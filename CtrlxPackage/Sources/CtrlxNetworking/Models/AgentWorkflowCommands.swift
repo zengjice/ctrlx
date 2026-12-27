@@ -7,7 +7,7 @@ public enum AgentWorkflowWire {
     public static let maximumDefinitionBytes = 128 * 1_024
     public static let maximumNodes = 32
     public static let maximumNameBytes = 256
-    public static let maximumPageItems = 40
+    public static let maximumPageItems = 160
     public static let textPageBytes = 32 * 1_024
     // Base64 plus JSON slash escaping still fits maximumEncodedBytes.
     public static let attachmentChunkBytes = 64 * 1_024
@@ -131,6 +131,26 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                 return true
             }
             return false
+        }
+
+        /// Fixed-shape read requests containing only fixed-size scalars (`UUID`,
+        /// `Int`, closed enums), so encoded JSON is bounded to a few hundred bytes
+        /// and callers can skip re-encoding solely to enforce the 256 KiB wire ceiling.
+        public var isFixedSizeRead: Bool {
+            switch self {
+            case .catalog,
+                 .definitions,
+                 .definition,
+                 .runs,
+                 .run,
+                 .runDefinition,
+                 .invocations,
+                 .text,
+                 .backgroundResult,
+                 .latestReply,
+                 .attachmentChunk: true
+            default: false
+            }
         }
     }
 

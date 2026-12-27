@@ -1,6 +1,7 @@
 import AntigravityPluginCore
 import ClaudeCodePluginCore
 import CodexPluginCore
+import Darwin
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -30,6 +31,50 @@ struct OrbieModelCatalogCacheEntry: Sendable {
     let settingsRevision: Int
     let fetchedAt: Date
     let models: [AgentModelOption]
+}
+
+struct OrbieEngineExecutableFingerprint: Equatable, Sendable {
+    let device: UInt32
+    let inode: UInt64
+    let mode: UInt16
+    let size: Int64
+    let modified: Int64
+    let modifiedNanoseconds: Int64
+    let changed: Int64
+    let changedNanoseconds: Int64
+
+    init?(_ path: String) {
+        var value = stat()
+        guard
+            stat(path, &value) == 0,
+            (value.st_mode & S_IFMT) == S_IFREG,
+            access(path, X_OK) == 0 else { return nil }
+        self.device = UInt32(bitPattern: value.st_dev)
+        self.inode = value.st_ino
+        self.mode = value.st_mode
+        self.size = value.st_size
+        self.modified = Int64(value.st_mtimespec.tv_sec)
+        self.modifiedNanoseconds = Int64(value.st_mtimespec.tv_nsec)
+        self.changed = Int64(value.st_ctimespec.tv_sec)
+        self.changedNanoseconds = Int64(value.st_ctimespec.tv_nsec)
+    }
+
+    @concurrent
+    nonisolated static func read(_ path: String) async -> Self? {
+        Self(path)
+    }
+}
+
+struct OrbieEngineReadinessCacheEntry: Sendable {
+    let settingsRevision: Int
+    let autoRun: Bool
+    let configuredCommand: String
+    let executablePath: String
+    let executableFingerprint: OrbieEngineExecutableFingerprint
+    let cliAvailable: Bool
+    let cliVersion: String?
+    let launchIssue: String?
+    let fetchedAt: Date
 }
 
 extension AppCoordinator {
@@ -179,7 +224,7 @@ extension AppCoordinator {
             for engine in selectedEngines {
                 let id = engine.id
                 group.addTask {
-                    let r = await self.inspectOrbieEngineReadiness(pluginID: id)
+                    let r = await self.inspectOrbieEngineReadiness(pluginID: id, refresh: query.refresh, now: now)
                     return (id, r.autoRun, r.cliAvailable, r.cliVersion, r.launchIssue)
                 }
             }
@@ -284,7 +329,14 @@ extension AppCoordinator {
         return .array(entries)
     }
 
-    func inspectOrbieEngineReadiness(pluginID: String) async -> (autoRun: Bool, cliAvailable: Bool, cliVersion: String?, launchIssue: String?) {
+    private static let orbieEngineReadinessTTL: TimeInterval = 60
+
+    func inspectOrbieEngineReadiness(
+        pluginID: String,
+        refresh: Bool = false,
+        now: Date = Date()
+    ) async -> (autoRun: Bool, cliAvailable: Bool, cliVersion: String?, launchIssue: String?) {
+        let startRevision = pluginSettingsRevision
         let data = pluginSettingsData(id: pluginID)
         let autoRun: Bool
         let configuredCommand: String
@@ -313,27 +365,56 @@ extension AppCoordinator {
                 configuredCommand = pluginID
             }
         }
+        if
+            !refresh,
+            let cached = orbieEngineReadinessCache[pluginID],
+            cached.settingsRevision == startRevision,
+            cached.autoRun == autoRun,
+            cached.configuredCommand == configuredCommand,
+            let age = Optional(now.timeIntervalSince(cached.fetchedAt)),
+            age >= 0, age < Self.orbieEngineReadinessTTL,
+            await OrbieEngineExecutableFingerprint.read(cached.executablePath) == cached.executableFingerprint,
+            pluginSettingsRevision == startRevision {
+            return (cached.autoRun, cached.cliAvailable, cached.cliVersion, cached.launchIssue)
+        }
         let workflowCore = pluginRegistry?.core(pluginID) as? any AgentWorkflowProviding
         let cliAvailable: Bool
         let cliVersion: String?
+        let resolvedExecutablePath: String?
+        let preProbePath: String?
+        let preProbeFingerprint: OrbieEngineExecutableFingerprint?
         if let installable = InstallableAgentCLI(rawValue: pluginID) {
             @Dependency(AgentCLIClient.self) var cli
-            if case let .available(_, version, _) = await cli.inspect(installable, configuredCommand) {
+            preProbePath = await cli.resolveExecutable?(installable, configuredCommand)
+            preProbeFingerprint = if let preProbePath {
+                await OrbieEngineExecutableFingerprint.read(preProbePath)
+            } else {
+                nil
+            }
+            if case let .available(path, version, _) = await cli.inspect(installable, configuredCommand) {
                 cliAvailable = true
                 cliVersion = version
+                resolvedExecutablePath = path
             } else {
                 cliAvailable = false
                 cliVersion = nil
+                resolvedExecutablePath = nil
             }
         } else {
             @Dependency(AgentResumeExecutableClient.self) var executables
             @Dependency(WorkspaceAgentProcessClient.self) var processes
             if let resolved = try? await executables.resolve(nil, configuredCommand) {
+                preProbePath = resolved
+                preProbeFingerprint = await OrbieEngineExecutableFingerprint.read(resolved)
                 cliAvailable = true
                 cliVersion = await processes.version(resolved)
+                resolvedExecutablePath = resolved
             } else {
+                preProbePath = nil
+                preProbeFingerprint = nil
                 cliAvailable = false
                 cliVersion = nil
+                resolvedExecutablePath = nil
             }
         }
         let launchIssue: String?
@@ -346,6 +427,32 @@ extension AppCoordinator {
             launchIssue = "CLI version \(version) is unsupported\(support)."
         } else {
             launchIssue = nil
+        }
+        let postProbeFingerprint: OrbieEngineExecutableFingerprint? = if let resolvedExecutablePath {
+            await OrbieEngineExecutableFingerprint.read(resolvedExecutablePath)
+        } else {
+            nil
+        }
+        if
+            pluginSettingsRevision == startRevision,
+            let resolvedExecutablePath,
+            preProbePath == resolvedExecutablePath,
+            let preProbeFingerprint,
+            let postProbeFingerprint,
+            preProbeFingerprint == postProbeFingerprint {
+            orbieEngineReadinessCache[pluginID] = OrbieEngineReadinessCacheEntry(
+                settingsRevision: startRevision,
+                autoRun: autoRun,
+                configuredCommand: configuredCommand,
+                executablePath: resolvedExecutablePath,
+                executableFingerprint: postProbeFingerprint,
+                cliAvailable: cliAvailable,
+                cliVersion: cliVersion,
+                launchIssue: launchIssue,
+                fetchedAt: now
+            )
+        } else if pluginSettingsRevision == startRevision {
+            orbieEngineReadinessCache.removeValue(forKey: pluginID)
         }
         return (autoRun, cliAvailable, cliVersion, launchIssue)
     }

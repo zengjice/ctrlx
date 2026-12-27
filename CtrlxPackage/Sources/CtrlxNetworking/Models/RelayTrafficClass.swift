@@ -98,7 +98,11 @@ public extension WebSocketMessage {
                 }
             case let .manageOrbieChat(request): request.operation.isMutation ? .interactive : .background
             case let .manageAgentChat(request): request.operation.isMutation ? .interactive : .background
-            case let .manageAgentWorkflows(request): request.operation.isMutation ? .interactive : .background
+            case let .manageAgentWorkflows(request):
+                switch request.operation {
+                case .uploadAttachment: .background
+                default: request.operation.isMutation ? .interactive : .background
+                }
             case let .manageArchivedAgents(request): request.operation.isMutation ? .interactive : .background
             default: .interactive
             }
@@ -109,14 +113,20 @@ public extension WebSocketMessage {
     /// Scheduling priority within `RelayPeerTransport`:
     /// 0 = interactive (keyboard, answers, non-file commands)
     /// 1 = terminal stream & audio
-    /// 2 = session state & lightweight Files metadata (directory listings, info, search, tabs)
-    /// 3 = bulk transfers (file chunks, upload appends, previews, background)
+    /// 2 = session state & lightweight UI metadata (Files listings/info/tabs, Workflow UI reads/responses)
+    /// 3 = bulk transfers (file/attachment chunks, upload appends, previews, background)
     var transportSchedulingPriority: Int {
         switch self {
         case let .commandResponse(response):
             if let fileBrowser = response.fileBrowser {
                 if case .chunk = fileBrowser {
                     return RelayTrafficClass.file.priority
+                }
+                return RelayTrafficClass.state.priority
+            }
+            if let workflow = response.agentWorkflow {
+                if workflow.attachmentChunk != nil {
+                    return RelayTrafficClass.background.priority
                 }
                 return RelayTrafficClass.state.priority
             }
@@ -129,6 +139,17 @@ public extension WebSocketMessage {
                     return RelayTrafficClass.file.priority
                 default:
                     return RelayTrafficClass.state.priority
+                }
+            }
+            if case let .manageAgentWorkflows(spec) = command.command {
+                switch spec.operation {
+                case .attachmentChunk,
+                     .uploadAttachment:
+                    return RelayTrafficClass.background.priority
+                default:
+                    return spec.operation.isMutation
+                        ? RelayTrafficClass.interactive.priority
+                        : RelayTrafficClass.state.priority
                 }
             }
             return trafficClass.priority
@@ -176,6 +197,15 @@ public extension WebSocketMessage {
             case .browseSimulator,
                  .readDashboard,
                  .listSessionDirectories: "read:" + command.id.uuidString
+            case let .manageAgentWorkflows(request):
+                switch request.operation {
+                case let .uploadAttachment(upload):
+                    "workflow-upload:" + upload.id.uuidString
+                default:
+                    request.operation.isMutation
+                        ? "commands"
+                        : "read:" + command.id.uuidString
+                }
             case let .controlSimulator(request): "simulator:" + request.tabID.uuidString
             default: command.conditionalReadKey == nil ? "commands" : "read:" + command.id.uuidString
             }

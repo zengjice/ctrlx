@@ -40,7 +40,6 @@ struct AgentWorkflowTerminalCapture: Equatable, Sendable {
     }
 }
 
-@MainActor
 enum AgentWorkflowComposerInspection {
     final private class Delegate: TerminalDelegate {
         func send(source: Terminal, data: ArraySlice<UInt8>) { }
@@ -247,6 +246,7 @@ enum AgentWorkflowComposerInspection {
         return nil
     }
 
+    @MainActor
     static func settledCapture(
         composer: AgentWorkflowComposer,
         capture: @MainActor () async throws -> AgentWorkflowTerminalCapture
@@ -254,6 +254,21 @@ enum AgentWorkflowComposerInspection {
         var current = try await capture()
         // Focusing a tab can Fit it. Codex briefly moves its cursor onto a
         // blank row while redrawing, even though its composer is still empty.
+        for _ in 0..<4 {
+            guard !current.inCopyMode, readiness(current, composer: composer) == .unavailable else { return current }
+            try await Task.sleep(for: .milliseconds(100))
+            current = try await capture()
+        }
+        return current
+    }
+
+    /// Off-MainActor settle retry starting from an already-captured screen.
+    static func settleCapture(
+        initial: AgentWorkflowTerminalCapture,
+        composer: AgentWorkflowComposer,
+        capture: @Sendable () async throws -> AgentWorkflowTerminalCapture
+    ) async throws -> AgentWorkflowTerminalCapture {
+        var current = initial
         for _ in 0..<4 {
             guard !current.inCopyMode, readiness(current, composer: composer) == .unavailable else { return current }
             try await Task.sleep(for: .milliseconds(100))
