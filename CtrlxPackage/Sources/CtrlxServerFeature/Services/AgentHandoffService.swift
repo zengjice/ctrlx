@@ -297,7 +297,11 @@ final class AgentHandoffService {
 
     // MARK: - Preparation
 
-    func prepare(_ source: AgentForkSource, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async -> PreparationResult? {
+    func prepare(
+        _ source: AgentForkSource,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        includePreview: Bool = true
+    ) async -> PreparationResult? {
         guard source.supportsHandoff else { return nil }
         let pluginInfos = await targetPlugins()
         let targets = buildTargetOptions(source: source, pluginInfos: pluginInfos)
@@ -308,6 +312,23 @@ final class AgentHandoffService {
                 preview: nil,
                 unavailableReason: "Agent messaging is still starting on this Host. Try again shortly."
             )
+        }
+
+        // Native Fork opens with `includePreview == false` so large transcripts
+        // (tens to hundreds of MB) are not read, hashed, and JSON-parsed until
+        // the user actually selects Cross-Agent Handoff or Context Fork.
+        if !includePreview, source.supportsFork {
+            var result = PreparationResult(targets: targets, preview: nil, unavailableReason: nil)
+            if let ancestors = try? await store.ancestors(pluginID: source.pluginID, conversationID: source.sessionID),
+               !ancestors.isEmpty {
+                for record in ancestors {
+                    let issue: String?
+                    do { issue = try await inspectSource(record.source, record.source.workspaceIdentity, nil).unavailableReason }
+                    catch { issue = error.localizedDescription }
+                    result.returnTargets.append(.init(id: record.id, source: record.source, unavailableReason: issue))
+                }
+            }
+            return result
         }
 
         let targetCap = pluginInfos

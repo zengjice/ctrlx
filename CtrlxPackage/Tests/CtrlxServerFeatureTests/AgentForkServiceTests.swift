@@ -1938,4 +1938,159 @@ struct AgentForkServiceTests {
             #expect((try? FileManager.default.contentsOfDirectory(atPath: decoyOutside.path))?.isEmpty == true)
         }
     }
+
+    @Test("Prepare reuses a single sourceContext across preflight, defers Handoff export when includeHandoffPreview is false, and skips live models for targetDefault/custom Fork")
+    func prepareDeduplicatesSourceContextDefersHandoffAndSkipsUnneededLiveModels() async throws {
+        let sessionID = UUID().uuidString
+        let workspace = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let source = try #require(AgentForkSource(pane: PaneState(
+            paneId: "%88",
+            sessionName: "perf",
+            tmuxWindowId: "@8",
+            currentPath: "/repo",
+            agentSession: .init(paneId: "%88", pluginID: "codex"),
+            claudeSessionID: sessionID,
+            workspaceIdentity: workspace
+        )))
+
+        actor RecordingCore: AgentProviderForking, AgentSourceSessionForking {
+            var validateInvocations: [AgentResumeInvocation?] = []
+            var forkInvocations: [AgentResumeInvocation?] = []
+            func validateFork(
+                sessionID _: String,
+                projectPath _: String,
+                locatingWith invocation: AgentResumeInvocation?,
+                inheriting _: Bool,
+                targetProviderID _: String?,
+                modelOptions _: AgentForkModelOptions?
+            ) async throws {
+                validateInvocations.append(invocation)
+            }
+
+            func commandForFork(sessionID: String, projectPath: String) async throws -> AgentForkLaunch {
+                AgentForkLaunch(command: LaunchCommand(command: "codex", args: ["fork", sessionID, "-C", projectPath]))
+            }
+
+            func commandForFork(sessionID: String, projectPath: String, locatingWith invocation: AgentResumeInvocation) async throws -> AgentForkLaunch {
+                forkInvocations.append(invocation)
+                return AgentForkLaunch(command: LaunchCommand(command: "codex", args: ["fork", sessionID, "-C", projectPath]))
+            }
+
+            func commandForFork(sessionID: String, projectPath: String, targetProviderID _: String?) async throws -> AgentForkLaunch {
+                try await commandForFork(sessionID: sessionID, projectPath: projectPath)
+            }
+
+            func commandForFork(
+                sessionID: String,
+                projectPath: String,
+                targetProviderID _: String?,
+                locatingWith invocation: AgentResumeInvocation?,
+                modelOptions _: AgentForkModelOptions?
+            ) async throws -> AgentForkLaunch {
+                forkInvocations.append(invocation)
+                return AgentForkLaunch(command: LaunchCommand(command: "codex", args: ["fork", sessionID, "-C", projectPath]))
+            }
+
+            func commandForLaunch(projectPath _: String) async -> LaunchCommand? { nil }
+            func initialize(_: PluginEnv, host _: any PluginHost) async throws { }
+            func handleIngress(_: IngressFrame) async -> PluginEvent? { nil }
+            func deliverResponse(sessionID _: String, requestID _: String, _: AgentResponse) async { }
+            func refreshProjects() async { }
+            func install(configRoot _: String?) async throws -> InstallResult { .alreadyInstalled }
+            func uninstall(configRoot _: String?) async throws { }
+            func installStatus(configRoot _: String?) async -> PluginInstallStatus { .installed(version: "1") }
+            func applySettings(_: Data) async -> SettingsResult { .applied }
+            func shutdown() async { }
+        }
+
+        let core = RecordingCore()
+        let invocation = AgentResumeInvocation(
+            executable: "/opt/homebrew/bin/codex",
+            arguments: [],
+            configurationRoots: ["CODEX_HOME": "/home/c1"],
+            providerID: "openai:c1",
+            modelSelection: .init(model: "gpt-5.4", effort: "high")
+        )
+        var sourceContextCalls = 0
+        var legacySourceInvocationCalls = 0
+        var handoffIncludePreviewFlags: [Bool] = []
+        var invocationModelFlags: [(skipRefresh: Bool, includeLiveModels: Bool)] = []
+
+        let service = AgentForkService(
+            source: { _ in source },
+            core: { _ in core },
+            refresh: { },
+            sourceContext: { _ in
+                sourceContextCalls += 1
+                return .init(
+                    settings: .init(providerID: "openai:c1", modelSelection: .init(model: "gpt-5.4", effort: "high")),
+                    invocation: invocation
+                )
+            },
+            sourceInvocation: { _ in
+                legacySourceInvocationCalls += 1
+                return invocation
+            },
+            sourceInvocationWithOptions: { _, scanMode, includeLiveModels in
+                invocationModelFlags.append((scanMode.isPreloaded, includeLiveModels))
+                return invocation
+            },
+            launch: { _, _, _, _, _, _ in "%99" },
+            prepareHandoffWithOptions: { _, _, includePreview in
+                handoffIncludePreviewFlags.append(includePreview)
+                return .init(
+                    targets: [.init(pluginID: "codex", displayName: "Codex", isNativeFork: true)],
+                    preview: includePreview ? .init(
+                        sourcePluginID: "codex",
+                        sourceDisplayName: "Codex",
+                        totalItemCount: 3,
+                        includedItemCount: 3,
+                        omittedItemCount: 0,
+                        estimatedBytes: 128,
+                        targetMaximumInputBytes: 65_536,
+                        truncated: false
+                    ) : nil,
+                    unavailableReason: nil
+                )
+            }
+        )
+
+        try await withDependencies {
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+            $0[AgentForkWorktreeClient.self].inspect = { path in
+                .init(repositoryRoot: path, primaryRoot: path, head: "abc", relativeDirectory: "", hasUncommittedChanges: false)
+            }
+        } operation: {
+            // 1. Lightweight prepare reuses single sourceContext for both settings and preflight, and defers Handoff preview.
+            let light = try await service.prepare(source, includeHandoffPreview: false)
+            #expect(sourceContextCalls == 1)
+            #expect(legacySourceInvocationCalls == 0)
+            #expect(invocationModelFlags.isEmpty)
+            #expect(handoffIncludePreviewFlags == [false])
+            #expect(light.handoffPreview == nil)
+            #expect(light.handoffTargets?.count == 1)
+            let recordedValidate = await core.validateInvocations
+            #expect(recordedValidate.count == 1)
+            #expect(recordedValidate.first??.providerID == "openai:c1")
+            #expect(recordedValidate.first??.configurationRoots["CODEX_HOME"] == "/home/c1")
+
+            // 2. Explicit includeHandoffPreview: true returns preview while still avoiding duplicate sourceInvocation.
+            let full = try await service.prepare(source, includeHandoffPreview: true)
+            #expect(sourceContextCalls == 2)
+            #expect(handoffIncludePreviewFlags == [false, true])
+            #expect(full.handoffPreview?.totalItemCount == 3)
+
+            // 3. Fork with targetDefault and custom skips live model discovery; inheritSource keeps it enabled.
+            _ = try await service.fork(ForkAgentSession(source: source, targetProviderID: "openai:c2", modelPolicy: .targetDefault))
+            _ = try await service.fork(ForkAgentSession(
+                source: source,
+                targetProviderID: "openai:c2",
+                modelPolicy: .custom,
+                modelSelection: .init(model: "gpt-5.4", effort: "low")
+            ))
+            _ = try await service.fork(ForkAgentSession(source: source, targetProviderID: "openai:c2", modelPolicy: .inheritSource))
+            #expect(invocationModelFlags.map(\.includeLiveModels) == [false, false, true])
+            #expect(invocationModelFlags.map(\.skipRefresh) == [true, true, true])
+        }
+    }
 }

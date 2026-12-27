@@ -1839,4 +1839,57 @@ struct AgentHandoffServiceTests {
         #expect(rec.renderedPrompt.contains("Workspace: /tmp/repo."))
         await service.shutdown()
     }
+
+    @Test("prepare(includePreview: false) returns handoff targets without inspecting or exporting native transcripts")
+    func prepareDeferredHandoffSkipsTranscriptExportUntilRequested() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-handoff-deferred-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = AgentHandoffStore(directory: dir)
+        let source = try #require(AgentForkSource(pane: PaneState(
+            paneId: "%0",
+            sessionName: "room",
+            tmuxWindowId: "@0",
+            currentPath: "/repo",
+            agentSession: .init(paneId: "%0", pluginID: "codex"),
+            claudeSessionID: UUID().uuidString
+        )))
+        let sourceCore = FakeHandoffCore(pluginID: "codex", items: [
+            AgentHandoffItem(id: "u1", sequence: 1, kind: .userMessage, role: .user, text: "Large transcript item"),
+        ])
+        let targetCore = FakeHandoffCore(pluginID: "claude-code")
+        var inspectCount = 0
+        let service = AgentHandoffService(
+            store: store,
+            inspectSource: { expected, _, _ in
+                inspectCount += 1
+                return .init(identity: .init(source: expected, processID: "100", runtimeID: "rt-100"), exporter: sourceCore, invocation: nil, displayName: "Codex", unavailableReason: nil)
+            },
+            targetPlugins: {
+                [
+                    .init(pluginID: "codex", displayName: "Codex", core: sourceCore, providers: [], defaultProviderID: nil),
+                    .init(pluginID: "claude-code", displayName: "Claude Code", core: targetCore, providers: [], defaultProviderID: nil),
+                ]
+            },
+            launchTarget: { _, _, _, _, _ in .init(paneID: "%2", workspacePane: nil) },
+            paneExists: { _, _ in true },
+            discoverTarget: { _, _, _ in .init(instance: nil, issue: nil) },
+            sendMessage: { _, _ in nil },
+            lookupMessage: { _ in nil },
+            authorizeReader: { _, _ in false },
+            readinessTimeout: .milliseconds(10),
+            readinessPollInterval: .milliseconds(5)
+        )
+
+        let light = try #require(await service.prepare(source, includePreview: false))
+        #expect(inspectCount == 0)
+        #expect(light.preview == nil)
+        #expect(light.unavailableReason == nil)
+        #expect(light.targets.map(\.pluginID) == ["codex", "claude-code"])
+
+        let full = try #require(await service.prepare(source, includePreview: true))
+        #expect(inspectCount == 2)
+        #expect(full.preview?.totalItemCount == 1)
+        await service.shutdown()
+    }
 }

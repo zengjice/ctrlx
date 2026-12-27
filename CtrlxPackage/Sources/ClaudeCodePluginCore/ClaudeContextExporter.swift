@@ -822,9 +822,23 @@ extension ClaudeCodePluginCore: AgentChatHistoryProviding {
         afterCursor: String?
     ) async throws -> AgentHandoffExport {
         let located = try await locateHistory(sessionID: sessionID, invocation: invocation)
-        return try ClaudeContextExporter.export(
+        return try await Self.readHandoffHistory(
             sessionID: sessionID,
             filePath: located.filePath,
+            afterCursor: afterCursor
+        )
+    }
+
+    @concurrent
+    private nonisolated static func readHandoffHistory(
+        sessionID: String,
+        filePath: String,
+        afterCursor: String?
+    ) async throws -> AgentHandoffExport {
+        try Task.checkCancellation()
+        return try ClaudeContextExporter.export(
+            sessionID: sessionID,
+            filePath: filePath,
             afterCursor: afterCursor
         )
     }

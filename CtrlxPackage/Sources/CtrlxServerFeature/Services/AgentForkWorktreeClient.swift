@@ -22,22 +22,40 @@ actor AgentForkWorktreeManager {
     @Dependency(ProcessRunner.self) private var processes
 
     func inspect(_ directory: String) async throws -> AgentForkWorktree {
-        let rootPath = try await git(directory, ["rev-parse", "--show-toplevel"])
+        try await inspect(directory, includeStatus: true)
+    }
+
+    private func inspect(_ directory: String, includeStatus: Bool) async throws -> AgentForkWorktree {
+        let rootPath = try await gitCancellable(directory, ["rev-parse", "--show-toplevel"])
         let root = URL(fileURLWithPath: rootPath).resolvingSymlinksInPath().path
-        let head = try await git(directory, ["rev-parse", "--verify", "HEAD"])
-        let worktrees = try await git(directory, ["worktree", "list", "--porcelain", "-z"])
-        guard let primary = worktrees.split(separator: "\0").first(where: { $0.hasPrefix("worktree ") }) else {
-            throw AgentForkError("Git did not return a primary worktree.")
-        }
         let canonical = URL(fileURLWithPath: directory).resolvingSymlinksInPath().path
         guard canonical == root || canonical.hasPrefix(root + "/") else {
             throw AgentForkError("The source directory is outside its Git worktree.")
         }
         let relative = canonical == root ? "" : String(canonical.dropFirst(root.count + 1))
-        let dirty = try await git(root, ["status", "--porcelain", "--untracked-files=normal"])
+
+        // Run independent read-only git queries concurrently after confirming
+        // `directory` belongs to a Git repository; all probes stop immediately
+        // if the parent task fails or is cancelled (R06).
+        async let headTask = gitCancellable(directory, ["rev-parse", "--verify", "HEAD"])
+        async let worktreesTask = gitCancellable(directory, ["worktree", "list", "--porcelain", "-z"])
+        async let dirtyTask: String = includeStatus
+            ? try await gitCancellable(root, ["status", "--porcelain", "--untracked-files=normal"])
+            : ""
+
+        let head = try await headTask
+        let worktrees = try await worktreesTask
+        let dirty = try await dirtyTask
+
+        guard let primary = worktrees.split(separator: "\0").first(where: { $0.hasPrefix("worktree ") }) else {
+            throw AgentForkError("Git did not return a primary worktree.")
+        }
         return AgentForkWorktree(
-            repositoryRoot: root, primaryRoot: URL(fileURLWithPath: String(primary.dropFirst("worktree ".count))).resolvingSymlinksInPath().path,
-            head: head, relativeDirectory: relative, hasUncommittedChanges: !dirty.isEmpty
+            repositoryRoot: root,
+            primaryRoot: URL(fileURLWithPath: String(primary.dropFirst("worktree ".count))).resolvingSymlinksInPath().path,
+            head: head,
+            relativeDirectory: relative,
+            hasUncommittedChanges: !dirty.isEmpty
         )
     }
 
@@ -45,24 +63,35 @@ actor AgentForkWorktreeManager {
         guard AgentForkWorktree.isValidName(request.name) else {
             throw AgentForkError("Use a worktree name starting with a letter or number, followed by letters, numbers, ., _ or -.")
         }
-        let plan = try await inspect(directory)
+        let plan = try await inspect(directory, includeStatus: !request.allowUncommittedChanges)
         try validate(plan, request: request)
         let path = plan.directory(name: request.name)
         let branch = request.name
         let files = FileManager.default
         guard !files.fileExists(atPath: path) else { throw AgentForkError("Worktree directory already exists: \(path). Choose a different name.") }
-        _ = try await git(plan.repositoryRoot, ["check-ref-format", "--branch", branch])
-        let existing = try await processes.run("/usr/bin/git", ["-C", plan.repositoryRoot, "show-ref", "--verify", "--quiet", "refs/heads/\(branch)"], nil, 15)
+
+        // Run branch syntax, branch collision, and ignore-rule probes concurrently
+        // on cancellable execution paths so any early failure aborts siblings promptly.
+        async let refFormatTask = gitCancellable(plan.repositoryRoot, ["check-ref-format", "--branch", branch])
+        async let existingBranchTask = runGitCancellable(plan.repositoryRoot, ["show-ref", "--verify", "--quiet", "refs/heads/\(branch)"])
+        async let ignoredTask = isWorktreeIgnored(in: plan.primaryRoot, name: request.name)
+
+        _ = try await refFormatTask
+        let existing = try await existingBranchTask
         guard existing.exitCode == 1 else {
             throw AgentForkError(existing.isSuccess ? "Branch already exists: \(branch). Choose a different name." : existing.stderrString)
         }
+        let alreadyIgnored = try await ignoredTask
+
         let parent = URL(fileURLWithPath: path).deletingLastPathComponent()
         guard parent.resolvingSymlinksInPath().path == plan.primaryRoot + "/.worktrees" else {
             throw AgentForkError("The .worktrees directory must not redirect outside the primary repository.")
         }
         try files.createDirectory(at: parent, withIntermediateDirectories: true)
-        try await ignoreWorktrees(in: plan.primaryRoot, name: request.name)
-        try validate(try await inspect(directory), request: request)
+        if !alreadyIgnored {
+            try await ignoreWorktrees(in: plan.primaryRoot, name: request.name)
+        }
+        try await reverifyBeforeCheckout(directory: directory, repositoryRoot: plan.repositoryRoot, request: request)
         do {
             _ = try await git(plan.repositoryRoot, ["worktree", "add", "-b", branch, "--", path, plan.head], timeout: 120)
             let target = plan.relativeDirectory.isEmpty ? path : (path as NSString).appendingPathComponent(plan.relativeDirectory)
@@ -70,6 +99,27 @@ actor AgentForkWorktreeManager {
             return try await directories.resolve(target)
         } catch {
             throw AgentForkError("Worktree creation did not finish: \(error.localizedDescription)\nCheck \(path) and branch \(branch) before retrying; any created worktree is kept.")
+        }
+    }
+
+    /// Lightweight TOCTOU re-check immediately before `git worktree add` without
+    /// re-running `rev-parse --show-toplevel` or `worktree list`.
+    private func reverifyBeforeCheckout(
+        directory: String,
+        repositoryRoot: String,
+        request: ForkAgentSession.Worktree
+    ) async throws {
+        async let headTask = gitCancellable(directory, ["rev-parse", "--verify", "HEAD"])
+        async let dirtyTask: String = request.allowUncommittedChanges
+            ? ""
+            : try await gitCancellable(repositoryRoot, ["status", "--porcelain", "--untracked-files=normal"])
+        let head = try await headTask
+        let dirty = try await dirtyTask
+        guard head == request.expectedHead else {
+            throw AgentForkError("Source HEAD changed. Refresh the worktree preview or reopen the form to review the new base commit.")
+        }
+        guard dirty.isEmpty || request.allowUncommittedChanges else {
+            throw AgentForkError("The source has uncommitted or untracked files. Confirm that they will not be copied into the new worktree.")
         }
     }
 
@@ -82,7 +132,7 @@ actor AgentForkWorktreeManager {
 
     private func ignoreWorktrees(in root: String, name: String) async throws {
         if try await isWorktreeIgnored(in: root, name: name) { return }
-        let excludePath = try await git(root, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"])
+        let excludePath = try await gitCancellable(root, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"])
         let url = URL(fileURLWithPath: excludePath)
         let files = FileManager.default
         var contents = files.fileExists(atPath: excludePath) ? try String(contentsOf: url, encoding: .utf8) : ""
@@ -96,9 +146,28 @@ actor AgentForkWorktreeManager {
     }
 
     private func isWorktreeIgnored(in root: String, name: String) async throws -> Bool {
-        let result = try await processes.run("/usr/bin/git", ["-C", root, "check-ignore", "--quiet", "--no-index", ".worktrees/\(name)/"], nil, 15)
+        let result = try await runGitCancellable(root, ["check-ignore", "--quiet", "--no-index", ".worktrees/\(name)/"])
         guard result.exitCode == 0 || result.exitCode == 1 else { throw AgentForkError(result.stderrString) }
         return result.isSuccess
+    }
+
+    private func runGitCancellable(_ directory: String, _ arguments: [String], timeout: TimeInterval = 15) async throws -> ProcessResult {
+        // Pass `--no-optional-locks` on every cancellable read-only Git probe so
+        // `SIGKILL` on cancellation can never leave `.git/index.lock` behind (R06).
+        try await processes.runCancellable(
+            "/usr/bin/git",
+            ["--no-optional-locks", "-C", directory] + arguments,
+            nil,
+            timeout
+        )
+    }
+
+    private func gitCancellable(_ directory: String, _ arguments: [String], timeout: TimeInterval = 15) async throws -> String {
+        let result = try await runGitCancellable(directory, arguments, timeout: timeout)
+        guard result.isSuccess else {
+            throw ProcessRunnerError.executionFailed(exitCode: result.exitCode, stderr: result.stderrString)
+        }
+        return result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func git(_ directory: String, _ arguments: [String], timeout: TimeInterval = 15) async throws -> String {

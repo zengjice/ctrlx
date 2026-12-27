@@ -591,14 +591,21 @@ enum CodexPaginatedRolloutMaterializer {
             // Stream each segment's body records in chronological root-to-leaf order,
             // renumbering ordinals contiguously (1, 2, ...) and rewriting lineage thread IDs.
             var nextOrdinal: UInt64 = 1
+            var writeBuffer = Data()
+            writeBuffer.reserveCapacity(512 * 1_024)
             for segment in lineage.segments {
                 try streamSegmentBody(
                     segment,
                     newSessionID: newSessionID,
                     lineageThreadIDs: lineageThreadIDs,
                     nextOrdinal: &nextOrdinal,
+                    writeBuffer: &writeBuffer,
                     into: outHandle
                 )
+            }
+            if !writeBuffer.isEmpty {
+                try outHandle.write(contentsOf: writeBuffer)
+                writeBuffer.removeAll(keepingCapacity: false)
             }
             try outHandle.synchronize()
             try outHandle.close()
@@ -980,11 +987,171 @@ enum CodexPaginatedRolloutMaterializer {
         )
     }
 
+    private static let rolloutImageMarkerBytes = Data("codex-rollout-image:".utf8)
+    private static let unicodeEscapeMarkerBytes = Data(#"\u"#.utf8)
+    private static let ordinalKeyBytes = Data("ordinal".utf8)
+    private static let writeBufferFlushThreshold = 512 * 1_024
+
+    /// Sound SIMD-accelerated byte prefilter before walking decoded `NSDictionary`
+    /// graphs: under RFC 8259 §7, `@codex-rollout-image:` cannot exist in decoded
+    /// JSON unless the raw line contains either literal `'@'` (0x40) or `'\\'`
+    /// (0x5C, for `\uXXXX`), and specifically `codex-rollout-image:` or `\u`.
+    private static func rawLineMayContainExternalImageRef(_ rawLine: Data) -> Bool {
+        let count = rawLine.count
+        guard count > 0 else { return false }
+        return rawLine.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            let hasAt = memchr(base, 0x40, count) != nil
+            let hasBackslash = memchr(base, 0x5C, count) != nil
+            guard hasAt || hasBackslash else { return false }
+            if hasAt {
+                let foundMarker = rolloutImageMarkerBytes.withUnsafeBytes { needle in
+                    memmem(base, count, needle.baseAddress, rolloutImageMarkerBytes.count) != nil
+                }
+                if foundMarker { return true }
+            }
+            if hasBackslash {
+                return unicodeEscapeMarkerBytes.withUnsafeBytes { needle in
+                    memmem(base, count, needle.baseAddress, unicodeEscapeMarkerBytes.count) != nil
+                }
+            }
+            return false
+        }
+    }
+
+    /// Rewrites the top-level `"ordinal"` integer value directly in raw UTF-8
+    /// JSON bytes without round-tripping through `JSONSerialization.data`.
+    /// Returns `nil` for escaped keys, duplicate top-level `"ordinal"` keys, or
+    /// any unexpected structure so the caller falls back to full serialization.
+    private static func appendRewrittenTopLevelOrdinal(
+        in trimmed: Data,
+        from expectedOldOrdinal: UInt64,
+        to newOrdinal: UInt64,
+        into writeBuffer: inout Data
+    ) -> Bool {
+        let count = trimmed.count
+        guard count >= 2 else { return false }
+        let oldASCII = Array(String(expectedOldOrdinal).utf8)
+        let matchRange: Range<Int>? = trimmed.withUnsafeBytes { raw -> Range<Int>? in
+            guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            guard bytes[0] == 0x7B else { return nil } // '{'
+
+            func skipWhitespace(_ idx: inout Int) {
+                while idx < count {
+                    let b = bytes[idx]
+                    if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                        idx += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+
+            var depth = 0
+            var i = 0
+            var foundRange: Range<Int>?
+            var expectKeyAtDepth1 = false
+
+            while i < count {
+                let b = bytes[i]
+                if b == 0x22 { // '"'
+                    let strStart = i + 1
+                    i += 1
+                    var hasEscape = false
+                    while i < count {
+                        let c = bytes[i]
+                        if c == 0x5C { // '\'
+                            hasEscape = true
+                            i += 2
+                            continue
+                        }
+                        if c == 0x22 {
+                            break
+                        }
+                        i += 1
+                    }
+                    guard i < count else { return nil }
+                    let strEnd = i
+                    i += 1 // past closing '"'
+
+                    if depth == 1, expectKeyAtDepth1 {
+                        expectKeyAtDepth1 = false
+                        // Top-level key with `\u` escapes might spell "ordinal".
+                        if hasEscape {
+                            return nil
+                        }
+                        let isOrdinalKey: Bool
+                        if strEnd - strStart == ordinalKeyBytes.count {
+                            isOrdinalKey = ordinalKeyBytes.withUnsafeBytes { keyRaw in
+                                memcmp(bytes.advanced(by: strStart), keyRaw.baseAddress, ordinalKeyBytes.count) == 0
+                            }
+                        } else {
+                            isOrdinalKey = false
+                        }
+                        if isOrdinalKey {
+                            guard foundRange == nil else { return nil }
+                            skipWhitespace(&i)
+                            guard i < count, bytes[i] == 0x3A else { return nil } // ':'
+                            i += 1
+                            skipWhitespace(&i)
+                            let valStart = i
+                            while i < count, bytes[i] >= 0x30, bytes[i] <= 0x39 {
+                                i += 1
+                            }
+                            let valEnd = i
+                            guard valEnd - valStart == oldASCII.count else { return nil }
+                            for k in 0..<oldASCII.count where bytes[valStart + k] != oldASCII[k] {
+                                return nil
+                            }
+                            // Verify value is cleanly terminated (not e.g. `1.0` or `1e0`).
+                            if i < count {
+                                let next = bytes[i]
+                                guard next == 0x2C || next == 0x7D || next == 0x20 || next == 0x09 || next == 0x0A || next == 0x0D else {
+                                    return nil
+                                }
+                            }
+                            foundRange = valStart..<valEnd
+                        }
+                    }
+                    continue
+                }
+
+                if b == 0x7B { // '{'
+                    depth += 1
+                    if depth == 1 {
+                        expectKeyAtDepth1 = true
+                    }
+                } else if b == 0x7D { // '}'
+                    depth -= 1
+                    if depth < 0 { return nil }
+                } else if b == 0x5B { // '['
+                    depth += 1
+                } else if b == 0x5D { // ']'
+                    depth -= 1
+                    if depth < 0 { return nil }
+                } else if b == 0x2C, depth == 1 { // ','
+                    expectKeyAtDepth1 = true
+                }
+                i += 1
+            }
+            return depth == 0 ? foundRange : nil
+        }
+
+        guard let range = matchRange else { return false }
+        let start = trimmed.startIndex
+        writeBuffer.append(trimmed[start..<trimmed.index(start, offsetBy: range.lowerBound)])
+        writeBuffer.append(contentsOf: String(newOrdinal).utf8)
+        writeBuffer.append(trimmed[trimmed.index(start, offsetBy: range.upperBound)..<trimmed.endIndex])
+        writeBuffer.append(0x0A)
+        return true
+    }
+
     private static func streamSegmentBody(
         _ segment: LineageSegment,
         newSessionID: String,
         lineageThreadIDs: Set<String>,
         nextOrdinal: inout UInt64,
+        writeBuffer: inout Data,
         into outHandle: FileHandle
     ) throws {
         guard segment.isPaginated, let startOrdinal = segment.headerOrdinal else {
@@ -1017,9 +1184,17 @@ enum CodexPaginatedRolloutMaterializer {
 
         let role = segment.ordinalExclusiveLimit == nil ? "source" : "ancestor"
         var buffer = Data()
-        let chunkSize = 65_536
+        let chunkSize = 256 * 1_024
+        buffer.reserveCapacity(chunkSize * 2)
         var sawFirstNonEmptyLine = false
         var reachedLimit = false
+
+        func flushWriteBufferIfNeeded() throws {
+            if writeBuffer.count >= writeBufferFlushThreshold {
+                try outHandle.write(contentsOf: writeBuffer)
+                writeBuffer.removeAll(keepingCapacity: true)
+            }
+        }
 
         func processLine(_ rawLine: Data, isTrailingPartial: Bool) throws {
             let trimmed = trimASCIIWhitespace(rawLine)
@@ -1083,12 +1258,13 @@ enum CodexPaginatedRolloutMaterializer {
                 if recordType == "session_meta" {
                     return // Keep only the cloned target line-0 session_meta.
                 }
-                if containsExternalImageBlobField(in: obj) {
+                if rawLineMayContainExternalImageRef(trimmed), containsExternalImageBlobField(in: obj) {
                     throw CodexCrossAccountForkError.rpcFailed(
                         code: nil,
                         message: "This paginated Codex session references external image blobs (@codex-rollout-image:) that cannot be cloned across accounts directly. Use Context Fork (--context) instead."
                     )
                 }
+                var didMutatePayload = false
                 if recordType == "event_msg", var payload = obj["payload"] as? [String: Any] {
                     if (payload["type"] as? String) == "thread_settings_applied" {
                         return // Stale source account settings; thread/resume writes fresh target settings.
@@ -1097,16 +1273,36 @@ enum CodexPaginatedRolloutMaterializer {
                        lineageThreadIDs.contains(rawThreadID.lowercased()) {
                         payload["thread_id"] = newSessionID
                         obj["payload"] = payload
+                        didMutatePayload = true
                     }
                 }
-                obj["ordinal"] = nextOrdinal
+                let assignedOrdinal = nextOrdinal
                 nextOrdinal += 1
-                var outBytes = try JSONSerialization.data(
+                if !didMutatePayload {
+                    if ord == assignedOrdinal {
+                        writeBuffer.append(trimmed)
+                        writeBuffer.append(0x0A)
+                        try flushWriteBufferIfNeeded()
+                        return
+                    }
+                    if appendRewrittenTopLevelOrdinal(
+                        in: trimmed,
+                        from: ord,
+                        to: assignedOrdinal,
+                        into: &writeBuffer
+                    ) {
+                        try flushWriteBufferIfNeeded()
+                        return
+                    }
+                }
+                obj["ordinal"] = assignedOrdinal
+                let outBytes = try JSONSerialization.data(
                     withJSONObject: obj,
                     options: [.withoutEscapingSlashes]
                 )
-                outBytes.append(0x0A)
-                try outHandle.write(contentsOf: outBytes)
+                writeBuffer.append(outBytes)
+                writeBuffer.append(0x0A)
+                try flushWriteBufferIfNeeded()
             }
         }
 
@@ -1119,10 +1315,18 @@ enum CodexPaginatedRolloutMaterializer {
                 break
             }
             buffer.append(chunk)
-            while !reachedLimit, let nl = buffer.firstIndex(of: 0x0A) {
-                let line = Data(buffer[..<nl])
-                buffer.removeSubrange(...nl)
+            var cursor = buffer.startIndex
+            while !reachedLimit, let nl = buffer[cursor...].firstIndex(of: 0x0A) {
+                let line = Data(buffer[cursor..<nl])
+                cursor = buffer.index(after: nl)
                 try processLine(line, isTrailingPartial: false)
+            }
+            if cursor > buffer.startIndex {
+                if cursor == buffer.endIndex {
+                    buffer.removeAll(keepingCapacity: true)
+                } else {
+                    buffer.removeSubrange(buffer.startIndex..<cursor)
+                }
             }
         }
 
