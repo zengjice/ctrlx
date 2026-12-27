@@ -254,6 +254,14 @@ struct CodexNativeControlTests {
                         }
                     }
                 }
+                func sendJSONFrame(_ fd: Int32, _ object: [String: Any]) {
+                    do {
+                        let payload = try JSONSerialization.data(withJSONObject: object)
+                        sendFrame(fd, opcode: 0x01, payload: payload)
+                    } catch {
+                        Issue.record("Could not encode mock Codex frame: \(error)")
+                    }
+                }
                 func recvFrame(_ fd: Int32) -> (opcode: UInt8, payload: Data)? {
                     guard let hdr = readExact(fd, 2) else { return nil }
                     let first = hdr[0]
@@ -327,14 +335,11 @@ struct CodexNativeControlTests {
                             // Exercise ping/pong + unsolicited notification before responding!
                             sendFrame(conn, opcode: 0x09, payload: Data("ping!".utf8))
                             _ = recvFrame(conn) // expect pong
-                            let notif = try! JSONSerialization.data(withJSONObject: ["method": "status/heartbeat", "params": [:]])
-                            sendFrame(conn, opcode: 0x01, payload: notif)
-                            let reply = try! JSONSerialization.data(withJSONObject: ["id": mid, "result": ["serverInfo": ["name": "mock"]]])
-                            sendFrame(conn, opcode: 0x01, payload: reply)
+                            sendJSONFrame(conn, ["method": "status/heartbeat", "params": [:]])
+                            sendJSONFrame(conn, ["id": mid, "result": ["serverInfo": ["name": "mock"]]])
                         } else if method == "thread/loaded/list" {
                             let loaded = state.lock.withLock { state.loadedIDs }
-                            let reply = try! JSONSerialization.data(withJSONObject: ["id": mid, "result": ["data": loaded]])
-                            sendFrame(conn, opcode: 0x01, payload: reply)
+                            sendJSONFrame(conn, ["id": mid, "result": ["data": loaded]])
                         } else if method == "model/list" {
                             let cursor = params["cursor"] as? String
                             if cursor == nil {
@@ -362,8 +367,7 @@ struct CodexNativeControlTests {
                                         "defaultReasoningEffort": "high",
                                     ])
                                 }
-                                let reply = try! JSONSerialization.data(withJSONObject: ["id": mid, "result": ["data": page1, "nextCursor": "p2"]])
-                                sendFrame(conn, opcode: 0x01, payload: reply)
+                                sendJSONFrame(conn, ["id": mid, "result": ["data": page1, "nextCursor": "p2"]])
                             } else {
                                 let page2: [[String: Any]] = [[
                                     "id": "gpt-5.4-mini",
@@ -372,15 +376,13 @@ struct CodexNativeControlTests {
                                     "supportedReasoningEfforts": [["reasoningEffort": "medium"]],
                                     "defaultReasoningEffort": "medium",
                                 ]]
-                                let reply = try! JSONSerialization.data(withJSONObject: ["id": mid, "result": ["data": page2, "nextCursor": NSNull()]])
-                                sendFrame(conn, opcode: 0x01, payload: reply)
+                                sendJSONFrame(conn, ["id": mid, "result": ["data": page2, "nextCursor": NSNull()]])
                             }
                         } else if method == "thread/read" {
                             let (tid, curModel, curEffort) = state.lock.withLock { (state.threadReadID, state.currentModel, state.currentEffort) }
                             var threadObj: [String: Any] = ["id": tid, "model": curModel]
                             if let curEffort { threadObj["reasoningEffort"] = curEffort }
-                            let reply = try! JSONSerialization.data(withJSONObject: ["id": mid, "result": ["thread": threadObj]])
-                            sendFrame(conn, opcode: 0x01, payload: reply)
+                            sendJSONFrame(conn, ["id": mid, "result": ["thread": threadObj]])
                         }
                     }
                 }
@@ -415,7 +417,7 @@ struct CodexNativeControlTests {
                 binding: binding,
                 processID: selfPID,
                 conversationID: convID,
-                timeout: 5.0,
+                timeout: 5,
                 forceRefresh: false,
                 verifyPeerPID: true
             ))
@@ -436,7 +438,7 @@ struct CodexNativeControlTests {
                 binding: binding,
                 processID: selfPID,
                 conversationID: convID,
-                timeout: 5.0,
+                timeout: 5,
                 forceRefresh: false,
                 verifyPeerPID: true
             ))
@@ -449,7 +451,7 @@ struct CodexNativeControlTests {
                 binding: binding,
                 processID: selfPID,
                 conversationID: convID,
-                timeout: 5.0,
+                timeout: 5,
                 forceRefresh: true,
                 verifyPeerPID: true
             ))
@@ -463,7 +465,7 @@ struct CodexNativeControlTests {
                     binding: binding,
                     processID: selfPID,
                     conversationID: convID,
-                    timeout: 5.0,
+                    timeout: 5,
                     forceRefresh: false,
                     verifyPeerPID: true
                 )
@@ -487,7 +489,7 @@ struct CodexNativeControlTests {
                     binding: wrongPeer,
                     processID: selfPID,
                     conversationID: convID,
-                    timeout: 5.0,
+                    timeout: 5,
                     forceRefresh: false,
                     verifyPeerPID: true
                 )
@@ -501,7 +503,7 @@ struct CodexNativeControlTests {
                     binding: binding,
                     processID: selfPID,
                     conversationID: convID,
-                    timeout: 10.0,
+                    timeout: 10,
                     forceRefresh: false,
                     verifyPeerPID: true
                 )

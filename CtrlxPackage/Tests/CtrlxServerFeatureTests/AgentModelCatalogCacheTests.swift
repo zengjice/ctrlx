@@ -31,11 +31,11 @@ struct AgentModelCatalogCacheTests {
         let key = AgentModelCatalogScopeKey.make(
             pluginID: "codex",
             context: AgentModelContext(
-                invocation: .init(executable: bin.path, arguments: [], configurationRoots: ["CODEX_HOME": root.path], providerID: "openai", version: "codex-cli 0.180.0"),
+                invocation: .init(executable: bin.path, arguments: [], configurationRoots: ["CODEX_HOME": root.path], providerID: "openai", version: "codex-cli 0.180.1"),
                 environment: ["CODEX_HOME": root.path],
                 directory: root.path,
                 discoveryExecutable: bin.path,
-                discoveryVersion: "codex-cli 0.180.0"
+                discoveryVersion: "codex-cli 0.180.1"
             ),
             pluginSettingsData: Data("{}".utf8)
         )
@@ -88,7 +88,7 @@ struct AgentModelCatalogCacheTests {
         // Wait for async disk persistence, then verify file mode 0600 and zero raw paths on disk.
         await cache.flushDiskPersistenceForTesting()
         let diskBytes = try Data(contentsOf: diskURL)
-        let diskText = String(decoding: diskBytes, as: UTF8.self)
+        let diskText = try #require(String(bytes: diskBytes, encoding: .utf8))
         #expect(!diskText.contains(root.path))
         var st = stat()
         #expect(stat(diskURL.path, &st) == 0)
@@ -127,11 +127,11 @@ struct AgentModelCatalogCacheTests {
         let keyAfterEdit = AgentModelCatalogScopeKey.make(
             pluginID: "codex",
             context: AgentModelContext(
-                invocation: .init(executable: bin.path, arguments: [], configurationRoots: ["CODEX_HOME": root.path], providerID: "openai", version: "codex-cli 0.180.0"),
+                invocation: .init(executable: bin.path, arguments: [], configurationRoots: ["CODEX_HOME": root.path], providerID: "openai", version: "codex-cli 0.180.1"),
                 environment: ["CODEX_HOME": root.path],
                 directory: root.path,
                 discoveryExecutable: bin.path,
-                discoveryVersion: "codex-cli 0.180.0"
+                discoveryVersion: "codex-cli 0.180.1"
             ),
             pluginSettingsData: Data("{}".utf8)
         )
@@ -277,11 +277,11 @@ struct AgentModelCatalogCacheTests {
             $0[AgentSessionIdentityClient.self].runtimeID = { _ in "rt-1" }
             $0[WorkspaceAgentProcessClient.self].modelContext = { _, _, _, _ in
                 AgentModelContext(
-                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.0"),
+                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.1"),
                     environment: [:],
                     directory: root.path,
                     discoveryExecutable: bin.path,
-                    discoveryVersion: "codex-cli 0.180.0"
+                    discoveryVersion: "codex-cli 0.180.1"
                 )
             }
             $0[ProcessRunner.self].run = { executable, args, _, _ in
@@ -354,7 +354,7 @@ struct AgentModelCatalogCacheTests {
                 $0[SimulatorSystemClient.self] = SimulatorSystemClient()
                 $0[LoginShellPath.self] = .testValue
                 $0[AgentCLIClient.self].inspect = { _, _ in
-                    .available(path: bin.path, version: "codex-cli 0.180.0")
+                    .available(path: bin.path, version: "codex-cli 0.180.1")
                 }
                 $0[ProcessRunner.self].runWithExactEnvironment = { _, _, _, _, _, _ in
                     while orbieHoldBG.value { try await Task.sleep(for: .milliseconds(15)) }
@@ -398,11 +398,11 @@ struct AgentModelCatalogCacheTests {
             let diskKey = AgentModelCatalogScopeKey.make(
                 pluginID: "codex",
                 context: AgentModelContext(
-                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.0"),
+                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.1"),
                     environment: [:],
                     directory: FileManager.default.homeDirectoryForCurrentUser.path,
                     discoveryExecutable: bin.path,
-                    discoveryVersion: "codex-cli 0.180.0"
+                    discoveryVersion: "codex-cli 0.180.1"
                 ),
                 pluginSettingsData: Data("{}".utf8)
             )
@@ -542,11 +542,11 @@ struct AgentModelCatalogCacheTests {
         let codexKey = AgentModelCatalogScopeKey.make(
             pluginID: "codex",
             context: AgentModelContext(
-                invocation: .init(executable: "/nonexistent/codex", arguments: [], version: "codex-cli 0.180.0"),
+                invocation: .init(executable: "/nonexistent/codex", arguments: [], version: "codex-cli 0.180.1"),
                 environment: [:],
                 directory: root.path,
                 discoveryExecutable: "/nonexistent/codex",
-                discoveryVersion: "codex-cli 0.180.0"
+                discoveryVersion: "codex-cli 0.180.1"
             ),
             pluginSettingsData: Data("{}".utf8)
         )
@@ -668,11 +668,11 @@ struct AgentModelCatalogCacheTests {
             $0[AgentSessionIdentityClient.self].runtimeID = { _ in "rt-1" }
             $0[WorkspaceAgentProcessClient.self].modelContext = { _, _, _, _ in
                 AgentModelContext(
-                    invocation: .init(executable: "/fixture/codex", arguments: [], version: "codex-cli 0.180.0"),
+                    invocation: .init(executable: "/fixture/codex", arguments: [], version: "codex-cli 0.180.1"),
                     environment: [:],
                     directory: root.path,
                     discoveryExecutable: "/fixture/codex",
-                    discoveryVersion: "codex-cli 0.180.0"
+                    discoveryVersion: "codex-cli 0.180.1"
                 )
             }
             $0[ProcessRunner.self].run = { executable, args, _, _ in
@@ -792,11 +792,11 @@ struct AgentModelCatalogCacheTests {
         let key = AgentModelCatalogScopeKey.make(
             pluginID: "codex",
             context: AgentModelContext(
-                invocation: .init(executable: "/nonexistent/codex", arguments: [], version: "codex-cli 0.180.0"),
+                invocation: .init(executable: "/nonexistent/codex", arguments: [], version: "codex-cli 0.180.1"),
                 environment: [:],
                 directory: "/tmp",
                 discoveryExecutable: "/nonexistent/codex",
-                discoveryVersion: "codex-cli 0.180.0"
+                discoveryVersion: "codex-cli 0.180.1"
             ),
             pluginSettingsData: Data("{}".utf8)
         )
@@ -1047,11 +1047,11 @@ struct AgentModelCatalogCacheTests {
             $0[WorkspaceAgentProcessClient.self].modelContext = { _, _, _, _ in
                 contextCalls.withValue { $0 += 1 }
                 return AgentModelContext(
-                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.0"),
+                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.1"),
                     environment: [:],
                     directory: root.path,
                     discoveryExecutable: bin.path,
-                    discoveryVersion: "codex-cli 0.180.0"
+                    discoveryVersion: "codex-cli 0.180.1"
                 )
             }
             $0[ProcessRunner.self].run = { executable, args, _, _ in
@@ -1137,11 +1137,11 @@ struct AgentModelCatalogCacheTests {
         let key = AgentModelCatalogScopeKey.make(
             pluginID: "codex",
             context: AgentModelContext(
-                invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.0"),
+                invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.1"),
                 environment: [:],
                 directory: root.path,
                 discoveryExecutable: bin.path,
-                discoveryVersion: "codex-cli 0.180.0"
+                discoveryVersion: "codex-cli 0.180.1"
             ),
             pluginSettingsData: Data("{}".utf8)
         )
@@ -1183,18 +1183,18 @@ struct AgentModelCatalogCacheTests {
             $0[SecretsService.self] = .inMemory()
             $0[SimulatorSystemClient.self] = SimulatorSystemClient()
             $0[LoginShellPath.self] = .testValue
-            $0[AgentCLIClient.self].inspect = { _, _ in .available(path: bin.path, version: "codex-cli 0.180.0") }
+            $0[AgentCLIClient.self].inspect = { _, _ in .available(path: bin.path, version: "codex-cli 0.180.1") }
             $0[CodexNativeChatClient.self].binding = { _, _ in nil }
             $0[AgentSessionIdentityClient.self].runtimeID = { _ in "rt-1" }
             $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in convID }
             $0[AgentSessionIdentityClient.self].codexNavigationSessionIDAtLaunch = { _, _ in convID }
             $0[WorkspaceAgentProcessClient.self].modelContext = { _, _, _, _ in
                 AgentModelContext(
-                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.0"),
+                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.1"),
                     environment: [:],
                     directory: root.path,
                     discoveryExecutable: bin.path,
-                    discoveryVersion: "codex-cli 0.180.0"
+                    discoveryVersion: "codex-cli 0.180.1"
                 )
             }
             $0[ProcessRunner.self].runWithLaunch = { _, _, _, _, launch in
@@ -1304,11 +1304,11 @@ struct AgentModelCatalogCacheTests {
             $0[AgentSessionIdentityClient.self].codexNavigationSessionIDAtLaunch = { _, _ in convID }
             $0[WorkspaceAgentProcessClient.self].modelContext = { _, _, _, _ in
                 AgentModelContext(
-                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.0"),
+                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.1"),
                     environment: [:],
                     directory: root.path,
                     discoveryExecutable: bin.path,
-                    discoveryVersion: "codex-cli 0.180.0"
+                    discoveryVersion: "codex-cli 0.180.1"
                 )
             }
             $0[ProcessRunner.self].runWithLaunch = { _, _, _, _, launch in
@@ -1440,15 +1440,15 @@ struct AgentModelCatalogCacheTests {
             $0[SecretsService.self] = .inMemory()
             $0[SimulatorSystemClient.self] = SimulatorSystemClient()
             $0[LoginShellPath.self] = .testValue
-            $0[AgentCLIClient.self].inspect = { _, _ in .available(path: bin.path, version: "codex-cli 0.180.0") }
+            $0[AgentCLIClient.self].inspect = { _, _ in .available(path: bin.path, version: "codex-cli 0.180.1") }
             $0[AgentSessionIdentityClient.self].runtimeID = { _ in "rt-1" }
             $0[WorkspaceAgentProcessClient.self].modelContext = { _, _, _, _ in
                 AgentModelContext(
-                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.0"),
+                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.1"),
                     environment: [:],
                     directory: root.path,
                     discoveryExecutable: bin.path,
-                    discoveryVersion: "codex-cli 0.180.0"
+                    discoveryVersion: "codex-cli 0.180.1"
                 )
             }
             $0[ProcessRunner.self].run = { executable, args, _, _ in
@@ -1575,11 +1575,11 @@ struct AgentModelCatalogCacheTests {
             $0[AgentSessionIdentityClient.self].codexNavigationSessionIDAtLaunch = { _, _ in convID }
             $0[WorkspaceAgentProcessClient.self].modelContext = { _, _, _, _ in
                 AgentModelContext(
-                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.0"),
+                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.1"),
                     environment: [:],
                     directory: root.path,
                     discoveryExecutable: bin.path,
-                    discoveryVersion: "codex-cli 0.180.0"
+                    discoveryVersion: "codex-cli 0.180.1"
                 )
             }
             $0[ProcessRunner.self].runWithLaunch = { _, _, _, _, launch in

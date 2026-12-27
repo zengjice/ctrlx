@@ -323,8 +323,11 @@ final class AgentHandoffService {
                !ancestors.isEmpty {
                 for record in ancestors {
                     let issue: String?
-                    do { issue = try await inspectSource(record.source, record.source.workspaceIdentity, nil).unavailableReason }
-                    catch { issue = error.localizedDescription }
+                    do {
+                        issue = try await inspectSource(record.source, record.source.workspaceIdentity, nil).unavailableReason
+                    } catch {
+                        issue = error.localizedDescription
+                    }
                     result.returnTargets.append(.init(id: record.id, source: record.source, unavailableReason: issue))
                 }
             }
@@ -402,8 +405,11 @@ final class AgentHandoffService {
             if merged.didMergeParent {
                 for record in try await store.ancestors(pluginID: source.pluginID, conversationID: source.sessionID) {
                     let issue: String?
-                    do { issue = try await inspectSource(record.source, record.source.workspaceIdentity, nil).unavailableReason }
-                    catch { issue = error.localizedDescription }
+                    do {
+                        issue = try await inspectSource(record.source, record.source.workspaceIdentity, nil).unavailableReason
+                    } catch {
+                        issue = error.localizedDescription
+                    }
                     result.returnTargets.append(.init(id: record.id, source: record.source, unavailableReason: issue))
                 }
             }

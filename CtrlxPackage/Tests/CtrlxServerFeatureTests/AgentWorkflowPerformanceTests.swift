@@ -282,7 +282,7 @@ struct AgentWorkflowPerformanceTests {
 
         let codexBin = root.appendingPathComponent("codex-fake")
         let claudeBin = root.appendingPathComponent("claude-fake")
-        try Data("#!/bin/sh\necho codex-cli 0.180.0\n".utf8).write(to: codexBin)
+        try Data("#!/bin/sh\necho codex-cli 0.180.1\n".utf8).write(to: codexBin)
         try Data("#!/bin/sh\necho 2.1.358\n".utf8).write(to: claudeBin)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: codexBin.path)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: claudeBin.path)
@@ -318,7 +318,7 @@ struct AgentWorkflowPerformanceTests {
                     guard FileManager.default.isExecutableFile(atPath: codexBin.path) else {
                         return .missing
                     }
-                    return .available(path: codexBin.path, version: "codex-cli 0.180.0", requiresPathRepair: false)
+                    return .available(path: codexBin.path, version: "codex-cli 0.180.1", requiresPathRepair: false)
                 case .claudeCode:
                     guard FileManager.default.isExecutableFile(atPath: claudeBin.path) else {
                         return .missing
@@ -370,7 +370,7 @@ struct AgentWorkflowPerformanceTests {
             #expect(inspectCounts.value["claude-code"] == 1)
 
             // 3. Binary modification on disk invalidates ONLY the modified engine immediately.
-            try Data("#!/bin/sh\necho codex-cli 0.181.0 --updated\n".utf8).write(to: codexBin)
+            try Data("#!/bin/sh\necho codex-cli 0.181.1 --updated\n".utf8).write(to: codexBin)
             _ = try await coordinator.workflowLaunchCatalog(pluginID: nil, providerID: nil, refresh: false)
             #expect(inspectCounts.value["codex"] == 2)
             #expect(inspectCounts.value["claude-code"] == 1)
@@ -428,7 +428,7 @@ struct AgentWorkflowPerformanceTests {
 
         let codexBin = root.appendingPathComponent("codex-midprobe")
         let traexBin = root.appendingPathComponent("traex-midprobe")
-        try Data("#!/bin/sh\necho codex-cli 0.180.0\n".utf8).write(to: codexBin)
+        try Data("#!/bin/sh\necho codex-cli 0.180.1\n".utf8).write(to: codexBin)
         try Data("#!/bin/sh\necho traecli 1.0.0\n".utf8).write(to: traexBin)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: codexBin.path)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: traexBin.path)
@@ -532,8 +532,8 @@ struct AgentWorkflowPerformanceTests {
                 }
                 if call == 1 {
                     await codexGate.markEnteredAndWait()
-                    // Old process still reports supported 0.180.0 even though the file on disk was downgraded/replaced.
-                    return .available(path: codexBin.path, version: "codex-cli 0.180.0", requiresPathRepair: false)
+                    // Old process still reports supported 0.180.1 even though the file on disk was downgraded/replaced.
+                    return .available(path: codexBin.path, version: "codex-cli 0.180.1", requiresPathRepair: false)
                 }
                 return .available(path: codexBin.path, version: "codex-cli 0.0.1", requiresPathRepair: false)
             }
@@ -589,10 +589,10 @@ struct AgentWorkflowPerformanceTests {
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: codexBin.path)
             codexGate.release()
             let staleResult = await codexTask.value
-            #expect(staleResult.cliVersion == "codex-cli 0.180.0")
+            #expect(staleResult.cliVersion == "codex-cli 0.180.1")
             #expect(codexCalls.value == 1)
 
-            // The stale 0.180.0 result must NOT be cached against the new binary's fingerprint.
+            // The stale 0.180.1 result must NOT be cached against the new binary's fingerprint.
             let nextCatalog = try await coordinator.workflowLaunchCatalog(pluginID: nil, providerID: nil, refresh: false)
             #expect(codexCalls.value == 2)
             #expect(nextCatalog.engines.first { $0.id == "codex" }?.unavailableReason?.contains("0.0.1") == true)
@@ -701,7 +701,8 @@ struct AgentWorkflowPerformanceTests {
                 argv0: { pid in pid == 200 ? "/opt/homebrew/bin/codex" : nil }
             )
         )
-        let text = try #require(otherUserAndZombieSkipped.map { String(decoding: $0, as: UTF8.self) })
+        let data = try #require(otherUserAndZombieSkipped)
+            let text = try #require(String(bytes: data, encoding: .utf8))
         #expect(text.contains("100 1 zsh\n"))
         #expect(text.contains("200 100 codex\n"))
     }
@@ -792,10 +793,10 @@ struct AgentWorkflowPerformanceTests {
             #expect(versions == Array(repeating: "codex-cli 0.180.1", count: 8))
 
             // Modifying the binary invalidates the cached fingerprint and triggers exactly one new probe.
-            currentVersion.setValue("codex-cli 0.181.0")
-            try Data("#!/bin/sh\necho codex-cli 0.181.0 --updated\n".utf8).write(to: bin)
+            currentVersion.setValue("codex-cli 0.181.1")
+            try Data("#!/bin/sh\necho codex-cli 0.181.1 --updated\n".utf8).write(to: bin)
             let updated = await client.version(bin.path)
-            #expect(updated == "codex-cli 0.181.0")
+            #expect(updated == "codex-cli 0.181.1")
             #expect(versionSpawns.value == 2)
         }
     }

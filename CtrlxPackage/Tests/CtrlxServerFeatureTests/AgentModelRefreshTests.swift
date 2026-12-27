@@ -497,7 +497,7 @@ struct AgentModelRefreshTests {
                 try await Task.sleep(for: .milliseconds(20))
             }
             let elapsed = ContinuousClock.now - t0
-            let elapsedMs = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15
+            let elapsedMs = Double(elapsed.components.seconds) * 1_000 + Double(elapsed.components.attoseconds) / 1e15
             #expect(discoveryCancellations.value == 1)
             #expect(discoveryStarts.value == 2)
             #expect(action("isAccessibilityEnabled", on: button))

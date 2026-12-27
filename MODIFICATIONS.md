@@ -7,6 +7,16 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.59 — Interface updates and faster Agent controls
+
+- Refresh the Mac and iOS interfaces and improve transitions, navigation, and
+  terminal interactions.
+- Load Workflow and Agent model catalogs faster and reduce delays in native
+  model reads.
+- Check Fork sources and create forks with less waiting.
+- Keep Antigravity subagent starts separate from the parent session and retain
+  historical Workflow Stop events.
+
 ## 3.1.58 — Workflow detail panels, faster Fork, and browser updates
 
 - Open Mac Workflow details in a non-modal panel and keep working in the

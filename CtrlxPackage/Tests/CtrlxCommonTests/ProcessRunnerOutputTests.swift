@@ -173,7 +173,8 @@ import Testing
             let fm = FileManager.default
             // 1. Direct DarwinProcessTable call (cannot pass by silently falling back to /bin/ps).
             let directData = try #require(DarwinProcessTable.psOutput())
-            let directLines = String(decoding: directData, as: UTF8.self).split(separator: "\n")
+            let directText = try #require(String(bytes: directData, encoding: .utf8))
+            let directLines = directText.split(separator: "\n")
             let myPID = String(getpid())
             let myPPID = String(getppid())
             #expect(directLines.contains { line in
@@ -206,7 +207,7 @@ import Testing
                 try p.run()
                 let data = out.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
-                return String(decoding: data, as: UTF8.self)
+                return try #require(String(bytes: data, encoding: .utf8))
             }
             defer { _ = try? runRaw(tmuxPath, ["-L", sockName, "kill-server"]) }
 
@@ -266,7 +267,9 @@ import Testing
             }
 
             let psMap = parseBasenames(try runRaw("/bin/ps", ["-eo", "pid,ppid,comm"]))
-            let fastMap = parseBasenames(String(decoding: try #require(DarwinProcessTable.psOutput()), as: UTF8.self))
+            let fastData = try #require(DarwinProcessTable.psOutput())
+            let fastText = try #require(String(bytes: fastData, encoding: .utf8))
+            let fastMap = parseBasenames(fastText)
 
             #expect(fastMap[codexPID] == "codex")
             #expect(psMap[codexPID] == "codex")

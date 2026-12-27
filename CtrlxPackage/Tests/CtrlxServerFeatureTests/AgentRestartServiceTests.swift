@@ -798,7 +798,7 @@ struct AgentRestartServiceTests {
             $0[AgentSessionIdentityClient.self].codexSessionID = { pid, _ in
                 pid == "123" ? sessionA : pid == "124" ? sessionB : nil
             }
-            $0[WorkspaceAgentProcessClient.self].invocation = { pid, _ in
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
                 .init(
                     executable: "/opt/homebrew/bin/codex",
                     arguments: [],

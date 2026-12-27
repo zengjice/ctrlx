@@ -474,8 +474,9 @@ public struct AgentForkPanel: View {
                 let defaultTarget = configuration.defaultTargetPluginID(for: source, preparation: prepared)
                 targetPluginID = defaultTarget
                 applyDefaultProvider(for: defaultTarget, source: source, preparation: prepared)
-            } catch is CancellationError { return }
-            catch {
+            } catch is CancellationError {
+                return
+            } catch {
                 guard !Task.isCancelled else { return }
                 errorMessage = error.localizedDescription
             }
@@ -518,8 +519,9 @@ public struct AgentForkPanel: View {
                         }
                     }
                 }
-            } catch is CancellationError { return }
-            catch {
+            } catch is CancellationError {
+                return
+            } catch {
                 guard !Task.isCancelled, sourceID == source.paneID else { return }
                 handoffPreviewError = error.localizedDescription
             }

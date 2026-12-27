@@ -651,6 +651,8 @@ extension ProcessRunner: DependencyKey {
                 let hasTTY = procs[i].kp_eproc.e_tdev != -1
                 let pcomm = withUnsafeBytes(of: procs[i].kp_proc.p_comm) { raw -> String in
                     let bytes = raw.prefix { $0 != 0 }
+                    // Preserve readable process text when the OS returns malformed UTF-8.
+                    // swiftlint:disable:next optional_data_string_conversion
                     return String(decoding: bytes, as: UTF8.self)
                 }
                 entries.append(Entry(pid: pid, ppid: ppid, uid: uid, hasTTY: hasTTY, pcomm: pcomm))
@@ -762,6 +764,8 @@ extension ProcessRunner: DependencyKey {
                     let shortComm = withUnsafeBytes(of: info.pbsi_comm) { buffer -> String in
                         let bytes = buffer.bindMemory(to: UInt8.self)
                         let length = bytes.firstIndex(of: 0) ?? bytes.count
+                        // Preserve readable process text when the OS returns malformed UTF-8.
+                        // swiftlint:disable:next optional_data_string_conversion
                         return String(decoding: bytes.prefix(length), as: UTF8.self)
                     }
                     return .info(ppid: pid_t(info.pbsi_ppid), shortComm: shortComm)
@@ -900,6 +904,8 @@ extension ProcessRunner: DependencyKey {
             for byte in buffer[start..<index] where byte == 0x0A || byte == 0x0D {
                 return nil
             }
+            // Preserve readable process text when the OS returns malformed UTF-8.
+            // swiftlint:disable:next optional_data_string_conversion
             let raw = String(decoding: buffer[start..<index], as: UTF8.self)
             return raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : raw
         }

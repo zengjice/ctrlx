@@ -354,16 +354,27 @@ struct CodexProviderConfigurationClient: Sendable {
             while index < text.endIndex {
                 let ch = text[index]
                 if inBasic {
-                    if escaped { escaped = false }
-                    else if ch == "\\" { escaped = true }
-                    else if ch == "\"" { inBasic = false }
+                    if escaped {
+                        escaped = false
+                    } else if ch == "\\" {
+                        escaped = true
+                    } else if ch == "\"" {
+                        inBasic = false
+                    }
                 } else if inLiteral {
-                    if ch == "'" { inLiteral = false }
+                    if ch == "'" {
+                        inLiteral = false
+                    }
                 } else {
-                    if ch == "\"" { inBasic = true }
-                    else if ch == "'" { inLiteral = true }
-                    else if ch == "#" { return nil }
-                    else if ch == "=" { return index }
+                    if ch == "\"" {
+                        inBasic = true
+                    } else if ch == "'" {
+                        inLiteral = true
+                    } else if ch == "#" {
+                        return nil
+                    } else if ch == "=" {
+                        return index
+                    }
                 }
                 index = text.index(after: index)
             }

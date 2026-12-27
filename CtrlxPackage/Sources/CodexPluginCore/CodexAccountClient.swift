@@ -1103,7 +1103,7 @@ enum CodexPaginatedRolloutMaterializer {
                             for k in 0..<oldASCII.count where bytes[valStart + k] != oldASCII[k] {
                                 return nil
                             }
-                            // Verify value is cleanly terminated (not e.g. `1.0` or `1e0`).
+                            // A fractional or exponential suffix is invalid here.
                             if i < count {
                                 let next = bytes[i]
                                 guard next == 0x2C || next == 0x7D || next == 0x20 || next == 0x09 || next == 0x0A || next == 0x0D else {

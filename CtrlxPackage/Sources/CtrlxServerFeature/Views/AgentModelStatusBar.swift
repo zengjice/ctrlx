@@ -160,8 +160,11 @@ struct AgentModelStatusBar: View {
                 error = nil
                 confirmed = true
                 awaitingStartupConfirmation = false
-                do { try await Task.sleep(for: cache.refreshDelay(for: key)) }
-                catch { return }
+                do {
+                    try await Task.sleep(for: cache.refreshDelay(for: key))
+                } catch {
+                    return
+                }
             } else if let transition = cache.startupTransitionEntry(for: key) {
                 // Keep visual model buttons across the nil -> UUID startup bind
                 // with `conversationID = nil`, `confirmed = false`, and
@@ -185,15 +188,21 @@ struct AgentModelStatusBar: View {
                 error = nil
                 confirmed = false
                 awaitingStartupConfirmation = false
-                do { try await Task.sleep(for: cache.refreshDelay(for: key)) }
-                catch { return }
+                do {
+                    try await Task.sleep(for: cache.refreshDelay(for: key))
+                } catch {
+                    return
+                }
             }
             while !Task.isCancelled {
                 if !changing {
                     await refresh()
                 }
-                do { try await Task.sleep(for: .seconds(error == nil ? 3 : 15)) }
-                catch { break }
+                do {
+                    try await Task.sleep(for: .seconds(error == nil ? 3 : 15))
+                } catch {
+                    break
+                }
             }
         }
     }
