@@ -9,7 +9,7 @@ private let modelLogger = Logger(label: "com.jicezeng.ctrlx.agent-models")
 
 struct AgentModelRuntimeCache {
     let runtimeID: String
-    let models: [AgentModelOption]
+    var models: [AgentModelOption]
     var pluginID: String?
     var conversationID: String?
     var selection: AgentModelSelection?
@@ -18,9 +18,52 @@ struct AgentModelRuntimeCache {
     var catalogWarning: String?
     var controlTransport: AgentControlTransport?
     var allowsSwitchWhileWorking: Bool?
+    var catalogScopeDigest: String?
+    var catalogVersion: UInt64?
+    var catalogIsStale: Bool = false
+    var catalogGeneration: AgentModelCatalogCache.GenerationToken?
 }
 
 extension AppCoordinator {
+    var agentModelCatalogDiskURL: URL? {
+        ctrlxPaths?.stateRoot.appendingPathComponent("agent-model-catalogs-v1.json")
+    }
+
+    func resolveModelCatalog(
+        pluginID: String,
+        provider: any AgentModelProviding,
+        context: AgentModelContext,
+        forceRefresh: Bool
+    ) async throws -> AgentModelCatalogCache.Resolution {
+        try await provider.validateModelDiscoveryPrerequisites(context)
+        let key = AgentModelCatalogScopeKey.make(
+            pluginID: pluginID,
+            context: context,
+            pluginSettingsData: pluginSettingsData(id: pluginID)
+        )
+        return try await agentModelCatalogCache.resolve(
+            key: key,
+            forceRefresh: forceRefresh,
+            diskURL: agentModelCatalogDiskURL
+        ) {
+            try await provider.modelOptions(context)
+        }
+    }
+
+    func loadModelCatalog(
+        pluginID: String,
+        provider: any AgentModelProviding,
+        context: AgentModelContext,
+        forceRefresh: Bool
+    ) async throws -> [AgentModelOption] {
+        try await resolveModelCatalog(
+            pluginID: pluginID,
+            provider: provider,
+            context: context,
+            forceRefresh: forceRefresh
+        ).models
+    }
+
     func handleAgentModels(
         _ request: AgentModelControls,
         paneID: String,
@@ -356,11 +399,41 @@ extension AppCoordinator {
         }
 
         // Channel B: TUI Read / Fallback Switch.
+        let startCatalogGeneration = agentModelCatalogCache.generationToken(forPluginID: candidate.pluginID)
+        let validateCatalogGeneration: @MainActor @Sendable () throws -> Void = { [self] in
+            guard agentModelCatalogCache.generationToken(forPluginID: candidate.pluginID) == startCatalogGeneration else {
+                throw AgentModelError("Agent settings changed while loading models. Retry the request.")
+            }
+        }
         var cache = agentModelCatalogs[paneID]
         if cache?.pluginID != currentPane.agentSession?.pluginID || cache?.conversationID != verifiedConversationID {
             cache = nil
         }
-        if cache?.runtimeID != runtime || request.refresh {
+        // R05: This plugin's settings (or global invalidation) changed since caching -> re-resolve.
+        if let cachedGeneration = cache?.catalogGeneration, cachedGeneration != startCatalogGeneration {
+            cache = nil
+        }
+        // R03: Promote a freshly completed background SWR catalog on ordinary
+        // polls in O(1), or trigger non-blocking SWR refresh once the shared
+        // entry becomes stale (after TTL or retry cooldown) or is evicted.
+        var needsStaleCatalogRefresh = false
+        if !request.refresh, var existing = cache, existing.runtimeID == runtime, let digest = existing.catalogScopeDigest {
+            if let latest = agentModelCatalogCache.currentEntry(forDigest: digest) {
+                if latest.version > (existing.catalogVersion ?? 0) {
+                    existing.models = latest.models
+                    existing.catalogVersion = latest.version
+                    existing.catalogIsStale = latest.isStale
+                    existing.catalogWarning = nil
+                    cache = existing
+                }
+                if latest.needsBackgroundRetry {
+                    needsStaleCatalogRefresh = true
+                }
+            } else {
+                needsStaleCatalogRefresh = true
+            }
+        }
+        if cache?.runtimeID != runtime || request.refresh || needsStaleCatalogRefresh {
             let catalogStart = ContinuousClock.now
             do {
                 let context = try await processes.modelContext(pid, runtime, resolved.info.currentPath, provider.modelDiscoveryCommand)
@@ -371,19 +444,40 @@ extension AppCoordinator {
                     if cache?.runtimeID == runtime, cache?.models.isEmpty == false {
                         throw AgentModelError(issue)
                     }
-                    cache = AgentModelRuntimeCache(runtimeID: runtime, models: [], pluginID: currentPane.agentSession?.pluginID, conversationID: verifiedConversationID, unavailableReason: issue)
+                    cache = AgentModelRuntimeCache(runtimeID: runtime, models: [], pluginID: currentPane.agentSession?.pluginID, conversationID: verifiedConversationID, unavailableReason: issue, catalogGeneration: startCatalogGeneration)
                 } else {
-                    let models = try await provider.modelOptions(context)
-                    cache = AgentModelRuntimeCache(runtimeID: runtime, models: models, pluginID: currentPane.agentSession?.pluginID, conversationID: verifiedConversationID)
+                    let resolution = try await resolveModelCatalog(
+                        pluginID: candidate.pluginID,
+                        provider: provider,
+                        context: context,
+                        forceRefresh: request.refresh
+                    )
+                    // R04/R05: Never return, cache, or select models discovered under
+                    // invalidated settings for this plugin (or global invalidation).
+                    try validateCatalogGeneration()
+                    cache = AgentModelRuntimeCache(
+                        runtimeID: runtime,
+                        models: resolution.models,
+                        pluginID: currentPane.agentSession?.pluginID,
+                        conversationID: verifiedConversationID,
+                        catalogScopeDigest: resolution.version > 0 ? resolution.scopeDigest : nil,
+                        catalogVersion: resolution.version > 0 ? resolution.version : nil,
+                        catalogIsStale: resolution.fromStaleCache,
+                        catalogGeneration: startCatalogGeneration
+                    )
                 }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                guard cache?.runtimeID == runtime, cache?.models.isEmpty == false, identityClient.runtimeID(pid) == runtime else { throw error }
+                guard agentModelCatalogCache.generationToken(forPluginID: candidate.pluginID) == startCatalogGeneration,
+                      cache?.runtimeID == runtime,
+                      cache?.models.isEmpty == false,
+                      identityClient.runtimeID(pid) == runtime else { throw error }
                 cache?.catalogWarning = "Could not refresh models; using this session's previous list. \(error.localizedDescription)"
                 recordAgentModelDiagnostic(paneID: paneID, phase: "catalog-refresh-failed", since: catalogStart, failure: error.localizedDescription)
             }
             try validateConversation()
+            try validateCatalogGeneration()
             // Keep a successful catalog even if the following terminal read fails.
             agentModelCatalogs = agentModelCatalogs.filter { windowManager.paneStates[$0.key] != nil }
             agentModelCatalogs[paneID] = cache
@@ -391,6 +485,7 @@ extension AppCoordinator {
         }
         guard var cache else { throw AgentModelError("Model discovery did not finish.") }
         if let reason = cache.unavailableReason {
+            try validateCatalogGeneration()
             if request.selection != nil {
                 throw AgentModelError(reason)
             }
@@ -408,6 +503,7 @@ extension AppCoordinator {
         let captureStart = ContinuousClock.now
         let screen = try await tmuxService.captureAgentTerminal(paneID: paneID, identity: request.workspacePane)
         try validateConversation()
+        try validateCatalogGeneration()
         recordAgentModelDiagnostic(paneID: paneID, phase: "terminal", since: captureStart)
         let generation = tmuxService.workflowInputGate?.claim(paneID: paneID).generation
         if cache.inputGeneration != generation {
@@ -435,6 +531,7 @@ extension AppCoordinator {
                     try await tmuxService.captureAgentTerminal(paneID: paneID, identity: request.workspacePane)
                 }
                 try validateConversation()
+                try validateCatalogGeneration()
                 try await verifyNonNativeConversationWriter(
                     paneID: paneID,
                     pluginID: candidate.pluginID,
@@ -443,6 +540,7 @@ extension AppCoordinator {
                     expectedConversationID: expectedConversationID ?? verifiedConversationID,
                     isNativeAuthoritative: resolved.isNativeBindingAuthoritative
                 )
+                try validateCatalogGeneration()
                 if let issue = agentModelInputIssue(paneID: paneID, screen: current, provider: provider, models: models, isWorkflowConfiguration: workflowInput != nil) {
                     throw AgentModelError(issue)
                 }
@@ -468,6 +566,9 @@ extension AppCoordinator {
                         return try await tmuxService.captureAgentTerminal(paneID: paneID, identity: request.workspacePane).plainLines
                     },
                     submit: { [self] command in
+                        if !tracker.sentAnyByte {
+                            try await validateCatalogGeneration()
+                        }
                         try await submitAgentModelCommand(
                             command,
                             paneID: paneID,
@@ -486,11 +587,15 @@ extension AppCoordinator {
                             allowZeroWriteRetry: !tracker.sentAnyByte,
                             expectedSelection: tracker.sentAnyByte ? nil : request.expectedSelection,
                             deadline: deadline,
-                            validateConversation: validateConversation
+                            validateConversation: validateConversation,
+                            validateCatalogBeforeFirstByte: tracker.sentAnyByte ? nil : validateCatalogGeneration
                         )
                         tracker.sentAnyByte = true
                     },
                     send: { [self] keys in
+                        if !tracker.sentAnyByte {
+                            try await validateCatalogGeneration()
+                        }
                         try await sendAgentModelKeys(
                             keys,
                             paneID: paneID,
@@ -507,7 +612,8 @@ extension AppCoordinator {
                             workflowInput: workflowInput,
                             activeWindow: activeWindow,
                             deadline: deadline,
-                            validateConversation: validateConversation
+                            validateConversation: validateConversation,
+                            validateCatalogBeforeFirstByte: tracker.sentAnyByte ? nil : validateCatalogGeneration
                         )
                         tracker.sentAnyByte = true
                     },
@@ -527,6 +633,7 @@ extension AppCoordinator {
                 // Recheck the composer immediately before entering the sequence.
                 try gate.validate(claim)
                 try validateConversation()
+                try validateCatalogGeneration()
                 do {
                     let confirmed = try await provider.selectModel(selection, models: models, terminal: terminal)
                     try gate.validate(claim)
@@ -571,11 +678,16 @@ extension AppCoordinator {
             }
         }
         try validateConversation()
+        if request.selection == nil {
+            try validateCatalogGeneration()
+        }
         cache.inputGeneration = tmuxService.workflowInputGate?.claim(paneID: paneID).generation
         cache.controlTransport = .terminalCommand
         cache.allowsSwitchWhileWorking = false
         agentModelCatalogs = agentModelCatalogs.filter { windowManager.paneStates[$0.key] != nil }
-        agentModelCatalogs[paneID] = cache
+        if agentModelCatalogCache.generationToken(forPluginID: candidate.pluginID) == startCatalogGeneration {
+            agentModelCatalogs[paneID] = cache
+        }
         return AgentModelSnapshot(
             runtimeID: runtime,
             models: models,
@@ -627,7 +739,8 @@ extension AppCoordinator {
         allowZeroWriteRetry: Bool,
         expectedSelection: AgentModelSelection?,
         deadline: ContinuousClock.Instant?,
-        validateConversation: @escaping @MainActor @Sendable () throws -> Void
+        validateConversation: @escaping @MainActor @Sendable () throws -> Void,
+        validateCatalogBeforeFirstByte: (@MainActor @Sendable () throws -> Void)? = nil
     ) async throws {
         @Dependency(AgentSessionIdentityClient.self) var identities
         let identityClient = identities
@@ -647,6 +760,7 @@ extension AppCoordinator {
                 expectedConversationID: expectedConversationID,
                 isNativeAuthoritative: isNativeAuthoritative
             )
+            try validateCatalogBeforeFirstByte?()
             if let issue = agentModelInputIssue(paneID: paneID, screen: screen, provider: provider, models: models, isWorkflowConfiguration: workflowInput != nil) {
                 throw AgentModelError(issue)
             }
@@ -663,6 +777,7 @@ extension AppCoordinator {
                 }
                 try gate.validate(claim)
                 try validateConversation()
+                try validateCatalogBeforeFirstByte?()
                 guard let livePane = self.windowManager.paneStates[paneID], let liveSession = livePane.agentSession else {
                     throw AgentModelError("The Agent is not ready.")
                 }
@@ -713,6 +828,7 @@ extension AppCoordinator {
             }
             try gate.validate(claim)
             try validateConversation()
+            try validateCatalogBeforeFirstByte?()
             if let deadline, ContinuousClock.now >= deadline {
                 throw AgentModelError("Model switch timed out before terminal submission.")
             }
@@ -770,14 +886,19 @@ extension AppCoordinator {
         workflowInput: AgentWorkflowModelInput?,
         activeWindow: String?,
         deadline: ContinuousClock.Instant?,
-        validateConversation: @escaping @MainActor @Sendable () throws -> Void
+        validateConversation: @escaping @MainActor @Sendable () throws -> Void,
+        validateCatalogBeforeFirstByte: (@MainActor @Sendable () throws -> Void)? = nil
     ) async throws {
         @Dependency(AgentSessionIdentityClient.self) var identities
         let identityClient = identities
+        var sentAnyKey = false
         for key in keys {
             try Task.checkCancellation()
             try gate.validate(claim)
             try validateConversation()
+            if !sentAnyKey, key != .escape {
+                try validateCatalogBeforeFirstByte?()
+            }
             guard identityClient.runtimeID(processID) == runtimeID else { throw AgentModelError("The Agent process changed.") }
             if case let .delay(milliseconds) = key {
                 if let deadline, ContinuousClock.now >= deadline {
@@ -801,6 +922,9 @@ extension AppCoordinator {
                     expectedConversationID: expectedConversationID,
                     isNativeAuthoritative: isNativeAuthoritative
                 )
+                if !sentAnyKey {
+                    try validateCatalogBeforeFirstByte?()
+                }
                 if let deadline, ContinuousClock.now >= deadline {
                     throw AgentModelError("Model switch timed out before confirming.")
                 }
@@ -831,9 +955,13 @@ extension AppCoordinator {
             } else {
                 commands = [arguments]
             }
+            let enforceCatalogAtLaunch = !sentAnyKey && key != .escape
             let result = try await tmuxService.runWorkspaceCommand(commands, target: paneID, identity: identity) { launch in
                 try gate.validate(claim)
                 try validateConversation()
+                if enforceCatalogAtLaunch {
+                    try validateCatalogBeforeFirstByte?()
+                }
                 if key != .escape {
                     if let deadline, ContinuousClock.now >= deadline {
                         throw AgentModelError("Model switch timed out before confirming.")
@@ -878,6 +1006,7 @@ extension AppCoordinator {
             if activeWindow != nil, key != .escape, result.stdoutString.contains(AgentModelTmuxSubmission.rejection) {
                 throw AgentModelError("The active terminal pane changed before confirming the model change.")
             }
+            sentAnyKey = true
         }
     }
 }

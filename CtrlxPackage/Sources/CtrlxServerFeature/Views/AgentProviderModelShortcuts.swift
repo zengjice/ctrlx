@@ -34,7 +34,7 @@ struct AgentProviderModelShortcuts: View {
             error = nil
             defer { refreshing = false }
             do {
-                let options = try await coordinator.agentProviderModels(pluginID: pluginID, providerID: provider.providerID)
+                let options = try await coordinator.agentProviderModels(pluginID: pluginID, providerID: provider.providerID, refresh: revision > 0)
                 try Task.checkCancellation()
                 snapshot = .init(runtimeID: "provider-defaults", models: options, selection: nil, unavailableReason: nil)
                 if options.isEmpty {

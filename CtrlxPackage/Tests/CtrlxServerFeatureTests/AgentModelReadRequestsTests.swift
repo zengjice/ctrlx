@@ -1,4 +1,5 @@
 import CtrlxNetworking
+import CtrlxPluginProtocol
 import Foundation
 import Testing
 @testable import CtrlxServerFeature
@@ -209,6 +210,123 @@ struct AgentModelReadRequestsTests {
         gate.finish()
         await #expect(throws: CancellationError.self) { try await change.value }
         #expect(try await poll.value == snapshot)
+    }
+
+    @Test("R10: Cancelling the sole caller cancels the underlying read immediately")
+    func soleCallerCancellationCancelsOperation() async throws {
+        let requests = AgentModelReadRequests()
+        var started = false
+        var operationCancelled = false
+
+        let sole = Task {
+            try await requests.read(paneID: "%1", identity: identity, refresh: false, expectedConversationID: "A") {
+                started = true
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                    return snapshot
+                } catch is CancellationError {
+                    operationCancelled = true
+                    throw CancellationError()
+                }
+            }
+        }
+        for _ in 0..<80 where !started {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(started)
+        sole.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await sole.value
+        }
+        for _ in 0..<80 where !operationCancelled {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(operationCancelled)
+
+        // Subsequent fresh read on the same pane succeeds cleanly without stale pending state.
+        let next = try await requests.read(paneID: "%1", identity: identity, refresh: false, expectedConversationID: "A") {
+            snapshot
+        }
+        #expect(next == snapshot)
+    }
+
+    @Test("R10: Timed-out waitForRead cancels its waiter so sole reader cancellation propagates while preserving active sibling readers")
+    func timedOutWaitForReadReleasesCompletionWaiterForCancellationPropagation() async throws {
+        // 1. Sole reader + short-deadline waitForRead timeout -> cancelling sole reader cancels operation promptly.
+        let requests = AgentModelReadRequests()
+        var started = false
+        var operationCancelled = false
+
+        let sole = Task {
+            try await requests.read(paneID: "%1", identity: identity, refresh: false, expectedConversationID: "A") {
+                started = true
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                    return snapshot
+                } catch is CancellationError {
+                    operationCancelled = true
+                    throw CancellationError()
+                }
+            }
+        }
+        for _ in 0..<80 where !started {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(started)
+
+        await #expect(throws: AgentModelError.self) {
+            try await requests.waitForRead(
+                paneID: "%1",
+                identity: identity,
+                deadline: ContinuousClock.now + .milliseconds(40)
+            )
+        }
+        sole.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await sole.value
+        }
+        for _ in 0..<80 where !operationCancelled {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(operationCancelled)
+
+        // 2. Preserved path: with a second active reader, timing out waitForRead and cancelling
+        // only the first reader keeps the underlying read alive for the second reader.
+        let gate = ModelReadGate()
+        var secondOpCancelled = false
+        let reader1 = Task {
+            try await requests.read(paneID: "%1", identity: identity, refresh: false, expectedConversationID: "A") {
+                await gate.wait()
+                if Task.isCancelled {
+                    secondOpCancelled = true
+                    throw CancellationError()
+                }
+                return snapshot
+            }
+        }
+        await gate.waitUntilStarted()
+        let reader2 = Task {
+            try await requests.read(paneID: "%1", identity: identity, refresh: false, expectedConversationID: "A") {
+                Issue.record("Shared reader should not start a second operation")
+                return snapshot
+            }
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        await #expect(throws: AgentModelError.self) {
+            try await requests.waitForRead(
+                paneID: "%1",
+                identity: identity,
+                deadline: ContinuousClock.now + .milliseconds(40)
+            )
+        }
+        reader1.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await reader1.value
+        }
+        #expect(!secondOpCancelled)
+        gate.finish()
+        #expect(try await reader2.value == snapshot)
+        #expect(!secondOpCancelled)
     }
 
     private func startedTask(_ operation: @escaping @MainActor () async throws -> AgentModelSnapshot) async -> Task<AgentModelSnapshot, Error> {

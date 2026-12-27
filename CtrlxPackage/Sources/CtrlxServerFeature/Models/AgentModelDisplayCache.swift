@@ -46,6 +46,25 @@ final class AgentModelDisplayCache {
         entries[key]
     }
 
+    /// Returns the same-process unbound (`conversationID == nil`) entry for the
+    /// exact same pane when a newly started Agent acquires its first verified
+    /// conversation ID. Lets the status bar keep displaying model buttons without
+    /// flashing "Reading models…" or sleeping another 300ms while re-confirming.
+    func startupTransitionEntry(for key: Key) -> Entry? {
+        guard let conversationID = key.conversationID, !conversationID.isEmpty,
+              let runtimeID = key.runtimeID else {
+            return nil
+        }
+        let unboundKey = Key(
+            hostID: key.hostID,
+            pane: key.pane,
+            pluginID: key.pluginID,
+            runtimeID: runtimeID,
+            conversationID: nil
+        )
+        return entries[unboundKey]
+    }
+
     func store(_ snapshot: AgentModelSnapshot, for key: Key, now: ContinuousClock.Instant = .now) {
         entries = entries.filter { $0.key.hostID != key.hostID || $0.key.pane.paneID != key.pane.paneID }
         entries[key] = Entry(snapshot: snapshot, updatedAt: now)

@@ -88,6 +88,10 @@ public protocol AgentModelProviding: PluginCore {
     /// (e.g., Antigravity newer releases, `R15`) to check compatibility off the
     /// main thread without blocking `@MainActor` UI paths.
     func resolveModelRuntimeIssue(_ context: AgentModelContext) async -> String?
+    /// Runs lightweight prerequisite checks (such as managed-account isolation
+    /// verification or required API key environment presence) that must hold
+    /// even when reusing a shared cached catalog.
+    func validateModelDiscoveryPrerequisites(_ context: AgentModelContext) async throws
     func modelOptions(_ context: AgentModelContext) async throws -> [AgentModelOption]
     nonisolated func modelSelection(lines: [String], models: [AgentModelOption]) -> AgentModelSelection?
     nonisolated func modelSwitchIssue(lines: [String], models: [AgentModelOption]) -> String?
@@ -154,6 +158,8 @@ public extension AgentModelProviding {
     func resolveModelRuntimeIssue(_ context: AgentModelContext) async -> String? {
         modelRuntimeIssue(context)
     }
+
+    func validateModelDiscoveryPrerequisites(_: AgentModelContext) async throws {}
 }
 
 public struct AgentModelError: Error, LocalizedError, Sendable {

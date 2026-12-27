@@ -98,7 +98,16 @@ extension AppCoordinator {
     }
 
     /// Export only metadata through the same native catalog reader as the status bar.
-    func agentProviderModels(pluginID: String, providerID: String?) async throws -> [AgentModelOption] {
+    func agentProviderModels(pluginID: String, providerID: String?, refresh: Bool = false) async throws -> [AgentModelOption] {
+        try await agentProviderModelResolution(pluginID: pluginID, providerID: providerID, refresh: refresh).models
+    }
+
+    func agentProviderModelResolution(
+        pluginID: String,
+        providerID: String?,
+        refresh: Bool = false
+    ) async throws -> AgentModelCatalogCache.Resolution {
+        let startCatalogGeneration = agentModelCatalogCache.generationToken(forPluginID: pluginID)
         let agent = InstallableAgentCLI(rawValue: pluginID)
         guard
             let core = pluginRegistry?.core(pluginID),
@@ -110,13 +119,13 @@ extension AppCoordinator {
         // Settings → Model Shortcuts never invokes CtrlXVault or prompts Touch ID.
         if let providerID {
             if let codex = core as? CodexPluginCore, let custom = await codex.customProviderModelOptions(providerID: providerID) {
-                return custom
+                return .init(models: custom, scopeDigest: "", version: 1, fromStaleCache: false)
             }
             if let claude = core as? ClaudeCodePluginCore, let custom = await claude.customProviderModelOptions(providerID: providerID) {
-                return custom
+                return .init(models: custom, scopeDigest: "", version: 1, fromStaleCache: false)
             }
             if let agy = core as? AntigravityPluginCore, let custom = await agy.customProviderModelOptions(providerID: providerID) {
-                return custom
+                return .init(models: custom, scopeDigest: "", version: 1, fromStaleCache: false)
             }
         }
         let launch: LaunchCommand
@@ -179,7 +188,19 @@ extension AppCoordinator {
         if let issue = await models.resolveModelRuntimeIssue(context) {
             throw AgentModelError(issue)
         }
-        return try await models.modelOptions(context)
+        let resolution = try await resolveModelCatalog(
+            pluginID: pluginID,
+            provider: models,
+            context: context,
+            forceRefresh: refresh
+        )
+        // R04/R05: Settings and Orbie must never consume models discovered under
+        // invalidated settings for this plugin (or global invalidation), while
+        // remaining isolated from unrelated plugins saving settings.
+        guard agentModelCatalogCache.generationToken(forPluginID: pluginID) == startCatalogGeneration else {
+            throw AgentModelError("Agent settings changed while loading models. Retry the request.")
+        }
+        return resolution
     }
 
     private static let modelConfigurationRootKeys: Set<String> = [

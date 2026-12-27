@@ -18,6 +18,7 @@ struct AgentModelStatusBar: View {
     @State private var changeError: String?
     @State private var refreshing = false
     @State private var confirmed = false
+    @State private var awaitingStartupConfirmation = false
     @State private var showsCustomization = false
     @State private var refreshGeneration = 0
     @State private var reads = AgentModelReadRequests()
@@ -27,6 +28,11 @@ struct AgentModelStatusBar: View {
 
     private var changing: Bool {
         displayKey.map { coordinator.agentModelSwitches.isSwitching($0) } ?? false
+    }
+
+    private var hasUnconfirmedTargetConversation: Bool {
+        guard let expected = displayKey?.conversationID else { return false }
+        return snapshot?.conversationID != expected
     }
 
     static func matchesExpectedInstance(_ pane: PaneState, expected: AgentWorkflowInstance) -> Bool {
@@ -149,11 +155,39 @@ struct AgentModelStatusBar: View {
             guard isVisible, !changing, let key = displayKey else { return }
             let cache = coordinator.agentModelDisplayCache
             let cached = cache.entry(for: key)
-            snapshot = cached?.snapshot
-            error = nil
-            confirmed = cached != nil
-            do { try await Task.sleep(for: cache.refreshDelay(for: key)) }
-            catch { return }
+            if let cached {
+                snapshot = cached.snapshot
+                error = nil
+                confirmed = true
+                awaitingStartupConfirmation = false
+                do { try await Task.sleep(for: cache.refreshDelay(for: key)) }
+                catch { return }
+            } else if let transition = cache.startupTransitionEntry(for: key) {
+                // Keep visual model buttons across the nil -> UUID startup bind
+                // with `conversationID = nil`, `confirmed = false`, and
+                // `awaitingStartupConfirmation = true` so inline controls stay
+                // disabled until the immediate live read confirms the conversation (R09).
+                snapshot = AgentModelSnapshot(
+                    runtimeID: transition.snapshot.runtimeID,
+                    models: transition.snapshot.models,
+                    selection: transition.snapshot.selection,
+                    unavailableReason: nil,
+                    catalogWarning: transition.snapshot.catalogWarning,
+                    conversationID: nil,
+                    controlTransport: transition.snapshot.controlTransport,
+                    allowsSwitchWhileWorking: false
+                )
+                error = nil
+                confirmed = false
+                awaitingStartupConfirmation = true
+            } else {
+                snapshot = nil
+                error = nil
+                confirmed = false
+                awaitingStartupConfirmation = false
+                do { try await Task.sleep(for: cache.refreshDelay(for: key)) }
+                catch { return }
+            }
             while !Task.isCancelled {
                 if !changing {
                     await refresh()
@@ -187,9 +221,10 @@ struct AgentModelStatusBar: View {
             }
             if let snapshot, !snapshot.models.isEmpty {
                 // Cached readiness can lag behind a cleared draft or a completed
-                // turn. Let the Host validate the click against the live terminal.
+                // turn. Let the Host validate the click against the live terminal,
+                // while disabling unverified startup preview buttons until confirmed (R09).
                 AgentModelChoices(snapshot: snapshot, hidden: hidden, unavailableReason: changing ? "Switching model and effort…" : nil, change: change, hide: { model, effort in hide(model: model, effort: effort) })
-                    .disabled(refreshing)
+                    .disabled(refreshing || awaitingStartupConfirmation || hasUnconfirmedTargetConversation)
             } else {
                 Text(error ?? snapshot?.unavailableReason ?? (snapshot == nil ? "Reading models…" : "Model shortcuts unavailable"))
                     .font(.caption).lineLimit(1)
@@ -205,7 +240,7 @@ struct AgentModelStatusBar: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Switching model and effort")
                 .accessibilityIdentifier("model-shortcuts-switching")
-            } else if refreshing {
+            } else if refreshing || awaitingStartupConfirmation {
                 ProgressView().controlSize(.mini).help("Refreshing models")
             } else if let warning = error ?? snapshot?.catalogWarning, snapshot?.models.isEmpty == false {
                 Symbols.exclamationmarkTriangle.image
@@ -392,16 +427,34 @@ struct AgentModelStatusBar: View {
             guard key.runtimeID == nil || key.runtimeID == value.runtimeID else {
                 throw ModelControlError("The Agent process changed. Refresh its model controls.")
             }
-            if snapshot != value {
-                snapshot = value
+            let conversationConfirmed = key.conversationID == nil || value.conversationID == key.conversationID
+            if conversationConfirmed {
+                if snapshot != value {
+                    snapshot = value
+                }
+                if error != nil {
+                    error = nil
+                }
+                if !confirmed {
+                    confirmed = true
+                }
+                if awaitingStartupConfirmation {
+                    awaitingStartupConfirmation = false
+                }
+                coordinator.agentModelDisplayCache.store(value, for: key)
+            } else {
+                // R09: Never adopt a mismatched non-nil conversation's snapshot
+                // (e.g. session B when targeting A). Keep inline switching disabled
+                // and uncached until live discovery matches the target conversation ID.
+                if value.conversationID == nil, snapshot != value {
+                    snapshot = value
+                }
+                if error != nil {
+                    error = nil
+                }
+                confirmed = false
+                awaitingStartupConfirmation = true
             }
-            if error != nil {
-                error = nil
-            }
-            if !confirmed {
-                confirmed = true
-            }
-            coordinator.agentModelDisplayCache.store(value, for: key)
             var identities: [WorkspacePaneIdentity]
             if let hostID {
                 identities = coordinator.remoteRoomStore?.paneStates.compactMap { key, pane in
@@ -420,6 +473,13 @@ struct AgentModelStatusBar: View {
         } catch {
             guard !Task.isCancelled, key == displayKey, generation == refreshGeneration, !changing else { return }
             confirmed = false
+            let matchesTarget = key.conversationID == nil || snapshot?.conversationID == key.conversationID
+            if awaitingStartupConfirmation || !matchesTarget {
+                awaitingStartupConfirmation = false
+                if !matchesTarget {
+                    snapshot = nil
+                }
+            }
             self.error = error.localizedDescription
         }
     }
@@ -430,7 +490,8 @@ struct AgentModelStatusBar: View {
             changeError = "The terminal changed. Reopen this tab's model controls."
             return
         }
-        guard let expectedConversationID = snapshot.conversationID else {
+        guard let expectedConversationID = snapshot.conversationID,
+              key.conversationID == nil || expectedConversationID == key.conversationID else {
             changeError = "The active conversation could not be verified. Refresh model controls before trying again."
             return
         }

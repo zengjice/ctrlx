@@ -54,10 +54,26 @@ extension CodexPluginCore: AgentModelProviding {
         return nil
     }
 
-    public func modelOptions(_ context: AgentModelContext) async throws -> [AgentModelOption] {
+    public func validateModelDiscoveryPrerequisites(_ context: AgentModelContext) async throws {
         if let issue = modelRuntimeIssue(context) {
             throw AgentModelError(issue)
         }
+        let source = context.invocation.arguments
+        var index = 0
+        while index < source.count {
+            let value = source[index]
+            if ["-c", "--config"].contains(value), index + 1 < source.count {
+                index += 2
+            } else if ["-p", "--profile"].contains(value) || value.hasPrefix("--profile=") {
+                throw AgentModelError("Model discovery for a \(distribution.displayName) --profile launch is not available yet. Use /model in this terminal.")
+            } else {
+                index += 1
+            }
+        }
+    }
+
+    public func modelOptions(_ context: AgentModelContext) async throws -> [AgentModelOption] {
+        try await validateModelDiscoveryPrerequisites(context)
         @Dependency(ProcessRunner.self) var runner
         var args = ["-C", context.directory, context.discoveryExecutable, "debug", "models"]
         // Copy configuration selectors, never the original prompt/resume action.
@@ -71,8 +87,6 @@ extension CodexPluginCore: AgentModelProviding {
             } else if value.hasPrefix("--config=") {
                 args.append(value)
                 index += 1
-            } else if ["-p", "--profile"].contains(value) || value.hasPrefix("--profile=") {
-                throw AgentModelError("Model discovery for a \(distribution.displayName) --profile launch is not available yet. Use /model in this terminal.")
             } else {
                 index += 1
             }
@@ -180,7 +194,7 @@ extension CodexPluginCore: AgentModelProviding {
 
     public func readNativeModels(
         _ context: AgentSessionControlContext,
-        forceRefresh _: Bool
+        forceRefresh: Bool
     ) async throws -> AgentNativeModelState? {
         // Strictly gate native app-server control to Codex; Traex stays isolated.
         guard distribution == .codex else { return nil }
@@ -197,7 +211,9 @@ extension CodexPluginCore: AgentModelProviding {
             return nil
         }
         let timeout = Self.timeoutSeconds(context.timeout, defaultSeconds: 10)
-        return try await nativeChat.readModels(processID, context.runtimeID, conversationID, timeout)
+        return try await CodexNativeChatClient.$forceModelRefresh.withValue(forceRefresh) {
+            try await nativeChat.readModels(processID, context.runtimeID, conversationID, timeout)
+        }
     }
 
     public func selectModelNative(
