@@ -24,6 +24,7 @@ struct AgentWorkflowAgentListView: View {
     let openAgent: (AgentWorkflowInstance) -> Void
     let createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?
     var openAllWorkflows: (() -> Void)?
+    @Environment(\.isWorkflowWorkspaceVisible) private var isWorkflowWorkspaceVisible
     @Environment(\.scenePhase) private var scenePhase
     @State private var overview: AgentWorkflowOverview?
     @State private var configurationAction: ConfigurationAction?
@@ -389,8 +390,8 @@ struct AgentWorkflowAgentListView: View {
             navigation.unregisterInternalSheet(backgroundSheetID)
             navigation.unregisterInternalSheet(continueSheetID)
         }
-        .task(id: "\(scenePhase):\(endpoint.isConnected)") {
-            guard scenePhase == .active, endpoint.isConnected else { return }
+        .task(id: "\(scenePhase):\(isWorkflowWorkspaceVisible):\(endpoint.isConnected)") {
+            guard scenePhase == .active, isWorkflowWorkspaceVisible, endpoint.isConnected else { return }
             while !Task.isCancelled {
                 await refresh()
                 do { try await clock.sleep(for: .seconds(5)) } catch { return }

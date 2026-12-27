@@ -470,6 +470,160 @@
             }
         }
 
+        @Observable
+        final class VisibilityTaskDraftBox {
+            var text = "Initial"
+            var isVisible = true
+            var workspaceVisible = true
+        }
+
+        @Test
+        func taskInputCancelsVoiceAndRejectsLateTranscriptWhenHidden() async throws {
+            guard #available(macOS 26, *) else { return }
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let duringRecording = VoiceRecorder()
+            let duringFinalizing = VoiceRecorder()
+            let duringCorrection = VoiceRecorder()
+            let afterReappear = VoiceRecorder()
+            var queue = [duringRecording, duringFinalizing, duringCorrection, afterReappear]
+            let ownership = VoiceInputRecordingOwnership()
+            let box = VisibilityTaskDraftBox()
+            var hideDuringCorrection = false
+
+            func canAcquireMicrophone() -> Bool {
+                guard let lease = ownership.acquire() else { return false }
+                ownership.release(lease)
+                return true
+            }
+
+            func isAXEnabled(_ object: NSObject?) -> Bool {
+                let selector = NSSelectorFromString("isAccessibilityEnabled")
+                guard let object, let method = object.method(for: selector) else { return false }
+                return unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(object, selector)
+            }
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+            } operation: {
+                let voice = VoiceInputController(
+                    ownership: ownership,
+                    makeSession: { _, _ in queue.removeFirst() },
+                    correct: { result, _, _, _, _ in
+                        if hideDuringCorrection {
+                            hideDuringCorrection = false
+                            box.isVisible = false
+                        }
+                        return .init(text: result.bestAvailableTranscript, outcome: .accepted)
+                    }
+                )
+                @MainActor
+                struct Harness: View {
+                    @Bindable var box: VisibilityTaskDraftBox
+                    let voice: VoiceInputController
+                    var body: some View {
+                        AgentWorkflowTaskInput(
+                            title: "Task",
+                            text: $box.text,
+                            ids: [],
+                            attachments: [:],
+                            add: { },
+                            photos: { },
+                            canAddPhotos: false,
+                            receive: { _ in },
+                            remove: { _ in },
+                            progress: nil,
+                            error: nil,
+                            voice: voice,
+                            isVisible: box.isVisible
+                        )
+                        .padding()
+                        .environment(\.isWorkflowWorkspaceVisible, box.workspaceVisible)
+                    }
+                }
+                let hosting = NSHostingView(rootView: Harness(box: box, voice: voice).environment(\.scenePhase, .active))
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 520, height: 320), styleMask: .titled, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = hosting
+                window.orderBack(nil)
+                defer { window.close() }
+
+                // 1. Workspace becomes hidden (floating panel suspended behind parent sheet / Editor sheet / iOS tab switch)
+                // while scenePhase remains .active -> cancels active recording, keeps draft unchanged, releases mic lease.
+                try await waitUntil("Voice button visible") { element("workflow-task-voice-input", in: window) != nil }
+                _ = try press(#require(element("workflow-task-voice-input", in: window)))
+                try await waitUntil("Recording active") { voice.phase == .recording }
+                #expect(!canAcquireMicrophone())
+
+                box.workspaceVisible = false
+                try await waitUntil("Workspace hidden cancels recording and releases microphone") {
+                    voice.phase == .idle && duringRecording.cancelled && canAcquireMicrophone()
+                }
+                #expect(box.text == "Initial")
+
+                // Starting voice while hidden is blocked.
+                let sessionsBeforeHiddenPress = queue.count
+                _ = try press(#require(element("workflow-task-voice-input", in: window)))
+                try await Task.sleep(for: .milliseconds(40))
+                #expect(voice.phase == .idle)
+                #expect(queue.count == sessionsBeforeHiddenPress)
+
+                // 2. Explicit isVisible -> false during finalizing cancels and rejects late recognition result.
+                box.workspaceVisible = true
+                try await waitUntil("Voice button re-enabled after workspace returns") {
+                    isAXEnabled(element("workflow-task-voice-input", in: window))
+                }
+                _ = try press(#require(element("workflow-task-voice-input", in: window)))
+                try await waitUntil("Second recording active") { voice.phase == .recording }
+                _ = try press(#require(element("workflow-task-voice-input", in: window)))
+                try await waitUntil("Second recording finalizing") { duringFinalizing.result != nil }
+
+                box.isVisible = false
+                try await waitUntil("Hiding cancels finalizing phase") { voice.phase == .idle }
+                duringFinalizing.result?.resume(returning: .init(primaryTranscript: "stale hidden transcript"))
+                duringFinalizing.result = nil
+                try await waitUntil("Cancelled finalizing session releases microphone") {
+                    duringFinalizing.cancelled && canAcquireMicrophone()
+                }
+                try await Task.sleep(for: .milliseconds(40))
+                #expect(box.text == "Initial")
+
+                // 3. Late completed transcript arriving concurrently with visibility becoming false is blocked by deliverVoiceTranscript.
+                box.isVisible = true
+                try await waitUntil("Voice button re-enabled for correction delivery race") {
+                    isAXEnabled(element("workflow-task-voice-input", in: window))
+                }
+                _ = try press(#require(element("workflow-task-voice-input", in: window)))
+                try await waitUntil("Third recording active") { voice.phase == .recording }
+                hideDuringCorrection = true
+                _ = try press(#require(element("workflow-task-voice-input", in: window)))
+                try await waitUntil("Third recording finalizing") { duringCorrection.result != nil }
+                duringCorrection.result?.resume(returning: .init(primaryTranscript: "late corrected transcript"))
+                duringCorrection.result = nil
+                try await waitUntil("Late delivery settles idle and releases microphone") {
+                    voice.phase == .idle && voice.completedTranscript == nil && canAcquireMicrophone()
+                }
+                try await Task.sleep(for: .milliseconds(40))
+                #expect(box.text == "Initial")
+
+                // 4. Preserved path: becoming visible again allows normal dictation delivery.
+                box.isVisible = true
+                try await waitUntil("Voice button enabled again") {
+                    isAXEnabled(element("workflow-task-voice-input", in: window))
+                }
+                _ = try press(#require(element("workflow-task-voice-input", in: window)))
+                try await waitUntil("Fourth recording active") { voice.phase == .recording }
+                _ = try press(#require(element("workflow-task-voice-input", in: window)))
+                try await waitUntil("Fourth recording finalizing") { afterReappear.result != nil }
+                afterReappear.result?.resume(returning: .init(primaryTranscript: "recovered"))
+                afterReappear.result = nil
+                try await waitUntil("Recovered dictation appended") {
+                    box.text == "Initial recovered" && voice.phase == .idle && canAcquireMicrophone()
+                }
+            }
+        }
+
         @Test(arguments: ["discover", "manual-rebind"])
         func startViewBlocksInitialStartDuringNewAgentAndManualChangeCancelsAutoBind(mode: String) async throws {
             _ = NSApplication.shared
