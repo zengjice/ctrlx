@@ -55,7 +55,7 @@ final class ArchivedAgentsPanelController: NSObject, NSWindowDelegate {
         panel.minSize = NSSize(width: 520, height: 420)
         FloatingUtilityPanelStyle.configure(panel, parent: parent, accessibilityIdentifier: "archived-agents-panel")
         panel.delegate = self
-        panel.contentView = FloatingUtilityPanelStyle.makeHostingView(rootView: ArchivedAgentsView(
+        panel.contentView = FloatingUtilityPanelStyle.makeContentView(rootView: ArchivedAgentsView(
             access: access,
             title: title,
             isHiddenRoomPreview: isHiddenRoomPreview,

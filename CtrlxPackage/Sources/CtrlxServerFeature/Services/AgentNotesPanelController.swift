@@ -79,7 +79,7 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
         panel.minSize = NSSize(width: 520, height: 400)
         FloatingUtilityPanelStyle.configure(panel, parent: parent, accessibilityIdentifier: "agent-notes-panel")
         panel.delegate = self
-        panel.contentView = FloatingUtilityPanelStyle.makeHostingView(rootView: RoomNotesView(
+        panel.contentView = FloatingUtilityPanelStyle.makeContentView(rootView: RoomNotesView(
             access: access, title: title, newNote: newNote,
             terminalSender: terminalSender,
             registerClose: { [weak self, weak panel] handler in

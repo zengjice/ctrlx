@@ -1453,6 +1453,114 @@ struct MacUXPerformanceRegressionTests {
         #expect(!panel.isVisible)
     }
 
+    @Test("Titled fullSizeContentView utility panels isolate NSHostingView inside a container view and track resizes cleanly")
+    func floatingUtilityPanelsWrapHostingViewInContainerAndTrackResizes() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            _ = NSApplication.shared
+            let parent = KeyTestWindow(
+                contentRect: .init(x: 100, y: 100, width: 1_000, height: 700),
+                styleMask: [.titled, .resizable, .closable],
+                backing: .buffered,
+                defer: false
+            )
+            parent.isReleasedWhenClosed = false
+            parent.orderBack(nil)
+            defer { parent.close() }
+
+            let store = AgentNotesStore()
+            let scope = RoomNoteScope(hostID: nil, roomID: UUID())
+
+            // 1. Notes panel opened with newNote: false (0-note loading path that crashed with SIGTRAP)
+            //    and newNote: true must wrap NSHostingView inside a container NSView so SwiftUI's
+            //    windowDidLayout/updateAnimatedWindowSize cannot enter a +32pt titlebar growth loop.
+            for newNote in [false, true] {
+                let controller = AgentNotesPanelController()
+                controller.attach(to: parent)
+                await controller.show(scope: scope, access: store.access(for: scope), title: "Notes Room", newNote: newNote)
+                let panel = try #require(controller.window)
+                defer { controller.dismiss() }
+
+                let contentView = try #require(panel.contentView)
+                contentView.layoutSubtreeIfNeeded()
+                #expect(!isHostingView(contentView))
+                let hosting = try #require(findHostingView(in: contentView))
+                #expect(hosting !== contentView)
+                #expect(hosting.superview === contentView)
+                #expect(hosting.frame == contentView.bounds)
+                #expect(panel.frame.size == NSSize(width: 880, height: 600))
+
+                // Verify shrinking and growing the panel keeps hosting pinned to contentView.bounds.
+                let smaller = NSRect(x: panel.frame.origin.x, y: panel.frame.origin.y, width: 560, height: 420)
+                panel.setFrame(smaller, display: true)
+                contentView.layoutSubtreeIfNeeded()
+                #expect(panel.frame.size == smaller.size)
+                #expect(hosting.frame == contentView.bounds)
+
+                let larger = NSRect(x: panel.frame.origin.x, y: panel.frame.origin.y, width: 920, height: 660)
+                panel.setFrame(larger, display: true)
+                contentView.layoutSubtreeIfNeeded()
+                #expect(panel.frame.size == larger.size)
+                #expect(hosting.frame == contentView.bounds)
+            }
+
+            // 2. Archived Agents panel shares FloatingUtilityPanelStyle and must uphold the same invariant.
+            let archivedRevision = UUID()
+            let archivedAccess = ArchivedAgentsAccess(
+                revision: { archivedRevision },
+                cachedPage: { nil },
+                list: { offset, _ in
+                    ArchivedAgentsPage(revision: archivedRevision, entries: [], offset: offset, totalCount: 0, hasMore: false)
+                },
+                setPinned: { _, _ in nil },
+                setNote: { _, _ in nil },
+                delete: { _ in },
+                resume: { _, _ in throw CancellationError() },
+                fork: { _, _ in throw CancellationError() }
+            )
+            let archivedController = ArchivedAgentsPanelController()
+            archivedController.attach(to: parent)
+            archivedController.show(scope: scope, access: archivedAccess, title: "Archived Room", onLaunched: { _ in })
+            let archivedPanel = try #require(archivedController.window)
+            defer { archivedController.dismiss() }
+
+            let archivedContent = try #require(archivedPanel.contentView)
+            archivedContent.layoutSubtreeIfNeeded()
+            #expect(!isHostingView(archivedContent))
+            let archivedHosting = try #require(findHostingView(in: archivedContent) as? NSHostingView<ArchivedAgentsView>)
+            #expect(archivedHosting !== archivedContent)
+            #expect(archivedHosting.sizingOptions == [])
+            #expect(archivedHosting.safeAreaRegions == [])
+            #expect(archivedHosting.frame == archivedContent.bounds)
+            #expect(archivedPanel.frame.size == NSSize(width: 780, height: 620))
+
+            let resizedArchived = NSRect(x: archivedPanel.frame.origin.x, y: archivedPanel.frame.origin.y, width: 640, height: 480)
+            archivedPanel.setFrame(resizedArchived, display: true)
+            archivedContent.layoutSubtreeIfNeeded()
+            #expect(archivedPanel.frame.size == resizedArchived.size)
+            #expect(archivedHosting.frame == archivedContent.bounds)
+        }
+    }
+
+    private func isHostingView(_ view: NSView) -> Bool {
+        NSStringFromClass(type(of: view)).contains("NSHostingView")
+    }
+
+    private func findHostingView(in view: NSView?) -> NSView? {
+        guard let view else { return nil }
+        for subview in view.subviews {
+            if isHostingView(subview) {
+                return subview
+            }
+            if let found = findHostingView(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
     private func findTextView(_ view: NSView?) -> AgentNoteNativeTextView? {
         guard let view else { return nil }
         if let tv = view as? AgentNoteNativeTextView {
