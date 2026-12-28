@@ -154,7 +154,21 @@ struct AntigravityNativeReplyTests {
         #expect(AntigravityPluginCore.permissionDenyIndex(["Allow creation of this file?"], tool: "write_file") == nil)
     }
 
-    @Test(arguments: ["settled", "error", "pending", "running", "stale-summary", "new-input", "implicit", "partial", "uncommitted-error", "unfinished-error"])
+    @Test(arguments: [
+        "settled",
+        "error",
+        "canceled-error",
+        "multi-tail-errors",
+        "multi-tail-mixed-non-error",
+        "pending",
+        "running",
+        "stale-summary",
+        "new-input",
+        "implicit",
+        "partial",
+        "uncommitted-error",
+        "unfinished-error",
+    ])
     func nativeIdleRequiresASettledMatchingTail(kind: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-idle-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -162,7 +176,7 @@ struct AntigravityNativeReplyTests {
         let id = UUID().uuidString
         let log = cli.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript.jsonl")
         try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let error = ["error", "uncommitted-error", "unfinished-error"].contains(kind)
+        let error = ["error", "canceled-error", "multi-tail-errors", "multi-tail-mixed-non-error", "uncommitted-error", "unfinished-error"].contains(kind)
         let source = kind == "implicit" ? "USER_IMPLICIT" : "USER_EXPLICIT"
         var rows = "{\"step_index\":0,\"type\":\"USER_INPUT\",\"source\":\"\(source)\"}\n"
         if !error {
@@ -179,7 +193,12 @@ struct AntigravityNativeReplyTests {
         try #require(sqlite3_open(cli.appendingPathComponent("conversation_summaries.db").path, &db) == SQLITE_OK)
         defer { sqlite3_close(db) }
         let status = kind == "running" ? "CASCADE_RUN_STATUS_RUNNING" : "CASCADE_RUN_STATUS_IDLE"
-        let count = kind == "stale-summary" ? 1 : 2
+        let count = switch kind {
+        case "stale-summary": 1
+        case "multi-tail-errors",
+             "multi-tail-mixed-non-error": 3
+        default: 2
+        }
         try #require(sqlite3_exec(db, "CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,last_user_input_step_index,step_count,last_modified_time);INSERT INTO conversation_summaries VALUES('\(id)','\(status)',\(kind == "pending" ? 1 : 0),0,\(count),'r1')", nil, nil, nil) == SQLITE_OK)
         let native = cli.appendingPathComponent("conversations/\(id).db")
         if error, kind != "uncommitted-error" {
@@ -187,10 +206,27 @@ struct AntigravityNativeReplyTests {
             var steps: OpaquePointer?
             try #require(sqlite3_open(native.path, &steps) == SQLITE_OK)
             defer { sqlite3_close(steps) }
-            try #require(sqlite3_exec(steps, "CREATE TABLE steps(idx,step_type,status);INSERT INTO steps VALUES(1,17,\(kind == "unfinished-error" ? 1 : 3))", nil, nil, nil) == SQLITE_OK)
+            try #require(sqlite3_exec(steps, "CREATE TABLE steps(idx,step_type,status);", nil, nil, nil) == SQLITE_OK)
+            switch kind {
+            case "canceled-error":
+                try #require(sqlite3_exec(steps, "INSERT INTO steps VALUES(1,17,5);", nil, nil, nil) == SQLITE_OK)
+            case "multi-tail-errors":
+                try #require(sqlite3_exec(steps, "INSERT INTO steps VALUES(1,17,3),(2,17,5);", nil, nil, nil) == SQLITE_OK)
+            case "multi-tail-mixed-non-error":
+                try #require(sqlite3_exec(steps, "INSERT INTO steps VALUES(1,17,3),(2,14,3);", nil, nil, nil) == SQLITE_OK)
+            default:
+                try #require(sqlite3_exec(steps, "INSERT INTO steps VALUES(1,17,\(kind == "unfinished-error" ? 1 : 3));", nil, nil, nil) == SQLITE_OK)
+            }
         }
         let revision = try await AntigravityNativeStateClient.liveValue.idleRevision(root.path, id)
-        #expect(revision == (["settled", "error"].contains(kind) ? "0:2:r1" : nil))
+        let expected: String? = switch kind {
+        case "settled",
+             "error",
+             "canceled-error": "0:2:r1"
+        case "multi-tail-errors": "0:3:r1"
+        default: nil
+        }
+        #expect(revision == expected)
         if kind == "uncommitted-error" {
             #expect(!FileManager.default.fileExists(atPath: native.path))
         }
@@ -403,6 +439,330 @@ struct AntigravityNativeReplyTests {
         _ = try withoutStepIndex.consume(Data(#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Check"}"#.utf8))
         _ = try withoutStepIndex.consume(Data(#"{"type":"PLANNER_RESPONSE","status":"RUNNING","content":"","tool_calls":[{"name":"search_web"}]}"#.utf8))
         #expect(withoutStepIndex.recordedExecutionActivity)
+    }
+
+    @Test(
+        "Omitted native step_type=17 ERROR steps allow recovery and follow-up review while unverified gaps still fail closed",
+        arguments: [
+            "liveDeadlockFollowUp",
+            "tailErrorOnTargetTurn",
+            "midTurnErrorThenRecoveredReply",
+            "midTurnErrorThenTruncatedReply",
+            "midTurnErrorThenTrailingSystemMessage",
+            "earlierTurnCleanBeforeLaterTurnTailError",
+            "unverifiedGapNonError",
+            "unverifiedGapUnfinishedError",
+            "unverifiedGapMissingDB",
+        ]
+    )
+    func nativeReplyHandlesOmittedNativeErrorStepsAcrossFollowUpAndTail(scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-omitted-error-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID().uuidString.lowercased()
+        let log = root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript_full.jsonl")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        var rows: [[String: Any]] = []
+        var nativeErrorSteps: [(Int, Int, Int)] = []
+        let stepCount: Int
+
+        switch scenario {
+        case "liveDeadlockFollowUp",
+             "unverifiedGapNonError",
+             "unverifiedGapUnfinishedError",
+             "unverifiedGapMissingDB":
+            rows = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nFix accepted items\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Interim background reply", "tool_calls": []],
+                ["step_index": 2, "type": "ERROR_MESSAGE", "source": "SYSTEM", "status": "DONE"],
+                // step_index 3 omitted from JSONL (native ERROR)
+                ["step_index": 4, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "Background task finished"],
+                ["step_index": 5, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n[Workflow progress check-in]\n</USER_REQUEST>"],
+                // step_index 6 omitted from JSONL (native ERROR)
+                ["step_index": 7, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"],
+                // step_index 8 omitted from JSONL (native ERROR)
+                ["step_index": 9, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"],
+                ["step_index": 10, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Final verified repair report", "tool_calls": []],
+            ]
+            stepCount = 11
+            if scenario == "liveDeadlockFollowUp" {
+                nativeErrorSteps = [(3, 17, 3), (6, 17, 3), (8, 17, 5)]
+            } else if scenario == "unverifiedGapNonError" {
+                nativeErrorSteps = [(3, 17, 3), (6, 17, 3), (8, 14, 3)]
+            } else if scenario == "unverifiedGapUnfinishedError" {
+                nativeErrorSteps = [(3, 17, 3), (6, 17, 3), (8, 17, 1)]
+            }
+        case "tailErrorOnTargetTurn":
+            rows = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nFix accepted items\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Interim background reply", "tool_calls": []],
+                // step_index 2 omitted at tail (native ERROR)
+            ]
+            stepCount = 3
+            nativeErrorSteps = [(2, 17, 3)]
+        case "midTurnErrorThenRecoveredReply":
+            rows = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nFix accepted items\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Interim background reply", "tool_calls": []],
+                // step_index 2 omitted mid-turn (native ERROR)
+                ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "Background task finished"],
+                ["step_index": 4, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Recovered final answer", "tool_calls": []],
+            ]
+            stepCount = 5
+            nativeErrorSteps = [(2, 17, 3)]
+        case "midTurnErrorThenTruncatedReply":
+            rows = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nFix accepted items\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Interim background reply", "tool_calls": []],
+                // step_index 2 omitted mid-turn (native ERROR)
+                ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "Background task finished"],
+                ["step_index": 4, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Partial", "truncated_fields": ["content"], "tool_calls": []],
+            ]
+            stepCount = 5
+            nativeErrorSteps = [(2, 17, 3)]
+        case "midTurnErrorThenTrailingSystemMessage":
+            rows = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nFix accepted items\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Interim background reply", "tool_calls": []],
+                // step_index 2 omitted mid-turn (native ERROR)
+                ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "Background task finished"],
+            ]
+            stepCount = 4
+            nativeErrorSteps = [(2, 17, 3)]
+        default: // "earlierTurnCleanBeforeLaterTurnTailError"
+            rows = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nOriginal task\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Clean original answer", "tool_calls": []],
+                ["step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nFollow up\n</USER_REQUEST>"],
+                // step_index 3 omitted at tail of follow-up turn (native ERROR)
+            ]
+            stepCount = 4
+            nativeErrorSteps = [(3, 17, 3)]
+        }
+
+        let payload = try rows.map { row -> String in
+            let data = try JSONSerialization.data(withJSONObject: row)
+            return try #require(String(bytes: data, encoding: .utf8))
+        }.joined(separator: "\n") + "\n"
+        try Data(payload.utf8).write(to: log)
+
+        var summaryDB: OpaquePointer?
+        try #require(sqlite3_open(root.appendingPathComponent("conversation_summaries.db").path, &summaryDB) == SQLITE_OK)
+        defer { sqlite3_close(summaryDB) }
+        try #require(sqlite3_exec(
+            summaryDB,
+            "CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time); INSERT INTO conversation_summaries VALUES('\(id)','CASCADE_RUN_STATUS_IDLE',0,\(stepCount),'r1');",
+            nil, nil, nil
+        ) == SQLITE_OK)
+
+        let nativeDBPath = root.appendingPathComponent("conversations/\(id).db")
+        if scenario != "unverifiedGapMissingDB" {
+            try FileManager.default.createDirectory(at: nativeDBPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var nativeDB: OpaquePointer?
+            try #require(sqlite3_open(nativeDBPath.path, &nativeDB) == SQLITE_OK)
+            defer { sqlite3_close(nativeDB) }
+            try #require(sqlite3_exec(nativeDB, "CREATE TABLE steps(idx,step_type,status);", nil, nil, nil) == SQLITE_OK)
+            for (idx, stepType, status) in nativeErrorSteps {
+                try #require(sqlite3_exec(nativeDB, "INSERT INTO steps VALUES(\(idx),\(stepType),\(status));", nil, nil, nil) == SQLITE_OK)
+            }
+        }
+
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+        } operation: {
+            let snapshot = try AntigravityNativeReplyReader.read(id: id, turn: "step-0", path: log.path)
+            let bgStatus = try await core.backgroundReplyStatus(
+                conversationID: id,
+                nativeTurnID: "step-0",
+                transcriptPath: log.path,
+                savedReplyText: "Interim background reply"
+            )
+            let latest = try await core.latestCompletedReply(conversationID: id, afterNativeTurnID: "step-0", transcriptPath: log.path)
+
+            switch scenario {
+            case "liveDeadlockFollowUp":
+                let snap = try #require(snapshot)
+                #expect(snap.idle)
+                #expect(snap.answer == nil)
+                #expect(!snap.isLatestTurn)
+                #expect(snap.supersededAnswers.contains("Interim background reply"))
+                #expect(latest == .init(turnID: "step-9", text: "Final verified repair report", isFollowUpTurn: true))
+                guard case let .superseded(reason) = bgStatus else {
+                    Issue.record("Expected .superseded for liveDeadlockFollowUp, got \(bgStatus)")
+                    return
+                }
+                #expect(reason != nil)
+            case "tailErrorOnTargetTurn":
+                let snap = try #require(snapshot)
+                #expect(snap.idle)
+                #expect(snap.answer == nil)
+                #expect(snap.isLatestTurn)
+                #expect(latest == nil)
+                guard case let .superseded(reason) = bgStatus else {
+                    Issue.record("Expected .superseded with error reason for tailErrorOnTargetTurn, got \(bgStatus)")
+                    return
+                }
+                #expect(reason != nil)
+                let recovered = try await core.recoverNativeReply(conversationID: id, nativeTurnID: "step-0", transcriptPath: log.path)
+                guard case .interrupted = recovered else {
+                    Issue.record("Expected .interrupted for tailErrorOnTargetTurn, got \(String(describing: recovered))")
+                    return
+                }
+            case "midTurnErrorThenRecoveredReply":
+                let snap = try #require(snapshot)
+                #expect(snap.answer == "Recovered final answer")
+                #expect(snap.isLatestTurn)
+                #expect(!snap.endedWithError)
+                #expect(latest == .init(turnID: "step-0", text: "Recovered final answer", isFollowUpTurn: false))
+                #expect(bgStatus == .superseded(interruptedReason: nil))
+            case "midTurnErrorThenTruncatedReply",
+                 "midTurnErrorThenTrailingSystemMessage":
+                let snap = try #require(snapshot)
+                #expect(snap.answer == nil)
+                #expect(snap.isLatestTurn)
+                #expect(!snap.endedWithError)
+                #expect(latest == nil)
+                #expect(bgStatus == .superseded(interruptedReason: nil))
+                let recovered = try await core.recoverNativeReply(conversationID: id, nativeTurnID: "step-0", transcriptPath: log.path)
+                #expect(recovered == nil)
+            case "earlierTurnCleanBeforeLaterTurnTailError":
+                let snap = try #require(snapshot)
+                #expect(snap.answer == "Clean original answer")
+                #expect(!snap.isLatestTurn)
+                #expect(latest == nil)
+                let recovered = try await core.recoverNativeReply(conversationID: id, nativeTurnID: "step-0", transcriptPath: log.path)
+                #expect(recovered == .succeeded("Clean original answer"))
+            default:
+                #expect(snapshot == nil)
+                #expect(bgStatus == .unknown)
+                #expect(latest == nil)
+                if scenario == "unverifiedGapMissingDB" {
+                    #expect(!FileManager.default.fileExists(atPath: nativeDBPath.path))
+                }
+            }
+        }
+    }
+
+    @Test(
+        "Forward AntigravityWorkflowTranscript handles verified omitted step_type=17 errors while failing closed on unverified gaps",
+        arguments: ["recoveredAfterMidTurnError", "closingAfterOmittedErrorClearsPreErrorInterim", "unverifiedGapNoDB", "unverifiedGapNonError"]
+    )
+    func workflowTranscriptHandlesOmittedNativeErrorStepsAndRejectsUnverifiedGaps(scenario: String) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-fwd-gap-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID().uuidString.lowercased()
+        let log = root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript_full.jsonl")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        if scenario != "unverifiedGapNoDB" {
+            let nativeDBPath = root.appendingPathComponent("conversations/\(id).db")
+            try FileManager.default.createDirectory(at: nativeDBPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var nativeDB: OpaquePointer?
+            try #require(sqlite3_open(nativeDBPath.path, &nativeDB) == SQLITE_OK)
+            defer { sqlite3_close(nativeDB) }
+            let stepType = scenario == "unverifiedGapNonError" ? 14 : 17
+            try #require(sqlite3_exec(nativeDB, "CREATE TABLE steps(idx,step_type,status); INSERT INTO steps VALUES(2,\(stepType),3);", nil, nil, nil) == SQLITE_OK)
+        }
+
+        let candidate = scenario == "closingAfterOmittedErrorClearsPreErrorInterim" ? "Interim reply" : "Recovered final"
+        var parser = AntigravityWorkflowTranscript(nativeTurnID: "step-0", candidate: candidate, transcriptPath: log.path)
+        _ = try parser.consume(Data(#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\nTask\n</USER_REQUEST>"}"#.utf8))
+        _ = try parser.consume(Data(#"{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Interim reply","tool_calls":[]}"#.utf8))
+        if scenario == "closingAfterOmittedErrorClearsPreErrorInterim" {
+            // step 2 omitted native ERROR, followed by step 3 next explicit USER_INPUT.
+            _ = try parser.consume(Data(#"{"step_index":3,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\nFollow-up\n</USER_REQUEST>"}"#.utf8))
+            #expect(parser.recoveredCompletion == nil)
+        } else {
+            // step 2 omitted, step 3 SYSTEM_MESSAGE, step 4 final PLANNER_RESPONSE.
+            _ = try parser.consume(Data(#"{"step_index":3,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","content":"Background done"}"#.utf8))
+            _ = try parser.consume(Data(#"{"step_index":4,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Recovered final","tool_calls":[]}"#.utf8))
+            if scenario == "recoveredAfterMidTurnError" {
+                #expect(parser.recoveredCompletion == .succeeded("Recovered final"))
+            } else {
+                #expect(parser.recoveredCompletion == nil)
+            }
+        }
+    }
+
+    @Test(
+        "Forward AntigravityWorkflowTranscript recovers from transient SQLite locks without corrupting the turn while still rejecting non-error gaps and persistent locks",
+        arguments: [
+            "unlockBeforeStep4",
+            "unlockAfterUpdateCandidateRecheck",
+            "nonErrorGapLockedThenUnlocked",
+            "persistentLockStaysNil",
+        ]
+    )
+    func workflowTranscriptRecoversFromTransientSQLiteLockAndRejectsInvalidOrLockedGaps(scenario: String) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-fwd-lock-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID().uuidString.lowercased()
+        let log = root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript_full.jsonl")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let nativeDBPath = root.appendingPathComponent("conversations/\(id).db")
+        try FileManager.default.createDirectory(at: nativeDBPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var nativeDB: OpaquePointer?
+        try #require(sqlite3_open(nativeDBPath.path, &nativeDB) == SQLITE_OK)
+        defer { sqlite3_close(nativeDB) }
+        let stepType = scenario == "nonErrorGapLockedThenUnlocked" ? 14 : 17
+        try #require(sqlite3_exec(nativeDB, "CREATE TABLE steps(idx,step_type,status); INSERT INTO steps VALUES(2,\(stepType),3);", nil, nil, nil) == SQLITE_OK)
+
+        var locker: OpaquePointer?
+        try #require(sqlite3_open(nativeDBPath.path, &locker) == SQLITE_OK)
+        var locked = false
+        defer {
+            if locked {
+                _ = sqlite3_exec(locker, "ROLLBACK;", nil, nil, nil)
+            }
+            sqlite3_close(locker)
+        }
+        func lockDB() throws {
+            try #require(sqlite3_exec(locker, "BEGIN EXCLUSIVE;", nil, nil, nil) == SQLITE_OK)
+            locked = true
+        }
+        func unlockDB() throws {
+            guard locked else { return }
+            try #require(sqlite3_exec(locker, "ROLLBACK;", nil, nil, nil) == SQLITE_OK)
+            locked = false
+        }
+
+        var parser = AntigravityWorkflowTranscript(nativeTurnID: "step-0", candidate: "", transcriptPath: log.path)
+        _ = try parser.consume(Data(#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\nTask\n</USER_REQUEST>"}"#.utf8))
+        _ = try parser.consume(Data(#"{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Interim reply","tool_calls":[]}"#.utf8))
+
+        // Hold an exclusive SQLite lock while step 3 crosses omitted step 2.
+        try lockDB()
+        #expect(try parser.consume(Data(#"{"step_index":3,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","content":"Background done"}"#.utf8)) == nil)
+        #expect(parser.recoveredCompletion == nil)
+
+        if scenario == "unlockBeforeStep4" || scenario == "nonErrorGapLockedThenUnlocked" {
+            try unlockDB()
+        }
+
+        #expect(try parser.consume(Data(#"{"step_index":4,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Recovered final","tool_calls":[]}"#.utf8)) == nil)
+        let updated = parser.updateCandidate("Recovered final")
+
+        switch scenario {
+        case "unlockBeforeStep4":
+            #expect(updated == .succeeded("Recovered final"))
+            #expect(parser.recoveredCompletion == .succeeded("Recovered final"))
+        case "unlockAfterUpdateCandidateRecheck":
+            #expect(updated == nil)
+            #expect(parser.recoveredCompletion == nil)
+            try unlockDB()
+            #expect(parser.recheckPendingVerification() == .succeeded("Recovered final"))
+            #expect(parser.recoveredCompletion == .succeeded("Recovered final"))
+        case "nonErrorGapLockedThenUnlocked":
+            #expect(updated == nil)
+            #expect(parser.recoveredCompletion == nil)
+            #expect(parser.recheckPendingVerification() == nil)
+        default: // "persistentLockStaysNil"
+            #expect(updated == nil)
+            #expect(parser.recoveredCompletion == nil)
+            #expect(parser.recheckPendingVerification() == nil)
+        }
     }
 }
 

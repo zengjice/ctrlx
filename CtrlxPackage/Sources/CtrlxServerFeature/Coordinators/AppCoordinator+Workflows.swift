@@ -196,7 +196,7 @@ extension AppCoordinator {
             agentWorkflowNotifications = notifications
             agentWorkflowAgentService = AgentWorkflowAgentService(store: store, inspect: { [weak self] instance in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-                return try await inspectWorkflowInstance(instance, verifyNativeWriter: true)
+                return try await inspectWorkflowInstance(instance, verifyNativeWriter: true, requireActiveSession: true)
             }, synchronizeEvents: { [weak self] invocationID in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 try await synchronizeWorkflowEvents(invocationID)
@@ -777,7 +777,11 @@ extension AppCoordinator {
 
     /// Revalidate process, stable pane and native conversation at the operation
     /// boundary. A label, saved native ID or reused tmux pane alone is insufficient.
-    func inspectWorkflowInstance(_ instance: AgentWorkflowInstance, verifyNativeWriter: Bool = false) async throws -> AgentWorkflowInstance {
+    func inspectWorkflowInstance(
+        _ instance: AgentWorkflowInstance,
+        verifyNativeWriter: Bool = false,
+        requireActiveSession: Bool = false
+    ) async throws -> AgentWorkflowInstance {
         @Dependency(AgentSessionIdentityClient.self) var identities
         guard let registry = pluginRegistry, let provider = registry.core(instance.pluginID) as? any AgentWorkflowProviding else {
             throw AgentWorkflowError("The Agent's workflow plugin is no longer available.")
@@ -797,13 +801,36 @@ extension AppCoordinator {
         guard pane.binding.matches(instance) else {
             throw AgentWorkflowInspectionUnavailable()
         }
-        if verifyNativeWriter, CodexProcessSessionReader.supports(pluginID: instance.pluginID) {
+        if requireActiveSession {
+            if
+                let nativeControl = nativeControlIdentity(
+                    pluginID: instance.pluginID,
+                    paneID: instance.paneID,
+                    processID: String(instance.processID),
+                    runtimeID: instance.processRuntimeID
+                ) {
+                guard
+                    case let .verified(liveNativeID) = nativeControl.state,
+                    liveNativeID == instance.conversationID else {
+                    throw AgentWorkflowInspectionUnavailable()
+                }
+            }
+        }
+        if requireActiveSession, CodexProcessSessionReader.supports(pluginID: instance.pluginID) {
+            // Agent CLI commands carry only process identity, not a native
+            // conversation receipt; require the process's unique active writer.
+            guard
+                !instance.conversationID.isEmpty,
+                await identities.codexSessionID(String(instance.processID), instance.processRuntimeID) == instance.conversationID else {
+                throw AgentWorkflowInspectionUnavailable()
+            }
+        } else if verifyNativeWriter, CodexProcessSessionReader.supports(pluginID: instance.pluginID) {
             // The first submission can precede SessionStart. Its actual CLI
             // writer verifies the thread independently of the old UI/cache ID.
             guard await identities.codexOwnsSession(String(instance.processID), instance.processRuntimeID, instance.conversationID) else {
                 throw AgentWorkflowInspectionUnavailable()
             }
-        } else if !instance.conversationID.isEmpty || !AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID) {
+        } else if requireActiveSession || !instance.conversationID.isEmpty || !AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID) {
             guard let state = windowManager.paneStates[instance.paneID] else { throw AgentWorkflowInspectionUnavailable() }
             guard
                 let native = await identities.currentIdentity(in: state, detected: current),
@@ -811,13 +838,27 @@ extension AppCoordinator {
                 windowManager.paneStates[instance.paneID].flatMap(AgentForkSource.init(pane:)) == native.source else {
                 throw AgentWorkflowError("Cannot verify the Agent's current process and conversation.")
             }
+            if requireActiveSession {
+                do {
+                    try await verifyNonNativeConversationWriter(
+                        paneID: instance.paneID,
+                        pluginID: instance.pluginID,
+                        processID: String(instance.processID),
+                        runtimeID: instance.processRuntimeID,
+                        expectedConversationID: instance.conversationID,
+                        isNativeAuthoritative: false
+                    )
+                } catch is AgentModelError {
+                    throw AgentWorkflowInspectionUnavailable()
+                }
+            }
         }
         guard identities.runtimeID(String(instance.processID)) == instance.processRuntimeID else { throw AgentWorkflowInspectionUnavailable() }
         var live = instance
         live.workspacePane = pane.binding.workspacePane
         live.workingDirectory = pane.info.currentPath
         do {
-            return try await inspectWorkflowCapabilities(live, provider: provider, allowsFirstSubmission: !verifyNativeWriter)
+            return try await inspectWorkflowCapabilities(live, provider: provider, allowsFirstSubmission: !verifyNativeWriter && !requireActiveSession)
         } catch is AgentWorkflowNonInteractiveHelperProcess {
             throw AgentWorkflowInspectionUnavailable()
         }

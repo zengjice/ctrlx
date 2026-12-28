@@ -316,10 +316,15 @@ actor AntigravityNativeStateCache {
         let file = cli.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript.jsonl")
         guard let tail = try explicitInputTail(path: file, step: row.step) else { return nil }
         if row.count != tail + 1 {
-            // Native ERROR rows can be committed without appearing in JSONL.
+            // Native ERROR rows (step_type=17, status DONE=3 or CANCELED=5) can be
+            // committed without appearing in JSONL.
             guard
-                row.count == tail + 2,
-                committedError(file: cli.appendingPathComponent("conversations/\(id).db"), step: row.count - 1)
+                row.count > tail + 1,
+                committedErrors(
+                    file: cli.appendingPathComponent("conversations/\(id).db"),
+                    from: tail + 1,
+                    through: row.count - 1
+                )
             else { return nil }
         }
         return "\(row.step):\(row.count):\(row.modified)"
@@ -465,14 +470,23 @@ actor AntigravityNativeStateCache {
         return tail
     }
 
-    private func committedError(file: URL, step: Int64) -> Bool {
+    private func committedErrors(file: URL, from low: Int64, through high: Int64) -> Bool {
         // Always re-verify the per-conversation DB on the rare missing-tail path
         // so in-place rewinds that reuse a step index cannot report stale Idle.
-        guard FileStamp.read(path: file.path) != nil else {
+        guard
+            low >= 0,
+            high >= low,
+            low <= Int64(Int.max),
+            high <= Int64(Int.max),
+            FileStamp.read(path: file.path) != nil else {
             return false
         }
         metricsValue.committedErrorChecks += 1
-        return AntigravityNativeStateClient.committedError(file, step: step) == true
+        return AntigravityNativeReplyReader.verifyOmittedNativeErrorSteps(
+            databaseURL: file,
+            from: Int(low),
+            through: Int(high)
+        ) == .verified
     }
 }
 
@@ -499,28 +513,6 @@ extension AntigravityNativeStateClient {
             return row["source"] as? String == "USER_EXPLICIT" && (row["step_index"] as? Int64) == step ? tail : nil
         }
         return nil
-    }
-
-    fileprivate static func committedError(_ file: URL, step: Int64) -> Bool? {
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db else {
-            if let db {
-                sqlite3_close(db)
-            }
-            return nil
-        }
-        defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 50)
-        guard sqlite3_exec(db, "PRAGMA query_only=ON", nil, nil, nil) == SQLITE_OK else { return nil }
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT step_type,status FROM steps WHERE idx=?", -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
-        defer { sqlite3_finalize(statement) }
-        guard sqlite3_bind_int64(statement, 1, step) == SQLITE_OK else { return nil }
-        let rc = sqlite3_step(statement)
-        if rc == SQLITE_ROW {
-            return sqlite3_column_int(statement, 0) == 17 && sqlite3_column_int(statement, 1) == 3
-        }
-        return rc == SQLITE_DONE ? false : nil
     }
 }
 

@@ -115,12 +115,71 @@ def _planner_response_state(record):
     return 'incomplete', ''
 
 
-def _verify_native_error_step(connection, artifact, conversation_id, step_index, error):
+class _TransientSQLiteError(Exception):
+    pass
+
+
+def _is_transient_sqlite_error(exc):
+    code = getattr(exc, 'sqlite_errorcode', None)
+    if code is not None and (code & 0xFF) in (5, 6):
+        return True
+    message = str(exc).lower()
+    return 'locked' in message or 'busy' in message
+
+
+def _attach_native_steps_db(connection, artifact, conversation_id):
     database = artifact.parent.parent/'conversations'/(conversation_id + '.db')
-    connection.execute('ATTACH DATABASE ? AS native', (database.as_uri()+'?mode=rw',))
+    if database.is_symlink() or not database.is_file():
+        return False
+    try:
+        connection.execute('ATTACH DATABASE ? AS native', (database.as_uri()+'?mode=rw',))
+        return True
+    except sqlite3.Error as exc:
+        if _is_transient_sqlite_error(exc):
+            raise _TransientSQLiteError(str(exc))
+    try:
+        connection.execute('ATTACH DATABASE ? AS native', (database.as_uri()+'?mode=ro',))
+        return True
+    except sqlite3.Error as exc:
+        if _is_transient_sqlite_error(exc):
+            raise _TransientSQLiteError(str(exc))
+        return False
+
+
+def _verify_native_error_step(connection, artifact, conversation_id, step_index, error):
+    if not _attach_native_steps_db(connection, artifact, conversation_id):
+        return False
     try:
         final = connection.execute('SELECT step_type,status,step_payload FROM native.steps WHERE idx=?', (step_index,)).fetchone()
-        return bool(final and final[:2] == (17, 3) and isinstance(final[2], bytes) and error.encode() in final[2])
+        return bool(final and final[0] == 17 and final[1] in (3, 5) and isinstance(final[2], bytes) and error.encode() in final[2])
+    except sqlite3.Error as exc:
+        if _is_transient_sqlite_error(exc):
+            raise _TransientSQLiteError(str(exc))
+        return False
+    finally:
+        try:
+            connection.execute('DETACH DATABASE native')
+        except sqlite3.Error:
+            pass
+
+
+def _verify_omitted_native_error_steps(connection, artifact, conversation_id, low, high):
+    if low < 0 or high < low:
+        return False
+    if not _attach_native_steps_db(connection, artifact, conversation_id):
+        return False
+    try:
+        rows = connection.execute('SELECT idx,step_type,status FROM native.steps WHERE idx>=? AND idx<=?', (low, high)).fetchall()
+        seen = set()
+        for idx, step_type, status in rows:
+            if type(idx) is not int or idx < low or idx > high or step_type != 17 or status not in (3, 5):
+                return False
+            seen.add(idx)
+        return len(seen) == (high - low + 1)
+    except sqlite3.Error as exc:
+        if _is_transient_sqlite_error(exc):
+            raise _TransientSQLiteError(str(exc))
+        return False
     finally:
         try:
             connection.execute('DETACH DATABASE native')
@@ -142,7 +201,9 @@ def _verify_settled_turn_span(path, expected, payload, saved, summary, connectio
         return False
     if mode == 'superseded' and saved[2] < expected_step + 2:
         return False
-    is_error = payload.get('terminationReason') == 'ERROR'
+    termination_reason = payload.get('terminationReason')
+    failed = termination_reason not in ('NO_TOOL_CALL', 'TERMINAL_STEP_TYPE', 'INJECTED_RESPONSE')
+    is_error = termination_reason == 'ERROR'
     error = payload.get('error')
     if is_error and (not isinstance(error, str) or not error):
         return False
@@ -220,9 +281,13 @@ def _verify_settled_turn_span(path, expected, payload, saved, summary, connectio
                             return False
                         next_step = next_record.get('step_index')
                         if is_error:
-                            if type(next_step) is not int or next_step not in (expected_step + 1, expected_step + 2):
+                            if type(next_step) is not int or next_step < expected_step + 1:
                                 return False
                             if saved[2] < next_step + 1:
+                                return False
+                            if next_step > expected_step + 2 and not _verify_omitted_native_error_steps(
+                                connection, artifact, payload['conversationId'], expected_step + 1, next_step - 2
+                            ):
                                 return False
                             if not _verify_native_error_step(connection, artifact, payload['conversationId'], next_step - 1, error):
                                 return False
@@ -242,8 +307,15 @@ def _verify_settled_turn_span(path, expected, payload, saved, summary, connectio
                         next_end = line_end
                         return None
             step = record.get('step_index')
-            if type(step) is not int or step < 0 or step != prev_expected_step:
+            if type(step) is not int or step < 0:
                 return False
+            if step != prev_expected_step:
+                if step < prev_expected_step and _verify_omitted_native_error_steps(
+                    connection, artifact, payload['conversationId'], step + 1, prev_expected_step
+                ):
+                    saw_response = True
+                else:
+                    return False
             prev_expected_step = step - 1
             record_type = record.get('type')
             if type(record_type) is not str:
@@ -259,7 +331,7 @@ def _verify_settled_turn_span(path, expected, payload, saved, summary, connectio
                     return False
                 if ('step-' + str(step) != payload['nativeTurnID']
                         or user_text(record.get('content') or '') != payload['input']
-                        or answer != payload.get('answer')):
+                        or (not failed and answer != payload.get('answer'))):
                     return False
                 after_path = path.stat()
                 after_fd = os.fstat(source.fileno())
@@ -290,7 +362,7 @@ def _verify_settled_turn_span(path, expected, payload, saved, summary, connectio
                 if not saw_response:
                     saw_response = True
                     if state == 'truncated':
-                        if not is_error:
+                        if not failed:
                             return False
                     elif state == 'complete':
                         answer = text
@@ -393,17 +465,30 @@ def settled_stop(payload):
             saved = summary()
             if not saved:
                 return False
-            idle_matches = saved[0] == 'CASCADE_RUN_STATUS_IDLE' and not saved[1]
-            if idle_matches:
+            is_idle = saved[0] == 'CASCADE_RUN_STATUS_IDLE' and not saved[1]
+            idle_matches = False
+            if is_idle:
                 if payload.get('terminationReason') == 'ERROR':
                     # The idle summary can still describe the input before the
                     # terminal error is committed. agy may omit that step from JSONL.
                     error = payload.get('error')
-                    idle_matches = (isinstance(error, str) and bool(error)
-                                    and saved[2] in (expected['step'] + 1, expected['step'] + 2)
-                                    and _verify_native_error_step(connection, artifact, payload['conversationId'], saved[2] - 1, error))
-                else:
-                    idle_matches = saved[2] == expected['step'] + 1
+                    if isinstance(error, str) and bool(error) and saved[2] >= expected['step'] + 1:
+                        prior_ok = (saved[2] <= expected['step'] + 2
+                                    or _verify_omitted_native_error_steps(
+                                        connection, artifact, payload['conversationId'], expected['step'] + 1, saved[2] - 2
+                                    ))
+                        idle_matches = prior_ok and _verify_native_error_step(
+                            connection, artifact, payload['conversationId'], saved[2] - 1, error
+                        )
+                elif saved[2] == expected['step'] + 1:
+                    idle_matches = True
+                elif saved[2] > expected['step'] + 1:
+                    if (_verify_idle_state_only(path, expected, payload, saved, summary)
+                            and _verify_omitted_native_error_steps(
+                                connection, artifact, payload['conversationId'], expected['step'] + 1, saved[2] - 1
+                            )
+                            and saved == summary()):
+                        return 'idle_only'
             if idle_matches:
                 if _verify_settled_turn_span(path, expected, payload, saved, summary, connection, artifact, mode='idle') is True:
                     return True
@@ -412,7 +497,7 @@ def settled_stop(payload):
             return _verify_settled_turn_span(path, expected, payload, saved, summary, connection, artifact, mode='superseded')
         finally:
             connection.close()
-    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, _TransientSQLiteError):
         return False  # Missing, busy or changed native evidence stays unverified.
 
 

@@ -131,6 +131,7 @@ public protocol AgentWorkflowTranscriptParser: Sendable {
     mutating func trackActivityEvictions(for ids: Set<String>)
     mutating func captureActivity(aligningWith saved: [AgentTurnActivity])
     mutating func beginAppendingActivity()
+    mutating func bindTranscriptPath(_ path: String)
     func isTurnStart(_ line: Data) throws -> Bool
     mutating func submittedTurnID(in line: Data) throws -> String?
     mutating func resumedTurnID(in line: Data) throws -> String?
@@ -141,6 +142,12 @@ public protocol AgentWorkflowTranscriptParser: Sendable {
     /// Update Stop text without resetting the turn; return matching evidence
     /// already consumed so a late callback or inspection retry needs no replay.
     mutating func updateCandidate(_ candidate: String) -> AgentWorkflowTranscriptOutcome?
+    /// True when a transient external verification (such as a locked native DB)
+    /// is still pending on this parser and may settle on a later recheck.
+    var hasPendingVerification: Bool { get }
+    /// Re-verify any deferred external checks (e.g. a transiently locked native DB)
+    /// without re-reading already consumed JSONL bytes.
+    mutating func recheckPendingVerification() -> AgentWorkflowTranscriptOutcome?
     mutating func consume(_ line: Data) throws -> AgentWorkflowTranscriptOutcome?
 }
 
@@ -173,7 +180,17 @@ public extension AgentWorkflowTranscriptParser {
 
     mutating func captureActivity(aligningWith _: [AgentTurnActivity]) { }
 
+    mutating func bindTranscriptPath(_: String) { }
+
     mutating func beginAppendingActivity() { }
+
+    var hasPendingVerification: Bool {
+        false
+    }
+
+    mutating func recheckPendingVerification() -> AgentWorkflowTranscriptOutcome? {
+        nil
+    }
 
     var recoveredCompletion: AgentWorkflowTranscriptOutcome? {
         nil

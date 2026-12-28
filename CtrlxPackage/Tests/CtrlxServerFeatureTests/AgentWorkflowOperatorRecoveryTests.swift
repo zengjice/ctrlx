@@ -2741,6 +2741,156 @@ struct AgentWorkflowOperatorRecoveryTests {
             #expect(evidence.event.hasPendingWork && evidence.writer?.processID == processBPID)
         }
     }
+
+    @Test(
+        "Paused background-wait Antigravity run unlocks Review latest reply, Mark for retry, and Continue across verified omitted step_type=17 errors while keeping unverified gaps and mid-turn truncated replies blocked",
+        arguments: [
+            "adoptLatestReply",
+            "continueRecoversSuperseded",
+            "tailErrorUnlocksRetryAndContinue",
+            "midTurnErrorTruncatedStaysBlocked",
+            "unverifiedGapRemainsBlocked",
+        ]
+    )
+    func pausedBackgroundRunRecoversAcrossAntigravityOmittedNativeErrorSteps(scenario: String) async throws {
+        let interim = "Interim background progress reply"
+        let finalReply = "Final verified repair report after user follow-up"
+        let f = try await makeAGYFixture(backgroundReply: interim)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+
+        let prompt = f.call.submissionText(pluginID: "antigravity")
+        let rows: [[String: Any]]
+        let stepCount: Int
+        let nativeSteps: [(Int, Int, Int)]
+        switch scenario {
+        case "tailErrorUnlocksRetryAndContinue":
+            rows = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": interim, "tool_calls": []],
+            ]
+            stepCount = 3
+            nativeSteps = [(2, 17, 3)]
+        case "midTurnErrorTruncatedStaysBlocked":
+            rows = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": interim, "tool_calls": []],
+                // step_index 2 omitted mid-turn (native ERROR)
+                ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "Background task finished"],
+                ["step_index": 4, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Partial", "truncated_fields": ["content"], "tool_calls": []],
+            ]
+            stepCount = 5
+            nativeSteps = [(2, 17, 3)]
+        default:
+            rows = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": interim, "tool_calls": []],
+                ["step_index": 2, "type": "ERROR_MESSAGE", "source": "SYSTEM", "status": "DONE"],
+                // step_index 3 omitted
+                ["step_index": 4, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "Background task finished"],
+                ["step_index": 5, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n[Workflow progress check-in]\n</USER_REQUEST>"],
+                // step_index 6 omitted
+                ["step_index": 7, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"],
+                // step_index 8 omitted
+                ["step_index": 9, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"],
+                ["step_index": 10, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": finalReply, "tool_calls": []],
+            ]
+            stepCount = 11
+            nativeSteps = scenario == "unverifiedGapRemainsBlocked"
+                ? [(3, 17, 3), (6, 17, 3), (8, 14, 3)]
+                : [(3, 17, 3), (6, 17, 3), (8, 17, 3)]
+        }
+        try writeAGYState(f, rows: rows, stepCount: stepCount)
+        let nativeDBPath = f.root.appendingPathComponent("conversations/\(f.conversationID).db")
+        try FileManager.default.createDirectory(at: nativeDBPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var nativeDB: OpaquePointer?
+        try #require(sqlite3_open(nativeDBPath.path, &nativeDB) == SQLITE_OK)
+        defer { sqlite3_close(nativeDB) }
+        try #require(sqlite3_exec(nativeDB, "CREATE TABLE steps(idx,step_type,status);", nil, nil, nil) == SQLITE_OK)
+        for (idx, stepType, status) in nativeSteps {
+            try #require(sqlite3_exec(nativeDB, "INSERT INTO steps VALUES(\(idx),\(stepType),\(status));", nil, nil, nil) == SQLITE_OK)
+        }
+
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let recovery = AgentWorkflowResultRecovery(
+            store: f.store,
+            inspect: { $0 },
+            inspectReadiness: { $0 },
+            provider: { _ in core },
+            originalProcessHasExited: { _ in false }
+        )
+        let scheduled = LockIsolated(0)
+        let service = AgentWorkflowService(
+            store: f.store,
+            scan: { _ in [.init(f.instance)] },
+            schedule: { _ in scheduled.withValue { $0 += 1 } },
+            recoverResults: { try await recovery.recover($0) },
+            backgroundRecovery: recovery,
+            now: { now }
+        )
+
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+        } operation: {
+            let detail = try await service.handle(.init(.run(f.run.id), expectedHostID: f.hostID))
+            switch scenario {
+            case "adoptLatestReply":
+                #expect(detail.backgroundResultInvocationIDs == [])
+                #expect(detail.latestReplyInvocationIDs == [f.call.id])
+                #expect(detail.recoverableUncertainInvocationIDs == [f.call.id])
+
+                let preview = try await service.handle(.init(.latestReply(runID: f.run.id, invocationID: f.call.id, offset: 0), expectedHostID: f.hostID))
+                let desc = try #require(preview.latestReply)
+                #expect(desc.turnID == "step-9")
+                #expect(desc.isFollowUpTurn)
+                #expect(preview.text?.text == finalReply)
+
+                let accepted = try await service.handle(.init(
+                    .acceptLatestReply(runID: f.run.id, invocationID: f.call.id, expectedRevision: desc.revision, turnID: desc.turnID, sha256: desc.sha256),
+                    expectedHostID: f.hostID
+                ))
+                let updatedRun = try #require(accepted.run)
+                #expect(updatedRun.summary.status == .paused)
+                let savedCall = try #require(try await f.store.snapshot().runs.first(where: { $0.id == f.run.id })?.invocations.first(where: { $0.id == f.call.id }))
+                #expect(savedCall.status == .succeeded)
+                #expect(savedCall.result?.nativeTurnID == "step-9")
+                #expect(savedCall.result?.text == finalReply)
+                let continued = try await service.resume(runID: f.run.id, expectedRevision: updatedRun.summary.revision)
+                #expect(continued.status == .running)
+                #expect(scheduled.value == 1)
+
+            case "continueRecoversSuperseded":
+                #expect(detail.latestReplyInvocationIDs == [f.call.id])
+                #expect(detail.recoverableUncertainInvocationIDs == [f.call.id])
+                let resumed = try await service.resume(runID: f.run.id, expectedRevision: f.run.revision)
+                // Continue cleanly clears the superseded background receipt and marks the turn interrupted instead of deadlocking.
+                #expect(resumed.status == .paused)
+                #expect(scheduled.value == 0)
+                let savedCall = try #require(resumed.invocations.first(where: { $0.id == f.call.id }))
+                #expect(savedCall.status == .running && savedCall.interruptedTurnID == "step-0")
+                #expect(try await f.store.snapshot().pendingReceipts?[f.call.id]?.backgroundTurn == nil)
+
+            case "tailErrorUnlocksRetryAndContinue":
+                #expect(detail.backgroundResultInvocationIDs == [])
+                #expect(detail.latestReplyInvocationIDs == nil)
+                #expect(detail.recoverableUncertainInvocationIDs == [f.call.id])
+                let retried = try await service.retryUncertainStep(runID: f.run.id, invocationID: f.call.id, expectedRevision: f.run.revision)
+                #expect(retried.status == .paused)
+                #expect(retried.invocations.first(where: { $0.id == f.call.id })?.status == .failed)
+                let continued = try await service.resume(runID: f.run.id, expectedRevision: retried.revision)
+                #expect(continued.status == .running)
+                #expect(scheduled.value == 1)
+
+            default: // "midTurnErrorTruncatedStaysBlocked", "unverifiedGapRemainsBlocked"
+                #expect(detail.backgroundResultInvocationIDs == [])
+                #expect(detail.latestReplyInvocationIDs == nil)
+                #expect(detail.recoverableUncertainInvocationIDs == nil)
+                await #expect(throws: AgentWorkflowError.self) {
+                    _ = try await service.resume(runID: f.run.id, expectedRevision: f.run.revision)
+                }
+                #expect(scheduled.value == 0)
+            }
+        }
+    }
 }
 
 private actor InterruptedTerminalPluginHost: PluginHost {
