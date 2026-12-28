@@ -48,13 +48,19 @@ actor AgentWorkflowCompletionMonitor {
                     text: answer, completedAt: Date()
                 ), instance: live, nativeEnd: nativeEnd)
             case let .failed(reason):
+                let superseded = await store.isConversationSuperseded(
+                    for: live,
+                    expectedTurnID: context.candidate.nativeTurnID,
+                    expectedPath: context.candidate.transcriptPath
+                )
                 try await runner.failed(
                     runID: run.id,
                     invocationID: context.id,
                     instance: live,
                     nativeTurnID: context.candidate.nativeTurnID,
                     reason: reason,
-                    nativeEnd: nativeEnd
+                    nativeEnd: nativeEnd,
+                    suppressAutomaticRetry: superseded
                 )
             case let .interrupted(reason):
                 try await runner.interrupted(runID: run.id, invocationID: context.id, instance: live, nativeTurnID: context.candidate.nativeTurnID, reason: reason, nativeEnd: nativeEnd)

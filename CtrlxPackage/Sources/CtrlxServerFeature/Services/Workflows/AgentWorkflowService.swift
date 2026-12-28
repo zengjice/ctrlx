@@ -581,6 +581,20 @@ actor AgentWorkflowService {
                     }
                 }
                 guard retryBlocker(in: run, candidate: candidate, instances: instances) == nil else { continue }
+                switch await checkSubsequentManualInput(in: run, candidate: candidate) {
+                case .clear:
+                    break
+                case .unstable:
+                    continue
+                case .manualContinuation:
+                    retryWaits.removeValue(forKey: run.id)
+                    let latestConfig = await retryConfiguration()
+                    try await store.update(runID: run.id) {
+                        guard AgentWorkflowRetryPolicy.candidate(in: $0.run, configuration: latestConfig) == candidate else { return }
+                        $0.suppressAutomaticRetry()
+                    }
+                    continue
+                }
                 retryWaits.removeValue(forKey: run.id)
                 _ = try await resume(runID: run.id, expectedRevision: run.revision, automaticRetry: candidate)
             } catch {
@@ -589,10 +603,57 @@ actor AgentWorkflowService {
                 // A newer operator action or different failure owns the pause now.
                 try await store.update(runID: run.id) {
                     guard AgentWorkflowRetryPolicy.candidate(in: $0.run, configuration: configuration) == candidate else { return }
-                    $0.pause(reason: "Automatic retry stopped. Continue manually after checking the Agent: \(error.localizedDescription)")
+                    $0.suppressAutomaticRetry(reason: "Automatic retry stopped. Continue manually after checking the Agent: \(error.localizedDescription)")
                 }
             }
         }
+    }
+
+    private enum SubsequentManualInputCheck {
+        case clear
+        case unstable
+        case manualContinuation
+    }
+
+    private func checkSubsequentManualInput(
+        in run: AgentWorkflowRun,
+        candidate: AgentWorkflowRetryPolicy.Candidate
+    ) async -> SubsequentManualInputCheck {
+        for call in run.invocations where candidate.invocationIDs.contains(call.id) {
+            guard let bound = run.instance(for: call) else { continue }
+            let latestStoreTurn = await store.latestConversationTurn(for: bound)
+            let storeHasDifferentTurn = latestStoreTurn.map {
+                $0.nativeTurnID != call.resultTurnID || $0.transcriptPath != call.resultTranscriptPath
+            } ?? false
+            guard
+                let turnID = call.resultTurnID, !turnID.isEmpty,
+                let path = call.resultTranscriptPath, !path.isEmpty else {
+                if storeHasDifferentTurn {
+                    return .manualContinuation
+                }
+                continue
+            }
+            let provider = await backgroundRecovery?.provider(bound.pluginID)
+            let turn = PluginWorkflowTurn(nativeTurnID: turnID, transcriptPath: path)
+            let prompt = call.stepTurn?.prompt ?? call.submissionText(pluginID: bound.pluginID)
+            switch await AgentWorkflowTranscriptFile.checkRetryContinuation(
+                failedTurn: turn,
+                failedPrompt: prompt,
+                instance: bound,
+                latestStoreTurn: latestStoreTurn,
+                pendingCheckInPrompt: call.pendingCheckInPrompt,
+                lastCheckInAt: call.lastCheckInAt,
+                provider: provider
+            ) {
+            case .clear:
+                continue
+            case .unstable:
+                return .unstable
+            case .manualContinuation:
+                return .manualContinuation
+            }
+        }
+        return .clear
     }
 
     private func retryBlocker(in run: AgentWorkflowRun, candidate: AgentWorkflowRetryPolicy.Candidate, instances: [AgentWorkflowInstance]) -> String? {
@@ -1182,6 +1243,17 @@ actor AgentWorkflowService {
                 AgentWorkflowRetryPolicy.candidate(in: verified, configuration: configuration) == automaticRetry,
                 preflight.pendingFailure(in: verified) == nil,
                 retryBlocker(in: verified, candidate: automaticRetry, instances: instances) == nil else { return verified }
+            switch await checkSubsequentManualInput(in: verified, candidate: automaticRetry) {
+            case .clear:
+                break
+            case .unstable:
+                return verified
+            case .manualContinuation:
+                return try await store.update(runID: runID) {
+                    guard AgentWorkflowRetryPolicy.candidate(in: $0.run, configuration: configuration) == automaticRetry else { return }
+                    $0.suppressAutomaticRetry()
+                }
+            }
         }
         try Task.checkCancellation()
         if

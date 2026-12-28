@@ -1,3 +1,4 @@
+import AntigravityPluginCore
 import ClaudeCodePluginCore
 import Clocks
 import CodexPluginCore
@@ -6879,5 +6880,2280 @@ struct AgentWorkflowNativeEventsTests {
         #expect(scheduled.value.isEmpty)
         let latest = try await store.snapshot().runs[0]
         #expect(AgentWorkflowRetryPolicy.candidate(in: latest) == nil)
+    }
+
+    // MARK: - Antigravity Stuck-Error Auto-Retry, Missing-PreInvocation Backfill, and Manual-Continuation Priority (D1-D5)
+
+    private func writeAntigravityJSONL(_ records: [[String: Any]], to url: URL) throws {
+        var data = Data()
+        for record in records {
+            data.append(try JSONSerialization.data(withJSONObject: record))
+            data.append(0x0A)
+        }
+        try data.write(to: url)
+    }
+
+    private func appendAntigravityJSONL(_ records: [[String: Any]], to url: URL) throws {
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        var data = Data()
+        for record in records {
+            data.append(try JSONSerialization.data(withJSONObject: record))
+            data.append(0x0A)
+        }
+        try handle.write(contentsOf: data)
+    }
+
+    /// Mirrors `AppCoordinator.handleAgentWorkflowEvent` production ingress order:
+    /// `bufferPendingCompletion` always executes before `receive`.
+    private func deliverHostEvent(
+        _ event: PluginEvent,
+        peer: PluginIngressPeer,
+        router: AgentWorkflowEventRouter
+    ) async throws -> AgentWorkflowTurnContext? {
+        if event.workflow?.kind != .submitted, try await router.bufferPendingCompletion(event, peer: peer) {
+            return nil
+        }
+        return try await router.receive(event, peer: peer)
+    }
+
+    @Test(
+        "D1+D3+D5: Antigravity network EOF retries cleanly and Turn 2 missing PreInvocation(0) settles via PostInvocation or Stop-only backfill while rejecting forged/duplicate Stop",
+        arguments: ["turn2-post-invocation-succeeds", "turn2-stop-only-succeeds", "turn2-stop-only-errors-again"]
+    )
+    func antigravityStuckErrorRetryAndTurn2MissingPreInvocation(scenario: String) async throws {
+        let conversationID = UUID().uuidString.lowercased()
+        let f = try await fixture(conversation: conversationID, plugin: "antigravity", inputGate: .init())
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let recovery = AgentWorkflowResultRecovery(store: f.store, inspect: { $0 }, provider: { _ in agyCore })
+
+        let prompt1 = f.invocation.submissionText(pluginID: "antigravity")
+        try writeAntigravityJSONL([
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+            ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg command finished"],
+        ], to: f.transcript)
+
+        let router = AgentWorkflowEventRouter(store: f.store, runner: f.runner, inspect: { $0 }, provider: { _ in agyCore })
+        let monitor = AgentWorkflowCompletionMonitor(
+            store: f.store,
+            runner: f.runner,
+            inspect: { $0 },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+
+        // Turn 1 accepted, then fails with pre-invocation hook EOF (D5).
+        let submit1 = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: prompt1),
+            workflowBridgeVersion: 1
+        )
+        _ = try await router.receive(submit1, peer: f.peer)
+        #expect(try await f.store.snapshot().runs[0].invocations[0].nativeTurnID == "step-0")
+
+        let fail1 = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(
+                kind: .failed,
+                nativeTurnID: "step-0",
+                transcriptPath: f.transcript.path,
+                text: AgentWorkflowRetryPolicyTests.agyPreInvocationEOF
+            ),
+            workflowBridgeVersion: 1
+        )
+        _ = try await router.receive(fail1, peer: f.peer)
+        let pausedAfterTurn1 = try await f.store.snapshot().runs[0]
+        #expect(pausedAfterTurn1.status == .paused)
+        #expect(pausedAfterTurn1.invocations[0].status == .failed)
+        #expect(AgentWorkflowRetryPolicy.candidate(in: pausedAfterTurn1) != nil)
+        #expect(AgentWorkflowRetryPolicy.matchingRule(AgentWorkflowRetryPolicyTests.agyPreInvocationEOF, pluginID: "antigravity") == .antigravityNetwork)
+
+        // Automatic retry schedules Turn 2 after backoff.
+        let clock = LockIsolated(Date())
+        let scheduled = LockIsolated<[UUID]>([])
+        let service = AgentWorkflowService(
+            store: f.store,
+            scan: { _ in [AgentWorkflowObservation(f.instance)] },
+            schedule: { id in scheduled.withValue { $0.append(id) } },
+            backgroundRecovery: recovery,
+            now: { clock.value }
+        )
+        try await service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await service.checkActiveRuns()
+        #expect(scheduled.value == [f.run.id])
+        #expect(try await f.store.snapshot().runs[0].status == .running)
+
+        // Prepare Turn 2 as awaitingAcceptance (written to terminal, nativeTurnID == nil).
+        let runWithCall2 = try await f.store.update(runID: f.run.id) { execution in
+            let next = try execution.prepareInvocation(nodeID: execution.run.definition.entryNodeID, now: clock.value)
+            try execution.beginWriting(invocationID: next.id, instance: f.instance, now: clock.value)
+            try execution.didWrite(invocationID: next.id)
+        }
+        let call2 = try #require(runWithCall2.invocations.last)
+        #expect(call2.status == .awaitingAcceptance && call2.nativeTurnID == nil)
+        let prompt2 = call2.submissionText(pluginID: "antigravity")
+
+        // Forged prompt on disk MUST NOT be accepted by Stop-only backfill.
+        try writeAntigravityJSONL([
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+            ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg command finished"],
+            ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "bg finished"],
+            ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nForged prompt\n</USER_REQUEST>"],
+            ["step_index": 5, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Forged reply", "tool_calls": []],
+        ], to: f.transcript)
+        let forgedStop = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(kind: .stopCandidate, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: "Forged reply"),
+            workflowBridgeVersion: 1
+        )
+        #expect(try await !router.suppressesAgentCompletion(forgedStop, peer: f.peer))
+        #expect(try await deliverHostEvent(forgedStop, peer: f.peer, router: router) == nil)
+        #expect(try await f.store.snapshot().runs[0].invocations.last?.nativeTurnID == nil)
+
+        // Write Turn 2 with flushed SYSTEM_MESSAGE + real prompt2 (PreInvocation(0) skipped by agy).
+        if scenario == "turn2-stop-only-errors-again" {
+            try writeAntigravityJSONL([
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg command finished"],
+                ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "bg finished"],
+                ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt2)\n</USER_REQUEST>"],
+            ], to: f.transcript)
+
+            let fail2 = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .failed, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+                workflowBridgeVersion: 1
+            )
+            #expect(try await router.suppressesAgentCompletion(fail2, peer: f.peer))
+            _ = try await deliverHostEvent(fail2, peer: f.peer, router: router)
+            let pausedAfterTurn2 = try await f.store.snapshot().runs[0]
+            #expect(pausedAfterTurn2.status == .paused)
+            #expect(pausedAfterTurn2.invocations.last?.nativeTurnID == "step-4")
+            #expect(pausedAfterTurn2.invocations.last?.status == .failed)
+
+            // Duplicate Stop(ERROR) stays idempotent and next backoff schedules attempt 2.
+            _ = try await deliverHostEvent(fail2, peer: f.peer, router: router)
+            try await service.checkActiveRuns()
+            clock.withValue { $0 = $0.addingTimeInterval(30) }
+            try await service.checkActiveRuns()
+            #expect(scheduled.value.count == 2)
+            #expect(try await f.store.snapshot().runs[0].status == .running)
+        } else {
+            try writeAntigravityJSONL([
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg command finished"],
+                ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "bg finished"],
+                ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt2)\n</USER_REQUEST>"],
+                ["step_index": 5, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Turn 2 final answer", "tool_calls": []],
+            ], to: f.transcript)
+
+            if scenario == "turn2-post-invocation-succeeds" {
+                // PostInvocation backfills submitted before Stop arrives.
+                let postBackfill = PluginEvent(
+                    pluginID: "antigravity",
+                    sessionID: conversationID,
+                    tmuxPane: "%1",
+                    workflow: .init(kind: .submitted, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: prompt2),
+                    workflowBridgeVersion: 1
+                )
+                _ = try await deliverHostEvent(postBackfill, peer: f.peer, router: router)
+                #expect(try await f.store.snapshot().runs[0].invocations.last?.nativeTurnID == "step-4")
+            }
+
+            let stop2 = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .stopCandidate, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: "Turn 2 final answer"),
+                workflowBridgeVersion: 1
+            )
+            #expect(try await router.suppressesAgentCompletion(stop2, peer: f.peer))
+            let ctx = try #require(await deliverHostEvent(stop2, peer: f.peer, router: router))
+            await monitor.verify(ctx, provider: agyCore)
+            var completedRun: AgentWorkflowRun?
+            for _ in 0..<100 {
+                let latest = try await f.store.snapshot().runs[0]
+                if latest.status == .completed {
+                    completedRun = latest
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            let completed = try #require(completedRun)
+            #expect(completed.invocations.last?.nativeTurnID == "step-4")
+            #expect(completed.invocations.last?.result?.text == "Turn 2 final answer")
+            // Duplicate Stop after completion causes zero double-claim.
+            #expect(try await router.receive(stop2, peer: f.peer) == nil)
+        }
+
+        await monitor.shutdown()
+        await router.shutdown()
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(
+        "D3/R9: Progress check-in missing PreInvocation(0) backfills Stop(success) and Stop(ERROR) without quarantine trap, survives transient Host AgentWorkflowError, and rejects forged prompts",
+        arguments: ["stop-success", "stop-success-after-transient-host-error", "stop-error", "forged-prompt-rejected"]
+    )
+    func antigravityCheckInMissingPreInvocationBackfillsWithoutQuarantineTrap(scenario: String) async throws {
+        let conversationID = UUID().uuidString.lowercased()
+        let f = try await fixture(conversation: conversationID, plugin: "antigravity", inputGate: .init())
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+
+        let prompt1 = f.invocation.submissionText(pluginID: "antigravity")
+        try writeAntigravityJSONL([
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+            ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg working"],
+        ], to: f.transcript)
+
+        let failInspectOnce = LockIsolated(false)
+        let inspectCalls = LockIsolated(0)
+        let monitor = AgentWorkflowCompletionMonitor(
+            store: f.store,
+            runner: f.runner,
+            inspect: { $0 },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        let router = AgentWorkflowEventRouter(
+            store: f.store,
+            runner: f.runner,
+            inspect: { instance in
+                if failInspectOnce.value {
+                    let call = inspectCalls.withValue { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if call == 1 {
+                        throw AgentWorkflowError("Cannot verify the Agent's current process and conversation.")
+                    }
+                }
+                return instance
+            },
+            provider: { _ in agyCore },
+            onVerified: { context in
+                await monitor.verify(context, provider: agyCore)
+            },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+
+        // Accept original turn step-0.
+        let submit1 = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: prompt1),
+            workflowBridgeVersion: 1
+        )
+        _ = try await router.receive(submit1, peer: f.peer)
+
+        // Authorize Host progress check-in (`checkInPending == true`, `pendingCheckInPrompt`).
+        let checkInPrompt = "[Workflow progress check-in] Report current progress.\n\n[CtrlX workflow invocation: \(f.invocation.id.uuidString)]"
+        let runningCall = try #require(try await f.store.snapshot().runs[0].invocations.first)
+        let authResult = try await f.store.authorizeCheckIn(
+            runningCall,
+            instance: f.instance,
+            prompt: checkInPrompt,
+            isAutomatic: true,
+            maxAutomaticCheckIns: 3,
+            now: Date()
+        )
+        guard case let .authorized(writeAuth) = authResult else {
+            Issue.record("Expected check-in authorization")
+            return
+        }
+        try await f.store.finishCheckIn(runningCall, authorization: writeAuth, written: true)
+
+        let checkInTextOnDisk = scenario == "forged-prompt-rejected" ? "Manual unrelated user input" : checkInPrompt
+        if scenario == "stop-error" {
+            try writeAntigravityJSONL([
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg working"],
+                ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "bg finished"],
+                ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(checkInTextOnDisk)\n</USER_REQUEST>"],
+            ], to: f.transcript)
+
+            let stopErr = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .failed, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+                workflowBridgeVersion: 1
+            )
+            #expect(try await router.suppressesAgentCompletion(stopErr, peer: f.peer))
+            _ = try await deliverHostEvent(stopErr, peer: f.peer, router: router)
+            let failedRun = try await f.store.snapshot().runs[0]
+            #expect(failedRun.status == .paused)
+            #expect(failedRun.invocations[0].status == .failed)
+            #expect(failedRun.invocations[0].resultTurnID == "step-4")
+            #expect(failedRun.invocations[0].checkInPending != true)
+            #expect(AgentWorkflowRetryPolicy.candidate(in: failedRun) != nil)
+            #expect(AgentWorkflowRetryPolicy.matchingRule(AgentWorkflowRetryPolicyTests.agyEOF, pluginID: "antigravity") == .antigravityNetwork)
+        } else {
+            try writeAntigravityJSONL([
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg working"],
+                ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "bg finished"],
+                ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(checkInTextOnDisk)\n</USER_REQUEST>"],
+                ["step_index": 5, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Check-in final answer", "tool_calls": []],
+            ], to: f.transcript)
+
+            let stopOK = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .stopCandidate, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: "Check-in final answer"),
+                workflowBridgeVersion: 1
+            )
+            if scenario == "forged-prompt-rejected" {
+                #expect(try await !router.suppressesAgentCompletion(stopOK, peer: f.peer))
+                #expect(try await deliverHostEvent(stopOK, peer: f.peer, router: router) == nil)
+                let stillRunning = try await f.store.snapshot().runs[0]
+                #expect(stillRunning.status == .running)
+                #expect(stillRunning.invocations[0].resultTurnID == "step-0")
+                #expect(stillRunning.invocations[0].checkInPending == true)
+            } else if scenario == "stop-success-after-transient-host-error" {
+                failInspectOnce.setValue(true)
+                #expect(try await router.suppressesAgentCompletion(stopOK, peer: f.peer))
+                // First inspect throws real Host AgentWorkflowError -> enters bounded retry and completes via onVerified with NO second Hook.
+                #expect(try await deliverHostEvent(stopOK, peer: f.peer, router: router) == nil)
+                var completedRun: AgentWorkflowRun?
+                for _ in 0..<100 {
+                    let latest = try await f.store.snapshot().runs[0]
+                    if latest.status == .completed {
+                        completedRun = latest
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                let completed = try #require(completedRun)
+                #expect(inspectCalls.value >= 2)
+                #expect(completed.invocations[0].resultTurnID == "step-4")
+                #expect(completed.invocations[0].result?.text == "Check-in final answer")
+                #expect(completed.invocations[0].checkInPending != true)
+            } else {
+                #expect(try await router.suppressesAgentCompletion(stopOK, peer: f.peer))
+                let ctx = try #require(await deliverHostEvent(stopOK, peer: f.peer, router: router))
+                await monitor.verify(ctx, provider: agyCore)
+                var completedRun: AgentWorkflowRun?
+                for _ in 0..<100 {
+                    let latest = try await f.store.snapshot().runs[0]
+                    if latest.status == .completed {
+                        completedRun = latest
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                let completed = try #require(completedRun)
+                #expect(completed.invocations[0].resultTurnID == "step-4")
+                #expect(completed.invocations[0].result?.text == "Check-in final answer")
+                #expect(completed.invocations[0].checkInPending != true)
+            }
+        }
+
+        await monitor.shutdown()
+        await router.shutdown()
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(
+        "D4: Manual continuation cancels auto-retry at both failure-registration and pre-resend checkpoints while keeping failure evidence and Host check-in behavior",
+        arguments: [
+            "during-stability-window-on-disk",
+            "during-backoff-transcript-only",
+            "during-backoff-observed-submission",
+            "during-backoff-input-gate",
+            "checkin-turn-failure-still-retries",
+        ]
+    )
+    func manualContinuationSuppressesAutomaticRetryAtBothCheckpoints(scenario: String) async throws {
+        let conversationID = UUID().uuidString.lowercased()
+        let gate = AgentWorkflowInputGate()
+        let f = try await fixture(conversation: conversationID, plugin: "antigravity", inputGate: gate)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let recovery = AgentWorkflowResultRecovery(store: f.store, inspect: { $0 }, provider: { _ in agyCore })
+
+        let prompt1 = f.invocation.submissionText(pluginID: "antigravity")
+        try writeAntigravityJSONL([
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+            ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg finished"],
+        ], to: f.transcript)
+
+        let router = AgentWorkflowEventRouter(store: f.store, runner: f.runner, inspect: { $0 }, provider: { _ in agyCore })
+        let submit1 = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: prompt1),
+            workflowBridgeVersion: 1
+        )
+        _ = try await router.receive(submit1, peer: f.peer)
+
+        if scenario == "during-stability-window-on-disk" {
+            // User manually typed "继续" before Turn 1's Stop(ERROR) settled.
+            try writeAntigravityJSONL([
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg finished"],
+                ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "bg finished"],
+                ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"],
+            ], to: f.transcript)
+        }
+
+        if scenario == "checkin-turn-failure-still-retries" {
+            // Host's own check-in becomes the step's active turn, then fails with network EOF -> must NOT be misclassified as manual continuation.
+            let checkInPrompt = "[Workflow progress check-in] Report current progress.\n\n[CtrlX workflow invocation: \(f.invocation.id.uuidString)]"
+            let runningCall = try #require(try await f.store.snapshot().runs[0].invocations.first)
+            let authResult = try await f.store.authorizeCheckIn(
+                runningCall, instance: f.instance, prompt: checkInPrompt, isAutomatic: true, maxAutomaticCheckIns: 3, now: Date()
+            )
+            if case let .authorized(writeAuth) = authResult {
+                try await f.store.finishCheckIn(runningCall, authorization: writeAuth, written: true)
+            }
+            try writeAntigravityJSONL([
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg finished"],
+                ["step_index": 3, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(checkInPrompt)\n</USER_REQUEST>"],
+            ], to: f.transcript)
+            let stopCheckInErr = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .failed, nativeTurnID: "step-3", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+                workflowBridgeVersion: 1
+            )
+            _ = try await router.receive(stopCheckInErr, peer: f.peer)
+        } else {
+            let fail1 = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .failed, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+                workflowBridgeVersion: 1
+            )
+            _ = try await router.receive(fail1, peer: f.peer)
+        }
+
+        let afterFail = try await f.store.snapshot().runs[0]
+        #expect(afterFail.status == .paused)
+        #expect(afterFail.invocations[0].status == .failed)
+        #expect(afterFail.invocations[0].issue == AgentWorkflowRetryPolicyTests.agyEOF)
+
+        if scenario == "during-stability-window-on-disk" {
+            // Checkpoint 1 immediately suppresses automatic retry while keeping .failed evidence.
+            #expect(afterFail.automaticRetrySuppressed == true)
+            #expect(AgentWorkflowRetryPolicy.candidate(in: afterFail) == nil)
+        } else {
+            #expect(afterFail.automaticRetrySuppressed != true)
+            #expect(AgentWorkflowRetryPolicy.candidate(in: afterFail) != nil)
+            #expect(AgentWorkflowRetryPolicy.matchingRule(AgentWorkflowRetryPolicyTests.agyEOF, pluginID: "antigravity") == .antigravityNetwork)
+        }
+
+        let clock = LockIsolated(Date())
+        let scheduled = LockIsolated<[UUID]>([])
+        let service = AgentWorkflowService(
+            store: f.store,
+            scan: { _ in [AgentWorkflowObservation(f.instance)] },
+            schedule: { id in scheduled.withValue { $0.append(id) } },
+            backgroundRecovery: recovery,
+            now: { clock.value }
+        )
+        try await service.checkActiveRuns()
+
+        if scenario == "during-backoff-transcript-only" {
+            try writeAntigravityJSONL([
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg finished"],
+                ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"],
+            ], to: f.transcript)
+        } else if scenario == "during-backoff-observed-submission" {
+            try writeAntigravityJSONL([
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg finished"],
+                ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"],
+            ], to: f.transcript)
+            let manualSubmit = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .submitted, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: "继续"),
+                workflowBridgeVersion: 1
+            )
+            _ = try await router.receive(manualSubmit, peer: f.peer)
+        } else if scenario == "during-backoff-input-gate" {
+            try await gate.human(paneID: "%1") { }
+        }
+
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await service.checkActiveRuns()
+        let finalRun = try await f.store.snapshot().runs[0]
+        if scenario == "checkin-turn-failure-still-retries" {
+            #expect(finalRun.status == .running)
+            #expect(scheduled.value == [f.run.id])
+        } else {
+            #expect(finalRun.status == .paused)
+            #expect(finalRun.automaticRetrySuppressed == true)
+            #expect(finalRun.invocations[0].status == .failed)
+            #expect(finalRun.invocations[0].issue == AgentWorkflowRetryPolicyTests.agyEOF)
+            #expect(scheduled.value.isEmpty)
+            #expect(AgentWorkflowRetryPolicy.candidate(in: finalRun) == nil)
+        }
+
+        await router.shutdown()
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(
+        "R1: Explicit-step unaccepted delivery missing PreInvocation(0) backfills through real Host bufferPendingCompletion -> receive order while preserving forged rejection",
+        arguments: ["explicit-stop-error", "explicit-stop-success", "explicit-forged-rejected"]
+    )
+    func antigravityExplicitStepStopOnlyThroughRealHostOrder(scenario: String) async throws {
+        let conversationID = UUID().uuidString.lowercased()
+        let f = try await fixture(conversation: conversationID, plugin: "antigravity", completion: .explicit, inputGate: .init())
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let router = AgentWorkflowEventRouter(store: f.store, runner: f.runner, inspect: { $0 }, provider: { _ in agyCore })
+
+        // Move delivery to awaitingAcceptance (written to terminal, PreInvocation(0) dropped).
+        _ = try await f.store.update(runID: f.run.id) { try $0.didWrite(invocationID: f.invocation.id) }
+        let prompt = f.invocation.submissionText(pluginID: "antigravity")
+        let writtenPrompt = scenario == "explicit-forged-rejected" ? "Wrong unrelated prompt" : prompt
+
+        if scenario == "explicit-stop-error" {
+            try writeAntigravityJSONL([
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(writtenPrompt)\n</USER_REQUEST>"],
+            ], to: f.transcript)
+            let stopErr = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .failed, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+                workflowBridgeVersion: 1
+            )
+            #expect(try await router.suppressesAgentCompletion(stopErr, peer: f.peer))
+            _ = try await deliverHostEvent(stopErr, peer: f.peer, router: router)
+            let run = try await f.store.snapshot().runs[0]
+            #expect(run.status == .paused)
+            #expect(run.invocations[0].nativeTurnID == "step-0")
+            #expect(run.invocations[0].status == .failed)
+            #expect(AgentWorkflowRetryPolicy.candidate(in: run) != nil)
+        } else {
+            try writeAntigravityJSONL([
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(writtenPrompt)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Explicit interim reply", "tool_calls": []],
+            ], to: f.transcript)
+            let stopOK = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .stopCandidate, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: "Explicit interim reply"),
+                workflowBridgeVersion: 1
+            )
+            if scenario == "explicit-forged-rejected" {
+                #expect(try await !router.suppressesAgentCompletion(stopOK, peer: f.peer))
+                _ = try await deliverHostEvent(stopOK, peer: f.peer, router: router)
+                let run = try await f.store.snapshot().runs[0]
+                #expect(run.invocations[0].nativeTurnID == nil)
+                #expect(run.invocations[0].status == .awaitingAcceptance)
+            } else {
+                #expect(try await router.suppressesAgentCompletion(stopOK, peer: f.peer))
+                _ = try await deliverHostEvent(stopOK, peer: f.peer, router: router)
+                let run = try await f.store.snapshot().runs[0]
+                #expect(run.invocations[0].nativeTurnID == "step-0")
+                #expect(run.invocations[0].status == .running)
+                #expect(run.invocations[0].stepTurn?.stopped == true)
+            }
+        }
+
+        await router.shutdown()
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(
+        "R2/R10: Queued automatic retry checks transcript at prepare, write, and synchronous launch boundaries; manual input suppresses retry with zero resend while non-submission noise/instability defers and retries once settled",
+        arguments: [
+            "manual-after-busy-wait",
+            "manual-between-prepare-and-write",
+            "manual-during-final-reinspect",
+            "non-submission-noise-during-final-reinspect",
+            "unstable-transcript-during-prepare-then-settles",
+            "preserved-busy-then-ready-no-manual",
+        ]
+    )
+    func queuedAutomaticRetryChecksTranscriptBeforeWrite(scenario: String) async throws {
+        let conversationID = UUID().uuidString.lowercased()
+        let gate = AgentWorkflowInputGate()
+        let f = try await fixture(conversation: conversationID, plugin: "antigravity", inputGate: gate)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let recovery = AgentWorkflowResultRecovery(store: f.store, inspect: { $0 }, provider: { _ in agyCore })
+
+        let prompt1 = f.invocation.submissionText(pluginID: "antigravity")
+        try writeAntigravityJSONL([
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+            ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg finished"],
+        ], to: f.transcript)
+
+        let startsReady = [
+            "manual-between-prepare-and-write",
+            "manual-during-final-reinspect",
+            "non-submission-noise-during-final-reinspect",
+            "unstable-transcript-during-prepare-then-settles",
+        ].contains(scenario)
+        let readiness = LockIsolated<AgentWorkflowReadiness>(startsReady ? .ready : .busy)
+        let inspectCount = LockIsolated(0)
+        let writeCount = LockIsolated(0)
+        let transcriptURL = f.transcript
+
+        let terminalTransport = await MainActor.run {
+            AgentWorkflowTerminalTransport(
+                store: f.store,
+                gate: gate,
+                temporaryDirectory: f.directory,
+                inspect: { instance in
+                    let count = inspectCount.withValue { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    // inspect #1 runs in deliverAttempt before prepare;
+                    // inspect #2 runs inside AgentInputWriter.write before validate();
+                    // inspect #3 runs inside AgentInputWriter.write's reinspect AFTER validate() and BEFORE launch.
+                    if scenario == "manual-between-prepare-and-write", count == 2 {
+                        try? self.appendAntigravityJSONL([
+                            ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"],
+                        ], to: transcriptURL)
+                    } else if scenario == "manual-during-final-reinspect", count == 3 {
+                        try? self.appendAntigravityJSONL([
+                            ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"],
+                        ], to: transcriptURL)
+                    } else if scenario == "non-submission-noise-during-final-reinspect", count == 3 {
+                        try? self.appendAntigravityJSONL([
+                            ["step_index": 4, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "metadata flush"],
+                        ], to: transcriptURL)
+                    } else if scenario == "unstable-transcript-during-prepare-then-settles", count == 1 {
+                        // Append a partial trailing JSON line (no newline yet) so prepare observes `.unstable`.
+                        if let handle = try? FileHandle(forWritingTo: transcriptURL) {
+                            defer { try? handle.close() }
+                            _ = try? handle.seekToEnd()
+                            try? handle.write(contentsOf: Data("{\"step_index\":4,\"type\":\"GENERIC\",\"status\":\"DO".utf8))
+                        }
+                    }
+                    var updated = instance
+                    updated.readiness = readiness.value
+                    return updated
+                },
+                provider: { _ in agyCore },
+                submit: { _, _, _, launch, _ in
+                    try launch {
+                        writeCount.withValue { $0 += 1 }
+                    }
+                },
+                onFailure: { Issue.record(Comment(rawValue: $0)) }
+            )
+        }
+        let runner = AgentWorkflowRunner(
+            store: f.store,
+            transport: await MainActor.run { terminalTransport.transport },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        let router = AgentWorkflowEventRouter(store: f.store, runner: runner, inspect: { $0 }, provider: { _ in agyCore })
+
+        // Accept Turn 1 and record network EOF failure.
+        let submit1 = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: prompt1),
+            workflowBridgeVersion: 1
+        )
+        _ = try await router.receive(submit1, peer: f.peer)
+        let fail1 = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(kind: .failed, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+            workflowBridgeVersion: 1
+        )
+        _ = try await deliverHostEvent(fail1, peer: f.peer, router: router)
+
+        let clock = LockIsolated(Date())
+        let catalogReadiness = LockIsolated<AgentWorkflowReadiness>(.ready)
+        let service = AgentWorkflowService(
+            store: f.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(f.instance)
+                obs.readiness = catalogReadiness.value
+                return [obs]
+            },
+            schedule: { id in await runner.schedule(runID: id) },
+            backgroundRecovery: recovery,
+            now: { clock.value }
+        )
+
+        // Start retry wait, expire backoff -> resume runs and schedules runner.
+        try await service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await service.checkActiveRuns()
+
+        if !startsReady {
+            // Wait until runner hits busy wait (inspectCount >= 1 and run.issue mentions waiting).
+            for _ in 0..<100 {
+                let current = try await f.store.snapshot().runs[0]
+                if inspectCount.value >= 1, current.invocations.count == 2, current.invocations[1].status == .pending {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(writeCount.value == 0)
+
+            if scenario == "manual-after-busy-wait" {
+                // User directly types "继续" in terminal bypassing AgentWorkflowInputGate.
+                try appendAntigravityJSONL([
+                    ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"],
+                ], to: f.transcript)
+            }
+
+            // Agent becomes ready again -> monitor reschedules runner.
+            readiness.setValue(.ready)
+            catalogReadiness.setValue(.ready)
+            try await service.checkActiveRuns()
+        }
+
+        let isDeferredNoiseScenario = [
+            "non-submission-noise-during-final-reinspect",
+            "unstable-transcript-during-prepare-then-settles",
+        ].contains(scenario)
+
+        // Wait for first runner delivery attempt to settle.
+        for _ in 0..<100 {
+            let current = try await f.store.snapshot().runs[0]
+            if scenario == "preserved-busy-then-ready-no-manual" {
+                if writeCount.value == 1, current.invocations.last?.status == .awaitingAcceptance {
+                    break
+                }
+            } else if isDeferredNoiseScenario {
+                let minInspects = scenario == "non-submission-noise-during-final-reinspect" ? 3 : 1
+                if
+                    inspectCount.value >= minInspects,
+                    current.status == .running,
+                    current.invocations.last?.status == .pending,
+                    current.instances.first?.readiness == .unavailable {
+                    break
+                }
+            } else if current.status == .paused, current.automaticRetrySuppressed == true {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        if isDeferredNoiseScenario {
+            // Deferred cleanly: zero bytes written, run stays .running (NOT permanently paused).
+            let deferredRun = try await f.store.snapshot().runs[0]
+            #expect(writeCount.value == 0)
+            #expect(deferredRun.status == .running)
+            #expect(deferredRun.automaticRetrySuppressed != true)
+            #expect(deferredRun.invocations.last?.status == .pending)
+
+            if scenario == "unstable-transcript-during-prepare-then-settles" {
+                // Complete the trailing metadata JSON line so the transcript settles.
+                let handle = try FileHandle(forWritingTo: f.transcript)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data("NE\",\"source\":\"MODEL\",\"content\":\"metadata settled\"}\n".utf8))
+            }
+
+            // Advance simulated clock and run next monitor check -> automatically retries once and sends!
+            clock.withValue { $0 = $0.addingTimeInterval(5) }
+            try await service.checkActiveRuns()
+            for _ in 0..<100 {
+                let current = try await f.store.snapshot().runs[0]
+                if writeCount.value == 1, current.invocations.last?.status == .awaitingAcceptance {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let retriedRun = try await f.store.snapshot().runs[0]
+            #expect(writeCount.value == 1)
+            #expect(retriedRun.status == .running)
+            #expect(retriedRun.invocations.last?.status == .awaitingAcceptance)
+        } else {
+            let finalRun = try await f.store.snapshot().runs[0]
+            if scenario == "preserved-busy-then-ready-no-manual" {
+                #expect(writeCount.value == 1)
+                #expect(finalRun.status == .running)
+                #expect(finalRun.invocations.last?.status == .awaitingAcceptance)
+            } else {
+                #expect(writeCount.value == 0)
+                if scenario == "manual-during-final-reinspect" {
+                    #expect(inspectCount.value >= 3)
+                }
+                #expect(finalRun.status == .paused)
+                #expect(finalRun.automaticRetrySuppressed == true)
+                #expect(finalRun.invocations[0].status == .failed)
+                #expect(finalRun.invocations[0].issue == AgentWorkflowRetryPolicyTests.agyEOF)
+                #expect(AgentWorkflowRetryPolicy.candidate(in: finalRun) == nil)
+            }
+        }
+
+        await router.shutdown()
+        await runner.shutdown()
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(
+        "R3/R7: Late T1 failure promotes already-committed Host check-in T2, while manual input after T2 or racing during T2 inspect preserves T1's EOF failure and suppresses retry",
+        arguments: [
+            "t2-succeeds",
+            "t2-fails-and-retries",
+            "t2-followed-by-manual-suppresses-retry",
+            "t3-manual-during-t2-inspect-preserves-t1-failure",
+        ]
+    )
+    func lateTurn1FailurePromotesAlreadyCommittedHostCheckIn(scenario: String) async throws {
+        let conversationID = UUID().uuidString.lowercased()
+        let gate = AgentWorkflowInputGate()
+        let f = try await fixture(conversation: conversationID, plugin: "antigravity", inputGate: gate)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let recovery = AgentWorkflowResultRecovery(store: f.store, inspect: { $0 }, provider: { _ in agyCore })
+
+        let prompt1 = f.invocation.submissionText(pluginID: "antigravity")
+        try writeAntigravityJSONL([
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+            ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg finished"],
+        ], to: f.transcript)
+
+        let injectManualOnPromotionInspect = LockIsolated(false)
+        let promotionInspectCount = LockIsolated(0)
+        let transcriptURL = f.transcript
+        let router = AgentWorkflowEventRouter(
+            store: f.store,
+            runner: f.runner,
+            inspect: { instance in
+                if injectManualOnPromotionInspect.value {
+                    let call = promotionInspectCount.withValue { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if call == 1 {
+                        try? self.appendAntigravityJSONL([
+                            ["step_index": 5, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"],
+                        ], to: transcriptURL)
+                    }
+                }
+                return instance
+            },
+            provider: { _ in agyCore }
+        )
+        let monitor = AgentWorkflowCompletionMonitor(
+            store: f.store,
+            runner: f.runner,
+            inspect: { $0 },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+
+        // Accept T1 (step-0).
+        let submit1 = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: prompt1),
+            workflowBridgeVersion: 1
+        )
+        _ = try await router.receive(submit1, peer: f.peer)
+
+        // Host authorizes and writes progress check-in T2 (missing PreInvocation(0)).
+        let checkInPrompt = "[Workflow progress check-in] Report current progress.\n\n[CtrlX workflow invocation: \(f.invocation.id.uuidString)]"
+        let runningCall = try #require(try await f.store.snapshot().runs[0].invocations.first)
+        let authResult = try await f.store.authorizeCheckIn(
+            runningCall, instance: f.instance, prompt: checkInPrompt, isAutomatic: true, maxAutomaticCheckIns: 3, now: Date()
+        )
+        guard case let .authorized(writeAuth) = authResult else {
+            Issue.record("Expected check-in authorization")
+            return
+        }
+        try await f.store.finishCheckIn(runningCall, authorization: writeAuth, written: true)
+
+        var appended: [[String: Any]] = [
+            ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "bg finished"],
+            ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(checkInPrompt)\n</USER_REQUEST>"],
+        ]
+        if scenario == "t2-followed-by-manual-suppresses-retry" {
+            appended.append(["step_index": 5, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"])
+        }
+        try appendAntigravityJSONL(appended, to: f.transcript)
+
+        if scenario == "t3-manual-during-t2-inspect-preserves-t1-failure" {
+            injectManualOnPromotionInspect.setValue(true)
+        }
+
+        // T1's delayed Stop(ERROR) arrives FIRST through real Host order.
+        let lateFailT1 = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(kind: .failed, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+            workflowBridgeVersion: 1
+        )
+        let promotedContext = try await deliverHostEvent(lateFailT1, peer: f.peer, router: router)
+
+        if ["t2-followed-by-manual-suppresses-retry", "t3-manual-during-t2-inspect-preserves-t1-failure"].contains(scenario) {
+            #expect(promotedContext == nil)
+            if scenario == "t3-manual-during-t2-inspect-preserves-t1-failure" {
+                #expect(promotionInspectCount.value >= 1)
+            }
+            let paused = try await f.store.snapshot().runs[0]
+            #expect(paused.status == .paused)
+            #expect(paused.automaticRetrySuppressed == true)
+            #expect(paused.invocations[0].status == .failed)
+            #expect(paused.invocations[0].resultTurnID == "step-0")
+            #expect(paused.invocations[0].issue == AgentWorkflowRetryPolicyTests.agyEOF)
+            #expect(AgentWorkflowRetryPolicy.candidate(in: paused) == nil)
+        } else {
+            let afterPromotion = try await f.store.snapshot().runs[0]
+            #expect(afterPromotion.status == .running)
+            #expect(afterPromotion.invocations[0].status == .running)
+            #expect(afterPromotion.invocations[0].resultTurnID == "step-4")
+            #expect(afterPromotion.invocations[0].checkInPending != true)
+
+            if scenario == "t2-succeeds" {
+                try appendAntigravityJSONL([
+                    ["step_index": 5, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "T2 check-in answer", "tool_calls": []],
+                ], to: f.transcript)
+                let stopT2 = PluginEvent(
+                    pluginID: "antigravity",
+                    sessionID: conversationID,
+                    tmuxPane: "%1",
+                    workflow: .init(kind: .stopCandidate, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: "T2 check-in answer"),
+                    workflowBridgeVersion: 1
+                )
+                let ctx = try #require(await deliverHostEvent(stopT2, peer: f.peer, router: router))
+                await monitor.verify(ctx, provider: agyCore)
+                var completed: AgentWorkflowRun?
+                for _ in 0..<100 {
+                    let latest = try await f.store.snapshot().runs[0]
+                    if latest.status == .completed {
+                        completed = latest
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                let done = try #require(completed)
+                #expect(done.invocations[0].resultTurnID == "step-4")
+                #expect(done.invocations[0].result?.text == "T2 check-in answer")
+            } else {
+                // T2 fails with network EOF -> must mark step-4 failed and auto-retry cleanly.
+                let failT2 = PluginEvent(
+                    pluginID: "antigravity",
+                    sessionID: conversationID,
+                    tmuxPane: "%1",
+                    workflow: .init(kind: .failed, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+                    workflowBridgeVersion: 1
+                )
+                _ = try await deliverHostEvent(failT2, peer: f.peer, router: router)
+                let failedRun = try await f.store.snapshot().runs[0]
+                #expect(failedRun.status == .paused)
+                #expect(failedRun.invocations[0].status == .failed)
+                #expect(failedRun.invocations[0].resultTurnID == "step-4")
+                #expect(failedRun.automaticRetrySuppressed != true)
+                #expect(AgentWorkflowRetryPolicy.candidate(in: failedRun) != nil)
+
+                let clock = LockIsolated(Date())
+                let scheduled = LockIsolated<[UUID]>([])
+                let service = AgentWorkflowService(
+                    store: f.store,
+                    scan: { _ in [AgentWorkflowObservation(f.instance)] },
+                    schedule: { id in scheduled.withValue { $0.append(id) } },
+                    backgroundRecovery: recovery,
+                    now: { clock.value }
+                )
+                try await service.checkActiveRuns()
+                clock.withValue { $0 = $0.addingTimeInterval(10) }
+                try await service.checkActiveRuns()
+                #expect(scheduled.value == [f.run.id])
+                #expect(try await f.store.snapshot().runs[0].status == .running)
+            }
+        }
+
+        await monitor.shutdown()
+        await router.shutdown()
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test("R4: Codex unconfirmed delivery Stop never triggers Antigravity Stop-only backfill or completion suppression")
+    func codexUnconfirmedDeliveryStopNeverTriggersAntigravityStopOnlyBackfill() async throws {
+        let f = try await fixture(plugin: "codex")
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        try f.writeCodexTurns("turn")
+
+        let failedStop = f.event(.failed, text: AgentWorkflowRetryPolicyTests.streamResponseFailed, turn: "turn")
+        #expect(try await !f.router.suppressesAgentCompletion(failedStop, peer: f.peer))
+        #expect(try await deliverHostEvent(failedStop, peer: f.peer, router: f.router) == nil)
+
+        let run = try await f.store.snapshot().runs[0]
+        #expect(run.invocations[0].nativeTurnID == nil)
+        #expect(run.invocations[0].status == .writing)
+        #expect(AgentWorkflowRetryPolicy.candidate(in: run) == nil)
+
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(
+        "R3/R7: Already-written Host check-in T2 flushing AFTER T1 Stop(ERROR) adopts on Stop or PostInvocation, while manual input after T2 blocks late T2 Stop/failed adoption before backoff",
+        arguments: [
+            "delayed-t2-stop-succeeds",
+            "delayed-t2-stop-fails-and-retries",
+            "delayed-t2-post-invocation-then-stop",
+            "delayed-t2-followed-by-manual-still-suppresses",
+            "delayed-t2-stop-success-after-manual-rejected",
+            "delayed-t2-stop-failure-after-manual-rejected",
+        ]
+    )
+    func delayedFlushCheckInAfterTurn1FailureAdoptsAndRecovers(scenario: String) async throws {
+        let conversationID = UUID().uuidString.lowercased()
+        let gate = AgentWorkflowInputGate()
+        let f = try await fixture(conversation: conversationID, plugin: "antigravity", inputGate: gate)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let recovery = AgentWorkflowResultRecovery(store: f.store, inspect: { $0 }, provider: { _ in agyCore })
+
+        let prompt1 = f.invocation.submissionText(pluginID: "antigravity")
+        try writeAntigravityJSONL([
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+            ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg finished"],
+        ], to: f.transcript)
+
+        let router = AgentWorkflowEventRouter(store: f.store, runner: f.runner, inspect: { $0 }, provider: { _ in agyCore })
+        let monitor = AgentWorkflowCompletionMonitor(
+            store: f.store,
+            runner: f.runner,
+            inspect: { $0 },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+
+        // Accept T1 (step-0).
+        let submit1 = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: prompt1),
+            workflowBridgeVersion: 1
+        )
+        _ = try await router.receive(submit1, peer: f.peer)
+
+        // Host writes progress check-in T2, but Antigravity has NOT flushed T2 to transcript_full.jsonl yet.
+        let checkInPrompt = "[Workflow progress check-in] Report current progress.\n\n[CtrlX workflow invocation: \(f.invocation.id.uuidString)]"
+        let runningCall = try #require(try await f.store.snapshot().runs[0].invocations.first)
+        let authResult = try await f.store.authorizeCheckIn(
+            runningCall, instance: f.instance, prompt: checkInPrompt, isAutomatic: true, maxAutomaticCheckIns: 3, now: Date()
+        )
+        guard case let .authorized(writeAuth) = authResult else {
+            Issue.record("Expected check-in authorization")
+            return
+        }
+        try await f.store.finishCheckIn(runningCall, authorization: writeAuth, written: true)
+
+        // T1's delayed Stop(ERROR) arrives BEFORE T2 flushes to disk.
+        let lateFailT1 = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(kind: .failed, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+            workflowBridgeVersion: 1
+        )
+        _ = try await deliverHostEvent(lateFailT1, peer: f.peer, router: router)
+
+        let pausedAfterT1 = try await f.store.snapshot().runs[0]
+        #expect(pausedAfterT1.status == .paused)
+        #expect(pausedAfterT1.automaticRetrySuppressed != true)
+        #expect(pausedAfterT1.invocations[0].status == .failed)
+        #expect(pausedAfterT1.invocations[0].checkInPending != true)
+        #expect(pausedAfterT1.invocations[0].pendingCheckInPrompt == checkInPrompt)
+
+        let hasManualAfterT2 = [
+            "delayed-t2-followed-by-manual-still-suppresses",
+            "delayed-t2-stop-success-after-manual-rejected",
+            "delayed-t2-stop-failure-after-manual-rejected",
+        ].contains(scenario)
+
+        // Now Antigravity flushes T2's SYSTEM_MESSAGE + USER_INPUT to transcript_full.jsonl (missing PreInvocation(0)).
+        var appended: [[String: Any]] = [
+            ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "bg finished"],
+            ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(checkInPrompt)\n</USER_REQUEST>"],
+        ]
+        if scenario == "delayed-t2-stop-success-after-manual-rejected" {
+            appended.append(["step_index": 5, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Stale T2 answer", "tool_calls": []])
+            appended.append(["step_index": 6, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"])
+        } else if hasManualAfterT2 {
+            appended.append(["step_index": 5, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"])
+        }
+        try appendAntigravityJSONL(appended, to: f.transcript)
+
+        // R7: When manual continuation already followed T2, a late T2 final Stop arriving
+        // BEFORE backoff must NOT revive the run, complete the step, or overwrite T1's failure.
+        if scenario == "delayed-t2-stop-success-after-manual-rejected" {
+            let lateStopOK = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .stopCandidate, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: "Stale T2 answer"),
+                workflowBridgeVersion: 1
+            )
+            #expect(try await !router.suppressesAgentCompletion(lateStopOK, peer: f.peer))
+            #expect(try await deliverHostEvent(lateStopOK, peer: f.peer, router: router) == nil)
+            let unchanged = try await f.store.snapshot().runs[0]
+            #expect(unchanged.status == .paused)
+            #expect(unchanged.invocations[0].status == .failed)
+            #expect(unchanged.invocations[0].resultTurnID == "step-0")
+            #expect(unchanged.invocations[0].issue == AgentWorkflowRetryPolicyTests.agyEOF)
+            #expect(unchanged.invocations[0].result == nil)
+        } else if scenario == "delayed-t2-stop-failure-after-manual-rejected" {
+            let lateStopFail = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .failed, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: "T2 failure should not replace T1"),
+                workflowBridgeVersion: 1
+            )
+            #expect(try await !router.suppressesAgentCompletion(lateStopFail, peer: f.peer))
+            #expect(try await deliverHostEvent(lateStopFail, peer: f.peer, router: router) == nil)
+            let unchanged = try await f.store.snapshot().runs[0]
+            #expect(unchanged.status == .paused)
+            #expect(unchanged.invocations[0].status == .failed)
+            #expect(unchanged.invocations[0].resultTurnID == "step-0")
+            #expect(unchanged.invocations[0].issue == AgentWorkflowRetryPolicyTests.agyEOF)
+        }
+
+        // Backoff timer runs while T2 is on disk before its Stop arrives (or after rejected late Stop).
+        let clock = LockIsolated(Date())
+        let scheduled = LockIsolated<[UUID]>([])
+        let service = AgentWorkflowService(
+            store: f.store,
+            scan: { _ in [AgentWorkflowObservation(f.instance)] },
+            schedule: { id in scheduled.withValue { $0.append(id) } },
+            backgroundRecovery: recovery,
+            now: { clock.value }
+        )
+        try await service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await service.checkActiveRuns()
+
+        if hasManualAfterT2 {
+            let suppressed = try await f.store.snapshot().runs[0]
+            #expect(scheduled.value.isEmpty)
+            #expect(suppressed.status == .paused)
+            #expect(suppressed.automaticRetrySuppressed == true)
+            #expect(suppressed.invocations[0].status == .failed)
+            #expect(suppressed.invocations[0].resultTurnID == "step-0")
+            #expect(suppressed.invocations[0].issue == AgentWorkflowRetryPolicyTests.agyEOF)
+            #expect(AgentWorkflowRetryPolicy.candidate(in: suppressed) == nil)
+        } else {
+            // Delayed T2 must neither trigger duplicate resend NOR be falsely suppressed as manual continuation.
+            let waiting = try await f.store.snapshot().runs[0]
+            #expect(scheduled.value.isEmpty)
+            #expect(waiting.status == .paused)
+            #expect(waiting.automaticRetrySuppressed != true)
+            #expect(waiting.invocations[0].pendingCheckInPrompt == checkInPrompt)
+
+            if scenario == "delayed-t2-stop-succeeds" {
+                try appendAntigravityJSONL([
+                    ["step_index": 5, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Delayed T2 check-in answer", "tool_calls": []],
+                ], to: f.transcript)
+                let stopT2 = PluginEvent(
+                    pluginID: "antigravity",
+                    sessionID: conversationID,
+                    tmuxPane: "%1",
+                    workflow: .init(kind: .stopCandidate, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: "Delayed T2 check-in answer"),
+                    workflowBridgeVersion: 1
+                )
+                #expect(try await router.suppressesAgentCompletion(stopT2, peer: f.peer))
+                let ctx = try #require(await deliverHostEvent(stopT2, peer: f.peer, router: router))
+                await monitor.verify(ctx, provider: agyCore)
+                var completed: AgentWorkflowRun?
+                for _ in 0..<100 {
+                    let latest = try await f.store.snapshot().runs[0]
+                    if latest.status == .completed {
+                        completed = latest
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                let done = try #require(completed)
+                #expect(done.invocations[0].resultTurnID == "step-4")
+                #expect(done.invocations[0].result?.text == "Delayed T2 check-in answer")
+                #expect(done.invocations[0].pendingCheckInPrompt == nil)
+            } else if scenario == "delayed-t2-stop-fails-and-retries" {
+                let failT2 = PluginEvent(
+                    pluginID: "antigravity",
+                    sessionID: conversationID,
+                    tmuxPane: "%1",
+                    workflow: .init(kind: .failed, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+                    workflowBridgeVersion: 1
+                )
+                #expect(try await router.suppressesAgentCompletion(failT2, peer: f.peer))
+                _ = try await deliverHostEvent(failT2, peer: f.peer, router: router)
+
+                let failedOnT2 = try await f.store.snapshot().runs[0]
+                #expect(failedOnT2.status == .paused)
+                #expect(failedOnT2.invocations[0].status == .failed)
+                #expect(failedOnT2.invocations[0].resultTurnID == "step-4")
+                #expect(failedOnT2.automaticRetrySuppressed != true)
+                #expect(AgentWorkflowRetryPolicy.candidate(in: failedOnT2) != nil)
+
+                // Now backoff expires for T2's failure -> retries cleanly.
+                try await service.checkActiveRuns()
+                clock.withValue { $0 = $0.addingTimeInterval(10) }
+                try await service.checkActiveRuns()
+                #expect(scheduled.value == [f.run.id])
+                #expect(try await f.store.snapshot().runs[0].status == .running)
+            } else if scenario == "delayed-t2-post-invocation-then-stop" {
+                let postSubmitT2 = PluginEvent(
+                    pluginID: "antigravity",
+                    sessionID: conversationID,
+                    tmuxPane: "%1",
+                    workflow: .init(kind: .submitted, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: checkInPrompt),
+                    workflowBridgeVersion: 1
+                )
+                _ = try await deliverHostEvent(postSubmitT2, peer: f.peer, router: router)
+                let adopted = try await f.store.snapshot().runs[0]
+                #expect(adopted.status == .running)
+                #expect(adopted.invocations[0].status == .running)
+                #expect(adopted.invocations[0].resultTurnID == "step-4")
+                #expect(adopted.invocations[0].pendingCheckInPrompt == nil)
+
+                try appendAntigravityJSONL([
+                    ["step_index": 5, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "PostInvocation T2 answer", "tool_calls": []],
+                ], to: f.transcript)
+                let stopT2 = PluginEvent(
+                    pluginID: "antigravity",
+                    sessionID: conversationID,
+                    tmuxPane: "%1",
+                    workflow: .init(kind: .stopCandidate, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: "PostInvocation T2 answer"),
+                    workflowBridgeVersion: 1
+                )
+                let ctx = try #require(await deliverHostEvent(stopT2, peer: f.peer, router: router))
+                await monitor.verify(ctx, provider: agyCore)
+                var completed: AgentWorkflowRun?
+                for _ in 0..<100 {
+                    let latest = try await f.store.snapshot().runs[0]
+                    if latest.status == .completed {
+                        completed = latest
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                let done = try #require(completed)
+                #expect(done.invocations[0].resultTurnID == "step-4")
+                #expect(done.invocations[0].result?.text == "PostInvocation T2 answer")
+            }
+        }
+
+        await monitor.shutdown()
+        await router.shutdown()
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(
+        "R6: Retryable Claude blocked_by_hook failure (without a user record) auto-retries cleanly unless a later manual submission follows the rejection",
+        arguments: ["no-later-input", "later-distinct-manual-input", "later-same-turn-id-manual-input"]
+    )
+    func claudeBlockedByHookTransientFailureRetriesUnlessFollowedByManualInput(scenario: String) async throws {
+        let gate = AgentWorkflowInputGate()
+        let f = try await fixture(plugin: "claude-code", inputGate: gate)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let input = f.invocation.submissionText(pluginID: f.instance.pluginID)
+        let priorUser: [String: Any] = [
+            "type": "user", "uuid": "prior-user", "promptId": "prior-turn",
+            "sessionId": f.instance.conversationID, "isSidechain": false,
+            "timestamp": Date().addingTimeInterval(-30).formatted(.iso8601),
+            "message": ["content": "Earlier unrelated user turn"],
+        ]
+        let rejection: [String: Any] = [
+            "type": "system", "subtype": "informational", "sessionId": f.instance.conversationID,
+            "isSidechain": false, "uuid": "rejection", "timestamp": Date().formatted(.iso8601), "preventContinuation": true,
+            "content": "UserPromptSubmit operation blocked by hook:\n[fixture]: Connection failed\n\nOriginal prompt: " + input,
+            "promptSubmitEnding": ["ending": ["kind": "blocked_by_hook", "reason": "Connection failed"], "promptKept": false],
+        ]
+        var initialData = try JSONSerialization.data(withJSONObject: priorUser) + Data([10])
+        initialData.append(try JSONSerialization.data(withJSONObject: rejection) + Data([10]))
+        try initialData.write(to: f.transcript)
+
+        let writeCount = LockIsolated(0)
+        let terminalTransport = await MainActor.run {
+            AgentWorkflowTerminalTransport(
+                store: f.store,
+                gate: gate,
+                temporaryDirectory: f.directory,
+                inspect: { $0 },
+                provider: { _ in f.nativeProvider },
+                submit: { _, _, _, launch, _ in
+                    try launch {
+                        writeCount.withValue { $0 += 1 }
+                    }
+                },
+                onFailure: { Issue.record(Comment(rawValue: $0)) }
+            )
+        }
+        let runner = AgentWorkflowRunner(
+            store: f.store,
+            transport: await MainActor.run { terminalTransport.transport },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        let router = AgentWorkflowEventRouter(store: f.store, runner: runner, inspect: { $0 }, provider: { _ in f.nativeProvider })
+        let monitor = AgentWorkflowCompletionMonitor(
+            store: f.store,
+            runner: runner,
+            inspect: { $0 },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        let recovery = AgentWorkflowResultRecovery(store: f.store, inspect: { $0 }, provider: { _ in f.nativeProvider })
+
+        let context = try #require(await router.receive(
+            f.event(.submitted, text: f.invocation.delivery.input.text, plugin: f.instance.pluginID),
+            peer: f.peer
+        ))
+        let changes = await f.store.changes()
+        var updates = changes.makeAsyncIterator()
+        await monitor.verify(context, provider: f.nativeProvider)
+        while try await f.store.snapshot().runs[0].invocations[0].status != .failed {
+            try #require(await updates.next() != nil)
+        }
+        let afterFail = try await f.store.snapshot().runs[0]
+        #expect(afterFail.status == .paused)
+        #expect(afterFail.invocations[0].issue == "Connection failed")
+        #expect(AgentWorkflowRetryPolicy.candidate(in: afterFail) != nil)
+
+        if scenario == "later-distinct-manual-input" {
+            try f.appendNativeTurn("manual-later")
+        } else if scenario == "later-same-turn-id-manual-input" {
+            try f.appendNativeTurn("turn")
+        }
+
+        let clock = LockIsolated(Date())
+        let service = AgentWorkflowService(
+            store: f.store,
+            scan: { _ in [AgentWorkflowObservation(f.instance)] },
+            schedule: { id in await runner.schedule(runID: id) },
+            backgroundRecovery: recovery,
+            now: { clock.value }
+        )
+        try await service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await service.checkActiveRuns()
+
+        for _ in 0..<100 {
+            let current = try await f.store.snapshot().runs[0]
+            if scenario == "no-later-input" {
+                if writeCount.value == 1, current.invocations.last?.status == .awaitingAcceptance {
+                    break
+                }
+            } else if current.status == .paused, current.automaticRetrySuppressed == true {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        let finalRun = try await f.store.snapshot().runs[0]
+        if scenario == "no-later-input" {
+            #expect(writeCount.value == 1)
+            #expect(finalRun.status == .running)
+            #expect(finalRun.invocations.count == 2)
+            #expect(finalRun.invocations[1].status == .awaitingAcceptance)
+        } else {
+            #expect(writeCount.value == 0)
+            #expect(finalRun.status == .paused)
+            #expect(finalRun.automaticRetrySuppressed == true)
+            #expect(finalRun.invocations[0].status == .failed)
+            #expect(finalRun.invocations[0].issue == "Connection failed")
+            #expect(AgentWorkflowRetryPolicy.candidate(in: finalRun) == nil)
+        }
+
+        await monitor.shutdown()
+        await router.shutdown()
+        await runner.shutdown()
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(
+        "R3: Explicit-completion step preserves pendingCheckInPrompt across T1 failure so delayed T2 adopts cleanly while normal Stop still clears check-in state",
+        arguments: ["explicit-delayed-t2-post-invocation", "explicit-delayed-t2-stop-error-retries", "explicit-normal-stop-clears-pending-checkin"]
+    )
+    func delayedFlushCheckInAfterTurn1FailureExplicitStep(scenario: String) async throws {
+        let conversationID = UUID().uuidString.lowercased()
+        let gate = AgentWorkflowInputGate()
+        let f = try await fixture(conversation: conversationID, plugin: "antigravity", completion: .explicit, inputGate: gate)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let recovery = AgentWorkflowResultRecovery(store: f.store, inspect: { $0 }, provider: { _ in agyCore })
+
+        let prompt1 = f.invocation.submissionText(pluginID: "antigravity")
+        try writeAntigravityJSONL([
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+            ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg working"],
+        ], to: f.transcript)
+
+        let router = AgentWorkflowEventRouter(store: f.store, runner: f.runner, inspect: { $0 }, provider: { _ in agyCore })
+        let submit1 = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: prompt1),
+            workflowBridgeVersion: 1
+        )
+        _ = try await router.receive(submit1, peer: f.peer)
+
+        let checkInPrompt = "[Workflow progress check-in] Report current progress.\n\n[CtrlX workflow invocation: \(f.invocation.id.uuidString)]"
+        let runningCall = try #require(try await f.store.snapshot().runs[0].invocations.first)
+        let authResult = try await f.store.authorizeCheckIn(
+            runningCall, instance: f.instance, prompt: checkInPrompt, isAutomatic: true, maxAutomaticCheckIns: 3, now: Date()
+        )
+        guard case let .authorized(writeAuth) = authResult else {
+            Issue.record("Expected check-in authorization")
+            return
+        }
+        try await f.store.finishCheckIn(runningCall, authorization: writeAuth, written: true)
+
+        if scenario == "explicit-normal-stop-clears-pending-checkin" {
+            // Preserved path: non-failure Stop on an .explicit step still calls stopStepTurn and clears pending check-in.
+            try appendAntigravityJSONL([
+                ["step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Interim reply", "tool_calls": []],
+            ], to: f.transcript)
+            let stopOK = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .stopCandidate, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: "Interim reply"),
+                workflowBridgeVersion: 1
+            )
+            _ = try await deliverHostEvent(stopOK, peer: f.peer, router: router)
+            let stopped = try await f.store.snapshot().runs[0]
+            #expect(stopped.status == .running)
+            #expect(stopped.invocations[0].stepTurn?.stopped == true)
+            #expect(stopped.invocations[0].checkInPending != true)
+            #expect(stopped.invocations[0].pendingCheckInPrompt == nil)
+        } else {
+            // T1 Stop(ERROR) arrives BEFORE T2 flushes: recordCompletionEvidence must NOT wipe pendingCheckInPrompt.
+            let lateFailT1 = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .failed, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+                workflowBridgeVersion: 1
+            )
+            _ = try await deliverHostEvent(lateFailT1, peer: f.peer, router: router)
+            let pausedAfterT1 = try await f.store.snapshot().runs[0]
+            #expect(pausedAfterT1.status == .paused)
+            #expect(pausedAfterT1.invocations[0].status == .failed)
+            #expect(pausedAfterT1.invocations[0].stepTurn?.stopped == true)
+            #expect(pausedAfterT1.invocations[0].checkInPending != true)
+            #expect(pausedAfterT1.invocations[0].pendingCheckInPrompt == checkInPrompt)
+
+            try appendAntigravityJSONL([
+                ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "bg finished"],
+                ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(checkInPrompt)\n</USER_REQUEST>"],
+            ], to: f.transcript)
+
+            if scenario == "explicit-delayed-t2-post-invocation" {
+                let postSubmitT2 = PluginEvent(
+                    pluginID: "antigravity",
+                    sessionID: conversationID,
+                    tmuxPane: "%1",
+                    workflow: .init(kind: .submitted, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: checkInPrompt),
+                    workflowBridgeVersion: 1
+                )
+                _ = try await deliverHostEvent(postSubmitT2, peer: f.peer, router: router)
+                let adopted = try await f.store.snapshot().runs[0]
+                #expect(adopted.status == .running)
+                #expect(adopted.invocations[0].status == .running)
+                #expect(adopted.invocations[0].resultTurnID == "step-4")
+                #expect(adopted.invocations[0].stepTurn?.stopped == false)
+                #expect(adopted.invocations[0].pendingCheckInPrompt == nil)
+            } else {
+                let failT2 = PluginEvent(
+                    pluginID: "antigravity",
+                    sessionID: conversationID,
+                    tmuxPane: "%1",
+                    workflow: .init(kind: .failed, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+                    workflowBridgeVersion: 1
+                )
+                _ = try await deliverHostEvent(failT2, peer: f.peer, router: router)
+                let failedOnT2 = try await f.store.snapshot().runs[0]
+                #expect(failedOnT2.status == .paused)
+                #expect(failedOnT2.invocations[0].status == .failed)
+                #expect(failedOnT2.invocations[0].resultTurnID == "step-4")
+                #expect(failedOnT2.automaticRetrySuppressed != true)
+                #expect(AgentWorkflowRetryPolicy.candidate(in: failedOnT2) != nil)
+
+                let clock = LockIsolated(Date())
+                let scheduled = LockIsolated<[UUID]>([])
+                let service = AgentWorkflowService(
+                    store: f.store,
+                    scan: { _ in [AgentWorkflowObservation(f.instance)] },
+                    schedule: { id in scheduled.withValue { $0.append(id) } },
+                    backgroundRecovery: recovery,
+                    now: { clock.value }
+                )
+                try await service.checkActiveRuns()
+                clock.withValue { $0 = $0.addingTimeInterval(10) }
+                try await service.checkActiveRuns()
+                #expect(scheduled.value == [f.run.id])
+                #expect(try await f.store.snapshot().runs[0].status == .running)
+            }
+        }
+
+        await router.shutdown()
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(
+        "R8: Adopting delayed T2 after an earlier retry in the same round unpauses and completes the run, while an active failed parallel branch still keeps the run paused",
+        arguments: ["single-node-after-prior-retry-completes", "parallel-node-still-failed-stays-paused"]
+    )
+    func delayedFlushCheckInAfterRetryHistoryAndParallelFailure(scenario: String) async throws {
+        if scenario == "single-node-after-prior-retry-completes" {
+            let conversationID = UUID().uuidString.lowercased()
+            let gate = AgentWorkflowInputGate()
+            let f = try await fixture(conversation: conversationID, plugin: "antigravity", inputGate: gate)
+            defer { try? FileManager.default.removeItem(at: f.directory) }
+            let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+            let recovery = AgentWorkflowResultRecovery(store: f.store, inspect: { $0 }, provider: { _ in agyCore })
+
+            let prompt1 = f.invocation.submissionText(pluginID: "antigravity")
+            try writeAntigravityJSONL([
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "attempt 1"],
+            ], to: f.transcript)
+
+            let router = AgentWorkflowEventRouter(store: f.store, runner: f.runner, inspect: { $0 }, provider: { _ in agyCore })
+            let monitor = AgentWorkflowCompletionMonitor(
+                store: f.store,
+                runner: f.runner,
+                inspect: { $0 },
+                onFailure: { Issue.record(Comment(rawValue: $0)) }
+            )
+
+            // Attempt 1 fails with EOF and auto-retries -> creates attempt 2 while attempt 1 stays `.failed` in round 1 history.
+            _ = try await router.receive(PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: prompt1),
+                workflowBridgeVersion: 1
+            ), peer: f.peer)
+            _ = try await deliverHostEvent(PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .failed, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+                workflowBridgeVersion: 1
+            ), peer: f.peer, router: router)
+
+            let clock = LockIsolated(Date())
+            let service = AgentWorkflowService(
+                store: f.store,
+                scan: { _ in [AgentWorkflowObservation(f.instance)] },
+                schedule: { _ in },
+                backgroundRecovery: recovery,
+                now: { clock.value }
+            )
+            try await service.checkActiveRuns()
+            clock.withValue { $0 = $0.addingTimeInterval(10) }
+            try await service.checkActiveRuns()
+
+            // Prepare and write attempt 2 (`inv2`) in round 1.
+            let runWithInv2 = try await f.store.update(runID: f.run.id) { execution in
+                let inv2 = try execution.prepareInvocation(nodeID: f.run.definition.nodes[0].id, now: Date())
+                try execution.beginWriting(invocationID: inv2.id, instance: f.instance, now: Date())
+                try execution.didWrite(invocationID: inv2.id)
+            }
+            #expect(runWithInv2.invocations.count == 2)
+            #expect(runWithInv2.invocations[0].status == .failed)
+            let inv2 = runWithInv2.invocations[1]
+            let prompt2 = inv2.submissionText(pluginID: "antigravity")
+
+            try appendAntigravityJSONL([
+                ["step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt2)\n</USER_REQUEST>"],
+                ["step_index": 3, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "attempt 2 bg"],
+            ], to: f.transcript)
+            _ = try await router.receive(PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .submitted, nativeTurnID: "step-2", transcriptPath: f.transcript.path, text: prompt2),
+                workflowBridgeVersion: 1
+            ), peer: f.peer)
+
+            let checkInPrompt = "[Workflow progress check-in] Report current progress.\n\n[CtrlX workflow invocation: \(inv2.id.uuidString)]"
+            let runningInv2 = try #require(try await f.store.snapshot().runs[0].invocations.last)
+            let authResult = try await f.store.authorizeCheckIn(
+                runningInv2, instance: f.instance, prompt: checkInPrompt, isAutomatic: true, maxAutomaticCheckIns: 3, now: Date()
+            )
+            guard case let .authorized(writeAuth) = authResult else {
+                Issue.record("Expected check-in authorization on attempt 2")
+                return
+            }
+            try await f.store.finishCheckIn(runningInv2, authorization: writeAuth, written: true)
+
+            // Attempt 2 T1 fails before T2 flushes.
+            _ = try await deliverHostEvent(PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .failed, nativeTurnID: "step-2", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+                workflowBridgeVersion: 1
+            ), peer: f.peer, router: router)
+
+            // T2 flushes and completes -> run must unpause despite historical `inv1.status == .failed` and reach `.completed`!
+            try appendAntigravityJSONL([
+                ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(checkInPrompt)\n</USER_REQUEST>"],
+                ["step_index": 5, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Retry attempt 2 T2 answer", "tool_calls": []],
+            ], to: f.transcript)
+            let stopT2 = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .stopCandidate, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: "Retry attempt 2 T2 answer"),
+                workflowBridgeVersion: 1
+            )
+            let ctx = try #require(await deliverHostEvent(stopT2, peer: f.peer, router: router))
+            let adoptedRun = try await f.store.snapshot().runs[0]
+            #expect(adoptedRun.status == .running)
+            #expect(adoptedRun.invocations[0].status == .failed)
+            #expect(adoptedRun.invocations[1].status == .running)
+            #expect(adoptedRun.invocations[1].resultTurnID == "step-4")
+
+            await monitor.verify(ctx, provider: agyCore)
+            var completed: AgentWorkflowRun?
+            for _ in 0..<100 {
+                let latest = try await f.store.snapshot().runs[0]
+                if latest.status == .completed {
+                    completed = latest
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            let done = try #require(completed)
+            #expect(done.invocations[1].status == .succeeded)
+            #expect(done.invocations[1].result?.text == "Retry attempt 2 T2 answer")
+
+            await monitor.shutdown()
+            await router.shutdown()
+            await f.router.shutdown()
+            await f.runner.shutdown()
+        } else {
+            // Parallel branches A and B in round 1 with distinct retryable errors (B fails first
+            // with agyPreInvocationEOF, A fails second with agyEOF): adopting and succeeding A's T2
+            // must keep the run paused, realign `run.issue` to B's error, and let backoff retry ONLY B.
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r8-parallel-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let hostID = UUID()
+            let now = Date()
+            let agentA = AgentWorkflowInstance(
+                hostID: hostID,
+                pluginID: "antigravity",
+                processID: 1001,
+                processRuntimeID: "rt-a",
+                workspacePane: .init(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%1",
+                conversationID: UUID().uuidString.lowercased(),
+                displayName: "Agent A",
+                workingDirectory: directory.path,
+                capabilities: .init(maximumInputBytes: 64_000),
+                readiness: .ready
+            )
+            let agentB = AgentWorkflowInstance(
+                hostID: hostID,
+                pluginID: "antigravity",
+                processID: 1002,
+                processRuntimeID: "rt-b",
+                workspacePane: .init(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%2",
+                conversationID: UUID().uuidString.lowercased(),
+                displayName: "Agent B",
+                workingDirectory: directory.path,
+                capabilities: .init(maximumInputBytes: 64_000),
+                readiness: .ready
+            )
+            let gate = AgentWorkflowInputGate()
+            let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("workflows.json"), hostID: hostID, inputGate: gate)
+            let reconciled = try await store.reconcile([AgentWorkflowObservation(agentA), AgentWorkflowObservation(agentB)])
+            let liveA = try #require(reconciled.first(where: { $0.paneID == "%1" }))
+            let liveB = try #require(reconciled.first(where: { $0.paneID == "%2" }))
+            let root = AgentWorkflowNode(name: "Brief", content: .init(text: "Start"))
+            let nodeA = AgentWorkflowNode(name: "A", agentInstanceID: liveA.id, input: .init(text: "Work A"), completion: .replyEnded)
+            let nodeB = AgentWorkflowNode(name: "B", agentInstanceID: liveB.id, input: .init(text: "Work B"), completion: .replyEnded)
+            let def = try await store.saveDefinition(.init(
+                name: "Parallel R8",
+                hostID: hostID,
+                nodes: [root, nodeA, nodeB],
+                edges: [.init(source: root.id, target: nodeA.id), .init(source: root.id, target: nodeB.id)],
+                entryNodeID: root.id
+            ), expectedRevision: nil)
+            let started = try await store.start(
+                definitionID: def.id,
+                expectedRevision: def.revision,
+                requestID: UUID(),
+                now: now,
+                authorizationExpiresAt: now.addingTimeInterval(3_600)
+            )
+            let transcriptA = directory.appendingPathComponent("a.jsonl")
+            let transcriptB = directory.appendingPathComponent("b.jsonl")
+            let preparedRun = try await store.update(runID: started.id) { execution in
+                _ = try execution.prepareInvocation(nodeID: root.id, now: now)
+                let invA = try execution.prepareInvocation(nodeID: nodeA.id, now: now)
+                let invB = try execution.prepareInvocation(nodeID: nodeB.id, now: now)
+                try execution.beginWriting(invocationID: invA.id, instance: liveA, now: now)
+                try execution.didWrite(invocationID: invA.id)
+                try execution.accept(invocationID: invA.id, instance: liveA, nativeTurnID: "step-0", transcriptPath: transcriptA.path, bindFirstConversation: false)
+                try execution.beginWriting(invocationID: invB.id, instance: liveB, now: now)
+                try execution.didWrite(invocationID: invB.id)
+                try execution.accept(invocationID: invB.id, instance: liveB, nativeTurnID: "step-0", transcriptPath: transcriptB.path, bindFirstConversation: false)
+            }
+            let invA = try #require(preparedRun.invocations.first(where: { $0.nodeID == nodeA.id }))
+            let invB = try #require(preparedRun.invocations.first(where: { $0.nodeID == nodeB.id }))
+            let checkInPrompt = "[Workflow progress check-in] A status"
+            try writeAntigravityJSONL([
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(invB.submissionText(pluginID: "antigravity"))\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "B failed"],
+            ], to: transcriptB)
+
+            // B fails first with agyPreInvocationEOF, then A fails second with agyEOF (`run.issue == agyEOF`).
+            let pausedBoth = try await store.update(runID: started.id) { execution in
+                _ = try execution.beginCheckIn(invocationID: invA.id, instance: liveA, prompt: checkInPrompt, isAutomatic: true, maxAutomaticCheckIns: 3, now: now)
+                try execution.fail(invocationID: invB.id, instance: liveB, nativeTurnID: "step-0", reason: AgentWorkflowRetryPolicyTests.agyPreInvocationEOF)
+                try execution.fail(invocationID: invA.id, instance: liveA, nativeTurnID: "step-0", reason: AgentWorkflowRetryPolicyTests.agyEOF)
+            }
+            #expect(pausedBoth.issue == AgentWorkflowRetryPolicyTests.agyEOF)
+
+            // Adopt A's delayed check-in T2 and complete A with its answer.
+            let afterAdoptAndSucceed = try await store.update(runID: started.id) { execution in
+                let adopted = try execution.adoptDelayedCheckInAfterFailure(
+                    invocationID: invA.id,
+                    instance: liveA,
+                    turn: .init(id: "step-4", transcriptPath: transcriptA.path, prompt: checkInPrompt)
+                )
+                #expect(adopted)
+                _ = try execution.succeed(
+                    .init(invocationID: invA.id, nativeTurnID: "step-4", text: "Branch A done", completedAt: now),
+                    instance: liveA,
+                    now: now
+                )
+            }
+            let statusA = afterAdoptAndSucceed.invocations.first(where: { $0.id == invA.id })?.status
+            let statusB = afterAdoptAndSucceed.invocations.first(where: { $0.id == invB.id })?.status
+            #expect(statusA == .succeeded)
+            #expect(statusB == .failed)
+            #expect(afterAdoptAndSucceed.status == .paused)
+            #expect(afterAdoptAndSucceed.issue == AgentWorkflowRetryPolicyTests.agyPreInvocationEOF)
+            #expect(AgentWorkflowRetryPolicy.candidate(in: afterAdoptAndSucceed)?.invocationIDs == [invB.id])
+
+            // Backoff expires -> automatically retries ONLY branch B while preserving branch A's result.
+            let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+            let recovery = AgentWorkflowResultRecovery(store: store, inspect: { $0 }, provider: { _ in agyCore })
+            let clock = LockIsolated(now)
+            let scheduled = LockIsolated<[UUID]>([])
+            let service = AgentWorkflowService(
+                store: store,
+                scan: { _ in [AgentWorkflowObservation(liveA), AgentWorkflowObservation(liveB)] },
+                schedule: { id in scheduled.withValue { $0.append(id) } },
+                backgroundRecovery: recovery,
+                now: { clock.value }
+            )
+            try await service.checkActiveRuns()
+            clock.withValue { $0 = $0.addingTimeInterval(10) }
+            try await service.checkActiveRuns()
+
+            let resumed = try await store.snapshot().runs[0]
+            #expect(scheduled.value == [started.id])
+            #expect(resumed.status == .running)
+            #expect(resumed.invocations.first(where: { $0.id == invA.id })?.status == .succeeded)
+            #expect(resumed.invocations.first(where: { $0.id == invA.id })?.result?.text == "Branch A done")
+            #expect(resumed.invocations.filter { $0.nodeID == nodeA.id }.count == 1)
+            #expect(resumed.invocations.filter { $0.nodeID == nodeB.id }.last?.status == .failed)
+        }
+    }
+
+    @Test(
+        "R7/R9: Delayed T2 Stop/PostInvocation survives transient inspect outage, Host AgentWorkflowError, capabilityIssue, or non-submission noise, while manual input during inspect, identity switch, or timeout aborts cleanly",
+        arguments: [
+            "transient-unavailable-stop-succeeds",
+            "transient-host-workflow-error-stop-succeeds",
+            "transient-capability-issue-stop-succeeds",
+            "transient-unavailable-post-invocation-buffers-stop",
+            "non-submission-noise-during-final-inspect-recovers",
+            "manual-input-during-final-inspect-aborts-adoption",
+            "persistent-host-workflow-error-times-out-and-clears",
+            "identity-changed-aborts-and-clears",
+        ]
+    )
+    func delayedFlushCheckInSurvivesTransientInspectionFailure(scenario: String) async throws {
+        let conversationID = UUID().uuidString.lowercased()
+        let gate = AgentWorkflowInputGate()
+        let f = try await fixture(conversation: conversationID, plugin: "antigravity", inputGate: gate)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let recovery = AgentWorkflowResultRecovery(store: f.store, inspect: { $0 }, provider: { _ in agyCore })
+
+        let prompt1 = f.invocation.submissionText(pluginID: "antigravity")
+        try writeAntigravityJSONL([
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+            ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg working"],
+        ], to: f.transcript)
+
+        let inspectMode = LockIsolated<String>("healthy")
+        let delayedInspectCalls = LockIsolated(0)
+        let routerFailures = LockIsolated<[String]>([])
+        let transcriptURL = f.transcript
+        let monitor = AgentWorkflowCompletionMonitor(
+            store: f.store,
+            runner: f.runner,
+            inspect: { $0 },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        let retryClock = scenario == "persistent-host-workflow-error-times-out-and-clears" ? WorkflowRetryTestClock() : nil
+        defer { retryClock?.sleeps.continuation.finish() }
+        let router = AgentWorkflowEventRouter(
+            store: f.store,
+            runner: f.runner,
+            inspect: { instance in
+                switch inspectMode.value {
+                case "healthy":
+                    return instance
+                case "transient-unavailable":
+                    let call = delayedInspectCalls.withValue { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if call <= 2 {
+                        throw AgentWorkflowInspectionUnavailable()
+                    }
+                    return instance
+                case "transient-host-workflow-error":
+                    let call = delayedInspectCalls.withValue { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if call == 1 {
+                        throw AgentWorkflowError("Cannot verify the Agent's current process and conversation.")
+                    }
+                    return instance
+                case "persistent-host-workflow-error":
+                    delayedInspectCalls.withValue { $0 += 1 }
+                    throw AgentWorkflowError("Cannot verify the Agent's current process and conversation.")
+                case "transient-capability":
+                    let call = delayedInspectCalls.withValue { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if call == 1 {
+                        var degraded = instance
+                        degraded.capabilityIssue = "Refreshing plugin bridge"
+                        return degraded
+                    }
+                    return instance
+                case "manual-during-final-inspect":
+                    let call = delayedInspectCalls.withValue { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if call == 1 {
+                        try? self.appendAntigravityJSONL([
+                            ["step_index": 6, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"],
+                        ], to: transcriptURL)
+                    }
+                    return instance
+                case "noise-during-final-inspect":
+                    let call = delayedInspectCalls.withValue { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if call == 1 {
+                        try? self.appendAntigravityJSONL([
+                            ["step_index": 6, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "metadata flush"],
+                        ], to: transcriptURL)
+                    }
+                    return instance
+                case "identity-changed":
+                    var switched = instance
+                    switched.conversationID = UUID().uuidString.lowercased()
+                    return switched
+                default:
+                    return instance
+                }
+            },
+            verificationTimeout: scenario == "persistent-host-workflow-error-times-out-and-clears" ? .milliseconds(350) : .seconds(60),
+            clock: retryClock.map { AnyClock($0) } ?? AnyClock(ContinuousClock()),
+            provider: { _ in agyCore },
+            onVerified: { context in
+                await monitor.verify(context, provider: agyCore)
+            },
+            onFailure: { message in
+                if scenario == "persistent-host-workflow-error-times-out-and-clears" {
+                    routerFailures.withValue { $0.append(message) }
+                } else {
+                    Issue.record(Comment(rawValue: message))
+                }
+            }
+        )
+
+        // Accept T1 and write check-in T2 before T1 fails.
+        _ = try await router.receive(PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: prompt1),
+            workflowBridgeVersion: 1
+        ), peer: f.peer)
+        let checkInPrompt = "[Workflow progress check-in] Report current progress.\n\n[CtrlX workflow invocation: \(f.invocation.id.uuidString)]"
+        let runningCall = try #require(try await f.store.snapshot().runs[0].invocations.first)
+        let authResult = try await f.store.authorizeCheckIn(
+            runningCall, instance: f.instance, prompt: checkInPrompt, isAutomatic: true, maxAutomaticCheckIns: 3, now: Date()
+        )
+        guard case let .authorized(writeAuth) = authResult else {
+            Issue.record("Expected check-in authorization")
+            return
+        }
+        try await f.store.finishCheckIn(runningCall, authorization: writeAuth, written: true)
+
+        _ = try await deliverHostEvent(PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(kind: .failed, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: AgentWorkflowRetryPolicyTests.agyEOF),
+            workflowBridgeVersion: 1
+        ), peer: f.peer, router: router)
+
+        try appendAntigravityJSONL([
+            ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "bg finished"],
+            ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(checkInPrompt)\n</USER_REQUEST>"],
+            ["step_index": 5, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Recovered after inspect outage", "tool_calls": []],
+        ], to: f.transcript)
+
+        let stopT2 = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(kind: .stopCandidate, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: "Recovered after inspect outage"),
+            workflowBridgeVersion: 1
+        )
+
+        if scenario == "identity-changed-aborts-and-clears" {
+            inspectMode.setValue("identity-changed")
+            #expect(try await deliverHostEvent(stopT2, peer: f.peer, router: router) == nil)
+            let stillFailed = try await f.store.snapshot().runs[0]
+            #expect(stillFailed.status == .paused)
+            #expect(stillFailed.invocations[0].status == .failed)
+            #expect(stillFailed.invocations[0].resultTurnID == "step-0")
+            #expect(stillFailed.invocations[0].pendingCheckInPrompt == nil)
+        } else if scenario == "manual-input-during-final-inspect-aborts-adoption" {
+            inspectMode.setValue("manual-during-final-inspect")
+            #expect(try await deliverHostEvent(stopT2, peer: f.peer, router: router) == nil)
+            let stillFailed = try await f.store.snapshot().runs[0]
+            #expect(delayedInspectCalls.value == 1)
+            #expect(stillFailed.status == .paused)
+            #expect(stillFailed.invocations[0].status == .failed)
+            #expect(stillFailed.invocations[0].resultTurnID == "step-0")
+            #expect(stillFailed.invocations[0].issue == AgentWorkflowRetryPolicyTests.agyEOF)
+            #expect(stillFailed.invocations[0].result == nil)
+
+            // Backoff recognizes manual T3 ("继续") and suppresses automatic retry cleanly.
+            let clock = LockIsolated(Date())
+            let scheduled = LockIsolated<[UUID]>([])
+            let service = AgentWorkflowService(
+                store: f.store,
+                scan: { _ in [AgentWorkflowObservation(f.instance)] },
+                schedule: { id in scheduled.withValue { $0.append(id) } },
+                backgroundRecovery: recovery,
+                now: { clock.value }
+            )
+            try await service.checkActiveRuns()
+            clock.withValue { $0 = $0.addingTimeInterval(10) }
+            try await service.checkActiveRuns()
+            let suppressed = try await f.store.snapshot().runs[0]
+            #expect(scheduled.value.isEmpty)
+            #expect(suppressed.status == .paused)
+            #expect(suppressed.automaticRetrySuppressed == true)
+            #expect(suppressed.invocations[0].status == .failed)
+            #expect(suppressed.invocations[0].resultTurnID == "step-0")
+        } else if scenario == "persistent-host-workflow-error-times-out-and-clears" {
+            let clock = try #require(retryClock)
+            var sleeps = clock.sleeps.stream.makeAsyncIterator()
+            inspectMode.setValue("persistent-host-workflow-error")
+            #expect(try await deliverHostEvent(stopT2, peer: f.peer, router: router) == nil)
+            // First 200ms retry tick re-runs inspect (call #2); second 200ms tick exceeds 350ms verificationTimeout.
+            _ = await sleeps.next()
+            await clock.clock.advance(by: .milliseconds(200))
+            _ = await sleeps.next()
+            await clock.clock.advance(by: .milliseconds(200))
+            var timedOut: AgentWorkflowRun?
+            for _ in 0..<100 {
+                let latest = try await f.store.snapshot().runs[0]
+                if latest.automaticRetrySuppressed == true, latest.invocations[0].pendingCheckInPrompt == nil {
+                    timedOut = latest
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let expired = try #require(timedOut)
+            #expect(delayedInspectCalls.value >= 2)
+            #expect(expired.status == .paused)
+            #expect(expired.invocations[0].status == .failed)
+            #expect(expired.invocations[0].resultTurnID == "step-0")
+            #expect(expired.invocations[0].pendingCheckInPrompt == nil)
+            #expect(!routerFailures.value.isEmpty)
+        } else if scenario == "transient-unavailable-post-invocation-buffers-stop" {
+            inspectMode.setValue("transient-unavailable")
+            let postSubmitT2 = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .submitted, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: checkInPrompt),
+                workflowBridgeVersion: 1
+            )
+            // PostInvocation enters bounded retry; immediately deliver Stop while inspect is still unavailable.
+            #expect(try await deliverHostEvent(postSubmitT2, peer: f.peer, router: router) == nil)
+            #expect(try await router.suppressesAgentCompletion(stopT2, peer: f.peer))
+            #expect(try await deliverHostEvent(stopT2, peer: f.peer, router: router) == nil)
+
+            // Wait without sending any further Hook: bounded retry recovers and completes via buffered Stop!
+            var completed: AgentWorkflowRun?
+            for _ in 0..<100 {
+                let latest = try await f.store.snapshot().runs[0]
+                if latest.status == .completed {
+                    completed = latest
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            let done = try #require(completed)
+            #expect(delayedInspectCalls.value >= 3)
+            #expect(done.invocations[0].resultTurnID == "step-4")
+            #expect(done.invocations[0].result?.text == "Recovered after inspect outage")
+        } else {
+            let mode: String = switch scenario {
+            case "transient-unavailable-stop-succeeds": "transient-unavailable"
+            case "transient-host-workflow-error-stop-succeeds": "transient-host-workflow-error"
+            case "transient-capability-issue-stop-succeeds": "transient-capability"
+            case "non-submission-noise-during-final-inspect-recovers": "noise-during-final-inspect"
+            default: "healthy"
+            }
+            inspectMode.setValue(mode)
+            // Single Stop arrives while inspect fails/degrades or metadata appends -> enters bounded retry and completes with NO second Hook.
+            #expect(try await deliverHostEvent(stopT2, peer: f.peer, router: router) == nil)
+
+            var completed: AgentWorkflowRun?
+            for _ in 0..<100 {
+                let latest = try await f.store.snapshot().runs[0]
+                if latest.status == .completed {
+                    completed = latest
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            let done = try #require(completed)
+            #expect(delayedInspectCalls.value >= 2)
+            #expect(done.invocations[0].resultTurnID == "step-4")
+            #expect(done.invocations[0].result?.text == "Recovered after inspect outage")
+        }
+
+        await monitor.shutdown()
+        await router.shutdown()
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(
+        "R9: Stop-only backfill (.unacceptedDelivery and .unconsumedCheckIn) retries transient Host AgentWorkflowError while keeping timeout and identity-conflict guards",
+        arguments: [
+            "unaccepted-delivery-transient-host-error-completes",
+            "unconsumed-checkin-persistent-host-error-times-out",
+            "unconsumed-checkin-identity-conflict-aborts",
+        ]
+    )
+    func antigravityStopOnlyBackfillTransientInspectErrorTimeoutAndIdentityConflict(scenario: String) async throws {
+        let conversationID = UUID().uuidString.lowercased()
+        let f = try await fixture(conversation: conversationID, plugin: "antigravity", inputGate: .init())
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let prompt1 = f.invocation.submissionText(pluginID: "antigravity")
+
+        let retryClock = scenario == "unconsumed-checkin-persistent-host-error-times-out" ? WorkflowRetryTestClock() : nil
+        defer { retryClock?.sleeps.continuation.finish() }
+        let inspectMode = LockIsolated("healthy")
+        let inspectCalls = LockIsolated(0)
+        let failures = LockIsolated<[String]>([])
+        let monitor = AgentWorkflowCompletionMonitor(
+            store: f.store,
+            runner: f.runner,
+            inspect: { $0 },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        let router = AgentWorkflowEventRouter(
+            store: f.store,
+            runner: f.runner,
+            inspect: { instance in
+                switch inspectMode.value {
+                case "healthy":
+                    return instance
+                case "transient-host-error":
+                    let call = inspectCalls.withValue { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if call == 1 {
+                        throw AgentWorkflowError("Cannot verify the Agent's current process and conversation.")
+                    }
+                    return instance
+                case "persistent-host-error":
+                    inspectCalls.withValue { $0 += 1 }
+                    throw AgentWorkflowError("Cannot verify the Agent's current process and conversation.")
+                case "identity-conflict":
+                    var switched = instance
+                    switched.conversationID = UUID().uuidString.lowercased()
+                    return switched
+                default:
+                    return instance
+                }
+            },
+            verificationTimeout: scenario == "unconsumed-checkin-persistent-host-error-times-out" ? .milliseconds(350) : .seconds(60),
+            clock: retryClock.map { AnyClock($0) } ?? AnyClock(ContinuousClock()),
+            provider: { _ in agyCore },
+            onVerified: { context in
+                await monitor.verify(context, provider: agyCore)
+            },
+            onFailure: { message in
+                if scenario == "unconsumed-checkin-persistent-host-error-times-out" {
+                    failures.withValue { $0.append(message) }
+                } else {
+                    Issue.record(Comment(rawValue: message))
+                }
+            }
+        )
+
+        if scenario == "unaccepted-delivery-transient-host-error-completes" {
+            // Unaccepted original delivery missing PreInvocation(0) receives a single Stop while inspect throws once.
+            _ = try await f.store.update(runID: f.run.id) { try $0.didWrite(invocationID: f.invocation.id) }
+            try writeAntigravityJSONL([
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Unaccepted backfill answer", "tool_calls": []],
+            ], to: f.transcript)
+            inspectMode.setValue("transient-host-error")
+            let stopOK = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .stopCandidate, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: "Unaccepted backfill answer"),
+                workflowBridgeVersion: 1
+            )
+            #expect(try await router.suppressesAgentCompletion(stopOK, peer: f.peer))
+            #expect(try await deliverHostEvent(stopOK, peer: f.peer, router: router) == nil)
+            var completedRun: AgentWorkflowRun?
+            for _ in 0..<100 {
+                let latest = try await f.store.snapshot().runs[0]
+                if latest.status == .completed {
+                    completedRun = latest
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            let completed = try #require(completedRun)
+            #expect(inspectCalls.value >= 2)
+            #expect(completed.invocations[0].nativeTurnID == "step-0")
+            #expect(completed.invocations[0].result?.text == "Unaccepted backfill answer")
+        } else {
+            // Accept T1 and send unconsumed Host check-in T2.
+            try writeAntigravityJSONL([
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt1)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "bg working"],
+            ], to: f.transcript)
+            _ = try await router.receive(PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: f.transcript.path, text: prompt1),
+                workflowBridgeVersion: 1
+            ), peer: f.peer)
+            let checkInPrompt = "[Workflow progress check-in] Report current progress.\n\n[CtrlX workflow invocation: \(f.invocation.id.uuidString)]"
+            let runningCall = try #require(try await f.store.snapshot().runs[0].invocations.first)
+            let authResult = try await f.store.authorizeCheckIn(
+                runningCall, instance: f.instance, prompt: checkInPrompt, isAutomatic: true, maxAutomaticCheckIns: 3, now: Date()
+            )
+            guard case let .authorized(writeAuth) = authResult else {
+                Issue.record("Expected check-in authorization")
+                return
+            }
+            try await f.store.finishCheckIn(runningCall, authorization: writeAuth, written: true)
+            try appendAntigravityJSONL([
+                ["step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "bg finished"],
+                ["step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(checkInPrompt)\n</USER_REQUEST>"],
+                ["step_index": 5, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Check-in answer", "tool_calls": []],
+            ], to: f.transcript)
+            let stopT2 = PluginEvent(
+                pluginID: "antigravity",
+                sessionID: conversationID,
+                tmuxPane: "%1",
+                workflow: .init(kind: .stopCandidate, nativeTurnID: "step-4", transcriptPath: f.transcript.path, text: "Check-in answer"),
+                workflowBridgeVersion: 1
+            )
+
+            if scenario == "unconsumed-checkin-persistent-host-error-times-out" {
+                let clock = try #require(retryClock)
+                var sleeps = clock.sleeps.stream.makeAsyncIterator()
+                inspectMode.setValue("persistent-host-error")
+                #expect(try await deliverHostEvent(stopT2, peer: f.peer, router: router) == nil)
+                _ = await sleeps.next()
+                await clock.clock.advance(by: .milliseconds(200))
+                _ = await sleeps.next()
+                await clock.clock.advance(by: .milliseconds(200))
+                var pausedRun: AgentWorkflowRun?
+                for _ in 0..<100 {
+                    let latest = try await f.store.snapshot().runs[0]
+                    if latest.status == .paused {
+                        pausedRun = latest
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                let paused = try #require(pausedRun)
+                #expect(inspectCalls.value >= 2)
+                #expect(paused.invocations[0].result == nil)
+                #expect(paused.invocations[0].resultTurnID == "step-0")
+                #expect(!failures.value.isEmpty)
+            } else {
+                inspectMode.setValue("identity-conflict")
+                await #expect(throws: AgentWorkflowError.self) {
+                    _ = try await deliverHostEvent(stopT2, peer: f.peer, router: router)
+                }
+                let unchanged = try await f.store.snapshot().runs[0]
+                #expect(unchanged.invocations[0].result == nil)
+                #expect(unchanged.invocations[0].resultTurnID == "step-0")
+            }
+        }
+
+        await monitor.shutdown()
+        await router.shutdown()
+        await f.router.shutdown()
+        await f.runner.shutdown()
     }
 }

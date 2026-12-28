@@ -764,6 +764,21 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             // the workflow router checks their ownership.
             return event == "Stop" && isSuccess
         }
+        if event == "PostInvocation", let existing = pendingStops[pane] {
+            let isDistinctNextTurn = existing.conversationID != nil
+                && existing.conversationID == incomingConversation
+                && existing.nativeTurnID != nil
+                && incomingTurn != nil
+                && existing.nativeTurnID != incomingTurn
+            let isDistinctConversationSwitch = existing.conversationID != nil
+                && incomingConversation != nil
+                && existing.conversationID != incomingConversation
+                && existing.nativeTurnID != nil
+            if isDistinctNextTurn || isDistinctConversationSwitch {
+                pendingStops.removeValue(forKey: pane)
+                retainSupersededStop(existing, pane: pane)
+            }
+        }
         if event == "PreInvocation" || event == "SessionStart" || event == "Stop" {
             if let existing = pendingStops.removeValue(forKey: pane) {
                 let isDistinctNextTurn = (event == "PreInvocation" || event == "Stop")

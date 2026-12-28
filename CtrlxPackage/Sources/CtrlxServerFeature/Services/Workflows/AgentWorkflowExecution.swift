@@ -400,7 +400,12 @@ struct AgentWorkflowExecution: Sendable {
         changed()
     }
 
-    mutating func didNotWrite(invocationID: UUID, reason: String) throws {
+    mutating func didNotWrite(
+        invocationID: UUID,
+        reason: String,
+        suppressAutomaticRetry: Bool = false,
+        pauseRun: Bool = true
+    ) throws {
         let index = try index(of: invocationID)
         guard run.invocations[index].status == .writing else { return }
         if !run.status.isTerminal, run.definition.requiresApproval(run.invocations[index].nodeID) {
@@ -410,8 +415,17 @@ struct AgentWorkflowExecution: Sendable {
         run.invocations[index].status = run.status.isTerminal ? .cancelled : .pending
         run.invocations[index].issue = reason
         if !run.status.isTerminal {
-            run.status = .paused
-            run.issue = reason
+            if pauseRun {
+                run.status = .paused
+                run.issue = reason
+                if suppressAutomaticRetry {
+                    run.automaticRetrySuppressed = true
+                }
+            } else if let bound = run.instance(for: run.invocations[index]) {
+                waitForAgent(bound, reason: reason)
+            } else {
+                run.issue = reason
+            }
         }
         changed()
     }
@@ -567,13 +581,23 @@ struct AgentWorkflowExecution: Sendable {
         return true
     }
 
-    mutating func fail(invocationID: UUID, instance: AgentWorkflowInstance, nativeTurnID: String, reason: String) throws {
+    mutating func fail(
+        invocationID: UUID,
+        instance: AgentWorkflowInstance,
+        nativeTurnID: String,
+        reason: String,
+        suppressAutomaticRetry: Bool = false
+    ) throws {
         let index = try index(of: invocationID)
         try validate(instance, for: run.invocations[index])
         guard run.invocations[index].resultTurnID == nativeTurnID, !nativeTurnID.isEmpty else {
             throw AgentWorkflowError("The failure has no matching accepted native turn.")
         }
         if [.failed, .succeeded].contains(run.invocations[index].status) {
+            if suppressAutomaticRetry, !run.status.isTerminal, run.automaticRetrySuppressed != true {
+                run.automaticRetrySuppressed = true
+                changed()
+            }
             return
         }
         guard [.running, .uncertain].contains(run.invocations[index].status) else {
@@ -582,13 +606,112 @@ struct AgentWorkflowExecution: Sendable {
         run.invocations[index].status = .failed
         run.invocations[index].issue = reason
         run.invocations[index].checkInPending = nil
-        run.invocations[index].pendingCheckInPrompt = nil
+        if suppressAutomaticRetry {
+            run.invocations[index].pendingCheckInPrompt = nil
+        }
         run.invocations[index].stalledSince = nil
         run.invocations[index].stallReason = nil
         if !run.status.isTerminal {
             run.status = .paused
             run.issue = reason
+            if suppressAutomaticRetry {
+                run.automaticRetrySuppressed = true
+            }
         }
+        changed()
+    }
+
+    /// Adopts an already-written Host progress check-in whose transcript flushed after
+    /// Turn 1's delayed failure paused the step, restoring the invocation to `.running`
+    /// on the verified check-in turn without resending the task.
+    @discardableResult
+    mutating func adoptDelayedCheckInAfterFailure(
+        invocationID: UUID,
+        instance: AgentWorkflowInstance,
+        turn: AgentWorkflowStepTurn
+    ) throws -> Bool {
+        guard !run.status.isTerminal, run.status == .paused, run.automaticRetrySuppressed != true else {
+            return false
+        }
+        let index = try index(of: invocationID)
+        let invocation = run.invocations[index]
+        guard
+            invocation.round == run.round,
+            invocation.status == .failed,
+            self.invocation(nodeID: invocation.nodeID, round: run.round)?.id == invocationID,
+            invocation.nativeTurnID != nil,
+            invocation.stepTurn?.completionRequested != true,
+            !run.definition.requiresApproval(invocation.nodeID),
+            let expectedPrompt = invocation.pendingCheckInPrompt, !expectedPrompt.isEmpty,
+            turn.prompt == expectedPrompt,
+            let bound = run.instance(for: invocation), bound.matchesBinding(instance),
+            invocation.resultTurnID != turn.id || invocation.resultTranscriptPath != turn.transcriptPath else {
+            return false
+        }
+        let previousIssue = invocation.issue
+        run.invocations[index].status = .running
+        run.invocations[index].issue = nil
+        run.invocations[index].stepTurn = turn
+        run.invocations[index].checkInPending = nil
+        run.invocations[index].pendingCheckInPrompt = nil
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
+        run.invocations[index].interruptedTurnID = nil
+        run.invocations[index].interruptionResumeRequested = nil
+        run.invocations[index].interruptionContinued = nil
+        run.invocations[index].continuationTurnID = nil
+        run.invocations[index].continuationInstance = nil
+        let remainingBlocking = run.activeNodeIDs.compactMap { nodeID -> AgentWorkflowInvocation? in
+            guard let latest = self.invocation(nodeID: nodeID, round: run.round) else { return nil }
+            guard
+                latest.status == .failed
+                    || latest.status == .uncertain
+                    || (latest.status == .running && latest.interruptedTurnID != nil) else { return nil }
+            return latest
+        }
+        if remainingBlocking.isEmpty, run.pendingApproval == nil {
+            run.status = run.finishRequest == nil ? .running : .finishing
+            run.issue = nil
+        } else if !remainingBlocking.isEmpty {
+            let matchesRemaining = run.issue.map { issue in
+                remainingBlocking.contains { $0.issue == issue }
+            } ?? false
+            if !matchesRemaining {
+                run.issue = remainingBlocking.first(where: { $0.status == .failed && $0.issue != nil })?.issue
+                    ?? remainingBlocking.first(where: { $0.issue != nil })?.issue
+                    ?? run.issue
+            }
+        } else if run.pendingApproval != nil, run.issue == previousIssue {
+            run.issue = "Waiting for human approval."
+        }
+        changed()
+        return true
+    }
+
+    mutating func clearPendingCheckInAfterFailure(invocationID: UUID) {
+        guard
+            !run.status.isTerminal,
+            let index = run.invocations.firstIndex(where: { $0.id == invocationID }),
+            run.invocations[index].status == .failed,
+            run.invocations[index].pendingCheckInPrompt != nil else { return }
+        run.invocations[index].pendingCheckInPrompt = nil
+        changed()
+    }
+
+    mutating func suppressAutomaticRetry(reason: String? = nil) {
+        guard !run.status.isTerminal else { return }
+        let nextIssue = reason ?? run.issue
+        var clearedPendingCheckIn = false
+        for index in run.invocations.indices where run.invocations[index].round == run.round && run.invocations[index].status == .failed {
+            if run.invocations[index].pendingCheckInPrompt != nil {
+                run.invocations[index].pendingCheckInPrompt = nil
+                clearedPendingCheckIn = true
+            }
+        }
+        guard run.automaticRetrySuppressed != true || run.issue != nextIssue || run.status != .paused || clearedPendingCheckIn else { return }
+        run.status = .paused
+        run.automaticRetrySuppressed = true
+        run.issue = nextIssue
         changed()
     }
 
@@ -645,7 +768,8 @@ struct AgentWorkflowExecution: Sendable {
         turn: AgentWorkflowStepTurn,
         reason: String,
         interrupted: Bool = false,
-        hasUnresolvedBackgroundTurn: Bool = false
+        hasUnresolvedBackgroundTurn: Bool = false,
+        suppressAutomaticRetry: Bool = false
     ) throws {
         let index = try index(of: invocationID)
         let invocation = run.invocations[index]
@@ -668,7 +792,13 @@ struct AgentWorkflowExecution: Sendable {
         if interrupted {
             try interrupt(invocationID: invocationID, instance: instance, nativeTurnID: turn.id, reason: reason)
         } else {
-            try fail(invocationID: invocationID, instance: instance, nativeTurnID: turn.id, reason: reason)
+            try fail(
+                invocationID: invocationID,
+                instance: instance,
+                nativeTurnID: turn.id,
+                reason: reason,
+                suppressAutomaticRetry: suppressAutomaticRetry
+            )
         }
     }
 
@@ -774,12 +904,18 @@ struct AgentWorkflowExecution: Sendable {
         changed()
     }
 
-    mutating func stopStepTurn(invocationID: UUID, turnID: String) throws {
+    mutating func stopStepTurn(
+        invocationID: UUID,
+        turnID: String,
+        preservingPendingCheckIn: Bool = false
+    ) throws {
         let index = try index(of: invocationID)
         guard run.invocations[index].stepTurn?.id == turnID else { return }
         run.invocations[index].stepTurn?.stopped = true
-        run.invocations[index].checkInPending = nil
-        run.invocations[index].pendingCheckInPrompt = nil
+        if !preservingPendingCheckIn {
+            run.invocations[index].checkInPending = nil
+            run.invocations[index].pendingCheckInPrompt = nil
+        }
         run.invocations[index].stalledSince = nil
         run.invocations[index].stallReason = nil
         changed()
@@ -1017,6 +1153,9 @@ struct AgentWorkflowExecution: Sendable {
         if operatorInitiated {
             run.automaticRetrySuppressed = true
             run.controlRevision = (run.controlRevision ?? 0) + 1
+            for index in run.invocations.indices where run.invocations[index].round == run.round && run.invocations[index].status == .failed {
+                run.invocations[index].pendingCheckInPrompt = nil
+            }
         }
         changed()
     }
@@ -1451,6 +1590,9 @@ struct AgentWorkflowExecution: Sendable {
             run.loopExitRequest = nil
         }
         run.roundLimit = limit
+        for index in run.invocations.indices where run.invocations[index].round == run.round && run.invocations[index].status == .failed {
+            run.invocations[index].pendingCheckInPrompt = nil
+        }
         for index in run.invocations.indices where run.invocations[index].round == run.round && run.invocations[index].interruptedTurnID != nil {
             run.invocations[index].interruptionResumeRequested = true
             let call = run.invocations[index]

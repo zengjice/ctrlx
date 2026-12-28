@@ -175,6 +175,21 @@
             }
         }
 
+        struct VerifiedTranscriptSnapshot: Equatable, Sendable {
+            let path: String
+            fileprivate let revision: FileRevision
+
+            var isCurrent: Bool {
+                revision.isCurrent(at: path)
+            }
+        }
+
+        enum RetryContinuationStatus: Equatable, Sendable {
+            case clear(snapshot: VerifiedTranscriptSnapshot?)
+            case unstable
+            case manualContinuation
+        }
+
         fileprivate struct FileRevision: Equatable, Sendable {
             let identity: FileIdentity
             let size: UInt64
@@ -639,6 +654,173 @@
                 return true
             }
             return scan.foundTurn && scan.latestTurnID != turn.nativeTurnID
+        }
+
+        func verifiedSnapshot(at path: String) -> VerifiedTranscriptSnapshot? {
+            guard readRevision.isCurrent(at: path) else { return nil }
+            return VerifiedTranscriptSnapshot(path: path, revision: readRevision)
+        }
+
+        /// Scans a settled transcript strictly after `boundary.end` to determine whether
+        /// any native submission followed a verified record (such as a Claude hook rejection
+        /// that never emitted a matching `user` record).
+        func hasSubmission(
+            after boundary: SubmissionBoundary,
+            at path: String
+        ) async throws -> (hasLaterSubmission: Bool, snapshot: VerifiedTranscriptSnapshot?)? {
+            let revision = try FileRevision(fileInfo())
+            guard revision.identity == boundary.identity, revision.size >= boundary.end, revision.isCurrent(at: path) else {
+                return nil
+            }
+            parser = initialParser
+            locating = false
+            readingStart = false
+            buffered = Data()
+            markerTail = Data()
+            pending = .init(turnMetadataOnly: true)
+            if parser.readsSessionHeader, boundary.offset > 0 {
+                try await readSessionHeader(through: boundary.offset)
+            }
+            offset = boundary.end
+            recordStart = boundary.end
+            pending = .init(turnMetadataOnly: true)
+            var foundLater = false
+            while true {
+                let result = try poll(through: revision.size, turnMetadataOnly: true) { line in
+                    if try parser.resumedTurnID(in: line) != nil || parser.submittedTurnID(in: line) != nil {
+                        foundLater = true
+                        return .succeeded("")
+                    }
+                    return nil
+                }
+                if foundLater || result.reachedEnd {
+                    break
+                }
+                await Task.yield()
+            }
+            if foundLater {
+                guard revision.isCurrent(at: path) else { return nil }
+                return (true, nil)
+            }
+            guard offset == revision.size, pending.retained.isEmpty, revision.isCurrent(at: path) else {
+                return nil
+            }
+            readRevision = revision
+            return (false, VerifiedTranscriptSnapshot(path: path, revision: revision))
+        }
+
+        /// Shared retry-safety check used before automatic retry resume and again before
+        /// terminal submission. Recognizes Claude `blocked_by_hook` rejections (which have
+        /// no `user` record) and still-unadopted Host progress check-ins written before a
+        /// delayed Turn 1 failure.
+        static func checkRetryContinuation(
+            failedTurn: PluginWorkflowTurn,
+            failedPrompt: String,
+            instance: AgentWorkflowInstance,
+            latestStoreTurn: PluginWorkflowTurn?,
+            pendingCheckInPrompt: String? = nil,
+            lastCheckInAt: Date? = nil,
+            nativeStart: SubmissionBoundary? = nil,
+            provider: (any AgentWorkflowProviding)?
+        ) async -> RetryContinuationStatus {
+            let storeHasDifferentTurn = latestStoreTurn.map { $0 != failedTurn } ?? false
+            guard let provider else {
+                return storeHasDifferentTurn ? .manualContinuation : .clear(snapshot: nil)
+            }
+            if let latestStoreTurn, storeHasDifferentTurn, latestStoreTurn.transcriptPath != failedTurn.transcriptPath {
+                return .manualContinuation
+            }
+            func checkAfterRejection(_ proof: VerifiedSubmission) async -> RetryContinuationStatus {
+                guard proof.isRejection, let rejectionBoundary = proof.nativeStart else {
+                    return .unstable
+                }
+                do {
+                    let afterFile = try AgentWorkflowTranscriptFile(
+                        path: failedTurn.transcriptPath,
+                        parser: provider.workflowTranscript(
+                            conversationID: instance.conversationID,
+                            nativeTurnID: failedTurn.nativeTurnID,
+                            prompt: failedPrompt,
+                            candidate: ""
+                        )
+                    )
+                    guard let checked = try await afterFile.hasSubmission(after: rejectionBoundary, at: failedTurn.transcriptPath) else {
+                        return .unstable
+                    }
+                    return checked.hasLaterSubmission ? .manualContinuation : .clear(snapshot: checked.snapshot)
+                } catch {
+                    return .unstable
+                }
+            }
+            do {
+                let file = try AgentWorkflowTranscriptFile(
+                    path: failedTurn.transcriptPath,
+                    parser: provider.workflowTranscript(
+                        conversationID: instance.conversationID,
+                        nativeTurnID: failedTurn.nativeTurnID,
+                        prompt: failedPrompt,
+                        candidate: ""
+                    )
+                )
+                let hasNewer = try await file.hasNewerSubmission(
+                    than: failedTurn,
+                    requiringReceipt: true,
+                    nativeStart: nativeStart
+                )
+                switch hasNewer {
+                case false:
+                    guard let snapshot = await file.verifiedSnapshot(at: failedTurn.transcriptPath) else {
+                        return .unstable
+                    }
+                    // If a later turn reused the same native turn ID after a Claude
+                    // `blocked_by_hook` rejection, verify the rejection boundary explicitly.
+                    if instance.pluginID == "claude-code" {
+                        if let proof = try? await file.verifyDelivery(failedTurn, input: failedPrompt), proof.isRejection {
+                            return await checkAfterRejection(proof)
+                        }
+                    }
+                    return .clear(snapshot: snapshot)
+                case true:
+                    if
+                        let checkInPrompt = pendingCheckInPrompt, !checkInPrompt.isEmpty,
+                        case let .followedByLaterSubmission(_, latest) = try? await file.submissionOwnership(
+                            of: failedTurn,
+                            nativeStart: nativeStart
+                        ),
+                        latest.turn != failedTurn,
+                        latest.turn.transcriptPath == failedTurn.transcriptPath,
+                        let checkInFile = try? AgentWorkflowTranscriptFile(
+                            path: latest.turn.transcriptPath,
+                            parser: provider.workflowTranscript(
+                                conversationID: instance.conversationID,
+                                nativeTurnID: latest.turn.nativeTurnID,
+                                prompt: checkInPrompt,
+                                candidate: ""
+                            )
+                        ),
+                        let proof = try? await checkInFile.verifyDelivery(latest.turn, input: checkInPrompt),
+                        !proof.isRejection,
+                        proof.turn == latest.turn,
+                        proof.nativeStart != nil {
+                        let timestampValid: Bool = if let submittedAt = proof.submittedAt, let checkInAt = lastCheckInAt {
+                            submittedAt >= Date(timeIntervalSince1970: floor(checkInAt.timeIntervalSince1970))
+                        } else {
+                            true
+                        }
+                        if timestampValid {
+                            return .unstable
+                        }
+                    }
+                    return .manualContinuation
+                case nil:
+                    if let proof = try? await file.verifyDelivery(failedTurn, input: failedPrompt), proof.isRejection {
+                        return await checkAfterRejection(proof)
+                    }
+                    return .unstable
+                }
+            } catch {
+                return .unstable
+            }
         }
 
         func submissionFollows(_ turn: PluginWorkflowTurn, after anchor: PluginWorkflowTurn) async throws -> Bool? {

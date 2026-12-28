@@ -11,6 +11,29 @@ struct AgentWorkflowInputNotWritten: LocalizedError, Sendable {
     }
 }
 
+/// Signals that an automatic retry was cancelled before writing any terminal bytes
+/// because a newer manual turn already took over the Agent's conversation.
+struct AgentWorkflowAutomaticRetrySuppressedError: LocalizedError, Sendable {
+    let reason: String
+    var errorDescription: String? {
+        reason
+    }
+}
+
+/// Internal signal raised at the synchronous pre-launch boundary when the native
+/// transcript changed after asynchronous preflight validation, before any bytes were sent.
+struct AgentWorkflowTranscriptChangedBeforeLaunch: Error, Sendable {}
+
+/// Signals that an automatic retry could not confirm a settled transcript before
+/// writing any terminal bytes (for example, a concurrent metadata flush). The run
+/// stays `.running` with its retry invocation `.pending` for the next scheduling cycle.
+struct AgentWorkflowRetryDeferredError: LocalizedError, Sendable {
+    let reason: String
+    var errorDescription: String? {
+        reason
+    }
+}
+
 /// Agent-specific preparation may register a hook correlation, but must not
 /// write terminal input. The writer must recheck process identity and the input
 /// generation in the same ordered path used by human terminal input.
@@ -131,11 +154,18 @@ actor AgentWorkflowRunner {
 
     func failed(
         runID: UUID, invocationID: UUID, instance: AgentWorkflowInstance, nativeTurnID: String, reason: String,
-        nativeEnd: AgentWorkflowTranscriptFile.VerifiedRecoveryEnd? = nil
+        nativeEnd: AgentWorkflowTranscriptFile.VerifiedRecoveryEnd? = nil,
+        suppressAutomaticRetry: Bool = false
     ) async throws {
         try await store.update(runID: runID) {
             try nativeEnd?.validate()
-            try $0.fail(invocationID: invocationID, instance: instance, nativeTurnID: nativeTurnID, reason: reason)
+            try $0.fail(
+                invocationID: invocationID,
+                instance: instance,
+                nativeTurnID: nativeTurnID,
+                reason: reason,
+                suppressAutomaticRetry: suppressAutomaticRetry
+            )
         }
         acknowledgements.removeValue(forKey: invocationID)?.cancel()
     }
@@ -455,6 +485,16 @@ actor AgentWorkflowRunner {
                     }
                 }
                 try Task.checkCancellation()
+            } catch let error as AgentWorkflowAutomaticRetrySuppressedError {
+                if !halted {
+                    try await store.update(runID: runID) { $0.suppressAutomaticRetry(reason: error.reason) }
+                }
+                return
+            } catch let error as AgentWorkflowRetryDeferredError {
+                if !halted {
+                    try await store.update(runID: runID) { $0.waitForAgent(binding, reason: error.reason) }
+                }
+                return
             } catch {
                 if !halted {
                     try await pause(runID: runID, reason: error.localizedDescription)
@@ -478,6 +518,16 @@ actor AgentWorkflowRunner {
                     throw AgentWorkflowInputNotWritten(reason: "Submission was cancelled before writing terminal input.")
                 }
                 try await transport.write(invocation, live)
+            } catch let error as AgentWorkflowAutomaticRetrySuppressedError {
+                try await store.update(runID: runID) {
+                    try $0.didNotWrite(invocationID: invocationID, reason: error.reason, suppressAutomaticRetry: true)
+                }
+                return
+            } catch let error as AgentWorkflowRetryDeferredError {
+                try await store.update(runID: runID) {
+                    try $0.didNotWrite(invocationID: invocationID, reason: error.reason, pauseRun: false)
+                }
+                return
             } catch let error as AgentWorkflowInputNotWritten {
                 try await store.update(runID: runID) { try $0.didNotWrite(invocationID: invocationID, reason: error.reason) }
                 return

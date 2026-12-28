@@ -5,6 +5,7 @@ import Testing
 
 struct AgentWorkflowRetryPolicyTests {
     static let agyEOF = #"generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF"#
+    static let agyPreInvocationEOF = #"pre-invocation hook: context summarization: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF"#
     static let streamResponseFailed = "stream disconnected before completion: response.failed event received"
     static let streamClosedBeforeCompleted = "stream disconnected before completion: stream closed before response.completed"
 
@@ -163,5 +164,52 @@ struct AgentWorkflowRetryPolicyTests {
         }
         #expect(!AgentWorkflowRetryPolicy.isTransient(reason, configuration: selected))
         #expect(!AgentWorkflowRetryPolicy.isTransient(reason, pluginID: "antigravity", configuration: .init(enabledRules: [], agentTypesByRule: selected.agentTypesByRule)))
+    }
+
+    @Test("D5: Antigravity pre-invocation hook & generic request-failed EOF map exclusively to antigravityNetwork without falling back to connection")
+    func antigravityRequestFailedEOFUnifiesUnderAntigravityNetworkWithoutFallbackToConnection() {
+        let variants = [
+            Self.agyPreInvocationEOF,
+            Self.agyPreInvocationEOF.replacingOccurrences(of: "EOF", with: "unexpected EOF"),
+            Self.agyEOF,
+            Self.agyEOF.replacingOccurrences(of: "EOF", with: "unexpected EOF"),
+        ]
+        var withoutAgyNetwork = AgentWorkflowRetryRule.defaultEnabled
+        withoutAgyNetwork.remove(.antigravityNetwork)
+        let onlyConnection = AgentWorkflowRetryConfiguration(enabledRules: [.connection])
+        let withoutAgyConfig = AgentWorkflowRetryConfiguration(enabledRules: withoutAgyNetwork)
+
+        for reason in variants {
+            #expect(AgentWorkflowRetryPolicy.matchingRule(reason) == .antigravityNetwork)
+            #expect(AgentWorkflowRetryPolicy.matchingRule(reason, pluginID: "antigravity") == .antigravityNetwork)
+            #expect(AgentWorkflowRetryPolicy.isTransient(reason, pluginID: "antigravity"))
+            // Disabling antigravityNetwork must NOT fall back to connection.
+            #expect(AgentWorkflowRetryPolicy.matchingRule(reason, pluginID: "antigravity", configuration: withoutAgyConfig) == nil)
+            #expect(AgentWorkflowRetryPolicy.matchingRule(reason, pluginID: "antigravity", configuration: onlyConnection) == nil)
+            #expect(!AgentWorkflowRetryPolicy.isTransient(reason, pluginID: "antigravity", configuration: withoutAgyConfig))
+        }
+
+        // Generic Antigravity request-failed EOF with pluginID="antigravity" also maps to antigravityNetwork with no fallback.
+        let genericRequestEOF = #"request failed: Post "https://api.example.com/v1": EOF"#
+        #expect(AgentWorkflowRetryPolicy.matchingRule(genericRequestEOF, pluginID: "antigravity") == .antigravityNetwork)
+        #expect(AgentWorkflowRetryPolicy.matchingRule(genericRequestEOF, pluginID: "antigravity", configuration: withoutAgyConfig) == nil)
+        // Non-Antigravity agents keep .connection classification for both generic and pre-invocation hook EOF.
+        #expect(AgentWorkflowRetryPolicy.matchingRule(genericRequestEOF, pluginID: "codex") == .connection)
+        #expect(AgentWorkflowRetryPolicy.isTransient(genericRequestEOF, pluginID: "codex", configuration: onlyConnection))
+        #expect(AgentWorkflowRetryPolicy.matchingRule(Self.agyPreInvocationEOF, pluginID: "codex") == .connection)
+        #expect(AgentWorkflowRetryPolicy.matchingRule(Self.agyPreInvocationEOF, pluginID: "codex", configuration: onlyConnection) == .connection)
+        #expect(AgentWorkflowRetryPolicy.isTransient(Self.agyPreInvocationEOF, pluginID: "codex", configuration: withoutAgyConfig))
+        #expect(AgentWorkflowRetryPolicy.matchingRule(Self.agyPreInvocationEOF, pluginID: nil, configuration: withoutAgyConfig) == nil)
+        #expect(AgentWorkflowRetryPolicy.matchingRule(Self.agyPreInvocationEOF, pluginID: "antigravity", configuration: withoutAgyConfig) == nil)
+
+        // Permanent exclusions stay blocked even when paired with pre-invocation hook EOF.
+        for blocked in [
+            "HTTP 401: " + Self.agyPreInvocationEOF,
+            "HTTP 403: " + Self.agyPreInvocationEOF,
+            "insufficient_quota: " + Self.agyPreInvocationEOF,
+            "aborted by user: " + Self.agyPreInvocationEOF,
+        ] {
+            #expect(!AgentWorkflowRetryPolicy.isTransient(blocked, pluginID: "antigravity", configuration: .init(enabledRules: Set(AgentWorkflowRetryRule.allCases))))
+        }
     }
 }

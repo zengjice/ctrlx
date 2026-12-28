@@ -764,6 +764,125 @@ struct AntigravityNativeReplyTests {
             #expect(parser.recheckPendingVerification() == nil)
         }
     }
+
+    @Test("D2: Native reply reader does not preemptively recover not_fully_idle=1 stuck error before sidecar stability window")
+    func notFullyIdleErrorDoesNotPreemptivelyRecoverAsInterrupted() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-d2-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID().uuidString.lowercased()
+        let log = root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript_full.jsonl")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let lines = [
+            #"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\nTask\n</USER_REQUEST>"}"#,
+            #"{"step_index":1,"type":"GENERIC","source":"MODEL","status":"DONE","content":"bg done"}"#,
+        ].joined(separator: "\n") + "\n"
+        try Data(lines.utf8).write(to: log)
+
+        var summaryDB: OpaquePointer?
+        try #require(sqlite3_open(root.appendingPathComponent("conversation_summaries.db").path, &summaryDB) == SQLITE_OK)
+        defer { sqlite3_close(summaryDB) }
+        try #require(sqlite3_exec(
+            summaryDB,
+            "CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time); INSERT INTO conversation_summaries VALUES('\(id)','CASCADE_RUN_STATUS_IDLE',1,3,'r1');",
+            nil, nil, nil
+        ) == SQLITE_OK)
+
+        let nativeDBPath = root.appendingPathComponent("conversations/\(id).db")
+        try FileManager.default.createDirectory(at: nativeDBPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var nativeDB: OpaquePointer?
+        try #require(sqlite3_open(nativeDBPath.path, &nativeDB) == SQLITE_OK)
+        defer { sqlite3_close(nativeDB) }
+        try #require(sqlite3_exec(nativeDB, "CREATE TABLE steps(idx,step_type,status); INSERT INTO steps VALUES(2,17,3);", nil, nil, nil) == SQLITE_OK)
+
+        // While not_fully_idle=1, online reply monitor must return nil (letting sidecar's 2s stability window govern live failure).
+        #expect(try AntigravityNativeReplyReader.read(id: id, turn: "step-0", path: log.path) == nil)
+
+        // Contrast: when not_fully_idle=0, normal native recovery detects the committed error step.
+        try #require(sqlite3_exec(summaryDB, "UPDATE conversation_summaries SET not_fully_idle=0;", nil, nil, nil) == SQLITE_OK)
+        let recovered = try #require(try AntigravityNativeReplyReader.read(id: id, turn: "step-0", path: log.path))
+        #expect(recovered.endedWithError == true)
+        #expect(recovered.answer == nil)
+    }
+
+    @Test("D3: PostInvocation for a distinct next turn retains prior pendingStop as superseded instead of cancelling it")
+    func postInvocationForDistinctNextTurnRetainsPriorPendingStopAsSuperseded() async throws {
+        actor BlockingSidecar: PluginCore {
+            static let pluginID = "antigravity"
+            func initialize(_: PluginEnv, host _: any PluginHost) async throws { }
+            func handleIngress(_: IngressFrame) async -> PluginEvent? { nil }
+            func deliverResponse(sessionID _: String, requestID _: String, _: AgentResponse) async { }
+            func refreshProjects() async { }
+            func commandForLaunch(projectPath _: String) async -> LaunchCommand? { nil }
+            func install(configRoot _: String?) async throws -> InstallResult { .alreadyInstalled }
+            func uninstall(configRoot _: String?) async throws { }
+            func installStatus(configRoot _: String?) async -> PluginInstallStatus { .installed(version: "test") }
+            func applySettings(_: Data) async -> SettingsResult { .applied }
+            func shutdown() async { }
+        }
+
+        let host = NativeReplyHost()
+        let conv = host.conversation
+        let core = AntigravityPluginCore(sidecar: BlockingSidecar())
+        await core.setReplyHost(host)
+
+        let peer = try #require(PluginIngressPeer.capture(peerPID: 123, userID: getuid()) { pid in
+            pid == 123 ? .init(processID: 123, parentProcessID: 1, userID: getuid(), startSeconds: 100, startMicroseconds: 0) : nil
+        })
+
+        let stopTurn1 = try IngressFrame(
+            pluginID: "antigravity",
+            context: ["TMUX_PANE": "%1"],
+            payload: JSONSerialization.data(withJSONObject: [
+                "hookEventName": "Stop",
+                "conversationId": conv,
+                "nativeTurnID": "step-0",
+                "fullyIdle": false,
+                "terminationReason": "ERROR",
+                "error": "request failed: EOF",
+                "sourceSequence": 10,
+            ])
+        )
+        let sameTurnPost = try IngressFrame(
+            pluginID: "antigravity",
+            context: ["TMUX_PANE": "%1"],
+            payload: JSONSerialization.data(withJSONObject: [
+                "hookEventName": "PostInvocation",
+                "conversationId": conv,
+                "nativeTurnID": "step-0",
+                "sourceSequence": 11,
+            ])
+        )
+        let nextTurnPost = try IngressFrame(
+            pluginID: "antigravity",
+            context: ["TMUX_PANE": "%1"],
+            payload: JSONSerialization.data(withJSONObject: [
+                "hookEventName": "PostInvocation",
+                "conversationId": conv,
+                "nativeTurnID": "step-4",
+                "sourceSequence": 12,
+            ])
+        )
+
+        await PluginIngressPeer.$current.withValue(peer) {
+            #expect(await core.deferIngress(stopTurn1) { _ in } == true)
+            #expect(await core.pendingStops["%1"]?.nativeTurnID == "step-0")
+            #expect(await core.supersededStops["%1"] == nil)
+
+            // Same-turn PostInvocation keeps Turn 1's pendingStop in place.
+            #expect(await core.deferIngress(sameTurnPost) { _ in } == false)
+            #expect(await core.pendingStops["%1"]?.nativeTurnID == "step-0")
+            #expect(await core.supersededStops["%1"] == nil)
+
+            // Distinct next-turn PostInvocation moves Turn 1's pendingStop into supersededStops (without cancelling it).
+            #expect(await core.deferIngress(nextTurnPost) { _ in } == false)
+            #expect(await core.pendingStops["%1"] == nil)
+            let superseded = await core.supersededStops["%1"] ?? []
+            #expect(superseded.count == 1)
+            #expect(superseded.first?.nativeTurnID == "step-0")
+            #expect(superseded.first?.task.isCancelled == false)
+        }
+        await core.shutdown()
+    }
 }
 
 private actor NativeReplyHost: PluginHost {

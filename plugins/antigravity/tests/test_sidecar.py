@@ -1358,6 +1358,337 @@ class AntigravityTests(unittest.TestCase):
             native_db.close()
             summary_db.close()
 
+    def test_stuck_error_requires_two_second_stability_and_blocks_active_work(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            conv_id = '33333333-3333-4333-8333-333333333333'
+            child_id = '44444444-4444-4444-8444-444444444444'
+            artifact = root/'brain'/conv_id
+            logs = artifact/'.system_generated'/'logs'
+            logs.mkdir(parents=True)
+            file = logs/'transcript_full.jsonl'
+            user = dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nTask\n</USER_REQUEST>')
+            cmd = dict(step_index=1, type='GENERIC', source='MODEL', status='DONE', content='bg run_command finished')
+            file.write_text(''.join(json.dumps(r) + '\n' for r in (user, cmd)))
+
+            summary_db = sqlite3.connect(root/'conversation_summaries.db')
+            summary_db.execute(
+                'CREATE TABLE conversation_summaries('
+                'conversation_id,status,not_fully_idle,step_count,last_modified_time,'
+                'has_waiting_steps,parent_conversation_id,spawner_conversation_id)'
+            )
+            summary_db.execute(
+                'INSERT INTO conversation_summaries VALUES(?,?,?,?,?,?,?,?)',
+                (conv_id, 'CASCADE_RUN_STATUS_IDLE', 1, 3, 'r1', 0, '', ''),
+            )
+            summary_db.commit()
+
+            (root/'conversations').mkdir()
+            native_db_path = root/'conversations'/(conv_id + '.db')
+            native_db = sqlite3.connect(native_db_path)
+            native_db.execute('CREATE TABLE steps(idx,step_type,status,step_payload)')
+            native_db.execute('INSERT INTO steps VALUES(?,?,?,?)', (1, 10, 3, b'command done'))
+            native_db.execute(
+                'INSERT INTO steps VALUES(?,?,?,?)',
+                (2, 17, 3, b'generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF'),
+            )
+            native_db.commit()
+
+            ctx = {'TMUX_PANE': '%1', 'CTRLX_INGRESS_ACK': '1', 'CTRLX_WORKFLOW_VERSION': '1'}
+            err_msg = 'generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF'
+            payload = dict(
+                hookEventName='Stop',
+                conversationId=conv_id,
+                nativeTurnID='step-0',
+                transcriptPath=str(file),
+                artifactDirectoryPath=str(artifact),
+                fullyIdle=False,
+                terminationReason='ERROR',
+                error=err_msg,
+                answer='',
+                input='Task',
+                sourceSequence=101,
+                nativeTranscriptTail=self.bridge.record_boundary(cmd),
+            )
+
+            clock = [100.0]
+            orig_monotonic = self.sidecar._monotonic
+            self.sidecar._monotonic = lambda: clock[0]
+            try:
+                # 1) Fig. 1 stuck error (IDLE, not_fully_idle=1, zero active steps): waits 2.0s then settles.
+                self.sidecar.handle_translate_event(1, dict(context=ctx, payload=payload))
+                self.assertIsNone(self.results[-1])
+                clock[0] = 101.9
+                self.sidecar.handle_translate_event(2, dict(context=ctx, payload=payload))
+                self.assertIsNone(self.results[-1])
+                clock[0] = 102.0
+                self.sidecar.handle_translate_event(3, dict(context=ctx, payload=payload))
+                settled = self.results[-1]
+                self.assertIsNotNone(settled)
+                self.assertIn('doneWorking', settled['state'])
+                self.assertEqual(settled['workflow']['kind'], 'failed')
+                self.assertEqual(settled['workflow']['text'], err_msg)
+
+                # 2) Normal non-ERROR background reply with fullyIdle=False still keeps hasPendingWork=True.
+                bg_payload = dict(payload, terminationReason='NO_TOOL_CALL', error=None, answer='Background running', sourceSequence=102)
+                self.sidecar.handle_translate_event(4, dict(context=ctx, payload=bg_payload))
+                bg = self.results[-1]
+                self.assertIsNotNone(bg)
+                self.assertEqual(bg['state'], {'working': {}})
+                self.assertEqual(bg['workflow']['kind'], 'stopCandidate')
+                self.assertTrue(bg['workflow']['hasPendingWork'])
+
+                # 3) Running tool (status=2) blocks settlement and resets stability window.
+                native_db.execute('UPDATE steps SET status=2 WHERE idx=1')
+                native_db.commit()
+                p3 = dict(payload, sourceSequence=103)
+                clock[0] = 200.0
+                self.sidecar.handle_translate_event(5, dict(context=ctx, payload=p3))
+                self.assertIsNone(self.results[-1])
+                clock[0] = 205.0
+                self.sidecar.handle_translate_event(6, dict(context=ctx, payload=p3))
+                self.assertIsNone(self.results[-1])
+                native_db.execute('UPDATE steps SET status=3 WHERE idx=1')
+                native_db.commit()
+                # Must wait a full fresh 2.0s after work finishes.
+                clock[0] = 205.5
+                self.sidecar.handle_translate_event(7, dict(context=ctx, payload=p3))
+                self.assertIsNone(self.results[-1])
+                clock[0] = 207.4
+                self.sidecar.handle_translate_event(8, dict(context=ctx, payload=p3))
+                self.assertIsNone(self.results[-1])
+                clock[0] = 207.5
+                self.sidecar.handle_translate_event(9, dict(context=ctx, payload=p3))
+                self.assertEqual(self.results[-1]['workflow']['kind'], 'failed')
+
+                # 4) has_waiting_steps=1 blocks settlement.
+                summary_db.execute('UPDATE conversation_summaries SET has_waiting_steps=1 WHERE conversation_id=?', (conv_id,))
+                summary_db.commit()
+                p4 = dict(payload, sourceSequence=104)
+                clock[0] = 300.0
+                self.sidecar.handle_translate_event(10, dict(context=ctx, payload=p4))
+                clock[0] = 305.0
+                self.sidecar.handle_translate_event(11, dict(context=ctx, payload=p4))
+                self.assertIsNone(self.results[-1])
+                summary_db.execute('UPDATE conversation_summaries SET has_waiting_steps=0 WHERE conversation_id=?', (conv_id,))
+                summary_db.commit()
+
+                # 5) Active child subagent blocks settlement (parent_conversation_id and spawner_conversation_id).
+                summary_db.execute(
+                    'INSERT INTO conversation_summaries VALUES(?,?,?,?,?,?,?,?)',
+                    (child_id, 'CASCADE_RUN_STATUS_RUNNING', 1, 2, 'c1', 0, conv_id, ''),
+                )
+                summary_db.commit()
+                p5 = dict(payload, sourceSequence=105)
+                clock[0] = 400.0
+                self.sidecar.handle_translate_event(12, dict(context=ctx, payload=p5))
+                clock[0] = 405.0
+                self.sidecar.handle_translate_event(13, dict(context=ctx, payload=p5))
+                self.assertIsNone(self.results[-1])
+                summary_db.execute(
+                    'UPDATE conversation_summaries SET status=?, not_fully_idle=0 WHERE conversation_id=?',
+                    ('CASCADE_RUN_STATUS_IDLE', child_id),
+                )
+                summary_db.commit()
+
+                # 6) Transient SQLite lock resets stability window.
+                p6 = dict(payload, sourceSequence=106)
+                clock[0] = 500.0
+                self.sidecar.handle_translate_event(14, dict(context=ctx, payload=p6))
+                self.assertIsNone(self.results[-1])
+                locker = sqlite3.connect(native_db_path, isolation_level=None)
+                try:
+                    locker.execute('BEGIN EXCLUSIVE')
+                    clock[0] = 501.5
+                    self.sidecar.handle_translate_event(15, dict(context=ctx, payload=p6))
+                    self.assertIsNone(self.results[-1])
+                finally:
+                    locker.execute('ROLLBACK')
+                    locker.close()
+                clock[0] = 502.5
+                self.sidecar.handle_translate_event(16, dict(context=ctx, payload=p6))
+                self.assertIsNone(self.results[-1])
+                clock[0] = 504.4
+                self.sidecar.handle_translate_event(17, dict(context=ctx, payload=p6))
+                self.assertIsNone(self.results[-1])
+                clock[0] = 504.5
+                self.sidecar.handle_translate_event(18, dict(context=ctx, payload=p6))
+                self.assertEqual(self.results[-1]['workflow']['kind'], 'failed')
+
+                # 7) Summary mutation (last_modified_time change) resets stability window.
+                p7 = dict(payload, sourceSequence=107)
+                clock[0] = 600.0
+                self.sidecar.handle_translate_event(19, dict(context=ctx, payload=p7))
+                summary_db.execute('UPDATE conversation_summaries SET last_modified_time=? WHERE conversation_id=?', ('r2', conv_id))
+                summary_db.commit()
+                clock[0] = 601.5
+                self.sidecar.handle_translate_event(20, dict(context=ctx, payload=p7))
+                self.assertIsNone(self.results[-1])
+                clock[0] = 603.4
+                self.sidecar.handle_translate_event(21, dict(context=ctx, payload=p7))
+                self.assertIsNone(self.results[-1])
+                clock[0] = 603.5
+                self.sidecar.handle_translate_event(22, dict(context=ctx, payload=p7))
+                self.assertEqual(self.results[-1]['workflow']['kind'], 'failed')
+
+                # 8) Mismatched error text stays rejected even after 2.0s.
+                p8 = dict(payload, error='Unrelated error text', sourceSequence=108)
+                clock[0] = 700.0
+                self.sidecar.handle_translate_event(23, dict(context=ctx, payload=p8))
+                clock[0] = 705.0
+                self.sidecar.handle_translate_event(24, dict(context=ctx, payload=p8))
+                self.assertIsNone(self.results[-1])
+
+                # 9) Fig. 2 normal not_fully_idle=0 settles immediately without waiting 2.0s.
+                summary_db.execute('UPDATE conversation_summaries SET not_fully_idle=0 WHERE conversation_id=?', (conv_id,))
+                summary_db.commit()
+                p9 = dict(payload, fullyIdle=True, sourceSequence=109)
+                clock[0] = 800.0
+                self.sidecar.handle_translate_event(25, dict(context=ctx, payload=p9))
+                fig2 = self.results[-1]
+                self.assertIsNotNone(fig2)
+                self.assertIn('doneWorking', fig2['state'])
+                self.assertEqual(fig2['workflow']['kind'], 'failed')
+            finally:
+                self.sidecar._monotonic = orig_monotonic
+                native_db.close()
+                summary_db.close()
+
+    def test_superseded_error_with_flushed_system_message_and_post_invocation_backfill(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            conv_id = '55555555-5555-4555-8555-555555555555'
+            artifact = root/'brain'/conv_id
+            logs = artifact/'.system_generated'/'logs'
+            logs.mkdir(parents=True)
+            file = logs/'transcript_full.jsonl'
+            t1_user = dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nTask 1\n</USER_REQUEST>')
+            t1_cmd = dict(step_index=1, type='GENERIC', source='MODEL', status='DONE', content='bg run_command finished')
+            # step_index 2 omitted native ERROR
+            flushed_sys = dict(step_index=3, type='SYSTEM_MESSAGE', source='SYSTEM', status='DONE', content='Background command finished')
+            t2_user = dict(step_index=4, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\n继续\n</USER_REQUEST>')
+            file.write_text(''.join(json.dumps(r) + '\n' for r in (t1_user, t1_cmd, flushed_sys, t2_user)))
+
+            summary_db = sqlite3.connect(root/'conversation_summaries.db')
+            summary_db.execute('CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time)')
+            summary_db.execute('INSERT INTO conversation_summaries VALUES(?,?,?,?,?)', (conv_id, 'CASCADE_RUN_STATUS_RUNNING', 1, 5, 'r1'))
+            summary_db.commit()
+
+            (root/'conversations').mkdir()
+            native_db = sqlite3.connect(root/'conversations'/(conv_id + '.db'))
+            native_db.execute('CREATE TABLE steps(idx,step_type,status,step_payload)')
+            native_db.execute('INSERT INTO steps VALUES(?,?,?,?)', (2, 17, 3, b'request failed: EOF'))
+            native_db.commit()
+
+            ctx = {'TMUX_PANE': '%1', 'CTRLX_INGRESS_ACK': '1', 'CTRLX_WORKFLOW_VERSION': '1'}
+            err_payload = dict(
+                hookEventName='Stop',
+                conversationId=conv_id,
+                nativeTurnID='step-0',
+                transcriptPath=str(file),
+                artifactDirectoryPath=str(artifact),
+                fullyIdle=False,
+                terminationReason='ERROR',
+                error='request failed: EOF',
+                answer='',
+                input='Task 1',
+                sourceSequence=201,
+                nativeTranscriptTail=self.bridge.record_boundary(t1_cmd),
+            )
+
+            # Superseded ERROR across flushed SYSTEM_MESSAGE + USER_EXPLICIT settles immediately as workflow-only .failed.
+            self.sidecar.handle_translate_event(1, dict(context=ctx, payload=err_payload))
+            superseded = self.results[-1]
+            self.assertIsNotNone(superseded)
+            self.assertNotIn('state', superseded)
+            self.assertEqual(superseded['workflow']['kind'], 'failed')
+            self.assertEqual(superseded['workflow']['text'], 'request failed: EOF')
+
+            # Wrong error payload across SYSTEM_MESSAGE still fails closed.
+            self.sidecar.handle_translate_event(2, dict(context=ctx, payload=dict(err_payload, error='Different failure', sourceSequence=202)))
+            self.assertIsNone(self.results[-1])
+
+            # PostInvocation backfills submitted when PreInvocation(0) was skipped.
+            post_t2 = dict(
+                hookEventName='PostInvocation',
+                conversationId=conv_id,
+                nativeTurnID='step-4',
+                transcriptPath=str(file),
+                artifactDirectoryPath=str(artifact),
+                input='继续',
+                nativeSubmittedAt='2026-12-28T10:00:00Z',
+                sourceSequence=203,
+            )
+            self.sidecar.handle_translate_event(3, dict(context=ctx, payload=post_t2))
+            backfilled = self.results[-1]
+            self.assertIsNotNone(backfilled)
+            self.assertEqual(backfilled['state'], {'working': {}})
+            self.assertEqual(backfilled['workflow']['kind'], 'submitted')
+            self.assertEqual(backfilled['workflow']['nativeTurnID'], 'step-4')
+            self.assertEqual(backfilled['workflow']['text'], '继续')
+
+            # Duplicate PostInvocation for the same turn is deduplicated.
+            self.sidecar.handle_translate_event(4, dict(context=ctx, payload=dict(post_t2, sourceSequence=204)))
+            self.assertIsNone(self.results[-1])
+
+            # PostInvocation after PreInvocation for a new turn is also deduplicated.
+            pre_t3 = dict(
+                hookEventName='PreInvocation',
+                conversationId=conv_id,
+                nativeTurnID='step-6',
+                transcriptPath=str(file),
+                artifactDirectoryPath=str(artifact),
+                input='Task 3',
+                nativeSubmittedAt='2026-12-28T10:01:00Z',
+                sourceSequence=205,
+            )
+            self.sidecar.handle_translate_event(5, dict(context=ctx, payload=pre_t3))
+            self.assertEqual(self.results[-1]['workflow']['kind'], 'submitted')
+            self.sidecar.handle_translate_event(6, dict(context=ctx, payload=dict(pre_t3, hookEventName='PostInvocation', sourceSequence=206)))
+            self.assertIsNone(self.results[-1])
+
+            # PostInvocation without workflow bridge returns None.
+            self.sidecar.handle_translate_event(7, dict(context={'TMUX_PANE': '%1'}, payload=dict(post_t2, nativeTurnID='step-8', input='No bridge', sourceSequence=207)))
+            self.assertIsNone(self.results[-1])
+
+            # PostInvocation arriving late after a settled non-superseded Stop does not revert doneWorking to working.
+            t4_user = dict(step_index=5, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nTask 4\n</USER_REQUEST>')
+            t4_reply = dict(step_index=6, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='Done 4', tool_calls=[])
+            file.write_text(''.join(json.dumps(r) + '\n' for r in (t1_user, t1_cmd, flushed_sys, t2_user, t4_user, t4_reply)))
+            summary_db.execute('UPDATE conversation_summaries SET status=?, not_fully_idle=0, step_count=7 WHERE conversation_id=?', ('CASCADE_RUN_STATUS_IDLE', conv_id))
+            summary_db.commit()
+            stop_t4 = dict(
+                hookEventName='Stop',
+                conversationId=conv_id,
+                nativeTurnID='step-5',
+                transcriptPath=str(file),
+                artifactDirectoryPath=str(artifact),
+                fullyIdle=True,
+                terminationReason='NO_TOOL_CALL',
+                answer='Done 4',
+                input='Task 4',
+                nativeSubmittedAt='2026-12-28T10:02:00Z',
+                sourceSequence=208,
+                nativeTranscriptTail=self.bridge.record_boundary(t4_reply),
+            )
+            self.sidecar.handle_translate_event(8, dict(context=ctx, payload=stop_t4))
+            self.assertEqual(self.results[-1]['workflow']['kind'], 'stopCandidate')
+            late_post_t4 = dict(
+                hookEventName='PostInvocation',
+                conversationId=conv_id,
+                nativeTurnID='step-5',
+                transcriptPath=str(file),
+                artifactDirectoryPath=str(artifact),
+                input='Task 4',
+                nativeSubmittedAt='2026-12-28T10:02:00Z',
+                sourceSequence=209,
+            )
+            self.sidecar.handle_translate_event(9, dict(context=ctx, payload=late_post_t4))
+            self.assertIsNone(self.results[-1])
+
+            native_db.close()
+            summary_db.close()
+
     def test_bundle_matches_canonical_plugin(self):
         bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'
         for name in ('plugin.json','bin/sidecar','scripts/hook.py','README.md'):

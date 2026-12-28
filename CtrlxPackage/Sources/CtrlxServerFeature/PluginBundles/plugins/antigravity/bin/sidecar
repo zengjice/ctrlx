@@ -21,6 +21,9 @@ ENV = {}
 SUBMITTED = {}
 PROJECTS = {}
 QUESTIONS = {}
+STUCK_ERROR_STABLE = {}
+STUCK_ERROR_SETTLE_SECONDS = 2.0
+_monotonic = time.monotonic
 STOPPING = False
 ACTIVE_PROC = None
 sys.path.insert(0, str(ROOT/'scripts'))
@@ -187,6 +190,65 @@ def _verify_omitted_native_error_steps(connection, artifact, conversation_id, lo
             pass
 
 
+def _reset_stuck_error_stability(conversation_id, sequence=None):
+    if not isinstance(conversation_id, str) or not conversation_id:
+        return
+    if sequence is not None:
+        STUCK_ERROR_STABLE.pop((conversation_id, sequence), None)
+        return
+    for key in [item for item in STUCK_ERROR_STABLE if item[0] == conversation_id]:
+        STUCK_ERROR_STABLE.pop(key, None)
+
+
+def _has_active_work_for_stuck_error(connection, artifact, conversation_id):
+    """Fail-closed check that no background task, waiting step, or child subagent is active."""
+    try:
+        columns = {
+            row[1] for row in connection.execute('PRAGMA table_info(conversation_summaries)').fetchall()
+        }
+        if 'has_waiting_steps' in columns:
+            waiting = connection.execute(
+                'SELECT has_waiting_steps FROM conversation_summaries WHERE conversation_id=?',
+                (conversation_id,)
+            ).fetchone()
+            if not waiting:
+                return True
+            flag = waiting[0]
+            if flag:
+                if isinstance(flag, str):
+                    if flag.strip().lower() not in ('', '0', 'false', 'no'):
+                        return True
+                else:
+                    return True
+        child_columns = [col for col in ('parent_conversation_id', 'spawner_conversation_id') if col in columns]
+        if child_columns:
+            where_child = ' OR '.join('LOWER(' + col + ')=LOWER(?)' for col in child_columns)
+            child_query = (
+                'SELECT 1 FROM conversation_summaries WHERE (' + where_child + ') '
+                "AND (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle != 0) LIMIT 1"
+            )
+            if connection.execute(child_query, tuple(conversation_id for _ in child_columns)).fetchone():
+                return True
+    except sqlite3.Error as exc:
+        if _is_transient_sqlite_error(exc):
+            raise _TransientSQLiteError(str(exc))
+        return True
+    if not _attach_native_steps_db(connection, artifact, conversation_id):
+        return True
+    try:
+        active = connection.execute('SELECT 1 FROM native.steps WHERE status IN (1, 2) LIMIT 1').fetchone()
+        return bool(active)
+    except sqlite3.Error as exc:
+        if _is_transient_sqlite_error(exc):
+            raise _TransientSQLiteError(str(exc))
+        return True
+    finally:
+        try:
+            connection.execute('DETACH DATABASE native')
+        except sqlite3.Error:
+            pass
+
+
 def _verify_settled_turn_span(path, expected, payload, saved, summary, connection, artifact, mode):
     """Verify a contiguous, uncorrupted turn span from expected['step'] back to nativeTurnID.
 
@@ -240,18 +302,22 @@ def _verify_settled_turn_span(path, expected, payload, saved, summary, connectio
         next_record = None
         next_line = None
         next_end = None
+        closing_first_step = None
+        closing_lines = []
         saw_response = False
         answer = ''
 
         def process(line, line_start, line_end):
             nonlocal found_tail, prev_expected_step, closing_step, tail_span, tail_bytes
-            nonlocal next_record, next_line, next_end, saw_response, answer
+            nonlocal next_record, next_line, next_end, closing_first_step, closing_lines, saw_response, answer
             if not line or len(line) > 2 * 1024 * 1024:
                 if found_tail or mode == 'idle':
                     return False
                 next_record = None
                 next_line = None
                 next_end = None
+                closing_first_step = None
+                closing_lines = []
                 return None
             try:
                 record = json.loads(line)
@@ -263,6 +329,8 @@ def _verify_settled_turn_span(path, expected, payload, saved, summary, connectio
                 next_record = None
                 next_line = None
                 next_end = None
+                closing_first_step = None
+                closing_lines = []
                 return None
             if not found_tail:
                 step = record.get('step_index')
@@ -281,15 +349,17 @@ def _verify_settled_turn_span(path, expected, payload, saved, summary, connectio
                             return False
                         next_step = next_record.get('step_index')
                         if is_error:
-                            if type(next_step) is not int or next_step < expected_step + 1:
+                            first_closing = closing_first_step if closing_first_step is not None else next_step
+                            if (type(next_step) is not int or type(first_closing) is not int
+                                    or first_closing < expected_step + 1 or next_step < first_closing):
                                 return False
                             if saved[2] < next_step + 1:
                                 return False
-                            if next_step > expected_step + 2 and not _verify_omitted_native_error_steps(
-                                connection, artifact, payload['conversationId'], expected_step + 1, next_step - 2
+                            if first_closing > expected_step + 2 and not _verify_omitted_native_error_steps(
+                                connection, artifact, payload['conversationId'], expected_step + 1, first_closing - 2
                             ):
                                 return False
-                            if not _verify_native_error_step(connection, artifact, payload['conversationId'], next_step - 1, error):
+                            if not _verify_native_error_step(connection, artifact, payload['conversationId'], first_closing - 1, error):
                                 return False
                         else:
                             if type(next_step) is not int or next_step != expected_step + 1 or saved[2] < next_step + 1:
@@ -298,13 +368,35 @@ def _verify_settled_turn_span(path, expected, payload, saved, summary, connectio
                         prev_expected_step = expected_step
                         closing_step = next_step
                         tail_span = (line_start, next_end)
-                        tail_bytes = line + b'\n' + next_line + b'\n'
+                        if closing_lines:
+                            tail_bytes = line + b'\n' + b''.join(item + b'\n' for item in reversed(closing_lines))
+                        else:
+                            tail_bytes = line + b'\n' + next_line + b'\n'
                     else:
                         if type(step) is int and step < expected_step:
                             return False
+                        if (is_error
+                                and isinstance(next_record, dict)
+                                and next_record.get('type') == 'USER_INPUT'
+                                and next_record.get('source') == 'USER_EXPLICIT'
+                                and record.get('type') == 'SYSTEM_MESSAGE'
+                                and type(step) is int
+                                and closing_first_step is not None
+                                and step == closing_first_step - 1):
+                            closing_first_step = step
+                            closing_lines.append(line)
+                            return None
                         next_record = record
                         next_line = line
                         next_end = line_end
+                        if (record.get('type') == 'USER_INPUT'
+                                and record.get('source') == 'USER_EXPLICIT'
+                                and type(step) is int):
+                            closing_first_step = step
+                            closing_lines = [line]
+                        else:
+                            closing_first_step = None
+                            closing_lines = []
                         return None
             step = record.get('step_index')
             if type(step) is not int or step < 0:
@@ -396,6 +488,8 @@ def _verify_settled_turn_span(path, expected, payload, saved, summary, connectio
                     next_record = None
                     next_line = None
                     next_end = None
+                    closing_first_step = None
+                    closing_lines = []
                     continue
                 outcome = process(part, line_start, line_end)
                 if outcome is not None:
@@ -408,6 +502,8 @@ def _verify_settled_turn_span(path, expected, payload, saved, summary, connectio
                 next_record = None
                 next_line = None
                 next_end = None
+                closing_first_step = None
+                closing_lines = []
         if tail and not skipping:
             outcome = process(tail, 0, len(tail) + 1)
             if outcome is not None:
@@ -447,11 +543,13 @@ def settled_stop(payload):
     immediately closed by a distinct subsequent USER_EXPLICIT turn. This rejects
     both a previous hook-continued answer and a cached idle summary.
     """
+    conversation_id = payload.get('conversationId')
+    sequence = payload.get('sourceSequence')
     try:
         artifact = Path(payload['artifactDirectoryPath']).resolve()
         path = Path(payload['transcriptPath'])
         expected = payload['nativeTranscriptTail']
-        if (artifact.name != payload['conversationId'] or not path.is_absolute()
+        if (artifact.name != conversation_id or not path.is_absolute()
                 or not path.resolve().is_relative_to(artifact) or type(expected.get('step')) is not int):
             return False
         database = artifact.parent.parent/'conversation_summaries.db'
@@ -461,43 +559,85 @@ def settled_stop(payload):
             # rw never creates a missing database; query_only prohibits SQL writes.
             connection.execute('PRAGMA query_only=ON')
             def summary():
-                return connection.execute('SELECT status,not_fully_idle,step_count,last_modified_time FROM conversation_summaries WHERE conversation_id=?', (payload['conversationId'],)).fetchone()
+                return connection.execute('SELECT status,not_fully_idle,step_count,last_modified_time FROM conversation_summaries WHERE conversation_id=?', (conversation_id,)).fetchone()
             saved = summary()
             if not saved:
+                _reset_stuck_error_stability(conversation_id, sequence)
                 return False
             is_idle = saved[0] == 'CASCADE_RUN_STATUS_IDLE' and not saved[1]
+            is_stuck_error = (
+                payload.get('terminationReason') == 'ERROR'
+                and saved[0] == 'CASCADE_RUN_STATUS_IDLE'
+                and bool(saved[1])
+            )
+            if not is_stuck_error:
+                _reset_stuck_error_stability(conversation_id, sequence)
             idle_matches = False
-            if is_idle:
+            if is_idle or is_stuck_error:
                 if payload.get('terminationReason') == 'ERROR':
                     # The idle summary can still describe the input before the
                     # terminal error is committed. agy may omit that step from JSONL.
                     error = payload.get('error')
+                    error_verified = False
                     if isinstance(error, str) and bool(error) and saved[2] >= expected['step'] + 1:
                         prior_ok = (saved[2] <= expected['step'] + 2
                                     or _verify_omitted_native_error_steps(
-                                        connection, artifact, payload['conversationId'], expected['step'] + 1, saved[2] - 2
+                                        connection, artifact, conversation_id, expected['step'] + 1, saved[2] - 2
                                     ))
-                        idle_matches = prior_ok and _verify_native_error_step(
-                            connection, artifact, payload['conversationId'], saved[2] - 1, error
+                        error_verified = prior_ok and _verify_native_error_step(
+                            connection, artifact, conversation_id, saved[2] - 1, error
                         )
+                    if is_idle:
+                        idle_matches = error_verified
+                    elif error_verified and not _has_active_work_for_stuck_error(connection, artifact, conversation_id):
+                        if type(sequence) is int and sequence > 0:
+                            key = (conversation_id, sequence)
+                            stamp = (saved[0], bool(saved[1]), saved[2], saved[3])
+                            now = _monotonic()
+                            previous = STUCK_ERROR_STABLE.get(key)
+                            if previous is None or previous[0] != stamp:
+                                if len(STUCK_ERROR_STABLE) >= 64 and key not in STUCK_ERROR_STABLE:
+                                    oldest = min(STUCK_ERROR_STABLE.items(), key=lambda item: item[1][1])[0]
+                                    STUCK_ERROR_STABLE.pop(oldest, None)
+                                STUCK_ERROR_STABLE[key] = (stamp, now)
+                            elif now - previous[1] >= STUCK_ERROR_SETTLE_SECONDS:
+                                idle_matches = True
+                        else:
+                            _reset_stuck_error_stability(conversation_id, sequence)
+                    else:
+                        _reset_stuck_error_stability(conversation_id, sequence)
                 elif saved[2] == expected['step'] + 1:
                     idle_matches = True
                 elif saved[2] > expected['step'] + 1:
                     if (_verify_idle_state_only(path, expected, payload, saved, summary)
                             and _verify_omitted_native_error_steps(
-                                connection, artifact, payload['conversationId'], expected['step'] + 1, saved[2] - 1
+                                connection, artifact, conversation_id, expected['step'] + 1, saved[2] - 1
                             )
                             and saved == summary()):
                         return 'idle_only'
             if idle_matches:
                 if _verify_settled_turn_span(path, expected, payload, saved, summary, connection, artifact, mode='idle') is True:
+                    if is_stuck_error:
+                        if _has_active_work_for_stuck_error(connection, artifact, conversation_id) or summary() != saved:
+                            _reset_stuck_error_stability(conversation_id, sequence)
+                            return False
+                        _reset_stuck_error_stability(conversation_id, sequence)
                     return True
                 if _verify_idle_state_only(path, expected, payload, saved, summary):
+                    if is_stuck_error:
+                        if _has_active_work_for_stuck_error(connection, artifact, conversation_id) or summary() != saved:
+                            _reset_stuck_error_stability(conversation_id, sequence)
+                            return False
+                        _reset_stuck_error_stability(conversation_id, sequence)
                     return 'idle_only'
-            return _verify_settled_turn_span(path, expected, payload, saved, summary, connection, artifact, mode='superseded')
+            superseded = _verify_settled_turn_span(path, expected, payload, saved, summary, connection, artifact, mode='superseded')
+            if superseded:
+                _reset_stuck_error_stability(conversation_id, sequence)
+            return superseded
         finally:
             connection.close()
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, _TransientSQLiteError):
+        _reset_stuck_error_stability(conversation_id, sequence)
         return False  # Missing, busy or changed native evidence stays unverified.
 
 
@@ -662,13 +802,25 @@ def handle_translate_event(req_id, params):
             if pending:
                 result['resolvedQuestionIDs'] = sorted(pending)
     if event == 'SessionStart':
+        _reset_stuck_error_stability(conversation)
         result.update(conversationStarted=True, state={'idle':{}})
     elif event == 'PreInvocation':
+        _reset_stuck_error_stability(conversation)
         result['state'] = {'working':{}}
         identity = (conversation, turn, path, payload.get('input'), payload.get('nativeSubmittedAt'))
         if bridge and SUBMITTED.get(pane) != identity:
             result['workflow'] = dict(kind='submitted', nativeTurnID=turn, transcriptPath=path, text=payload['input'], hasPendingWork=False)
             SUBMITTED[pane] = identity
+    elif event == 'PostInvocation':
+        _reset_stuck_error_stability(conversation)
+        identity = (conversation, turn, path, payload.get('input'), payload.get('nativeSubmittedAt'))
+        if bridge and isinstance(payload.get('input'), str) and SUBMITTED.get(pane) != identity:
+            result['state'] = {'working':{}}
+            result['workflow'] = dict(kind='submitted', nativeTurnID=turn, transcriptPath=path, text=payload['input'], hasPendingWork=False)
+            SUBMITTED[pane] = identity
+        else:
+            respond(req_id, None)
+            return
     elif event == 'Stop':
         pending = not failed and payload.get('fullyIdle') is not True
         answer = payload.get('answer') or ''
@@ -680,6 +832,8 @@ def handle_translate_event(req_id, params):
             if not pending:
                 result['notification'] = dict(title='Antigravity CLI', body=display_text[:360] or 'Finished working', kind='interrupted' if interrupted else 'failed' if failed else 'replyEnded')
         if not idle_only_stop:
+            if not superseded_stop and not historical_only and bridge and isinstance(payload.get('input'), str):
+                SUBMITTED[pane] = (conversation, turn, path, payload.get('input'), payload.get('nativeSubmittedAt'))
             if bridge and (failed or answer or pending):
                 result['workflow'] = dict(kind='interrupted' if interrupted else 'failed' if failed else 'stopCandidate', nativeTurnID=turn,
                                           transcriptPath=path, text=text, hasPendingWork=pending)
