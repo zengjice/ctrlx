@@ -2,6 +2,7 @@
 #import <AppKit/AppKit.h>
 #include "AgentBrowser.h"
 #include "BrowserContextMenu.h"
+#include "BrowserFileDialog.h"
 #include <optional>
 #include "Ownership.h"
 #include "PageActions.h"
@@ -181,6 +182,9 @@ class Bridge final : public CefDevToolsMessageObserver {
     auto pending = std::move(it->second);
     pending_.erase(it);
     AgentBrowserEndRemoteContextMenuInput(pending.contextMenuInputToken, true);
+    if (pending.drainsRenderer && !HumanControlled(browser)) {
+      AgentBrowserNoteFileDialogRendererDrained(browser);
+    }
     if (!clients_.contains(pending.client)) return;
     if (!Authorized(pending.client)) return;
     // A read-only wait may span navigation. Never accept an old document's
@@ -407,7 +411,7 @@ class Bridge final : public CefDevToolsMessageObserver {
     Clock::time_point waitUntil;
     std::string waitScript;
   };
-  struct Pending { int client; uint64_t generation; std::function<void(NSDictionary*)> done; uint64_t contextMenuInputToken = 0; };
+  struct Pending { int client; uint64_t generation; std::function<void(NSDictionary*)> done; uint64_t contextMenuInputToken = 0; bool drainsRenderer = false; };
   int listener_ = -1, nextClient_ = 0, nextMessage_ = 0;
   std::string path_, directory_;
   std::map<std::string, Tab> tabs_;
@@ -517,7 +521,8 @@ class Bridge final : public CefDevToolsMessageObserver {
         BrowserContextMenuPolicy::IsContextMenuInputMethod(method)
             ? AgentBrowserBeginRemoteContextMenuInput(browser)
             : 0;
-    pending_.emplace(std::pair{browser->GetIdentifier(), message}, Pending{id, it->second.generation, std::move(done), contextMenuToken});
+    const bool drainsRenderer = BrowserFileDialogPolicy::IsRendererDrainMethod(method);
+    pending_.emplace(std::pair{browser->GetIdentifier(), message}, Pending{id, it->second.generation, std::move(done), contextMenuToken, drainsRenderer});
     if (!browser->GetHost()->ExecuteDevToolsMethod(message, method, parsed->GetDictionary())) {
       if (pending_.erase({browser->GetIdentifier(), message}) > 0) {
         AgentBrowserCancelRemoteContextMenuInput(contextMenuToken);

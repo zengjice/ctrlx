@@ -2,7 +2,7 @@
 // Same-UID software remains trusted. Credentials never enter page JavaScript.
  private:
   struct EngineGrant { std::string run, tab; uint64_t authorization; };
-  struct EnginePending { int connection; NSNumber* wireID; std::string token; uint64_t generation; Clock::time_point deadline; bool navigation; NSString* session; NSString* method; int tree = 0; int mobile = -1; uint64_t contextMenuInputToken = 0; };
+  struct EnginePending { int connection; NSNumber* wireID; std::string token; uint64_t generation; Clock::time_point deadline; bool navigation; NSString* session; NSString* method; int tree = 0; int mobile = -1; uint64_t contextMenuInputToken = 0; bool drainsRenderer = false; };
   struct EngineFrameTree { EnginePending pending; NSMutableDictionary* root; NSMutableArray* children; size_t remaining; };
   std::map<std::pair<int, int>, EngineFrameTree> engineTrees_;
   CefRefPtr<CefServer> engineServer_;
@@ -305,7 +305,8 @@
         BrowserContextMenuPolicy::IsContextMenuInputMethod(method.UTF8String)
             ? AgentBrowserBeginRemoteContextMenuInput(tab.browser)
             : 0;
-    enginePending_[{tab.browser->GetIdentifier(), message}] = {connection, wireID, token, tab.generation, Clock::now() + std::chrono::seconds(10), navigation, session, method, 0, -1, contextMenuToken};
+    const bool drainsRenderer = BrowserFileDialogPolicy::IsRendererDrainMethod(method.UTF8String);
+    enginePending_[{tab.browser->GetIdentifier(), message}] = {connection, wireID, token, tab.generation, Clock::now() + std::chrono::seconds(10), navigation, session, method, 0, -1, contextMenuToken, drainsRenderer};
     if (!session.length && [method isEqual:@"Emulation.setDeviceMetricsOverride"])
       enginePending_.at({browserID, message}).mobile = [params[@"mobile"] isKindOfClass:NSNumber.class] && [params[@"mobile"] boolValue] ? 1 : 0;
     if (!session.length && [method isEqual:@"Emulation.clearDeviceMetricsOverride"])
@@ -329,6 +330,9 @@
     if (found == enginePending_.end()) return false;
     const auto pending = found->second; enginePending_.erase(found);
     AgentBrowserEndRemoteContextMenuInput(pending.contextMenuInputToken, true);
+    if (pending.drainsRenderer && !HumanControlled(browser)) {
+      AgentBrowserNoteFileDialogRendererDrained(browser);
+    }
     const auto connection = engineConnections_.find(pending.connection);
     if (connection == engineConnections_.end() || connection->second != pending.token) {
       id value = success && size <= kMaxResponse ? Parse(data, size) : nil;

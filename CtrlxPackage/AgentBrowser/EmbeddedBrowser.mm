@@ -4,6 +4,7 @@
 #include "AgentBrowser.h"
 #include "Ownership.h"
 #include "BrowserContextMenu.h"
+#include "BrowserFileDialog.h"
 #include "ExternalApplication.h"
 #include "BrowserAudio.h"
 #include <atomic>
@@ -15,6 +16,7 @@
 #include "include/cef_command_line.h"
 #include "include/cef_context_menu_handler.h"
 #include "include/cef_cookie.h"
+#include "include/cef_dialog_handler.h"
 #include "include/cef_parser.h"
 #include "include/cef_task.h"
 #include "include/wrapper/cef_helpers.h"
@@ -56,7 +58,19 @@ static CefRefPtr<CefBrowser> browserSettings;
 static std::map<int, int> extensionWindows;
 static void ReleaseExtensionControlFor(NSString *identifier);
 static BrowserContextMenuPolicy contextMenuPolicy;
+static BrowserFileDialogPolicy fileDialogPolicy;
 static bool ShouldSuppressNativeContextMenu(CefRefPtr<CefBrowser> browser, bool recordDiagnostic = false);
+static void NoteRemoteViewerFileDialogInputForWindow(NSWindow *root);
+static void CancelFileDialogsForWindow(NSWindow *root);
+static bool RunEmbeddedFileDialog(CefRefPtr<CefBrowser> browser,
+                                  CefDialogHandler::FileDialogMode mode,
+                                  const CefString& title,
+                                  const CefString& defaultFilePath,
+                                  const std::vector<CefString>& acceptFilters,
+                                  const std::vector<CefString>& acceptExtensions,
+                                  CefRefPtr<CefFileDialogCallback> callback);
+static void CancelActiveFileDialog(int browserID);
+static void CancelAllActiveFileDialogs();
 static std::map<int, std::shared_ptr<ExternalApplicationActivation>> externalActivations;
 static std::map<int, std::shared_ptr<ExternalApplicationActivation>> downloadActivations;
 #include "HumanDownloads.inc"
@@ -103,6 +117,41 @@ void AgentBrowserCancelRemoteContextMenuInput(uint64_t token) {
 void AgentBrowserNoteUnacknowledgedRemoteContextMenuInput(CefRefPtr<CefBrowser> browser) {
   CEF_REQUIRE_UI_THREAD();
   if (browser) contextMenuPolicy.NoteUnacknowledgedRemoteInput(browser->GetIdentifier());
+}
+
+uint64_t AgentBrowserBeginRemoteViewerFileDialogInput(CefRefPtr<CefBrowser> browser) {
+  CEF_REQUIRE_UI_THREAD();
+  return browser ? fileDialogPolicy.BeginRemoteViewerInput(browser->GetIdentifier()) : 0;
+}
+
+void AgentBrowserEndRemoteViewerFileDialogInput(uint64_t token, bool acknowledged) {
+  CEF_REQUIRE_UI_THREAD();
+  fileDialogPolicy.EndRemoteViewerInput(token, acknowledged);
+}
+
+void AgentBrowserCancelRemoteViewerFileDialogInput(uint64_t token) {
+  CEF_REQUIRE_UI_THREAD();
+  fileDialogPolicy.CancelRemoteViewerInput(token);
+}
+
+void AgentBrowserNoteUnacknowledgedRemoteViewerFileDialogInput(CefRefPtr<CefBrowser> browser) {
+  CEF_REQUIRE_UI_THREAD();
+  if (browser) fileDialogPolicy.NoteUnacknowledgedRemoteViewerInput(browser->GetIdentifier());
+}
+
+void AgentBrowserNotePostAckRemoteViewerFileDialogInput(CefRefPtr<CefBrowser> browser) {
+  CEF_REQUIRE_UI_THREAD();
+  if (browser) fileDialogPolicy.NotePostAckRemoteViewerInput(browser->GetIdentifier());
+}
+
+void AgentBrowserNoteFileDialogRendererDrained(CefRefPtr<CefBrowser> browser) {
+  CEF_REQUIRE_UI_THREAD();
+  if (browser) fileDialogPolicy.NoteRendererDrained(browser->GetIdentifier());
+}
+
+void AgentBrowserCancelFileDialog(CefRefPtr<CefBrowser> browser) {
+  CEF_REQUIRE_UI_THREAD();
+  if (browser) CancelActiveFileDialog(browser->GetIdentifier());
 }
 
 void AgentBrowserHumanInput(CefRefPtr<CefBrowser> browser, const std::string& control) {
@@ -173,10 +222,20 @@ static void RevealWindow(CefRefPtr<CefBrowser> browser) {
 
 // Chrome's own extension/settings windows have profile scope, not Agent page
 // authority. Track even native-UI-created tools through the shutdown barrier.
-class ExtensionToolClient final : public CefClient, public CefLifeSpanHandler, public CefContextMenuHandler {
+class ExtensionToolClient final : public CefClient, public CefLifeSpanHandler,
+    public CefContextMenuHandler, public CefDialogHandler {
  public:
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
+  CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
+  bool OnFileDialog(CefRefPtr<CefBrowser> browser, FileDialogMode mode,
+      const CefString& title, const CefString& defaultFilePath,
+      const std::vector<CefString>& acceptFilters,
+      const std::vector<CefString>& acceptExtensions,
+      const std::vector<CefString>&,
+      CefRefPtr<CefFileDialogCallback> callback) override {
+    return RunEmbeddedFileDialog(browser, mode, title, defaultFilePath, acceptFilters, acceptExtensions, callback);
+  }
   void OnBeforeContextMenu(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
       CefRefPtr<CefContextMenuParams>, CefRefPtr<CefMenuModel> model) override {
     if (ShouldSuppressNativeContextMenu(browser, true)) model->Clear();
@@ -197,7 +256,9 @@ class ExtensionToolClient final : public CefClient, public CefLifeSpanHandler, p
   }
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
+    CancelActiveFileDialog(browser->GetIdentifier());
     contextMenuPolicy.Forget(browser->GetIdentifier());
+    fileDialogPolicy.Forget(browser->GetIdentifier());
     extensionTools.erase(browser->GetIdentifier());
     if (browserSettings == browser) browserSettings = nullptr;
   }
@@ -266,7 +327,7 @@ static bool WebURL(const std::string& raw) {
 
 class EmbeddedClient final : public CefClient, public CefLifeSpanHandler,
     public CefDisplayHandler, public CefLoadHandler, public CefRequestHandler, public CefDownloadHandler, public CefJSDialogHandler,
-    public CefPermissionHandler, public CefContextMenuHandler {
+    public CefPermissionHandler, public CefContextMenuHandler, public CefDialogHandler {
  #include "NetworkPermission.inc"
  public:
   EmbeddedClient(std::string owner, std::string conversation, NSView *container, NSDictionary *route, NSString *parent, bool extensionWindow = false)
@@ -278,8 +339,17 @@ class EmbeddedClient final : public CefClient, public CefLifeSpanHandler,
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
   CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
+  CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
   CefRefPtr<CefAudioHandler> GetAudioHandler() override { return extensionWindow_ ? nullptr : audio_; }
   CefRefPtr<BrowserAudio> Audio() { return audio_; }
+  bool OnFileDialog(CefRefPtr<CefBrowser> browser, FileDialogMode mode,
+      const CefString& title, const CefString& defaultFilePath,
+      const std::vector<CefString>& acceptFilters,
+      const std::vector<CefString>& acceptExtensions,
+      const std::vector<CefString>&,
+      CefRefPtr<CefFileDialogCallback> callback) override {
+    return RunEmbeddedFileDialog(browser, mode, title, defaultFilePath, acceptFilters, acceptExtensions, callback);
+  }
   void OnBeforeContextMenu(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
       CefRefPtr<CefContextMenuParams>, CefRefPtr<CefMenuModel> model) override {
     if (ShouldSuppressNativeContextMenu(browser, true)) model->Clear();
@@ -340,7 +410,9 @@ class EmbeddedClient final : public CefClient, public CefLifeSpanHandler,
   }
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
+    CancelActiveFileDialog(browser->GetIdentifier());
     contextMenuPolicy.Forget(browser->GetIdentifier());
+    fileDialogPolicy.Forget(browser->GetIdentifier());
     CloseHumanDownloads(browser->GetIdentifier(), identifier_);
     audio_->Close();
     FinishNetworkPermission(CEF_PERMISSION_RESULT_IGNORE);
@@ -550,6 +622,511 @@ static bool ShouldSuppressNativeContextMenu(CefRefPtr<CefBrowser> browser, bool 
   return suppressed;
 }
 
+@interface CXBrowserFileDialogDelegate : NSObject <NSOpenSavePanelDelegate> {
+ @public
+  BrowserFileDialogFilter filter;
+  __weak NSOpenPanel *panel;
+  __strong NSPopUpButton *formatPopup;
+}
+- (instancetype)initWithFilter:(BrowserFileDialogFilter)filter panel:(NSOpenPanel *)panel;
+- (NSView *)buildFormatAccessoryView;
+- (void)selectAllowAllFiles:(BOOL)allowAll;
+- (void)formatChanged:(NSPopUpButton *)sender;
+@end
+
+@implementation CXBrowserFileDialogDelegate
+- (instancetype)initWithFilter:(BrowserFileDialogFilter)filterValue panel:(NSOpenPanel *)openPanel {
+  self = [super init];
+  if (self) {
+    filter = std::move(filterValue);
+    panel = openPanel;
+    if (openPanel.directoryURL && openPanel.directoryURL.isFileURL) {
+      filter.SetCurrentDirectoryPath(openPanel.directoryURL.fileSystemRepresentation);
+    }
+  }
+  return self;
+}
+- (NSView *)buildFormatAccessoryView {
+  if (filter.openFolder || !filter.hasRestrictiveFilter) return nil;
+  NSTextField *label = [NSTextField labelWithString:@"Format:"];
+  label.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+  NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 170, 24) pullsDown:NO];
+  [popup addItemWithTitle:@"Supported Files"];
+  popup.lastItem.tag = 0;
+  [popup addItemWithTitle:@"All Files"];
+  popup.lastItem.tag = 1;
+  popup.target = self;
+  popup.action = @selector(formatChanged:);
+  [popup selectItemWithTag:filter.allowAllFiles ? 1 : 0];
+  formatPopup = popup;
+  NSStackView *stack = [NSStackView stackViewWithViews:@[label, popup]];
+  stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+  stack.alignment = NSLayoutAttributeCenterY;
+  stack.spacing = 8;
+  stack.edgeInsets = NSEdgeInsetsMake(8, 12, 8, 12);
+  stack.frame = NSMakeRect(0, 0, 250, 36);
+  return stack;
+}
+- (void)selectAllowAllFiles:(BOOL)allowAll {
+  filter.allowAllFiles = allowAll ? true : false;
+  filter.ResetDirectoryCache();
+  if (formatPopup) [formatPopup selectItemWithTag:allowAll ? 1 : 0];
+  NSOpenPanel *current = panel;
+  if (!current) return;
+  [current validateVisibleColumns];
+}
+- (void)formatChanged:(NSPopUpButton *)sender {
+  [self selectAllowAllFiles:(sender.selectedTag == 1)];
+}
+- (void)panel:(id)sender didChangeToDirectoryURL:(NSURL *)url {
+  (void)sender;
+  filter.SetCurrentDirectoryPath((url && url.isFileURL) ? url.fileSystemRepresentation : nullptr);
+}
+- (BOOL)panel:(id)sender shouldEnableURL:(NSURL *)url {
+  (void)sender;
+  return filter.ShouldEnableURL(url) ? YES : NO;
+}
+@end
+
+struct ActiveFileDialog {
+  uint64_t serial = 0;
+  CefDialogHandler::FileDialogMode mode = FILE_DIALOG_OPEN;
+  __strong NSOpenPanel *panel = nil;
+  __strong NSWindow *window = nil;
+  __strong CXBrowserFileDialogDelegate *delegate = nil;
+  CefRefPtr<CefFileDialogCallback> callback;
+};
+
+struct ActiveNativeFileDialog {
+  uint64_t serial = 0;
+  __weak NSWindow *window = nil;
+  __weak NSOpenPanel *panel = nil;
+  __strong id willBeginObserver = nil;
+  __strong id didEndObserver = nil;
+};
+
+static uint64_t nextFileDialogSerial = 0;
+static std::map<int, ActiveFileDialog> activeFileDialogs;
+// Tracks the exact native NSOpenPanel instance presented when OnFileDialog
+// delegates to Chromium, so cancelling/closing one tab never dismisses another
+// tab's file dialog on the same window.
+static std::map<int, ActiveNativeFileDialog> activeNativeFileDialogs;
+#ifdef CTRLX_UPSTREAM_BROWSER_PROBE
+static std::map<int, int> probeFileDialogOpened;
+static std::map<int, int> probeNativeFileDialogOpened;
+static std::map<int, int> probeFileDialogSuppressed;
+static std::map<int, int> probeFileDialogCancelled;
+static std::string probeFileDialogInitialDirectory;
+#endif
+
+static bool IsPanelOwnedByAnyDialog(NSOpenPanel *panel) {
+  if (!panel) return false;
+  for (const auto& [id, dialog] : activeFileDialogs) {
+    if (dialog.panel == panel) return true;
+  }
+  for (const auto& [id, dialog] : activeNativeFileDialogs) {
+    if (dialog.panel == panel) return true;
+  }
+  return false;
+}
+
+static void ClearNativeFileDialogTracking(int browserID) {
+  CEF_REQUIRE_UI_THREAD();
+  auto found = activeNativeFileDialogs.find(browserID);
+  if (found == activeNativeFileDialogs.end()) return;
+  id willBegin = found->second.willBeginObserver;
+  id didEnd = found->second.didEndObserver;
+  activeNativeFileDialogs.erase(found);
+  if (willBegin) [NSNotificationCenter.defaultCenter removeObserver:willBegin];
+  if (didEnd) [NSNotificationCenter.defaultCenter removeObserver:didEnd];
+}
+
+static void ClearAllNativeFileDialogTracking() {
+  CEF_REQUIRE_UI_THREAD();
+  std::vector<int> ids;
+  ids.reserve(activeNativeFileDialogs.size());
+  for (const auto& [id, dialog] : activeNativeFileDialogs) ids.push_back(id);
+  for (int id : ids) ClearNativeFileDialogTracking(id);
+}
+
+static void PruneStaleNativeFileDialogsForWindow(NSWindow *window) {
+  CEF_REQUIRE_UI_THREAD();
+  if (!window) return;
+  std::vector<int> stale;
+  for (const auto& [id, dialog] : activeNativeFileDialogs) {
+    if (dialog.window == nil ||
+        (dialog.window == window && (dialog.panel == nil || window.attachedSheet != dialog.panel))) {
+      stale.push_back(id);
+    }
+  }
+  for (int id : stale) ClearNativeFileDialogTracking(id);
+}
+
+static void BindNativeOpenPanelIfPending(int browserID, uint64_t serial) {
+  CEF_REQUIRE_UI_THREAD();
+  auto found = activeNativeFileDialogs.find(browserID);
+  if (found == activeNativeFileDialogs.end() || found->second.serial != serial || found->second.panel != nil) {
+    return;
+  }
+  NSWindow *window = found->second.window;
+  if (!window) {
+    ClearNativeFileDialogTracking(browserID);
+    return;
+  }
+  NSWindow *sheet = window.attachedSheet;
+  if ([sheet isKindOfClass:NSOpenPanel.class]) {
+    NSOpenPanel *panel = (NSOpenPanel *)sheet;
+    if (!IsPanelOwnedByAnyDialog(panel)) {
+      found->second.panel = panel;
+      if (found->second.willBeginObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:found->second.willBeginObserver];
+        found->second.willBeginObserver = nil;
+      }
+    }
+  }
+}
+
+static void BeginNativeFileDialogTracking(int browserID, NSWindow *window) {
+  CEF_REQUIRE_UI_THREAD();
+  ClearNativeFileDialogTracking(browserID);
+  PruneStaleNativeFileDialogsForWindow(window);
+  if (!window) return;
+  const uint64_t serial = ++nextFileDialogSerial;
+  ActiveNativeFileDialog entry;
+  entry.serial = serial;
+  entry.window = window;
+  entry.willBeginObserver = [NSNotificationCenter.defaultCenter
+      addObserverForName:NSWindowWillBeginSheetNotification
+                  object:window
+                   queue:NSOperationQueue.mainQueue
+              usingBlock:^(NSNotification *) {
+                BindNativeOpenPanelIfPending(browserID, serial);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                  BindNativeOpenPanelIfPending(browserID, serial);
+                });
+              }];
+  entry.didEndObserver = [NSNotificationCenter.defaultCenter
+      addObserverForName:NSWindowDidEndSheetNotification
+                  object:window
+                   queue:NSOperationQueue.mainQueue
+              usingBlock:^(NSNotification *) {
+                auto cleanupIfEnded = ^{
+                  auto found = activeNativeFileDialogs.find(browserID);
+                  if (found == activeNativeFileDialogs.end() || found->second.serial != serial) return;
+                  NSWindow *trackedWindow = found->second.window;
+                  NSOpenPanel *trackedPanel = found->second.panel;
+                  if (!trackedWindow || trackedPanel == nil || !trackedPanel.isVisible ||
+                      trackedWindow.attachedSheet != trackedPanel) {
+                    ClearNativeFileDialogTracking(browserID);
+                  }
+                };
+                cleanupIfEnded();
+                dispatch_async(dispatch_get_main_queue(), cleanupIfEnded);
+              }];
+  activeNativeFileDialogs[browserID] = std::move(entry);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    BindNativeOpenPanelIfPending(browserID, serial);
+  });
+}
+
+static NSOpenPanel *ActiveNativeOpenPanelFor(int browserID) {
+  CEF_REQUIRE_UI_THREAD();
+  auto found = activeNativeFileDialogs.find(browserID);
+  if (found == activeNativeFileDialogs.end()) return nil;
+  NSWindow *window = found->second.window;
+  NSOpenPanel *panel = found->second.panel;
+  if (!window) {
+    ClearNativeFileDialogTracking(browserID);
+    return nil;
+  }
+  if (!panel) {
+    BindNativeOpenPanelIfPending(browserID, found->second.serial);
+    found = activeNativeFileDialogs.find(browserID);
+    if (found == activeNativeFileDialogs.end()) return nil;
+    panel = found->second.panel;
+  }
+  if (!panel) return nil;
+  if (window.attachedSheet != panel) {
+    ClearNativeFileDialogTracking(browserID);
+    return nil;
+  }
+  return panel;
+}
+
+static bool HasActiveFileDialog(int browserID) {
+  CEF_REQUIRE_UI_THREAD();
+  return activeFileDialogs.contains(browserID) || ActiveNativeOpenPanelFor(browserID) != nil;
+}
+
+static void FinishActiveFileDialog(int browserID, uint64_t serial, bool accepted,
+                                   const std::vector<std::string>& paths, bool dismissSheet) {
+  CEF_REQUIRE_UI_THREAD();
+  auto found = activeFileDialogs.find(browserID);
+  if (found == activeFileDialogs.end() || found->second.serial != serial) return;
+  ActiveFileDialog dialog = std::move(found->second);
+  activeFileDialogs.erase(found);
+  if (dismissSheet && dialog.panel) {
+    if (dialog.window && dialog.panel.sheetParent == dialog.window) {
+      [dialog.window endSheet:dialog.panel returnCode:NSModalResponseCancel];
+    } else {
+      [dialog.panel cancel:nil];
+    }
+    [dialog.panel orderOut:nil];
+  }
+  if (!dialog.callback) return;
+  if (accepted && !paths.empty()) {
+    std::vector<CefString> cefPaths;
+    cefPaths.reserve(paths.size());
+    for (const auto& item : paths) cefPaths.emplace_back(item);
+    dialog.callback->Continue(cefPaths);
+  } else {
+#ifdef CTRLX_UPSTREAM_BROWSER_PROBE
+    ++probeFileDialogCancelled[browserID];
+#endif
+    dialog.callback->Cancel();
+  }
+}
+
+static void CancelActiveFileDialog(int browserID) {
+  CEF_REQUIRE_UI_THREAD();
+  auto found = activeFileDialogs.find(browserID);
+  if (found != activeFileDialogs.end()) {
+    FinishActiveFileDialog(browserID, found->second.serial, false, {}, true);
+  }
+  NSOpenPanel *nativePanel = ActiveNativeOpenPanelFor(browserID);
+  auto nativeFound = activeNativeFileDialogs.find(browserID);
+  NSWindow *nativeWindow = nativeFound != activeNativeFileDialogs.end() ? nativeFound->second.window : nil;
+  ClearNativeFileDialogTracking(browserID);
+  if (nativePanel && nativeWindow && nativeWindow.attachedSheet == nativePanel) {
+#ifdef CTRLX_UPSTREAM_BROWSER_PROBE
+    ++probeFileDialogCancelled[browserID];
+#endif
+    [nativeWindow endSheet:nativePanel returnCode:NSModalResponseCancel];
+  }
+}
+
+static void CancelAllActiveFileDialogs() {
+  CEF_REQUIRE_UI_THREAD();
+  std::set<int> ids;
+  for (const auto& [id, dialog] : activeFileDialogs) ids.insert(id);
+  for (const auto& [id, dialog] : activeNativeFileDialogs) ids.insert(id);
+  for (int id : ids) CancelActiveFileDialog(id);
+}
+
+static void CancelFileDialogsForWindow(NSWindow *root) {
+  CEF_REQUIRE_UI_THREAD();
+  if (!root) return;
+  auto owns = [&](NSWindow *window) {
+    for (NSWindow *candidate = window; candidate; candidate = candidate.parentWindow)
+      if (candidate == root) return true;
+    return false;
+  };
+  std::set<int> toCancel;
+  for (const auto& [id, dialog] : activeFileDialogs) {
+    if (owns(dialog.window)) toCancel.insert(id);
+  }
+  for (const auto& [id, dialog] : activeNativeFileDialogs) {
+    if (owns(dialog.window)) toCancel.insert(id);
+  }
+  for (int id : toCancel) CancelActiveFileDialog(id);
+}
+
+static void NoteRemoteViewerFileDialogInputForWindow(NSWindow *root) {
+  CEF_REQUIRE_UI_THREAD();
+  if (!root) return;
+  auto owns = [&](NSWindow *window) {
+    for (NSWindow *candidate = window; candidate; candidate = candidate.parentWindow)
+      if (candidate == root) return true;
+    return false;
+  };
+  for (const auto& [id, browser] : browsers) {
+    NSView *view = (__bridge NSView *)browser->GetHost()->GetWindowHandle();
+    if (owns(view.window)) fileDialogPolicy.NotePostAckRemoteViewerInput(id);
+  }
+  for (const auto& [id, browser] : extensionTools) {
+    NSView *view = (__bridge NSView *)browser->GetHost()->GetWindowHandle();
+    if (owns(view.window)) fileDialogPolicy.NotePostAckRemoteViewerInput(id);
+  }
+}
+
+static bool RunEmbeddedFileDialog(CefRefPtr<CefBrowser> browser,
+                                  CefDialogHandler::FileDialogMode mode,
+                                  const CefString& title,
+                                  const CefString& defaultFilePath,
+                                  const std::vector<CefString>& acceptFilters,
+                                  const std::vector<CefString>& acceptExtensions,
+                                  CefRefPtr<CefFileDialogCallback> callback) {
+  CEF_REQUIRE_UI_THREAD();
+  if (!browser || !callback) return false;
+  if (mode == FILE_DIALOG_SAVE) return false;
+
+  const int browserID = browser->GetIdentifier();
+  NSView *view = (__bridge NSView *)browser->GetHost()->GetWindowHandle();
+  NSWindow *window = view.window;
+  const bool extensionControlled = extensionSurface && extensionSurface->Active() &&
+      ExtensionControlOwnsWindow(window);
+  const bool viewVisible = view != nil && window != nil && window.isVisible &&
+      !view.isHiddenOrHasHiddenAncestor;
+  const BrowserFileDialogPolicy::State state{
+      .closing = runtime.closing ? true : false,
+      .humanControlled = AgentBrowserHumanControlled(browser),
+      .extensionControlled = extensionControlled,
+      .viewVisible = viewVisible,
+      .hasActiveDialog = HasActiveFileDialog(browserID),
+  };
+  if (fileDialogPolicy.ShouldSuppress(browserID, state)) {
+#ifdef CTRLX_UPSTREAM_BROWSER_PROBE
+    ++probeFileDialogSuppressed[browserID];
+#endif
+    RecordBrowserDiagnostic(@{
+      @"event": @"file-dialog-suppressed",
+      @"browserID": @(browserID),
+      @"closing": @(state.closing),
+      @"humanControlled": @(state.humanControlled),
+      @"extensionControlled": @(state.extensionControlled),
+      @"viewVisible": @(state.viewVisible),
+      @"hasActiveDialog": @(state.hasActiveDialog),
+    });
+    callback->Cancel();
+    return true;
+  }
+
+  std::vector<std::string> filters;
+  filters.reserve(acceptFilters.size());
+  for (const auto& item : acceptFilters) filters.push_back(item.ToString());
+  std::vector<std::string> extensions;
+  extensions.reserve(acceptExtensions.size());
+  for (const auto& item : acceptExtensions) extensions.push_back(item.ToString());
+
+  const bool openFolder = mode == FILE_DIALOG_OPEN_FOLDER;
+  const bool allowMultiple = mode == FILE_DIALOG_OPEN_MULTIPLE;
+  BrowserFileDialogFilter filter = BrowserFileDialogFilter::Parse(openFolder, filters, extensions);
+  if (!filter.ShouldUseCustomPanel()) {
+    // Delegate save, folder, unrestricted, and single-filter dialogs to
+    // Chromium's native NSOpenPanel (which already handles cross-volume
+    // symlinks natively once H.264/AAC codecs are present). Track the exact
+    // native NSOpenPanel instance so Remote Viewer takeover / tab close /
+    // shutdown cancel only this browser's own sheet.
+    BeginNativeFileDialogTracking(browserID, window);
+#ifdef CTRLX_UPSTREAM_BROWSER_PROBE
+    ++probeNativeFileDialogOpened[browserID];
+#endif
+    return false;
+  }
+
+  PruneStaleNativeFileDialogsForWindow(window);
+  NSOpenPanel *panel = [NSOpenPanel openPanel];
+  panel.canChooseFiles = YES;
+  panel.canChooseDirectories = NO;
+  panel.allowsMultipleSelection = allowMultiple;
+  panel.canCreateDirectories = NO;
+  // Keep resolvesAliases = NO on the custom multi-filter panel: macOS still
+  // navigates into symlinked directories on Open, while completedPanel.URLs
+  // preserves the symlink path so NormalizeSelectedURLs resolves normal
+  // symlinks and keeps .mp4 filenames/MIME on extensionless-target symlinks.
+  panel.resolvesAliases = NO;
+  if (!title.empty()) {
+    NSString *titleText = @(title.ToString().c_str());
+    panel.title = titleText;
+    panel.message = titleText;
+  }
+  std::string initialPath = defaultFilePath.ToString();
+#ifdef CTRLX_UPSTREAM_BROWSER_PROBE
+  if (!probeFileDialogInitialDirectory.empty()) {
+    initialPath = probeFileDialogInitialDirectory;
+    probeFileDialogInitialDirectory.clear();
+  }
+#endif
+  if (NSURL *initialDir = BrowserFileDialogFilter::InitialDirectoryURL(initialPath)) {
+    panel.directoryURL = initialDir;
+  }
+  CXBrowserFileDialogDelegate *delegate = [[CXBrowserFileDialogDelegate alloc] initWithFilter:std::move(filter) panel:panel];
+  panel.delegate = delegate;
+  // Leave allowedContentTypes empty so openAndSavePanelService does not reject
+  // symlinks pointing to extensionless targets (public.data) before calling our
+  // fast lstat()-first panel:shouldEnableURL: delegate.
+  panel.allowedContentTypes = @[];
+  if (NSView *accessory = [delegate buildFormatAccessoryView]) {
+    panel.accessoryView = accessory;
+    panel.accessoryViewDisclosed = YES;
+  }
+
+  const uint64_t serial = ++nextFileDialogSerial;
+  activeFileDialogs[browserID] = ActiveFileDialog{
+      .serial = serial,
+      .mode = mode,
+      .panel = panel,
+      .window = window,
+      .delegate = delegate,
+      .callback = callback,
+  };
+#ifdef CTRLX_UPSTREAM_BROWSER_PROBE
+  ++probeFileDialogOpened[browserID];
+#endif
+
+  __weak NSOpenPanel *weakPanel = panel;
+  [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
+    NSOpenPanel *completedPanel = weakPanel;
+    std::vector<std::string> selected;
+    if (response == NSModalResponseOK && completedPanel) {
+      selected = BrowserFileDialogFilter::NormalizeSelectedURLs(completedPanel.URLs, false, allowMultiple);
+    }
+    FinishActiveFileDialog(browserID, serial, response == NSModalResponseOK, selected, false);
+  }];
+  return true;
+}
+
+#ifdef CTRLX_UPSTREAM_BROWSER_PROBE
+NSDictionary *ProbeFileDialog(CefRefPtr<CefBrowser> source, NSDictionary *request) {
+  CEF_REQUIRE_UI_THREAD();
+  const int browserID = source->GetIdentifier();
+  NSString *action = request[@"action"] ?: @"status";
+  if ([action isEqual:@"reset"]) {
+    probeFileDialogOpened.erase(browserID);
+    probeNativeFileDialogOpened.erase(browserID);
+    probeFileDialogSuppressed.erase(browserID);
+    probeFileDialogCancelled.erase(browserID);
+    return @{@"ok": @YES};
+  }
+  if ([action isEqual:@"setInitialDir"]) {
+    NSString *path = request[@"path"];
+    probeFileDialogInitialDirectory = [path isKindOfClass:NSString.class] ? path.UTF8String : "";
+    return @{@"ok": @YES};
+  }
+  if ([action isEqual:@"cancel"]) {
+    const bool hadActive = HasActiveFileDialog(browserID);
+    CancelActiveFileDialog(browserID);
+    return @{@"hadActive": @(hadActive)};
+  }
+  auto found = activeFileDialogs.find(browserID);
+  NSOpenPanel *nativePanel = found == activeFileDialogs.end() ? ActiveNativeOpenPanelFor(browserID) : nil;
+  NSOpenPanel *panel = found != activeFileDialogs.end() ? found->second.panel : nativePanel;
+  NSMutableArray<NSString *> *types = [NSMutableArray array];
+  if (panel) {
+    for (UTType *type in panel.allowedContentTypes) [types addObject:type.identifier];
+  }
+  int totalOpened = 0;
+  for (const auto& [id, count] : probeFileDialogOpened) totalOpened += count;
+  for (const auto& [id, count] : probeNativeFileDialogOpened) totalOpened += count;
+  return @{
+    @"active": @(panel != nil),
+    @"isCustom": @(found != activeFileDialogs.end()),
+    @"isNative": @(nativePanel != nil),
+    @"mode": found != activeFileDialogs.end() ? @(found->second.mode) : @(-1),
+    @"hasFormatToggle": @(found != activeFileDialogs.end() && found->second.delegate->formatPopup != nil),
+    @"allowAllFiles": @(found != activeFileDialogs.end() && found->second.delegate->filter.allowAllFiles),
+    @"resolvesAliases": @(panel != nil && panel.resolvesAliases),
+    @"allowedContentTypes": types,
+    @"customOpenedCount": @(probeFileDialogOpened[browserID]),
+    @"nativeOpenedCount": @(probeNativeFileDialogOpened[browserID]),
+    @"openedCount": @(probeFileDialogOpened[browserID] + probeNativeFileDialogOpened[browserID]),
+    @"totalOpenedCount": @(totalOpened),
+    @"suppressedCount": @(probeFileDialogSuppressed[browserID]),
+    @"cancelledCount": @(probeFileDialogCancelled[browserID]),
+  };
+}
+#endif
+
 static void OpenExtensionWindow(NSString *target, bool remote, void (^reply)(NSString *, NSString *)) {
   auto source = AgentBrowserTarget(target);
   if (runtime.closing || !source || !source->IsValid() || !browsers.contains(source->GetIdentifier()) ||
@@ -677,6 +1254,10 @@ void RecordBrowserDiagnostic(NSDictionary* event) {
         event.type == NSEventTypeRightMouseDown ||
         (event.type == NSEventTypeLeftMouseDown && (event.modifierFlags & NSEventModifierFlagControl) != 0) ||
         contextMenuKey;
+    const BOOL localFileDialogInput =
+        event.type == NSEventTypeLeftMouseDown ||
+        event.type == NSEventTypeRightMouseDown ||
+        event.type == NSEventTypeKeyDown;
     for (auto& [id, browser] : browsers) {
       if (!AgentBrowserHumanControlled(browser)) {
         NSView *view = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
@@ -687,6 +1268,7 @@ void RecordBrowserDiagnostic(NSDictionary* event) {
              (pointer && NSPointInRect([view convertPoint:event.locationInWindow fromView:nil], view.bounds)))) {
           AgentBrowserHumanTakeover(browser);
           if (clearsContextMenuSuppression) contextMenuPolicy.ClearRemoteInput(browser->GetIdentifier());
+          if (localFileDialogInput) fileDialogPolicy.NoteLocalHostInput(browser->GetIdentifier());
         }
         continue;
       }
@@ -700,15 +1282,17 @@ void RecordBrowserDiagnostic(NSDictionary* event) {
         event.type == NSEventTypeRightMouseUp || event.type == NSEventTypeScrollWheel;
       if (pointer && !view.isHiddenOrHasHiddenAncestor && NSPointInRect([view convertPoint:event.locationInWindow fromView:nil], view.bounds)) return;
     }
-    if (clearsContextMenuSuppression) {
+    if (clearsContextMenuSuppression || localFileDialogInput) {
       for (auto& [id, browser] : extensionTools) {
         NSView *view = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
         if (!view || view.isHiddenOrHasHiddenAncestor || event.window != view.window) continue;
         if (extensionSurface && extensionSurface->Active() && ExtensionControlOwnsWindow(view.window)) continue;
-        if ((contextMenuKey && [view.window.firstResponder isKindOfClass:NSView.class] &&
+        const BOOL isKeyboard = event.type == NSEventTypeKeyDown;
+        if ((isKeyboard && [view.window.firstResponder isKindOfClass:NSView.class] &&
              [(NSView*)view.window.firstResponder isDescendantOf:view]) ||
-            (!contextMenuKey && NSPointInRect([view convertPoint:event.locationInWindow fromView:nil], view.bounds))) {
-          contextMenuPolicy.ClearRemoteInput(browser->GetIdentifier());
+            (!isKeyboard && NSPointInRect([view convertPoint:event.locationInWindow fromView:nil], view.bounds))) {
+          if (clearsContextMenuSuppression) contextMenuPolicy.ClearRemoteInput(browser->GetIdentifier());
+          if (localFileDialogInput) fileDialogPolicy.NoteLocalHostInput(browser->GetIdentifier());
         }
       }
     }
@@ -811,6 +1395,8 @@ void RecordBrowserDiagnostic(NSDictionary* event) {
   [self traceShutdownStage:@"native-loop-returned"];
   CefShutdown();
   contextMenuPolicy.ClearAll();
+  fileDialogPolicy.ClearAll();
+  ClearAllNativeFileDialogTracking();
   self.started = NO;
   [self traceShutdownStage:@"native-shutdown-finished"];
   self.delegate = nil;
@@ -1098,6 +1684,7 @@ void RecordBrowserDiagnostic(NSDictionary* event) {
 - (void)beginShutdown {
   if (extensionSurface) extensionSurface->Revoke();
   self.closing = YES;
+  CancelAllActiveFileDialogs();
   [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(runBrowserLoop) object:nil];
   self.startScheduled = NO;
   [self traceShutdownStage:@"begin"];
@@ -1111,7 +1698,8 @@ void RecordBrowserDiagnostic(NSDictionary* event) {
 }
 - (BOOL)finishShutdown {
   if (!self.started) { [self traceShutdownStage:@"finished"]; return YES; }
-  if (!browsers.empty() || !devToolsBrowsers.empty() || !extensionTools.empty() || pendingDevTools.load() != 0 || pendingExtensionCaptures != 0) {
+  if (!browsers.empty() || !devToolsBrowsers.empty() || !extensionTools.empty() ||
+      !activeFileDialogs.empty() || pendingDevTools.load() != 0 || pendingExtensionCaptures != 0) {
     [self traceShutdownStage:@"waiting-pages"];
     return NO;
   }
@@ -1152,6 +1740,7 @@ void RecordBrowserDiagnostic(NSDictionary* event) {
     // Shutdown may race the deferred first entry into the native loop.
     CefShutdown();
     contextMenuPolicy.ClearAll();
+    fileDialogPolicy.ClearAll();
     self.started = NO;
     [self traceShutdownStage:@"native-shutdown-finished"];
     self.delegate = nil;

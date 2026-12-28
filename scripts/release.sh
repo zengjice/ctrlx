@@ -56,6 +56,15 @@ RESOLVED_VAULT_PROFILE_NAME="$(python3 "$SCRIPT_DIR/macos_signing.py" vault-enti
 export CTRLX_VAULT_PROFILE_NAME="${CTRLX_VAULT_PROFILE_NAME:-$RESOLVED_VAULT_PROFILE_NAME}"
 export CTRLX_VAULT_PROVISIONING_PROFILE
 export CTRLX_VAULT_REQUIRE_PROFILE=1
+if [ "${CTRLX_CEF_ALLOW_MINIMAL_CODECS:-}" = 1 ]; then
+    log_error 'Formal releases forbid CTRLX_CEF_ALLOW_MINIMAL_CODECS=1; configure a playback-verified H.264/AAC CEF SDK.'
+fi
+if [ -z "${CTRLX_RELEASE_RESUME:-}" ]; then
+    python3 "$SCRIPT_DIR/cef_sdk_policy.py" resolve-sdk \
+        --repo "$PROJECT_ROOT" \
+        --sdk-env "${CTRLX_CEF_SDK_ROOT:-}" \
+        --distribution developer-id >/dev/null
+fi
 
 if [ -n "$(git -C "$PROJECT_ROOT" status --porcelain)" ]; then
     log_error "Release requires a clean worktree."
@@ -83,6 +92,10 @@ if [ -n "${CTRLX_RELEASE_RESUME:-}" ]; then
     BUILD_STAMP="$(python3 "$SCRIPT_DIR/notarize_macos.py" resume-state "$WORK_ROOT/release-state.json" \
         --revision "$SOURCE_REVISION" --team "$CTRLX_MAC_DEVELOPMENT_TEAM")"
     [ -f "$WORK_ROOT/CtrlX-notary.zip" ] || log_error 'No notarization input exists yet; start a fresh release.'
+    [ -d "$WORK_ROOT/export/CtrlX.app" ] || log_error 'No exported CtrlX.app exists to resume; start a fresh release.'
+    python3 "$SCRIPT_DIR/cef_sdk_policy.py" verify-framework \
+        --framework "$WORK_ROOT/export/CtrlX.app" \
+        --distribution developer-id >/dev/null
     RESUMING=true
 else
     WORK_ROOT="$(mktemp -d "$PROJECT_ROOT/.build-local/package-macos.XXXXXX")"
@@ -181,6 +194,9 @@ xcodebuild -exportArchive \
     DEVELOPMENT_TEAM="$CTRLX_MAC_DEVELOPMENT_TEAM"
 
 [ -d "$APP_PATH" ] || log_error "Archive export did not produce $APP_PATH."
+python3 "$SCRIPT_DIR/cef_sdk_policy.py" verify-framework \
+    --framework "$APP_PATH" \
+    --distribution developer-id >/dev/null
 python3 "$SCRIPT_DIR/macos_signing.py" sign "$APP_PATH" \
     --identity "$CTRLX_MAC_SIGNING_IDENTITY" \
     --team "$CTRLX_MAC_DEVELOPMENT_TEAM" \

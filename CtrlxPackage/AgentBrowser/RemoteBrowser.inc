@@ -9,6 +9,7 @@
     RemoteReply reply;
     size_t maximumBytes;
     uint64_t contextMenuInputToken = 0;
+    uint64_t fileDialogInputToken = 0;
   };
   struct RemoteFrame {
     uint64_t generation;
@@ -145,23 +146,36 @@
     if (found == remotePending_.end()) return;
     auto pending = std::move(found->second);
     remotePending_.erase(found);
-    if (cancelled) AgentBrowserCancelRemoteContextMenuInput(pending.contextMenuInputToken);
-    else AgentBrowserEndRemoteContextMenuInput(pending.contextMenuInputToken, acknowledged);
+    if (cancelled) {
+      AgentBrowserCancelRemoteContextMenuInput(pending.contextMenuInputToken);
+      AgentBrowserCancelRemoteViewerFileDialogInput(pending.fileDialogInputToken);
+    } else {
+      AgentBrowserEndRemoteContextMenuInput(pending.contextMenuInputToken, acknowledged);
+      AgentBrowserEndRemoteViewerFileDialogInput(pending.fileDialogInputToken, acknowledged);
+    }
     pending.reply(value, error);
   }
-  void DispatchRemotePointerRelease(const RemotePointer& pointer, CefRefPtr<CefBrowser> browser) {
+  void DispatchRemotePointerRelease(const std::string& id, const RemotePointer& pointer, CefRefPtr<CefBrowser> browser) {
     pointer.params[@"type"] = @"mouseReleased";
     pointer.params[@"buttons"] = @0;
     auto value = CefParseJSON(JSON(pointer.params), JSON_PARSER_RFC);
-    if (browser->GetHost()->ExecuteDevToolsMethod(++nextMessage_, "Input.dispatchMouseEvent", value->GetDictionary()) != 0) {
-      AgentBrowserNoteUnacknowledgedRemoteContextMenuInput(browser);
+    const int message = ++nextMessage_;
+    const auto key = std::pair{browser->GetIdentifier(), message};
+    const uint64_t contextMenuToken = AgentBrowserBeginRemoteContextMenuInput(browser);
+    const uint64_t fileDialogToken = AgentBrowserBeginRemoteViewerFileDialogInput(browser);
+    remotePending_[key] = {id, "Input.dispatchMouseEvent", pointer.generation,
+                           Clock::now() + std::chrono::seconds(5),
+                           [](NSDictionary*, NSString*) {}, 512 * 1024,
+                           contextMenuToken, fileDialogToken};
+    if (browser->GetHost()->ExecuteDevToolsMethod(message, "Input.dispatchMouseEvent", value->GetDictionary()) == 0) {
+      RemoteFinish(key, nil, nil, false, true);
     }
   }
   void RemoteReleasePointer(const std::string& id) {
     auto pointer = remotePressedPointers_.find(id);
     if (pointer == remotePressedPointers_.end()) return;
     auto tab = tabs_.find(id);
-    if (tab != tabs_.end()) DispatchRemotePointerRelease(pointer->second, tab->second.browser);
+    if (tab != tabs_.end()) DispatchRemotePointerRelease(id, pointer->second, tab->second.browser);
     remotePressedPointers_.erase(pointer);
   }
   void RemoteReleaseStalePointer(const std::string& id, uint64_t generation) {
@@ -217,7 +231,11 @@
         BrowserContextMenuPolicy::IsContextMenuInputMethod(method)
             ? AgentBrowserBeginRemoteContextMenuInput(browser)
             : 0;
-    remotePending_[key] = {id, method, found->second.generation, Clock::now() + std::chrono::seconds(5), std::move(reply), maximumBytes, contextMenuToken};
+    const uint64_t fileDialogToken =
+        BrowserFileDialogPolicy::IsRemoteViewerInputMethod(method)
+            ? AgentBrowserBeginRemoteViewerFileDialogInput(browser)
+            : 0;
+    remotePending_[key] = {id, method, found->second.generation, Clock::now() + std::chrono::seconds(5), std::move(reply), maximumBytes, contextMenuToken, fileDialogToken};
     auto parsed = CefParseJSON(JSON(params), JSON_PARSER_RFC);
     if (!browser->GetHost()->ExecuteDevToolsMethod(key.second, method, parsed->GetDictionary()))
       RemoteFinish(key, nil, @"Browser request could not be submitted.", false, true);
@@ -250,6 +268,7 @@
       if (control != humanControl_.end()) {
         if (control->second.emulatingFocus) EmulateRemoteFocus(found->second.browser, false);
         humanControl_.erase(control);
+        AgentBrowserNotePostAckRemoteViewerFileDialogInput(found->second.browser);
       }
       return true;
     }
@@ -260,6 +279,7 @@
     for (auto& [key, deadline] : engineCaptures_)
       if (key.first == found->second.browser->GetIdentifier()) return reject(@"agent-capture-active");
     AgentBrowserCancelHumanInput(found->second.browser);
+    AgentBrowserCancelFileDialog(found->second.browser);
     HumanTakeover(found->second.browser);
     humanControl_[id] = RemoteControl{token.UTF8String};
     // Resume any earlier network interception before handing the page to a

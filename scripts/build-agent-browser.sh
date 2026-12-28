@@ -16,30 +16,21 @@ AB_OUTPUT="$AB_BUILD/Embedded"
 [[ "$(uname -m)" == arm64 ]] || { echo 'Agent Browser currently requires Apple Silicon.' >&2; exit 1; }
 command -v cmake >/dev/null || { echo 'CMake is required.' >&2; exit 1; }
 
-AB_SDK_OVERRIDE="${CTRLX_CEF_SDK_ROOT:-}"
-if [[ -z "$AB_SDK_OVERRIDE" && -f "$AB_REPO/Config/Local-macOS.xcconfig" ]]; then
-  AB_SDK_OVERRIDE="$(read_xcconfig_value "$AB_REPO/Config/Local-macOS.xcconfig" CTRLX_CEF_SDK_ROOT)"
+AB_DISTRIBUTION="local"
+if [[ "${CTRLX_MAC_DISTRIBUTION:-}" == developer-id ]]; then
+  AB_DISTRIBUTION="developer-id"
 fi
-if [[ -n "$AB_SDK_OVERRIDE" ]]; then
-  [[ -d "$AB_SDK_OVERRIDE" ]] || { echo "CEF_SDK_ROOT is not a directory: $AB_SDK_OVERRIDE" >&2; exit 1; }
-  AB_SDK="$(cd "$AB_SDK_OVERRIDE" && pwd -P)"
-  for ab_required in \
-    include/cef_version.h \
-    cmake/FindCEF.cmake \
-    libcef_dll/CMakeLists.txt \
-    Release/'Chromium Embedded Framework.framework'/'Chromium Embedded Framework' \
-    LICENSE.txt \
-    CREDITS.html; do
-    [[ -e "$AB_SDK/$ab_required" ]] || { echo "CEF SDK is missing $ab_required: $AB_SDK" >&2; exit 1; }
-  done
-  AB_SDK_VERSION="$(sed -n 's/^#define CEF_VERSION "\(.*\)"$/\1/p' "$AB_SDK/include/cef_version.h")"
-  AB_SDK_COMMIT="$(sed -n 's/^#define CEF_COMMIT_HASH "\(.*\)"$/\1/p' "$AB_SDK/include/cef_version.h")"
-  [[ "$AB_SDK_VERSION" == "$AB_VERSION" ]] || {
-    echo "CEF SDK version mismatch: expected $AB_VERSION, found $AB_SDK_VERSION" >&2; exit 1;
-  }
-  [[ "$AB_SDK_COMMIT" == "$AB_COMMIT" ]] || {
-    echo "CEF SDK commit mismatch: expected $AB_COMMIT, found $AB_SDK_COMMIT" >&2; exit 1;
-  }
+AB_POLICY_FLAGS=(--distribution "$AB_DISTRIBUTION")
+if [[ "${CTRLX_CEF_ALLOW_MINIMAL_CODECS:-}" == 1 ]]; then
+  AB_POLICY_FLAGS+=(--allow-minimal)
+fi
+
+AB_SDK_RESOLVED="$(python3 "$SCRIPT_DIR/cef_sdk_policy.py" resolve-sdk \
+  --repo "$AB_REPO" \
+  --sdk-env "${CTRLX_CEF_SDK_ROOT:-}" \
+  "${AB_POLICY_FLAGS[@]}")"
+if [[ -n "$AB_SDK_RESOLVED" ]]; then
+  AB_SDK="$AB_SDK_RESOLVED"
 else
   mkdir -p "$AB_CACHE/downloads" "$AB_CACHE/sdk"
   if [[ ! -f "$AB_CACHE/downloads/$AB_ARCHIVE" ]]; then
@@ -53,6 +44,10 @@ else
     tar -xjf "$AB_CACHE/downloads/$AB_ARCHIVE" -C "$AB_CACHE/sdk"
   fi
 fi
+AB_SDK_UUID="$(python3 "$SCRIPT_DIR/cef_sdk_policy.py" verify-sdk \
+  --sdk "$AB_SDK" \
+  --print-uuid \
+  "${AB_POLICY_FLAGS[@]}")"
 
 browser_digest() {
   python3 - "$AB_REPO" "$AB_OUTPUT" "$AB_SDK" "$@" <<'PY'
@@ -72,7 +67,7 @@ if copy_inputs:
 else:
     tools = [subprocess.check_output(cmd, text=True) for cmd in (
         ["cmake", "--version"], ["xcrun", "clang", "--version"], ["xcrun", "--sdk", "macosx", "--show-sdk-build-version"])]
-    inputs = [repo / "scripts" / name for name in ("build-agent-browser.sh", "prepare-agent-browser-engine.sh", "macos_signing.py")]
+    inputs = [repo / "scripts" / name for name in ("build-agent-browser.sh", "cef_sdk_policy.py", "prepare-agent-browser-engine.sh", "macos_signing.py")]
     inputs += [repo / "CtrlxPackage/AgentBrowser", repo / "CtrlxPackage/Sources/CtrlxBrowserBridge/include",
                sdk / "include", sdk / "libcef_dll", sdk / "cmake", output]
 
@@ -143,6 +138,10 @@ if [[ "${CTRLX_MAC_DISTRIBUTION:-}" == developer-id ]]; then
   if [[ -f "$AB_SIGNED_STAMP" ]]; then
     AB_DIGEST="$(browser_release_digest)"
     if [[ "$(<"$AB_SIGNED_STAMP")" == "$AB_DIGEST" ]]; then
+      python3 "$SCRIPT_DIR/cef_sdk_policy.py" verify-framework \
+        --framework "$AB_OUTPUT" \
+        --expected-uuid "$AB_SDK_UUID" \
+        --distribution developer-id
       python3 "$SCRIPT_DIR/macos_signing.py" verify "$AB_OUTPUT" --team "$CTRLX_MAC_DEVELOPMENT_TEAM"
       printf 'Verified cached Developer ID Agent Browser: %s\n' "$AB_OUTPUT"
       exit 0
@@ -150,7 +149,7 @@ if [[ "${CTRLX_MAC_DISTRIBUTION:-}" == developer-id ]]; then
   fi
 fi
 rm -f "$AB_SIGNED_STAMP" "$AB_SDK_STAMP"
-printf 'CEF SDK: %s\nCEF framework SHA-256: %s\n' "$AB_SDK" "$AB_SDK_FRAMEWORK_SHA"
+printf 'CEF SDK: %s\nCEF framework UUID: %s\nCEF framework SHA-256: %s\n' "$AB_SDK" "$AB_SDK_UUID" "$AB_SDK_FRAMEWORK_SHA"
 
 cmake -S "$AB_REPO/CtrlxPackage/AgentBrowser" -B "$AB_BUILD" -G 'Unix Makefiles' \
   -DCEF_ROOT="$AB_SDK" -DCMAKE_BUILD_TYPE=Release
@@ -165,6 +164,10 @@ if ! codesign --verify --deep --strict "$AB_BUILT_FRAMEWORK_BUNDLE" >/dev/null 2
     echo 'Built Agent Browser framework does not match the selected CEF SDK.' >&2; exit 1;
   }
 fi
+python3 "$SCRIPT_DIR/cef_sdk_policy.py" verify-framework \
+  --framework "$AB_BUILT_FRAMEWORK" \
+  --expected-uuid "$AB_SDK_UUID" \
+  "${AB_POLICY_FLAGS[@]}"
 printf '%s\n' "$AB_SDK_DIGEST" > "$AB_SDK_STAMP"
 for ab_plist in "$AB_OUTPUT"/Frameworks/*Helper*.app/Contents/Info.plist; do
   plutil -convert xml1 "$ab_plist"

@@ -697,10 +697,16 @@ copies, but preserves `dist/`, signing configuration, installed apps and browser
 profiles. It does not touch other worktrees, Xcode's global caches or simulators.
 The next build recompiles and may need to download dependencies/SDKs again.
 
-Keep an original custom CEF binary SDK under `.build-local/cef-sdk/` and point
-`CTRLX_CEF_SDK_ROOT` in ignored `Config/Local-macOS.xcconfig` at that SDK directory.
-Both `idle` and `deep` preserve this location. Keep a backup and the full Chromium
-source/build tree on external storage; do not commit the SDK to Git.
+Keep a playback-verified H.264/AAC CEF binary SDK under `.build-local/cef-sdk/`
+and point `CTRLX_CEF_SDK_ROOT` in ignored `Config/Local-macOS.xcconfig` (or the
+release environment) at that SDK directory. Formal releases (`scripts/release.sh`,
+including cached Developer ID browser reuse and `--resume` paths) and default
+local builds fail closed via `scripts/cef_sdk_policy.py` if `CTRLX_CEF_SDK_ROOT`
+is unset or its framework does not match the playback-verified allowlist; local
+non-release builds may opt into a degraded codec-less SDK only with
+`CTRLX_CEF_ALLOW_MINIMAL_CODECS=1`. Both `idle` and `deep` preserve
+`.build-local/cef-sdk/`. Keep a backup and the full Chromium source/build tree
+on external storage; do not commit the SDK to Git.
 
 Mac-only packaging does not require a local Docker engine or OrbStack. A change
 confined to Apple-only dependencies, such as the SwiftTerm revision, does not

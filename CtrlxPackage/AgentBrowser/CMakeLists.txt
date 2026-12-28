@@ -28,7 +28,7 @@ endfunction()
 
 add_library(browser_runtime SHARED EmbeddedBrowser.mm AutomationBridge.mm)
 target_include_directories(browser_runtime PRIVATE "${CEF_ROOT}")
-target_link_libraries(browser_runtime PRIVATE libcef_dll_wrapper ${CEF_STANDARD_LIBS} "-framework ImageIO" "-framework CoreGraphics" "-framework ScreenCaptureKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo")
+target_link_libraries(browser_runtime PRIVATE libcef_dll_wrapper ${CEF_STANDARD_LIBS} "-framework ImageIO" "-framework CoreGraphics" "-framework ScreenCaptureKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo" "-framework UniformTypeIdentifiers")
 target_compile_options(browser_runtime PRIVATE -fobjc-arc)
 set_target_properties(browser_runtime PROPERTIES OUTPUT_NAME CtrlXAgentBrowser
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Embedded/Frameworks")
@@ -40,6 +40,9 @@ add_executable(browser_audio_buffer_tests EXCLUDE_FROM_ALL tests/browser_audio_b
 target_compile_options(browser_audio_buffer_tests PRIVATE -UNDEBUG)
 add_executable(browser_context_menu_tests EXCLUDE_FROM_ALL tests/browser_context_menu.cc)
 target_compile_options(browser_context_menu_tests PRIVATE -UNDEBUG)
+add_executable(browser_file_dialog_tests EXCLUDE_FROM_ALL tests/browser_file_dialog.mm)
+target_compile_options(browser_file_dialog_tests PRIVATE -fobjc-arc -UNDEBUG)
+target_link_libraries(browser_file_dialog_tests PRIVATE "-framework AppKit" "-framework Foundation" "-framework UniformTypeIdentifiers")
 target_compile_options(remote_browser_frame_tests PRIVATE -fobjc-arc -UNDEBUG)
 target_link_libraries(remote_browser_frame_tests PRIVATE "-framework Foundation" "-framework ImageIO" "-framework CoreGraphics")
 add_executable(browser_recording_writer_tests EXCLUDE_FROM_ALL tests/browser_recording_writer.mm)
