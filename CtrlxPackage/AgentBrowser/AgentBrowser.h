@@ -42,6 +42,13 @@ uint64_t AgentBrowserBeginRemoteContextMenuInput(CefRefPtr<CefBrowser> browser);
 void AgentBrowserEndRemoteContextMenuInput(uint64_t token, bool acknowledged);
 void AgentBrowserCancelRemoteContextMenuInput(uint64_t token);
 void AgentBrowserNoteUnacknowledgedRemoteContextMenuInput(CefRefPtr<CefBrowser> browser);
+uint64_t AgentBrowserBeginRemoteViewerFileDialogInput(CefRefPtr<CefBrowser> browser);
+void AgentBrowserEndRemoteViewerFileDialogInput(uint64_t token, bool acknowledged);
+void AgentBrowserCancelRemoteViewerFileDialogInput(uint64_t token);
+void AgentBrowserNoteUnacknowledgedRemoteViewerFileDialogInput(CefRefPtr<CefBrowser> browser);
+void AgentBrowserNotePostAckRemoteViewerFileDialogInput(CefRefPtr<CefBrowser> browser);
+void AgentBrowserNoteFileDialogRendererDrained(CefRefPtr<CefBrowser> browser);
+void AgentBrowserCancelFileDialog(CefRefPtr<CefBrowser> browser);
 void RequestRemoteBrowserTab(NSString* tab, NSData* request, void (^completion)(NSData*, NSString*));
 bool AgentBrowserDownloadBegin(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem>, CefRefPtr<CefBeforeDownloadCallback>);
 void AgentBrowserDownloadUpdate(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem>, CefRefPtr<CefDownloadItemCallback>);
@@ -54,4 +61,5 @@ NSDictionary *ProbeAgentBrowserDevTools(CefRefPtr<CefBrowser> source, NSString *
 NSDictionary *ProbeExternalApplication(CefRefPtr<CefBrowser> source, NSDictionary *request);
 void ProbeBrowserAudio(CefRefPtr<CefBrowser> source, NSDictionary *request, void (^reply)(NSDictionary *, NSString *));
 void ProbeNetworkPermission(CefRefPtr<CefBrowser> source, NSDictionary *request, void (^reply)(NSDictionary *, NSString *));
+NSDictionary *ProbeFileDialog(CefRefPtr<CefBrowser> source, NSDictionary *request);
 #endif

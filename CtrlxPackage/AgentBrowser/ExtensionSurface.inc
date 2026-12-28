@@ -28,9 +28,12 @@ class ExtensionOptionsInput final : public CefDevToolsMessageObserver {
     if (!registration_) { completion(@"Could not observe extension input."); return; }
     completion_ = [completion copy];
     const auto serial = ++serial_;
-    if (BrowserContextMenuPolicy::IsContextMenuInputMethod(method)) {
-      if (auto browser = host->GetBrowser()) {
+    if (auto browser = host->GetBrowser()) {
+      if (BrowserContextMenuPolicy::IsContextMenuInputMethod(method)) {
         contextMenuInputToken_ = AgentBrowserBeginRemoteContextMenuInput(browser);
+      }
+      if (BrowserFileDialogPolicy::IsRemoteViewerInputMethod(method)) {
+        fileDialogInputToken_ = AgentBrowserBeginRemoteViewerFileDialogInput(browser);
       }
     }
     message_ = Submit(host, method, params);
@@ -89,8 +92,15 @@ class ExtensionOptionsInput final : public CefDevToolsMessageObserver {
     keyUpMessage_ = 0;
     const uint64_t token = contextMenuInputToken_;
     contextMenuInputToken_ = 0;
-    if (cancelled) AgentBrowserCancelRemoteContextMenuInput(token);
-    else AgentBrowserEndRemoteContextMenuInput(token, acknowledged);
+    const uint64_t dialogToken = fileDialogInputToken_;
+    fileDialogInputToken_ = 0;
+    if (cancelled) {
+      AgentBrowserCancelRemoteContextMenuInput(token);
+      AgentBrowserCancelRemoteViewerFileDialogInput(dialogToken);
+    } else {
+      AgentBrowserEndRemoteContextMenuInput(token, acknowledged);
+      AgentBrowserEndRemoteViewerFileDialogInput(dialogToken, acknowledged);
+    }
     if (completion) completion(error);
   }
 
@@ -100,6 +110,7 @@ class ExtensionOptionsInput final : public CefDevToolsMessageObserver {
   int message_ = 0;
   int keyUpMessage_ = 0;
   uint64_t contextMenuInputToken_ = 0;
+  uint64_t fileDialogInputToken_ = 0;
   IMPLEMENT_REFCOUNTING(ExtensionOptionsInput);
 };
 
@@ -123,6 +134,7 @@ class ExtensionSurface final : public std::enable_shared_from_this<ExtensionSurf
   }
   void Revoke() {
     if (!active_) return;
+    if (root_) NoteRemoteViewerFileDialogInputForWindow(root_);
     active_ = false;
     pressed_ = nil;
     pressedRenderer_ = nil;
@@ -141,6 +153,7 @@ class ExtensionSurface final : public std::enable_shared_from_this<ExtensionSurf
   }
   bool SetWindow(NSWindow *window, CefRefPtr<CefBrowser> optionsBrowser = nullptr) {
     if (!Active() || !window || window.parentWindow || !window.isVisible) return false;
+    CancelFileDialogsForWindow(window);
     if (root_ != window || optionsBrowser_ != optionsBrowser) {
       ClearOptionsBrowser();
       root_ = window; keyboardWindow_ = window; geometry_ = nil; rootGeometry_ = nil;

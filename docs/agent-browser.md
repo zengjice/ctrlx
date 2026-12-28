@@ -1057,6 +1057,16 @@ missing decoders.
 
 Select this SDK with `CTRLX_CEF_SDK_ROOT` in the environment or ignored
 `Config/Local-macOS.xcconfig` before building the native runtime and Mac app.
+`scripts/cef_sdk_policy.py` enforces a playback-verified fingerprint allowlist
+(unsigned SHA-256 plus Mach-O UUID) across `scripts/build-agent-browser.sh`,
+`scripts/embed-agent-browser.sh`, `scripts/release.sh` (including Developer ID
+cache hits and resume paths) and `tests/prepare_upstream_probe.sh`. Both formal
+releases and default local builds fail closed when `CTRLX_CEF_SDK_ROOT` is
+unset or points to an unverified SDK (such as Spotify's minimal SDK or an older
+codec-less build). For degraded local/community development without H.264/AAC,
+set `CTRLX_CEF_ALLOW_MINIMAL_CODECS=1`; formal Developer ID releases reject that
+override unconditionally.
+
 The default Spotify binary SDK and previously retained SDK lack these codecs;
 they return an empty `canPlayType`, false `MediaSource.isTypeSupported` and
 `DEMUXER_ERROR_NO_SUPPORTED_STREAMS` for the H.264 samples. The accepted replacement
@@ -1065,6 +1075,39 @@ framework's SHA-256 before CtrlX signing is
 its Mach-O UUID is `4C4C4444-5555-3144-A11A-CBA62EA5EFA9`. Signing changes the file
 hash, so compare UUIDs when checking the embedded App. Replacing the SDK or
 building an App does not update an already installed App.
+
+## File open dialogs and cross-volume symlinks
+
+`EmbeddedClient` and `ExtensionToolClient` implement `CefDialogHandler` with a
+native-first policy: `FILE_DIALOG_SAVE`, `FILE_DIALOG_OPEN_FOLDER`, unrestricted
+open dialogs, and single-filter open dialogs (such as `video/*`) return `false`
+to retain Chromium's native `NSOpenPanel` (which handles ordinary files and
+cross-volume symlinks natively once the H.264/AAC CEF SDK is bundled). Only
+multi-filter open dialogs (`FILE_DIALOG_OPEN` / `FILE_DIALOG_OPEN_MULTIPLE` with
+two or more restrictive `accept` filters, such as X.com's combined image/video
+list where CEF 152's native panel defaults `allowedContentTypes` solely to
+`filter[0]`) use a custom `NSOpenPanel` with a native **Format**
+(`Supported Files` / `All Files`) toggle, `resolvesAliases = NO` (preserving
+directory symlink navigation while keeping `.mp4` names/MIME on symlinks to
+extensionless targets), and fast `lstat()`/`getxattr("com.apple.FinderInfo")`
+delegate filtering. Remote Viewer suppression and per-panel-instance sheet
+cancellation apply uniformly to both native and custom open panels.
+
+Local Host users and Agents on a visible Host tab may open a file sheet for
+manual Host confirmation; Remote Viewer input (including in-flight, post-release
+5-second cooldown or unacknowledged Viewer events), hidden views, duplicate open
+dialogs and shutdown suppress the sheet immediately. Releasing Remote Viewer
+control (explicit release, disconnect, lease expiry, or Host take-back) always
+extends the tab's cooldown to at least 5 seconds after release, matching
+extension-surface revocation; neither Agent actions nor local Host clicks
+shorten or clear an active 5-second Viewer cooldown (an idle timeout latch
+converts to the bounded 5-second cooldown on subsequent renderer/local activity
+so human-only tabs never deadlock). Acquiring Viewer control, closing the tab or
+beginning App shutdown cancels any active file sheet cleanly. Agent `upload`
+commands (`DOM.setFileInputFiles`) bypass `OnFileDialog` and remain unchanged.
+`tests/file_dialog.py` verifies real `<input type="file">` clicks, cross-volume
+symlinks, format switching, decoded MP4 playback, cancellation, hidden-tab
+suppression and tab-close cleanup in an isolated signed Host.
 
 An isolated signed arm64 Mac Host passed all four playback cases on 2026-11-09:
 VP9/WebM, silent H.264 MP4, H.264 + AAC MP4, and fragmented H.264/AAC MP4 through

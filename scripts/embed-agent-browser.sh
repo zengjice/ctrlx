@@ -16,7 +16,18 @@ if [[ "${ACTION:-}" == install ]]; then
     echo 'error: Agent Browser archives require the Developer ID release workflow (scripts/release.sh).' >&2
     exit 1
   fi
+  AB_EMBED_FLAGS=(--distribution developer-id)
+  if [[ "${CTRLX_CEF_ALLOW_MINIMAL_CODECS:-}" == 1 ]]; then
+    AB_EMBED_FLAGS+=(--allow-minimal)
+  fi
+  python3 "${SRCROOT}/scripts/cef_sdk_policy.py" verify-framework --framework "$AB_SOURCE" "${AB_EMBED_FLAGS[@]}"
   python3 "${SRCROOT}/scripts/macos_signing.py" verify "$AB_SOURCE" --team "${DEVELOPMENT_TEAM:?Missing archive team}"
+else
+  AB_EMBED_FLAGS=(--distribution local)
+  if [[ "${CTRLX_CEF_ALLOW_MINIMAL_CODECS:-}" == 1 ]]; then
+    AB_EMBED_FLAGS+=(--allow-minimal)
+  fi
+  python3 "${SRCROOT}/scripts/cef_sdk_policy.py" verify-framework --framework "$AB_SOURCE" "${AB_EMBED_FLAGS[@]}"
 fi
 for ab_component in "$AB_SOURCE"/Frameworks/*; do
   codesign --verify --deep --strict "$ab_component"

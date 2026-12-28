@@ -111,6 +111,9 @@
       ProbeNetworkPermission(client.browser, request, ^(NSDictionary *value, NSString *error) { self->Reply(id, value, error); });
       return true;
     }
+    if ([command isEqual:@"probe.file-dialog"]) {
+      Reply(id, ProbeFileDialog(client.browser, request)); return true;
+    }
     if ([command isEqual:@"probe.remote-view"]) {
       NSView* view = (__bridge NSView*)client.browser->GetHost()->GetWindowHandle();
       if ([request[@"action"] isEqual:@"hide"]) view.hidden = YES;
