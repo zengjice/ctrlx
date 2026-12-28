@@ -391,6 +391,14 @@
                     guard let self else { throw AgentForkError("Host is shutting down.") }
                     return try await prepareAgentForkSourceContext(source, scanMode: scanMode)
                 },
+                sourceContextWithOptions: { [weak self] source, scanMode, awaitModelCatalog in
+                    guard let self else { throw AgentForkError("Host is shutting down.") }
+                    return try await prepareAgentForkSourceContext(
+                        source,
+                        scanMode: scanMode,
+                        awaitModelCatalog: awaitModelCatalog
+                    )
+                },
                 sourceInvocation: { [weak self] source in
                     guard let self else { throw AgentForkError("Host is shutting down.") }
                     return try await agentForkSourceInvocation(source)
@@ -605,12 +613,14 @@
         func prepareAgentFork(
             _ source: AgentForkSource,
             expectedWorkspacePane: WorkspacePaneIdentity? = nil,
-            includeHandoffPreview: Bool = true
+            includeHandoffPreview: Bool = true,
+            awaitModelCatalog: Bool = true
         ) async throws -> AgentForkPreparation {
             try await agentForkService.prepare(
                 source,
                 expectedWorkspacePane: expectedWorkspacePane,
-                includeHandoffPreview: includeHandoffPreview
+                includeHandoffPreview: includeHandoffPreview,
+                awaitModelCatalog: awaitModelCatalog
             )
         }
 
@@ -5571,7 +5581,8 @@
                         let preparation = try await prepareAgentFork(
                             spec.source,
                             expectedWorkspacePane: command.expectedWorkspacePane,
-                            includeHandoffPreview: spec.includeHandoffPreview ?? true
+                            includeHandoffPreview: spec.includeHandoffPreview ?? true,
+                            awaitModelCatalog: spec.awaitModelCatalog ?? true
                         )
                         return CommandResponseMessage(commandId: command.id, success: true, forkPreparation: preparation)
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }

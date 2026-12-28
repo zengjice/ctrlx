@@ -479,23 +479,33 @@ struct AgentForkTests {
             agentSession: .init(paneId: "%1", pluginID: "codex"), claudeSessionID: UUID().uuidString
         )))
 
-        // Legacy payload omits `includeHandoffPreview` -> decodes as nil (Host defaults to true).
+        // Legacy payload omits `includeHandoffPreview` and `awaitModelCatalog` -> both decode as nil
+        // (Host defaults BOTH to `true` for full compatibility with older Viewers and CLI, R04).
+        let legacyJSON = try JSONEncoder().encode(["source": codex])
+        let decodedFromOldWire = try JSONDecoder().decode(PrepareAgentFork.self, from: legacyJSON)
+        #expect(decodedFromOldWire.includeHandoffPreview == nil)
+        #expect(decodedFromOldWire.awaitModelCatalog == nil)
+
         let legacy = PrepareAgentFork(source: codex)
         #expect(legacy.includeHandoffPreview == nil)
+        #expect(legacy.awaitModelCatalog == nil)
         let decodedLegacy = try JSONDecoder().decode(PrepareAgentFork.self, from: JSONEncoder().encode(legacy))
         #expect(decodedLegacy == legacy)
         #expect(decodedLegacy.includeHandoffPreview == nil)
+        #expect(decodedLegacy.awaitModelCatalog == nil)
 
-        // Lightweight native prepare passes explicit false.
-        let lightweight = PrepareAgentFork(source: codex, includeHandoffPreview: false)
+        // New Viewer initial lightweight prepare passes explicit `false` for both.
+        let lightweight = PrepareAgentFork(source: codex, includeHandoffPreview: false, awaitModelCatalog: false)
         let decodedLight = try JSONDecoder().decode(PrepareAgentFork.self, from: JSONEncoder().encode(lightweight))
         #expect(decodedLight == lightweight)
         #expect(decodedLight.includeHandoffPreview == false)
+        #expect(decodedLight.awaitModelCatalog == false)
 
-        // On-demand Handoff preview passes explicit true.
-        let full = PrepareAgentFork(source: codex, includeHandoffPreview: true)
+        // On-demand Handoff preview / deferred model catalog pass explicit `true`.
+        let full = PrepareAgentFork(source: codex, includeHandoffPreview: true, awaitModelCatalog: true)
         let decodedFull = try JSONDecoder().decode(PrepareAgentFork.self, from: JSONEncoder().encode(full))
         #expect(decodedFull == full)
         #expect(decodedFull.includeHandoffPreview == true)
+        #expect(decodedFull.awaitModelCatalog == true)
     }
 }

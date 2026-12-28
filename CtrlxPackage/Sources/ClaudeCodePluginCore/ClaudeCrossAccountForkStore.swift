@@ -3,6 +3,11 @@ import CtrlxPluginProtocol
 import Dependencies
 import DependenciesMacros
 import Foundation
+#if canImport(Darwin)
+    import Darwin
+#elseif canImport(Glibc)
+    import Glibc
+#endif
 
 /// Encodes project paths using Claude Code's exact `projects/` folder naming:
 /// 1. Resolve symlinks (`resolvingSymlinksInPath()`).
@@ -83,19 +88,11 @@ enum ClaudeCrossAccountForkCloner {
         let sourceFileURL = URL(fileURLWithPath: request.sourceFilePath).resolvingSymlinksInPath()
         let sourceProjectDir = sourceFileURL.deletingLastPathComponent()
 
-        let rawSourceData: Data
-        do {
-            rawSourceData = try Data(contentsOf: sourceFileURL)
-        } catch {
-            throw AgentForkError("Could not read the source Claude Code transcript: \(error.localizedDescription)")
+        guard fm.fileExists(atPath: sourceFileURL.path),
+              let sourceHandle = FileHandle(forReadingAtPath: sourceFileURL.path) else {
+            throw AgentForkError("Could not read the source Claude Code transcript.")
         }
-
-        let rewrittenData = try rewriteJSONLTranscript(
-            rawSourceData,
-            fromSessionID: request.sourceSessionID,
-            toSessionID: newSessionID,
-            requireNonEmpty: true
-        )
+        defer { try? sourceHandle.close() }
 
         let targetRootURL = URL(fileURLWithPath: request.targetConfigRoot).resolvingSymlinksInPath()
         let encodedTargetDirName = resolveTargetProjectDirectoryName(
@@ -105,6 +102,7 @@ enum ClaudeCrossAccountForkCloner {
         )
         let targetProjectsRoot = targetRootURL.appendingPathComponent("projects", isDirectory: true)
         let targetProjectDir = targetProjectsRoot.appendingPathComponent(encodedTargetDirName, isDirectory: true)
+        let targetProjectDirExisted = (try? fm.attributesOfItem(atPath: targetProjectDir.path)) != nil
 
         try ensureContainedTargetDirectory(
             targetProjectsRoot: targetProjectsRoot,
@@ -129,11 +127,33 @@ enum ClaudeCrossAccountForkCloner {
                 try? fm.removeItem(at: finalFileURL)
                 try? fm.removeItem(at: tempCompanionURL)
                 try? fm.removeItem(at: finalCompanionURL)
+                if !targetProjectDirExisted {
+                    // R10: Atomic `rmdir` fails safely with ENOTEMPTY if a concurrent
+                    // Fork wrote into the newly created shared project directory.
+                    _ = rmdir(targetProjectDir.path)
+                }
             }
         }
 
-        // Write transcript atomically with 0600 permissions before committing.
-        try rewrittenData.write(to: tempFileURL, options: .atomic)
+        // Stream-rewrite transcript directly to temp file with 0600 permissions
+        // to avoid holding 2-3x transcript bytes in memory or re-serializing via JSONSerialization.
+        guard fm.createFile(atPath: tempFileURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw AgentForkError("Could not create the target Claude Code transcript file.")
+        }
+        let outHandle = try FileHandle(forWritingTo: tempFileURL)
+        do {
+            try rewriteJSONLStream(
+                from: sourceHandle,
+                to: outHandle,
+                fromSessionID: request.sourceSessionID,
+                toSessionID: newSessionID,
+                requireNonEmpty: true
+            )
+            try outHandle.close()
+        } catch {
+            try? outHandle.close()
+            throw error
+        }
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempFileURL.path)
 
         // Clone optional companion `<sourceSessionID>/` directory (subagents / tool-results)
@@ -248,49 +268,245 @@ enum ClaudeCrossAccountForkCloner {
         toSessionID: String,
         requireNonEmpty: Bool
     ) throws -> Data {
-        let endedWithNewline = data.last == 0x0A
-        let segments = data.split(separator: 0x0A, omittingEmptySubsequences: false)
         var output = Data()
         output.reserveCapacity(data.count)
+        let context = JSONLRewriteContext(fromSessionID: fromSessionID, toSessionID: toSessionID)
+        var counts = JSONLRewriteCounts()
+
+        var cursor = data.startIndex
+        while cursor < data.endIndex {
+            if let nl = data[cursor...].firstIndex(of: 0x0A) {
+                try processJSONLLine(
+                    data[cursor..<nl],
+                    isTrailingWithoutNewline: false,
+                    context: context,
+                    counts: &counts,
+                    into: &output
+                )
+                cursor = data.index(after: nl)
+            } else {
+                try processJSONLLine(
+                    data[cursor..<data.endIndex],
+                    isTrailingWithoutNewline: true,
+                    context: context,
+                    counts: &counts,
+                    into: &output
+                )
+                break
+            }
+        }
+
+        try validateRewriteCounts(counts, requireNonEmpty: requireNonEmpty)
+        return output
+    }
+
+    private static func rewriteJSONLStream(
+        from inHandle: FileHandle,
+        to outHandle: FileHandle,
+        fromSessionID: String,
+        toSessionID: String,
+        requireNonEmpty: Bool
+    ) throws {
+        let context = JSONLRewriteContext(fromSessionID: fromSessionID, toSessionID: toSessionID)
+        var counts = JSONLRewriteCounts()
+        let readChunkSize = 256 * 1_024
+        let writeFlushThreshold = 512 * 1_024
+        var readBuffer = Data()
+        readBuffer.reserveCapacity(readChunkSize * 2)
+        var writeBuffer = Data()
+        writeBuffer.reserveCapacity(writeFlushThreshold + 64 * 1_024)
+        // R12: Track already-scanned offset so multi-chunk single lines stay O(N).
+        var scanOffset = 0
+
+        while true {
+            let chunk = try inHandle.read(upToCount: readChunkSize) ?? Data()
+            if chunk.isEmpty {
+                if !readBuffer.isEmpty {
+                    try processJSONLLine(
+                        readBuffer[readBuffer.startIndex..<readBuffer.endIndex],
+                        isTrailingWithoutNewline: true,
+                        context: context,
+                        counts: &counts,
+                        into: &writeBuffer
+                    )
+                }
+                break
+            }
+            readBuffer.append(chunk)
+            var cursor = readBuffer.startIndex
+            var searchStart = readBuffer.index(readBuffer.startIndex, offsetBy: scanOffset)
+            while let nl = readBuffer[searchStart...].firstIndex(of: 0x0A) {
+                try processJSONLLine(
+                    readBuffer[cursor..<nl],
+                    isTrailingWithoutNewline: false,
+                    context: context,
+                    counts: &counts,
+                    into: &writeBuffer
+                )
+                cursor = readBuffer.index(after: nl)
+                searchStart = cursor
+                if writeBuffer.count >= writeFlushThreshold {
+                    try outHandle.write(contentsOf: writeBuffer)
+                    writeBuffer.removeAll(keepingCapacity: true)
+                }
+            }
+            if cursor > readBuffer.startIndex {
+                if cursor == readBuffer.endIndex {
+                    readBuffer.removeAll(keepingCapacity: true)
+                } else {
+                    readBuffer.removeSubrange(readBuffer.startIndex..<cursor)
+                }
+            }
+            scanOffset = readBuffer.count
+        }
+
+        if !writeBuffer.isEmpty {
+            try outHandle.write(contentsOf: writeBuffer)
+            writeBuffer.removeAll(keepingCapacity: false)
+        }
+        try validateRewriteCounts(counts, requireNonEmpty: requireNonEmpty)
+    }
+
+    private struct JSONLRewriteCounts {
         var validRecordCount = 0
         var matchedSessionRecordCount = 0
+    }
 
-        for (index, slice) in segments.enumerated() {
-            var lineData = Data(slice)
-            if lineData.last == 0x0D {
-                lineData.removeLast()
+    private struct JSONLRewriteContext {
+        let fromSessionID: String
+        let toSessionID: String
+        let fromLowerASCII: [UInt8]?
+        let toRawJSONBytes: [UInt8]?
+
+        init(fromSessionID: String, toSessionID: String) {
+            self.fromSessionID = fromSessionID
+            self.toSessionID = toSessionID
+            let fromBytes = Array(fromSessionID.utf8)
+            if fromBytes.allSatisfy({ $0 >= 0x20 && $0 < 0x7F && $0 != 0x22 && $0 != 0x5C }) {
+                self.fromLowerASCII = fromBytes.map { ($0 >= 0x41 && $0 <= 0x5A) ? ($0 + 32) : $0 }
+            } else {
+                self.fromLowerASCII = nil
             }
-            let isBlankLine = lineData.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }
-            if isBlankLine {
-                continue
+            let toBytes = Array(toSessionID.utf8)
+            if toBytes.allSatisfy({ $0 >= 0x20 && $0 < 0x7F && $0 != 0x22 && $0 != 0x5C }) {
+                self.toRawJSONBytes = toBytes
+            } else {
+                self.toRawJSONBytes = nil
             }
-            let isLastSegment = index == segments.count - 1
-            guard String(data: lineData, encoding: .utf8) != nil else {
-                // Only tolerate an incomplete trailing fragment when the live source
-                // session was mid-append without a terminating newline.
-                if isLastSegment && !endedWithNewline {
-                    break
+        }
+    }
+
+    private enum FastJSONScanResult {
+        case valid(sessionIDValueRange: Range<Int>?)
+        case invalidJSON
+        case fallbackToFoundation
+    }
+
+    private static let sessionIDKeyBytes: [UInt8] = Array("sessionId".utf8)
+
+    private static func validateRewriteCounts(_ counts: JSONLRewriteCounts, requireNonEmpty: Bool) throws {
+        if requireNonEmpty {
+            guard counts.validRecordCount > 0 else {
+                throw AgentForkError("The source Claude Code transcript has no valid conversation records to fork.")
+            }
+            guard counts.matchedSessionRecordCount > 0 else {
+                throw AgentForkError("The source Claude Code transcript does not contain any records belonging to the source session.")
+            }
+        }
+    }
+
+    private static func processJSONLLine(
+        _ rawSlice: Data.SubSequence,
+        isTrailingWithoutNewline: Bool,
+        context: JSONLRewriteContext,
+        counts: inout JSONLRewriteCounts,
+        into output: inout Data
+    ) throws {
+        var end = rawSlice.endIndex
+        if end > rawSlice.startIndex, rawSlice[rawSlice.index(before: end)] == 0x0D {
+            end = rawSlice.index(before: end)
+        }
+        let lineSlice = rawSlice[rawSlice.startIndex..<end]
+        let isBlankLine = lineSlice.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }
+        if isBlankLine {
+            return
+        }
+
+        // Strict RFC 3629 UTF-8 validation directly over the line bytes (zero allocation).
+        let utf8Valid = lineSlice.withUnsafeBytes { raw -> Bool in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return true }
+            return isValidUTF8(ptr, count: raw.count)
+        }
+        guard utf8Valid else {
+            if isTrailingWithoutNewline {
+                return
+            }
+            throw AgentForkError("The source Claude Code transcript contains invalid UTF-8 bytes and cannot be forked safely.")
+        }
+
+        if let fromLower = context.fromLowerASCII, let toRaw = context.toRawJSONBytes {
+            let scanResult = lineSlice.withUnsafeBytes { raw -> FastJSONScanResult in
+                guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return .invalidJSON }
+                return scanRFC8259Line(ptr, count: raw.count)
+            }
+            switch scanResult {
+            case let .valid(valueRange):
+                counts.validRecordCount += 1
+                if let range = valueRange {
+                    let matches = lineSlice.withUnsafeBytes { raw -> Bool in
+                        guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+                        let len = range.upperBound - range.lowerBound
+                        guard len == fromLower.count else { return false }
+                        for i in 0..<len {
+                            let b = ptr[range.lowerBound + i]
+                            let lower = (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
+                            if lower != fromLower[i] { return false }
+                        }
+                        return true
+                    }
+                    if matches {
+                        counts.matchedSessionRecordCount += 1
+                        let start = lineSlice.startIndex
+                        output.append(lineSlice[start..<lineSlice.index(start, offsetBy: range.lowerBound)])
+                        output.append(contentsOf: toRaw)
+                        output.append(lineSlice[lineSlice.index(start, offsetBy: range.upperBound)..<lineSlice.endIndex])
+                        output.append(0x0A)
+                        return
+                    }
                 }
-                throw AgentForkError("The source Claude Code transcript contains invalid UTF-8 bytes and cannot be forked safely.")
+                output.append(lineSlice)
+                output.append(0x0A)
+                return
+            case .invalidJSON:
+                if isTrailingWithoutNewline {
+                    return
+                }
+                throw AgentForkError("The source Claude Code transcript contains a corrupted JSON record and cannot be forked safely.")
+            case .fallbackToFoundation:
+                break
             }
+        }
+
+        // Fallback path for escaped top-level keys, escaped/duplicate `sessionId`,
+        // `\u` surrogate edge cases, or non-ASCII session IDs.
+        try autoreleasepool {
+            let lineData = Data(lineSlice)
             let parsedObject: Any
             do {
                 parsedObject = try JSONSerialization.jsonObject(with: lineData)
             } catch {
-                // If the live source session was mid-append on the final segment
-                // (file did not end with '\n'), drop only the incomplete fragment.
-                if isLastSegment && !endedWithNewline {
-                    break
+                if isTrailingWithoutNewline {
+                    return
                 }
                 throw AgentForkError("The source Claude Code transcript contains a corrupted JSON record and cannot be forked safely.")
             }
 
-            validRecordCount += 1
+            counts.validRecordCount += 1
             if var dict = parsedObject as? [String: Any],
                let existingID = dict["sessionId"] as? String,
-               existingID.caseInsensitiveCompare(fromSessionID) == .orderedSame {
-                matchedSessionRecordCount += 1
-                dict["sessionId"] = toSessionID
+               existingID.caseInsensitiveCompare(context.fromSessionID) == .orderedSame {
+                counts.matchedSessionRecordCount += 1
+                dict["sessionId"] = context.toSessionID
                 let rewritten = try JSONSerialization.data(
                     withJSONObject: dict,
                     options: [.withoutEscapingSlashes]
@@ -301,16 +517,278 @@ enum ClaudeCrossAccountForkCloner {
             }
             output.append(0x0A)
         }
+    }
 
-        if requireNonEmpty {
-            guard validRecordCount > 0 else {
-                throw AgentForkError("The source Claude Code transcript has no valid conversation records to fork.")
+    private static func isValidUTF8(_ bytes: UnsafePointer<UInt8>, count: Int) -> Bool {
+        var i = 0
+        while i < count {
+            let b0 = bytes[i]
+            if b0 < 0x80 {
+                i += 1
+                continue
             }
-            guard matchedSessionRecordCount > 0 else {
-                throw AgentForkError("The source Claude Code transcript does not contain any records belonging to the source session.")
+            if b0 >= 0xC2, b0 <= 0xDF {
+                guard i + 1 < count, (bytes[i + 1] & 0xC0) == 0x80 else { return false }
+                i += 2
+            } else if b0 >= 0xE0, b0 <= 0xEF {
+                guard i + 2 < count else { return false }
+                let b1 = bytes[i + 1]
+                let b2 = bytes[i + 2]
+                guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80 else { return false }
+                if b0 == 0xE0, b1 < 0xA0 { return false } // overlong
+                if b0 == 0xED, b1 >= 0xA0 { return false } // UTF-16 surrogates U+D800..U+DFFF
+                i += 3
+            } else if b0 >= 0xF0, b0 <= 0xF4 {
+                guard i + 3 < count else { return false }
+                let b1 = bytes[i + 1]
+                let b2 = bytes[i + 2]
+                let b3 = bytes[i + 3]
+                guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80, (b3 & 0xC0) == 0x80 else { return false }
+                if b0 == 0xF0, b1 < 0x90 { return false } // overlong
+                if b0 == 0xF4, b1 > 0x8F { return false } // > U+10FFFF
+                i += 4
+            } else {
+                return false
             }
         }
-        return output
+        return true
+    }
+
+    /// Strict single-pass RFC 8259 JSON validator that also captures the exact
+    /// unescaped string byte range of a top-level `"sessionId"` property.
+    /// Returns `.fallbackToFoundation` for any `\u` escape inside a top-level key
+    /// or `"sessionId"` value, duplicate top-level `"sessionId"` keys, surrogate
+    /// escapes, or extreme nesting so `JSONSerialization` remains the authority.
+    private static func scanRFC8259Line(_ bytes: UnsafePointer<UInt8>, count: Int) -> FastJSONScanResult {
+        var idx = 0
+        var sessionIDRange: Range<Int>?
+        var needsFallback = false
+
+        func skipWS() {
+            while idx < count {
+                let b = bytes[idx]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    idx += 1
+                } else {
+                    break
+                }
+            }
+        }
+
+        @inline(__always)
+        func isHexDigit(_ b: UInt8) -> Bool {
+            (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+        }
+
+        func hexValue(_ b: UInt8) -> UInt16 {
+            if b >= 0x30 && b <= 0x39 { return UInt16(b - 0x30) }
+            if b >= 0x41 && b <= 0x46 { return UInt16(b - 0x41 + 10) }
+            return UInt16(b - 0x61 + 10)
+        }
+
+        // Returns (contentRange, hadEscape) or nil on invalid JSON string.
+        func parseString() -> (range: Range<Int>, hadEscape: Bool)? {
+            guard idx < count, bytes[idx] == 0x22 else { return nil }
+            idx += 1
+            let start = idx
+            var hadEscape = false
+            while idx < count {
+                let b = bytes[idx]
+                if b == 0x22 {
+                    let end = idx
+                    idx += 1
+                    return (start..<end, hadEscape)
+                }
+                if b < 0x20 {
+                    return nil
+                }
+                if b == 0x5C {
+                    hadEscape = true
+                    idx += 1
+                    guard idx < count else { return nil }
+                    let esc = bytes[idx]
+                    switch esc {
+                    case 0x22, 0x5C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74:
+                        idx += 1
+                    case 0x75: // \uXXXX
+                        guard idx + 4 < count else { return nil }
+                        let h0 = bytes[idx + 1]
+                        let h1 = bytes[idx + 2]
+                        let h2 = bytes[idx + 3]
+                        let h3 = bytes[idx + 4]
+                        guard isHexDigit(h0), isHexDigit(h1), isHexDigit(h2), isHexDigit(h3) else {
+                            return nil
+                        }
+                        let codeUnit = (hexValue(h0) << 12) | (hexValue(h1) << 8) | (hexValue(h2) << 4) | hexValue(h3)
+                        idx += 5
+                        if codeUnit >= 0xD800 && codeUnit <= 0xDFFF {
+                            // Let Foundation handle UTF-16 surrogate pair semantics identically.
+                            needsFallback = true
+                        }
+                    default:
+                        return nil
+                    }
+                    continue
+                }
+                idx += 1
+            }
+            return nil
+        }
+
+        func parseNumber() -> Bool {
+            if idx < count, bytes[idx] == 0x2D { // '-'
+                idx += 1
+            }
+            guard idx < count else { return false }
+            let first = bytes[idx]
+            if first == 0x30 { // '0'
+                idx += 1
+            } else if first >= 0x31 && first <= 0x39 { // '1'..'9'
+                idx += 1
+                while idx < count, bytes[idx] >= 0x30 && bytes[idx] <= 0x39 {
+                    idx += 1
+                }
+            } else {
+                return false
+            }
+            if idx < count, bytes[idx] == 0x2E { // '.'
+                idx += 1
+                guard idx < count, bytes[idx] >= 0x30 && bytes[idx] <= 0x39 else { return false }
+                while idx < count, bytes[idx] >= 0x30 && bytes[idx] <= 0x39 {
+                    idx += 1
+                }
+            }
+            if idx < count, bytes[idx] == 0x65 || bytes[idx] == 0x45 { // 'e' / 'E'
+                idx += 1
+                if idx < count, bytes[idx] == 0x2B || bytes[idx] == 0x2D {
+                    idx += 1
+                }
+                guard idx < count, bytes[idx] >= 0x30 && bytes[idx] <= 0x39 else { return false }
+                while idx < count, bytes[idx] >= 0x30 && bytes[idx] <= 0x39 {
+                    idx += 1
+                }
+            }
+            return true
+        }
+
+        func parseValue(depth: Int) -> Bool {
+            if depth > 256 {
+                needsFallback = true
+                return false
+            }
+            skipWS()
+            guard idx < count else { return false }
+            switch bytes[idx] {
+            case 0x7B: // '{'
+                idx += 1
+                skipWS()
+                if idx < count, bytes[idx] == 0x7D {
+                    idx += 1
+                    return true
+                }
+                let isTopLevelObject = (depth == 0)
+                while true {
+                    skipWS()
+                    guard let key = parseString() else { return false }
+                    var isSessionIDKey = false
+                    if isTopLevelObject {
+                        if key.hadEscape {
+                            needsFallback = true
+                            return false
+                        }
+                        if key.range.count == sessionIDKeyBytes.count {
+                            isSessionIDKey = sessionIDKeyBytes.withUnsafeBufferPointer { keyBuf in
+                                memcmp(bytes.advanced(by: key.range.lowerBound), keyBuf.baseAddress, sessionIDKeyBytes.count) == 0
+                            }
+                        }
+                    }
+                    skipWS()
+                    guard idx < count, bytes[idx] == 0x3A else { return false } // ':'
+                    idx += 1
+                    skipWS()
+                    if isSessionIDKey {
+                        if sessionIDRange != nil {
+                            needsFallback = true
+                            return false
+                        }
+                        if idx < count, bytes[idx] == 0x22 {
+                            guard let val = parseString() else { return false }
+                            if val.hadEscape {
+                                needsFallback = true
+                                return false
+                            }
+                            sessionIDRange = val.range
+                        } else {
+                            guard parseValue(depth: depth + 1) else { return false }
+                        }
+                    } else {
+                        guard parseValue(depth: depth + 1) else { return false }
+                    }
+                    skipWS()
+                    guard idx < count else { return false }
+                    if bytes[idx] == 0x2C { // ','
+                        idx += 1
+                        continue
+                    }
+                    if bytes[idx] == 0x7D { // '}'
+                        idx += 1
+                        return true
+                    }
+                    return false
+                }
+            case 0x5B: // '['
+                idx += 1
+                skipWS()
+                if idx < count, bytes[idx] == 0x5D {
+                    idx += 1
+                    return true
+                }
+                while true {
+                    guard parseValue(depth: depth + 1) else { return false }
+                    skipWS()
+                    guard idx < count else { return false }
+                    if bytes[idx] == 0x2C {
+                        idx += 1
+                        continue
+                    }
+                    if bytes[idx] == 0x5D {
+                        idx += 1
+                        return true
+                    }
+                    return false
+                }
+            case 0x22: // '"'
+                return parseString() != nil
+            case 0x74: // true
+                guard idx + 4 <= count,
+                      bytes[idx + 1] == 0x72, bytes[idx + 2] == 0x75, bytes[idx + 3] == 0x65 else { return false }
+                idx += 4
+                return true
+            case 0x66: // false
+                guard idx + 5 <= count,
+                      bytes[idx + 1] == 0x61, bytes[idx + 2] == 0x6C, bytes[idx + 3] == 0x73, bytes[idx + 4] == 0x65 else { return false }
+                idx += 5
+                return true
+            case 0x6E: // null
+                guard idx + 4 <= count,
+                      bytes[idx + 1] == 0x75, bytes[idx + 2] == 0x6C, bytes[idx + 3] == 0x6C else { return false }
+                idx += 4
+                return true
+            case 0x2D, 0x30...0x39:
+                return parseNumber()
+            default:
+                return false
+            }
+        }
+
+        let ok = parseValue(depth: 0)
+        if needsFallback {
+            return .fallbackToFoundation
+        }
+        guard ok else { return .invalidJSON }
+        skipWS()
+        guard idx == count else { return .invalidJSON }
+        return .valid(sessionIDValueRange: sessionIDRange)
     }
 
     private static func copyCompanionDirectory(
@@ -371,14 +849,28 @@ enum ClaudeCrossAccountForkCloner {
                     attributes: [.posixPermissions: 0o700]
                 )
                 if itemURL.pathExtension.lowercased() == "jsonl" {
-                    let data = try Data(contentsOf: itemURL)
-                    let rewritten = try rewriteJSONLTranscript(
-                        data,
-                        fromSessionID: fromSessionID,
-                        toSessionID: toSessionID,
-                        requireNonEmpty: false
-                    )
-                    try rewritten.write(to: targetURL, options: .atomic)
+                    // R12: Stream companion `.jsonl` files too instead of loading entire files into memory.
+                    guard let companionIn = FileHandle(forReadingAtPath: itemURL.path) else {
+                        throw AgentForkError("Could not read source Claude Code companion transcript.")
+                    }
+                    defer { try? companionIn.close() }
+                    guard fm.createFile(atPath: targetURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                        throw AgentForkError("Could not create target Claude Code companion transcript.")
+                    }
+                    let companionOut = try FileHandle(forWritingTo: targetURL)
+                    do {
+                        try rewriteJSONLStream(
+                            from: companionIn,
+                            to: companionOut,
+                            fromSessionID: fromSessionID,
+                            toSessionID: toSessionID,
+                            requireNonEmpty: false
+                        )
+                        try companionOut.close()
+                    } catch {
+                        try? companionOut.close()
+                        throw error
+                    }
                 } else {
                     try fm.copyItem(at: itemURL, to: targetURL)
                 }

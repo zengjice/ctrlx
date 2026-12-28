@@ -35,6 +35,7 @@ final class AgentForkService {
     private let sourceSettings: @MainActor (AgentForkSource) async throws -> AgentForkPreparation.SourceSettings?
     private let sourceContext: (@MainActor (AgentForkSource) async throws -> PreparedSourceContext)?
     private let sourceContextWithScan: (@MainActor (AgentForkSource, AgentCommandScanMode) async throws -> PreparedSourceContext)?
+    private let sourceContextWithOptions: (@MainActor (AgentForkSource, AgentCommandScanMode, Bool) async throws -> PreparedSourceContext)?
     private let sourceInvocation: (@MainActor (AgentForkSource) async throws -> AgentResumeInvocation)?
     private let sourceInvocationWithOptions: (@MainActor (AgentForkSource, AgentCommandScanMode, Bool) async throws -> AgentResumeInvocation)?
     private let providerOptions: (@MainActor (String) async -> [AgentProviderOption])?
@@ -57,6 +58,7 @@ final class AgentForkService {
         sourceSettings: @escaping @MainActor (AgentForkSource) async throws -> AgentForkPreparation.SourceSettings? = { _ in nil },
         sourceContext: (@MainActor (AgentForkSource) async throws -> PreparedSourceContext)? = nil,
         sourceContextWithScan: (@MainActor (AgentForkSource, AgentCommandScanMode) async throws -> PreparedSourceContext)? = nil,
+        sourceContextWithOptions: (@MainActor (AgentForkSource, AgentCommandScanMode, Bool) async throws -> PreparedSourceContext)? = nil,
         sourceInvocation: (@MainActor (AgentForkSource) async throws -> AgentResumeInvocation)? = nil,
         sourceInvocationWithOptions: (@MainActor (AgentForkSource, AgentCommandScanMode, Bool) async throws -> AgentResumeInvocation)? = nil,
         providerOptions: (@MainActor (String) async -> [AgentProviderOption])? = nil,
@@ -76,6 +78,7 @@ final class AgentForkService {
         self.sourceSettings = sourceSettings
         self.sourceContext = sourceContext
         self.sourceContextWithScan = sourceContextWithScan
+        self.sourceContextWithOptions = sourceContextWithOptions
         self.sourceInvocation = sourceInvocation
         self.sourceInvocationWithOptions = sourceInvocationWithOptions
         self.providerOptions = providerOptions
@@ -98,7 +101,8 @@ final class AgentForkService {
     func prepare(
         _ expected: AgentForkSource,
         expectedWorkspacePane: WorkspacePaneIdentity? = nil,
-        includeHandoffPreview: Bool = true
+        includeHandoffPreview: Bool = true,
+        awaitModelCatalog: Bool = true
     ) async throws -> AgentForkPreparation {
         let initialScan = await performRefresh()
         let captured = try validatedSource(expected, identity: expectedWorkspacePane)
@@ -112,8 +116,9 @@ final class AgentForkService {
             validatedAgent = nil
         }
 
-        // Run read-only Git worktree inspection concurrently with source/plugin
-        // preparation instead of waiting serially after plugin preflight.
+        // Run read-only Git worktree inspection (and lightweight Handoff target/
+        // ancestor lookup when preview export is deferred) concurrently with
+        // source/plugin preparation instead of waiting serially.
         enum WorktreeInspectOutcome: Sendable {
             case ready(AgentForkWorktree)
             case unavailable(String)
@@ -130,13 +135,22 @@ final class AgentForkService {
                 return .unavailable(error.localizedDescription)
             }
         }()
+        let overlapLightweightHandoff = captured.supportsFork && !includeHandoffPreview && prepareHandoffWithOptions != nil
+        async let concurrentHandoffOutcome: AgentHandoffService.PreparationResult? = {
+            guard overlapLightweightHandoff, let prepareHandoffWithOptions else { return nil }
+            return await prepareHandoffWithOptions(captured, expectedWorkspacePane, false)
+        }()
 
         let settings: AgentForkPreparation.SourceSettings?
         let providers: [AgentProviderOption]?
         let resolvedProviderModelOptions: [String: [AgentModelOption]]?
         if let agent = validatedAgent {
             let preloadedInvocation: AgentResumeInvocation?
-            if let sourceContextWithScan {
+            if let sourceContextWithOptions {
+                let context = try await sourceContextWithOptions(captured, initialScan, awaitModelCatalog)
+                settings = context.settings
+                preloadedInvocation = context.invocation
+            } else if let sourceContextWithScan {
                 let context = try await sourceContextWithScan(captured, initialScan)
                 settings = context.settings
                 preloadedInvocation = context.invocation
@@ -220,7 +234,9 @@ final class AgentForkService {
         } else {
             _ = try validatedSource(captured)
         }
-        let handoff: AgentHandoffService.PreparationResult? = if let prepareHandoffWithOptions {
+        let handoff: AgentHandoffService.PreparationResult? = if overlapLightweightHandoff {
+            await concurrentHandoffOutcome
+        } else if let prepareHandoffWithOptions {
             await prepareHandoffWithOptions(captured, expectedWorkspacePane, includeHandoffPreview)
         } else {
             await prepareHandoff?(captured, expectedWorkspacePane)
@@ -341,13 +357,21 @@ final class AgentForkService {
                 )
             }
             _ = try validate(source)
+            let postWorktreeScan: AgentCommandScanMode
             if let worktree = request.worktree {
                 @Dependency(AgentForkWorktreeClient.self) var worktrees
                 guard let sourceDirectory else { throw AgentForkError("The source directory is unavailable.") }
                 directory = try await worktrees.create(sourceDirectory, worktree)
                 createdWorktree = directory
+                // Worktree checkout can take seconds; re-scan source process/pane state
+                // before any post-worktree native copy or launch.
+                postWorktreeScan = await performRefresh()
+            } else {
+                // Non-worktree Fork just ran `initialScan` immediately before resolving
+                // `directory` (or already validated via `prebuiltCommand`), avoiding a
+                // duplicate full-server tmux scan while preserving `validateForkProcess`.
+                postWorktreeScan = initialScan
             }
-            let postWorktreeScan = await performRefresh()
             _ = try validate(source)
             // Some engines create a native conversation while building the command.
             // A later failure to open the tmux window cannot undo that Fork.
@@ -550,13 +574,18 @@ final class AgentForkService {
         includeLiveModels: Bool = true
     ) async throws -> AgentForkLaunch {
         if let selecting = agent as? any AgentProviderForking {
-            let invocation = try await resolveSourceInvocation(
-                for: agent,
-                source: source,
-                preloadedInvocation: preloadedInvocation,
-                scanMode: scanMode,
-                includeLiveModels: includeLiveModels
-            )
+            let invocation: AgentResumeInvocation?
+            do {
+                invocation = try await resolveSourceInvocation(
+                    for: agent,
+                    source: source,
+                    preloadedInvocation: preloadedInvocation,
+                    scanMode: scanMode,
+                    includeLiveModels: includeLiveModels
+                )
+            } catch {
+                throw AgentForkPreflightError(error)
+            }
             return try await selecting.commandForFork(
                 sessionID: source.sessionID,
                 projectPath: projectPath,
@@ -572,15 +601,20 @@ final class AgentForkService {
             throw AgentForkError("This Agent does not support customizing Model and Reasoning Effort when Forking.")
         }
         if let locating = agent as? any AgentSourceSessionForking {
-            guard
-                let invocation = try await resolveSourceInvocation(
+            let invocation: AgentResumeInvocation?
+            do {
+                invocation = try await resolveSourceInvocation(
                     for: agent,
                     source: source,
                     preloadedInvocation: preloadedInvocation,
                     scanMode: scanMode,
                     includeLiveModels: includeLiveModels
-                ) else {
-                throw AgentForkError("The source Agent process configuration is unavailable.")
+                )
+            } catch {
+                throw AgentForkPreflightError(error)
+            }
+            guard let invocation else {
+                throw AgentForkPreflightError(AgentForkError("The source Agent process configuration is unavailable."))
             }
             return try await locating.commandForFork(sessionID: source.sessionID, projectPath: projectPath, locatingWith: invocation)
         }

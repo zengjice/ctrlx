@@ -244,11 +244,11 @@ struct AgentModelCatalogScopeKey: Hashable, Sendable {
             var idx = 0
             while idx < arguments.count {
                 let value = arguments[idx]
-                if ["-c", "--config"].contains(value), idx + 1 < arguments.count {
+                if ["-c", "--config", "-p", "--profile"].contains(value), idx + 1 < arguments.count {
                     extracted.append(value)
                     extracted.append(arguments[idx + 1])
                     idx += 2
-                } else if value.hasPrefix("--config=") {
+                } else if value.hasPrefix("--config=") || value.hasPrefix("--profile=") {
                     extracted.append(value)
                     idx += 1
                 } else {
@@ -538,6 +538,11 @@ final class AgentModelCatalogCache {
         let needsBackgroundRetry: Bool
     }
 
+    enum CachedOrWarmingResolution: Sendable {
+        case hit(Resolution)
+        case warming
+    }
+
     private struct CacheEntry {
         let pluginID: String
         let models: [AgentModelOption]
@@ -683,6 +688,62 @@ final class AgentModelCatalogCache {
             diskURL: diskURL,
             fetch: fetch
         )
+    }
+
+    /// Non-blocking resolution used by `Checking source…` (`prepareAgentForkSourceContext`):
+    /// returns immediately on fresh or stale-usable RAM/disk cache hits (scheduling
+    /// background SWR when stale), and on a cold miss kicks off a background
+    /// single-flight discovery without blocking the Fork dialog for multi-second
+    /// CLI probes (`agy models` ~6.4s, `claude` ~0.5–1.2s). Subsequent callers
+    /// (including `fork()` or Model Picker) coalesce onto that in-flight task.
+    func resolveCachedOrWarm(
+        key: AgentModelCatalogScopeKey,
+        diskURL: URL?,
+        fetch: @escaping @Sendable () async throws -> [AgentModelOption]
+    ) -> CachedOrWarmingResolution {
+        loadDiskCacheIfNeeded(from: diskURL)
+        let nowMono = ContinuousClock.now
+        let nowWall = Date()
+        let startGlobal = globalGeneration
+        let startPlugin = pluginGenerations[key.pluginID, default: 0]
+
+        if let entry = entries[key.digest] {
+            if let mono = entry.monotonicUpdatedAt, nowMono - mono < freshTTL {
+                return .hit(Resolution(
+                    models: entry.models,
+                    scopeDigest: key.digest,
+                    version: entry.version,
+                    fromStaleCache: false
+                ))
+            }
+            if nowWall.timeIntervalSince(entry.updatedAt) < Self.staleUsableTTL {
+                scheduleBackgroundRefreshIfAllowed(
+                    key: key,
+                    globalGen: startGlobal,
+                    pluginGen: startPlugin,
+                    diskURL: diskURL,
+                    nowMono: nowMono,
+                    fetch: fetch
+                )
+                return .hit(Resolution(
+                    models: entry.models,
+                    scopeDigest: key.digest,
+                    version: entry.version,
+                    fromStaleCache: true
+                ))
+            }
+            entries.removeValue(forKey: key.digest)
+        }
+
+        scheduleBackgroundRefreshIfAllowed(
+            key: key,
+            globalGen: startGlobal,
+            pluginGen: startPlugin,
+            diskURL: diskURL,
+            nowMono: nowMono,
+            fetch: fetch
+        )
+        return .warming
     }
 
     func invalidate(pluginID: String) {

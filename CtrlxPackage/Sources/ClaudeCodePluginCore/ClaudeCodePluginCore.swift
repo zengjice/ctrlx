@@ -46,6 +46,8 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
     /// can translate the structured answer into keystrokes (spec §7.1).
     private var pendingRequests: [String: PendingRequest] = [:]
 
+    var forkDefaultModelCache: [ClaudeForkDefaultModelCacheKey: ClaudeForkDefaultModelCacheEntry] = [:]
+
     #if os(macOS)
         private var watchers: [ClaudeCodeProjectsWatcher] = []
     #endif
@@ -62,6 +64,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
     }
 
     public func managedAccountRootsChanged() async {
+        forkDefaultModelCache.removeAll()
         await refreshProjects()
         #if os(macOS)
             stopWatchers()
@@ -1235,6 +1238,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
         let foldersChanged = decoded.additionalConfigFolders != settings.additionalConfigFolders
         settings = decoded
         command = decoded.commandPath
+        forkDefaultModelCache.removeAll()
         #if os(macOS)
             if foldersChanged {
                 stopWatchers()

@@ -69,7 +69,8 @@ extension AppCoordinator {
         paneID: String,
         workflowInput: AgentWorkflowModelInput? = nil,
         expectedConversationID: String? = nil,
-        requireActivePane: Bool = false
+        requireActivePane: Bool = false,
+        nonBlockingColdCatalog: Bool = false
     ) async throws -> AgentModelSnapshot {
         let start = ContinuousClock.now
         let deadline = start + (request.selection != nil ? .seconds(12) : .seconds(10))
@@ -92,15 +93,28 @@ extension AppCoordinator {
         do {
             let value: AgentModelSnapshot
             if request.selection == nil {
-                value = try await agentModelReads.read(paneID: paneID, identity: request.workspacePane, refresh: request.refresh, expectedConversationID: resolvedExpectedConversationID) { [self] in
-                    try await performAgentModels(
+                if nonBlockingColdCatalog && !request.refresh {
+                    value = try await performAgentModels(
                         request,
                         paneID: paneID,
                         workflowInput: workflowInput,
                         expectedConversationID: resolvedExpectedConversationID,
                         requireActivePane: requireActivePane,
+                        nonBlockingColdCatalog: true,
                         deadline: deadline
                     )
+                } else {
+                    value = try await agentModelReads.read(paneID: paneID, identity: request.workspacePane, refresh: request.refresh, expectedConversationID: resolvedExpectedConversationID) { [self] in
+                        try await performAgentModels(
+                            request,
+                            paneID: paneID,
+                            workflowInput: workflowInput,
+                            expectedConversationID: resolvedExpectedConversationID,
+                            requireActivePane: requireActivePane,
+                            nonBlockingColdCatalog: false,
+                            deadline: deadline
+                        )
+                    }
                 }
             } else {
                 try await agentModelReads.waitForRead(paneID: paneID, identity: request.workspacePane, deadline: deadline)
@@ -113,6 +127,7 @@ extension AppCoordinator {
                     workflowInput: workflowInput,
                     expectedConversationID: resolvedExpectedConversationID,
                     requireActivePane: requireActivePane,
+                    nonBlockingColdCatalog: false,
                     deadline: deadline
                 )
             }
@@ -161,17 +176,19 @@ extension AppCoordinator {
         workflowInput: AgentWorkflowModelInput?,
         expectedConversationID: String?,
         requireActivePane: Bool,
+        nonBlockingColdCatalog: Bool = false,
         deadline: ContinuousClock.Instant
     ) async throws -> AgentModelSnapshot {
         @Dependency(AgentSessionIdentityClient.self) var identities
         let identityClient = identities
         @Dependency(WorkspaceAgentProcessClient.self) var processes
-        if request.selection == nil {
+        let trackRequest = request.selection == nil && !nonBlockingColdCatalog
+        if trackRequest {
             guard !agentModelRequests.contains(paneID) else { throw AgentModelError("Model controls are refreshing. Try again shortly.") }
             agentModelRequests.insert(paneID)
         }
         defer {
-            if request.selection == nil {
+            if trackRequest {
                 agentModelRequests.remove(paneID)
             }
         }
@@ -445,6 +462,49 @@ extension AppCoordinator {
                         throw AgentModelError(issue)
                     }
                     cache = AgentModelRuntimeCache(runtimeID: runtime, models: [], pluginID: currentPane.agentSession?.pluginID, conversationID: verifiedConversationID, unavailableReason: issue, catalogGeneration: startCatalogGeneration)
+                } else if nonBlockingColdCatalog && !request.refresh && request.selection == nil {
+                    // R03: Enforce prerequisite gates (`--profile`, managed isolation, API key)
+                    // BEFORE consulting or warming shared cache so forbidden sessions never
+                    // inherit an ordinary session's warm catalog.
+                    try await provider.validateModelDiscoveryPrerequisites(context)
+                    let key = AgentModelCatalogScopeKey.make(
+                        pluginID: candidate.pluginID,
+                        context: context,
+                        pluginSettingsData: pluginSettingsData(id: candidate.pluginID)
+                    )
+                    switch agentModelCatalogCache.resolveCachedOrWarm(
+                        key: key,
+                        diskURL: agentModelCatalogDiskURL,
+                        fetch: {
+                            try await provider.modelOptions(context)
+                        }
+                    ) {
+                    case let .hit(resolution):
+                        try validateCatalogGeneration()
+                        cache = AgentModelRuntimeCache(
+                            runtimeID: runtime,
+                            models: resolution.models,
+                            pluginID: currentPane.agentSession?.pluginID,
+                            conversationID: verifiedConversationID,
+                            catalogScopeDigest: resolution.version > 0 ? resolution.scopeDigest : nil,
+                            catalogVersion: resolution.version > 0 ? resolution.version : nil,
+                            catalogIsStale: resolution.fromStaleCache,
+                            catalogGeneration: startCatalogGeneration
+                        )
+                    case .warming:
+                        try validateConversation()
+                        try validateCatalogGeneration()
+                        recordAgentModelDiagnostic(paneID: paneID, phase: "catalog-warming", since: catalogStart)
+                        return AgentModelSnapshot(
+                            runtimeID: runtime,
+                            models: [],
+                            selection: nil,
+                            unavailableReason: nil,
+                            conversationID: verifiedConversationID,
+                            controlTransport: .terminalCommand,
+                            allowsSwitchWhileWorking: false
+                        )
+                    }
                 } else {
                     let resolution = try await resolveModelCatalog(
                         pluginID: candidate.pluginID,

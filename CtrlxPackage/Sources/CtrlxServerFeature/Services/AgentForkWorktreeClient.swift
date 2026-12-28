@@ -63,8 +63,13 @@ actor AgentForkWorktreeManager {
         guard AgentForkWorktree.isValidName(request.name) else {
             throw AgentForkError("Use a worktree name starting with a letter or number, followed by letters, numbers, ., _ or -.")
         }
-        let plan = try await inspect(directory, includeStatus: !request.allowUncommittedChanges)
-        try validate(plan, request: request)
+        // Inspect repo root, HEAD, and primary worktree without running `git status`
+        // twice: status is run right before directory creation / checkout once all
+        // parallel branch and ignore-rule checks have settled (R08).
+        let plan = try await inspect(directory, includeStatus: false)
+        guard plan.head == request.expectedHead else {
+            throw AgentForkError("Source HEAD changed. Refresh the worktree preview or reopen the form to review the new base commit.")
+        }
         let path = plan.directory(name: request.name)
         let branch = request.name
         let files = FileManager.default
@@ -87,11 +92,25 @@ actor AgentForkWorktreeManager {
         guard parent.resolvingSymlinksInPath().path == plan.primaryRoot + "/.worktrees" else {
             throw AgentForkError("The .worktrees directory must not redirect outside the primary repository.")
         }
-        try files.createDirectory(at: parent, withIntermediateDirectories: true)
         if !alreadyIgnored {
+            // Reject dirty working trees before creating `.worktrees` or editing `info/exclude`,
+            // then re-verify both HEAD and status after the exclude write completes.
+            if !request.allowUncommittedChanges {
+                let dirty = try await gitCancellable(plan.repositoryRoot, ["status", "--porcelain", "--untracked-files=normal"])
+                guard dirty.isEmpty else {
+                    throw AgentForkError("The source has uncommitted or untracked files. Confirm that they will not be copied into the new worktree.")
+                }
+            }
+            try files.createDirectory(at: parent, withIntermediateDirectories: true)
             try await ignoreWorktrees(in: plan.primaryRoot, name: request.name)
+            try await reverifyBeforeCheckout(directory: directory, repositoryRoot: plan.repositoryRoot, request: request, includeStatus: true)
+        } else {
+            // All parallel probes have settled and no ignore-file mutation is needed:
+            // run the single HEAD + working-tree status check immediately before
+            // creating `.worktrees` and invoking `git worktree add` (R08).
+            try await reverifyBeforeCheckout(directory: directory, repositoryRoot: plan.repositoryRoot, request: request, includeStatus: true)
+            try files.createDirectory(at: parent, withIntermediateDirectories: true)
         }
-        try await reverifyBeforeCheckout(directory: directory, repositoryRoot: plan.repositoryRoot, request: request)
         do {
             _ = try await git(plan.repositoryRoot, ["worktree", "add", "-b", branch, "--", path, plan.head], timeout: 120)
             let target = plan.relativeDirectory.isEmpty ? path : (path as NSString).appendingPathComponent(plan.relativeDirectory)
@@ -107,10 +126,11 @@ actor AgentForkWorktreeManager {
     private func reverifyBeforeCheckout(
         directory: String,
         repositoryRoot: String,
-        request: ForkAgentSession.Worktree
+        request: ForkAgentSession.Worktree,
+        includeStatus: Bool
     ) async throws {
         async let headTask = gitCancellable(directory, ["rev-parse", "--verify", "HEAD"])
-        async let dirtyTask: String = request.allowUncommittedChanges
+        async let dirtyTask: String = (!includeStatus || request.allowUncommittedChanges)
             ? ""
             : try await gitCancellable(repositoryRoot, ["status", "--porcelain", "--untracked-files=normal"])
         let head = try await headTask
@@ -119,13 +139,6 @@ actor AgentForkWorktreeManager {
             throw AgentForkError("Source HEAD changed. Refresh the worktree preview or reopen the form to review the new base commit.")
         }
         guard dirty.isEmpty || request.allowUncommittedChanges else {
-            throw AgentForkError("The source has uncommitted or untracked files. Confirm that they will not be copied into the new worktree.")
-        }
-    }
-
-    private func validate(_ plan: AgentForkWorktree, request: ForkAgentSession.Worktree) throws {
-        guard plan.head == request.expectedHead else { throw AgentForkError("Source HEAD changed. Refresh the worktree preview or reopen the form to review the new base commit.") }
-        guard !plan.hasUncommittedChanges || request.allowUncommittedChanges else {
             throw AgentForkError("The source has uncommitted or untracked files. Confirm that they will not be copied into the new worktree.")
         }
     }

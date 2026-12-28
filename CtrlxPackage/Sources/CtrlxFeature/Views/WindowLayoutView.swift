@@ -2535,7 +2535,7 @@
                         throw AgentForkError(reason)
                     }
                     let response = try await connectionManager.sendCommand(
-                        PrepareAgentFork(source: source, includeHandoffPreview: !source.supportsFork),
+                        PrepareAgentFork(source: source, includeHandoffPreview: !source.supportsFork, awaitModelCatalog: false),
                         paneId: "",
                         hostId: hostId,
                         timeout: PrepareAgentFork.commandTimeout,
@@ -2551,7 +2551,23 @@
                         throw AgentForkError(reason)
                     }
                     let response = try await connectionManager.sendCommand(
-                        PrepareAgentFork(source: source, includeHandoffPreview: true),
+                        PrepareAgentFork(source: source, includeHandoffPreview: true, awaitModelCatalog: false),
+                        paneId: "",
+                        hostId: hostId,
+                        timeout: PrepareAgentFork.commandTimeout,
+                        inputBinding: inputState.binding(paneID: source.paneID)
+                    ).get()
+                    guard let preparation = response.forkPreparation else {
+                        throw AgentForkError("Host returned no Fork preparation.")
+                    }
+                    return preparation
+                },
+                prepareSourceModelCatalog: { source in
+                    if let reason = agentForkUnavailableReason() {
+                        throw AgentForkError(reason)
+                    }
+                    let response = try await connectionManager.sendCommand(
+                        PrepareAgentFork(source: source, includeHandoffPreview: false, awaitModelCatalog: true),
                         paneId: "",
                         hostId: hostId,
                         timeout: PrepareAgentFork.commandTimeout,

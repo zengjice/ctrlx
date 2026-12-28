@@ -38,12 +38,14 @@ extension AppCoordinator {
 
     func prepareAgentForkSourceContext(
         _ source: AgentForkSource,
-        scanMode: AgentCommandScanMode = .fresh
+        scanMode: AgentCommandScanMode = .fresh,
+        awaitModelCatalog: Bool = true
     ) async throws -> AgentForkService.PreparedSourceContext {
         let (identity, invocation, modelName, modelSource, modelOptions) = try await forkSourceInvocation(
             source,
             scanMode: scanMode,
-            includeLiveModels: true
+            includeLiveModels: true,
+            nonBlockingColdCatalog: !awaitModelCatalog
         )
         try await validateForkProcess(identity)
         return .init(
@@ -59,7 +61,7 @@ extension AppCoordinator {
     }
 
     func prepareAgentForkSourceSettings(_ source: AgentForkSource) async throws -> AgentForkPreparation.SourceSettings {
-        try await prepareAgentForkSourceContext(source, scanMode: .fresh).settings
+        try await prepareAgentForkSourceContext(source, scanMode: .fresh, awaitModelCatalog: true).settings
     }
 
     func inheritedAgentForkLaunch(
@@ -75,6 +77,10 @@ extension AppCoordinator {
                 scanMode: scanMode,
                 includeLiveModels: true
             )
+            // Re-verify process, window/session, and live conversation identity
+            // BEFORE mutating native history (e.g. `acp.fork`), preserving
+            // pre-copy retry classification (R01).
+            try await validateForkProcess(identity)
         } catch {
             throw AgentForkPreflightError(error)
         }
@@ -91,7 +97,8 @@ extension AppCoordinator {
     private func forkSourceInvocation(
         _ source: AgentForkSource,
         scanMode: AgentCommandScanMode = .fresh,
-        includeLiveModels: Bool = true
+        includeLiveModels: Bool = true,
+        nonBlockingColdCatalog: Bool = false
     ) async throws -> (
         identity: AgentSessionIdentity,
         invocation: AgentResumeInvocation,
@@ -109,7 +116,12 @@ extension AppCoordinator {
         if includeLiveModels, let workspace = identity.source.workspaceIdentity, pluginRegistry?.core(source.pluginID) is any AgentModelProviding {
             // A CLI can lack live model reporting. Its recorded startup options
             // remain available for the inherited launch.
-            let models = try? await handleAgentModels(.init(workspacePane: workspace), paneID: source.paneID, expectedConversationID: source.sessionID)
+            let models = try? await handleAgentModels(
+                .init(workspacePane: workspace),
+                paneID: source.paneID,
+                expectedConversationID: source.sessionID,
+                nonBlockingColdCatalog: nonBlockingColdCatalog
+            )
             try Task.checkCancellation()
             if let models {
                 guard models.runtimeID == identity.runtimeID else {
@@ -147,9 +159,101 @@ extension AppCoordinator {
 
     private func validateForkProcess(_ identity: AgentSessionIdentity) async throws {
         let source = identity.source
+        // Prefer single-pane targeted verification (1 tmux `display-message` +
+        // in-process process tree walk) instead of a full-server `list-clients`
+        // + 2x `list-panes -a` refresh, while enforcing full live window/session/
+        // workspace identity (R02), sole-outermost-PID, runtimeID, cwd, and live
+        // native conversation checks for both Codex and Antigravity (R01).
+        if let registry = pluginRegistry,
+           let single = try await tmuxService.detectSingleAgentPane(
+               target: source.paneID,
+               processNamesByPlugin: registry.processNamesByPlugin,
+               expectedServerID: source.workspaceIdentity?.serverID
+           ) {
+            @Dependency(AgentSessionIdentityClient.self) var identities
+            guard
+                let state = windowManager.paneStates[source.paneID],
+                let native = await identities.currentIdentity(in: state, detected: single.detected),
+                source.matches(native.source),
+                native.runtimeID == identity.runtimeID,
+                native.processID == identity.processID,
+                single.info.paneId == native.source.paneID,
+                single.info.sessionName == native.source.sessionName,
+                single.info.stableWindowId == native.source.windowID,
+                source.workspaceIdentity == nil || source.workspaceIdentity == single.identity,
+                let binding = AgentProcessBinding(
+                    paneID: source.paneID,
+                    workspacePane: single.identity,
+                    detected: single.detected,
+                    runtimeID: identities.runtimeID
+                ),
+                binding.matches(native),
+                single.info.currentPath == native.source.workingDirectory,
+                identities.runtimeID(native.processID) == native.runtimeID,
+                windowManager.paneStates[source.paneID].flatMap(AgentForkSource.init(pane:)) == native.source else {
+                throw AgentForkError("The source Agent changed while preparing Fork.")
+            }
+            try await verifyLiveNativeConversation(
+                pluginID: single.detected.pluginID,
+                native: native,
+                registry: registry,
+                identities: identities,
+                postAwaitMismatchError: { AgentForkError("The source Agent changed while preparing Fork.") }
+            )
+            return
+        }
         let current = try await captureAgentForkIdentity(source, runtimeID: identity.runtimeID)
         guard current.processID == identity.processID else {
             throw AgentForkError("The source Agent changed while preparing Fork.")
+        }
+    }
+
+    func verifyLiveNativeConversation(
+        pluginID: String,
+        native: AgentSessionIdentity,
+        registry: PluginRegistry,
+        identities: AgentSessionIdentityClient,
+        postAwaitMismatchError: () -> Error
+    ) async throws {
+        if CodexProcessSessionReader.supports(pluginID: pluginID) {
+            let writerID = await identities.codexSessionID(native.processID, native.runtimeID)
+            guard let writerID else {
+                throw AgentRestartError("Could not verify the active conversation. Wait for the Agent to finish starting or switching conversations, then try again.")
+            }
+            if writerID != native.source.sessionID {
+                await windowManager.refreshVerifiedConversation(
+                    writerID,
+                    replacing: native,
+                    processNamesByPlugin: registry.processNamesByPlugin
+                )
+                throw AgentRestartError("The active conversation changed. Reopen its tab's menu.")
+            }
+        } else if pluginID == "antigravity" {
+            let liveID = await identities.nativeSessionID(
+                pluginID: pluginID,
+                processID: native.processID,
+                runtimeID: native.runtimeID
+            )
+            if let liveID {
+                if liveID != native.source.sessionID {
+                    await windowManager.refreshVerifiedConversation(
+                        liveID,
+                        replacing: native,
+                        processNamesByPlugin: registry.processNamesByPlugin
+                    )
+                    throw AgentRestartError("The active conversation changed. Reopen its tab's menu.")
+                }
+            } else if windowManager.isProcessDetectedAgentPane(native.source.paneID) {
+                throw AgentRestartError("Could not verify the active conversation. Wait for the Agent to finish starting or switching conversations, then try again.")
+            }
+        }
+        // R01/R02: Re-verify process runtime and full Host pane state AFTER
+        // awaiting external conversation probes so any pane move, cwd change,
+        // process replacement, or state update during the await fails closed.
+        guard
+            identities.runtimeID(native.processID) == native.runtimeID,
+            windowManager.paneStates[native.source.paneID].flatMap(AgentForkSource.init(pane:)) == native.source else {
+            throw postAwaitMismatchError()
         }
     }
 }

@@ -204,10 +204,20 @@ public struct PrepareAgentFork: CommandSpec, Equatable {
     /// without exporting and parsing the full native transcript for preview.
     /// `nil` (older Viewers and CLI) defaults to `true` for full compatibility.
     public let includeHandoffPreview: Bool?
+    /// When `false`, the Host returns immediately without blocking on cold model
+    /// catalog discovery (warming in background so a subsequent `true` request
+    /// joins the single-flight warm-up). `nil` (older Viewers and CLI) defaults
+    /// to `true` for full compatibility.
+    public let awaitModelCatalog: Bool?
 
-    public init(source: AgentForkSource, includeHandoffPreview: Bool? = nil) {
+    public init(
+        source: AgentForkSource,
+        includeHandoffPreview: Bool? = nil,
+        awaitModelCatalog: Bool? = nil
+    ) {
         self.source = source
         self.includeHandoffPreview = includeHandoffPreview
+        self.awaitModelCatalog = awaitModelCatalog
     }
 
     public var commandType: CommandType {

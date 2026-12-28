@@ -1596,6 +1596,81 @@ final public class TmuxService {
         return resolved
     }
 
+    /// Single-pane targeted agent detection + workspace identity capture.
+    /// Runs ONE targeted `display-message` query and an in-process process tree
+    /// walk for that pane instead of a full-server `list-clients` + `list-panes -a`
+    /// scan, returning `nil` if the targeted output cannot be parsed (e.g. legacy
+    /// test stubs) so callers can fall back to the full scan path cleanly.
+    func detectSingleAgentPane(
+        target: String,
+        processNamesByPlugin: [String: [String]],
+        expectedServerID: String? = nil
+    ) async throws -> (detected: DetectedAgentPane, info: PaneInfo, identity: WorkspacePaneIdentity)? {
+        guard !processNamesByPlugin.isEmpty else { return nil }
+        var pluginByProcessName: [String: String] = [:]
+        for (pluginID, names) in processNamesByPlugin.sorted(by: { $0.key < $1.key }) {
+            for name in names where pluginByProcessName[name] == nil {
+                pluginByProcessName[name] = pluginID
+            }
+        }
+        guard !pluginByProcessName.isEmpty else { return nil }
+
+        let sep = String(PaneInfo.fieldSeparator)
+        let format = "\(Self.paneListFormat)\(sep)#{pane_pid}\(sep)#{pane_dead}"
+        let result = try await runTmuxCommand(["display-message", "-p", "-t", target, format])
+        guard result.isSuccess else {
+            throw TmuxError.commandFailed(message: result.stderrString)
+        }
+        let line = result.stdoutString.trimmingCharacters(in: .newlines)
+        let baseFieldCount = Self.paneListFormat.split(separator: PaneInfo.fieldSeparator, omittingEmptySubsequences: false).count
+        let fields = line.split(separator: PaneInfo.fieldSeparator, omittingEmptySubsequences: false)
+        guard fields.count == baseFieldCount + 2 else { return nil }
+        let paneOutput = fields.prefix(baseFieldCount).joined(separator: sep)
+        let panePID = String(fields[baseFieldCount])
+        let isDead = fields[baseFieldCount + 1] == "1"
+        guard !isDead, !panePID.isEmpty, let info = PaneInfo(fromTmuxOutput: paneOutput) else {
+            throw TmuxError.invalidPane(target: target)
+        }
+        guard expectedServerID == nil || info.tmuxServerID == expectedServerID else {
+            throw TmuxError.commandFailed(message: "The terminal changed while resolving the command. Try again.")
+        }
+        let resolvedInfo: PaneInfo
+        let identity: WorkspacePaneIdentity
+        if let existingIdentity = info.workspaceIdentity {
+            resolvedInfo = info
+            identity = existingIdentity
+        } else {
+            let captured = try await captureWorkspacePane(target: target, expectedServerID: expectedServerID)
+            resolvedInfo = captured.info
+            identity = captured.identity
+        }
+        guard let tree = try await processTree(panePIDs: [panePID]) else {
+            throw TmuxError.commandFailed(message: "Could not inspect pane processes.")
+        }
+        let processIDs = [panePID] + tree.descendants(of: panePID)
+        var matches: [String: String] = [:]
+        for pid in processIDs {
+            guard let name = tree.processName(for: pid) else { continue }
+            if let pluginID = pluginByProcessName[name] {
+                matches[pid] = pluginID
+            }
+        }
+        let roots = tree.outermostProcesses(in: Set(matches.keys), from: panePID)
+        guard let winner = roots.compactMap({ matches[$0] }).min() else {
+            throw AgentRestartError("The Agent process exited or changed before Fork.")
+        }
+        let serverProcessID = ClosedPanePruneTarget.parseServerProcessID(resolvedInfo.tmuxServerID)
+            ?? tree.tmuxServerProcessID(for: panePID)
+        let detected = DetectedAgentPane(
+            path: resolvedInfo.currentPath,
+            pluginID: winner,
+            processIDs: Set(roots.filter { matches[$0] == winner }),
+            serverID: resolvedInfo.tmuxServerID,
+            serverProcessID: serverProcessID
+        )
+        return (detected, resolvedInfo, identity)
+    }
+
     /// Resolve a CLI operation once; subsequent awaits must retain this identity.
     func captureWorkspacePane(target: String, expectedServerID: String? = nil) async throws -> (info: PaneInfo, identity: WorkspacePaneIdentity) {
         func read(_ target: String) async throws -> PaneInfo {
