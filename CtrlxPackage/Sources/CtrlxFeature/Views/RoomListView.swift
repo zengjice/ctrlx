@@ -18,6 +18,7 @@
         @Environment(IOSSettings.self) private var settings
         @Environment(DashboardStore.self) private var dashboardStore
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.hidesRootTabBar) private var hidesRootTabBar
 
         @State private var creatingSelection: ProjectPickerSelection?
         @State private var roomCreation = NewRoomCreation()
@@ -126,7 +127,9 @@
             )
             .safeAreaInset(edge: .top, spacing: 0) { SharedItemsNotice() }
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarVisibility(.visible, for: .tabBar)
+            .background {
+                IOSRootTabBarVisibilityBridge(shouldHideTabBar: hidesRootTabBar ?? !navigationPath.isEmpty)
+            }
             .navigationDestination(for: RoomNavigation.self) { destination in
                 RoomWorkspaceDestination(
                     destination: destination, initialSessionFit: $initialSessionFit,
@@ -1074,6 +1077,7 @@
                     }
                 }
             }
+            .accessibilityIdentifier("room-row-\(host.id)-\(session.sessionName)")
             .accessibilityValue(status?.label ?? "")
             .modifier(RoomWorktreeStatusModifier(
                 repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [],

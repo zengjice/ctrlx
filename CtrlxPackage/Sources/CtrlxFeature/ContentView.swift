@@ -390,54 +390,33 @@
         }
 
         var body: some View {
-            TabView(selection: $selectedTab) {
-                NavigationStack(path: $roomsNavigationPath) {
-                    RoomListView(
-                        navigationPath: $roomsNavigationPath,
-                        onOpenSettings: {
-                            pushService.pendingWorkflow = nil
-                            _ = pushService.consumePendingDeepLink()
-                            showingSettings = true
-                        },
-                        onOpenDashboard: {
-                            pushService.pendingWorkflow = nil
-                            _ = pushService.consumePendingDeepLink()
-                            showingDashboard = true
-                        },
-                        onOpenAttention: openAttention,
-                        onOpenWorkflows: {
-                            pushService.pendingWorkflow = nil
-                            _ = pushService.consumePendingDeepLink()
-                            openWorkflowsDirectly()
-                        },
-                        onOpenOrbie: { host in
-                            pushService.pendingWorkflow = nil
-                            _ = pushService.consumePendingDeepLink()
-                            orbieChat = .init(pairID: host.id)
-                        }
-                    )
+            IOSRootTabShell(
+                selectedTab: $selectedTab,
+                roomsNavigationPath: $roomsNavigationPath,
+                workflowNavigation: workflowNavigation,
+                workflowBadgeCount: workflowSummary.badgeCount,
+                onOpenSettings: {
+                    pushService.pendingWorkflow = nil
+                    _ = pushService.consumePendingDeepLink()
+                    showingSettings = true
+                },
+                onOpenDashboard: {
+                    pushService.pendingWorkflow = nil
+                    _ = pushService.consumePendingDeepLink()
+                    showingDashboard = true
+                },
+                onOpenAttention: openAttention,
+                onOpenWorkflows: {
+                    pushService.pendingWorkflow = nil
+                    _ = pushService.consumePendingDeepLink()
+                    openWorkflowsDirectly()
+                },
+                onOpenOrbie: { host in
+                    pushService.pendingWorkflow = nil
+                    _ = pushService.consumePendingDeepLink()
+                    orbieChat = .init(pairID: host.id)
                 }
-                .tabItem {
-                    Label("Rooms", symbol: .rectangleStack)
-                }
-                .tag(IOSRootTab.rooms)
-
-                IOSWorkflowsView(
-                    openSession: { destination in
-                        roomsNavigationPath = NavigationPath([destination])
-                        selectedTab = .rooms
-                    },
-                    navigation: workflowNavigation,
-                    isEmbeddedTab: true
-                )
-                .environment(\.isWorkflowWorkspaceVisible, selectedTab == .workflows)
-                .toolbarVisibility(.visible, for: .tabBar)
-                .tabItem {
-                    Label("Workflows", symbol: .flowchart)
-                }
-                .badge(workflowSummary.badgeCount)
-                .tag(IOSRootTab.workflows)
-            }
+            )
             .onChange(of: selectedTab) { _, newTab in
                 if newTab == .workflows {
                     IOSWorkflowTabRouting.syncHostForDirectTabEntry(

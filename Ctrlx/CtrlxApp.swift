@@ -47,11 +47,24 @@ struct CtrlxApp: App {
                 TestAccessibilityServer.startIfNeeded()
             #endif
         }
+        #if DEBUG
+            if CommandLine.arguments.contains("--ui-test-room-tabbar") {
+                IOSTabBarUITestHostView.prepareTestDependencies()
+            }
+        #endif
     }
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            #if DEBUG
+                if CommandLine.arguments.contains("--ui-test-room-tabbar") {
+                    IOSTabBarUITestHostView()
+                } else {
+                    ContentView()
+                }
+            #else
+                ContentView()
+            #endif
         }
     }
 }
