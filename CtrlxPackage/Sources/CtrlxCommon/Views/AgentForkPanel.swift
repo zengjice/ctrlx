@@ -18,6 +18,7 @@ public struct AgentForkConfiguration: Identifiable {
     let hostForkModelCustomizationPluginIDs: Set<String>
     let prepare: @MainActor (AgentForkSource) async throws -> AgentForkPreparation
     let prepareHandoffPreview: (@MainActor (AgentForkSource) async throws -> AgentForkPreparation)?
+    let prepareSourceModelCatalog: (@MainActor (AgentForkSource) async throws -> AgentForkPreparation)?
     let fork: @MainActor (ForkAgentSession) async throws -> Void
 
     public init(
@@ -29,6 +30,7 @@ public struct AgentForkConfiguration: Identifiable {
         hostForkModelCustomizationPluginIDs: Set<String>? = nil,
         prepare: @escaping @MainActor (AgentForkSource) async throws -> AgentForkPreparation,
         prepareHandoffPreview: (@MainActor (AgentForkSource) async throws -> AgentForkPreparation)? = nil,
+        prepareSourceModelCatalog: (@MainActor (AgentForkSource) async throws -> AgentForkPreparation)? = nil,
         fork: @escaping @MainActor (ForkAgentSession) async throws -> Void
     ) {
         self.sources = sources
@@ -40,6 +42,7 @@ public struct AgentForkConfiguration: Identifiable {
             ?? (hostSupportsForkModelCustomization ? ["codex", "claude-code"] : [])
         self.prepare = prepare
         self.prepareHandoffPreview = prepareHandoffPreview
+        self.prepareSourceModelCatalog = prepareSourceModelCatalog
         self.fork = fork
     }
 
@@ -289,7 +292,11 @@ public struct AgentForkPanel: View {
     @State private var modelPolicy: AgentForkModelPolicy = .inheritSource
     @State private var selectedCustomModelID = ""
     @State private var manualModelID = ""
+    @State private var lastSeededCustomModel: (selected: String, manual: String)?
+    @State private var hasEditedCustomModel = false
     @State private var customEffort = ""
+    @State private var lastSeededCustomEffort: String?
+    @State private var hasEditedCustomEffort = false
     @State private var continuationPrompt = ""
     @State private var pinnedItemIDs: Set<String> = []
     @State private var showsContextPreview = false
@@ -300,6 +307,8 @@ public struct AgentForkPanel: View {
     @State private var isLoadingHandoffPreview = false
     @State private var loadedHandoffPreviewSourceID: String?
     @State private var handoffPreviewError: String?
+    @State private var isLoadingModelCatalog = false
+    @State private var loadedModelCatalogSourceID: String?
     @State private var isLaunching = false
     @State private var errorMessage: String?
     @State private var staleReturnTargetMessage: String?
@@ -400,6 +409,24 @@ public struct AgentForkPanel: View {
         needsDeferredHandoffPreview ? "\(sourceID):handoff" : ""
     }
 
+    private var needsDeferredSourceModelCatalog: Bool {
+        guard
+            !isLoading,
+            let source,
+            let preparation,
+            preparation.source == source,
+            configuration.supportsForkModelCustomization(for: source.pluginID),
+            preparation.sourceSettings?.modelOptions == nil,
+            loadedModelCatalogSourceID != source.paneID,
+            configuration.prepareSourceModelCatalog != nil
+        else { return false }
+        return true
+    }
+
+    private var deferredModelCatalogTaskID: String {
+        needsDeferredSourceModelCatalog ? "\(sourceID):models" : ""
+    }
+
     private var canLaunch: Bool {
         guard let source, preparation?.source == source, !isLoading, !isLaunching, !isCreatingDirectory else { return false }
         if isCrossAgentHandoff, isLoadingHandoffPreview || needsDeferredHandoffPreview || handoffPreviewError != nil {
@@ -412,6 +439,8 @@ public struct AgentForkPanel: View {
     }
 
     public var body: some View {
+        let previewTaskID = handoffPreviewTaskID
+        let catalogTaskID = deferredModelCatalogTaskID
         Group {
             #if os(iOS)
                 ScrollView {
@@ -444,9 +473,7 @@ public struct AgentForkPanel: View {
             isCreatingDirectory = false
             targetProviderID = nil
             modelPolicy = .inheritSource
-            selectedCustomModelID = ""
-            manualModelID = ""
-            customEffort = ""
+            resetCustomModelState()
             useContextFork = false
             returnToHandoffID = nil
             continuationPrompt = ""
@@ -458,6 +485,8 @@ public struct AgentForkPanel: View {
             isLoadingHandoffPreview = false
             loadedHandoffPreviewSourceID = nil
             handoffPreviewError = nil
+            isLoadingModelCatalog = false
+            loadedModelCatalogSourceID = nil
             guard let source else { return }
             targetPluginID = source.pluginID
             isLoading = true
@@ -481,8 +510,9 @@ public struct AgentForkPanel: View {
                 errorMessage = error.localizedDescription
             }
         }
-        .task(id: handoffPreviewTaskID) {
+        .task(id: previewTaskID) {
             guard
+                !previewTaskID.isEmpty,
                 needsDeferredHandoffPreview,
                 let source,
                 let loadPreview = configuration.prepareHandoffPreview
@@ -526,6 +556,41 @@ public struct AgentForkPanel: View {
                 handoffPreviewError = error.localizedDescription
             }
         }
+        .task(id: catalogTaskID) {
+            guard
+                !catalogTaskID.isEmpty,
+                needsDeferredSourceModelCatalog,
+                let source,
+                let loadCatalog = configuration.prepareSourceModelCatalog
+            else { return }
+            isLoadingModelCatalog = true
+            defer {
+                if sourceID == source.paneID {
+                    isLoadingModelCatalog = false
+                }
+            }
+            do {
+                let refreshed = try await loadCatalog(source)
+                try Task.checkCancellation()
+                guard refreshed.source == source, sourceID == source.paneID else { return }
+                let merged = Self.mergingDeferredSourceModelCatalog(refreshed, into: preparation)
+                preparation = merged
+                loadedModelCatalogSourceID = source.paneID
+                // R04: Once a submission is in-flight or a pending retry `request`
+                // exists, NEVER auto-mutate Custom model controls (which would clear
+                // `request` and break Host `requestID` deduplication). When still
+                // editing before launch, only re-seed if the user has not edited
+                // Custom model controls; preserve manual edits and explicit clears.
+                if modelPolicy == .custom, !isLaunching, request == nil {
+                    reseedUneditedCustomDefaults()
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, sourceID == source.paneID else { return }
+                loadedModelCatalogSourceID = source.paneID
+            }
+        }
         .onChange(of: targetPluginID) { _, next in
             request = nil
             useContextFork = false
@@ -562,15 +627,40 @@ public struct AgentForkPanel: View {
         .onChange(of: modelPolicy) { _, next in
             request = nil
             if next == .custom {
-                seedCustomModelDefaultsIfNeeded()
+                reseedUneditedCustomDefaults()
             }
         }
-        .onChange(of: selectedCustomModelID) { _, _ in
+        .onChange(of: selectedCustomModelID) { _, next in
+            if let seeded = lastSeededCustomModel,
+               seeded.selected == next,
+               seeded.manual == manualModelID {
+                reconcileCustomEffort()
+                return
+            }
+            hasEditedCustomModel = true
+            lastSeededCustomModel = nil
             request = nil
             reconcileCustomEffort()
         }
-        .onChange(of: manualModelID) { request = nil }
-        .onChange(of: customEffort) { request = nil }
+        .onChange(of: manualModelID) { _, next in
+            if let seeded = lastSeededCustomModel,
+               seeded.selected == selectedCustomModelID,
+               seeded.manual == next {
+                return
+            }
+            hasEditedCustomModel = true
+            lastSeededCustomModel = nil
+            request = nil
+        }
+        .onChange(of: customEffort) { _, next in
+            if let seeded = lastSeededCustomEffort, seeded == next {
+                lastSeededCustomEffort = nil
+                return
+            }
+            hasEditedCustomEffort = true
+            lastSeededCustomEffort = nil
+            request = nil
+        }
         .onChange(of: continuationPrompt) { request = nil }
         .onChange(of: pinnedItemIDs) { request = nil }
         .onChange(of: returnToHandoffID) {
@@ -580,6 +670,8 @@ public struct AgentForkPanel: View {
             if returnToHandoffID != nil {
                 staleReturnTargetMessage = nil
                 useContextFork = false
+            } else if modelPolicy == .custom, !isCrossAgentHandoff {
+                reseedUneditedCustomDefaults()
             }
         }
         .onChange(of: useContextFork) { _, next in
@@ -622,6 +714,56 @@ public struct AgentForkPanel: View {
             handoffPreview: full.handoffPreview,
             handoffUnavailableReason: full.handoffUnavailableReason,
             handoffReturnTargets: full.handoffReturnTargets,
+            providerModelOptions: existing.providerModelOptions
+        )
+    }
+
+    /// Merges background-warmed model catalog options into an open Fork panel's
+    /// preparation without replacing user-reviewed Worktree (`expectedHead`),
+    /// Provider, Handoff preview, or already-edited form fields (R04).
+    static func mergingDeferredSourceModelCatalog(
+        _ refreshed: AgentForkPreparation,
+        into existing: AgentForkPreparation?
+    ) -> AgentForkPreparation {
+        guard let existing, existing.source == refreshed.source else {
+            return refreshed
+        }
+        let mergedSourceSettings: AgentForkPreparation.SourceSettings?
+        if let prev = existing.sourceSettings, let next = refreshed.sourceSettings {
+            let preferRefreshedSelection = (prev.modelSelection == nil)
+                || (prev.modelSource == .startup && next.modelSource == .live && next.modelSelection != nil)
+            let mergedSelection = preferRefreshedSelection ? (next.modelSelection ?? prev.modelSelection) : prev.modelSelection
+            let mergedSource = preferRefreshedSelection ? (next.modelSource ?? prev.modelSource) : prev.modelSource
+            let mergedOptions = next.modelOptions ?? prev.modelOptions
+            let mergedName: String? = if preferRefreshedSelection {
+                next.modelName
+                    ?? mergedSelection.flatMap { sel in mergedOptions?.first { $0.id == sel.model }?.name }
+                    ?? prev.modelName
+            } else {
+                prev.modelName
+                    ?? prev.modelSelection.flatMap { sel in mergedOptions?.first { $0.id == sel.model }?.name }
+                    ?? next.modelName
+            }
+            mergedSourceSettings = AgentForkPreparation.SourceSettings(
+                providerID: prev.providerID ?? next.providerID,
+                modelSelection: mergedSelection,
+                modelName: mergedName,
+                modelSource: mergedSource,
+                modelOptions: mergedOptions
+            )
+        } else {
+            mergedSourceSettings = existing.sourceSettings ?? refreshed.sourceSettings
+        }
+        return AgentForkPreparation(
+            source: existing.source,
+            worktree: existing.worktree,
+            worktreeUnavailableReason: existing.worktreeUnavailableReason,
+            providers: existing.providers,
+            sourceSettings: mergedSourceSettings,
+            handoffTargets: existing.handoffTargets,
+            handoffPreview: existing.handoffPreview,
+            handoffUnavailableReason: existing.handoffUnavailableReason,
+            handoffReturnTargets: existing.handoffReturnTargets,
             providerModelOptions: existing.providerModelOptions
         )
     }
@@ -734,12 +876,42 @@ public struct AgentForkPanel: View {
         return .inheritSource
     }
 
+    private func resetCustomModelState() {
+        let clearingModel = !selectedCustomModelID.isEmpty || !manualModelID.isEmpty
+        selectedCustomModelID = ""
+        manualModelID = ""
+        lastSeededCustomModel = clearingModel ? (selected: "", manual: "") : nil
+        hasEditedCustomModel = false
+        let clearingEffort = !customEffort.isEmpty
+        customEffort = ""
+        lastSeededCustomEffort = clearingEffort ? "" : nil
+        hasEditedCustomEffort = false
+    }
+
     private func applyDefaultModelPolicy(for providerID: String?, preparation explicitPreparation: AgentForkPreparation? = nil) {
         let activePrep = explicitPreparation ?? preparation
         modelPolicy = Self.defaultModelPolicy(for: providerID, preparation: activePrep)
-        selectedCustomModelID = ""
-        manualModelID = ""
-        customEffort = ""
+        resetCustomModelState()
+    }
+
+    private func reseedUneditedCustomDefaults() {
+        if !hasEditedCustomModel {
+            let previousSelected = selectedCustomModelID
+            let previousManual = manualModelID
+            let previousEffort = customEffort
+            selectedCustomModelID = ""
+            manualModelID = ""
+            if !hasEditedCustomEffort {
+                customEffort = ""
+            }
+            seedCustomModelDefaultsIfNeeded()
+            let modelChanged = selectedCustomModelID != previousSelected || manualModelID != previousManual
+            lastSeededCustomModel = modelChanged ? (selected: selectedCustomModelID, manual: manualModelID) : nil
+            if !hasEditedCustomEffort {
+                lastSeededCustomEffort = (customEffort != previousEffort) ? customEffort : nil
+            }
+        }
+        reconcileCustomEffort()
     }
 
     private func seedCustomModelDefaultsIfNeeded() {
@@ -749,20 +921,27 @@ public struct AgentForkPanel: View {
             if let sourceModel = current?.model, !sourceModel.isEmpty, resolved.compatibleWithSourceCatalog {
                 if resolved.options.contains(where: { $0.id == sourceModel }) {
                     selectedCustomModelID = sourceModel
-                } else if !resolved.options.isEmpty {
-                    selectedCustomModelID = Self.manualModelSentinel
-                    manualModelID = sourceModel
+                    manualModelID = ""
                 } else {
+                    // Always select `manualModelSentinel` when seeding `manualModelID`
+                    // (including cold catalog with empty options) so the manual field
+                    // stays visible and `resolvedCustomModelID` stays valid once the
+                    // deferred catalog arrives (R04).
+                    selectedCustomModelID = Self.manualModelSentinel
                     manualModelID = sourceModel
                 }
             } else if let first = resolved.options.first {
                 selectedCustomModelID = first.id
+                manualModelID = ""
             } else {
                 selectedCustomModelID = Self.manualModelSentinel
+                manualModelID = ""
             }
+            lastSeededCustomModel = (selected: selectedCustomModelID, manual: manualModelID)
         }
-        if customEffort.isEmpty, resolved.compatibleWithSourceCatalog, let sourceEffort = current?.effort, !sourceEffort.isEmpty {
+        if !hasEditedCustomEffort, customEffort.isEmpty, resolved.compatibleWithSourceCatalog, let sourceEffort = current?.effort, !sourceEffort.isEmpty {
             if availableEffortOptions.contains(sourceEffort) {
+                lastSeededCustomEffort = sourceEffort
                 customEffort = sourceEffort
             }
         }
@@ -770,6 +949,7 @@ public struct AgentForkPanel: View {
 
     private func reconcileCustomEffort() {
         if !customEffort.isEmpty, !availableEffortOptions.contains(customEffort) {
+            lastSeededCustomEffort = ""
             customEffort = ""
         }
     }
@@ -1188,6 +1368,13 @@ public struct AgentForkPanel: View {
                             }
                             LabeledContent("Model", value: (settings?.modelName ?? selection.model) + originSuffix)
                             LabeledContent("Reasoning Effort", value: selection.effort ?? "Model default")
+                        } else if isLoadingModelCatalog && settings?.providerID != targetProviderID {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text("Reading source model…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         } else if settings?.providerID != targetProviderID {
                             Text("Source model could not be determined. Choose Target Account Default or Custom to continue.")
                                 .font(.caption)
@@ -1211,6 +1398,13 @@ public struct AgentForkPanel: View {
                             .pickerStyle(.menu)
                             .disabled(isLaunching)
                             .accessibilityIdentifier("agentFork.customModelPicker")
+                        } else if isLoadingModelCatalog {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text("Loading model list…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         if selectedCustomModelID == Self.manualModelSentinel || availableModelOptions.isEmpty {
                             TextField("Model ID (e.g. gpt-5.4)", text: $manualModelID)

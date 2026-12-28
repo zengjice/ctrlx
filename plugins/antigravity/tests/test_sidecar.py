@@ -1187,6 +1187,177 @@ class AntigravityTests(unittest.TestCase):
             self.assertEqual(stop_b_event['resolvedQuestionIDs'], [f'{conv_b}:step-0:call-b'])
             self.assertNotIn('%1', self.sidecar.QUESTIONS)
 
+    def test_settled_stop_allows_verified_omitted_native_error_step_and_rejects_unverified_gap(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            conv_id = '11111111-1111-1111-1111-111111111111'
+            artifact = root/'brain'/conv_id
+            logs = artifact/'.system_generated'/'logs'
+            logs.mkdir(parents=True)
+            file = logs/'transcript_full.jsonl'
+            user = dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nTask\n</USER_REQUEST>')
+            interim = dict(step_index=1, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='Interim reply', tool_calls=[])
+            # step_index 2 omitted from JSONL
+            sys_msg = dict(step_index=3, type='SYSTEM_MESSAGE', source='SYSTEM', status='DONE', content='Background finished')
+            final = dict(step_index=4, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='Recovered final answer', tool_calls=[])
+            file.write_text(''.join(json.dumps(r) + '\n' for r in (user, interim, sys_msg, final)))
+            summary_db = sqlite3.connect(root/'conversation_summaries.db')
+            summary_db.execute('CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time)')
+            summary_db.execute('INSERT INTO conversation_summaries VALUES(?,?,?,?,?)', (conv_id, 'CASCADE_RUN_STATUS_IDLE', 0, 5, 'r1'))
+            summary_db.commit()
+
+            payload = dict(
+                hookEventName='Stop',
+                conversationId=conv_id,
+                nativeTurnID='step-0',
+                transcriptPath=str(file),
+                artifactDirectoryPath=str(artifact),
+                fullyIdle=True,
+                terminationReason='NO_TOOL_CALL',
+                answer='Recovered final answer',
+                input='Task',
+                nativeTranscriptTail=self.bridge.record_boundary(final),
+            )
+            ctx = {'TMUX_PANE': '%1', 'CTRLX_INGRESS_ACK': '1', 'CTRLX_WORKFLOW_VERSION': '1'}
+
+            # Without native DB confirming step 2 is step_type=17, workflow verification fails closed (idle_only, no workflow receipt).
+            self.sidecar.handle_translate_event(1, dict(context=ctx, payload=payload))
+            no_db = self.results[-1]
+            self.assertIsNotNone(no_db)
+            self.assertNotIn('workflow', no_db)
+
+            # With native DB confirming step 2 is non-error (step_type=14 USER_INPUT), still fails closed.
+            (root/'conversations').mkdir()
+            native_db = sqlite3.connect(root/'conversations'/(conv_id + '.db'))
+            native_db.execute('CREATE TABLE steps(idx,step_type,status,step_payload)')
+            native_db.execute('INSERT INTO steps VALUES(?,?,?,?)', (2, 14, 3, b'hidden user input'))
+            native_db.commit()
+            self.sidecar.handle_translate_event(2, dict(context=ctx, payload=payload))
+            non_error = self.results[-1]
+            self.assertIsNotNone(non_error)
+            self.assertNotIn('workflow', non_error)
+
+            # With native DB confirming step 2 is a committed native ERROR (step_type=17, status=3), Stop verifies cleanly.
+            native_db.execute('UPDATE steps SET step_type=17, status=3, step_payload=? WHERE idx=2', (b'network EOF',))
+            native_db.commit()
+            self.sidecar.handle_translate_event(3, dict(context=ctx, payload=payload))
+            verified = self.results[-1]
+            self.assertIsNotNone(verified)
+            self.assertEqual(verified['workflow']['kind'], 'stopCandidate')
+            self.assertEqual(verified['workflow']['text'], 'Recovered final answer')
+
+            # R1: Transient SQLite write lock returns None (preserving bounded retry) instead of dropping to idle_only;
+            # once the lock clears, the exact same payload succeeds with workflow stopCandidate.
+            locker = sqlite3.connect(root/'conversations'/(conv_id + '.db'), isolation_level=None)
+            try:
+                locker.execute('BEGIN EXCLUSIVE')
+                self.sidecar.handle_translate_event(4, dict(context=ctx, payload=payload))
+                self.assertIsNone(self.results[-1])
+            finally:
+                locker.execute('ROLLBACK')
+                locker.close()
+            self.sidecar.handle_translate_event(5, dict(context=ctx, payload=payload))
+            retried = self.results[-1]
+            self.assertIsNotNone(retried)
+            self.assertEqual(retried['workflow']['kind'], 'stopCandidate')
+            self.assertEqual(retried['workflow']['text'], 'Recovered final answer')
+            native_db.close()
+            summary_db.close()
+
+    def test_trailing_canceled_error_idle_and_mid_turn_error_before_terminal_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            conv_id = '22222222-2222-4222-8222-222222222222'
+            artifact = root/'brain'/conv_id
+            logs = artifact/'.system_generated'/'logs'
+            logs.mkdir(parents=True)
+            file = logs/'transcript_full.jsonl'
+            user = dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nTask\n</USER_REQUEST>')
+            interim = dict(step_index=1, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='Interim reply', tool_calls=[])
+            # step_index 2 omitted (mid-turn native ERROR)
+            sys_msg = dict(step_index=3, type='SYSTEM_MESSAGE', source='SYSTEM', status='DONE', content='Background finished')
+            file.write_text(''.join(json.dumps(r) + '\n' for r in (user, interim, sys_msg)))
+
+            # Verify hook.py attaches the pre-error interim text to payload['answer'] when scanning JSONL.
+            boundary = {}
+            hook_turn, hook_answer = self.bridge.current_turn(file, boundary=boundary)
+            self.assertEqual(hook_turn['step_index'], 0)
+            self.assertEqual(hook_answer, 'Interim reply')
+            self.assertEqual(boundary['step'], 3)
+
+            summary_db = sqlite3.connect(root/'conversation_summaries.db')
+            summary_db.execute('CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time)')
+            summary_db.execute('INSERT INTO conversation_summaries VALUES(?,?,?,?,?)', (conv_id, 'CASCADE_RUN_STATUS_IDLE', 0, 5, 'r1'))
+            summary_db.commit()
+
+            (root/'conversations').mkdir()
+            native_db = sqlite3.connect(root/'conversations'/(conv_id + '.db'))
+            native_db.execute('CREATE TABLE steps(idx,step_type,status,step_payload)')
+            native_db.execute('INSERT INTO steps VALUES(?,?,?,?)', (2, 17, 3, b'mid-turn EOF'))
+            native_db.execute('INSERT INTO steps VALUES(?,?,?,?)', (4, 17, 5, b'Agent execution terminated: Final canceled failure'))
+            native_db.commit()
+
+            ctx = {'TMUX_PANE': '%1', 'CTRLX_INGRESS_ACK': '1', 'CTRLX_WORKFLOW_VERSION': '1'}
+            base_payload = dict(
+                hookEventName='Stop',
+                conversationId=conv_id,
+                nativeTurnID='step-0',
+                transcriptPath=str(file),
+                artifactDirectoryPath=str(artifact),
+                fullyIdle=True,
+                answer=hook_answer,
+                input='Task',
+                nativeTranscriptTail=boundary,
+            )
+
+            # R3 + R4: Terminal (17, 5) ERROR after a mid-turn omitted error verifies cleanly and preserves failed receipt
+            # despite hook.py supplying the stale pre-error interim answer.
+            err_payload = dict(base_payload, terminationReason='ERROR', error='Final canceled failure')
+            self.sidecar.handle_translate_event(1, dict(context=ctx, payload=err_payload))
+            failed_event = self.results[-1]
+            self.assertIsNotNone(failed_event)
+            self.assertIn('doneWorking', failed_event['state'])
+            self.assertEqual(failed_event['workflow']['kind'], 'failed')
+            self.assertEqual(failed_event['workflow']['text'], 'Final canceled failure')
+
+            # R3 preserved path: ERROR with mismatched step_payload still returns None (never forges failed or idle_only).
+            wrong_err = dict(base_payload, terminationReason='ERROR', error='Unrelated failure')
+            self.sidecar.handle_translate_event(2, dict(context=ctx, payload=wrong_err))
+            self.assertIsNone(self.results[-1])
+
+            # R3: USER_CANCELED with trailing omitted (17, 5) emits doneWorking (idle_only) without forging workflow.
+            canceled_payload = dict(base_payload, terminationReason='USER_CANCELED', error='Canceled by user')
+            self.sidecar.handle_translate_event(3, dict(context=ctx, payload=canceled_payload))
+            canceled_event = self.results[-1]
+            self.assertIsNotNone(canceled_event)
+            self.assertIn('doneWorking', canceled_event['state'])
+            self.assertNotIn('workflow', canceled_event)
+
+            # R4 preserved path: Success NO_TOOL_CALL with stale pre-error hook answer MUST NOT emit stopCandidate.
+            summary_db.execute('UPDATE conversation_summaries SET step_count=4')
+            summary_db.commit()
+            stale_success = dict(base_payload, terminationReason='NO_TOOL_CALL')
+            self.sidecar.handle_translate_event(4, dict(context=ctx, payload=stale_success))
+            stale_event = self.results[-1]
+            self.assertIsNotNone(stale_event)
+            self.assertIn('doneWorking', stale_event['state'])
+            self.assertNotIn('workflow', stale_event)
+
+            # R4 sibling path: Superseded mode with mid-turn omitted error + terminal ERROR + queued follow-up.
+            followup = dict(step_index=5, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nNext\n</USER_REQUEST>')
+            file.write_text(''.join(json.dumps(r) + '\n' for r in (user, interim, sys_msg, followup)))
+            summary_db.execute('UPDATE conversation_summaries SET step_count=6')
+            summary_db.commit()
+            self.sidecar.handle_translate_event(5, dict(context=ctx, payload=err_payload))
+            superseded_failed = self.results[-1]
+            self.assertIsNotNone(superseded_failed)
+            self.assertNotIn('state', superseded_failed)
+            self.assertEqual(superseded_failed['workflow']['kind'], 'failed')
+            self.assertEqual(superseded_failed['workflow']['text'], 'Final canceled failure')
+
+            native_db.close()
+            summary_db.close()
+
     def test_bundle_matches_canonical_plugin(self):
         bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'
         for name in ('plugin.json','bin/sidecar','scripts/hook.py','README.md'):

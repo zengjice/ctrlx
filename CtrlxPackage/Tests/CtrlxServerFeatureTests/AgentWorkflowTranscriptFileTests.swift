@@ -1,7 +1,10 @@
+import AntigravityPluginCore
 import ClaudeCodePluginCore
 import CodexPluginCore
+import ConcurrencyExtras
 import CoreGraphics
 import CryptoKit
+import CSQLite
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Foundation
@@ -408,5 +411,191 @@ struct AgentWorkflowTranscriptFileTests {
             try record.append(Data(#"{"text":""#.utf8)[...])
             try record.append(Data(repeating: 65, count: 2 * 1_024 * 1_024)[...])
         }
+    }
+
+    @Test(
+        "AgentReplyMonitor reuses the same Antigravity parser across transient SQLite locks and recovers completion after unlock while rejecting non-error gaps",
+        arguments: [
+            "unlockBeforeStop",
+            "unlockAfterStopAtEOF",
+            "lockOnlyDuringFinalVerification",
+            "lockOnlyDuringFinalVerificationPersistentTimeout",
+            "nonErrorGapRejected",
+        ]
+    )
+    func antigravityMonitorRecoversAfterTransientSQLiteLockOnReusedParser(scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-monitor-lock-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let conversationID = UUID().uuidString.lowercased()
+        let logs = root.appendingPathComponent("brain/\(conversationID)/.system_generated/logs")
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let transcriptURL = logs.appendingPathComponent("transcript_full.jsonl")
+        let nativeDBPath = root.appendingPathComponent("conversations/\(conversationID).db")
+        try FileManager.default.createDirectory(at: nativeDBPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        var nativeDB: OpaquePointer?
+        try #require(sqlite3_open(nativeDBPath.path, &nativeDB) == SQLITE_OK)
+        defer { sqlite3_close(nativeDB) }
+        let stepType = scenario == "nonErrorGapRejected" ? 14 : 17
+        try #require(sqlite3_exec(nativeDB, "CREATE TABLE steps(idx,step_type,status); INSERT INTO steps VALUES(2,\(stepType),3);", nil, nil, nil) == SQLITE_OK)
+
+        let step0 = #"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\nTask\n</USER_REQUEST>"}"# + "\n"
+        let step1 = #"{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Interim reply","tool_calls":[]}"# + "\n"
+        let step3 = #"{"step_index":3,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","content":"Background done"}"# + "\n"
+        let step4 = #"{"step_index":4,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Recovered final","tool_calls":[]}"# + "\n"
+        try Data((step0 + step1 + step3).utf8).write(to: transcriptURL)
+
+        var locker: OpaquePointer?
+        try #require(sqlite3_open(nativeDBPath.path, &locker) == SQLITE_OK)
+        var locked = false
+        defer {
+            if locked {
+                _ = sqlite3_exec(locker, "ROLLBACK;", nil, nil, nil)
+            }
+            sqlite3_close(locker)
+        }
+        let lockOnlyOnFinal = scenario == "lockOnlyDuringFinalVerification"
+            || scenario == "lockOnlyDuringFinalVerificationPersistentTimeout"
+        if !lockOnlyOnFinal {
+            try #require(sqlite3_exec(locker, "BEGIN EXCLUSIVE;", nil, nil, nil) == SQLITE_OK)
+            locked = true
+        }
+
+        if scenario == "nonErrorGapRejected" {
+            let file = try AgentWorkflowTranscriptFile(
+                path: transcriptURL.path,
+                parser: AntigravityWorkflowTranscript(nativeTurnID: "step-0", candidate: "")
+            )
+            // Poll past step 3 while locked (deferred gap).
+            let lockedPoll = try await file.poll()
+            #expect(lockedPoll.reachedEnd && lockedPoll.outcome == nil)
+
+            // Unlock and append step 4 in place + Stop candidate; non-error step_type=14 MUST still fail closed.
+            try #require(sqlite3_exec(locker, "ROLLBACK;", nil, nil, nil) == SQLITE_OK)
+            locked = false
+            let appendHandle = try FileHandle(forWritingTo: transcriptURL)
+            try appendHandle.seekToEnd()
+            try appendHandle.write(contentsOf: Data(step4.utf8))
+            try appendHandle.close()
+            let afterStep4 = try await file.poll()
+            #expect(afterStep4.outcome == nil)
+            await file.updateCandidate("Recovered final")
+            let afterStop = try await file.poll()
+            #expect(afterStop.outcome == nil)
+            let verified = try await file.verifiedOutcome(at: transcriptURL.path, hasStop: true)
+            #expect(verified?.0 == nil)
+            return
+        }
+
+        let instance = AgentWorkflowInstance(
+            hostID: UUID(),
+            pluginID: "antigravity",
+            processID: 123,
+            processRuntimeID: "501:123:1800000000:1",
+            workspacePane: .init(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%1",
+            conversationID: conversationID,
+            displayName: "AGY Dev",
+            workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 256 * 1_024),
+            readiness: .ready
+        )
+        let provider = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let watchID = UUID()
+        let reachedEOF = LockIsolated(false)
+        let waitingReason = LockIsolated<String?>(nil)
+        let completedOutcome = LockIsolated<(AgentWorkflowTranscriptOutcome, AgentWorkflowTranscriptFile.StopBoundary?)?>(nil)
+        let timeout: Duration = scenario == "lockOnlyDuringFinalVerificationPersistentTimeout" ? .milliseconds(500) : .seconds(5)
+        let monitor = AgentReplyMonitor(
+            state: { _ in .init(isPending: true, instance: instance) },
+            completed: { _, _, outcome, _, nativeEnd in
+                completedOutcome.setValue((outcome, nativeEnd?.stopBoundary))
+            },
+            waiting: { _, reason, _ in
+                waitingReason.setValue(reason)
+            },
+            inspect: { $0 },
+            verificationTimeout: timeout,
+            verifyFinalTranscript: true,
+            verificationRecovered: { _, _ in
+                reachedEOF.setValue(true)
+            },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        defer { Task { await monitor.shutdown() } }
+
+        let submittedContext = AgentReplyContext(
+            id: watchID,
+            instance: instance,
+            prompt: "Task",
+            candidate: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: transcriptURL.path, text: "Task", hasPendingWork: false)
+        )
+        await monitor.verify(submittedContext, provider: provider)
+
+        // Wait until the monitor has consumed step 3 (locked for initial-lock scenarios, unlocked for final-lock scenarios).
+        for _ in 0..<80 {
+            if reachedEOF.value {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(reachedEOF.value)
+        #expect(completedOutcome.value == nil)
+
+        if lockOnlyOnFinal {
+            // Primary reader already verified step 2 without a lock; now lock DB so ONLY the reopened final reader hits SQLITE_BUSY.
+            try #require(sqlite3_exec(locker, "BEGIN EXCLUSIVE;", nil, nil, nil) == SQLITE_OK)
+            locked = true
+        }
+
+        // Append step 4 in place (preserving inode, just like Antigravity CLI).
+        let writer = try FileHandle(forWritingTo: transcriptURL)
+        try writer.seekToEnd()
+        try writer.write(contentsOf: Data(step4.utf8))
+        try writer.close()
+
+        let stopContext = AgentReplyContext(
+            id: watchID,
+            instance: instance,
+            prompt: "Task",
+            candidate: .init(kind: .stopCandidate, nativeTurnID: "step-0", transcriptPath: transcriptURL.path, text: "Recovered final", hasPendingWork: false)
+        )
+
+        if scenario == "unlockBeforeStop" {
+            try #require(sqlite3_exec(locker, "ROLLBACK;", nil, nil, nil) == SQLITE_OK)
+            locked = false
+            await monitor.verify(stopContext, provider: provider)
+        } else if scenario == "lockOnlyDuringFinalVerificationPersistentTimeout" {
+            await monitor.verify(stopContext, provider: provider)
+            for _ in 0..<60 {
+                if waitingReason.value != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            #expect(completedOutcome.value == nil)
+            #expect(waitingReason.value != nil)
+            await monitor.shutdown()
+            return
+        } else {
+            // Stop arrives while lock is STILL held: either initial reader or reopened final reader hits SQLITE_BUSY.
+            await monitor.verify(stopContext, provider: provider)
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(completedOutcome.value == nil)
+            try #require(sqlite3_exec(locker, "ROLLBACK;", nil, nil, nil) == SQLITE_OK)
+            locked = false
+        }
+
+        for _ in 0..<80 {
+            if completedOutcome.value != nil {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let result = try #require(completedOutcome.value)
+        #expect(result.0 == .succeeded("Recovered final"))
+        let boundary = try #require(result.1)
+        #expect(boundary.size == UInt64((step0 + step1 + step3 + step4).utf8.count))
+        await monitor.shutdown()
     }
 }

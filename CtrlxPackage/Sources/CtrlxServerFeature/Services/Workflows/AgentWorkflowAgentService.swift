@@ -54,33 +54,123 @@ actor AgentWorkflowAgentService {
             return denied(request.id, "Cannot verify the workflow command's caller.")
         }
         do {
-            let requestedTurn = exitsLoop ? try await store.loopExitTurn(invocationID: invocationID) : nil
-            var archive = try await commandArchive(peer: peer)
-            let completesAutomatically = completesStep && archive.runs.contains { run in
-                guard let invocation = run.invocations.first(where: { $0.id == invocationID }) else { return false }
-                return run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .replyEnded
-            }
-            if !completesAutomatically {
-                try await synchronizeEvents(invocationID)
-                archive = try await store.snapshot()
-            }
+            let snapshots = try await commandArchives(peer: peer)
+            var archive = snapshots.current
+            let initialLoopExitTurn = exitsLoop ? loopExitTurn(for: invocationID, in: snapshots.initial) : nil
             guard
-                let run = archive.runs.first(where: { $0.invocations.contains { $0.id == invocationID } }),
-                let invocation = run.invocations.first(where: { $0.id == invocationID }),
-                let bound = run.instance(for: invocation),
-                var instance = archive.instances.first(where: {
-                    $0.matchesProcess(bound) || ($0.agentID == bound.agentID && $0.pluginID == bound.pluginID)
-                }),
-                peer.contains(processID: instance.processID, runtimeID: instance.processRuntimeID) else {
-                return denied(request.id, "This caller does not own the workflow invocation.")
+                let initial = ownedInvocation(
+                    invocationID,
+                    in: archive,
+                    peer: peer,
+                    allowingPendingSyncCandidate: !exitsLoop
+                ) else {
+                return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
             }
-            if instance.conversationID.isEmpty {
-                instance.conversationID = bound.conversationID
+            let completesAutomatically = completesStep
+                && initial.run.definition.nodes.first(where: { $0.id == initial.invocation.nodeID })?.completion == .replyEnded
+            if completesAutomatically, !initial.isAuthorized {
+                return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
             }
-            let live = try await inspect(instance)
-            guard live.matchesBinding(instance) else {
-                return denied(request.id, "The Agent process or conversation changed.")
+            let canRetryFirstBindingSync = !completesAutomatically && !exitsLoop
+                && allowsPendingFirstBinding(
+                    invocation: initial.invocation,
+                    run: initial.run,
+                    bound: initial.bound,
+                    instance: initial.instance
+                )
+            let rawPendingConversationID = archive.pendingReceipts?[invocationID]?.conversationID
+            let pendingConversationID = rawPendingConversationID.flatMap { $0.isEmpty ? nil : $0 }
+
+            let preSyncLive: AgentWorkflowInstance?
+            var callerAuthorizedBeforeSync = initial.isAuthorized
+            if !initial.isAuthorized, initial.instance.conversationID.isEmpty {
+                if let pendingConversationID {
+                    var pendingInstance = initial.instance
+                    pendingInstance.conversationID = pendingConversationID
+                    guard
+                        let verified = try await inspectOwnedInstance(pendingInstance),
+                        verified.matchesBinding(pendingInstance) else {
+                        return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+                    }
+                    preSyncLive = verified
+                } else {
+                    // A fresh first delivery has no bound or catalog conversation ID yet;
+                    // synchronize the queued submission receipt before live session verification.
+                    preSyncLive = nil
+                }
+            } else if
+                let verified = try await inspectOwnedInstance(initial.instance),
+                verified.matchesBinding(initial.instance) {
+                preSyncLive = verified
+            } else if canRetryFirstBindingSync {
+                // First delivery on a lazy-session plugin may create conversation B while
+                // both the bound record and catalog still cache stale conversation A.
+                callerAuthorizedBeforeSync = false
+                if let pendingConversationID {
+                    if pendingConversationID == initial.instance.conversationID {
+                        return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+                    }
+                    var pendingInstance = initial.instance
+                    pendingInstance.conversationID = pendingConversationID
+                    guard
+                        let verified = try await inspectOwnedInstance(pendingInstance),
+                        verified.matchesBinding(pendingInstance) else {
+                        return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+                    }
+                    preSyncLive = verified
+                } else {
+                    preSyncLive = nil
+                }
+            } else {
+                return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
             }
+            let requestedTurn: PluginWorkflowTurn?
+            if exitsLoop {
+                guard let initialLoopExitTurn else {
+                    throw AgentWorkflowError("This step has no accepted Agent turn for loop exit.")
+                }
+                requestedTurn = initialLoopExitTurn
+            } else {
+                requestedTurn = nil
+            }
+            let owned: OwnedInvocation
+            let live: AgentWorkflowInstance
+            if !completesAutomatically {
+                if callerAuthorizedBeforeSync {
+                    try await synchronizeEvents(invocationID)
+                } else {
+                    do {
+                        try await synchronizeEvents(invocationID)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+                    }
+                }
+                archive = try await store.snapshot()
+                guard let refreshed = ownedInvocation(invocationID, in: archive, peer: peer) else {
+                    return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+                }
+                owned = refreshed
+                if let preSyncLive, preSyncLive.matchesBinding(refreshed.instance) {
+                    live = preSyncLive
+                } else {
+                    guard
+                        let refreshedLive = try await inspectOwnedInstance(refreshed.instance),
+                        refreshedLive.matchesBinding(refreshed.instance) else {
+                        return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+                    }
+                    live = refreshedLive
+                }
+            } else {
+                guard let preSyncLive else {
+                    return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+                }
+                owned = initial
+                live = preSyncLive
+            }
+            let run = owned.run
+            let invocation = owned.invocation
             let updated: AgentWorkflowRun
             if completesAutomatically {
                 updated = run
@@ -119,7 +209,7 @@ actor AgentWorkflowAgentService {
                     verified = currentProof
                     verifiedUniqueOwnership = false
                 }
-                guard try await inspect(live).matchesBinding(live) else {
+                guard try await inspectOwnedInstance(live)?.matchesBinding(live) == true else {
                     throw AgentWorkflowError("The Agent changed while verifying the current turn.")
                 }
                 try await synchronizeEvents(invocationID)
@@ -203,7 +293,7 @@ actor AgentWorkflowAgentService {
                     }
                 }
                 try await synchronizeEvents(invocationID)
-                guard try await inspect(live).matchesBinding(live) else {
+                guard try await inspectOwnedInstance(live)?.matchesBinding(live) == true else {
                     throw AgentWorkflowError("The Agent changed while verifying the completion request.")
                 }
                 updated = try await store.requestCompletionOrFinish(
@@ -240,8 +330,126 @@ actor AgentWorkflowAgentService {
         }
     }
 
+    private static let invocationNotFoundOrUnownedMessage =
+        "No workflow invocation matching this ID is owned by this caller. Verify the exact --invocation UUID supplied with this step."
+
     private func denied(_ id: String, _ message: String) -> JSONRPCResponse {
         .init(id: id, error: .init(code: "workflow_denied", message: message))
+    }
+
+    private struct OwnedInvocation {
+        let run: AgentWorkflowRun
+        let invocation: AgentWorkflowInvocation
+        let bound: AgentWorkflowInstance
+        let instance: AgentWorkflowInstance
+        let isAuthorized: Bool
+    }
+
+    private func ownedInvocation(
+        _ invocationID: UUID,
+        in archive: AgentWorkflowArchive,
+        peer: PluginIngressPeer,
+        allowingPendingSyncCandidate: Bool = false
+    ) -> OwnedInvocation? {
+        guard
+            let run = archive.runs.first(where: { $0.invocations.contains { $0.id == invocationID } }),
+            let invocation = run.invocations.first(where: { $0.id == invocationID }),
+            let bound = run.instance(for: invocation),
+            var instance = archive.instances.first(where: {
+                ($0.matchesProcess(bound) || ($0.agentID == bound.agentID && $0.pluginID == bound.pluginID))
+                    && peer.contains(processID: $0.processID, runtimeID: $0.processRuntimeID)
+            }) else {
+            return nil
+        }
+        if instance.conversationID.isEmpty, !bound.conversationID.isEmpty {
+            instance.conversationID = bound.conversationID
+        }
+        let isAuthorized = !bound.conversationID.isEmpty
+            && (bound.matchesBinding(instance) || (invocation.nativeTurnID != nil && instance.matchesConversation(bound)))
+        if isAuthorized {
+            return .init(run: run, invocation: invocation, bound: bound, instance: instance, isAuthorized: true)
+        }
+        guard allowingPendingSyncCandidate else {
+            return nil
+        }
+        let isExplicitStep = run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit
+        let matchesPendingContinuation = isExplicitStep
+            && invocation.continuationInstance?.matchesBinding(instance) == true
+        let matchesPendingFirstBinding = canSynchronizePendingFirstBinding(
+            invocation: invocation,
+            run: run,
+            bound: bound,
+            instance: instance,
+            archive: archive
+        )
+        guard matchesPendingContinuation || matchesPendingFirstBinding else {
+            return nil
+        }
+        return .init(run: run, invocation: invocation, bound: bound, instance: instance, isAuthorized: false)
+    }
+
+    private func allowsPendingFirstBinding(
+        invocation: AgentWorkflowInvocation,
+        run: AgentWorkflowRun,
+        bound: AgentWorkflowInstance,
+        instance: AgentWorkflowInstance
+    ) -> Bool {
+        guard
+            invocation.nativeTurnID == nil,
+            [.writing, .awaitingAcceptance, .uncertain].contains(invocation.status),
+            instance.matchesProcess(bound),
+            AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID) else {
+            return false
+        }
+        if bound.conversationID.isEmpty {
+            return true
+        }
+        let calls = run.invocations.filter { $0.delivery.toAgentID == bound.id }
+        let written = calls.filter { [.writing, .awaitingAcceptance, .uncertain].contains($0.status) }
+        return written.count == 1 && written[0].id == invocation.id
+            && calls.allSatisfy { $0.nativeTurnID == nil && $0.result == nil }
+    }
+
+    private func canSynchronizePendingFirstBinding(
+        invocation: AgentWorkflowInvocation,
+        run: AgentWorkflowRun,
+        bound: AgentWorkflowInstance,
+        instance: AgentWorkflowInstance,
+        archive: AgentWorkflowArchive
+    ) -> Bool {
+        guard allowsPendingFirstBinding(invocation: invocation, run: run, bound: bound, instance: instance) else {
+            return false
+        }
+        if
+            let pendingConversationID = archive.pendingReceipts?[invocation.id]?.conversationID,
+            !pendingConversationID.isEmpty,
+            !instance.conversationID.isEmpty,
+            pendingConversationID != instance.conversationID {
+            return false
+        }
+        if bound.conversationID.isEmpty {
+            return true
+        }
+        return (try? AgentWorkflowExecution(validating: run))?.canBindFirstConversation(instance, invocationID: invocation.id) == true
+    }
+
+    private func inspectOwnedInstance(_ instance: AgentWorkflowInstance) async throws -> AgentWorkflowInstance? {
+        do {
+            return try await inspect(instance)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return nil
+        }
+    }
+
+    private func loopExitTurn(for invocationID: UUID, in archive: AgentWorkflowArchive) -> PluginWorkflowTurn? {
+        guard
+            let invocation = archive.runs.lazy.flatMap(\.invocations).first(where: { $0.id == invocationID }),
+            let turnID = invocation.resultTurnID, let path = invocation.resultTranscriptPath else {
+            return nil
+        }
+        return .init(nativeTurnID: turnID, transcriptPath: path)
     }
 
     private func status(_ request: JSONRPCRequest, peer: PluginIngressPeer?) async -> JSONRPCResponse {
@@ -251,15 +459,16 @@ actor AgentWorkflowAgentService {
         guard let peer else { return denied(request.id, "Cannot verify the workflow command's caller.") }
         do {
             let archive = try await commandArchive(peer: peer)
-            guard
-                let run = archive.runs.first(where: { $0.invocations.contains { $0.id == id } }),
-                let invocation = run.invocations.first(where: { $0.id == id }), let bound = run.instance(for: invocation),
-                var instance = archive.instances.first(where: { ($0.matchesProcess(bound) || ($0.agentID == bound.agentID && $0.pluginID == bound.pluginID)) && peer.contains(processID: $0.processID, runtimeID: $0.processRuntimeID) }) else { return denied(request.id, "This caller does not own the workflow invocation.") }
-            if instance.conversationID.isEmpty {
-                instance.conversationID = bound.conversationID
+            guard let owned = ownedInvocation(id, in: archive, peer: peer) else {
+                return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
             }
-            guard instance.matchesConversation(bound) else { return denied(request.id, "The workflow conversation changed.") }
-            guard try await inspect(instance).matchesBinding(instance) else { return denied(request.id, "The Agent process or conversation changed.") }
+            guard
+                let live = try await inspectOwnedInstance(owned.instance),
+                live.matchesBinding(owned.instance) else {
+                return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+            }
+            let run = owned.run
+            let invocation = owned.invocation
             let backgroundTurn: PluginWorkflowTurn? = (!run.status.isTerminal && [.running, .uncertain].contains(invocation.status))
                 ? archive.unresolvedBackgroundTurn(for: invocation)
                 : nil
@@ -301,14 +510,18 @@ actor AgentWorkflowAgentService {
     }
 
     private func commandArchive(peer: PluginIngressPeer) async throws -> AgentWorkflowArchive {
-        let archive = try await store.snapshot()
-        if archive.instances.contains(where: { peer.contains(processID: $0.processID, runtimeID: $0.processRuntimeID) }) {
-            return archive
+        try await commandArchives(peer: peer).current
+    }
+
+    private func commandArchives(peer: PluginIngressPeer) async throws -> (initial: AgentWorkflowArchive, current: AgentWorkflowArchive) {
+        let initial = try await store.snapshot()
+        if initial.instances.contains(where: { peer.contains(processID: $0.processID, runtimeID: $0.processRuntimeID) }) {
+            return (initial, initial)
         }
         // A replacement process still needs discovery. Existing callers are
         // inspected below without waiting for unrelated directory entries.
         try await refreshInstances()
-        return try await store.snapshot()
+        return try (initial, await store.snapshot())
     }
 
     private func attachments(_ request: JSONRPCRequest, peer: PluginIngressPeer?) async -> JSONRPCResponse {
@@ -321,23 +534,23 @@ actor AgentWorkflowAgentService {
         guard let peer else { return denied(request.id, "Cannot verify the workflow command's caller.") }
         do {
             let archive = try await commandArchive(peer: peer)
+            guard let owned = ownedInvocation(invocationID, in: archive, peer: peer) else {
+                return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+            }
             guard
-                let run = archive.runs.first(where: { $0.invocations.contains { $0.id == invocationID } }),
-                let invocation = run.invocations.first(where: { $0.id == invocationID }),
-                let bound = run.instance(for: invocation),
-                var instance = archive.instances.first(where: {
-                    $0.matchesProcess(bound) || ($0.agentID == bound.agentID && $0.pluginID == bound.pluginID)
-                }),
-                peer.contains(processID: instance.processID, runtimeID: instance.processRuntimeID) else {
-                return denied(request.id, "This caller does not own the workflow invocation.")
+                let live = try await inspectOwnedInstance(owned.instance),
+                live.matchesBinding(owned.instance) else {
+                return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
             }
-            if instance.conversationID.isEmpty {
-                instance.conversationID = bound.conversationID
-            }
-            let live = try await inspect(instance)
+            let invocation = owned.invocation
+            let instance = owned.instance
             let files = try await store.invocationAttachments(invocation, instance: live, status: .running, now: now())
             try await attachmentReader.validate(files)
-            let current = try await inspect(instance)
+            guard
+                let current = try await inspectOwnedInstance(instance),
+                current.matchesBinding(instance) else {
+                return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+            }
             let authorized = try await store.invocationAttachments(invocation, instance: current, status: .running, now: now())
             guard authorized == files else { throw AgentWorkflowError("The authorized attachments changed.") }
             return JSONRPCResponse(id: request.id, result: [

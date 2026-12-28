@@ -4,24 +4,32 @@
 
     /// Minimal UIKit bridge for taking one photo. The system owns permission
     /// presentation and capture UI; CtrlX only receives the confirmed image.
-    struct CameraImagePicker: UIViewControllerRepresentable {
+    public struct CameraImagePicker: UIViewControllerRepresentable {
         let onCapture: (Data) -> Void
         let onCancel: () -> Void
 
-        func makeCoordinator() -> Coordinator {
+        public init(
+            onCapture: @escaping (Data) -> Void,
+            onCancel: @escaping () -> Void
+        ) {
+            self.onCapture = onCapture
+            self.onCancel = onCancel
+        }
+
+        public func makeCoordinator() -> Coordinator {
             Coordinator(onCapture: onCapture, onCancel: onCancel)
         }
 
-        func makeUIViewController(context: Context) -> UIImagePickerController {
+        public func makeUIViewController(context: Context) -> UIImagePickerController {
             let picker = UIImagePickerController()
             picker.sourceType = .camera
             picker.delegate = context.coordinator
             return picker
         }
 
-        func updateUIViewController(_: UIImagePickerController, context _: Context) {}
+        public func updateUIViewController(_: UIImagePickerController, context _: Context) { }
 
-        final class Coordinator: NSObject, UIImagePickerControllerDelegate,
+        public final class Coordinator: NSObject, UIImagePickerControllerDelegate,
             UINavigationControllerDelegate
         {
             private let onCapture: (Data) -> Void
@@ -32,7 +40,7 @@
                 self.onCancel = onCancel
             }
 
-            func imagePickerController(
+            public func imagePickerController(
                 _: UIImagePickerController,
                 didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
             ) {
@@ -46,7 +54,7 @@
                 onCapture(data)
             }
 
-            func imagePickerControllerDidCancel(_: UIImagePickerController) {
+            public func imagePickerControllerDidCancel(_: UIImagePickerController) {
                 onCancel()
             }
         }

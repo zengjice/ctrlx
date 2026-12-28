@@ -181,7 +181,7 @@
         public internal(set) var connectedViewerManager: ConnectedViewerManager?
 
         /// Viewer connection manager for connecting to remote hosts (viewer mode)
-        public private(set) var viewerConnectionManager: ViewerConnectionManager?
+        public internal(set) var viewerConnectionManager: ViewerConnectionManager?
 
         /// Session store for remote host sessions (viewer mode)
         public internal(set) var remoteRoomStore: RoomStore?
@@ -215,6 +215,9 @@
 
         /// Holds "Claude wrote a markdown file — open it?" prompts per tmux session.
         public let markdownOpenSuggestionStore: MarkdownOpenSuggestionStore
+
+        @ObservationIgnored
+        @Dependency(AgentChatAttachmentStore.self) var chatAttachmentStore
 
         // MARK: - Editor Override (issue #591)
 
@@ -390,6 +393,14 @@
                 sourceContextWithScan: { [weak self] source, scanMode in
                     guard let self else { throw AgentForkError("Host is shutting down.") }
                     return try await prepareAgentForkSourceContext(source, scanMode: scanMode)
+                },
+                sourceContextWithOptions: { [weak self] source, scanMode, awaitModelCatalog in
+                    guard let self else { throw AgentForkError("Host is shutting down.") }
+                    return try await prepareAgentForkSourceContext(
+                        source,
+                        scanMode: scanMode,
+                        awaitModelCatalog: awaitModelCatalog
+                    )
                 },
                 sourceInvocation: { [weak self] source in
                     guard let self else { throw AgentForkError("Host is shutting down.") }
@@ -605,12 +616,14 @@
         func prepareAgentFork(
             _ source: AgentForkSource,
             expectedWorkspacePane: WorkspacePaneIdentity? = nil,
-            includeHandoffPreview: Bool = true
+            includeHandoffPreview: Bool = true,
+            awaitModelCatalog: Bool = true
         ) async throws -> AgentForkPreparation {
             try await agentForkService.prepare(
                 source,
                 expectedWorkspacePane: expectedWorkspacePane,
-                includeHandoffPreview: includeHandoffPreview
+                includeHandoffPreview: includeHandoffPreview,
+                awaitModelCatalog: awaitModelCatalog
             )
         }
 
@@ -5571,7 +5584,8 @@
                         let preparation = try await prepareAgentFork(
                             spec.source,
                             expectedWorkspacePane: command.expectedWorkspacePane,
-                            includeHandoffPreview: spec.includeHandoffPreview ?? true
+                            includeHandoffPreview: spec.includeHandoffPreview ?? true,
+                            awaitModelCatalog: spec.awaitModelCatalog ?? true
                         )
                         return CommandResponseMessage(commandId: command.id, success: true, forkPreparation: preparation)
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }

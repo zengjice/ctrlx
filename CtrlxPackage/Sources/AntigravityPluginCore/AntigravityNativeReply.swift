@@ -1,6 +1,7 @@
 import CSQLite
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Darwin
 import Dependencies
 import DependenciesMacros
 import Foundation
@@ -16,19 +17,22 @@ struct AntigravityNativeReplySnapshot: Sendable {
     let isLatestTurn: Bool
     let latestReply: AgentNativeLatestReply?
     let supersededAnswers: Set<String>
+    let endedWithError: Bool
 
     init(
         answer: String?,
         idle: Bool,
         isLatestTurn: Bool,
         latestReply: AgentNativeLatestReply? = nil,
-        supersededAnswers: Set<String> = []
+        supersededAnswers: Set<String> = [],
+        endedWithError: Bool = false
     ) {
         self.answer = answer
         self.idle = idle
         self.isLatestTurn = isLatestTurn
         self.latestReply = latestReply
         self.supersededAnswers = supersededAnswers
+        self.endedWithError = endedWithError
     }
 }
 
@@ -49,6 +53,9 @@ extension AntigravityPluginCore: AgentNativeReplyVerifying {
         }
         if !snapshot.isLatestTurn {
             return .interrupted("This Antigravity turn was continued by a later input before its final answer could be verified. Its message was not sent again.")
+        }
+        if snapshot.endedWithError {
+            return .interrupted("The native Antigravity turn ended with an error before completing. Its message was not sent again.")
         }
         return nil
     }
@@ -90,6 +97,9 @@ extension AntigravityPluginCore: AgentNativeReplyVerifying {
         if !snapshot.isLatestTurn {
             return .superseded(interruptedReason: "This Antigravity turn was continued by a later input before its final answer could be verified. Its message was not sent again.")
         }
+        if snapshot.endedWithError {
+            return .superseded(interruptedReason: "The native Antigravity turn ended with an error before completing. Its message was not sent again.")
+        }
         if !saved.isEmpty, snapshot.supersededAnswers.contains(saved) {
             return .superseded(interruptedReason: nil)
         }
@@ -130,6 +140,134 @@ enum AntigravityNativeReplyReader {
         "CHECKPOINT",
     ]
 
+    static func nativeStepsDatabaseURL(forTranscriptPath path: String) -> URL? {
+        let file = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        let logs = file.deletingLastPathComponent()
+        let system = logs.deletingLastPathComponent()
+        let artifact = system.deletingLastPathComponent()
+        let id = artifact.lastPathComponent
+        guard
+            UUID(uuidString: id) != nil,
+            ["transcript.jsonl", "transcript_full.jsonl"].contains(file.lastPathComponent),
+            logs.lastPathComponent == "logs",
+            system.lastPathComponent == ".system_generated",
+            artifact.deletingLastPathComponent().lastPathComponent == "brain" else {
+            return nil
+        }
+        return artifact.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("conversations")
+            .appendingPathComponent("\(id).db")
+    }
+
+    enum OmittedNativeErrorVerification: Equatable, Sendable {
+        case verified
+        case invalid
+        case transientFailure
+    }
+
+    private static func isTransientSQLiteCode(_ code: Int32) -> Bool {
+        let base = code & 0xFF
+        return base == SQLITE_BUSY || base == SQLITE_LOCKED
+    }
+
+    static func verifyOmittedNativeErrorSteps(transcriptPath: String, from low: Int, through high: Int) -> OmittedNativeErrorVerification {
+        guard let databaseURL = nativeStepsDatabaseURL(forTranscriptPath: transcriptPath) else { return .invalid }
+        return verifyOmittedNativeErrorSteps(databaseURL: databaseURL, from: low, through: high)
+    }
+
+    static func verifyOmittedNativeErrorSteps(databaseURL: URL, from low: Int, through high: Int) -> OmittedNativeErrorVerification {
+        var connection: OpaquePointer?
+        defer {
+            if let connection {
+                sqlite3_close(connection)
+            }
+        }
+        var identity: (dev_t, ino_t)?
+        return verifyOmittedNativeErrorSteps(
+            databaseURL: databaseURL,
+            from: low,
+            through: high,
+            connection: &connection,
+            identity: &identity
+        )
+    }
+
+    private static func verifyOmittedNativeErrorSteps(
+        databaseURL: URL,
+        from low: Int,
+        through high: Int,
+        connection: inout OpaquePointer?,
+        identity: inout (dev_t, ino_t)?
+    ) -> OmittedNativeErrorVerification {
+        guard low >= 0, high >= low else { return .invalid }
+        if connection == nil {
+            var info = stat()
+            guard
+                lstat(databaseURL.path, &info) == 0,
+                info.st_mode & S_IFMT == S_IFREG,
+                info.st_uid == getuid() else {
+                return .invalid
+            }
+            var db: OpaquePointer?
+            var opened = sqlite3_open_v2(databaseURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil)
+            if opened != SQLITE_OK {
+                if let failed = db {
+                    sqlite3_close(failed)
+                    db = nil
+                }
+                if isTransientSQLiteCode(opened) {
+                    return .transientFailure
+                }
+                opened = sqlite3_open_v2(databaseURL.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
+            }
+            guard opened == SQLITE_OK, let db else {
+                if let db {
+                    sqlite3_close(db)
+                }
+                return isTransientSQLiteCode(opened) ? .transientFailure : .invalid
+            }
+            sqlite3_busy_timeout(db, 50)
+            let pragmaRC = sqlite3_exec(db, "PRAGMA query_only=ON", nil, nil, nil)
+            guard pragmaRC == SQLITE_OK else {
+                sqlite3_close(db)
+                return isTransientSQLiteCode(pragmaRC) ? .transientFailure : .invalid
+            }
+            connection = db
+            identity = (info.st_dev, info.st_ino)
+        }
+        guard let db = connection else { return .invalid }
+        var statement: OpaquePointer?
+        let prepareRC = sqlite3_prepare_v2(db, "SELECT idx, step_type, status FROM steps WHERE idx >= ?1 AND idx <= ?2", -1, &statement, nil)
+        guard prepareRC == SQLITE_OK, let statement else {
+            return isTransientSQLiteCode(prepareRC) ? .transientFailure : .invalid
+        }
+        defer { sqlite3_finalize(statement) }
+        guard
+            sqlite3_bind_int64(statement, 1, Int64(low)) == SQLITE_OK,
+            sqlite3_bind_int64(statement, 2, Int64(high)) == SQLITE_OK else {
+            return .invalid
+        }
+        var seen: Set<Int> = []
+        while true {
+            let rc = sqlite3_step(statement)
+            if rc == SQLITE_ROW {
+                let idx = Int(sqlite3_column_int64(statement, 0))
+                let stepType = sqlite3_column_int(statement, 1)
+                let status = sqlite3_column_int(statement, 2)
+                // Antigravity omits terminal ERROR records (step_type=17, status DONE=3 or CANCELED=5)
+                // from transcript JSONL while committing them in conversations/<id>.db.
+                guard idx >= low, idx <= high, stepType == 17, status == 3 || status == 5 else {
+                    return .invalid
+                }
+                seen.insert(idx)
+            } else if rc == SQLITE_DONE {
+                return seen.count == (high - low + 1) ? .verified : .invalid
+            } else {
+                return isTransientSQLiteCode(rc) ? .transientFailure : .invalid
+            }
+        }
+    }
+
     static func read(id: String, turn: String, path: String) throws -> AntigravityNativeReplySnapshot? {
         guard UUID(uuidString: id) != nil else { return nil }
         let file = URL(fileURLWithPath: path).resolvingSymlinksInPath()
@@ -137,7 +275,9 @@ enum AntigravityNativeReplyReader {
         guard
             ["transcript.jsonl", "transcript_full.jsonl"].contains(file.lastPathComponent), logs.lastPathComponent == "logs", system.lastPathComponent == ".system_generated", artifact.lastPathComponent == id,
             artifact.deletingLastPathComponent().lastPathComponent == "brain" else { return nil }
-        let database = artifact.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("conversation_summaries.db")
+        let root = artifact.deletingLastPathComponent().deletingLastPathComponent()
+        let database = root.appendingPathComponent("conversation_summaries.db")
+        let nativeStepsDatabaseURL = root.appendingPathComponent("conversations").appendingPathComponent("\(id).db")
         var connection: OpaquePointer?
         guard sqlite3_open_v2(database.path, &connection, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let connection else {
             if let connection {
@@ -147,6 +287,13 @@ enum AntigravityNativeReplyReader {
         }
         defer { sqlite3_close(connection) }
         guard sqlite3_exec(connection, "PRAGMA query_only=ON", nil, nil, nil) == SQLITE_OK else { return nil }
+        var nativeStepsDB: OpaquePointer?
+        var nativeStepsIdentity: (dev_t, ino_t)?
+        defer {
+            if let nativeStepsDB {
+                sqlite3_close(nativeStepsDB)
+            }
+        }
         func summary() -> String? {
             var statement: OpaquePointer?
             guard sqlite3_prepare_v2(connection, "SELECT status,not_fully_idle,step_count,last_modified_time FROM conversation_summaries WHERE conversation_id=?", -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
@@ -170,7 +317,7 @@ enum AntigravityNativeReplyReader {
         let lines = data.split(separator: 10)
         var found = false, answer: String?, tail = -1
         var expectedStep: Int?
-        var atTurnEnd = true, isLatestTurn = true
+        var atTurnEnd = true, isLatestTurn = true, currentTurnEndedWithError = false
         var latestReply: AgentNativeLatestReply?
         var supersededInTurn: Set<String> = []
         for line in lines.reversed() {
@@ -187,10 +334,37 @@ enum AntigravityNativeReplyReader {
                 rowSource = nil
             }
             if tail == -1 {
-                guard step + 1 == count else { return nil }
-                tail = step
-            } else {
-                guard step == expectedStep else { return nil }
+                if step + 1 == count {
+                    tail = step
+                } else if
+                    step + 1 < count,
+                    verifyOmittedNativeErrorSteps(
+                        databaseURL: nativeStepsDatabaseURL,
+                        from: step + 1,
+                        through: count - 1,
+                        connection: &nativeStepsDB,
+                        identity: &nativeStepsIdentity
+                    ) == .verified {
+                    tail = count - 1
+                    atTurnEnd = false
+                    currentTurnEndedWithError = true
+                } else {
+                    return nil
+                }
+            } else if step != expectedStep {
+                guard
+                    let expectedStep, step < expectedStep,
+                    verifyOmittedNativeErrorSteps(
+                        databaseURL: nativeStepsDatabaseURL,
+                        from: step + 1,
+                        through: expectedStep,
+                        connection: &nativeStepsDB,
+                        identity: &nativeStepsIdentity
+                    ) == .verified else { return nil }
+                if atTurnEnd {
+                    currentTurnEndedWithError = true
+                }
+                atTurnEnd = false
             }
             expectedStep = step - 1
             if type == "USER_INPUT" {
@@ -214,6 +388,7 @@ enum AntigravityNativeReplyReader {
                 answer = nil
                 supersededInTurn.removeAll()
                 atTurnEnd = true
+                currentTurnEndedWithError = false
                 isLatestTurn = false
             } else {
                 guard Self.knownNonInputRecordTypes.contains(type) else { return nil }
@@ -251,6 +426,15 @@ enum AntigravityNativeReplyReader {
                 }
             }
         }
+        if let expectedIdentity = nativeStepsIdentity {
+            var afterInfo = stat()
+            guard
+                lstat(nativeStepsDatabaseURL.path, &afterInfo) == 0,
+                afterInfo.st_dev == expectedIdentity.0,
+                afterInfo.st_ino == expectedIdentity.1 else {
+                return nil
+            }
+        }
         guard
             found, tail + 1 == count, before == summary(),
             try (FileManager.default.attributesOfItem(atPath: file.path) as NSDictionary).isEqual(to: attributes) else { return nil }
@@ -259,7 +443,8 @@ enum AntigravityNativeReplyReader {
             idle: true,
             isLatestTurn: isLatestTurn,
             latestReply: latestReply,
-            supersededAnswers: supersededInTurn
+            supersededAnswers: supersededInTurn,
+            endedWithError: answer == nil && currentTurnEndedWithError
         )
     }
 }

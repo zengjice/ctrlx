@@ -1,4 +1,5 @@
 import CtrlxNetworking
+import Dependencies
 import os
 import SwiftUI
 
@@ -42,6 +43,7 @@ struct AgentWorkflowStartView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.isWorkflowWorkspaceVisible) private var isWorkflowWorkspaceVisible
     @Environment(\.agentWorkflowNow) private var now
+    @Dependency(\.continuousClock) private var clock
     @State private var definition: AgentWorkflowDefinition?
     @State private var savedDefinition: AgentWorkflowDefinition?
     @State private var initialPreparedDefinition: AgentWorkflowDefinition?
@@ -64,10 +66,12 @@ struct AgentWorkflowStartView: View {
     @State private var hasLoadedSessionDirectories = false
     @State private var sessionDirectoriesError: String?
     @State private var occupancy: AgentWorkflowOccupancy
+    @State private var recentWorkflowRuns: [AgentWorkflowRecentRun]
     @State private var refreshingAgents = false
     @State private var refreshingOccupancy = false
     @State private var occupancyGeneration = 0
     @State private var occupancyRefreshRequest = 0
+    @State private var occupancyHydrationRoleID: UUID?
     @State private var agentError: String?
     @State private var selectedRoomID: String?
     @State private var roomFillNotice: String?
@@ -134,6 +138,9 @@ struct AgentWorkflowStartView: View {
         self.navigation = navigation
         self.openAgent = openAgent
         self._occupancy = State(initialValue: AgentWorkflowOccupancy(runs: initialActiveRuns))
+        self._recentWorkflowRuns = State(
+            initialValue: initialActiveRuns.map { AgentWorkflowRecentRunLoader.baselineRuns(for: definitionID, from: $0) } ?? []
+        )
     }
 
     private var draftKey: AgentWorkflowNavigation.StartDraftKey {
@@ -415,12 +422,14 @@ struct AgentWorkflowStartView: View {
                         sessionDirectories: sessionDirectories,
                         homeDirectory: endpoint.hostHomeDirectory,
                         preferredRoomID: selectedRoomID,
+                        savedDefinition: savedDefinition,
+                        historyAnchorAgentID: effectiveHistoryAnchorAgentID(for: role.id),
+                        recentRuns: recentWorkflowRuns,
                         isPopover: false,
                         refreshing: refreshingAgents,
                         error: agentError,
                         refresh: {
-                            occupancyRefreshRequest += 1
-                            _ = await refreshInstances()
+                            await refreshForPicker(roleID: role.id)
                         },
                         onAutoCreate: {
                             guard !busy, !importing, pendingStart == nil else { return }
@@ -804,6 +813,9 @@ struct AgentWorkflowStartView: View {
                             sessions: launchCatalog?.sessions ?? [],
                             homeDirectory: endpoint.hostHomeDirectory,
                             preferredRoomID: selectedRoomID,
+                            savedDefinition: savedDefinition,
+                            historyAnchorAgentID: { effectiveHistoryAnchorAgentID(for: $0) },
+                            recentRuns: recentWorkflowRuns,
                             compact: true,
                             unassignedRoleIDs: unassignedRoleIDs,
                             sameDirectorySuggestions: sameDirectorySuggestions,
@@ -813,9 +825,8 @@ struct AgentWorkflowStartView: View {
                             usePopoverPicker: usePopoverPicker,
                             refreshingPicker: refreshingAgents,
                             pickerError: agentError,
-                            refreshPicker: {
-                                occupancyRefreshRequest += 1
-                                _ = await refreshInstances()
+                            refreshPicker: { roleID in
+                                await refreshForPicker(roleID: roleID)
                             },
                             selectAgentInline: { roleID, instance in
                                 updateRoleAssignment(for: roleID) { $0.bind(instance.target, to: roleID) }
@@ -1674,6 +1685,7 @@ struct AgentWorkflowStartView: View {
             var preloadedInstances: [AgentWorkflowInstance]?
             var preloadedInstancesError: String?
             var preloadedOccupancy: AgentWorkflowOccupancy?
+            var preloadedRecentRuns: [AgentWorkflowRecentRun]?
             var didAttemptPreloadInstances = false
             let shouldPreloadInstancesForPrebind = preboundAgent != nil
                 && !value.agents.isEmpty
@@ -1711,10 +1723,55 @@ struct AgentWorkflowStartView: View {
                 }
                 switch loadedRuns {
                 case let .success(runs):
-                    preloadedOccupancy = AgentWorkflowOccupancy(runs: runs)
+                    let freshOccupancy = AgentWorkflowOccupancy(runs: runs)
+                    preloadedOccupancy = freshOccupancy
+                    let allBaseline = AgentWorkflowRecentRunLoader.baselineRuns(for: value.id, from: runs)
+                    if let preloadedInstances, freshOccupancy.isKnown, let preboundAgent {
+                        let candidateResolved = value.usesRoles != true
+                            ? value.resolvingAgents(in: preloadedInstances)
+                            : value
+                        let activeRoles = AgentWorkflowRoleMatcher.activeRoles(in: candidateResolved)
+                        let activeRoleIDs = Set(activeRoles.map(\.id))
+                        let inactiveAgentIDs = Set(
+                            candidateResolved.agents
+                                .filter { !activeRoleIDs.contains($0.id) }
+                                .compactMap { inactive -> AgentID? in
+                                    candidateResolved.agentTargets?[inactive.id]?.agentID
+                                        ?? candidateResolved.instance(for: inactive.id, in: preloadedInstances)?.agentID
+                                }
+                        )
+                        if !inactiveAgentIDs.contains(preboundAgent.agentID) {
+                            let entryID = AgentWorkflowRoleMatcher.entryRoleID(in: candidateResolved)
+                            let peerRoleCount = activeRoles.filter {
+                                $0.id != entryID && candidateResolved.launchSpec(for: $0.id) == nil
+                            }.count
+                            let hydratedAnchored = try await AgentWorkflowRecentRunLoader.load(
+                                for: candidateResolved,
+                                runs: runs,
+                                instances: preloadedInstances,
+                                occupancy: freshOccupancy,
+                                anchorAgentIDs: [preboundAgent.agentID],
+                                peerRoleCount: peerRoleCount,
+                                sleep: { [clock] duration in try await clock.sleep(for: duration) },
+                                fetchRunDefinition: { [endpoint, hostID] runID in
+                                    try await endpoint.request(.runDefinition(runID), hostID: hostID).definition
+                                }
+                            )
+                            let hydratedMap = Dictionary(
+                                hydratedAnchored.map { ($0.runID, $0) },
+                                uniquingKeysWith: { first, _ in first }
+                            )
+                            preloadedRecentRuns = allBaseline.map { hydratedMap[$0.runID] ?? $0 }
+                        } else {
+                            preloadedRecentRuns = allBaseline
+                        }
+                    } else {
+                        preloadedRecentRuns = allBaseline
+                    }
                 case let .failure(error):
                     if error is CancellationError { throw CancellationError() }
                     preloadedOccupancy = .unknown
+                    preloadedRecentRuns = []
                 }
             } else if shouldPreloadInstancesForLegacyDraft {
                 didAttemptPreloadInstances = true
@@ -1774,6 +1831,9 @@ struct AgentWorkflowStartView: View {
             } else {
                 didPreloadOccupancyInInitialLoad = false
             }
+            if let preloadedRecentRuns {
+                recentWorkflowRuns = preloadedRecentRuns
+            }
             let resolvedSaved = (value.usesRoles != true && hasLoadedInstances) ? value.resolvingAgents(in: instances) : value
             savedDefinition = resolvedSaved
             savedInitialInput = effectiveInput
@@ -1826,7 +1886,8 @@ struct AgentWorkflowStartView: View {
                     instances: instances,
                     occupancy: occupancy,
                     sessions: launchCatalog?.sessions ?? [],
-                    homeDirectory: endpoint.hostHomeDirectory
+                    homeDirectory: endpoint.hostHomeDirectory,
+                    recentRuns: recentWorkflowRuns
                 )
                 roleEditGeneration &+= 1
                 definition = prebound.definition
@@ -1844,6 +1905,10 @@ struct AgentWorkflowStartView: View {
                 } else if !prebound.unfilledRoleIDs.isEmpty {
                     let count = prebound.unfilledRoleIDs.count
                     roomFillNotice = "\(count) role(s) still need an Agent. Choose an Agent, Auto-create remaining, or Reset."
+                } else if !prebound.matchedRecentPartnerRoleIDs.isEmpty, !prebound.matchedPeerRoleIDs.isEmpty, let room = prebound.matchedRoom {
+                    roomFillNotice = "Using this Agent, recent workflow partner(s), and matched peer role(s) in \(room.name)."
+                } else if !prebound.matchedRecentPartnerRoleIDs.isEmpty {
+                    roomFillNotice = "Using this Agent and recent partner(s) from a previous run of this workflow."
                 } else if !prebound.matchedPeerRoleIDs.isEmpty, let room = prebound.matchedRoom {
                     roomFillNotice = "Using this Agent and matched peer role(s) in \(room.name)."
                 } else {
@@ -2095,9 +2160,28 @@ struct AgentWorkflowStartView: View {
         }
     }
 
+    private func effectiveHistoryAnchorAgentID(for roleID: UUID) -> AgentID? {
+        guard
+            let preboundAgent,
+            let currentDef = definition ?? savedDefinition,
+            let entryID = AgentWorkflowRoleMatcher.entryRoleID(in: currentDef),
+            roleID != entryID else { return nil }
+        let currentEntryAgentID = currentDef.agentTargets?[entryID]?.agentID
+            ?? currentDef.instance(for: entryID, in: instances)?.agentID
+        guard currentEntryAgentID == preboundAgent.agentID else { return nil }
+        return preboundAgent.agentID
+    }
+
+    private func refreshForPicker(roleID: UUID) async {
+        occupancyHydrationRoleID = roleID
+        _ = await refreshInstances()
+        occupancyRefreshRequest += 1
+    }
+
     private func refreshOccupancy() async {
         occupancyGeneration += 1
         let generation = occupancyGeneration
+        let targetRoleID = occupancyHydrationRoleID
         refreshingOccupancy = true
         defer {
             if occupancyGeneration == generation {
@@ -2108,12 +2192,84 @@ struct AgentWorkflowStartView: View {
             let runs = try await endpoint.runs(hostID: hostID)
             try Task.checkCancellation()
             guard occupancyGeneration == generation else { return }
-            occupancy = AgentWorkflowOccupancy(runs: runs)
+            let freshOccupancy = AgentWorkflowOccupancy(runs: runs)
+            occupancy = freshOccupancy
+            let existingHydratedByRunID = Dictionary(
+                recentWorkflowRuns.compactMap { run in
+                    run.roleAgentIDs.isEmpty ? nil : (run.runID, run.roleAgentIDs)
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
+            let baseline = AgentWorkflowRecentRunLoader.baselineRuns(for: definitionID, from: runs).map { run in
+                guard let existing = existingHydratedByRunID[run.runID] else { return run }
+                return AgentWorkflowRecentRun(
+                    runID: run.runID,
+                    definitionID: run.definitionID,
+                    createdAt: run.createdAt,
+                    agentIDs: run.agentIDs,
+                    roleAgentIDs: existing
+                )
+            }
+            recentWorkflowRuns = baseline
+            if let currentDef = definition ?? savedDefinition, freshOccupancy.isKnown {
+                let activeRoles = AgentWorkflowRoleMatcher.activeRoles(in: currentDef)
+                let otherBoundActiveAgentIDs: Set<AgentID> = {
+                    guard let targetRoleID else { return [] }
+                    return Set(
+                        activeRoles
+                            .filter { $0.id != targetRoleID }
+                            .compactMap { other -> AgentID? in
+                                currentDef.agentTargets?[other.id]?.agentID
+                                    ?? currentDef.instance(for: other.id, in: instances)?.agentID
+                            }
+                    )
+                }()
+                let anchorAgentIDs: Set<AgentID> = {
+                    if let targetRoleID {
+                        if let pinnedAnchor = effectiveHistoryAnchorAgentID(for: targetRoleID) {
+                            return [pinnedAnchor]
+                        }
+                        return otherBoundActiveAgentIDs
+                    }
+                    if let preboundAgent {
+                        return [preboundAgent.agentID]
+                    }
+                    return []
+                }()
+                guard !anchorAgentIDs.isEmpty else { return }
+                let peerRoleCount = max(0, activeRoles.count - 1)
+                let hydrated = try await AgentWorkflowRecentRunLoader.load(
+                    for: currentDef,
+                    runs: runs,
+                    instances: instances,
+                    occupancy: freshOccupancy,
+                    anchorAgentIDs: anchorAgentIDs,
+                    excludedCandidateAgentIDs: otherBoundActiveAgentIDs,
+                    peerRoleCount: peerRoleCount,
+                    sleep: { [clock] duration in try await clock.sleep(for: duration) },
+                    fetchRunDefinition: { [endpoint, hostID] runID in
+                        try await endpoint.request(.runDefinition(runID), hostID: hostID).definition
+                    }
+                )
+                try Task.checkCancellation()
+                guard occupancyGeneration == generation else { return }
+                let hydratedByRunID = Dictionary(
+                    hydrated.map { ($0.runID, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                recentWorkflowRuns = baseline.map { run in
+                    if let updated = hydratedByRunID[run.runID], !updated.roleAgentIDs.isEmpty {
+                        return updated
+                    }
+                    return run
+                }
+            }
         } catch is CancellationError {
             return
         } catch {
             if !Task.isCancelled, occupancyGeneration == generation {
                 occupancy = .unknown
+                recentWorkflowRuns = []
             }
         }
     }

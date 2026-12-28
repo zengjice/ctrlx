@@ -259,7 +259,14 @@ struct AgentModelCatalogCacheTests {
         try Data("#!/bin/sh\n".utf8).write(to: bin)
         let identity = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
         let sep = String(PaneInfo.fieldSeparator)
-        let paneRow = ["%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1", "", "", "", "@1", identity.serverID, identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let basePaneFields = [
+            "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
+            "", "", "", "@1", identity.serverID,
+            identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
+            "$1", "", "0", "", "",
+        ]
+        let paneRow = basePaneFields.joined(separator: sep)
+        let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
         let terminal = ["80", "5", "2", "1", "1", "1", "0", "codex"].joined(separator: sep) + "\n\n› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n\n  Model A low · \(root.path)\n\n"
 
         let modelAJSON = Data(#"{"models":[{"slug":"model-a","display_name":"Model A","visibility":"list","default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low"}]}]}"#.utf8)
@@ -291,7 +298,7 @@ struct AgentModelCatalogCacheTests {
                 } else if args.contains("list-panes") {
                     output = "%1\(sep)100\(sep)\(root.path)\n"
                 } else if args.first == "display-message" {
-                    output = paneRow
+                    output = (args.last?.contains("#{pane_pid}") == true) ? singlePaneRow : paneRow
                 } else if args.first == "if-shell" {
                     output = terminal
                 } else {
@@ -655,7 +662,14 @@ struct AgentModelCatalogCacheTests {
 
         let identity = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
         let sep = String(PaneInfo.fieldSeparator)
-        let paneRow = ["%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1", "", "", "", "@1", identity.serverID, identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let basePaneFields = [
+            "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
+            "", "", "", "@1", identity.serverID,
+            identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
+            "$1", "", "0", "", "",
+        ]
+        let paneRow = basePaneFields.joined(separator: sep)
+        let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
         let terminal = ["80", "5", "2", "1", "1", "1", "0", "codex"].joined(separator: sep) + "\n\n› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n\n  Test Model low · \(root.path)\n\n"
 
         let cliStarted = LockIsolated(false)
@@ -682,7 +696,7 @@ struct AgentModelCatalogCacheTests {
                 } else if args.contains("list-panes") {
                     output = "%1\(sep)100\(sep)\(root.path)\n"
                 } else if args.first == "display-message" {
-                    output = paneRow
+                    output = (args.last?.contains("#{pane_pid}") == true) ? singlePaneRow : paneRow
                 } else if args.first == "if-shell" {
                     output = terminal
                 } else {
@@ -1030,7 +1044,14 @@ struct AgentModelCatalogCacheTests {
         try Data("#!/bin/sh\n".utf8).write(to: bin)
         let identity = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
         let sep = String(PaneInfo.fieldSeparator)
-        let paneRow = ["%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1", "", "", "", "@1", identity.serverID, identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let basePaneFields = [
+            "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
+            "", "", "", "@1", identity.serverID,
+            identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
+            "$1", "", "0", "", "",
+        ]
+        let paneRow = basePaneFields.joined(separator: sep)
+        let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
         let terminal = ["80", "5", "2", "1", "1", "1", "0", "codex"].joined(separator: sep) + "\n\n› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n\n  Model A low · \(root.path)\n\n"
 
         let currentPayload = LockIsolated(Data(#"{"models":[{"slug":"model-a","display_name":"Model A","supported_reasoning_levels":[{"effort":"low"}],"default_reasoning_level":"low","visibility":"list"}]}"#.utf8))
@@ -1061,7 +1082,7 @@ struct AgentModelCatalogCacheTests {
                 } else if args.contains("list-panes") {
                     output = "%1\(sep)100\(sep)\(root.path)\n"
                 } else if args.first == "display-message" {
-                    output = paneRow
+                    output = (args.last?.contains("#{pane_pid}") == true) ? singlePaneRow : paneRow
                 } else if args.first == "if-shell" {
                     output = terminal
                 } else {
@@ -1170,7 +1191,14 @@ struct AgentModelCatalogCacheTests {
         let identity = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
         let convID = "01a29d8c-0000-70f0-a00e-1234567890ab"
         let sep = String(PaneInfo.fieldSeparator)
-        let paneRow = ["%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1", "", "", "", "@1", identity.serverID, identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let basePaneFields = [
+            "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
+            "", "", "", "@1", identity.serverID,
+            identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
+            "$1", "", "0", "", "",
+        ]
+        let paneRow = basePaneFields.joined(separator: sep)
+        let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
         let terminal = ["80", "5", "2", "1", "1", "1", "0", "codex"].joined(separator: sep) + "\n\n› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n\n  Stale A low · \(root.path)\n\n"
         let staleJSON = Data(#"{"models":[{"slug":"stale-a","display_name":"Stale A","supported_reasoning_levels":[{"effort":"low"}],"default_reasoning_level":"low","visibility":"list"}]}"#.utf8)
 
@@ -1212,7 +1240,7 @@ struct AgentModelCatalogCacheTests {
                 } else if args.contains("list-panes") {
                     output = "%1\(sep)100\(sep)\(root.path)\n"
                 } else if args.first == "display-message" {
-                    output = paneRow
+                    output = (args.last?.contains("#{pane_pid}") == true) ? singlePaneRow : paneRow
                 } else if args.first == "if-shell" {
                     output = terminal
                 } else {
@@ -1286,7 +1314,14 @@ struct AgentModelCatalogCacheTests {
         let identity = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
         let convID = "01a29d8c-0000-70f0-a00e-1234567890ab"
         let sep = String(PaneInfo.fieldSeparator)
-        let paneRow = ["%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1", "", "", "", "@1", identity.serverID, identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let basePaneFields = [
+            "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
+            "", "", "", "@1", identity.serverID,
+            identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
+            "$1", "", "0", "", "",
+        ]
+        let paneRow = basePaneFields.joined(separator: sep)
+        let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
         let terminal = ["80", "5", "2", "1", "1", "1", "0", "codex"].joined(separator: sep) + "\n\n› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n\n  Stale A low · \(root.path)\n\n"
         let staleJSON = Data(#"{"models":[{"slug":"stale-a","display_name":"Stale A","supported_reasoning_levels":[{"effort":"low"}],"default_reasoning_level":"low","visibility":"list"}]}"#.utf8)
 
@@ -1326,7 +1361,7 @@ struct AgentModelCatalogCacheTests {
                 } else if args.contains("list-panes") {
                     output = "%1\(sep)100\(sep)\(root.path)\n"
                 } else if args.first == "display-message" {
-                    output = paneRow
+                    output = (args.last?.contains("#{pane_pid}") == true) ? singlePaneRow : paneRow
                 } else if args.first == "if-shell" {
                     captureEntered.setValue(true)
                     while holdCapture.value { try await Task.sleep(for: .milliseconds(10)) }
@@ -1427,7 +1462,14 @@ struct AgentModelCatalogCacheTests {
         try Data("#!/bin/sh\n".utf8).write(to: bin)
         let identity = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
         let sep = String(PaneInfo.fieldSeparator)
-        let paneRow = ["%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1", "", "", "", "@1", identity.serverID, identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let basePaneFields = [
+            "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
+            "", "", "", "@1", identity.serverID,
+            identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
+            "$1", "", "0", "", "",
+        ]
+        let paneRow = basePaneFields.joined(separator: sep)
+        let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
         let terminal = ["80", "5", "2", "1", "1", "1", "0", "codex"].joined(separator: sep) + "\n\n› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n\n  Model A low · \(root.path)\n\n"
         let validJSON = Data(#"{"models":[{"slug":"model-a","display_name":"Model A","supported_reasoning_levels":[{"effort":"low"}],"default_reasoning_level":"low","visibility":"list"}]}"#.utf8)
 
@@ -1458,7 +1500,7 @@ struct AgentModelCatalogCacheTests {
                 } else if args.contains("list-panes") {
                     output = "%1\(sep)100\(sep)\(root.path)\n"
                 } else if args.first == "display-message" {
-                    output = paneRow
+                    output = (args.last?.contains("#{pane_pid}") == true) ? singlePaneRow : paneRow
                 } else if args.first == "if-shell" {
                     output = terminal
                 } else {
@@ -1552,7 +1594,14 @@ struct AgentModelCatalogCacheTests {
         let identity = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
         let convID = "01a29d8c-0000-70f0-a00e-1234567890ab"
         let sep = String(PaneInfo.fieldSeparator)
-        let paneRow = ["%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1", "", "", "", "@1", identity.serverID, identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let basePaneFields = [
+            "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
+            "", "", "", "@1", identity.serverID,
+            identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
+            "$1", "", "0", "", "",
+        ]
+        let paneRow = basePaneFields.joined(separator: sep)
+        let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
         let header = ["80", "5", "2", "1", "1", "1", "0", "codex"].joined(separator: sep)
         let terminalA = header + "\n\n› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n\n  Model A low · \(root.path)\n\n"
         let terminalB = header + "\n\n› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n\n  Model B high · \(root.path)\n\n"
@@ -1607,7 +1656,7 @@ struct AgentModelCatalogCacheTests {
                 } else if args.contains("list-panes") {
                     output = "%1\(sep)100\(sep)\(root.path)\n"
                 } else if args.first == "display-message" {
-                    output = paneRow
+                    output = (args.last?.contains("#{pane_pid}") == true) ? singlePaneRow : paneRow
                 } else if args.first == "if-shell" {
                     output = activeTerminal.value
                 } else {
@@ -1762,6 +1811,340 @@ struct AgentModelCatalogCacheTests {
             // pre-switch cache entry carries the old generation and will re-resolve on next read.
             #expect(coordinator.agentModelCatalogs["%1"]?.selection == nil)
             #expect(coordinator.agentModelCatalogs["%1"]?.catalogGeneration != coordinator.agentModelCatalogCache.generationToken(forPluginID: "codex"))
+        }
+    }
+
+    @Test("Non-blocking cold catalog read (Checking source) returns immediately while kicking off single-flight warm-up joined by subsequent blocking reads")
+    func nonBlockingColdCatalogWarmUpAndSingleFlightJoin() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-nonblock-cold-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let bin = root.appendingPathComponent("codex")
+        try Data("#!/bin/sh\n".utf8).write(to: bin)
+        let identity = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let sep = String(PaneInfo.fieldSeparator)
+        let basePaneFields = [
+            "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
+            "", "", "", "@1", identity.serverID,
+            identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
+            "$1", "", "0", "", "",
+        ]
+        let paneRow = basePaneFields.joined(separator: sep)
+        let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
+        let terminal = ["80", "5", "2", "1", "1", "1", "0", "codex"].joined(separator: sep) + "\n\n› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n\n  Model A low · \(root.path)\n\n"
+        let validJSON = Data(#"{"models":[{"slug":"model-a","display_name":"Model A","supported_reasoning_levels":[{"effort":"low"}],"default_reasoning_level":"low","visibility":"list"}]}"#.utf8)
+
+        let cliCalls = LockIsolated(0)
+        let cliStarted = LockIsolated(false)
+        let cliFinished = LockIsolated(false)
+        let holdCLI = LockIsolated(true)
+        defer { holdCLI.setValue(false) }
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[LoginShellPath.self] = .testValue
+            $0[AgentCLIClient.self].inspect = { _, _ in .available(path: bin.path, version: "codex-cli 0.180.1") }
+            $0[AgentSessionIdentityClient.self].runtimeID = { _ in "rt-1" }
+            $0[WorkspaceAgentProcessClient.self].modelContext = { _, _, _, _ in
+                AgentModelContext(
+                    invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.1"),
+                    environment: [:],
+                    directory: root.path,
+                    discoveryExecutable: bin.path,
+                    discoveryVersion: "codex-cli 0.180.1"
+                )
+            }
+            $0[ProcessRunner.self].run = { executable, args, _, _ in
+                let output: String
+                if executable == "/bin/ps" {
+                    output = "100 1 zsh\n101 100 codex\n"
+                } else if args.contains("list-panes") {
+                    output = "%1\(sep)100\(sep)\(root.path)\n"
+                } else if args.first == "display-message" {
+                    output = (args.last?.contains("#{pane_pid}") == true) ? singlePaneRow : paneRow
+                } else if args.first == "if-shell" {
+                    output = terminal
+                } else {
+                    throw AgentModelError("Unexpected command")
+                }
+                return .init(exitCode: 0, stdout: Data(output.utf8), stderr: Data())
+            }
+            $0[ProcessRunner.self].runWithExactEnvironment = { _, _, _, _, _, _ in
+                cliCalls.withValue { $0 += 1 }
+                cliStarted.setValue(true)
+                let deadline = ContinuousClock.now + .seconds(5)
+                while holdCLI.value && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                cliFinished.setValue(true)
+                return .init(exitCode: 0, stdout: validJSON, stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)
+            let registry = PluginRegistry()
+            let codexSettings = try JSONEncoder().encode(CodexSettings(commandPath: bin.path, exportTelemetry: false))
+            #expect(await coordinator.setPluginSettings(id: "codex", codexSettings) == nil)
+            await registry.enable("codex", host: MockPluginHost(), env: .init(pluginRoot: root, stateDir: root, appVersion: "test", settings: codexSettings, marketplaceSource: root))
+            coordinator.pluginRegistry = registry
+            coordinator.windowManager.setPaneStatesForPreview([
+                .init(paneId: "%1", agentSession: .init(paneId: "%1", pluginID: "codex"), workspaceIdentity: identity),
+            ])
+
+            // 1. Cold read with `nonBlockingColdCatalog: true` returns while slow CLI is still held
+            //    (never waiting for discovery to finish) and without polluting `agentModelCatalogs["%1"]`.
+            let coldSnap = try await coordinator.handleAgentModels(
+                .init(workspacePane: identity),
+                paneID: "%1",
+                nonBlockingColdCatalog: true
+            )
+            #expect(!cliFinished.value)
+            #expect(coldSnap.models.isEmpty)
+            #expect(coordinator.agentModelCatalogs["%1"] == nil)
+
+            // Wait until the kicked-off background warm-up reaches the CLI stub.
+            for _ in 0..<80 where !cliStarted.value { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(cliCalls.value == 1)
+
+            // 2. Subsequent blocking read (`fork()` / deferred `awaitModelCatalog: true`) joins that EXACT single-flight task (zero duplicate spawns).
+            let blockingTask = Task { @MainActor in
+                try await coordinator.handleAgentModels(.init(workspacePane: identity), paneID: "%1")
+            }
+            try await Task.sleep(for: .milliseconds(40))
+            holdCLI.setValue(false)
+            let fullSnap = try await blockingTask.value
+            #expect(cliCalls.value == 1)
+            #expect(fullSnap.models.map(\.id) == ["model-a"])
+
+            // 3. Once warm, `nonBlockingColdCatalog: true` immediately returns the full cached catalog.
+            let warmSnap = try await coordinator.handleAgentModels(
+                .init(workspacePane: identity),
+                paneID: "%1",
+                nonBlockingColdCatalog: true
+            )
+            #expect(cliCalls.value == 1)
+            #expect(warmSnap.models.map(\.id) == ["model-a"])
+
+            // 4. R04 (Round 2): Default `prepareAgentForkSourceContext` (`awaitModelCatalog: true`,
+            //    matching legacy Viewer `PrepareAgentFork.awaitModelCatalog == nil`) waits for cold
+            //    catalog and returns populated `modelOptions`, while explicit `false` stays non-blocking.
+            coordinator.agentModelCatalogs.removeAll()
+            coordinator.agentModelCatalogCache.invalidateAll()
+            cliStarted.setValue(false)
+            cliFinished.setValue(false)
+            holdCLI.setValue(true)
+
+            let convID = UUID().uuidString.lowercased()
+            let forkPane = PaneState(
+                paneId: "%1",
+                sessionName: "work",
+                tmuxWindowId: "@1",
+                currentPath: root.path,
+                agentSession: .init(paneId: "%1", pluginID: "codex", processRuntimeID: "rt-1"),
+                claudeSessionID: convID,
+                workspaceIdentity: identity
+            )
+            let forkSource = try #require(AgentForkSource(pane: forkPane))
+            let savedIdentity = AgentSessionIdentity(source: forkSource, processID: "101", runtimeID: "rt-1")
+            let preloaded: [String: TmuxService.DetectedAgentPane] = [
+                "%1": .init(path: root.path, pluginID: "codex", processIDs: ["101"], serverID: identity.serverID, serverProcessID: 1),
+            ]
+            coordinator.windowManager.setPaneStatesForPreview([forkPane])
+
+            try await withDependencies {
+                $0[AgentSessionIdentityClient.self].load = { paneID in paneID == "%1" ? savedIdentity : nil }
+                $0[AgentSessionIdentityClient.self].runtimeID = { _ in "rt-1" }
+                $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in convID }
+                $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                    .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.1")
+                }
+            } operation: {
+                // Default (`awaitModelCatalog: true`, legacy Viewer nil) awaits cold catalog and returns models.
+                let legacyTask = Task { @MainActor in
+                    try await coordinator.prepareAgentForkSourceContext(forkSource, scanMode: .preloaded(preloaded))
+                }
+                for _ in 0..<80 where !cliStarted.value { try await Task.sleep(for: .milliseconds(10)) }
+                #expect(!cliFinished.value)
+                holdCLI.setValue(false)
+                let legacyContext = try await legacyTask.value
+                #expect(legacyContext.settings.modelOptions?.map(\.id) == ["model-a"])
+            }
+
+            await registry.disable("codex")
+        }
+    }
+
+    @Test("R03: Non-blocking Fork warm-cache read enforces validateModelDiscoveryPrerequisites before hitting cache and isolates Codex --profile in scope key")
+    func nonBlockingWarmCatalogEnforcesPrerequisitesBeforeCacheHit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r03-prereq-warm-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let bin = root.appendingPathComponent("codex")
+        try Data("#!/bin/sh\n".utf8).write(to: bin)
+        let identity1 = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let identity2 = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let sep = String(PaneInfo.fieldSeparator)
+        let paneRow1 = ["%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1", "", "", "", "@1", identity1.serverID, identity1.sessionID.uuidString, identity1.windowID.uuidString, identity1.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let paneRow2 = ["%2", "work", "0", "1", "codex", root.path, "80", "5", "1", "", "", "dev", "1", "", "", "", "@1", identity2.serverID, identity2.sessionID.uuidString, identity2.windowID.uuidString, identity2.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let terminal = ["80", "5", "2", "1", "1", "1", "0", "codex"].joined(separator: sep) + "\n\n› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n\n  Model A low · \(root.path)\n\n"
+        let validJSON = Data(#"{"models":[{"slug":"model-a","display_name":"Model A","supported_reasoning_levels":[{"effort":"low"}],"default_reasoning_level":"low","visibility":"list"}]}"#.utf8)
+
+        // 1. Scope key differentiates `--profile` / `-p` arguments for Codex.
+        let normalCtx = AgentModelContext(
+            invocation: .init(executable: bin.path, arguments: [], version: "codex-cli 0.180.1"),
+            environment: [:],
+            directory: root.path,
+            discoveryExecutable: bin.path,
+            discoveryVersion: "codex-cli 0.180.1"
+        )
+        let profileCtx = AgentModelContext(
+            invocation: .init(executable: bin.path, arguments: ["--profile", "work"], version: "codex-cli 0.180.1"),
+            environment: [:],
+            directory: root.path,
+            discoveryExecutable: bin.path,
+            discoveryVersion: "codex-cli 0.180.1"
+        )
+        let normalKey = AgentModelCatalogScopeKey.make(pluginID: "codex", context: normalCtx, pluginSettingsData: Data())
+        let profileKey = AgentModelCatalogScopeKey.make(pluginID: "codex", context: profileCtx, pluginSettingsData: Data())
+        #expect(normalKey != profileKey)
+
+        // 2. Warm cache on pane %1 (normal), then query pane %2 (`--profile work`) with `nonBlockingColdCatalog: true`
+        //    -> MUST fail prerequisites BEFORE consulting warm cache and MUST NOT pollute `agentModelCatalogs["%2"]`.
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[LoginShellPath.self] = .testValue
+            $0[AgentCLIClient.self].inspect = { _, _ in .available(path: bin.path, version: "codex-cli 0.180.1") }
+            $0[AgentSessionIdentityClient.self].runtimeID = { pid in "rt-\(pid)" }
+            $0[WorkspaceAgentProcessClient.self].modelContext = { pid, _, _, _ in
+                pid == "102" ? profileCtx : normalCtx
+            }
+            $0[ProcessRunner.self].run = { executable, args, _, _ in
+                let output: String
+                if executable == "/bin/ps" {
+                    output = "100 1 zsh\n101 100 codex\n200 1 zsh\n102 200 codex\n"
+                } else if args.contains("list-panes") {
+                    output = "%1\(sep)100\(sep)\(root.path)\n%2\(sep)200\(sep)\(root.path)\n"
+                } else if args.first == "display-message" {
+                    output = args.contains("%2") ? paneRow2 : paneRow1
+                } else if args.first == "if-shell" {
+                    output = terminal
+                } else {
+                    throw AgentModelError("Unexpected command")
+                }
+                return .init(exitCode: 0, stdout: Data(output.utf8), stderr: Data())
+            }
+            $0[ProcessRunner.self].runWithExactEnvironment = { _, _, _, _, _, _ in
+                .init(exitCode: 0, stdout: validJSON, stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)
+            let registry = PluginRegistry()
+            let codexSettings = try JSONEncoder().encode(CodexSettings(commandPath: bin.path, exportTelemetry: false))
+            #expect(await coordinator.setPluginSettings(id: "codex", codexSettings) == nil)
+            await registry.enable("codex", host: MockPluginHost(), env: .init(pluginRoot: root, stateDir: root, appVersion: "test", settings: codexSettings, marketplaceSource: root))
+            coordinator.pluginRegistry = registry
+            coordinator.windowManager.setPaneStatesForPreview([
+                .init(paneId: "%1", agentSession: .init(paneId: "%1", pluginID: "codex"), workspaceIdentity: identity1),
+                .init(paneId: "%2", agentSession: .init(paneId: "%2", pluginID: "codex"), workspaceIdentity: identity2),
+            ])
+
+            let warmSnap = try await coordinator.handleAgentModels(.init(workspacePane: identity1), paneID: "%1")
+            #expect(warmSnap.models.map(\.id) == ["model-a"])
+
+            await #expect(throws: AgentModelError.self) {
+                _ = try await coordinator.handleAgentModels(
+                    .init(workspacePane: identity2),
+                    paneID: "%2",
+                    nonBlockingColdCatalog: true
+                )
+            }
+            #expect(coordinator.agentModelCatalogs["%2"] == nil)
+
+            await registry.disable("codex")
+        }
+
+        // 3. Antigravity prerequisite failure (missing custom Gemini API key) rejects on a second pane
+        //    with `nonBlockingColdCatalog: true` even when warm shared cache already exists.
+        let agyBin = root.appendingPathComponent("agy")
+        try Data("#!/bin/sh\n".utf8).write(to: agyBin)
+        let agyIdentity3 = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let agyIdentity4 = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let agyPaneRow3 = ["%3", "work", "0", "2", "agy", root.path, "80", "5", "1", "", "", "dev", "1", "", "", "", "@1", agyIdentity3.serverID, agyIdentity3.sessionID.uuidString, agyIdentity3.windowID.uuidString, agyIdentity3.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let agyPaneRow4 = ["%4", "work", "0", "3", "agy", root.path, "80", "5", "1", "", "", "dev", "1", "", "", "", "@1", agyIdentity4.serverID, agyIdentity4.sessionID.uuidString, agyIdentity4.windowID.uuidString, agyIdentity4.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let agyTerminal = ["80", "5", "2", "1", "1", "1", "0", "agy"].joined(separator: sep) + "\n\n? for shortcuts  auto · Gemini 4 Neon · low\n\n"
+        let agyModelsOutput = Data("gemini-4-neon-low\tGemini 4 Neon (Low)\n".utf8)
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[LoginShellPath.self] = .testValue
+            $0[AgentCLIClient.self].inspect = { _, _ in .available(path: agyBin.path, version: "1.6.4") }
+            $0[AgentSessionIdentityClient.self].runtimeID = { pid in "rt-\(pid)" }
+            $0[WorkspaceAgentProcessClient.self].modelContext = { pid, _, _, _ in
+                AgentModelContext(
+                    invocation: .init(
+                        executable: agyBin.path,
+                        arguments: [],
+                        providerID: pid == "401" ? AntigravitySettings.legacyGeminiProviderID : nil,
+                        version: "1.6.4",
+                        processVersion: "1.6.4"
+                    ),
+                    environment: [:],
+                    directory: root.path,
+                    discoveryExecutable: agyBin.path,
+                    discoveryVersion: "1.6.4"
+                )
+            }
+            $0[ProcessRunner.self].run = { executable, args, _, _ in
+                let output: String
+                if executable == "/bin/ps" {
+                    output = "300 1 zsh\n301 300 agy\n400 1 zsh\n401 400 agy\n"
+                } else if args.contains("list-panes") {
+                    output = "%3\(sep)300\(sep)\(root.path)\n%4\(sep)400\(sep)\(root.path)\n"
+                } else if args.first == "display-message" {
+                    output = args.contains("%4") ? agyPaneRow4 : agyPaneRow3
+                } else if args.first == "if-shell" {
+                    output = agyTerminal
+                } else {
+                    throw AgentModelError("Unexpected command \(args)")
+                }
+                return .init(exitCode: 0, stdout: Data(output.utf8), stderr: Data())
+            }
+            $0[ProcessRunner.self].runWithExactEnvironment = { _, _, _, _, _, _ in
+                .init(exitCode: 0, stdout: agyModelsOutput, stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)
+            let registry = PluginRegistry()
+            let agyCore = AntigravityPluginCore(sidecar: MinimalAntigravitySidecar())
+            registry.installCoreForTesting("antigravity", core: agyCore)
+            coordinator.pluginRegistry = registry
+            coordinator.windowManager.setPaneStatesForPreview([
+                .init(paneId: "%3", agentSession: .init(paneId: "%3", pluginID: "antigravity"), workspaceIdentity: agyIdentity3),
+                .init(paneId: "%4", agentSession: .init(paneId: "%4", pluginID: "antigravity"), workspaceIdentity: agyIdentity4),
+            ])
+
+            let warmAgy = try await coordinator.handleAgentModels(.init(workspacePane: agyIdentity3), paneID: "%3")
+            #expect(!warmAgy.models.isEmpty)
+
+            // Pane %4 uses custom Gemini API provider without GEMINI_API_KEY -> prerequisite fails BEFORE warm cache lookup.
+            await #expect(throws: AgentModelError.self) {
+                _ = try await coordinator.handleAgentModels(
+                    .init(workspacePane: agyIdentity4),
+                    paneID: "%4",
+                    nonBlockingColdCatalog: true
+                )
+            }
+            #expect(coordinator.agentModelCatalogs["%4"] == nil)
         }
     }
 }

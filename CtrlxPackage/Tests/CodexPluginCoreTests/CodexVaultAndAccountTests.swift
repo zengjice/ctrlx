@@ -2403,14 +2403,21 @@ import Testing
 
             let mediumPayload = String(repeating: "m", count: 2_000)
             let straddlePayload = "STRADDLE_START_" + String(repeating: "s", count: 32_768) + "_STRADDLE_END"
+            // R12 (Round 2): Include a >1 MB single JSONL line spanning >4 x 256 KiB paginated chunks.
+            let megaPaginatedPayload = "MEGA_PAG_START_" + String(repeating: "q", count: 1_100_000) + "_MEGA_PAG_END"
             var nextSourceOrdinal = 2
             var insertedStraddle = false
+            var insertedMega = false
             while data.count < 1_280_000 {
                 if !insertedStraddle, data.count >= 250_000 {
                     // Straddles the 256 * 1024 = 262,144 byte chunk boundary.
                     let line = "{\"timestamp\":\"2026-12-27T02:05:02.000Z\",\"ordinal\":\(nextSourceOrdinal),\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\(straddlePayload)\"}]}}\n"
                     data.append(Data(line.utf8))
                     insertedStraddle = true
+                } else if !insertedMega, insertedStraddle, data.count >= 400_000 {
+                    let line = "{\"timestamp\":\"2026-12-27T02:05:02.000Z\",\"ordinal\":\(nextSourceOrdinal),\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\(megaPaginatedPayload)\"}]}}\n"
+                    data.append(Data(line.utf8))
+                    insertedMega = true
                 } else {
                     let line = "{\"timestamp\":\"2026-12-27T02:05:02.000Z\",\"ordinal\":\(nextSourceOrdinal),\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\(mediumPayload)\"}]}}\n"
                     data.append(Data(line.utf8))
@@ -2480,6 +2487,455 @@ import Testing
                 Issue.record("Expected post-256 KB escaped image blob reference to fail closed")
             } catch let CodexCrossAccountForkError.rpcFailed(_, message) {
                 #expect(message.contains("@codex-rollout-image:"))
+            }
+        }
+
+        @Test("Non-paginated Codex rollouts >=512 KiB fast-clone via stream copy + thread/resume(excludeTurns: true) and fall back cleanly on older CLI or external image refs")
+        func nonPaginatedRolloutFastCloneAndFallbacks() async throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent("ctrlx-codex-nonpag-fast-\(UUID().uuidString)")
+            let src = root.appendingPathComponent("src")
+            let dst = root.appendingPathComponent("dst")
+            let srcSessions = src.appendingPathComponent("sessions/2026/12/28")
+            let proj = root.appendingPathComponent("proj")
+            try fm.createDirectory(at: srcSessions, withIntermediateDirectories: true)
+            try fm.createDirectory(at: dst, withIntermediateDirectories: true)
+            try fm.createDirectory(at: proj, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: root) }
+
+            let srcID = "01a29d8c-0000-70f0-a00e-101010101010"
+            let bigRollout = srcSessions.appendingPathComponent("rollout-2026-12-28T10-00-00-\(srcID).jsonl")
+            // swiftlint:disable:next custom_no_number_decimals
+            let cliVersion = "0.180.0"
+            var payload = Data("""
+            {"timestamp":"2026-12-28T10:00:00.000Z","type":"session_meta","payload":{"id":"\(srcID)","cwd":"/old","originator":"codex_cli_rs","cli_version":"\(cliVersion)","source":"cli","model_provider":"openai","creator_user_id":"u-src","creator_account_id":"a-src"}}
+            {"timestamp":"2026-12-28T10:00:01.000Z","type":"event_msg","payload":{"type":"thread_settings_applied","model":"gpt-5.4"}}
+            {"timestamp":"2026-12-28T10:00:02.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"\(srcID)","turn_id":"t1"}}
+            {"timestamp":"2026-12-28T10:00:02.500Z","type":"session_meta","payload":{"id":"\(srcID)","embedded":true}}
+            """.utf8)
+            payload.append(0x0A)
+            let pad = String(repeating: "a", count: 8_192)
+            while payload.count < 600_000 {
+                payload.append(Data("{\"timestamp\":\"2026-12-28T10:00:03.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\(pad)\"}]}}\n".utf8))
+            }
+            // R12 (Round 2): Single >3.2 MB JSONL line spanning >3 x 1 MiB read chunks.
+            let megaText = "MEGA_NONPAG_" + String(repeating: "b", count: 3_200_000) + "_END"
+            payload.append(Data("{\"timestamp\":\"2026-12-28T10:00:04.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\(megaText)\"}]}}\n".utf8))
+            payload.append(Data("{\"type\":\"response_item\",\"truncated".utf8)) // trailing partial EOF
+            try payload.write(to: bigRollout)
+
+            // 1. Direct cloner produces valid non-paginated file (no ordinal/history_mode), strips creator_* & thread_settings_applied,
+            //    rewrites event_msg.payload.thread_id, drops embedded session_meta and trailing partial.
+            let cloned = try #require(try CodexNonPaginatedRolloutCloner.cloneIfEligible(request: CodexForkRequest(
+                command: "/usr/bin/true",
+                targetConfigRoot: dst.path,
+                sourceConfigRoot: src.path,
+                sourceSessionID: srcID,
+                sourceRolloutPath: bigRollout.path,
+                projectPath: proj.path,
+                model: "gpt-5.4",
+                effort: "high"
+            )))
+            let outLines = try String(contentsOfFile: cloned.filePath, encoding: .utf8).split(separator: "\n")
+            let header = try #require(try JSONSerialization.jsonObject(with: Data(outLines[0].utf8)) as? [String: Any])
+            #expect(header["ordinal"] == nil)
+            let headerPayload = try #require(header["payload"] as? [String: Any])
+            #expect(headerPayload["id"] as? String == cloned.sessionID)
+            #expect(headerPayload["forked_from_id"] as? String == srcID)
+            #expect(headerPayload["cwd"] as? String == proj.path)
+            #expect(headerPayload["history_mode"] == nil)
+            #expect(headerPayload["creator_user_id"] == nil)
+            #expect(headerPayload["creator_account_id"] == nil)
+            let firstBody = try #require(try JSONSerialization.jsonObject(with: Data(outLines[1].utf8)) as? [String: Any])
+            #expect((firstBody["payload"] as? [String: Any])?["thread_id"] as? String == cloned.sessionID)
+            #expect(!outLines.dropFirst().contains { $0.contains("thread_settings_applied") || $0.contains("\"embedded\":true") })
+            #expect(outLines.contains { $0.contains("MEGA_NONPAG_") && $0.contains("_END") && $0.count > 3_200_000 })
+
+            // 2. External image ref returns nil and cleans up temp file (fallback to thread/fork).
+            let imgID = "01a29d8c-0000-70f0-a00e-202020202020"
+            let imgRollout = srcSessions.appendingPathComponent("rollout-\(imgID).jsonl")
+            var imgData = Data("""
+            {"timestamp":"2026-12-28T10:00:00.000Z","type":"session_meta","payload":{"id":"\(imgID)","cwd":"/old"}}
+            {"timestamp":"2026-12-28T10:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"\\u0040codex-rollout-image:abcdef0123456789"}]}}
+            """.utf8)
+            imgData.append(0x0A)
+            try imgData.write(to: imgRollout)
+            let dstImg = root.appendingPathComponent("dst-img")
+            try fm.createDirectory(at: dstImg, withIntermediateDirectories: true)
+            #expect(try CodexNonPaginatedRolloutCloner.cloneIfEligible(
+                request: .init(command: "/usr/bin/true", targetConfigRoot: dstImg.path, sourceConfigRoot: src.path, sourceSessionID: imgID, sourceRolloutPath: imgRollout.path, projectPath: proj.path),
+                minimumBytes: 0
+            ) == nil)
+            let leftover = (try? fm.subpathsOfDirectory(atPath: dstImg.path))?.filter { $0.hasSuffix(".jsonl") || $0.hasSuffix(".tmp") } ?? []
+            #expect(leftover.isEmpty)
+
+            // 2b. R05: Corrupt non-final JSON lines (markerless clean chunk, mixed-marker chunk,
+            //     1 MB chunk-boundary straddler, and invalid UTF-8) return nil with zero leftover files.
+            let r05Cases: [(name: String, body: Data)] = {
+                let goodLine = Data("{\"timestamp\":\"2026-12-28T10:00:03.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\(pad)\"}]}}\n".utf8)
+                let markerLine = Data("{\"timestamp\":\"2026-12-28T10:00:02.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"thread_id\":\"\(srcID)\",\"turn_id\":\"t1\"}}\n".utf8)
+                let hdr = Data("{\"timestamp\":\"2026-12-28T10:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"\(srcID)\",\"cwd\":\"/old\"}}\n".utf8)
+
+                var markerless = hdr
+                while markerless.count < 550_000 { markerless.append(goodLine) }
+                markerless.append(Data("{broken\n".utf8))
+                markerless.append(goodLine)
+
+                var mixed = hdr
+                mixed.append(markerLine)
+                mixed.append(Data("{\"type\":\"response_item\",\"bad\":01}\n".utf8))
+                while mixed.count < 550_000 { mixed.append(goodLine) }
+
+                var straddle = hdr
+                while straddle.count < 1_048_550 { straddle.append(goodLine) }
+                straddle.append(Data("{\"type\":\"response_item\",\"straddle\":\"".utf8))
+                straddle.append(Data(String(repeating: "s", count: 100).utf8))
+                straddle.append(Data("\",BROKEN}\n".utf8))
+                straddle.append(goodLine)
+
+                var badUTF8 = hdr
+                while badUTF8.count < 550_000 { badUTF8.append(goodLine) }
+                badUTF8.append(Data([0x7B, 0x22, 0x61, 0x22, 0x3A, 0x22, 0xC0, 0xAF, 0x22, 0x7D, 0x0A]))
+                badUTF8.append(goodLine)
+
+                return [
+                    ("markerless", markerless),
+                    ("mixed", mixed),
+                    ("straddle", straddle),
+                    ("bad-utf8", badUTF8),
+                ]
+            }()
+            for testCase in r05Cases {
+                let badURL = srcSessions.appendingPathComponent("rollout-\(testCase.name)-\(srcID).jsonl")
+                try testCase.body.write(to: badURL)
+                let dstBad = root.appendingPathComponent("dst-r05-\(testCase.name)")
+                try fm.createDirectory(at: dstBad, withIntermediateDirectories: true)
+                let clonedBad = try CodexNonPaginatedRolloutCloner.cloneIfEligible(
+                    request: .init(
+                        command: "/usr/bin/true",
+                        targetConfigRoot: dstBad.path,
+                        sourceConfigRoot: src.path,
+                        sourceSessionID: srcID,
+                        sourceRolloutPath: badURL.path,
+                        projectPath: proj.path
+                    )
+                )
+                #expect(clonedBad == nil, "Expected R05 case \(testCase.name) to decline fast clone")
+                let badLeftovers = (try? fm.subpathsOfDirectory(atPath: dstBad.path))?.filter { $0.hasSuffix(".jsonl") || $0.hasSuffix(".tmp") } ?? []
+                #expect(badLeftovers.isEmpty, "Expected zero leftovers for R05 case \(testCase.name)")
+            }
+
+            // 3. Live CodexForkClient uses `thread/resume(excludeTurns: true)` on modern CLI, and falls back
+            //    cleanly (removing cloned file) to `thread/fork` ONLY when older CLI rejects `excludeTurns`
+            //    and cleanup succeeds; never falls back on `.modelIncompatible` or cleanup failure (R06).
+            let fakeCodex = root.appendingPathComponent("fake-codex-nonpag")
+            let script = #"""
+            #!/usr/bin/python3
+            import json, os, sys
+            from pathlib import Path
+            home = Path(os.environ["CODEX_HOME"])
+            mode = (home / "mode").read_text().strip()
+            log = home / "rpc.log"
+            for raw in sys.stdin:
+                msg = json.loads(raw)
+                m = msg.get("method")
+                rid = msg.get("id")
+                if m == "initialize":
+                    print(json.dumps({"id": rid, "result": {"userAgent": "fake"}}), flush=True)
+                elif m == "thread/resume":
+                    with open(log, "a") as f:
+                        f.write("resume:" + str(msg["params"].get("excludeTurns")) + "\n")
+                    if mode in ("old-cli", "old-cli-delete-fail"):
+                        print(json.dumps({"id": rid, "error": {"code": -32602, "message": "unknown field `excludeTurns`"}}), flush=True)
+                    elif mode == "model-incompatible":
+                        print(json.dumps({"id": rid, "error": {"code": -32602, "message": "unsupported model gpt-bad"}}), flush=True)
+                    else:
+                        print(json.dumps({"id": rid, "result": {"thread": {"id": msg["params"]["threadId"]}}}), flush=True)
+                elif m == "thread/delete":
+                    with open(log, "a") as f:
+                        f.write("delete\n")
+                    if mode == "old-cli-delete-fail":
+                        print(json.dumps({"id": rid, "error": {"code": -32000, "message": "sqlite busy"}}), flush=True)
+                    else:
+                        print(json.dumps({"id": rid, "result": {}}), flush=True)
+                elif m == "thread/fork":
+                    with open(log, "a") as f:
+                        f.write("fork\n")
+                    print(json.dumps({"id": rid, "result": {"thread": {"id": "01a29d8c-0000-70f0-a00e-999999999999"}}}), flush=True)
+            """#
+            try Data(script.utf8).write(to: fakeCodex)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCodex.path)
+
+            let dstModern = root.appendingPathComponent("dst-modern")
+            try fm.createDirectory(at: dstModern, withIntermediateDirectories: true)
+            try Data("modern".utf8).write(to: dstModern.appendingPathComponent("mode"))
+            let modernID = try await withDependencies {
+                $0.continuousClock = ContinuousClock()
+            } operation: {
+                try await CodexForkClient.liveValue.forkThread(.init(
+                    command: fakeCodex.path,
+                    targetConfigRoot: dstModern.path,
+                    sourceConfigRoot: src.path,
+                    sourceSessionID: srcID,
+                    sourceRolloutPath: bigRollout.path,
+                    projectPath: proj.path,
+                    model: "gpt-5.4",
+                    effort: "high"
+                ))
+            }
+            #expect(modernID != srcID)
+            let modernLog = try String(contentsOf: dstModern.appendingPathComponent("rpc.log"), encoding: .utf8)
+            #expect(modernLog.contains("resume:True"))
+            #expect(!modernLog.contains("fork"))
+
+            let dstOld = root.appendingPathComponent("dst-old")
+            try fm.createDirectory(at: dstOld, withIntermediateDirectories: true)
+            try Data("old-cli".utf8).write(to: dstOld.appendingPathComponent("mode"))
+            let fallbackID = try await withDependencies {
+                $0.continuousClock = ContinuousClock()
+            } operation: {
+                try await CodexForkClient.liveValue.forkThread(.init(
+                    command: fakeCodex.path,
+                    targetConfigRoot: dstOld.path,
+                    sourceConfigRoot: src.path,
+                    sourceSessionID: srcID,
+                    sourceRolloutPath: bigRollout.path,
+                    projectPath: proj.path
+                ))
+            }
+            #expect(fallbackID == "01a29d8c-0000-70f0-a00e-999999999999")
+            let oldLog = try String(contentsOf: dstOld.appendingPathComponent("rpc.log"), encoding: .utf8)
+            #expect(oldLog.contains("resume:True"))
+            #expect(oldLog.contains("fork"))
+            // Cloned non-paginated file was removed cleanly before falling back to thread/fork.
+            let oldLeftovers = (try? fm.subpathsOfDirectory(atPath: dstOld.path))?.filter { $0.hasSuffix(".jsonl") } ?? []
+            #expect(oldLeftovers.isEmpty)
+
+            // 3b. R06: `-32602 unsupported model` throws `.modelIncompatible` directly with ZERO `thread/fork`.
+            let dstModelErr = root.appendingPathComponent("dst-model-err")
+            try fm.createDirectory(at: dstModelErr, withIntermediateDirectories: true)
+            try Data("model-incompatible".utf8).write(to: dstModelErr.appendingPathComponent("mode"))
+            do {
+                _ = try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                } operation: {
+                    try await CodexForkClient.liveValue.forkThread(.init(
+                        command: fakeCodex.path,
+                        targetConfigRoot: dstModelErr.path,
+                        sourceConfigRoot: src.path,
+                        sourceSessionID: srcID,
+                        sourceRolloutPath: bigRollout.path,
+                        projectPath: proj.path,
+                        model: "gpt-bad"
+                    ))
+                }
+                Issue.record("Expected modelIncompatible")
+            } catch let error as CodexCrossAccountForkError {
+                if case .modelIncompatible = error { } else {
+                    Issue.record("Expected .modelIncompatible, got \(error)")
+                }
+            }
+            let modelErrLog = try String(contentsOf: dstModelErr.appendingPathComponent("rpc.log"), encoding: .utf8)
+            #expect(modelErrLog.contains("resume:True"))
+            #expect(!modelErrLog.contains("fork"))
+
+            // 3c. R06: `excludeTurns` error + `thread/delete` failure throws `.outcomeUnknown` with ZERO `thread/fork`.
+            let dstDeleteFail = root.appendingPathComponent("dst-delete-fail")
+            try fm.createDirectory(at: dstDeleteFail, withIntermediateDirectories: true)
+            try Data("old-cli-delete-fail".utf8).write(to: dstDeleteFail.appendingPathComponent("mode"))
+            do {
+                _ = try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                } operation: {
+                    try await CodexForkClient.liveValue.forkThread(.init(
+                        command: fakeCodex.path,
+                        targetConfigRoot: dstDeleteFail.path,
+                        sourceConfigRoot: src.path,
+                        sourceSessionID: srcID,
+                        sourceRolloutPath: bigRollout.path,
+                        projectPath: proj.path
+                    ))
+                }
+                Issue.record("Expected outcomeUnknown when thread/delete fails during fallback cleanup")
+            } catch let error as CodexCrossAccountForkError {
+                if case .outcomeUnknown = error { } else {
+                    Issue.record("Expected .outcomeUnknown, got \(error)")
+                }
+            }
+            let deleteFailLog = try String(contentsOf: dstDeleteFail.appendingPathComponent("rpc.log"), encoding: .utf8)
+            #expect(deleteFailLog.contains("resume:True"))
+            #expect(deleteFailLog.contains("delete"))
+            #expect(!deleteFailLog.contains("fork"))
+        }
+
+        @Test("CodexProviderModelCatalog caches generated catalog by executable and output file vnode stamps and invalidates on edits or deletions")
+        func codexProviderModelCatalogVnodeCache() async throws {
+            CodexProviderModelCatalog.resetCacheForTesting()
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent("ctrlx-codex-cat-cache-\(UUID().uuidString)")
+            let stateDir = root.appendingPathComponent("state", isDirectory: true)
+            try fm.createDirectory(at: stateDir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: root) }
+
+            let fakeBin = root.appendingPathComponent("codex-bin")
+            try Data("#!/bin/sh\necho ok\n".utf8).write(to: fakeBin)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
+
+            let bundled = Data(#"{"models":[{"slug":"t","display_name":"T","description":"T","default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"medium","description":"M"}],"model_messages":{"instructions_template":"inst"}}]}"#.utf8)
+            let calls = LockIsolated(0)
+            let runner = ProcessRunner(
+                run: { _, _, _, _ in ProcessResult(exitCode: 0, stdout: Data(), stderr: Data()) },
+                runBounded: { _, _, _, _, _ in
+                    calls.withValue { $0 += 1 }
+                    return ProcessResult(exitCode: 0, stdout: bundled, stderr: Data())
+                }
+            )
+            let profile = CodexProviderProfile(
+                id: "or",
+                name: "OpenRouter",
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "openai/gpt-4.1",
+                environmentKey: "OR_KEY",
+                reasoningEffort: .high
+            )
+
+            // 1. First write runs `codex debug models --bundled`; second hits cache.
+            let url1 = try await CodexProviderModelCatalog.write(provider: profile, command: fakeBin.path, stateDirectory: stateDir, processRunner: runner)
+            #expect(calls.value == 1)
+            let url2 = try await CodexProviderModelCatalog.write(provider: profile, command: fakeBin.path, stateDirectory: stateDir, processRunner: runner)
+            #expect(url2 == url1)
+            #expect(calls.value == 1)
+
+            // 2. Deleting output file invalidates cache.
+            try fm.removeItem(at: url1)
+            _ = try await CodexProviderModelCatalog.write(provider: profile, command: fakeBin.path, stateDirectory: stateDir, processRunner: runner)
+            #expect(calls.value == 2)
+
+            // 3. Modifying provider models invalidates cache.
+            let updatedProfile = CodexProviderProfile(
+                id: "or",
+                name: "OpenRouter",
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "openai/o3",
+                environmentKey: "OR_KEY",
+                reasoningEffort: .high
+            )
+            _ = try await CodexProviderModelCatalog.write(provider: updatedProfile, command: fakeBin.path, stateDirectory: stateDir, processRunner: runner)
+            #expect(calls.value == 3)
+
+            // 4. Replacing binary on disk invalidates cache.
+            try Data("#!/bin/sh\n# v2\necho ok\n".utf8).write(to: fakeBin, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
+            _ = try await CodexProviderModelCatalog.write(provider: updatedProfile, command: fakeBin.path, stateDirectory: stateDir, processRunner: runner)
+            #expect(calls.value == 4)
+
+            // 5. R09: Bare `"codex"` resolves via LoginShellPath (matching ProcessRunner.runBounded),
+            //    and replacing ONLY the LoginShellPath binary invalidates the cache.
+            let pathA = root.appendingPathComponent("path-a", isDirectory: true)
+            let pathB = root.appendingPathComponent("path-b", isDirectory: true)
+            try fm.createDirectory(at: pathA, withIntermediateDirectories: true)
+            try fm.createDirectory(at: pathB, withIntermediateDirectories: true)
+            let binA = pathA.appendingPathComponent("codex")
+            let binB = pathB.appendingPathComponent("codex")
+            try Data("#!/bin/sh\necho a\n".utf8).write(to: binA)
+            try Data("#!/bin/sh\necho b\n".utf8).write(to: binB)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binA.path)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binB.path)
+
+            try await withDependencies {
+                $0[LoginShellPath.self].resolve = { "\(pathB.path):\(pathA.path)" }
+            } operation: {
+                _ = try await CodexProviderModelCatalog.write(provider: updatedProfile, command: "codex", stateDirectory: stateDir, processRunner: runner)
+                #expect(calls.value == 5)
+                _ = try await CodexProviderModelCatalog.write(provider: updatedProfile, command: "codex", stateDirectory: stateDir, processRunner: runner)
+                #expect(calls.value == 5)
+
+                try Data("#!/bin/sh\n# upgraded login shell codex\necho b2\n".utf8).write(to: binB, options: .atomic)
+                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binB.path)
+                _ = try await CodexProviderModelCatalog.write(provider: updatedProfile, command: "codex", stateDirectory: stateDir, processRunner: runner)
+                #expect(calls.value == 6)
+
+                // 6. R09 (Round 2 & 3): Deterministic concurrent overwrite race on shared `<providerID>.json`.
+                //    A writes profileA, then BEFORE verification, B atomically overwrites the same file with
+                //    profileB -> first call MUST fail closed (never return B's catalog to A's launch, never
+                //    poison cache); subsequent uncontested write(profileA) succeeds cleanly and hits cache.
+                let profileA = CodexProviderProfile(
+                    id: "shared-id",
+                    name: "Shared",
+                    baseURL: "https://a.example.invalid/v1",
+                    model: "openai/model-a",
+                    environmentKey: "OR_KEY",
+                    reasoningEffort: .low
+                )
+                let profileB = CodexProviderProfile(
+                    id: "shared-id",
+                    name: "Shared",
+                    baseURL: "https://b.example.invalid/v1",
+                    model: "openai/model-b",
+                    environmentKey: "OR_KEY",
+                    reasoningEffort: .high
+                )
+                let bData = try CodexProviderModelCatalogBuilder.buildCatalogData(
+                    fromBundledCatalog: bundled,
+                    providerName: profileB.name,
+                    modelIDs: profileB.modelIDs,
+                    defaultReasoningEffort: profileB.reasoningEffort?.rawValue
+                )
+                let callsBeforeRace = calls.value
+                let expectedSharedURL = stateDir.appendingPathComponent("model-catalogs/shared-id.json")
+                do {
+                    _ = try await CodexProviderModelCatalog.write(
+                        provider: profileA,
+                        command: "codex",
+                        stateDirectory: stateDir,
+                        processRunner: runner,
+                        afterWriteForTesting: { url in
+                            // Simulate concurrent writer B / CLI atomically replacing the shared file.
+                            try bData.write(to: url, options: .atomic)
+                        }
+                    )
+                    Issue.record("Expected CodexProviderModelCatalog.write to fail closed when output was overwritten concurrently")
+                } catch {
+                    #expect(error.localizedDescription.contains("changed concurrently"))
+                }
+                #expect(calls.value == callsBeforeRace + 1)
+                // Verify B's bytes are indeed on disk before retry (proving the first call rejected mismatched content).
+                let overwrittenObj = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: expectedSharedURL)) as? [String: Any])
+                let overwrittenModels = try #require(overwrittenObj["models"] as? [[String: Any]])
+                #expect(overwrittenModels.compactMap { $0["slug"] as? String } == ["openai/model-b"])
+
+                // Retry for profileA MUST miss cache, rewrite profileA cleanly, and verify on disk.
+                let sharedURL = try await CodexProviderModelCatalog.write(
+                    provider: profileA,
+                    command: "codex",
+                    stateDirectory: stateDir,
+                    processRunner: runner
+                )
+                #expect(sharedURL == expectedSharedURL)
+                #expect(calls.value == callsBeforeRace + 2)
+                let finalObj = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: sharedURL)) as? [String: Any])
+                let finalModels = try #require(finalObj["models"] as? [[String: Any]])
+                let finalSlugs = finalModels.compactMap { $0["slug"] as? String }
+                #expect(finalSlugs == ["openai/model-a"])
+                // Once uncontested, subsequent profileA call hits cache cleanly (preserved path).
+                _ = try await CodexProviderModelCatalog.write(
+                    provider: profileA,
+                    command: "codex",
+                    stateDirectory: stateDir,
+                    processRunner: runner
+                )
+                #expect(calls.value == callsBeforeRace + 2)
+            }
+
+            // 7. R09 (Round 3 sibling): Relative PATH entry preceding executable conservatively skips caching
+            //    (while still verifying output and succeeding).
+            let callsBeforeRelative = calls.value
+            try await withDependencies {
+                $0[LoginShellPath.self].resolve = { "./rel-bin:\(pathB.path)" }
+            } operation: {
+                _ = try await CodexProviderModelCatalog.write(provider: updatedProfile, command: "codex", stateDirectory: stateDir, processRunner: runner)
+                _ = try await CodexProviderModelCatalog.write(provider: updatedProfile, command: "codex", stateDirectory: stateDir, processRunner: runner)
+                #expect(calls.value == callsBeforeRelative + 2)
             }
         }
     }

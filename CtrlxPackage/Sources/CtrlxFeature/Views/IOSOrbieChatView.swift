@@ -114,6 +114,7 @@
                         openWorkflows([.host(host.id), .run(route: host.id, hostID: hostID, id: runID)])
                         dismiss()
                     },
+                    onAttachmentInterrupted: { error = $0 },
                     statusCard: { state in statusBar(state) },
                     emptyState: { state in
                         ContentUnavailableView(

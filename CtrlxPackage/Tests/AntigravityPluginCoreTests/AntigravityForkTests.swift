@@ -152,5 +152,107 @@ struct AntigravityForkTests {
                 #expect(error.localizedDescription.contains("Conversation is currently running"))
             }
         }
+
+        @Test("verifiedCLIVersion caches positive version by executable vnode stamp, invalidates on binary replacement, and never caches failures")
+        func verifiedCLIVersionCachesAndInvalidatesByVnode() async throws {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-ver-cache-\(UUID())")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let bin = root.appendingPathComponent("agy")
+            try Data("#!/bin/sh\necho 1.6.4\n".utf8).write(to: bin)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+
+            let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+            let versionResponse = LockIsolated("1.5.25\n")
+            let calls = LockIsolated(0)
+
+            try await withDependencies {
+                $0[ProcessRunner.self].run = { _, args, _, _ in
+                    #expect(args == ["--version"])
+                    calls.withValue { $0 += 1 }
+                    return .init(exitCode: 0, stdout: Data(versionResponse.value.utf8), stderr: Data())
+                }
+            } operation: {
+                // 1. Unsupported / failing version is never cached.
+                versionResponse.setValue("1.4.0\n")
+                await #expect(throws: AgentResumeConfigurationError.self) {
+                    _ = try await core.verifiedCLIVersion(bin.path)
+                }
+                #expect(calls.value == 1)
+
+                // 2. Positive version is cached across subsequent calls on the same vnode.
+                versionResponse.setValue("1.6.4\n")
+                #expect(try await core.verifiedCLIVersion(bin.path) == "1.6.4")
+                #expect(calls.value == 2)
+                #expect(try await core.verifiedCLIVersion(bin.path) == "1.6.4")
+                #expect(calls.value == 2)
+
+                // 3. Replacing the binary on disk invalidates the vnode stamp immediately.
+                try Data("#!/bin/sh\n# upgraded binary\necho 1.6.5\n".utf8).write(to: bin, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+                versionResponse.setValue("1.6.5\n")
+                #expect(try await core.verifiedCLIVersion(bin.path) == "1.6.5")
+                #expect(calls.value == 3)
+                #expect(try await core.verifiedCLIVersion(bin.path) == "1.6.5")
+                #expect(calls.value == 3)
+            }
+
+            // 4. R09: Bare executable name resolves against LoginShellPath (matching ProcessRunner.run),
+            //    not merely ProcessInfo.environment["PATH"], and invalidates when THAT binary is replaced.
+            let dirA = root.appendingPathComponent("path-a", isDirectory: true)
+            let dirB = root.appendingPathComponent("path-b", isDirectory: true)
+            try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+            let binA = dirA.appendingPathComponent("agy")
+            let binB = dirB.appendingPathComponent("agy")
+            try Data("#!/bin/sh\necho 1.6.4\n".utf8).write(to: binA)
+            try Data("#!/bin/sh\necho 1.6.4\n".utf8).write(to: binB)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binA.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binB.path)
+
+            calls.setValue(0)
+            versionResponse.setValue("1.6.4\n")
+            try await withDependencies {
+                $0[LoginShellPath.self].resolve = { "\(dirB.path):\(dirA.path)" }
+                $0[ProcessRunner.self].run = { _, args, _, _ in
+                    #expect(args == ["--version"])
+                    calls.withValue { $0 += 1 }
+                    return .init(exitCode: 0, stdout: Data(versionResponse.value.utf8), stderr: Data())
+                }
+            } operation: {
+                #expect(try await core.verifiedCLIVersion("agy") == "1.6.4")
+                #expect(calls.value == 1)
+                #expect(try await core.verifiedCLIVersion("agy") == "1.6.4")
+                #expect(calls.value == 1)
+
+                // Replace ONLY binB (resolved via LoginShellPath) -> cache must invalidate.
+                try Data("#!/bin/sh\n# v2 in login shell path\necho 1.6.6\n".utf8).write(to: binB, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binB.path)
+                versionResponse.setValue("1.6.6\n")
+                #expect(try await core.verifiedCLIVersion("agy") == "1.6.6")
+                #expect(calls.value == 2)
+                #expect(try await core.verifiedCLIVersion("agy") == "1.6.6")
+                #expect(calls.value == 2)
+            }
+
+            // 5. R09 (Round 3 sibling): Relative PATH entry preceding executable conservatively skips caching.
+            calls.setValue(0)
+            versionResponse.setValue("1.6.6\n")
+            try await withDependencies {
+                $0[LoginShellPath.self].resolve = { "./rel-bin:\(dirB.path)" }
+                $0[ProcessRunner.self].run = { _, args, _, _ in
+                    #expect(args == ["--version"])
+                    calls.withValue { $0 += 1 }
+                    return .init(exitCode: 0, stdout: Data(versionResponse.value.utf8), stderr: Data())
+                }
+            } operation: {
+                let v1 = try await core.verifiedCLIVersion("agy")
+                let v2 = try await core.verifiedCLIVersion("agy")
+                #expect(v1 == "1.6.6")
+                #expect(v2 == "1.6.6")
+                #expect(calls.value == 2)
+            }
+        }
     #endif
 }

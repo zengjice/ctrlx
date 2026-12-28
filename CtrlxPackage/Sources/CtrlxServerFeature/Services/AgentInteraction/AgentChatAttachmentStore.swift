@@ -27,7 +27,7 @@ extension AgentChatAttachmentStore: DependencyKey {
                     }
                     total += data.count
                     let rawName = (file.name as NSString).lastPathComponent
-                    guard !rawName.isEmpty, rawName.utf8.count <= 240, rawName != ".", rawName != "..", !rawName.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                    guard ChatStagedAttachmentParser.isValidUploadFilename(rawName) else {
                         throw AgentWorkflowError("An attachment has an invalid name.")
                     }
                     // Keep staged chat paths unambiguous inside `<path>` wrappers (P2-6).

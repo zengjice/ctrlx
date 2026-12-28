@@ -33,11 +33,42 @@ enum FloatingUtilityPanelStyle {
         }
     }
 
+    /// Isolates `NSHostingView` inside a plain container `NSView` so SwiftUI's
+    /// `NSHostingView.windowDidLayout()` does not treat it as the window's direct
+    /// `contentView` and enter a titlebar-inset `updateAnimatedWindowSize` growth
+    /// loop on `.titled` + `.fullSizeContentView` panels.
     @MainActor
-    static func makeHostingView<Content: View>(rootView: Content) -> NSHostingView<Content> {
+    static func makeContentView<Content: View>(rootView: Content) -> NSView {
         let hosting = NSHostingView(rootView: rootView)
         hosting.sizingOptions = []
         hosting.safeAreaRegions = []
-        return hosting
+        return FloatingUtilityPanelContentContainerView(hostingView: hosting)
+    }
+}
+
+@MainActor
+final private class FloatingUtilityPanelContentContainerView: NSView {
+    private let hostingView: NSView
+
+    init(hostingView: NSView) {
+        self.hostingView = hostingView
+        super.init(frame: .zero)
+        autoresizesSubviews = true
+        hostingView.translatesAutoresizingMaskIntoConstraints = true
+        hostingView.autoresizingMask = [.width, .height]
+        hostingView.frame = bounds
+        addSubview(hostingView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        if hostingView.frame != bounds {
+            hostingView.frame = bounds
+        }
     }
 }

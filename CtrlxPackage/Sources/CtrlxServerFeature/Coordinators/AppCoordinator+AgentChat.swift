@@ -260,8 +260,7 @@ extension AppCoordinator {
     }
 
     func performChatStageAttachments(_ files: [DroppedFile], expected: AgentWorkflowInstance, reload: () async throws -> AgentWorkflowInstance) async throws -> [String] {
-        @Dependency(AgentChatAttachmentStore.self) var attachments
-        let paths = try await attachments.stage(files)
+        let paths = try await chatAttachmentStore.stage(files)
         let latest = try await reload()
         guard latest.matchesBinding(expected), latest.workingDirectory == expected.workingDirectory else {
             throw AgentWorkflowError("The Agent changed while attaching files. Choose them again in its current chat.")

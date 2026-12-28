@@ -649,4 +649,82 @@ struct AgentForkWorktreeTests {
             #expect(FileManager.default.fileExists(atPath: createdPath))
         }
     }
+
+    @Test("Worktree create runs git status at most once when /.worktrees/ is already ignored while still rejecting dirty repos and stale HEAD")
+    func worktreeCreateDeduplicatesGitStatusWhenAlreadyIgnored() async throws {
+        try await live {
+            let fixture = try await ForkGitFixture.make()
+            defer { try? fixture.cleanUp() }
+            try "/.worktrees/\n".write(to: fixture.root.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+            _ = try await fixture.git(["add", ".gitignore"])
+            _ = try await fixture.git(["commit", "-m", "ignore worktrees"])
+
+            let manager = AgentForkWorktreeManager()
+            let plan = try await manager.inspect(fixture.source)
+            let statusCalls = LockIsolated(0)
+            let worktreeAddCalls = LockIsolated(0)
+            let injectDirtyDuringCheckIgnore = LockIsolated(false)
+            let midFlightDirtyFile = fixture.root.appendingPathComponent("mid-flight-dirty.txt")
+
+            try await withDependencies {
+                $0.continuousClock = ContinuousClock()
+                $0[RoomDirectoryClient.self] = .liveValue
+                $0[ProcessRunner.self] = ProcessRunner.liveValue
+                $0[ProcessRunner.self].run = { executable, arguments, env, timeout in
+                    if arguments.contains("worktree") && arguments.contains("add") {
+                        worktreeAddCalls.withValue { $0 += 1 }
+                    }
+                    return try await ProcessRunner.liveValue.run(executable, arguments, env, timeout)
+                }
+                $0[ProcessRunner.self].runCancellable = { executable, arguments, env, timeout in
+                    if arguments.contains("status") {
+                        statusCalls.withValue { $0 += 1 }
+                    }
+                    if arguments.contains("check-ignore"), injectDirtyDuringCheckIgnore.value {
+                        // R08: Dirty the repo while `check-ignore` is in-flight (before post-probe reverify).
+                        try "dirty-during-probe".write(to: midFlightDirtyFile, atomically: true, encoding: .utf8)
+                    }
+                    return try await ProcessRunner.liveValue.runCancellable(executable, arguments, env, timeout)
+                }
+            } operation: {
+                // 1. R08: A file dirtied while `check-ignore` runs MUST be caught before creating `.worktrees`
+                //    or invoking `git worktree add`, while still running `git status` at most once.
+                injectDirtyDuringCheckIgnore.setValue(true)
+                await #expect(throws: AgentForkError.self) {
+                    _ = try await manager.create(
+                        fixture.source,
+                        request: .init(name: "r08-midflight-dirty", expectedHead: plan.head)
+                    )
+                }
+                #expect(worktreeAddCalls.value == 0)
+                #expect(statusCalls.value == 1)
+                #expect(!FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent(".worktrees").path))
+
+                // Clean up mid-flight dirty file and reset counters for the clean single-status preserved path.
+                try? FileManager.default.removeItem(at: midFlightDirtyFile)
+                injectDirtyDuringCheckIgnore.setValue(false)
+                statusCalls.setValue(0)
+                worktreeAddCalls.setValue(0)
+
+                // 2. Preserved clean `alreadyIgnored` path runs `git status` once and creates the worktree.
+                let cwd = try await manager.create(
+                    fixture.source,
+                    request: .init(name: "single-status", expectedHead: plan.head)
+                )
+                #expect(FileManager.default.fileExists(atPath: cwd))
+                #expect(statusCalls.value == 1)
+                #expect(worktreeAddCalls.value == 1)
+
+                // 3. Pre-existing dirty working tree is still rejected before creating the worktree.
+                try "uncommitted".write(to: fixture.root.appendingPathComponent("dirty.txt"), atomically: true, encoding: .utf8)
+                await #expect(throws: AgentForkError.self) {
+                    _ = try await manager.create(
+                        fixture.source,
+                        request: .init(name: "blocked-dirty", expectedHead: plan.head)
+                    )
+                }
+                #expect(!FileManager.default.fileExists(atPath: plan.directory(name: "blocked-dirty")))
+            }
+        }
+    }
 }

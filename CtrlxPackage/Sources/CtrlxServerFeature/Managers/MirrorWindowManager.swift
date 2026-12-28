@@ -254,6 +254,10 @@ final public class MirrorWindowManager {
     /// event. Only these sessions may be removed by a later process scan.
     @ObservationIgnored private var processDetectedPaneIds: Set<String> = []
 
+    func isProcessDetectedAgentPane(_ paneID: String) -> Bool {
+        processDetectedPaneIds.contains(paneID)
+    }
+
     /// SessionEnd can arrive before process exit. Suppress only observed old
     /// processes, never a new agent started in the same pane between scans.
     @ObservationIgnored private var suppressedAgentProcessIDs: [String: Set<String>] = [:]

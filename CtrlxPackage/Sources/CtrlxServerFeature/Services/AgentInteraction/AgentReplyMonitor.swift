@@ -528,6 +528,19 @@ actor AgentReplyMonitor {
                                 } else {
                                     if end.hasPartialRecord {
                                         partialEnd = (outcome, end)
+                                    } else if await final.hasPendingVerification {
+                                        guard isCurrent(id, token: token, revision: revision) else { continue }
+                                        if final !== file {
+                                            file = final
+                                            watches[id]?.transcript = final
+                                        }
+                                        if deadline == nil {
+                                            deadline = clock.now.advanced(by: verificationTimeout)
+                                        }
+                                        if let deadline, clock.now >= deadline {
+                                            throw AgentWorkflowError("The Agent's final completion could not be verified. Nothing was handed downstream.")
+                                        }
+                                        try await Task.sleep(for: .milliseconds(200))
                                     }
                                     continue
                                 }

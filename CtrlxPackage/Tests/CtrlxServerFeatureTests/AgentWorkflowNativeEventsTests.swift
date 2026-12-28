@@ -148,7 +148,7 @@ private actor AppendingCodexTestProvider: AgentWorkflowProviding {
 }
 
 struct AgentWorkflowNativeEventsTests {
-    @Test(arguments: ["synchronize", "inspect"])
+    @Test(arguments: ["refresh", "synchronize", "inspect"])
     func exitLoopRejectsARequestWhenExplicitTurnChanges(stage: String) async throws {
         let f = try await fixture(completion: .explicit, afterLoop: true)
         defer { try? FileManager.default.removeItem(at: f.directory) }
@@ -156,6 +156,9 @@ struct AgentWorkflowNativeEventsTests {
         let changeTurn: @Sendable () async throws -> Void = {
             try f.writeCodexTurns("turn", "new-turn")
             _ = try await f.router.receive(f.event(.submitted, text: "Continue reviewing", turn: "new-turn"), peer: f.peer)
+        }
+        if stage == "refresh" {
+            _ = try await f.store.reconcile([])
         }
         let service = AgentWorkflowAgentService(
             store: f.store,
@@ -170,6 +173,12 @@ struct AgentWorkflowNativeEventsTests {
                     try await changeTurn()
                 }
                 try await f.router.requireVerifiedSubmission(id)
+            },
+            refreshInstances: {
+                if stage == "refresh" {
+                    _ = try await f.store.reconcile([AgentWorkflowObservation(f.instance)])
+                    try await changeTurn()
+                }
             },
             provider: { _ in CodexPluginCore() }
         )
@@ -4779,6 +4788,360 @@ struct AgentWorkflowNativeEventsTests {
                 try $0.accept(invocationID: f.invocation.id, instance: f.instance, nativeTurnID: "new-turn")
             }
         }
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(arguments: [true, false], ["workflow.completeStep", "workflow.finish"])
+    func explicitCompletionWithPendingUnpersistedCodexFirstReceipt(matchingDelivery: Bool, method: String) async throws {
+        let f = try await fixture(conversation: "conversation", completion: .explicit, allowsFinish: true)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        var current = f.instance
+        current.conversationID = UUID().uuidString
+        _ = try await f.store.reconcile([.init(current)])
+        try f.writeCodexTurns("new-turn", conversationID: current.conversationID)
+        let delivered = LockIsolated(false)
+        let event = PluginEvent(
+            pluginID: "codex",
+            sessionID: current.conversationID,
+            tmuxPane: "%1",
+            workflow: .init(
+                kind: .submitted,
+                nativeTurnID: "new-turn",
+                transcriptPath: f.transcript.path,
+                text: matchingDelivery ? f.invocation.delivery.input.text : "Unrelated manual prompt"
+            )
+        )
+        let service = AgentWorkflowAgentService(
+            store: f.store,
+            inspect: { $0 },
+            synchronizeEvents: { id in
+                let shouldDeliver = delivered.withValue { was in
+                    let first = !was
+                    was = true
+                    return first
+                }
+                if shouldDeliver {
+                    _ = try await f.router.receive(event, peer: f.peer)
+                }
+                try await f.router.requireVerifiedSubmission(id)
+            },
+            provider: { _ in CodexPluginCore() }
+        )
+        var params: [String: JSONValue] = ["invocationId": .string(f.invocation.id.uuidString)]
+        if method == "workflow.finish" {
+            params["reason"] = .string("Completed")
+        }
+        let request = JSONRPCRequest(id: "r3", method: method, params: params)
+        let response = await service.handle(request, peer: f.peer)
+        if matchingDelivery {
+            #expect(response.ok, "\(response.error?.message ?? "")")
+            let saved = try await f.store.snapshot().runs[0]
+            #expect(saved.instances[0].conversationID == current.conversationID)
+            #expect(saved.invocations[0].nativeTurnID == "new-turn")
+            #expect(saved.invocations[0].stepTurn?.completionRequested == true)
+            #expect((saved.finishRequest != nil) == (method == "workflow.finish"))
+        } else {
+            let unknownParams: [String: JSONValue] = method == "workflow.finish"
+                ? ["invocationId": .string(UUID().uuidString), "reason": .string("Completed")]
+                : ["invocationId": .string(UUID().uuidString)]
+            let unknown = await service.handle(
+                JSONRPCRequest(id: "unknown", method: method, params: unknownParams),
+                peer: f.peer
+            )
+            #expect(response.result == nil)
+            #expect(response.error?.code == "workflow_denied")
+            #expect(response.error?.message == unknown.error?.message)
+            let saved = try await f.store.snapshot().runs[0]
+            #expect(saved.invocations[0].nativeTurnID == nil)
+            #expect(saved.invocations[0].stepTurn == nil)
+            #expect(saved.finishRequest == nil)
+        }
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(arguments: [true, false], ["workflow.completeStep", "workflow.finish"])
+    func freshEmptyConversationCodexFirstReceiptSynchronizesBeforeUUIDInspection(matchingDelivery: Bool, method: String) async throws {
+        let f = try await fixture(conversation: "", completion: .explicit, allowsFinish: true)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        #expect(f.instance.conversationID.isEmpty)
+        let activeConversation = UUID().uuidString
+        try f.writeCodexTurns("new-turn", conversationID: activeConversation)
+        let delivered = LockIsolated(false)
+        let inspectedConversations = LockIsolated<[String]>([])
+        let event = PluginEvent(
+            pluginID: "codex",
+            sessionID: activeConversation,
+            tmuxPane: "%1",
+            workflow: .init(
+                kind: .submitted,
+                nativeTurnID: "new-turn",
+                transcriptPath: f.transcript.path,
+                text: matchingDelivery ? f.invocation.delivery.input.text : "Unrelated manual prompt"
+            )
+        )
+        let service = AgentWorkflowAgentService(
+            store: f.store,
+            inspect: { instance in
+                inspectedConversations.withValue { $0.append(instance.conversationID) }
+                // Mirrors real CodexProcessSessionReader: an empty or non-UUID conversation cannot pass live verification.
+                guard UUID(uuidString: instance.conversationID) != nil, instance.conversationID == activeConversation else {
+                    throw AgentWorkflowInspectionUnavailable()
+                }
+                return instance
+            },
+            synchronizeEvents: { id in
+                let shouldDeliver = delivered.withValue { was in
+                    let first = !was
+                    was = true
+                    return first
+                }
+                if shouldDeliver {
+                    _ = try await f.router.receive(event, peer: f.peer)
+                }
+                try await f.router.requireVerifiedSubmission(id)
+            },
+            provider: { _ in CodexPluginCore() }
+        )
+        var params: [String: JSONValue] = ["invocationId": .string(f.invocation.id.uuidString)]
+        if method == "workflow.finish" {
+            params["reason"] = .string("Completed")
+        }
+        let request = JSONRPCRequest(id: "r3-empty", method: method, params: params)
+        let response = await service.handle(request, peer: f.peer)
+        if matchingDelivery {
+            #expect(response.ok, "\(response.error?.message ?? "")")
+            let saved = try await f.store.snapshot().runs[0]
+            #expect(saved.instances[0].conversationID == activeConversation)
+            #expect(saved.invocations[0].nativeTurnID == "new-turn")
+            #expect(saved.invocations[0].stepTurn?.completionRequested == true)
+            #expect((saved.finishRequest != nil) == (method == "workflow.finish"))
+            #expect(inspectedConversations.value == [activeConversation, activeConversation])
+        } else {
+            let unknownParams: [String: JSONValue] = method == "workflow.finish"
+                ? ["invocationId": .string(UUID().uuidString), "reason": .string("Completed")]
+                : ["invocationId": .string(UUID().uuidString)]
+            let unknown = await service.handle(
+                JSONRPCRequest(id: "unknown", method: method, params: unknownParams),
+                peer: f.peer
+            )
+            #expect(response.result == nil)
+            #expect(response.error?.code == "workflow_denied")
+            #expect(response.error?.message == unknown.error?.message)
+            #expect(inspectedConversations.value.isEmpty)
+            let saved = try await f.store.snapshot().runs[0]
+            #expect(saved.instances[0].conversationID.isEmpty)
+            #expect(saved.invocations[0].nativeTurnID == nil)
+            #expect(saved.invocations[0].stepTurn == nil)
+            #expect(saved.finishRequest == nil)
+        }
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(arguments: ["workflow.completeStep", "workflow.finish"])
+    func emptyCatalogPendingReceiptRejectsSwitchedLiveCodexBeforeSynchronize(method: String) async throws {
+        let f = try await fixture(conversation: "", completion: .explicit, allowsFinish: true)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        var writerA = f.instance
+        writerA.conversationID = UUID().uuidString
+        let recorded = try await f.store.recordPendingReceipt(.init(
+            runID: f.run.id,
+            invocation: f.invocation,
+            instance: writerA,
+            candidate: .init(
+                kind: .submitted,
+                nativeTurnID: "turn-a",
+                transcriptPath: f.transcript.path,
+                text: f.invocation.delivery.input.text
+            ),
+            hookStartedAt: Date()
+        ))
+        #expect(recorded)
+        let syncCalls = LockIsolated(0)
+        let service = AgentWorkflowAgentService(
+            store: f.store,
+            inspect: { _ in throw AgentWorkflowInspectionUnavailable() },
+            synchronizeEvents: { _ in
+                syncCalls.withValue { $0 += 1 }
+                throw AgentWorkflowError("The Agent's current turn is awaiting receipt verification.")
+            },
+            provider: { _ in CodexPluginCore() }
+        )
+        let params: [String: JSONValue] = method == "workflow.finish"
+            ? ["invocationId": .string(f.invocation.id.uuidString), "reason": .string("Done")]
+            : ["invocationId": .string(f.invocation.id.uuidString)]
+        let unknownParams: [String: JSONValue] = method == "workflow.finish"
+            ? ["invocationId": .string(UUID().uuidString), "reason": .string("Done")]
+            : ["invocationId": .string(UUID().uuidString)]
+        let actual = await service.handle(.init(id: "pending", method: method, params: params), peer: f.peer)
+        let unknown = await service.handle(.init(id: "unknown", method: method, params: unknownParams), peer: f.peer)
+        #expect(actual.result == nil)
+        #expect(actual.error?.code == "workflow_denied")
+        #expect(actual.error?.message == unknown.error?.message)
+        #expect(syncCalls.value == 0)
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(arguments: [(true, false), (true, true), (false, false), (false, true)], ["workflow.completeStep", "workflow.finish"])
+    func staleCachedConversationCodexFirstReceiptSynchronizesWithoutCatalogRefresh(
+        scenario: (matchingDelivery: Bool, hasPendingReceipt: Bool),
+        method: String
+    ) async throws {
+        let (matchingDelivery, hasPendingReceipt) = scenario
+        // Bound record and catalog both still cache stale non-empty conversation A ("conversation");
+        // live Codex already created and runs conversation B while the first receipt is pending.
+        let f = try await fixture(conversation: "conversation", completion: .explicit, allowsFinish: true)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let activeB = UUID().uuidString
+        try f.writeCodexTurns("new-turn", conversationID: activeB)
+        if hasPendingReceipt {
+            var pendingWriter = f.instance
+            pendingWriter.conversationID = matchingDelivery ? activeB : "conversation"
+            let recorded = try await f.store.recordPendingReceipt(.init(
+                runID: f.run.id,
+                invocation: f.invocation,
+                instance: pendingWriter,
+                candidate: .init(
+                    kind: .submitted,
+                    nativeTurnID: "new-turn",
+                    transcriptPath: f.transcript.path,
+                    text: f.invocation.delivery.input.text
+                ),
+                hookStartedAt: Date()
+            ))
+            #expect(recorded)
+        }
+        let delivered = LockIsolated(false)
+        let syncCalls = LockIsolated(0)
+        let event = PluginEvent(
+            pluginID: "codex",
+            sessionID: activeB,
+            tmuxPane: "%1",
+            workflow: .init(
+                kind: .submitted,
+                nativeTurnID: "new-turn",
+                transcriptPath: f.transcript.path,
+                text: matchingDelivery ? f.invocation.delivery.input.text : "Unrelated manual prompt"
+            )
+        )
+        let service = AgentWorkflowAgentService(
+            store: f.store,
+            inspect: { instance in
+                // Only live conversation B passes; stale "conversation" is rejected just like real Host.
+                guard instance.conversationID == activeB else {
+                    throw AgentWorkflowInspectionUnavailable()
+                }
+                return instance
+            },
+            synchronizeEvents: { id in
+                syncCalls.withValue { $0 += 1 }
+                let shouldDeliver = delivered.withValue { was in
+                    let first = !was
+                    was = true
+                    return first
+                }
+                if shouldDeliver {
+                    _ = try await f.router.receive(event, peer: f.peer)
+                }
+                try await f.router.requireVerifiedSubmission(id)
+            },
+            provider: { _ in CodexPluginCore() }
+        )
+        let params: [String: JSONValue] = method == "workflow.finish"
+            ? ["invocationId": .string(f.invocation.id.uuidString), "reason": .string("Completed")]
+            : ["invocationId": .string(f.invocation.id.uuidString)]
+        let response = await service.handle(.init(id: "r3-stale", method: method, params: params), peer: f.peer)
+        if matchingDelivery {
+            #expect(response.ok, "\(response.error?.message ?? "")")
+            let saved = try await f.store.snapshot().runs[0]
+            #expect(saved.instances[0].conversationID == activeB)
+            #expect(saved.invocations[0].nativeTurnID == "new-turn")
+            #expect(saved.invocations[0].stepTurn?.completionRequested == true)
+            #expect((saved.finishRequest != nil) == (method == "workflow.finish"))
+        } else {
+            let unknownParams: [String: JSONValue] = method == "workflow.finish"
+                ? ["invocationId": .string(UUID().uuidString), "reason": .string("Completed")]
+                : ["invocationId": .string(UUID().uuidString)]
+            let unknown = await service.handle(.init(id: "unknown", method: method, params: unknownParams), peer: f.peer)
+            #expect(response.result == nil)
+            #expect(response.error?.code == "workflow_denied")
+            #expect(response.error?.message == unknown.error?.message)
+            if hasPendingReceipt {
+                #expect(syncCalls.value == 0)
+            }
+            let saved = try await f.store.snapshot().runs[0]
+            #expect(saved.instances[0].conversationID == "conversation")
+            #expect(saved.invocations[0].nativeTurnID == nil)
+            #expect(saved.invocations[0].stepTurn == nil)
+            #expect(saved.finishRequest == nil)
+        }
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(arguments: ["emptyConversation", "staleCachedConversation", "refreshedCatalogUnbound"], ["workflow.completeStep", "workflow.finish"])
+    func unverifiedPendingSyncFailureMatchesUnknownDenial(candidateKind: String, method: String) async throws {
+        let initialConversation = candidateKind == "staleCachedConversation" ? "conversation" : ""
+        let f = try await fixture(conversation: initialConversation, completion: .explicit, allowsFinish: true)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let activeB = UUID().uuidString
+        if candidateKind == "refreshedCatalogUnbound" {
+            var current = f.instance
+            current.conversationID = activeB
+            _ = try await f.store.reconcile([.init(current)])
+        }
+        let receiptWaitMessage = "The Agent's current turn is awaiting receipt verification. Retry the completion command after verification."
+        let service = AgentWorkflowAgentService(
+            store: f.store,
+            inspect: { instance in
+                guard instance.conversationID == activeB else {
+                    throw AgentWorkflowInspectionUnavailable()
+                }
+                return instance
+            },
+            synchronizeEvents: { _ in
+                throw AgentWorkflowError(receiptWaitMessage)
+            },
+            provider: { _ in CodexPluginCore() }
+        )
+        let params: [String: JSONValue] = method == "workflow.finish"
+            ? ["invocationId": .string(f.invocation.id.uuidString), "reason": .string("Completed")]
+            : ["invocationId": .string(f.invocation.id.uuidString)]
+        let unknownParams: [String: JSONValue] = method == "workflow.finish"
+            ? ["invocationId": .string(UUID().uuidString), "reason": .string("Completed")]
+            : ["invocationId": .string(UUID().uuidString)]
+        let before = try await f.store.snapshot()
+        let actual = await service.handle(.init(id: "r4", method: method, params: params), peer: f.peer)
+        let unknown = await service.handle(.init(id: "unknown", method: method, params: unknownParams), peer: f.peer)
+        #expect(actual.result == nil)
+        #expect(actual.error?.code == "workflow_denied")
+        #expect(actual.error?.message == unknown.error?.message)
+        #expect(try await f.store.snapshot() == before)
+
+        // Preserved path: once caller ownership is established, synchronizeEvents errors stay retryable.
+        try f.writeCodexTurns("turn-1", conversationID: activeB)
+        let accepted = try await f.router.receive(
+            PluginEvent(
+                pluginID: "codex",
+                sessionID: activeB,
+                tmuxPane: "%1",
+                workflow: .init(
+                    kind: .submitted,
+                    nativeTurnID: "turn-1",
+                    transcriptPath: f.transcript.path,
+                    text: f.invocation.delivery.input.text
+                )
+            ),
+            peer: f.peer
+        )
+        #expect(accepted != nil)
+        let verifiedRetry = await service.handle(.init(id: "r4-verified", method: method, params: params), peer: f.peer)
+        #expect(verifiedRetry.result == nil)
+        #expect(verifiedRetry.error?.code == "workflow_denied")
+        #expect(verifiedRetry.error?.message == receiptWaitMessage)
         await f.router.shutdown()
         await f.runner.shutdown()
     }

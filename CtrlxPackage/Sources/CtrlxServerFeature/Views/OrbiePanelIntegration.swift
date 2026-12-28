@@ -159,12 +159,30 @@ struct OrbiePanelWindowAttachment: NSViewRepresentable {
             guard let window else { return }
             controller.attach(window)
             NotificationCenter.default.addObserver(self, selector: #selector(becameKey), name: NSWindow.didBecomeKeyNotification, object: window)
+            NotificationCenter.default.addObserver(self, selector: #selector(resignedKey), name: NSWindow.didResignKeyNotification, object: window)
+            NotificationCenter.default.addObserver(self, selector: #selector(miniaturized), name: NSWindow.didMiniaturizeNotification, object: window)
+            NotificationCenter.default.addObserver(self, selector: #selector(deminiaturized), name: NSWindow.didDeminiaturizeNotification, object: window)
             NotificationCenter.default.addObserver(self, selector: #selector(closed), name: NSWindow.willCloseNotification, object: window)
         }
 
         @objc
         private func becameKey() {
             controller.becameKey()
+        }
+
+        @objc
+        private func resignedKey() {
+            controller.resignedKey()
+        }
+
+        @objc
+        private func miniaturized() {
+            controller.didMiniaturize()
+        }
+
+        @objc
+        private func deminiaturized() {
+            controller.didDeminiaturize()
         }
 
         @objc

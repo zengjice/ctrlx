@@ -7,16 +7,24 @@ import Foundation
 public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
     private let nativeTurnID: String
     private var candidate: String
+    private var transcriptPath: String?
     private var reading = false
     private var expectedStepIndex: Int?
     private var turnCorrupted = false
+    private var pendingErrorGaps: [ClosedRange<Int>] = []
     private var answer: String?
     private var activityLog: AgentTurnActivityLog?
     private var hasNativeExecution = false
+    private static let maxPendingErrorGaps = 64
 
-    public init(nativeTurnID: String, candidate: String = "") {
+    public init(nativeTurnID: String, candidate: String = "", transcriptPath: String? = nil) {
         self.nativeTurnID = nativeTurnID
         self.candidate = candidate
+        self.transcriptPath = transcriptPath
+    }
+
+    public mutating func bindTranscriptPath(_ path: String) {
+        transcriptPath = path
     }
 
     public var startMarkers: [String] {
@@ -28,7 +36,7 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
     }
 
     public var recoveredCompletion: AgentWorkflowTranscriptOutcome? {
-        guard !turnCorrupted, !candidate.isEmpty, answer == candidate else { return nil }
+        guard !turnCorrupted, pendingErrorGaps.isEmpty, !candidate.isEmpty, answer == candidate else { return nil }
         return .succeeded(candidate)
     }
 
@@ -89,6 +97,17 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
 
     public mutating func updateCandidate(_ candidate: String) -> AgentWorkflowTranscriptOutcome? {
         self.candidate = candidate
+        resolvePendingErrorGaps()
+        return recoveredCompletion
+    }
+
+    public var hasPendingVerification: Bool {
+        !turnCorrupted && !pendingErrorGaps.isEmpty
+    }
+
+    public mutating func recheckPendingVerification() -> AgentWorkflowTranscriptOutcome? {
+        guard !pendingErrorGaps.isEmpty else { return nil }
+        resolvePendingErrorGaps()
         return recoveredCompletion
     }
 
@@ -97,7 +116,7 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
         if entry.type == "USER_INPUT" {
             if entry.source == "SYSTEM_SDK" {
                 guard reading else { return nil }
-                guard let step = entry.step_index, step == expectedStepIndex else {
+                guard let step = entry.step_index, verifyGapIfNeeded(before: step) else {
                     invalidateTurn()
                     return nil
                 }
@@ -108,6 +127,7 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
             if let matched = try input(line), matched.id == nativeTurnID {
                 reading = true
                 turnCorrupted = false
+                pendingErrorGaps.removeAll()
                 answer = nil
                 if let step = entry.step_index {
                     expectedStepIndex = step + 1
@@ -117,7 +137,7 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
                 return nil
             }
             if reading {
-                if let step = entry.step_index, step == expectedStepIndex {
+                if let step = entry.step_index, verifyGapIfNeeded(before: step) {
                     reading = false
                     expectedStepIndex = nil
                 } else {
@@ -149,7 +169,7 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
         }
         guard
             let step = entry.step_index,
-            step == expectedStepIndex,
+            verifyGapIfNeeded(before: step),
             AntigravityNativeReplyReader.knownNonInputRecordTypes.contains(entry.type),
             entry.source.map({ !$0.isEmpty && !$0.hasPrefix("USER_") }) ?? true else {
             invalidateTurn()
@@ -163,7 +183,65 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
                 && !truncated.contains("tool_calls")
             answer = isComplete ? entry.content : nil
         }
+        if !pendingErrorGaps.isEmpty, !candidate.isEmpty, answer == candidate {
+            resolvePendingErrorGaps()
+        }
         return recoveredCompletion
+    }
+
+    private mutating func verifyGapIfNeeded(before step: Int) -> Bool {
+        guard let expectedStepIndex else { return false }
+        if step == expectedStepIndex {
+            return true
+        }
+        guard step > expectedStepIndex, let transcriptPath else {
+            return false
+        }
+        switch AntigravityNativeReplyReader.verifyOmittedNativeErrorSteps(
+            transcriptPath: transcriptPath,
+            from: expectedStepIndex,
+            through: step - 1
+        ) {
+        case .verified:
+            // Any earlier interim reply in this turn was superseded by the omitted native ERROR step.
+            answer = nil
+            return true
+        case .transientFailure:
+            guard pendingErrorGaps.count < Self.maxPendingErrorGaps else {
+                return false
+            }
+            pendingErrorGaps.append(expectedStepIndex...(step - 1))
+            // Keep scanning subsequent records, but withhold completion until every gap verifies cleanly.
+            answer = nil
+            return true
+        case .invalid:
+            return false
+        }
+    }
+
+    private mutating func resolvePendingErrorGaps() {
+        guard !turnCorrupted, !pendingErrorGaps.isEmpty else { return }
+        guard let transcriptPath else {
+            invalidateTurn()
+            return
+        }
+        var remaining: [ClosedRange<Int>] = []
+        for gap in pendingErrorGaps {
+            switch AntigravityNativeReplyReader.verifyOmittedNativeErrorSteps(
+                transcriptPath: transcriptPath,
+                from: gap.lowerBound,
+                through: gap.upperBound
+            ) {
+            case .verified:
+                continue
+            case .transientFailure:
+                remaining.append(gap)
+            case .invalid:
+                invalidateTurn()
+                return
+            }
+        }
+        pendingErrorGaps = remaining
     }
 
     private mutating func invalidateTurn() {
@@ -171,6 +249,7 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
         answer = nil
         reading = false
         expectedStepIndex = nil
+        pendingErrorGaps.removeAll()
     }
 
     private struct Entry: Decodable {

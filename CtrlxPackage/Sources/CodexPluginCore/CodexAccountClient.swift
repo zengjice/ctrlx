@@ -178,8 +178,27 @@ extension CodexForkClient: DependencyKey {
                 throw CodexCrossAccountForkError.rpcFailed(code: nil, message: error.localizedDescription)
             }
 
-            if let cloned = clonedPaginated {
-                struct PaginatedResumeFailure: Error {
+            let clonedFastPath: (cloned: CodexPaginatedRolloutMaterializer.ClonedPaginatedRollout, isPaginated: Bool)?
+            if let clonedPaginated {
+                clonedFastPath = (clonedPaginated, true)
+            } else {
+                do {
+                    if let nonPaginated = try CodexNonPaginatedRolloutCloner.cloneIfEligible(request: request) {
+                        clonedFastPath = (nonPaginated, false)
+                    } else {
+                        clonedFastPath = nil
+                    }
+                } catch let error as CodexCrossAccountForkError {
+                    throw error
+                } catch {
+                    clonedFastPath = nil
+                }
+            }
+
+            if let fast = clonedFastPath {
+                let cloned = fast.cloned
+                let isPaginated = fast.isPaginated
+                struct ClonedResumeFailure: Error {
                     let rpcError: CodexRPCError
                     let deleteFailure: String?
                 }
@@ -193,6 +212,26 @@ extension CodexForkClient: DependencyKey {
                         return nil
                     }
                     return String(cString: strerror(code))
+                }
+
+                func shouldFallbackToThreadFork(_ error: CodexRPCError) -> Bool {
+                    guard !isPaginated else { return false }
+                    // R06: Never treat model/effort rejection or arbitrary -32602 as an older CLI;
+                    // fall back ONLY on explicit unsupported-capability errors.
+                    if case .modelIncompatible = Self.classifyRPCError(
+                        error,
+                        requestedModel: request.model,
+                        requestedEffort: request.effort
+                    ) {
+                        return false
+                    }
+                    if error.code == -32_601 {
+                        return true
+                    }
+                    let lower = error.message.lowercased()
+                    return lower.contains("excludeturns")
+                        || lower.contains("exclude_turns")
+                        || lower.contains("method not found")
                 }
 
                 let dispatchFlag = CodexDispatchFlag()
@@ -236,7 +275,7 @@ extension CodexForkClient: DependencyKey {
                             } catch {
                                 deleteFailure = error.localizedDescription
                             }
-                            throw PaginatedResumeFailure(rpcError: rpcError, deleteFailure: deleteFailure)
+                            throw ClonedResumeFailure(rpcError: rpcError, deleteFailure: deleteFailure)
                         }
                     }
                     guard
@@ -249,18 +288,27 @@ extension CodexForkClient: DependencyKey {
                         )
                     }
                     return cloned.sessionID
-                } catch let failure as PaginatedResumeFailure {
+                } catch let failure as ClonedResumeFailure {
                     let fileFailure = removeClonedRolloutIfPresent()
-                    let cleanupNotes = [
-                        failure.deleteFailure.map { "thread/delete failed: \($0)" },
-                        fileFailure.map { "rollout file removal failed: \($0)" },
-                    ].compactMap { $0 }
-                    if cleanupNotes.isEmpty {
-                        throw Self.classifyRPCError(failure.rpcError, requestedModel: request.model, requestedEffort: request.effort)
+                    // R06: Fall back to `thread/fork` ONLY when BOTH `thread/delete` and local
+                    // rollout unlink succeeded; incomplete cleanup must return `.outcomeUnknown`.
+                    if shouldFallbackToThreadFork(failure.rpcError),
+                       failure.deleteFailure == nil,
+                       fileFailure == nil {
+                        // Older Codex CLI that does not support `thread/resume(excludeTurns: true)`:
+                        // cloned thread & file were cleaned up completely; fall through to `thread/fork`.
+                    } else {
+                        let cleanupNotes = [
+                            failure.deleteFailure.map { "thread/delete failed: \($0)" },
+                            fileFailure.map { "rollout file removal failed: \($0)" },
+                        ].compactMap { $0 }
+                        if cleanupNotes.isEmpty {
+                            throw Self.classifyRPCError(failure.rpcError, requestedModel: request.model, requestedEffort: request.effort)
+                        }
+                        throw CodexCrossAccountForkError.outcomeUnknown(
+                            "Codex rejected the forked session (\(failure.rpcError.message)), and cleanup of cloned session \(cloned.sessionID) in the target account was incomplete (\(cleanupNotes.joined(separator: "; "))). Check the target account's sessions before retrying."
+                        )
                     }
-                    throw CodexCrossAccountForkError.outcomeUnknown(
-                        "Codex rejected the forked session (\(failure.rpcError.message)), and cleanup of cloned session \(cloned.sessionID) in the target account was incomplete (\(cleanupNotes.joined(separator: "; "))). Check the target account's sessions before retrying."
-                    )
                 } catch let error as CodexCrossAccountForkError {
                     if !dispatchFlag.isDispatched, let fileFailure = removeClonedRolloutIfPresent() {
                         throw CodexCrossAccountForkError.outcomeUnknown(
@@ -447,7 +495,7 @@ enum CodexPaginatedRolloutMaterializer {
         let threadIDs: Set<String>
     }
 
-    private struct ParsedSessionMeta {
+    struct ParsedSessionMeta {
         let envelope: [String: Any]
         let payload: [String: Any]
         let isPaginated: Bool
@@ -460,9 +508,9 @@ enum CodexPaginatedRolloutMaterializer {
     private static let maxLineageDepth = 64
 
     /// Keys stripped from the cloned line-0 `session_meta.payload` so the new
-    /// self-contained paginated rollout never references source-account
-    /// identity, external delta boundaries, or subagent window offsets.
-    private static let strippedSessionMetaPayloadKeys: [String] = [
+    /// self-contained rollout never references source-account identity, external
+    /// delta boundaries, or subagent window offsets.
+    static let strippedSessionMetaPayloadKeys: [String] = [
         "forked_from_ordinal_exclusive",
         "creator_user_id",
         "creator_account_id",
@@ -485,21 +533,38 @@ enum CodexPaginatedRolloutMaterializer {
         targetConfigRoot: String,
         now: Date = Date()
     ) throws {
-        guard let meta = try readFirstSessionMeta(atPath: rolloutPath), meta.isPaginated else {
+        guard let meta = try readFirstSessionMeta(atPath: rolloutPath) else {
             return
         }
         let inferredSource = sourceConfigRoot ?? inferCodexRoot(fromRolloutPath: rolloutPath)
-        _ = try validateTargetDayDirectoryBoundary(
-            targetConfigRoot: targetConfigRoot,
-            sourceConfigRoot: inferredSource,
-            now: now
-        )
-        _ = try resolveLineage(
-            leafPath: rolloutPath,
-            leafSessionID: sourceSessionID,
-            leafMeta: meta,
-            sourceConfigRoot: inferredSource
-        )
+        if meta.isPaginated {
+            _ = try validateTargetDayDirectoryBoundary(
+                targetConfigRoot: targetConfigRoot,
+                sourceConfigRoot: inferredSource,
+                now: now
+            )
+            _ = try resolveLineage(
+                leafPath: rolloutPath,
+                leafSessionID: sourceSessionID,
+                leafMeta: meta,
+                sourceConfigRoot: inferredSource
+            )
+            return
+        }
+        // R07: Non-paginated rollouts eligible for fast stream cloning also write
+        // into `<targetConfigRoot>/sessions/YYYY/MM/DD/`, so validate the boundary
+        // before Worktree creation.
+        if CodexNonPaginatedRolloutCloner.isEligibleForFastClone(
+            rolloutPath: rolloutPath,
+            sourceSessionID: sourceSessionID,
+            meta: meta
+        ) {
+            _ = try validateTargetDayDirectoryBoundary(
+                targetConfigRoot: targetConfigRoot,
+                sourceConfigRoot: inferredSource,
+                now: now
+            )
+        }
     }
 
     /// Returns `nil` for legacy rollouts (zero overhead). For paginated
@@ -619,7 +684,7 @@ enum CodexPaginatedRolloutMaterializer {
         return ClonedPaginatedRollout(sessionID: newSessionID, filePath: finalURL.path)
     }
 
-    private struct TargetDayDirectoryPlan {
+    struct TargetDayDirectoryPlan {
         let resolvedTargetRoot: String
         let resolvedSourceRoot: String?
         let dayDirectoryURL: URL
@@ -631,7 +696,7 @@ enum CodexPaginatedRolloutMaterializer {
         let second: String
     }
 
-    private static func verifySessionOwnership(
+    static func verifySessionOwnership(
         meta: ParsedSessionMeta,
         expectedSessionID: String,
         role: String
@@ -653,7 +718,7 @@ enum CodexPaginatedRolloutMaterializer {
         }
     }
 
-    private static func validateTargetDayDirectoryBoundary(
+    static func validateTargetDayDirectoryBoundary(
         targetConfigRoot: String,
         sourceConfigRoot: String?,
         now: Date
@@ -698,7 +763,7 @@ enum CodexPaginatedRolloutMaterializer {
         )
     }
 
-    private static func assertPathInsideTargetRoot(
+    static func assertPathInsideTargetRoot(
         _ resolvedPath: String,
         resolvedTargetRoot: String,
         resolvedSourceRoot: String?
@@ -844,7 +909,7 @@ enum CodexPaginatedRolloutMaterializer {
         )
     }
 
-    private static func inferCodexRoot(fromRolloutPath rolloutPath: String) -> String? {
+    static func inferCodexRoot(fromRolloutPath rolloutPath: String) -> String? {
         let resolved = URL(fileURLWithPath: rolloutPath).resolvingSymlinksInPath().path
         for marker in ["/sessions/", "/archived_sessions/"] {
             if let range = resolved.range(of: marker, options: .backwards) {
@@ -905,7 +970,7 @@ enum CodexPaginatedRolloutMaterializer {
         return match
     }
 
-    private static func readFirstSessionMeta(atPath filePath: String) throws -> ParsedSessionMeta? {
+    static func readFirstSessionMeta(atPath filePath: String) throws -> ParsedSessionMeta? {
         guard let handle = FileHandle(forReadingAtPath: filePath) else {
             return nil
         }
@@ -996,7 +1061,7 @@ enum CodexPaginatedRolloutMaterializer {
     /// graphs: under RFC 8259 §7, `@codex-rollout-image:` cannot exist in decoded
     /// JSON unless the raw line contains either literal `'@'` (0x40) or `'\\'`
     /// (0x5C, for `\uXXXX`), and specifically `codex-rollout-image:` or `\u`.
-    private static func rawLineMayContainExternalImageRef(_ rawLine: Data) -> Bool {
+    static func rawLineMayContainExternalImageRef(_ rawLine: Data) -> Bool {
         let count = rawLine.count
         guard count > 0 else { return false }
         return rawLine.withUnsafeBytes { raw -> Bool in
@@ -1314,11 +1379,15 @@ enum CodexPaginatedRolloutMaterializer {
                 }
                 break
             }
+            let previousEnd = buffer.endIndex
             buffer.append(chunk)
             var cursor = buffer.startIndex
-            while !reachedLimit, let nl = buffer[cursor...].firstIndex(of: 0x0A) {
+            var searchStart = max(cursor, previousEnd)
+            while !reachedLimit, searchStart < buffer.endIndex,
+                  let nl = buffer[searchStart...].firstIndex(of: 0x0A) {
                 let line = Data(buffer[cursor..<nl])
                 cursor = buffer.index(after: nl)
+                searchStart = cursor
                 try processLine(line, isTrailingPartial: false)
             }
             if cursor > buffer.startIndex {
@@ -1370,7 +1439,7 @@ enum CodexPaginatedRolloutMaterializer {
         "src",
     ]
 
-    private static func containsExternalImageBlobField(in obj: [String: Any]) -> Bool {
+    static func containsExternalImageBlobField(in obj: [String: Any]) -> Bool {
         containsExternalImageRef(in: obj, insideImageField: false)
     }
 
@@ -1426,14 +1495,14 @@ enum CodexPaginatedRolloutMaterializer {
         return !digest.isEmpty && digest.allSatisfy(\.isHexDigit)
     }
 
-    private static func formatUTCISO8601(_ date: Date) -> String {
+    static func formatUTCISO8601(_ date: Date) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter.string(from: date)
     }
 
-    private static func generateUUIDv7(excluding excluded: String) -> String {
+    static func generateUUIDv7(excluding excluded: String) -> String {
         var rng = SystemRandomNumberGenerator()
         let lowerExcluded = excluded.lowercased()
         for _ in 0..<8 {
@@ -1476,7 +1545,7 @@ enum CodexPaginatedRolloutMaterializer {
         return num.uint64Value
     }
 
-    private static func trimASCIIWhitespace(_ data: Data) -> Data {
+    static func trimASCIIWhitespace(_ data: Data) -> Data {
         var start = data.startIndex
         var end = data.endIndex
         while start < end, data[start] == 0x20 || data[start] == 0x09 || data[start] == 0x0D || data[start] == 0x0A {
@@ -1492,6 +1561,629 @@ enum CodexPaginatedRolloutMaterializer {
             }
         }
         return start < end ? Data(data[start..<end]) : Data()
+    }
+}
+
+/// Fast stream-cloner for large **non-paginated** Codex cross-account rollouts
+/// (`>= minimumBytes`, default 512 KiB). Rewrites line-0 `session_meta`, scans
+/// body lines with a sound 5-marker byte prefilter (passing clean lines through
+/// at raw memory bandwidth), and registers via `thread/resume(excludeTurns: true)`
+/// instead of serializing hundreds of MB of turns through `thread/fork`.
+enum CodexNonPaginatedRolloutCloner {
+    static let defaultMinimumBytes: UInt64 = 512 * 1_024
+    private static let writeBufferFlushThreshold = 512 * 1_024
+    private static let sessionMetaMarkerBytes = Data("session_meta".utf8)
+    private static let threadSettingsMarkerBytes = Data("thread_settings_applied".utf8)
+    private static let threadIDMarkerBytes = Data("thread_id".utf8)
+
+    private static func sliceRequiresInspection(_ slice: Data.SubSequence) -> Bool {
+        let count = slice.count
+        guard count > 0 else { return false }
+        return slice.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            let hasAt = memchr(base, 0x40, count) != nil
+            let hasBackslash = memchr(base, 0x5C, count) != nil
+            if hasAt {
+                let foundMarker = rolloutImageMarkerBytes.withUnsafeBytes { nRaw in
+                    memmem(base, count, nRaw.baseAddress, rolloutImageMarkerBytes.count) != nil
+                }
+                if foundMarker { return true }
+            }
+            if hasBackslash {
+                let foundUnicode = unicodeEscapeMarkerBytes.withUnsafeBytes { nRaw in
+                    memmem(base, count, nRaw.baseAddress, unicodeEscapeMarkerBytes.count) != nil
+                }
+                if foundUnicode { return true }
+            }
+            for needle in [sessionMetaMarkerBytes, threadSettingsMarkerBytes, threadIDMarkerBytes] {
+                let found = needle.withUnsafeBytes { nRaw in
+                    memmem(base, count, nRaw.baseAddress, needle.count) != nil
+                }
+                if found { return true }
+            }
+            return false
+        }
+    }
+
+    private static let rolloutImageMarkerBytes = Data("codex-rollout-image:".utf8)
+    private static let unicodeEscapeMarkerBytes = Data(#"\u"#.utf8)
+
+    private enum LineValidationResult {
+        case valid
+        case invalid
+        case needsFoundation
+    }
+
+    /// Zero-allocation, register-resident strict RFC 3629 UTF-8 + RFC 8259 JSON
+    /// object validator for fast-cloned non-paginated lines (R05). Uses `SIMD16<UInt8>`
+    /// for plain printable ASCII inside strings and delegates `\u` surrogate escapes
+    /// or nesting depth > 256 to `JSONSerialization`.
+    private struct JSONLineValidator {
+        let raw: UnsafeRawPointer
+        let bytes: UnsafePointer<UInt8>
+        let count: Int
+        var idx: Int = 0
+        var needsFoundation: Bool = false
+
+        @inline(__always)
+        init(bytes: UnsafePointer<UInt8>, count: Int) {
+            self.raw = UnsafeRawPointer(bytes)
+            self.bytes = bytes
+            self.count = count
+        }
+
+        @inline(__always)
+        mutating func skipWS() {
+            while idx < count {
+                let b = bytes[idx]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    idx &+= 1
+                } else {
+                    break
+                }
+            }
+        }
+
+        @inline(__always)
+        static func isHexDigit(_ b: UInt8) -> Bool {
+            (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+        }
+
+        @inline(__always)
+        static func hexValue(_ b: UInt8) -> UInt16 {
+            if b >= 0x30 && b <= 0x39 { return UInt16(b &- 0x30) }
+            if b >= 0x41 && b <= 0x46 { return UInt16(b &- 0x41 &+ 10) }
+            return UInt16(b &- 0x61 &+ 10)
+        }
+
+        @inline(__always)
+        mutating func parseString() -> Bool {
+            guard idx < count, bytes[idx] == 0x22 else { return false }
+            idx &+= 1
+            let minPlain = SIMD16<UInt8>(repeating: 0x20)
+            let maxPlain = SIMD16<UInt8>(repeating: 0x7F)
+            let quote = SIMD16<UInt8>(repeating: 0x22)
+            let backslash = SIMD16<UInt8>(repeating: 0x5C)
+            let allTrue = SIMDMask<SIMD16<UInt8>.MaskStorage>(repeating: true)
+            let limit16 = count &- 16
+            while idx < count {
+                while idx <= limit16 {
+                    let v = raw.loadUnaligned(fromByteOffset: idx, as: SIMD16<UInt8>.self)
+                    let plain = (v .>= minPlain) .& (v .<= maxPlain) .& (v .!= quote) .& (v .!= backslash)
+                    if plain == allTrue {
+                        idx &+= 16
+                        continue
+                    }
+                    break
+                }
+                guard idx < count else { return false }
+                let b = bytes[idx]
+                if b == 0x22 {
+                    idx &+= 1
+                    return true
+                }
+                if b < 0x20 { return false }
+                if b < 0x80 {
+                    if b == 0x5C {
+                        idx &+= 1
+                        guard idx < count else { return false }
+                        let esc = bytes[idx]
+                        switch esc {
+                        case 0x22, 0x5C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74:
+                            idx &+= 1
+                        case 0x75:
+                            guard idx &+ 4 < count else { return false }
+                            let h0 = bytes[idx &+ 1]
+                            let h1 = bytes[idx &+ 2]
+                            let h2 = bytes[idx &+ 3]
+                            let h3 = bytes[idx &+ 4]
+                            guard Self.isHexDigit(h0), Self.isHexDigit(h1), Self.isHexDigit(h2), Self.isHexDigit(h3) else {
+                                return false
+                            }
+                            let codeUnit = (Self.hexValue(h0) << 12) | (Self.hexValue(h1) << 8) | (Self.hexValue(h2) << 4) | Self.hexValue(h3)
+                            idx &+= 5
+                            if codeUnit >= 0xD800 && codeUnit <= 0xDFFF {
+                                needsFoundation = true
+                            }
+                        default:
+                            return false
+                        }
+                    } else {
+                        idx &+= 1
+                    }
+                    continue
+                }
+                // Strict RFC 3629 multi-byte UTF-8 validation inline inside strings.
+                if b >= 0xC2, b <= 0xDF {
+                    guard idx &+ 1 < count, (bytes[idx &+ 1] & 0xC0) == 0x80 else { return false }
+                    idx &+= 2
+                } else if b >= 0xE0, b <= 0xEF {
+                    guard idx &+ 2 < count else { return false }
+                    let b1 = bytes[idx &+ 1]
+                    let b2 = bytes[idx &+ 2]
+                    guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80 else { return false }
+                    if b == 0xE0, b1 < 0xA0 { return false }
+                    if b == 0xED, b1 >= 0xA0 { return false }
+                    idx &+= 3
+                } else if b >= 0xF0, b <= 0xF4 {
+                    guard idx &+ 3 < count else { return false }
+                    let b1 = bytes[idx &+ 1]
+                    let b2 = bytes[idx &+ 2]
+                    let b3 = bytes[idx &+ 3]
+                    guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80, (b3 & 0xC0) == 0x80 else { return false }
+                    if b == 0xF0, b1 < 0x90 { return false }
+                    if b == 0xF4, b1 > 0x8F { return false }
+                    idx &+= 4
+                } else {
+                    return false
+                }
+            }
+            return false
+        }
+
+        mutating func parseNumber() -> Bool {
+            if idx < count, bytes[idx] == 0x2D { idx &+= 1 }
+            guard idx < count else { return false }
+            let first = bytes[idx]
+            if first == 0x30 {
+                idx &+= 1
+            } else if first >= 0x31 && first <= 0x39 {
+                idx &+= 1
+                while idx < count, bytes[idx] >= 0x30 && bytes[idx] <= 0x39 { idx &+= 1 }
+            } else {
+                return false
+            }
+            if idx < count, bytes[idx] == 0x2E {
+                idx &+= 1
+                guard idx < count, bytes[idx] >= 0x30 && bytes[idx] <= 0x39 else { return false }
+                while idx < count, bytes[idx] >= 0x30 && bytes[idx] <= 0x39 { idx &+= 1 }
+            }
+            if idx < count, bytes[idx] == 0x65 || bytes[idx] == 0x45 {
+                idx &+= 1
+                if idx < count, bytes[idx] == 0x2B || bytes[idx] == 0x2D { idx &+= 1 }
+                guard idx < count, bytes[idx] >= 0x30 && bytes[idx] <= 0x39 else { return false }
+                while idx < count, bytes[idx] >= 0x30 && bytes[idx] <= 0x39 { idx &+= 1 }
+            }
+            return true
+        }
+
+        mutating func parseValue(depth: Int) -> Bool {
+            if depth > 256 {
+                needsFoundation = true
+                return false
+            }
+            skipWS()
+            guard idx < count else { return false }
+            switch bytes[idx] {
+            case 0x7B: // '{'
+                idx &+= 1
+                skipWS()
+                if idx < count, bytes[idx] == 0x7D {
+                    idx &+= 1
+                    return true
+                }
+                while true {
+                    skipWS()
+                    guard parseString() else { return false }
+                    skipWS()
+                    guard idx < count, bytes[idx] == 0x3A else { return false }
+                    idx &+= 1
+                    guard parseValue(depth: depth &+ 1) else { return false }
+                    skipWS()
+                    guard idx < count else { return false }
+                    if bytes[idx] == 0x2C { idx &+= 1; continue }
+                    if bytes[idx] == 0x7D { idx &+= 1; return true }
+                    return false
+                }
+            case 0x5B: // '['
+                idx &+= 1
+                skipWS()
+                if idx < count, bytes[idx] == 0x5D {
+                    idx &+= 1
+                    return true
+                }
+                while true {
+                    guard parseValue(depth: depth &+ 1) else { return false }
+                    skipWS()
+                    guard idx < count else { return false }
+                    if bytes[idx] == 0x2C { idx &+= 1; continue }
+                    if bytes[idx] == 0x5D { idx &+= 1; return true }
+                    return false
+                }
+            case 0x22:
+                return parseString()
+            case 0x74: // true
+                guard idx &+ 4 <= count,
+                      bytes[idx &+ 1] == 0x72, bytes[idx &+ 2] == 0x75, bytes[idx &+ 3] == 0x65 else { return false }
+                idx &+= 4
+                return true
+            case 0x66: // false
+                guard idx &+ 5 <= count,
+                      bytes[idx &+ 1] == 0x61, bytes[idx &+ 2] == 0x6C, bytes[idx &+ 3] == 0x73, bytes[idx &+ 4] == 0x65 else { return false }
+                idx &+= 5
+                return true
+            case 0x6E: // null
+                guard idx &+ 4 <= count,
+                      bytes[idx &+ 1] == 0x75, bytes[idx &+ 2] == 0x6C, bytes[idx &+ 3] == 0x6C else { return false }
+                idx &+= 4
+                return true
+            case 0x2D, 0x30...0x39:
+                return parseNumber()
+            default:
+                return false
+            }
+        }
+
+        mutating func validateTopLevelObject() -> LineValidationResult {
+            skipWS()
+            // Codex rollout records are top-level JSON objects.
+            guard idx < count, bytes[idx] == 0x7B else { return .invalid }
+            let ok = parseValue(depth: 0)
+            if needsFoundation { return .needsFoundation }
+            guard ok else { return .invalid }
+            skipWS()
+            return idx == count ? .valid : .invalid
+        }
+    }
+
+    private static func isValidCompleteJSONObjectLine(_ slice: Data.SubSequence) -> Bool {
+        slice.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return true }
+            return isValidTrimmedJSONObjectBytes(base, count: raw.count)
+        }
+    }
+
+    private static func isValidTrimmedJSONObjectBytes(_ base: UnsafePointer<UInt8>, count: Int) -> Bool {
+        var s = 0
+        var e = count
+        while s < e, base[s] == 0x20 || base[s] == 0x09 || base[s] == 0x0D { s &+= 1 }
+        while e > s, base[e &- 1] == 0x20 || base[e &- 1] == 0x09 || base[e &- 1] == 0x0D { e &-= 1 }
+        guard s < e else { return true } // Blank line
+        var validator = JSONLineValidator(bytes: base + s, count: e &- s)
+        switch validator.validateTopLevelObject() {
+        case .valid:
+            return true
+        case .invalid:
+            return false
+        case .needsFoundation:
+            return autoreleasepool {
+                (try? JSONSerialization.jsonObject(with: Data(bytes: base + s, count: e &- s))) is [String: Any]
+            }
+        }
+    }
+
+    private static func validateCompleteChunkLines(_ completeSlice: Data.SubSequence) -> Bool {
+        completeSlice.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return true }
+            let total = raw.count
+            var offset = 0
+            while offset < total {
+                let nlPtr = memchr(base + offset, 0x0A, total &- offset)
+                let lineEnd = nlPtr.map { UnsafePointer($0.assumingMemoryBound(to: UInt8.self)) - base } ?? total
+                if !isValidTrimmedJSONObjectBytes(base + offset, count: lineEnd &- offset) {
+                    return false
+                }
+                offset = lineEnd < total ? lineEnd &+ 1 : total
+            }
+            return true
+        }
+    }
+
+    static func isEligibleForFastClone(
+        rolloutPath: String,
+        sourceSessionID: String,
+        meta: CodexPaginatedRolloutMaterializer.ParsedSessionMeta,
+        minimumBytes: UInt64 = defaultMinimumBytes
+    ) -> Bool {
+        guard !meta.isPaginated, meta.forkedFromOrdinalExclusive == nil else {
+            return false
+        }
+        #if os(macOS)
+            var fileStat = stat()
+            guard stat(rolloutPath, &fileStat) == 0,
+                  (fileStat.st_mode & S_IFMT) == S_IFREG,
+                  UInt64(max(0, fileStat.st_size)) >= minimumBytes else {
+                return false
+            }
+        #else
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: rolloutPath),
+                  let size = attrs[.size] as? NSNumber,
+                  size.uint64Value >= minimumBytes else {
+                return false
+            }
+        #endif
+        do {
+            try CodexPaginatedRolloutMaterializer.verifySessionOwnership(
+                meta: meta,
+                expectedSessionID: sourceSessionID,
+                role: "source"
+            )
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Returns `nil` when the rollout is below `minimumBytes`, paginated, has
+    /// unrecognized/mismatched metadata, contains external image refs, or has
+    /// malformed JSON (letting `CodexForkClient` fall back cleanly to `thread/fork`).
+    /// Throws `CodexCrossAccountForkError` if target directory boundary checks fail.
+    static func cloneIfEligible(
+        request: CodexForkRequest,
+        minimumBytes: UInt64 = defaultMinimumBytes,
+        now: Date = Date()
+    ) throws -> CodexPaginatedRolloutMaterializer.ClonedPaginatedRollout? {
+        #if os(macOS)
+            var fileStat = stat()
+            guard stat(request.sourceRolloutPath, &fileStat) == 0,
+                  (fileStat.st_mode & S_IFMT) == S_IFREG,
+                  UInt64(max(0, fileStat.st_size)) >= minimumBytes else {
+                return nil
+            }
+        #else
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: request.sourceRolloutPath),
+                  let size = attrs[.size] as? NSNumber,
+                  size.uint64Value >= minimumBytes else {
+                return nil
+            }
+        #endif
+
+        guard let leafMeta = try CodexPaginatedRolloutMaterializer.readFirstSessionMeta(atPath: request.sourceRolloutPath),
+              !leafMeta.isPaginated,
+              leafMeta.forkedFromOrdinalExclusive == nil else {
+            return nil
+        }
+
+        do {
+            try CodexPaginatedRolloutMaterializer.verifySessionOwnership(
+                meta: leafMeta,
+                expectedSessionID: request.sourceSessionID,
+                role: "source"
+            )
+        } catch {
+            return nil
+        }
+
+        let inferredSource = request.sourceConfigRoot
+            ?? CodexPaginatedRolloutMaterializer.inferCodexRoot(fromRolloutPath: request.sourceRolloutPath)
+        let targetPlan = try CodexPaginatedRolloutMaterializer.validateTargetDayDirectoryBoundary(
+            targetConfigRoot: request.targetConfigRoot,
+            sourceConfigRoot: inferredSource,
+            now: now
+        )
+
+        let fm = FileManager.default
+        try fm.createDirectory(
+            at: targetPlan.dayDirectoryURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let resolvedDayPath = targetPlan.dayDirectoryURL.resolvingSymlinksInPath().standardizedFileURL.path
+        try CodexPaginatedRolloutMaterializer.assertPathInsideTargetRoot(
+            resolvedDayPath,
+            resolvedTargetRoot: targetPlan.resolvedTargetRoot,
+            resolvedSourceRoot: targetPlan.resolvedSourceRoot
+        )
+
+        let newSessionID = CodexPaginatedRolloutMaterializer.generateUUIDv7(excluding: request.sourceSessionID)
+        let fileName = "rollout-\(targetPlan.year)-\(targetPlan.month)-\(targetPlan.day)T\(targetPlan.hour)-\(targetPlan.minute)-\(targetPlan.second)-\(newSessionID).jsonl"
+        let finalURL = URL(fileURLWithPath: resolvedDayPath, isDirectory: true).appendingPathComponent(fileName)
+        let tempURL = URL(fileURLWithPath: resolvedDayPath, isDirectory: true)
+            .appendingPathComponent(".ctrlx-fork-\(UUID().uuidString.lowercased()).tmp")
+
+        let nowUTC = CodexPaginatedRolloutMaterializer.formatUTCISO8601(now)
+        var committed = false
+        defer {
+            if !committed {
+                try? fm.removeItem(at: tempURL)
+            }
+        }
+
+        guard fm.createFile(atPath: tempURL.path, contents: nil, attributes: [.posixPermissions: 0o600]),
+              let inHandle = FileHandle(forReadingAtPath: request.sourceRolloutPath) else {
+            return nil
+        }
+        defer { try? inHandle.close() }
+
+        let outHandle = try FileHandle(forWritingTo: tempURL)
+        var shouldFallbackToThreadFork = false
+        do {
+            // Line 0: rewritten non-paginated session_meta for target account.
+            var headerEnvelope = leafMeta.envelope
+            headerEnvelope["timestamp"] = nowUTC
+            headerEnvelope["type"] = "session_meta"
+            var headerPayload = leafMeta.payload
+            headerPayload["id"] = newSessionID
+            if headerPayload["session_id"] != nil {
+                headerPayload["session_id"] = newSessionID
+            }
+            headerPayload["forked_from_id"] = request.sourceSessionID
+            headerPayload["timestamp"] = nowUTC
+            headerPayload["cwd"] = request.projectPath
+            headerPayload["model_provider"] = "openai"
+            headerPayload["account_scoped"] = true
+            for key in CodexPaginatedRolloutMaterializer.strippedSessionMetaPayloadKeys {
+                headerPayload.removeValue(forKey: key)
+            }
+            headerEnvelope["payload"] = headerPayload
+            var headerBytes = try JSONSerialization.data(
+                withJSONObject: headerEnvelope,
+                options: [.withoutEscapingSlashes]
+            )
+            headerBytes.append(0x0A)
+            try outHandle.write(contentsOf: headerBytes)
+
+            let expectedLowerID = request.sourceSessionID.lowercased()
+            let chunkSize = 1_024 * 1_024
+            var readBuffer = Data()
+            readBuffer.reserveCapacity(chunkSize * 2)
+            var writeBuffer = Data()
+            writeBuffer.reserveCapacity(writeBufferFlushThreshold + 64 * 1_024)
+            var sawFirstNonEmptyLine = false
+
+            func flushWriteBufferIfNeeded(force: Bool = false) throws {
+                if force ? !writeBuffer.isEmpty : writeBuffer.count >= writeBufferFlushThreshold {
+                    try outHandle.write(contentsOf: writeBuffer)
+                    writeBuffer.removeAll(keepingCapacity: !force)
+                }
+            }
+
+            func processLine(_ rawLine: Data, isTrailingPartial: Bool) throws {
+                let trimmed = CodexPaginatedRolloutMaterializer.trimASCIIWhitespace(rawLine)
+                guard !trimmed.isEmpty else { return }
+                if !sawFirstNonEmptyLine {
+                    sawFirstNonEmptyLine = true
+                    return // Skip source line-0 session_meta.
+                }
+                if !isTrailingPartial && !sliceRequiresInspection(trimmed[...]) {
+                    guard isValidCompleteJSONObjectLine(trimmed[...]) else {
+                        shouldFallbackToThreadFork = true
+                        return
+                    }
+                    writeBuffer.append(trimmed)
+                    writeBuffer.append(0x0A)
+                    try flushWriteBufferIfNeeded()
+                    return
+                }
+                try autoreleasepool {
+                    guard var obj = (try? JSONSerialization.jsonObject(with: trimmed)) as? [String: Any] else {
+                        if isTrailingPartial {
+                            return // Drop incomplete trailing mid-append line.
+                        }
+                        shouldFallbackToThreadFork = true
+                        return
+                    }
+                    let recordType = obj["type"] as? String
+                    if recordType == "session_meta" {
+                        return
+                    }
+                    if CodexPaginatedRolloutMaterializer.rawLineMayContainExternalImageRef(trimmed),
+                       CodexPaginatedRolloutMaterializer.containsExternalImageBlobField(in: obj) {
+                        shouldFallbackToThreadFork = true
+                        return
+                    }
+                    if recordType == "event_msg", var payload = obj["payload"] as? [String: Any] {
+                        if (payload["type"] as? String) == "thread_settings_applied" {
+                            return
+                        }
+                        if let rawThreadID = payload["thread_id"] as? String,
+                           rawThreadID.lowercased() == expectedLowerID {
+                            payload["thread_id"] = newSessionID
+                            obj["payload"] = payload
+                            let outBytes = try JSONSerialization.data(
+                                withJSONObject: obj,
+                                options: [.withoutEscapingSlashes]
+                            )
+                            writeBuffer.append(outBytes)
+                            writeBuffer.append(0x0A)
+                            try flushWriteBufferIfNeeded()
+                            return
+                        }
+                    }
+                    writeBuffer.append(trimmed)
+                    writeBuffer.append(0x0A)
+                    try flushWriteBufferIfNeeded()
+                }
+            }
+
+            while !shouldFallbackToThreadFork {
+                let chunk = try inHandle.read(upToCount: chunkSize) ?? Data()
+                if chunk.isEmpty {
+                    if !readBuffer.isEmpty {
+                        try processLine(readBuffer, isTrailingPartial: true)
+                    }
+                    break
+                }
+                let previousEnd = readBuffer.endIndex
+                readBuffer.append(chunk)
+                var cursor = readBuffer.startIndex
+                var searchStart = max(cursor, previousEnd)
+
+                // Consume line-0 (and any leading blank lines) first before whole-chunk passthrough.
+                while !sawFirstNonEmptyLine, searchStart < readBuffer.endIndex,
+                      let nl = readBuffer[searchStart...].firstIndex(of: 0x0A) {
+                    let line = Data(readBuffer[cursor..<nl])
+                    cursor = readBuffer.index(after: nl)
+                    searchStart = cursor
+                    try processLine(line, isTrailingPartial: false)
+                }
+
+                // Whole-chunk zero-copy passthrough: once past line-0, search ONLY the newly
+                // appended range `[max(cursor, previousEnd)...]` for the last newline (O(N)
+                // total even on multi-MB single JSONL lines, R12), then check complete lines
+                // in one contiguous C `memmem` pass + strict RFC 3629/8259 validation (R05).
+                let nlSearchStart = max(cursor, searchStart)
+                if sawFirstNonEmptyLine, nlSearchStart < readBuffer.endIndex,
+                   let lastNL = readBuffer[nlSearchStart...].lastIndex(of: 0x0A) {
+                    let afterLastNL = readBuffer.index(after: lastNL)
+                    let completeSlice = readBuffer[cursor..<afterLastNL]
+                    if !sliceRequiresInspection(completeSlice) {
+                        if validateCompleteChunkLines(completeSlice) {
+                            try flushWriteBufferIfNeeded(force: true)
+                            try outHandle.write(contentsOf: completeSlice)
+                            cursor = afterLastNL
+                        } else {
+                            shouldFallbackToThreadFork = true
+                        }
+                    } else {
+                        while !shouldFallbackToThreadFork, cursor < afterLastNL,
+                              let nl = readBuffer[cursor..<afterLastNL].firstIndex(of: 0x0A) {
+                            let line = Data(readBuffer[cursor..<nl])
+                            cursor = readBuffer.index(after: nl)
+                            try processLine(line, isTrailingPartial: false)
+                        }
+                    }
+                }
+
+                if cursor > readBuffer.startIndex {
+                    if cursor == readBuffer.endIndex {
+                        readBuffer.removeAll(keepingCapacity: true)
+                    } else {
+                        readBuffer.removeSubrange(readBuffer.startIndex..<cursor)
+                    }
+                }
+            }
+
+            if !shouldFallbackToThreadFork {
+                try flushWriteBufferIfNeeded(force: true)
+                try outHandle.synchronize()
+            }
+            try outHandle.close()
+        } catch {
+            try? outHandle.close()
+            throw error
+        }
+
+        if shouldFallbackToThreadFork {
+            return nil
+        }
+
+        try fm.moveItem(at: tempURL, to: finalURL)
+        committed = true
+        return CodexPaginatedRolloutMaterializer.ClonedPaginatedRollout(
+            sessionID: newSessionID,
+            filePath: finalURL.path
+        )
     }
 }
 

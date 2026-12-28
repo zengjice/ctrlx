@@ -620,10 +620,31 @@ public enum AgentWorkflowRoleMatcher {
         public let definition: AgentWorkflowDefinition
         public let entryRoleID: UUID?
         public let matchedRoom: AgentWorkflowRoomGroup?
+        public let matchedRecentPartnerRoleIDs: [UUID]
         public let matchedPeerRoleIDs: [UUID]
         public let unfilledRoleIDs: [UUID]
         public let clearedConflictingRoleIDs: [UUID]
         public let blockedByInactiveRoleConflict: Bool
+
+        public init(
+            definition: AgentWorkflowDefinition,
+            entryRoleID: UUID?,
+            matchedRoom: AgentWorkflowRoomGroup?,
+            matchedRecentPartnerRoleIDs: [UUID] = [],
+            matchedPeerRoleIDs: [UUID],
+            unfilledRoleIDs: [UUID],
+            clearedConflictingRoleIDs: [UUID],
+            blockedByInactiveRoleConflict: Bool
+        ) {
+            self.definition = definition
+            self.entryRoleID = entryRoleID
+            self.matchedRoom = matchedRoom
+            self.matchedRecentPartnerRoleIDs = matchedRecentPartnerRoleIDs
+            self.matchedPeerRoleIDs = matchedPeerRoleIDs
+            self.unfilledRoleIDs = unfilledRoleIDs
+            self.clearedConflictingRoleIDs = clearedConflictingRoleIDs
+            self.blockedByInactiveRoleConflict = blockedByInactiveRoleConflict
+        }
     }
 
     /// Resolves the workflow's primary execution role: the entry node's Agent role when
@@ -658,11 +679,14 @@ public enum AgentWorkflowRoleMatcher {
     /// Pre-binds `target` to the workflow's entry execution role for a one-off run started
     /// from that Agent:
     /// - Preserves existing auto-create (`agentLaunchSpecs`) on remaining active roles.
-    /// - For remaining non-auto-create active roles, matches idle ready peers in the
-    ///   current Agent's Room when occupancy is verified (preserving an already-matching
-    ///   saved peer in that Room, then preferring preferred engine + same directory).
-    /// - When no Room peer matches (or occupancy is unknown), keeps any non-colliding
-    ///   saved binding and clears only colliding or missing roles into `unfilledRoleIDs`.
+    /// - For remaining non-auto-create active roles when occupancy is verified:
+    ///   1. Prioritizes ready & free recent partners from earlier runs of the same workflow
+    ///      (exact `roleID` match first, then co-runner fallback for swapped/2-role runs;
+    ///      works across Rooms/directories and walks back to older runs if latest is busy).
+    ///   2. Then matches idle ready peers in the current Agent's Room (preserving an
+    ///      already-matching saved peer in that Room, then preferred engine + same directory).
+    ///   3. Otherwise keeps any non-colliding saved binding and clears only colliding or
+    ///      missing roles into `unfilledRoleIDs`.
     /// - Refuses to introduce duplicate bindings when an inactive role already owns `target`.
     public static func prebindForAgent(
         definition: AgentWorkflowDefinition,
@@ -670,7 +694,8 @@ public enum AgentWorkflowRoleMatcher {
         instances: [AgentWorkflowInstance],
         occupancy: AgentWorkflowOccupancy,
         sessions: [AgentWorkflowLaunchCatalog.Session] = [],
-        homeDirectory: String? = nil
+        homeDirectory: String? = nil,
+        recentRuns: [AgentWorkflowRecentRun] = []
     ) -> PrebindResult {
         let roles = activeRoles(in: definition)
         guard let entryID = entryRoleID(in: definition) else {
@@ -678,6 +703,7 @@ public enum AgentWorkflowRoleMatcher {
                 definition: definition,
                 entryRoleID: nil,
                 matchedRoom: nil,
+                matchedRecentPartnerRoleIDs: [],
                 matchedPeerRoleIDs: [],
                 unfilledRoleIDs: [],
                 clearedConflictingRoleIDs: [],
@@ -686,6 +712,7 @@ public enum AgentWorkflowRoleMatcher {
         }
 
         let uniqueInstances = AgentWorkflowRoomGroup.deduplicated(instances)
+        let liveByAgentID = Dictionary(uniqueKeysWithValues: uniqueInstances.map { ($0.agentID, $0) })
         let activeRoleIDs = Set(roles.map(\.id))
         let inactiveAgentIDs = Set(
             definition.agents
@@ -703,6 +730,7 @@ public enum AgentWorkflowRoleMatcher {
                 definition: definition,
                 entryRoleID: entryID,
                 matchedRoom: nil,
+                matchedRecentPartnerRoleIDs: [],
                 matchedPeerRoleIDs: [],
                 unfilledRoleIDs: unassignedActiveRoleIDs(in: definition, instances: uniqueInstances),
                 clearedConflictingRoleIDs: [],
@@ -716,7 +744,7 @@ public enum AgentWorkflowRoleMatcher {
         var usedAgentIDs = inactiveAgentIDs
         usedAgentIDs.insert(target.agentID)
 
-        let currentInstance = uniqueInstances.first { $0.agentID == target.agentID }
+        let currentInstance = liveByAgentID[target.agentID]
         let currentRoom: AgentWorkflowRoomGroup?
         if let currentInstance {
             let groups = AgentWorkflowRoomGroup.buildGroups(
@@ -733,15 +761,13 @@ public enum AgentWorkflowRoleMatcher {
             currentRoom = nil
         }
 
-        let preferredDirectoryNorm: String? = {
-            if let dir = currentInstance?.workingDirectory {
-                let norm = AgentWorkflowDirectoryPath.normalize(dir, homeDirectory: homeDirectory)
-                if !norm.isEmpty {
-                    return norm
-                }
-            }
-            return currentRoom?.normalizedDirectory
-        }()
+        let preferredDirectoryNorm = AgentWorkflowCandidatePriority.referenceDirectory(
+            definition: definition,
+            instances: uniqueInstances,
+            pinnedAnchorAgentID: target.agentID,
+            preferredRoom: currentRoom,
+            homeDirectory: homeDirectory
+        )?.normalized
 
         func matchesPreferredDirectory(_ instance: AgentWorkflowInstance) -> Bool {
             guard let preferredDirectoryNorm else { return false }
@@ -765,55 +791,81 @@ public enum AgentWorkflowRoleMatcher {
 
         // Remaining active roles that do not already use Auto-create (`launchSpec`).
         let peerRoles = roles.filter { $0.id != entryID && definition.launchSpec(for: $0.id) == nil }
-
-        let eligiblePeersInRoom: [AgentWorkflowInstance] = if occupancy.isKnown, let currentRoom {
-            currentRoom.instances.compactMap { roomInstance in
-                guard let live = uniqueInstances.first(where: { $0.agentID == roomInstance.agentID }) else { return nil }
-                guard !usedAgentIDs.contains(live.agentID) else { return nil }
-                return AgentWorkflowRoomGroup.isVerifiedReadyAndFree(live, occupancy: occupancy) ? live : nil
-            }
-        } else {
-            []
-        }
+        let currentRoomAgentIDs = Set(currentRoom?.instances.map(\.agentID) ?? [])
 
         var assigned: [UUID: AgentWorkflowTarget] = [:]
+        var matchedRecentPartners: [UUID] = []
         var newlyMatchedPeers: [UUID] = []
 
-        // Pass 0: keep any peer role whose saved binding is already ready & free in this Room.
-        for role in peerRoles {
-            guard
-                let saved = savedTarget(for: role.id),
-                !usedAgentIDs.contains(saved.agentID),
-                eligiblePeersInRoom.contains(where: { $0.agentID == saved.agentID }) else { continue }
-            updated.bind(saved, to: role.id)
-            usedAgentIDs.insert(saved.agentID)
-            assigned[role.id] = saved
-        }
-
-        // Pass 1: honor each remaining peer role's original engine in this Room.
-        for role in peerRoles where assigned[role.id] == nil {
-            guard let preferred = preferredPlugin(for: role.id) else { continue }
-            let candidates = eligiblePeersInRoom.filter { !usedAgentIDs.contains($0.agentID) && $0.pluginID == preferred }
-            if let chosen = candidates.first(where: matchesPreferredDirectory) ?? candidates.first {
-                updated.bind(chosen.target, to: role.id)
-                usedAgentIDs.insert(chosen.agentID)
-                assigned[role.id] = chosen.target
-                newlyMatchedPeers.append(role.id)
+        // Tiers 0...4 (recent partners + same-Room matches) use the exact same
+        // `AgentWorkflowCandidatePriority.evaluate` scoring as the Change Agent Picker.
+        // Selecting the globally highest-priority `(role, candidate)` pair at each step
+        // ensures newer runs always win exact-role partners before older runs can steal them.
+        if occupancy.isKnown, !peerRoles.isEmpty {
+            let matchingRuns = AgentWorkflowRecentRun.matching(
+                recentRuns,
+                definitionID: definition.id,
+                anchorAgentIDs: [target.agentID]
+            )
+            let readyFreeCandidates = uniqueInstances.enumerated().filter { _, instance in
+                !usedAgentIDs.contains(instance.agentID)
+                    && AgentWorkflowRoomGroup.isVerifiedReadyAndFree(instance, occupancy: occupancy)
+            }
+            struct ScoredCandidate {
+                let roleIndex: Int
+                let roleID: UUID
+                let instance: AgentWorkflowInstance
+                let priority: AgentWorkflowCandidatePriority
+            }
+            var scored: [ScoredCandidate] = []
+            scored.reserveCapacity(peerRoles.count * readyFreeCandidates.count)
+            for (roleIndex, role) in peerRoles.enumerated() {
+                let preferredEngine = preferredPlugin(for: role.id)
+                let savedID = savedTarget(for: role.id)?.agentID
+                for (offset, candidate) in readyFreeCandidates {
+                    let evaluated = AgentWorkflowCandidatePriority.evaluate(
+                        instance: candidate,
+                        stableOrder: offset,
+                        roleID: role.id,
+                        inPreferredRoom: currentRoomAgentIDs.contains(candidate.agentID),
+                        matchesPreferredDirectory: matchesPreferredDirectory(candidate),
+                        preferredPluginID: preferredEngine,
+                        savedRoleAgentID: savedID,
+                        recentRuns: matchingRuns,
+                        useRecentPartnerRanking: true
+                    )
+                    guard evaluated.priority.tier <= .sameRoom else { continue }
+                    scored.append(.init(
+                        roleIndex: roleIndex,
+                        roleID: role.id,
+                        instance: candidate,
+                        priority: evaluated.priority
+                    ))
+                }
+            }
+            scored.sort { lhs, rhs in
+                if lhs.priority != rhs.priority {
+                    return lhs.priority < rhs.priority
+                }
+                return lhs.roleIndex < rhs.roleIndex
+            }
+            for item in scored {
+                guard assigned[item.roleID] == nil, !usedAgentIDs.contains(item.instance.agentID) else { continue }
+                updated.bind(item.instance.target, to: item.roleID)
+                usedAgentIDs.insert(item.instance.agentID)
+                assigned[item.roleID] = item.instance.target
+                switch item.priority.tier {
+                case .recentPartnerExactRole, .recentPartnerCoRunner:
+                    matchedRecentPartners.append(item.roleID)
+                case .sameRoomSameEngine, .sameRoom:
+                    newlyMatchedPeers.append(item.roleID)
+                case .savedBindingInRoom, .savedBindingOtherRoom, .sameDirectoryOtherRoom, .otherAvailable:
+                    break
+                }
             }
         }
 
-        // Pass 2: fill any remaining peer role with any ready & free Agent in this Room.
-        for role in peerRoles where assigned[role.id] == nil {
-            let candidates = eligiblePeersInRoom.filter { !usedAgentIDs.contains($0.agentID) }
-            if let chosen = candidates.first(where: matchesPreferredDirectory) ?? candidates.first {
-                updated.bind(chosen.target, to: role.id)
-                usedAgentIDs.insert(chosen.agentID)
-                assigned[role.id] = chosen.target
-                newlyMatchedPeers.append(role.id)
-            }
-        }
-
-        // Pass 3: keep non-colliding saved bindings; clear only colliding or missing roles.
+        // Pass 3 (Tier 5): keep non-colliding saved bindings; clear only colliding or missing roles.
         var unfilled: [UUID] = []
         var clearedConflicting: [UUID] = []
         for role in peerRoles where assigned[role.id] == nil {
@@ -851,6 +903,7 @@ public enum AgentWorkflowRoleMatcher {
             definition: updated,
             entryRoleID: entryID,
             matchedRoom: currentRoom,
+            matchedRecentPartnerRoleIDs: matchedRecentPartners,
             matchedPeerRoleIDs: newlyMatchedPeers,
             unfilledRoleIDs: unfilled,
             clearedConflictingRoleIDs: clearedConflicting,
@@ -912,8 +965,426 @@ public enum AgentWorkflowRoleMatcher {
     }
 }
 
+/// Lightweight snapshot of a recent same-workflow run used to recover prior partner bindings
+/// without requiring any wire or schema changes.
+public struct AgentWorkflowRecentRun: Equatable, Sendable {
+    public let runID: UUID
+    public let definitionID: UUID
+    public let createdAt: Date
+    public let agentIDs: [AgentID]
+    public let roleAgentIDs: [UUID: AgentID]
+
+    public init(
+        runID: UUID,
+        definitionID: UUID,
+        createdAt: Date,
+        agentIDs: [AgentID],
+        roleAgentIDs: [UUID: AgentID] = [:]
+    ) {
+        self.runID = runID
+        self.definitionID = definitionID
+        self.createdAt = createdAt
+        self.agentIDs = agentIDs
+        self.roleAgentIDs = roleAgentIDs
+    }
+
+    /// Filters, deduplicates by `runID`, and stably orders runs for `definitionID`.
+    /// When `anchorAgentIDs` is non-empty, retains only runs overlapping `anchorAgentIDs`
+    /// and prefers higher anchor overlap before newer `createdAt`.
+    public static func matching(
+        _ runs: [Self],
+        definitionID: UUID,
+        anchorAgentIDs: Set<AgentID>
+    ) -> [Self] {
+        let scored: [(offset: Int, overlap: Int, run: Self)] = runs.enumerated().compactMap { offset, run in
+            guard run.definitionID == definitionID, !run.agentIDs.isEmpty else { return nil }
+            if anchorAgentIDs.isEmpty {
+                return (offset, 0, run)
+            }
+            let overlap = Set(run.agentIDs).intersection(anchorAgentIDs).count
+            guard overlap > 0 else { return nil }
+            return (offset, overlap, run)
+        }
+        let sorted = scored.sorted { lhs, rhs in
+            if lhs.overlap != rhs.overlap {
+                return lhs.overlap > rhs.overlap
+            }
+            if lhs.run.createdAt != rhs.run.createdAt {
+                return lhs.run.createdAt > rhs.run.createdAt
+            }
+            return lhs.offset < rhs.offset
+        }
+        var deduplicated: [Self] = []
+        var indexByRunID: [UUID: Int] = [:]
+        for item in sorted {
+            if let existingIndex = indexByRunID[item.run.runID] {
+                if deduplicated[existingIndex].roleAgentIDs.isEmpty, !item.run.roleAgentIDs.isEmpty {
+                    let existing = deduplicated[existingIndex]
+                    deduplicated[existingIndex] = Self(
+                        runID: existing.runID,
+                        definitionID: existing.definitionID,
+                        createdAt: existing.createdAt,
+                        agentIDs: existing.agentIDs,
+                        roleAgentIDs: item.run.roleAgentIDs
+                    )
+                }
+            } else {
+                indexByRunID[item.run.runID] = deduplicated.count
+                deduplicated.append(item.run)
+            }
+        }
+        return deduplicated
+    }
+}
+
+/// Loads recent same-workflow partner snapshots from already-fetched run summaries,
+/// with zero extra RPCs for 2-role workflows and bounded concurrent `.runDefinition`
+/// hydration (max 3 runs, ~1s shared timeout cap) for 3+ role workflows.
+public enum AgentWorkflowRecentRunLoader {
+    public static let maximumHydratedRuns = 3
+    public static let hydrationTimeout: Duration = .seconds(1)
+
+    public static func baselineRuns(
+        for definitionID: UUID,
+        from runs: [AgentWorkflowRunSummary],
+        anchorAgentIDs: Set<AgentID> = []
+    ) -> [AgentWorkflowRecentRun] {
+        let converted = runs.compactMap { summary -> AgentWorkflowRecentRun? in
+            guard
+                summary.definitionID == definitionID,
+                let ids = summary.agentIDs,
+                !ids.isEmpty else { return nil }
+            return AgentWorkflowRecentRun(
+                runID: summary.id,
+                definitionID: summary.definitionID,
+                createdAt: summary.createdAt,
+                agentIDs: ids
+            )
+        }
+        return AgentWorkflowRecentRun.matching(converted, definitionID: definitionID, anchorAgentIDs: anchorAgentIDs)
+    }
+
+    public static func extractRoleAgentIDs(
+        from definition: AgentWorkflowDefinition,
+        instances: [AgentWorkflowInstance]
+    ) -> [UUID: AgentID] {
+        var mapping: [UUID: AgentID] = [:]
+        for role in AgentWorkflowRoleMatcher.activeRoles(in: definition) {
+            if let agentID = definition.agentTargets?[role.id]?.agentID
+                ?? definition.instance(for: role.id, in: instances)?.agentID {
+                mapping[role.id] = agentID
+            }
+        }
+        return mapping
+    }
+
+    public static func load(
+        for definition: AgentWorkflowDefinition,
+        runs: [AgentWorkflowRunSummary],
+        instances: [AgentWorkflowInstance],
+        occupancy: AgentWorkflowOccupancy,
+        anchorAgentIDs: Set<AgentID>,
+        excludedCandidateAgentIDs: Set<AgentID> = [],
+        peerRoleCount: Int,
+        timeout: Duration = hydrationTimeout,
+        sleep: @Sendable @escaping (Duration) async throws -> Void = { try await ContinuousClock().sleep(for: $0) },
+        fetchRunDefinition: @Sendable @escaping (UUID) async throws -> AgentWorkflowDefinition?
+    ) async throws -> [AgentWorkflowRecentRun] {
+        let baseline = baselineRuns(for: definition.id, from: runs, anchorAgentIDs: anchorAgentIDs)
+        guard occupancy.isKnown, !baseline.isEmpty, peerRoleCount > 0 else {
+            return baseline
+        }
+
+        let uniqueInstances = AgentWorkflowRoomGroup.deduplicated(instances)
+        let liveByAgentID = Dictionary(uniqueKeysWithValues: uniqueInstances.map { ($0.agentID, $0) })
+        let activeRoleIDs = Set(AgentWorkflowRoleMatcher.activeRoles(in: definition).map(\.id))
+        let inactiveAgentIDs = Set(
+            definition.agents
+                .filter { !activeRoleIDs.contains($0.id) }
+                .compactMap { inactive -> AgentID? in
+                    definition.agentTargets?[inactive.id]?.agentID
+                        ?? definition.instance(for: inactive.id, in: uniqueInstances)?.agentID
+                }
+        )
+        let excludedFromCandidates = anchorAgentIDs.union(inactiveAgentIDs).union(excludedCandidateAgentIDs)
+
+        var runIDsToHydrate: [UUID] = []
+        for run in baseline {
+            var seenOther: Set<AgentID> = []
+            for id in run.agentIDs where !excludedFromCandidates.contains(id) {
+                guard let live = liveByAgentID[id], AgentWorkflowRoomGroup.isVerifiedReadyAndFree(live, occupancy: occupancy) else {
+                    continue
+                }
+                seenOther.insert(id)
+            }
+            let needsExactRoleMapping = peerRoleCount >= 2
+                ? !seenOther.isEmpty
+                : (anchorAgentIDs.isEmpty ? seenOther.count >= 3 : seenOther.count >= 2)
+            if needsExactRoleMapping {
+                runIDsToHydrate.append(run.runID)
+                if runIDsToHydrate.count >= maximumHydratedRuns {
+                    break
+                }
+            }
+        }
+
+        guard !runIDsToHydrate.isEmpty else {
+            return baseline
+        }
+
+        enum HydrationEvent: Sendable {
+            case definition(UUID, AgentWorkflowDefinition?)
+            case timeout
+        }
+
+        var hydratedByRunID: [UUID: [UUID: AgentID]] = [:]
+        await withTaskGroup(of: HydrationEvent.self) { group in
+            for runID in runIDsToHydrate {
+                group.addTask {
+                    do {
+                        let loaded = try await fetchRunDefinition(runID)
+                        return .definition(runID, loaded)
+                    } catch {
+                        return .definition(runID, nil)
+                    }
+                }
+            }
+            group.addTask {
+                try? await sleep(timeout)
+                return .timeout
+            }
+            var remaining = runIDsToHydrate.count
+            while remaining > 0, let event = await group.next() {
+                switch event {
+                case let .definition(runID, loadedDefinition):
+                    remaining -= 1
+                    if let loadedDefinition {
+                        hydratedByRunID[runID] = extractRoleAgentIDs(from: loadedDefinition, instances: uniqueInstances)
+                    }
+                case .timeout:
+                    group.cancelAll()
+                    return
+                }
+            }
+            group.cancelAll()
+        }
+        try Task.checkCancellation()
+
+        return baseline.map { run in
+            guard let mapping = hydratedByRunID[run.runID], !mapping.isEmpty else { return run }
+            return AgentWorkflowRecentRun(
+                runID: run.runID,
+                definitionID: run.definitionID,
+                createdAt: run.createdAt,
+                agentIDs: run.agentIDs,
+                roleAgentIDs: mapping
+            )
+        }
+    }
+}
+
+/// Unified 8-tier candidate ranking shared by automatic prebinding and the `Change Agent` picker:
+/// 0. Recent same-workflow partner (exact `roleID`)
+/// 1. Recent same-workflow co-runner (swapped role / 2-role summary)
+/// 2. Saved binding in preferred Room
+/// 3. Same Room + preferred engine
+/// 4. Same Room (any engine)
+/// 5. Saved binding in another Room
+/// 6. Same working directory in another Room
+/// 7. Other available candidates
+public struct AgentWorkflowCandidatePriority: Comparable, Equatable, Sendable {
+    public enum Tier: Int, Comparable, Equatable, Sendable {
+        case recentPartnerExactRole = 0
+        case recentPartnerCoRunner = 1
+        case savedBindingInRoom = 2
+        case sameRoomSameEngine = 3
+        case sameRoom = 4
+        case savedBindingOtherRoom = 5
+        case sameDirectoryOtherRoom = 6
+        case otherAvailable = 7
+
+        public static func < (lhs: Self, rhs: Self) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+    }
+
+    public let tier: Tier
+    public let recentRunRank: Int
+    public let matchesPreferredEngine: Bool
+    public let matchesPreferredDirectory: Bool
+    public let inPreferredRoom: Bool
+    public let isSavedBinding: Bool
+    public let stableOrder: Int
+
+    /// Semantic ranking without input-order tie-breaking, so equal-priority Room sections
+    /// fall through cleanly to availability and alphabetical `roomName` ordering.
+    public var semanticPriority: Self {
+        Self(
+            tier: tier,
+            recentRunRank: recentRunRank,
+            matchesPreferredEngine: matchesPreferredEngine,
+            matchesPreferredDirectory: matchesPreferredDirectory,
+            inPreferredRoom: inPreferredRoom,
+            isSavedBinding: isSavedBinding,
+            stableOrder: 0
+        )
+    }
+
+    public static func < (lhs: Self, rhs: Self) -> Bool {
+        if lhs.tier != rhs.tier { return lhs.tier < rhs.tier }
+        if lhs.recentRunRank != rhs.recentRunRank { return lhs.recentRunRank < rhs.recentRunRank }
+        if lhs.matchesPreferredEngine != rhs.matchesPreferredEngine { return lhs.matchesPreferredEngine }
+        if lhs.matchesPreferredDirectory != rhs.matchesPreferredDirectory { return lhs.matchesPreferredDirectory }
+        if lhs.inPreferredRoom != rhs.inPreferredRoom { return lhs.inPreferredRoom }
+        if lhs.isSavedBinding != rhs.isSavedBinding { return lhs.isSavedBinding }
+        return lhs.stableOrder < rhs.stableOrder
+    }
+
+    /// Resolves the shared reference directory used for candidate priority ranking across
+    /// both automatic prebinding and the Change Agent picker:
+    /// explicit workflow target directory > pinned anchor Agent directory > unambiguous peer roles > preferred Room.
+    public static func referenceDirectory(
+        definition: AgentWorkflowDefinition,
+        instances: [AgentWorkflowInstance],
+        directoryCheck: AgentWorkflowDirectoryCheck? = nil,
+        pinnedAnchorAgentID: AgentID? = nil,
+        excludingRoleID: UUID? = nil,
+        preferredRoom: AgentWorkflowRoomGroup? = nil,
+        homeDirectory: String? = nil
+    ) -> (normalized: String, raw: String?)? {
+        if let targetNorm = directoryCheck?.normalizedTargetDirectory, !targetNorm.isEmpty {
+            return (targetNorm, directoryCheck?.targetDirectory)
+        }
+        if let rawTarget = definition.normalizedWorkingDirectoryInput {
+            let norm = AgentWorkflowDirectoryPath.normalize(rawTarget, homeDirectory: homeDirectory)
+            if !norm.isEmpty {
+                return (norm, rawTarget)
+            }
+        }
+        if
+            let pinnedAnchorAgentID,
+            let pinned = instances.first(where: { $0.agentID == pinnedAnchorAgentID }) {
+            let norm = AgentWorkflowDirectoryPath.normalize(pinned.workingDirectory, homeDirectory: homeDirectory)
+            if !norm.isEmpty {
+                return (norm, pinned.workingDirectory)
+            }
+        }
+        if let directoryCheck, let excludingRoleID {
+            let otherResolved = directoryCheck.roles.filter { $0.roleID != excludingRoleID && $0.normalizedDirectory != nil }
+            let distinctOther = Set(otherResolved.compactMap(\.normalizedDirectory))
+            if distinctOther.count == 1, let norm = distinctOther.first {
+                let raw = otherResolved.first(where: { $0.normalizedDirectory == norm })?.rawDirectory
+                return (norm, raw)
+            }
+        }
+        if let preferredRoom, let norm = preferredRoom.normalizedDirectory, !norm.isEmpty {
+            return (norm, preferredRoom.directory)
+        }
+        return nil
+    }
+
+    public static func evaluate(
+        instance: AgentWorkflowInstance,
+        stableOrder: Int,
+        roleID: UUID,
+        inPreferredRoom: Bool,
+        matchesPreferredDirectory: Bool,
+        preferredPluginID: String?,
+        savedRoleAgentID: AgentID?,
+        recentRuns: [AgentWorkflowRecentRun],
+        useRecentPartnerRanking: Bool
+    ) -> (priority: Self, reason: AgentWorkflowAgentPickerModel.RecommendationReason?) {
+        let sameEngine = preferredPluginID != nil && instance.pluginID == preferredPluginID
+        let isSaved = savedRoleAgentID == instance.agentID
+
+        var exactRoleRunRank: Int?
+        var coRunnerRunRank: Int?
+        if useRecentPartnerRanking {
+            for (index, run) in recentRuns.enumerated() {
+                if exactRoleRunRank == nil, run.roleAgentIDs[roleID] == instance.agentID {
+                    exactRoleRunRank = index
+                }
+                if coRunnerRunRank == nil, run.agentIDs.contains(instance.agentID) {
+                    coRunnerRunRank = index
+                }
+            }
+        }
+
+        let tier: Tier
+        let recentRank: Int
+        let reason: AgentWorkflowAgentPickerModel.RecommendationReason?
+        if let exactRoleRunRank {
+            tier = .recentPartnerExactRole
+            recentRank = exactRoleRunRank
+            reason = .recentPartnerExactRole
+        } else if let coRunnerRunRank {
+            tier = .recentPartnerCoRunner
+            recentRank = coRunnerRunRank
+            reason = .recentPartner
+        } else if isSaved && inPreferredRoom {
+            tier = .savedBindingInRoom
+            recentRank = .max
+            reason = .savedInRoom
+        } else if inPreferredRoom && sameEngine {
+            tier = .sameRoomSameEngine
+            recentRank = .max
+            reason = .sameRoomSameEngine
+        } else if inPreferredRoom {
+            tier = .sameRoom
+            recentRank = .max
+            reason = .sameRoom
+        } else if isSaved {
+            tier = .savedBindingOtherRoom
+            recentRank = .max
+            reason = .savedBinding
+        } else if matchesPreferredDirectory {
+            tier = .sameDirectoryOtherRoom
+            recentRank = .max
+            reason = .sameDirectory
+        } else {
+            tier = .otherAvailable
+            recentRank = .max
+            reason = nil
+        }
+
+        return (
+            Self(
+                tier: tier,
+                recentRunRank: recentRank,
+                matchesPreferredEngine: sameEngine,
+                matchesPreferredDirectory: matchesPreferredDirectory,
+                inPreferredRoom: inPreferredRoom,
+                isSavedBinding: isSaved,
+                stableOrder: stableOrder
+            ),
+            reason
+        )
+    }
+}
+
 /// Pure ranking, filtering, and Room-grouping model shared by Mac Popover and iOS Sheet Agent pickers.
 public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
+    public enum RecommendationReason: Equatable, Sendable {
+        case recentPartnerExactRole
+        case recentPartner
+        case savedInRoom
+        case sameRoomSameEngine
+        case sameRoom
+        case savedBinding
+        case sameDirectory
+
+        public var badgeTitle: String {
+            switch self {
+            case .recentPartnerExactRole, .recentPartner: "Recent partner"
+            case .savedInRoom: "Saved · Same room"
+            case .sameRoomSameEngine: "Same room · Same engine"
+            case .sameRoom: "Same room"
+            case .savedBinding: "Saved"
+            case .sameDirectory: "Same dir"
+            }
+        }
+    }
+
     public struct RoomSection: Equatable, Identifiable, Sendable {
         public let id: String
         public let roomName: String
@@ -928,6 +1399,7 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
     public let recommended: [AgentWorkflowInstance]
     public let roomSections: [RoomSection]
     public let unavailableOrOccupied: [AgentWorkflowInstance]
+    public let reasonsByAgentID: [AgentID: RecommendationReason]
     public let totalCandidateCount: Int
     public let occupancyKnown: Bool
 
@@ -951,6 +1423,9 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
         sessionDirectories: [AgentWorkflowSessionReference: String] = [:],
         homeDirectory: String? = nil,
         preferredRoomID: String? = nil,
+        savedDefinition: AgentWorkflowDefinition? = nil,
+        historyAnchorAgentID: AgentID? = nil,
+        recentRuns: [AgentWorkflowRecentRun] = [],
         searchQuery: String = "",
         availableOnly: Bool = true,
         sameDirectoryOnly: Bool = false,
@@ -969,12 +1444,59 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
         )
         let candidates = uniqueInstances.filter { !otherAgentIDs.contains($0.agentID) }
 
+        // Build full Room lookup across all live instances so anchor roles (excluded from
+        // `candidates`) still resolve their Room and directory accurately.
+        let allInstanceGroups = AgentWorkflowRoomGroup.buildGroups(
+            instances: uniqueInstances,
+            sessions: sessions,
+            occupancy: occupancy,
+            homeDirectory: homeDirectory,
+            preferredRoomID: preferredRoomID,
+            includeEmptySessions: false
+        )
+        let roomIDByAnyAgentID: [AgentID: String] = Dictionary(
+            uniqueKeysWithValues: allInstanceGroups.flatMap { group in
+                group.instances.map { ($0.agentID, group.id) }
+            }
+        )
+
+        let activeRoleIDs = definition.agentInstanceIDs
+        let otherBoundActiveAgentIDs = Set(
+            definition.agents
+                .filter { $0.id != roleID && activeRoleIDs.contains($0.id) }
+                .compactMap { other -> AgentID? in
+                    definition.agentTargets?[other.id]?.agentID
+                        ?? definition.instance(for: other.id, in: uniqueInstances)?.agentID
+                }
+        )
+        let pinnedAnchorAgentID: AgentID? = if let historyAnchorAgentID, otherBoundActiveAgentIDs.contains(historyAnchorAgentID) {
+            historyAnchorAgentID
+        } else {
+            nil
+        }
+        let anchorAgentIDs: Set<AgentID> = if let pinnedAnchorAgentID {
+            [pinnedAnchorAgentID]
+        } else {
+            otherBoundActiveAgentIDs
+        }
+
+        let effectivePreferredRoomID: String? = {
+            if let preferredRoomID {
+                return preferredRoomID
+            }
+            if let pinnedAnchorAgentID, let pinnedRoomID = roomIDByAnyAgentID[pinnedAnchorAgentID] {
+                return pinnedRoomID
+            }
+            let anchorRoomIDs = Set(otherBoundActiveAgentIDs.compactMap { roomIDByAnyAgentID[$0] })
+            return anchorRoomIDs.count == 1 ? anchorRoomIDs.first : nil
+        }()
+
         let allGroups = AgentWorkflowRoomGroup.buildGroups(
             instances: candidates,
             sessions: sessions,
             occupancy: occupancy,
             homeDirectory: homeDirectory,
-            preferredRoomID: preferredRoomID,
+            preferredRoomID: effectivePreferredRoomID,
             includeEmptySessions: false
         )
         let groupByAgentID: [AgentID: AgentWorkflowRoomGroup] = Dictionary(
@@ -983,31 +1505,24 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
             }
         )
 
-        // Derive reference directory: workflow target > unambiguous peer role directory > preferred room directory.
         let directoryCheck = AgentWorkflowDirectoryCheck.evaluate(
             definition: definition,
             instances: uniqueInstances,
             sessionDirectories: sessionDirectories,
             homeDirectory: homeDirectory
         )
-        let referenceDir: (normalized: String, raw: String?)? = {
-            if let norm = directoryCheck.normalizedTargetDirectory, !norm.isEmpty {
-                return (norm, directoryCheck.targetDirectory)
-            }
-            let otherResolved = directoryCheck.roles.filter { $0.roleID != roleID && $0.normalizedDirectory != nil }
-            let distinctOther = Set(otherResolved.compactMap(\.normalizedDirectory))
-            if distinctOther.count == 1, let norm = distinctOther.first {
-                let raw = otherResolved.first(where: { $0.normalizedDirectory == norm })?.rawDirectory
-                return (norm, raw)
-            }
-            if
-                let preferredRoomID,
-                let preferred = allGroups.first(where: { $0.id == preferredRoomID }),
-                let norm = preferred.normalizedDirectory {
-                return (norm, preferred.directory)
-            }
-            return nil
-        }()
+        let preferredRoomGroup = effectivePreferredRoomID.flatMap { targetID in
+            allInstanceGroups.first { $0.id == targetID }
+        }
+        let referenceDir = AgentWorkflowCandidatePriority.referenceDirectory(
+            definition: definition,
+            instances: uniqueInstances,
+            directoryCheck: directoryCheck,
+            pinnedAnchorAgentID: pinnedAnchorAgentID,
+            excludingRoleID: roleID,
+            preferredRoom: preferredRoomGroup,
+            homeDirectory: homeDirectory
+        )
 
         let availablePluginIDs = Array(Set(candidates.map(\.pluginID))).sorted()
         let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1040,8 +1555,18 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
         }
 
         let filtered = candidates.filter(matchesFilters)
-        let preferredPluginID = definition.instance(for: roleID, in: uniqueInstances)?.pluginID
+        let baselineDefinition = savedDefinition ?? definition
+        let preferredPluginID = baselineDefinition.instance(for: roleID, in: uniqueInstances)?.pluginID
+            ?? baselineDefinition.launchSpec(for: roleID)?.pluginID
+            ?? definition.instance(for: roleID, in: uniqueInstances)?.pluginID
             ?? definition.launchSpec(for: roleID)?.pluginID
+        let savedRoleAgentID = baselineDefinition.agentTargets?[roleID]?.agentID
+            ?? baselineDefinition.instance(for: roleID, in: uniqueInstances)?.agentID
+        let relevantRecentRuns = AgentWorkflowRecentRun.matching(
+            recentRuns,
+            definitionID: definition.id,
+            anchorAgentIDs: anchorAgentIDs
+        )
 
         func isSelectableInPrimaryList(_ instance: AgentWorkflowInstance) -> Bool {
             occupancy.occupyingRun(for: instance) == nil
@@ -1052,27 +1577,62 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
         let primaryPool = filtered.filter(isSelectableInPrimaryList)
         let unavailablePool = filtered.filter { !isSelectableInPrimaryList($0) }
 
-        // Automatic recommendations require verified occupancy AND a known reference directory.
+        var priorityByAgentID: [AgentID: AgentWorkflowCandidatePriority] = [:]
+        var reasonsByAgentID: [AgentID: RecommendationReason] = [:]
+        for (offset, instance) in filtered.enumerated() {
+            let inPreferredRoom = effectivePreferredRoomID != nil && roomIDByAnyAgentID[instance.agentID] == effectivePreferredRoomID
+            let matchesDir: Bool = if let refNorm = referenceDir?.normalized {
+                AgentWorkflowDirectoryPath.normalize(instance.workingDirectory, homeDirectory: homeDirectory) == refNorm
+            } else {
+                false
+            }
+            let evaluated = AgentWorkflowCandidatePriority.evaluate(
+                instance: instance,
+                stableOrder: offset,
+                roleID: roleID,
+                inPreferredRoom: inPreferredRoom,
+                matchesPreferredDirectory: matchesDir,
+                preferredPluginID: preferredPluginID,
+                savedRoleAgentID: savedRoleAgentID,
+                recentRuns: relevantRecentRuns,
+                useRecentPartnerRanking: occupancy.isKnown && !anchorAgentIDs.isEmpty
+            )
+            priorityByAgentID[instance.agentID] = evaluated.priority
+            if occupancy.isKnown, let reason = evaluated.reason {
+                reasonsByAgentID[instance.agentID] = reason
+            }
+        }
+
+        func priority(for instance: AgentWorkflowInstance, fallbackOffset: Int) -> AgentWorkflowCandidatePriority {
+            priorityByAgentID[instance.agentID] ?? AgentWorkflowCandidatePriority(
+                tier: .otherAvailable,
+                recentRunRank: .max,
+                matchesPreferredEngine: false,
+                matchesPreferredDirectory: false,
+                inPreferredRoom: false,
+                isSavedBinding: false,
+                stableOrder: fallbackOffset
+            )
+        }
+
+        // Automatic recommendations require verified occupancy.
+        // Promote all prioritized tiers (Tiers 0...6: recent partners, preferred Room,
+        // saved binding in another Room B, and same-directory in another Room C) into
+        // Recommended in strict priority order so Room grouping of remaining ordinary
+        // candidates (Tier 7) never scrambles B -> C -> D order.
         let recommended: [AgentWorkflowInstance]
-        if occupancy.isKnown, let refNorm = referenceDir?.normalized {
+        if occupancy.isKnown {
             recommended = primaryPool
                 .enumerated()
-                .filter { _, instance in
-                    AgentWorkflowRoomGroup.isVerifiedReadyAndFree(instance, occupancy: occupancy)
-                        && AgentWorkflowDirectoryPath.normalize(instance.workingDirectory, homeDirectory: homeDirectory) == refNorm
+                .filter { offset, instance in
+                    guard AgentWorkflowRoomGroup.isVerifiedReadyAndFree(instance, occupancy: occupancy) else {
+                        return false
+                    }
+                    return priority(for: instance, fallbackOffset: offset).tier != .otherAvailable
                 }
                 .sorted { lhs, rhs in
-                    let leftInPreferredRoom = groupByAgentID[lhs.element.agentID]?.id == preferredRoomID
-                    let rightInPreferredRoom = groupByAgentID[rhs.element.agentID]?.id == preferredRoomID
-                    if leftInPreferredRoom != rightInPreferredRoom {
-                        return leftInPreferredRoom
-                    }
-                    let leftSamePlugin = preferredPluginID != nil && lhs.element.pluginID == preferredPluginID
-                    let rightSamePlugin = preferredPluginID != nil && rhs.element.pluginID == preferredPluginID
-                    if leftSamePlugin != rightSamePlugin {
-                        return leftSamePlugin
-                    }
-                    return lhs.offset < rhs.offset
+                    priority(for: lhs.element, fallbackOffset: lhs.offset)
+                        < priority(for: rhs.element, fallbackOffset: rhs.offset)
                 }
                 .map(\.element)
         } else {
@@ -1098,7 +1658,7 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
             remainingByGroupID[groupID, default: []].append(instance)
         }
 
-        var roomSections: [RoomSection] = []
+        var rankedSections: [(section: RoomSection, isPreferred: Bool, bestPriority: AgentWorkflowCandidatePriority)] = []
         for group in allGroups {
             guard let items = remainingByGroupID[group.id], !items.isEmpty else { continue }
             let sortedItems = items.enumerated().sorted { lhs, rhs in
@@ -1107,16 +1667,35 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
                 if leftRank != rightRank {
                     return leftRank < rightRank
                 }
-                return lhs.offset < rhs.offset
+                return priority(for: lhs.element, fallbackOffset: lhs.offset)
+                    < priority(for: rhs.element, fallbackOffset: rhs.offset)
             }.map(\.element)
+            let bestPriority = priority(for: sortedItems[0], fallbackOffset: .max)
             let availCount = sortedItems.count { isSelectableInPrimaryList($0) }
-            roomSections.append(RoomSection(
-                id: group.id,
-                roomName: group.name,
-                displayDirectory: AgentWorkflowRoomGroup.shortenedDisplayPath(group.directory, homeDirectory: homeDirectory),
-                instances: sortedItems,
-                availableCount: availCount
+            rankedSections.append((
+                section: RoomSection(
+                    id: group.id,
+                    roomName: group.name,
+                    displayDirectory: AgentWorkflowRoomGroup.shortenedDisplayPath(group.directory, homeDirectory: homeDirectory),
+                    instances: sortedItems,
+                    availableCount: availCount
+                ),
+                isPreferred: effectivePreferredRoomID != nil && group.id == effectivePreferredRoomID,
+                bestPriority: bestPriority
             ))
+        }
+
+        rankedSections.sort { lhs, rhs in
+            if lhs.isPreferred != rhs.isPreferred {
+                return lhs.isPreferred
+            }
+            if lhs.bestPriority.semanticPriority != rhs.bestPriority.semanticPriority {
+                return lhs.bestPriority.semanticPriority < rhs.bestPriority.semanticPriority
+            }
+            if (lhs.section.availableCount > 0) != (rhs.section.availableCount > 0) {
+                return lhs.section.availableCount > 0
+            }
+            return lhs.section.roomName.localizedCaseInsensitiveCompare(rhs.section.roomName) == .orderedAscending
         }
 
         let sortedUnavailable = unavailablePool.enumerated().sorted { lhs, rhs in
@@ -1125,7 +1704,8 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
             if leftRank != rightRank {
                 return leftRank < rightRank
             }
-            return lhs.offset < rhs.offset
+            return priority(for: lhs.element, fallbackOffset: lhs.offset)
+                < priority(for: rhs.element, fallbackOffset: rhs.offset)
         }.map(\.element)
 
         return Self(
@@ -1133,8 +1713,9 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
             referenceDisplayDirectory: AgentWorkflowRoomGroup.shortenedDisplayPath(referenceDir?.raw ?? referenceDir?.normalized, homeDirectory: homeDirectory),
             availablePluginIDs: availablePluginIDs,
             recommended: recommended,
-            roomSections: roomSections,
+            roomSections: rankedSections.map(\.section),
             unavailableOrOccupied: sortedUnavailable,
+            reasonsByAgentID: reasonsByAgentID,
             totalCandidateCount: candidates.count,
             occupancyKnown: occupancy.isKnown
         )

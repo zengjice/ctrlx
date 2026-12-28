@@ -7,6 +7,16 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.62 — Browser compatibility and faster Agent Fork
+
+- Require the playback-verified H.264/AAC browser engine for Mac releases and
+  improve multi-format file selection across volumes.
+- Speed up source checks and Fork creation across supported Agents.
+- Rank recent Workflow partners higher and improve Antigravity recovery when
+  native replies omit error steps.
+- Fix floating-panel layout crashes and give Orbie standard window behavior
+  and shared attachment controls.
+
 ## 3.1.61 — Vault access preferences and smoother Mac workflows
 
 - Set Remote or Touch ID access per Vault provider, with policy and sync

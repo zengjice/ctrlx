@@ -33,23 +33,54 @@ final class OrbiePanelController {
 
     var pagination = ChatPaginationState()
 
+    struct FrontmostApp {
+        let processIdentifier: pid_t
+        let isTerminated: @MainActor () -> Bool
+        let activate: @MainActor () -> Void
+
+        @MainActor
+        static func systemFrontmost() -> Self? {
+            guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+            return Self(
+                processIdentifier: app.processIdentifier,
+                isTerminated: { app.isTerminated },
+                activate: { _ = app.activate() }
+            )
+        }
+    }
+
     private(set) var navigationID = UUID()
     private(set) var latestHistoryRequestID: UUID?
     @ObservationIgnored private weak var window: NSWindow?
     @ObservationIgnored private var hasPositionedWindow = false
-    @ObservationIgnored private var previousApp: NSRunningApplication?
+    @ObservationIgnored private var previousApp: FrontmostApp?
     @ObservationIgnored private var presentWindow: (() -> Void)?
     @ObservationIgnored private var active = false
     @ObservationIgnored private var desiredVisible = false
+    @ObservationIgnored private var preservePreviousAppOnNextDeminiaturize = false
+    @ObservationIgnored private var presentationGeneration: UInt64 = 0
     @ObservationIgnored private var registration: OrbieHotkeyRegistration?
     @ObservationIgnored private var registeredValue: String?
     @ObservationIgnored private let settings: AppSettings
     @ObservationIgnored private let enabled: () -> Bool
+    @ObservationIgnored private let isApplicationActive: () -> Bool
+    @ObservationIgnored private let isWindowOnActiveSpace: (NSWindow) -> Bool
+    @ObservationIgnored private let frontmostApp: () -> FrontmostApp?
     @ObservationIgnored @Dependency(OrbieHotkeyClient.self) private var hotkeys
+    @ObservationIgnored @Dependency(DockIconService.self) private var dockIcon
 
-    init(settings: AppSettings, enabled: @escaping () -> Bool) {
+    init(
+        settings: AppSettings,
+        enabled: @escaping () -> Bool,
+        isApplicationActive: @escaping () -> Bool = { NSApp?.isActive == true },
+        isWindowOnActiveSpace: @escaping (NSWindow) -> Bool = { $0.isOnActiveSpace },
+        frontmostApp: @escaping () -> FrontmostApp? = { FrontmostApp.systemFrontmost() }
+    ) {
         self.settings = settings
         self.enabled = enabled
+        self.isApplicationActive = isApplicationActive
+        self.isWindowOnActiveSpace = isWindowOnActiveSpace
+        self.frontmostApp = frontmostApp
     }
 
     func start(present: @escaping () -> Void) {
@@ -74,11 +105,30 @@ final class OrbiePanelController {
         return origin
     }
 
+    private var isActivelyFocused: Bool {
+        guard desiredVisible, let window else { return false }
+        let ownsKeyWindow = window.isKeyWindow || window.sheets.contains(where: \.isKeyWindow)
+        return window.isVisible
+            && !window.isMiniaturized
+            && isWindowOnActiveSpace(window)
+            && ownsKeyWindow
+            && isApplicationActive()
+    }
+
+    private var shouldDismissOnToggle: Bool {
+        guard desiredVisible else { return false }
+        guard window != nil else { return true }
+        return isActivelyFocused
+    }
+
     func show(origin: OrbieService.Origin? = nil) {
         self.origin = origin
-        if !desiredVisible {
-            let frontmost = NSWorkspace.shared.frontmostApplication
-            previousApp = frontmost?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : frontmost
+        if !isActivelyFocused {
+            if let frontmost = frontmostApp(), frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                previousApp = frontmost
+            } else {
+                previousApp = nil
+            }
         }
         desiredVisible = true
         if let window {
@@ -89,7 +139,7 @@ final class OrbiePanelController {
     }
 
     func toggle() {
-        if desiredVisible {
+        if shouldDismissOnToggle {
             dismiss(restoreFocus: true)
         } else {
             show()
@@ -154,8 +204,9 @@ final class OrbiePanelController {
 
     func attach(_ window: NSWindow) {
         self.window = window
-        window.level = .floating
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.level = .normal
+        window.collectionBehavior.remove([.canJoinAllSpaces, .fullScreenAuxiliary])
+        window.collectionBehavior.insert(.moveToActiveSpace)
         window.setAccessibilityIdentifier("orbie-panel")
         if desiredVisible {
             display(window)
@@ -166,14 +217,21 @@ final class OrbiePanelController {
 
     func dismiss(restoreFocus: Bool) {
         origin = nil
-        let ownedFocus = window?.isKeyWindow == true || NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        presentationGeneration &+= 1
+        let dismissGeneration = presentationGeneration
+        let ownedFocus = window?.isKeyWindow == true
+            || window?.sheets.contains(where: \.isKeyWindow) == true
+            || frontmostApp()?.processIdentifier == ProcessInfo.processInfo.processIdentifier
         let restoreTo = previousApp
         previousApp = nil
+        preservePreviousAppOnNextDeminiaturize = false
         desiredVisible = false
         isVisible = false
         if let window {
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 window.orderOut(nil)
+                window.alphaValue = 1
+                dockIcon.refreshActivationPolicy()
             } else {
                 NSAnimationContext.runAnimationGroup { context in
                     context.duration = 0.14
@@ -181,16 +239,43 @@ final class OrbiePanelController {
                     window.animator().alphaValue = 0
                 } completionHandler: { [weak self, weak window] in
                     Task { @MainActor in
-                        guard let self, !self.desiredVisible, let window else { return }
+                        guard
+                            let self,
+                            self.presentationGeneration == dismissGeneration,
+                            !self.desiredVisible,
+                            let window else { return }
                         window.orderOut(nil)
                         window.alphaValue = 1
+                        self.dockIcon.refreshActivationPolicy()
                     }
                 }
             }
         }
-        if restoreFocus, ownedFocus, let restoreTo, !restoreTo.isTerminated {
+        if restoreFocus, ownedFocus, let restoreTo, !restoreTo.isTerminated() {
             restoreTo.activate()
         }
+    }
+
+    func didMiniaturize() {
+        isVisible = false
+        previousApp = nil
+        preservePreviousAppOnNextDeminiaturize = false
+    }
+
+    func didDeminiaturize() {
+        desiredVisible = true
+        isVisible = true
+        if preservePreviousAppOnNextDeminiaturize {
+            preservePreviousAppOnNextDeminiaturize = false
+        } else {
+            previousApp = nil
+        }
+    }
+
+    func resignedKey() {
+        guard window?.sheets.contains(where: \.isKeyWindow) != true else { return }
+        previousApp = nil
+        preservePreviousAppOnNextDeminiaturize = false
     }
 
     func becameKey() {
@@ -205,12 +290,17 @@ final class OrbiePanelController {
     }
 
     private func display(_ window: NSWindow) {
+        presentationGeneration &+= 1
         let intersectsAnyScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(window.frame) }
         if !hasPositionedWindow || !intersectsAnyScreen {
             if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
                 window.setFrame(Self.frame(size: window.frame.size, visibleFrame: screen.visibleFrame), display: true)
                 hasPositionedWindow = true
             }
+        }
+        if window.isMiniaturized {
+            preservePreviousAppOnNextDeminiaturize = true
+            window.deminiaturize(nil)
         }
         isVisible = true
         NSApp.setActivationPolicy(.regular)
@@ -224,7 +314,14 @@ final class OrbiePanelController {
                 window.alphaValue = 0
             }
             window.makeKeyAndOrderFront(nil)
-            if !wasVisible {
+            if wasVisible {
+                // Override any in-flight fade-out animation on rapid consecutive hotkey toggles.
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0
+                    window.animator().alphaValue = 1
+                }
+                window.alphaValue = 1
+            } else {
                 NSAnimationContext.runAnimationGroup { context in
                     context.duration = 0.18
                     context.timingFunction = CAMediaTimingFunction(name: .easeOut)
