@@ -31,6 +31,13 @@ extension AppCoordinator {
             workingDirectory: workingDirectory,
             prepared: prepared
         )
+        return configuredAgentModelShortcuts(pluginID: pluginID, effectiveProviderID: effectiveProviderID)
+    }
+
+    private func configuredAgentModelShortcuts(
+        pluginID: String,
+        effectiveProviderID: String?
+    ) -> AgentModelShortcuts {
         let data = pluginSettingsData(id: pluginID)
         switch pluginID {
         case CodexPluginCore.pluginID:
@@ -61,8 +68,8 @@ extension AppCoordinator {
             return requestedProviderID
         }
         #if os(macOS)
-            if ManagedAccountPlugin(rawValue: pluginID) != nil {
-                @Dependency(AccountRegistryClient.self) var registry
+            if let managedPlugin = ManagedAccountPlugin(rawValue: pluginID) {
+                let registry = accountRegistryClient
                 let cwd = (workingDirectory?.isEmpty == false) ? workingDirectory : nil
                 let resolved = try? registry.resolveLaunchTarget(pluginID, nil, cwd)
                 if let resolved, resolved.matchedProjectBinding {
@@ -86,6 +93,7 @@ extension AppCoordinator {
                 if let resolved {
                     return resolved.providerID
                 }
+                return managedPlugin.builtInProviderID
             }
         #endif
         return nil
@@ -95,6 +103,59 @@ extension AppCoordinator {
         // Fork's omitted Provider means current CLI configuration, not the
         // configured New Agent default. Its settings row uses the empty key.
         newAgentModelShortcuts(pluginID: pluginID, providerID: providerID ?? "")
+    }
+
+    /// Resolves shortcut defaults for a resumed historical role without
+    /// consulting current `--here` project bindings or later global defaults.
+    func resumedAgentModelShortcuts(
+        descriptor: AgentResumeDescriptor,
+        prepared: RoomLaunchPreparation? = nil
+    ) -> AgentModelShortcuts {
+        let effectiveProviderID = resolvedResumedProviderIDForShortcuts(
+            descriptor: descriptor,
+            prepared: prepared
+        )
+        return configuredAgentModelShortcuts(pluginID: descriptor.pluginID, effectiveProviderID: effectiveProviderID)
+    }
+
+    private func resolvedResumedProviderIDForShortcuts(
+        descriptor: AgentResumeDescriptor,
+        prepared: RoomLaunchPreparation?
+    ) -> String {
+        if let launched = prepared?.launch?.env[AgentProviderEnvironment.markerKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !launched.isEmpty {
+            return launched
+        }
+        if let recorded = descriptor.providerID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !recorded.isEmpty {
+            return recorded
+        }
+        #if os(macOS)
+            if let managedPlugin = ManagedAccountPlugin(rawValue: descriptor.pluginID) {
+                if !descriptor.configurationRoot.isEmpty,
+                   let matched = accountRegistryClient.accounts(descriptor.pluginID).first(where: {
+                       Self.pathsMatch($0.path, descriptor.configurationRoot)
+                   }) {
+                    return matched.providerID
+                }
+                let defaultRoot = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent(managedPlugin.defaultDirectoryName).path
+                if descriptor.usesDefaultConfiguration
+                    || (!descriptor.configurationRoot.isEmpty && Self.pathsMatch(descriptor.configurationRoot, defaultRoot)) {
+                    return managedPlugin.builtInProviderID
+                }
+            }
+        #endif
+        return ""
+    }
+
+    private static func pathsMatch(_ lhs: String, _ rhs: String) -> Bool {
+        let lhsURL = URL(fileURLWithPath: lhs)
+        let rhsURL = URL(fileURLWithPath: rhs)
+        return lhsURL.standardizedFileURL.path == rhsURL.standardizedFileURL.path
+            || lhsURL.resolvingSymlinksInPath().standardizedFileURL.path
+            == rhsURL.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     /// Export only metadata through the same native catalog reader as the status bar.

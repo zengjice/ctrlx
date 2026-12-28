@@ -478,12 +478,13 @@ extension AppCoordinator {
         return result.stdoutString.split(separator: "\n").contains { UUID(uuidString: String($0)) == id.paneID }
     }
 
-    private func createRoleResume(
+    func createRoleResume(
         _ creationID: UUID,
         descriptor: AgentResumeDescriptor,
         hostID: UUID,
         title: String?
     ) async throws -> WorkspacePaneIdentity {
+        let preparation: RoomLaunchPreparation
         let launch: RoomLaunchPreparation.AgentLaunch
         #if os(macOS)
             let vaultLaunch: TmuxService.PreparedVaultLaunch
@@ -491,7 +492,7 @@ extension AppCoordinator {
         do {
             guard let provider = pluginRegistry?.core(descriptor.pluginID) as? any AgentSessionResuming else { throw AgentWorkflowError("The Agent plugin is unavailable.") }
             let command = try await provider.commandForResume(descriptor)
-            let preparation = RoomLaunchPreparation(workingDirectory: descriptor.projectPath, fork: command)
+            preparation = RoomLaunchPreparation(workingDirectory: descriptor.projectPath, fork: command)
             #if os(macOS)
                 let preparedVault = try await tmuxService.prepareVaultLaunch(preparation)
                 guard let prepared = preparedVault.agentLaunch else {
@@ -558,7 +559,11 @@ extension AppCoordinator {
         if !panes.isEmpty || tmuxService.hasAuthoritativePaneSnapshot {
             windowManager.updatePaneStates(from: panes)
         }
-        agentModelPreferences.initialize(.init(pane: identity, defaults: newAgentModelShortcuts(pluginID: descriptor.pluginID, providerID: descriptor.providerID)), hostID: "local")
+        let shortcutDefaults = resumedAgentModelShortcuts(
+            descriptor: descriptor,
+            prepared: preparation
+        )
+        agentModelPreferences.initialize(.init(pane: identity, defaults: shortcutDefaults), hostID: "local")
         return identity
     }
 }

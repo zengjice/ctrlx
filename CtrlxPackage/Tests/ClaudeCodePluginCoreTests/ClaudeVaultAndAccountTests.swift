@@ -1021,6 +1021,42 @@ import Testing
             #expect(!ManagedSubscriptionProviderID.isReservedCustomProviderID("account", pluginID: "claude-code"))
             #expect(ManagedSubscriptionProviderID.isReservedCustomProviderID("anthropic", pluginID: "claude-code"))
         }
+
+        @Test("3A: Official Anthropic model shortcuts fall back to legacy empty key without leaking to custom providers")
+        func claudeOfficialModelShortcutsFallbackToLegacyEmptyKey() {
+            let legacyEmpty = AgentModelShortcuts(models: ["claude-legacy"], efforts: ["low"])
+            let explicitOfficial = AgentModelShortcuts(models: ["claude-official"])
+            let custom = ClaudeProviderProfile(
+                id: "deepseek",
+                name: "DeepSeek",
+                baseURL: "https://api.deepseek.example/anthropic",
+                model: "deepseek-chat",
+                authKind: .authToken,
+                environmentKey: "ANTHROPIC_AUTH_TOKEN"
+            )
+            let withLegacy = ClaudeCodeSettings(providers: [custom], modelShortcutDefaults: ["": legacyEmpty])
+            #expect(withLegacy.modelShortcuts(forProviderID: "anthropic") == legacyEmpty)
+            #expect(withLegacy.modelShortcuts(forProviderID: "anthropic:k1") == legacyEmpty)
+            #expect(withLegacy.modelShortcuts(forProviderID: nil) == legacyEmpty)
+            #expect(withLegacy.modelShortcuts(forProviderID: "") == legacyEmpty)
+            #expect(withLegacy.modelShortcuts(forProviderID: "deepseek") == .init())
+
+            let withExplicit = ClaudeCodeSettings(providers: [custom], modelShortcutDefaults: ["": legacyEmpty, "anthropic": explicitOfficial])
+            #expect(withExplicit.modelShortcuts(forProviderID: "anthropic") == explicitOfficial)
+            #expect(withExplicit.modelShortcuts(forProviderID: "anthropic:k1") == explicitOfficial)
+            #expect(withExplicit.modelShortcuts(forProviderID: nil) == explicitOfficial)
+            #expect(withExplicit.modelShortcuts(forProviderID: "") == legacyEmpty)
+
+            let freshOfficialOnly = ClaudeCodeSettings(providers: [custom], modelShortcutDefaults: ["anthropic": explicitOfficial])
+            #expect(freshOfficialOnly.modelShortcuts(forProviderID: nil) == explicitOfficial)
+            #expect(freshOfficialOnly.modelShortcuts(forProviderID: "") == .init())
+
+            let withExplicitClear = ClaudeCodeSettings(providers: [custom], modelShortcutDefaults: ["": legacyEmpty, "anthropic": .init()])
+            #expect(withExplicitClear.modelShortcuts(forProviderID: "anthropic") == .init())
+            #expect(withExplicitClear.modelShortcuts(forProviderID: "anthropic:k1") == .init())
+            #expect(withExplicitClear.modelShortcuts(forProviderID: nil) == .init())
+            #expect(withExplicitClear.modelShortcuts(forProviderID: "") == legacyEmpty)
+        }
     }
 
     private actor DummyClaudeHost: PluginHost {

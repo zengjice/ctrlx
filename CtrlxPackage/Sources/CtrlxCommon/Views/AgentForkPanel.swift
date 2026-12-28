@@ -289,6 +289,8 @@ public struct AgentForkPanel: View {
     @State private var destination = AgentForkDestination.currentDirectory
     @State private var draftDirectory = ""
     @State private var targetProviderID: String?
+    @State private var lastSeededTargetProvider: String??
+    @State private var hasEditedTargetProvider = false
     @State private var modelPolicy: AgentForkModelPolicy = .inheritSource
     @State private var selectedCustomModelID = ""
     @State private var manualModelID = ""
@@ -471,7 +473,7 @@ public struct AgentForkPanel: View {
             draftDirectory = ""
             showsDirectoryBrowser = false
             isCreatingDirectory = false
-            targetProviderID = nil
+            seedTargetProvider(nil, markEdited: false)
             modelPolicy = .inheritSource
             resetCustomModelState()
             useContextFork = false
@@ -619,6 +621,12 @@ public struct AgentForkPanel: View {
             request = nil
         }
         .onChange(of: targetProviderID) { _, next in
+            if let seeded = lastSeededTargetProvider, seeded == next {
+                lastSeededTargetProvider = nil
+            } else {
+                hasEditedTargetProvider = true
+                lastSeededTargetProvider = nil
+            }
             request = nil
             if !isLoading, supportsModelCustomization {
                 applyDefaultModelPolicy(for: next)
@@ -680,15 +688,21 @@ public struct AgentForkPanel: View {
             staleReturnTargetMessage = nil
             handoffPreviewError = nil
             if let source, let preparation, preparation.source == source {
-                targetProviderID = Self.resolvedTargetProviderOnContextForkToggle(
+                // Only apply same-Agent Context Fork <-> Native Fork provider transitions;
+                // cross-Agent `targetPluginID` changes already initialize the new target's
+                // default provider and reset `useContextFork = false` as a side effect.
+                guard targetPluginID == source.pluginID, source.supportsFork else { return }
+                let resolution = Self.resolvedTargetProviderOnContextForkToggle(
                     currentTargetProviderID: targetProviderID,
                     useContextFork: next,
                     targetPluginID: targetPluginID,
                     source: source,
-                    preparation: preparation
+                    preparation: preparation,
+                    hasEditedTargetProvider: hasEditedTargetProvider
                 )
+                seedTargetProvider(resolution.providerID, markEdited: resolution.preservesUserEdit)
                 if !next {
-                    applyDefaultModelPolicy(for: targetProviderID, preparation: preparation)
+                    applyDefaultModelPolicy(for: resolution.providerID, preparation: preparation)
                 }
             }
         }
@@ -768,36 +782,98 @@ public struct AgentForkPanel: View {
         )
     }
 
+    public static func fallbackProviderDisplayName(for providerID: String, pluginID: String?) -> String {
+        if pluginID == "antigravity", providerID == "adc" {
+            return "Application Default Credentials (ADC)"
+        }
+        return providerID
+    }
+
+    public static func cliConfigurationOptionLabel(
+        providers: [AgentProviderOption],
+        sourceSettings: AgentForkPreparation.SourceSettings?,
+        selectedProviderID: String?,
+        isCrossAgentHandoff: Bool,
+        handoffDefaultProviderID: String? = nil
+    ) -> String? {
+        let hasOfficialBuiltIn = providers.contains { $0.kind == .officialSubscription }
+        guard hasOfficialBuiltIn else {
+            return sourceSettings != nil && sourceSettings?.providerID == nil && !isCrossAgentHandoff
+                ? "Source CLI configuration"
+                : "Current CLI configuration"
+        }
+        if isCrossAgentHandoff {
+            let hasValidDefault = handoffDefaultProviderID.map { id in
+                providers.contains { $0.id == id }
+            } ?? false
+            return (selectedProviderID == nil || !hasValidDefault) ? "Auto" : nil
+        }
+        if let sourceSettings {
+            return (sourceSettings.providerID == nil || selectedProviderID == nil) ? "Source CLI configuration" : nil
+        }
+        return "Current CLI configuration"
+    }
+
+    static func resolvedInitialHandoffProviderID(for option: AgentHandoffTargetOption?) -> String? {
+        guard let option else { return nil }
+        if let defaultID = option.defaultProviderID,
+           option.providers.contains(where: { $0.id == defaultID }) {
+            return defaultID
+        }
+        return nil
+    }
+
+    struct ContextForkProviderResolution: Equatable {
+        let providerID: String?
+        let preservesUserEdit: Bool
+    }
+
     static func resolvedTargetProviderOnContextForkToggle(
         currentTargetProviderID: String?,
         useContextFork: Bool,
         targetPluginID: String,
         source: AgentForkSource,
-        preparation: AgentForkPreparation
-    ) -> String? {
-        if useContextFork {
+        preparation: AgentForkPreparation,
+        hasEditedTargetProvider: Bool = true
+    ) -> ContextForkProviderResolution {
+        if useContextFork || targetPluginID != source.pluginID || !source.supportsFork {
             let option = preparation.handoffTargets?.first { $0.pluginID == targetPluginID }
-            if let current = currentTargetProviderID,
+            if hasEditedTargetProvider,
+               let current = currentTargetProviderID,
                option?.providers.contains(where: { $0.id == current }) == true {
-                return current
+                return .init(providerID: current, preservesUserEdit: true)
             }
-            return option?.defaultProviderID
+            return .init(providerID: resolvedInitialHandoffProviderID(for: option), preservesUserEdit: false)
         }
-        if let current = currentTargetProviderID,
+        if hasEditedTargetProvider,
+           let current = currentTargetProviderID,
            preparation.providers?.contains(where: { $0.id == current }) == true {
-            return current
+            return .init(providerID: current, preservesUserEdit: true)
         }
-        return preparation.sourceSettings?.providerID
+        return .init(providerID: preparation.sourceSettings?.providerID, preservesUserEdit: false)
+    }
+
+    private func seedTargetProvider(_ value: String?, markEdited: Bool? = nil) {
+        if let markEdited {
+            hasEditedTargetProvider = markEdited
+        }
+        if targetProviderID != value {
+            lastSeededTargetProvider = .some(value)
+            targetProviderID = value
+        } else {
+            lastSeededTargetProvider = nil
+        }
     }
 
     private func applyDefaultProvider(for pluginID: String, source: AgentForkSource, preparation: AgentForkPreparation) {
         let isHandoff = configuration.hostSupportsHandoff && (useContextFork || pluginID != source.pluginID || !source.supportsFork)
         if isHandoff {
             let option = preparation.handoffTargets?.first { $0.pluginID == pluginID }
-            targetProviderID = option?.defaultProviderID
+            seedTargetProvider(Self.resolvedInitialHandoffProviderID(for: option), markEdited: false)
         } else {
-            targetProviderID = preparation.sourceSettings?.providerID
-            applyDefaultModelPolicy(for: targetProviderID, preparation: preparation)
+            let sourceProviderID = preparation.sourceSettings?.providerID
+            seedTargetProvider(sourceProviderID, markEdited: false)
+            applyDefaultModelPolicy(for: sourceProviderID, preparation: preparation)
         }
     }
 
@@ -1321,11 +1397,26 @@ public struct AgentForkPanel: View {
             if isCrossAgentHandoff {
                 let providers = selectedTargetOption?.providers ?? []
                 if !providers.isEmpty {
+                    let cliOptionLabel = Self.cliConfigurationOptionLabel(
+                        providers: providers,
+                        sourceSettings: nil,
+                        selectedProviderID: targetProviderID,
+                        isCrossAgentHandoff: true,
+                        handoffDefaultProviderID: selectedTargetOption?.defaultProviderID
+                    )
                     Picker("Target Provider", selection: $targetProviderID) {
+                        if let cliOptionLabel, cliOptionLabel == "Auto" {
+                            Text(cliOptionLabel).tag(String?.none)
+                        }
                         ForEach(providers) { provider in
                             Text(AgentLaunchProviderPicker.menuLabel(for: provider)).tag(Optional(provider.id))
                         }
-                        Text("Current CLI configuration").tag(String?.none)
+                        if let targetProviderID, !providers.contains(where: { $0.id == targetProviderID }) {
+                            Text(Self.fallbackProviderDisplayName(for: targetProviderID, pluginID: targetPluginID)).tag(Optional(targetProviderID))
+                        }
+                        if let cliOptionLabel, cliOptionLabel != "Auto" {
+                            Text(cliOptionLabel).tag(String?.none)
+                        }
                     }
                     .pickerStyle(.menu)
                     .disabled(isLaunching)
@@ -1335,14 +1426,22 @@ public struct AgentForkPanel: View {
                 let settings = preparation.sourceSettings
                 let providers = preparation.providers ?? []
                 if !providers.isEmpty {
+                    let cliOptionLabel = Self.cliConfigurationOptionLabel(
+                        providers: providers,
+                        sourceSettings: settings,
+                        selectedProviderID: targetProviderID,
+                        isCrossAgentHandoff: false
+                    )
                     Picker("Target Provider", selection: $targetProviderID) {
                         ForEach(providers) { provider in
                             Text(AgentLaunchProviderPicker.menuLabel(for: provider)).tag(Optional(provider.id))
                         }
                         if let providerID = settings?.providerID, !providers.contains(where: { $0.id == providerID }) {
-                            Text(providerID).tag(Optional(providerID))
+                            Text(Self.fallbackProviderDisplayName(for: providerID, pluginID: source?.pluginID)).tag(Optional(providerID))
                         }
-                        Text(settings != nil && settings?.providerID == nil ? "Source CLI configuration" : "Current CLI configuration").tag(String?.none)
+                        if let cliOptionLabel {
+                            Text(cliOptionLabel).tag(String?.none)
+                        }
                     }
                     .pickerStyle(.menu)
                     .disabled(isLaunching)

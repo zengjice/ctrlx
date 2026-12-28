@@ -211,14 +211,12 @@
 
         func managedAccounts(for pluginID: String) -> [ManagedAccountProfile] {
             _ = pluginSettingsRevision
-            @Dependency(AccountRegistryClient.self) var registry
-            return registry.accounts(pluginID)
+            return accountRegistryClient.accounts(pluginID)
         }
 
         func managedAccountDefaultID(for pluginID: String) -> String {
             _ = pluginSettingsRevision
-            @Dependency(AccountRegistryClient.self) var registry
-            return registry.defaultAccountID(pluginID) ?? AccountRegistry.defaultSlotID
+            return accountRegistryClient.defaultAccountID(pluginID) ?? AccountRegistry.defaultSlotID
         }
 
         func vaultCapabilityStatus() async -> VaultCapabilityStatus {
@@ -228,8 +226,7 @@
 
         func vaultProviderMetadata(pluginID: String, providerID: String) -> VaultProviderMetadata? {
             _ = pluginSettingsRevision
-            @Dependency(VaultMetadataClient.self) var store
-            return store.metadata(pluginID, providerID)
+            return vaultMetadataClient.metadata(pluginID, providerID)
         }
 
         func isVaultPolicyOutOfSync(pluginID: String, providerID: String) -> Bool {
@@ -328,7 +325,7 @@
         /// surfaced as `Vault · Out of Sync` rather than falsely promising Touch ID.
         func refreshVaultPolicySyncStatus(republish: Bool = true) async {
             @Dependency(VaultHelperClient.self) var vaultHelper
-            @Dependency(VaultMetadataClient.self) var vaultMeta
+            let vaultMeta = vaultMetadataClient
             let configured = configuredVaultProviders()
             let inspected: [VaultPolicySyncEntry]
             do {
@@ -464,8 +461,8 @@
         /// with managed subscription accounts, cached remaining quota subtitles,
         /// and Vault/Local/Legacy storage indicators.
         func enrichedProviderPresentation(id: String) -> (options: [AgentProviderOption], defaultProviderID: String?) {
-            @Dependency(AccountRegistryClient.self) var registry
-            @Dependency(VaultMetadataClient.self) var vaultMeta
+            let registry = accountRegistryClient
+            let vaultMeta = vaultMetadataClient
             let now = Date()
             let cachedAccounts = localDashboardAccounts(for: id)
 
@@ -583,7 +580,6 @@
                         isLimitReached: quota.limitReached
                     )
                 }
-                let adc = AntigravitySettings.adcProvider
                 let custom = settings.providers.map { profile -> AgentProviderOption in
                     let badge = customProviderStorageBadge(
                         pluginID: id,
@@ -599,7 +595,11 @@
                         storageBadge: badge
                     )
                 }
-                var allOptions: [AgentProviderOption] = [builtIn] + managed + [adc] + custom
+                var allOptions: [AgentProviderOption] = [builtIn] + managed
+                if settings.exposesADCProvider {
+                    allOptions.append(AntigravitySettings.adcProvider)
+                }
+                allOptions += custom
                 if !settings.providers.contains(where: { $0.id == AntigravitySettings.legacyGeminiProviderID }) {
                     let vaultGeminiMeta = vaultMeta.metadata(id, AntigravitySettings.legacyGeminiProviderID)
                     let hasVaultGemini = vaultGeminiMeta != nil
@@ -783,7 +783,7 @@
             } else if ManagedSubscriptionProviderID.parse(identifier, pluginID: pluginID) != nil {
                 providerID = identifier
             } else {
-                @Dependency(AccountRegistryClient.self) var registry
+                let registry = accountRegistryClient
                 guard let matched = registry.account(pluginID, identifier) else {
                     throw VaultError.notFound("Managed \(pluginID) account '\(identifier)' was not found.")
                 }
@@ -804,7 +804,7 @@
                 await bumpPluginSettingsAndRepublish()
                 return
             }
-            @Dependency(AccountRegistryClient.self) var registry
+            let registry = accountRegistryClient
             let previousAccountID = registry.defaultAccountID(pluginID)
             let restoreRegistry: () -> Void = {
                 if let previousAccountID, !previousAccountID.isEmpty {
@@ -967,7 +967,7 @@
 
         func removeLegacyAntigravityGeminiKey() async throws {
             @Dependency(SecretsService.self) var secrets
-            @Dependency(VaultMetadataClient.self) var vaultMeta
+            let vaultMeta = vaultMetadataClient
             let pluginID = AntigravityPluginCore.pluginID
             let legacyID = AntigravitySettings.legacyGeminiProviderID
 
@@ -1194,8 +1194,8 @@
                 cached = (nil, nil)
             }
 
-            @Dependency(AccountRegistryClient.self) var registry
-            @Dependency(VaultMetadataClient.self) var vaultMeta
+            let registry = accountRegistryClient
+            let vaultMeta = vaultMetadataClient
 
             // 1. Resolve from explicit providerID marker first.
             if let providerID = cached.providerID {

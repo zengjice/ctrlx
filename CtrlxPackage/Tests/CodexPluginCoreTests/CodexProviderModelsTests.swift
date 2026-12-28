@@ -25,6 +25,29 @@ struct CodexProviderModelsTests {
         settings.modelShortcutDefaults["second"] = .init()
         let restored = try JSONDecoder().decode(CodexSettings.self, from: JSONEncoder().encode(settings))
         #expect(restored.modelShortcuts(forProviderID: "second") == .init())
+
+        // 3A / R03: Official OpenAI (`openai` / `openai:c1`) and unconfigured default (`nil`)
+        // prefer explicit `openai` (including empty clear) over legacy `""`, while explicit `""`
+        // remains isolated for unmanaged Fork and custom API providers do not inherit `""`.
+        let legacyEmpty = AgentModelShortcuts(models: ["legacy-codex-model"], efforts: ["low"])
+        let explicitOfficial = AgentModelShortcuts(models: ["official-codex-model"])
+        let withLegacyEmpty = CodexSettings(providers: [first], modelShortcutDefaults: ["": legacyEmpty])
+        #expect(withLegacyEmpty.modelShortcuts(forProviderID: "openai") == legacyEmpty)
+        #expect(withLegacyEmpty.modelShortcuts(forProviderID: "openai:c1") == legacyEmpty)
+        #expect(withLegacyEmpty.modelShortcuts(forProviderID: nil) == legacyEmpty)
+        #expect(withLegacyEmpty.modelShortcuts(forProviderID: "") == legacyEmpty)
+        #expect(withLegacyEmpty.modelShortcuts(forProviderID: "first") == .init(efforts: [CodexReasoningEffort.none.rawValue]))
+        let explicitOverLegacy = CodexSettings(providers: [first], modelShortcutDefaults: ["": legacyEmpty, "openai": explicitOfficial])
+        #expect(explicitOverLegacy.modelShortcuts(forProviderID: nil) == explicitOfficial)
+        #expect(explicitOverLegacy.modelShortcuts(forProviderID: "") == legacyEmpty)
+        let freshOfficialOnly = CodexSettings(providers: [first], modelShortcutDefaults: ["openai": explicitOfficial])
+        #expect(freshOfficialOnly.modelShortcuts(forProviderID: nil) == explicitOfficial)
+        #expect(freshOfficialOnly.modelShortcuts(forProviderID: "") == .init())
+        let explicitEmptyOverride = CodexSettings(providers: [first], modelShortcutDefaults: ["": legacyEmpty, "openai": .init()])
+        #expect(explicitEmptyOverride.modelShortcuts(forProviderID: "openai") == .init())
+        #expect(explicitEmptyOverride.modelShortcuts(forProviderID: "openai:c1") == .init())
+        #expect(explicitEmptyOverride.modelShortcuts(forProviderID: nil) == .init())
+        #expect(explicitEmptyOverride.modelShortcuts(forProviderID: "") == legacyEmpty)
     }
 
     @Test("Custom Provider defaults keep a current None visible even when following the CLI")

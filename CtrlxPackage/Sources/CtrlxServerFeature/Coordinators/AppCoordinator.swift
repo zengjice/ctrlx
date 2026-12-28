@@ -765,6 +765,12 @@
         @Dependency(DeviceNameClient.self) private var deviceNameClient
 
         @ObservationIgnored
+        @Dependency(AccountRegistryClient.self) var accountRegistryClient
+
+        @ObservationIgnored
+        @Dependency(VaultMetadataClient.self) var vaultMetadataClient
+
+        @ObservationIgnored
         private var auxiliaryWorkflowNavigations: [ObjectIdentifier: WeakAuxiliaryWorkflowNavigation] = [:]
 
         private final class WeakAuxiliaryWorkflowNavigation {

@@ -702,6 +702,117 @@ struct OrbiePanelTests {
         }
     }
 
+    @Test("AC-5: Orbiter Fork preserves managed source account provider and hides redundant Current CLI configuration while keeping Source CLI configuration for unmanaged sources")
+    func orbiterForkProviderPreservesManagedAccountAndHidesRedundantCLIConfig() async throws {
+        _ = NSApplication.shared
+        NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+
+        @MainActor
+        final class MenuCapture: NSObject {
+            var titles: [String] = []
+            @objc func opened(_ notification: Notification) {
+                guard let menu = notification.object as? NSMenu else { return }
+                titles = menu.items.map(\.title)
+                Task { @MainActor in
+                    menu.cancelTrackingWithoutAnimation()
+                }
+            }
+        }
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+        } operation: {
+            let f = try await AgentInteractionTestSupport()
+            let pane = try f.create(UUID(), pluginID: "codex", title: "Existing conversation", directory: f.root.path)
+            let service = await f.orbiters()
+            let existing = try #require(service.instances.first { $0.workspacePane == pane })
+            _ = try await service.associate(existing)
+
+            let registry = PluginRegistry()
+            await registry.enable("codex", host: MockPluginHost(), env: .init(
+                pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                settings: Data(#"{"export_telemetry":false}"#.utf8), marketplaceSource: f.root
+            ))
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: f.root)
+            coordinator.pluginRegistry = registry
+            defer { Task { await registry.disable("codex") } }
+
+            // Case 1: Unmanaged source pane (no CTRLX_AGENT_PROVIDER_ID -> nil) keeps "Source CLI configuration".
+            let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 740, height: 620), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let hosting = NSHostingView(rootView: MacOrbitersView(
+                service: service, initialSource: .fork, requestedForkSource: existing
+            ).environment(coordinator).environment(\.scenePhase, .active))
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+            try await Task.sleep(for: .milliseconds(150))
+            hosting.layoutSubtreeIfNeeded()
+
+            let capture = MenuCapture()
+            NotificationCenter.default.addObserver(capture, selector: #selector(MenuCapture.opened(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
+            defer { NotificationCenter.default.removeObserver(capture) }
+            let picker = try #require(find("orbiter-provider", in: hosting))
+            let pressSel = NSSelectorFromString("accessibilityPerformPress")
+            let pressImp = try #require(picker.method(for: pressSel))
+            _ = unsafeBitCast(pressImp, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(picker, pressSel)
+            for _ in 0..<25 where capture.titles.isEmpty {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(capture.titles.contains("Source CLI configuration"))
+            #expect(!capture.titles.contains("Current CLI configuration"))
+
+            // Case 2: Orbie created with explicit official provider ("openai") hides both CLI configuration options in Fork mode.
+            let orbieRoot = f.root.appendingPathComponent("orbie-fork-provider", isDirectory: true)
+            let orbieStore = OrbieStore(paths: CtrlxPaths(stateRootOverride: orbieRoot), hostID: f.hostID)
+            let orbieService = OrbieService(
+                store: orbieStore,
+                interaction: f.interaction,
+                recovery: nil,
+                launch: { _ in fatalError("unused") },
+                locateCreation: { _ in fatalError("unused") }
+            )
+            var createdOrbieRecord = OrbieRecord(hostID: f.hostID)
+            createdOrbieRecord.enabled = true
+            createdOrbieRecord.creation = .init(
+                id: UUID(),
+                pluginID: "codex",
+                providerID: "openai",
+                directory: f.root.path
+            )
+            try await orbieStore.save(createdOrbieRecord)
+            await orbieService.refresh(inspect: false)
+            coordinator.orbie = orbieService
+
+            let window2 = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 740, height: 620), styleMask: [.titled], backing: .buffered, defer: false)
+            window2.isReleasedWhenClosed = false
+            let hosting2 = NSHostingView(rootView: MacOrbitersView(
+                service: service, initialSource: .fork, requestedForkSource: nil
+            ).environment(coordinator).environment(\.scenePhase, .active))
+            window2.contentView = hosting2
+            window2.orderBack(nil)
+            defer { window2.close() }
+            try await Task.sleep(for: .milliseconds(150))
+            hosting2.layoutSubtreeIfNeeded()
+
+            let capture2 = MenuCapture()
+            NotificationCenter.default.addObserver(capture2, selector: #selector(MenuCapture.opened(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
+            defer { NotificationCenter.default.removeObserver(capture2) }
+            let picker2 = try #require(find("orbiter-provider", in: hosting2))
+            let pressImp2 = try #require(picker2.method(for: pressSel))
+            _ = unsafeBitCast(pressImp2, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(picker2, pressSel)
+            for _ in 0..<25 where capture2.titles.isEmpty {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(capture2.titles.contains("OpenAI (official login)"))
+            #expect(!capture2.titles.contains("Current CLI configuration"))
+            #expect(!capture2.titles.contains("Source CLI configuration"))
+        }
+    }
+
     private func find(_ identifier: String, in node: NSObject) -> NSObject? {
         for name in ["accessibilityIdentifier", "accessibilityLabel", "accessibilityValue"] {
             let selector = NSSelectorFromString(name)
