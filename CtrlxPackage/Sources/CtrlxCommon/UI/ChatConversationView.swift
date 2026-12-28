@@ -32,6 +32,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     let hasEmptyState: Bool
     let onLatestPageLoaded: ((UUID) -> Void)?
     let onOpenWorkflow: (@MainActor (UUID, UUID) -> Void)?
+    let onAttachmentInterrupted: ((String) -> Void)?
     let topBanner: (ChatPageSnapshot?) -> TopBanner
     let statusCard: (ChatPageSnapshot?) -> StatusCard
     let emptyState: (ChatPageSnapshot) -> EmptyState
@@ -61,6 +62,8 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     @State private var loadedTargetKey: String?
     @State private var textReader = AgentChatTextReader()
     @State private var issue: String?
+    @State private var attachmentIssue: String?
+    @State private var attachmentIssueTargetKey: String?
     @State private var rejectedSend: (instance: AgentWorkflowInstance, text: String)?
     @State private var cancelledSend = false
     @State private var outgoing: OutgoingMessage?
@@ -103,6 +106,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         hasEmptyState: Bool = false,
         onLatestPageLoaded: ((UUID) -> Void)? = nil,
         onOpenWorkflow: (@MainActor (UUID, UUID) -> Void)? = nil,
+        onAttachmentInterrupted: ((String) -> Void)? = nil,
         clipboard: Dependency<ClipboardClient> = Dependency(ClipboardClient.self),
         @ViewBuilder topBanner: @escaping (ChatPageSnapshot?) -> TopBanner = { _ in EmptyView() },
         @ViewBuilder statusCard: @escaping (ChatPageSnapshot?) -> StatusCard = { _ in EmptyView() },
@@ -124,6 +128,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         self.hasEmptyState = hasEmptyState
         self.onLatestPageLoaded = onLatestPageLoaded
         self.onOpenWorkflow = onOpenWorkflow
+        self.onAttachmentInterrupted = onAttachmentInterrupted
         self._clipboard = clipboard
         self._scrollStore = State(initialValue: ChatScrollStateStore(preferences: drafts.preferences))
         self.topBanner = topBanner
@@ -275,6 +280,20 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         return nil
     }
 
+    private var currentBotIdentity: AgentChatPendingBotIdentity? {
+        guard
+            adapter.isRoleSession,
+            let state = snapshot,
+            let orbie = state.orbieSnapshot,
+            orbie.botVersion == 1,
+            let revision = orbie.botRevision else { return nil }
+        return AgentChatPendingBotIdentity(
+            hostID: state.hostID,
+            conversationID: state.conversationID,
+            botRevision: revision
+        )
+    }
+
     private func canPrepareBot(_ state: ChatPageSnapshot?) -> Bool {
         guard
             adapter.isRoleSession, adapter.prepareBot != nil,
@@ -420,6 +439,14 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
             if let issue, snapshot != nil || preview != nil {
                 Text(issue).font(.caption).foregroundStyle(.red).textSelection(.enabled).padding(8)
             }
+            if let attachmentIssue {
+                Text(attachmentIssue)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .padding(8)
+                    .accessibilityIdentifier("agent-chat-attachment-issue")
+            }
             if !isConnected, snapshot != nil || preview != nil {
                 Text("Host offline · Your draft is kept on this device").font(.caption).padding(8)
             }
@@ -455,6 +482,10 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 }
                 loadedTargetKey = adapter.targetIdentityKey
                 issue = nil
+                if attachmentIssueTargetKey != adapter.targetIdentityKey {
+                    attachmentIssue = nil
+                    attachmentIssueTargetKey = nil
+                }
                 cancelledSend = false
                 rejectedSend = nil
                 pendingStop = nil
@@ -506,6 +537,18 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         }
         .onChange(of: automaticTextRead, initial: true) { _, read in synchronizeTextReads(read) }
         .onChange(of: editorIdentity) { composerComposing = false }
+        .onChange(of: isVisible) { _, visible in
+            if !visible {
+                attachmentIssue = nil
+                attachmentIssueTargetKey = nil
+            }
+        }
+        .onChange(of: uploading) { _, active in
+            if active {
+                attachmentIssue = nil
+                attachmentIssueTargetKey = nil
+            }
+        }
         .onDisappear {
             composerComposing = false
             textReader.reset()
@@ -769,11 +812,32 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 ScrollView(.horizontal) {
                     HStack {
                         ForEach(draft.attachments) { attachment in
-                            HStack(spacing: 4) {
-                                Label(attachment.name, symbol: .paperclip)
-                                    .lineLimit(1)
-                                    .padding(.leading, 10)
-                                    .padding(.vertical, 6)
+                            let previewData: Data? = if
+                                ChatStagedAttachmentParser.isImageFilename(attachment.name)
+                                    || ChatStagedAttachmentParser.isImageFilename(attachment.path) {
+                                stagedAttachmentCache.data(for: .init(
+                                    hostScope: adapter.draftScopeHost,
+                                    conversationScope: scope,
+                                    path: attachment.path
+                                ))
+                            } else {
+                                nil
+                            }
+                            HStack(spacing: 6) {
+                                if let previewData {
+                                    HStack(spacing: 6) {
+                                        ChatDraftAttachmentThumbnail(data: previewData)
+                                        Text(attachment.name)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.leading, 6)
+                                    .padding(.vertical, 4)
+                                } else {
+                                    Label(attachment.name, symbol: .paperclip)
+                                        .lineLimit(1)
+                                        .padding(.leading, 10)
+                                        .padding(.vertical, 6)
+                                }
                                 Button {
                                     drafts.setAttachments(draft.attachments.filter { $0.id != attachment.id }, host: adapter.draftScopeHost, conversation: scope)
                                 } label: {
@@ -792,6 +856,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                             .font(.caption)
                             .padding(.trailing, 2)
                             .background(.quaternary, in: .rect(cornerRadius: CtrlxCornerRadius.xs))
+                            .accessibilityElement(children: .contain)
                             .accessibilityIdentifier("agent-chat-attachment")
                         }
                     }
@@ -833,36 +898,91 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 showsCommands: adapter.showsCommands,
                 showsNavigation: adapter.showsNavigation,
                 instance: snapshot?.instance,
+                pendingBot: currentBotIdentity,
                 draftID: scope,
                 isVisible: isVisible,
                 enabled: canOperate && (snapshot?.instance != nil || canPrepareBot(snapshot)) && draft.attempt == nil,
                 openTerminal: adapter.openTerminal,
-                report: { issue = $0 },
-                stageFiles: adapter.supportsAttachments() ? adapter.stageAttachments.map { stage in
-                    let expectedCreationID = snapshot?.creationID
-                    let expectedInstance = snapshot?.instance
-                    return { files, targetInstance in
+                report: { reportAttachmentIssue($0) },
+                onAttachmentInterrupted: onAttachmentInterrupted,
+                prepareInstanceForAttachments: canPrepareBot(snapshot) ? adapter.prepareBot.map { prepare in
+                    let expectedTargetKey = adapter.targetIdentityKey
+                    let expectedScope = scope
+                    return { expectedBot in
                         guard
-                            let expectedInstance,
-                            expectedInstance.matchesProcess(targetInstance),
-                            expectedInstance.conversationID == targetInstance.conversationID,
-                            expectedInstance.workingDirectory == targetInstance.workingDirectory else {
+                            isVisible,
+                            loadedTargetKey == expectedTargetKey,
+                            self.scope == expectedScope,
+                            canPrepareBot(snapshot),
+                            currentBotIdentity == expectedBot,
+                            let current = snapshot else {
                             throw AgentWorkflowError("The Agent conversation changed. Refresh before attaching files.")
                         }
-                        return try await stage(files, targetInstance, expectedCreationID)
+                        refreshToken = nil
+                        let ready = try await prepare(current)
+                        try Task.checkCancellation()
+                        guard
+                            isVisible,
+                            loadedTargetKey == expectedTargetKey,
+                            self.scope == expectedScope,
+                            ready.hostID == expectedBot.hostID,
+                            ready.conversationID == expectedBot.conversationID,
+                            ready.orbieSnapshot?.botRevision == expectedBot.botRevision,
+                            let preparedInstance = ready.instance else {
+                            throw AgentWorkflowError("The Agent conversation changed. Refresh before attaching files.")
+                        }
+                        refreshToken = nil
+                        try adopt(ready, requestedPagination: pagination)
+                        return preparedInstance
+                    }
+                } : nil,
+                stageFiles: adapter.supportsAttachments() ? adapter.stageAttachments.map { stage in
+                    let expectedTargetKey = adapter.targetIdentityKey
+                    let expectedScope = scope
+                    return { files, targetInstance in
+                        guard
+                            isVisible,
+                            loadedTargetKey == expectedTargetKey,
+                            self.scope == expectedScope,
+                            let currentSnapshot = snapshot,
+                            let currentInstance = currentSnapshot.instance,
+                            currentInstance.matchesBinding(targetInstance),
+                            currentInstance.workingDirectory == targetInstance.workingDirectory else {
+                            throw AgentWorkflowError("The Agent conversation changed. Refresh before attaching files.")
+                        }
+                        let paths = try await stage(files, targetInstance, currentSnapshot.creationID)
+                        try Task.checkCancellation()
+                        guard
+                            isVisible,
+                            loadedTargetKey == expectedTargetKey,
+                            self.scope == expectedScope,
+                            let latestInstance = snapshot?.instance,
+                            latestInstance.matchesBinding(targetInstance),
+                            latestInstance.workingDirectory == targetInstance.workingDirectory else {
+                            throw AgentWorkflowError("The Agent conversation changed. Refresh before attaching files.")
+                        }
+                        return paths
                     }
                 } : nil,
                 insertCommand: adapter.showsCommands ? adapter.insertCommand : nil,
                 imagePaste: $imagePaste,
                 uploading: $uploading,
                 receiveAttachments: { captured, attachments in
-                    guard isVisible, captured.matches(snapshot?.instance, draftID: scope) else { return }
+                    guard
+                        isVisible,
+                        loadedTargetKey == adapter.targetIdentityKey,
+                        captured.matches(snapshot?.instance, draftID: scope, pendingBot: currentBotIdentity) else { return }
                     let saved = drafts.draft(host: adapter.draftScopeHost, conversation: captured.draftID)
                     guard saved.attempt == nil else { return }
+                    attachmentIssue = nil
+                    attachmentIssueTargetKey = nil
                     drafts.setAttachments(saved.attachments + attachments, host: adapter.draftScopeHost, conversation: captured.draftID)
                 },
                 cacheStagedImagePreviews: { captured, previews in
-                    guard isVisible, captured.matches(snapshot?.instance, draftID: scope) else { return }
+                    guard
+                        isVisible,
+                        loadedTargetKey == adapter.targetIdentityKey,
+                        captured.matches(snapshot?.instance, draftID: scope, pendingBot: currentBotIdentity) else { return }
                     for item in previews {
                         stagedAttachmentCache.store(
                             item.data,
@@ -915,7 +1035,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                         dismiss: onDismiss,
                         accessibilityID: adapter.draftAccessibilityID
                     )
-                    .onImagePaste(receive: pasteImages, error: { issue = $0 })
+                    .onImagePaste(receive: pasteImages, error: { reportAttachmentIssue($0) })
                     .id(currentEditorIdentity)
                     .overlay(alignment: .topLeading) {
                         if adapter.isRoleSession, draft.text.isEmpty {
@@ -929,7 +1049,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                         text: text,
                         isEditable: true,
                         receive: pasteImages,
-                        pasteError: { issue = $0 },
+                        pasteError: { reportAttachmentIssue($0) },
                         lines: 1...6,
                         accessibilityID: adapter.draftAccessibilityID,
                         onFocus: focusComposer,
@@ -1094,12 +1214,23 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         .accessibilityIdentifier(id)
     }
 
+    private func reportAttachmentIssue(_ message: String) {
+        attachmentIssue = message
+        attachmentIssueTargetKey = adapter.targetIdentityKey
+    }
+
     private func pasteImages(_ sources: [AgentWorkflowImageSource]) {
-        guard isVisible, canOperate, adapter.supportsAttachments(), adapter.stageAttachments != nil, draft.attempt == nil, let instance = snapshot?.instance else {
-            issue = "Wait for the current Agent chat to be ready before pasting images."
+        guard isVisible, canOperate, adapter.supportsAttachments(), adapter.stageAttachments != nil, draft.attempt == nil else {
+            reportAttachmentIssue("Wait for the current Agent chat to be ready before pasting images.")
             return
         }
-        imagePaste = .init(scope: .init(instance: instance, draftID: scope), sources: sources)
+        if let instance = snapshot?.instance {
+            imagePaste = .init(scope: .init(instance: instance, draftID: scope), sources: sources)
+        } else if canPrepareBot(snapshot), let pendingBot = currentBotIdentity, adapter.prepareBot != nil {
+            imagePaste = .init(scope: .init(pendingBot: pendingBot, draftID: scope), sources: sources)
+        } else {
+            reportAttachmentIssue("Wait for the current Agent chat to be ready before pasting images.")
+        }
     }
 
     private var modelTitle: String {
@@ -1157,7 +1288,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     }
 
     private func refresh() async {
-        guard !working, refreshToken == nil else { return }
+        guard !working, !uploading, refreshToken == nil else { return }
         let token = UUID()
         refreshToken = token
         defer {
@@ -1320,6 +1451,8 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
 
     private func send() {
         guard canSend, !isSwitchingModel else { return }
+        attachmentIssue = nil
+        attachmentIssueTargetKey = nil
         if let state = sendState, let instance = state.instance {
             submitReady(state: state, instance: instance)
             return
@@ -1837,5 +1970,38 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
             return nil
         }
         return data
+    }
+}
+
+private struct ChatDraftAttachmentThumbnail: View {
+    let data: Data
+
+    var body: some View {
+        Group {
+            #if os(macOS)
+                if let image = NSImage(data: data) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Symbols.photo.image
+                        .foregroundStyle(.secondary)
+                }
+            #else
+                if let image = UIImage(data: data) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Symbols.photo.image
+                        .foregroundStyle(.secondary)
+                }
+            #endif
+        }
+        .frame(width: 28, height: 28)
+        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Image preview")
+        .accessibilityIdentifier("agent-chat-attachment-thumbnail")
     }
 }

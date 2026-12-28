@@ -34,6 +34,7 @@ public struct OrbieChatShell<StatusCard: View, EmptyState: View>: View {
     let onLatestPageLoaded: ((UUID) -> Void)?
     let onRoleAction: (@MainActor (UUID, String, OrbieChatSnapshot) -> Void)?
     let onOpenWorkflow: (@MainActor (UUID, UUID) -> Void)?
+    let onAttachmentInterrupted: ((String) -> Void)?
     let onDismiss: () -> Void
     let statusCard: (OrbieChatSnapshot?) -> StatusCard
     let emptyState: (OrbieChatSnapshot) -> EmptyState
@@ -73,6 +74,7 @@ public struct OrbieChatShell<StatusCard: View, EmptyState: View>: View {
         onLatestPageLoaded: ((UUID) -> Void)? = nil,
         onRoleAction: (@MainActor (UUID, String, OrbieChatSnapshot) -> Void)? = nil,
         onOpenWorkflow: (@MainActor (UUID, UUID) -> Void)? = nil,
+        onAttachmentInterrupted: ((String) -> Void)? = nil,
         onDismiss: @escaping () -> Void = { },
         @ViewBuilder statusCard: @escaping (OrbieChatSnapshot?) -> StatusCard = { _ in EmptyView() },
         @ViewBuilder emptyState: @escaping (OrbieChatSnapshot) -> EmptyState = { _ in EmptyView() }
@@ -106,6 +108,7 @@ public struct OrbieChatShell<StatusCard: View, EmptyState: View>: View {
         self.onLatestPageLoaded = onLatestPageLoaded
         self.onRoleAction = onRoleAction
         self.onOpenWorkflow = onOpenWorkflow
+        self.onAttachmentInterrupted = onAttachmentInterrupted
         self.onDismiss = onDismiss
         self.statusCard = statusCard
         self.emptyState = emptyState
@@ -190,6 +193,7 @@ public struct OrbieChatShell<StatusCard: View, EmptyState: View>: View {
             hasEmptyState: hasEmptyState,
             onLatestPageLoaded: onLatestPageLoaded,
             onOpenWorkflow: onOpenWorkflow,
+            onAttachmentInterrupted: onAttachmentInterrupted,
             clipboard: _clipboard,
             topBanner: { state in sourceBanner(state) },
             statusCard: { state in statusCard(state?.orbieSnapshot) },

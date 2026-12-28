@@ -16,6 +16,8 @@ public struct MacOrbiePanelView: View {
 
     @State private var query = ""
     @State private var notice: String?
+    @State private var interruptedAttachmentNotice: String?
+    @State private var interruptedAttachmentNavigationID: UUID?
     @State private var originalRequestID: UUID?
     @State private var refreshRevision = 0
     @State private var showsSwitcher = false
@@ -199,37 +201,74 @@ public struct MacOrbiePanelView: View {
     }
 
     public var body: some View {
-        Group {
-            if selectedHostID != OrbiePanelController.localHostID {
-                if
-                    let host = coordinator.settings.pairedHosts.first(where: { $0.id == selectedHostID }),
-                    let manager = coordinator.viewerConnectionManager {
-                    RemoteOrbieConversation(
-                        host: host,
-                        target: .init(
-                            pairID: host.id,
-                            conversationID: coordinator.orbiePanel.selectedChatID ?? OrbieChatWire.mainConversation,
-                            hostID: coordinator.orbiePanel.selectedExpectedHostUUID
-                        ),
-                        manager: manager,
-                        endpoint: .remote(host, manager: manager),
-                        hosts: hostItems,
-                        selectHost: selectHost,
-                        externalIsVisible: coordinator.orbiePanel.isVisible,
-                        onDismiss: { coordinator.orbiePanel.dismiss(restoreFocus: true) }
-                    )
-                    .id("\(host.id):\(coordinator.orbiePanel.navigationID)")
+        VStack(spacing: 0) {
+            Group {
+                if selectedHostID != OrbiePanelController.localHostID {
+                    if
+                        let host = coordinator.settings.pairedHosts.first(where: { $0.id == selectedHostID }),
+                        let manager = coordinator.viewerConnectionManager {
+                        RemoteOrbieConversation(
+                            host: host,
+                            target: .init(
+                                pairID: host.id,
+                                conversationID: coordinator.orbiePanel.selectedChatID ?? OrbieChatWire.mainConversation,
+                                hostID: coordinator.orbiePanel.selectedExpectedHostUUID
+                            ),
+                            manager: manager,
+                            endpoint: .remote(host, manager: manager),
+                            hosts: hostItems,
+                            selectHost: selectHost,
+                            externalIsVisible: coordinator.orbiePanel.isVisible,
+                            usesHiddenTitleBar: true,
+                            onAttachmentInterrupted: recordInterruptedAttachment,
+                            onConversationSwitch: clearInterruptedAttachmentNotice,
+                            onDismiss: { coordinator.orbiePanel.dismiss(restoreFocus: true) }
+                        )
+                        .id("\(host.id):\(coordinator.orbiePanel.navigationID)")
+                    } else {
+                        unpairedHostView
+                    }
                 } else {
-                    unpairedHostView
+                    localBody
                 }
-            } else {
-                localBody
+            }
+            if let interruptedAttachmentNotice {
+                HStack(spacing: 8) {
+                    Text(interruptedAttachmentNotice)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    Button {
+                        clearInterruptedAttachmentNotice()
+                    } label: {
+                        Symbols.xmark.image
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Dismiss attachment notice")
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(.quaternary.opacity(0.45))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("orbie-panel-attachment-interrupted")
             }
         }
         .frame(minWidth: 520, minHeight: 480)
         .tint(OrbieChatStyle.accent)
         .background(.background)
         .background(OrbiePanelWindowAttachment(controller: coordinator.orbiePanel))
+        .onChange(of: coordinator.orbiePanel.navigationID) {
+            if interruptedAttachmentNavigationID != coordinator.orbiePanel.navigationID {
+                clearInterruptedAttachmentNotice()
+            }
+        }
+        .onChange(of: coordinator.orbiePanel.isVisible) { _, visible in
+            if !visible {
+                clearInterruptedAttachmentNotice()
+            }
+        }
     }
 
     private var unpairedHostView: some View {
@@ -330,6 +369,7 @@ public struct MacOrbiePanelView: View {
                                     openWindow: openWindow
                                 )
                             },
+                            onAttachmentInterrupted: recordInterruptedAttachment,
                             onDismiss: dismissOrCloseMenu,
                             statusCard: { _ in statusAndNotices },
                             emptyState: { _ in
@@ -499,6 +539,10 @@ public struct MacOrbiePanelView: View {
         .padding(.leading, sidebarVisible ? 20 : 76)
         .padding(.trailing, 20)
         .padding(.vertical, 12)
+        .background {
+            FloatingPanelDragArea(allowsDoubleClickMaximize: true)
+                .accessibilityIdentifier("orbie-panel-titlebar-drag")
+        }
     }
 
     private var actionsButton: some View {
@@ -739,11 +783,22 @@ public struct MacOrbiePanelView: View {
         }
     }
 
+    private func recordInterruptedAttachment(_ message: String) {
+        interruptedAttachmentNotice = message
+        interruptedAttachmentNavigationID = coordinator.orbiePanel.navigationID
+    }
+
+    private func clearInterruptedAttachmentNotice() {
+        interruptedAttachmentNotice = nil
+        interruptedAttachmentNavigationID = nil
+    }
+
     private func selectHost(_ hostID: String) {
         guard hostID != coordinator.orbiePanel.selectedHostID else { return }
         showsSwitcher = false
         query = ""
         notice = nil
+        clearInterruptedAttachmentNotice()
         coordinator.orbiePanel.showHost(hostID, preserveConversationIfSameHost: false)
     }
 
@@ -751,6 +806,7 @@ public struct MacOrbiePanelView: View {
         selectedID = id.flatMap { coordinator.orbiters?.record(forChatID: $0)?.id ?? $0 }
         query = ""
         notice = nil
+        clearInterruptedAttachmentNotice()
         showsSwitcher = false
     }
 

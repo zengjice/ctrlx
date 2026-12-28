@@ -20,6 +20,10 @@ public struct DockIconService: Sendable {
     /// (issue #217). Synchronous and MainActor-bound so rapid successive
     /// counts can't be applied out of order.
     public var setBadgeCount: @MainActor @Sendable (_ count: Int) -> Void
+
+    /// Trigger a debounced re-evaluation of the app's Dock activation policy
+    /// (e.g. after hiding a normal-level window via `orderOut` without closing).
+    public var refreshActivationPolicy: @MainActor @Sendable () -> Void = { }
 }
 
 // MARK: - DependencyKey
@@ -29,7 +33,8 @@ extension DockIconService: DependencyKey {
         DockIconService(
             startObserving: { },
             stopObserving: { },
-            setBadgeCount: { _ in }
+            setBadgeCount: { _ in },
+            refreshActivationPolicy: { }
         )
     }
 
@@ -43,6 +48,9 @@ extension DockIconService: DependencyKey {
             },
             setBadgeCount: { count in
                 LiveDockIconManagerHolder.shared.setBadgeCount(count)
+            },
+            refreshActivationPolicy: {
+                LiveDockIconManagerHolder.shared.handleWindowClosing()
             }
         )
     }

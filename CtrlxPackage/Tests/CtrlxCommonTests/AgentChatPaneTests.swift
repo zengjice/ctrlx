@@ -3202,6 +3202,640 @@
             #expect(sendCount == 2)
         }
 
+        @MainActor @Observable
+        final class InputToolsBox {
+            var text = ""
+            var instance: AgentWorkflowInstance?
+            var pendingBot: AgentChatPendingBotIdentity?
+            var draftID = "orbiter-1"
+            var isVisible = true
+            var enabled = true
+            var supportsStaging = true
+            var scenePhase: ScenePhase = .active
+            var uploading = false
+            var pasteTriggerID: UUID?
+            var cameraPresentTriggerID: UUID?
+            var cameraCaptureTrigger: (id: UUID, data: Data?)?
+            var fileImportTrigger: (id: UUID, urls: [URL])?
+            var filePickerPresentTriggerID: UUID?
+            var filePickerCancelTriggerID: UUID?
+            var reports: [String] = []
+            var received: [(AgentChatInputScope, [ChatDraftAttachment])] = []
+            var cachedPreviews: [(AgentChatInputScope, [(path: String, data: Data)])] = []
+        }
+
+        @Test
+        func pasteClipboardImageMenuHandlesEmptyOversizedValidAndUnstartedOrbiterWithTargetGuard() async throws {
+            let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
+            let hostID = UUID()
+            let initialBot = AgentChatPendingBotIdentity(hostID: hostID, conversationID: "orbiter-1", botRevision: 1)
+            let preparedInstance = AgentWorkflowInstance(
+                hostID: hostID,
+                pluginID: "codex",
+                processID: 88,
+                processRuntimeID: "orbiter-first-runtime",
+                workspacePane: .init(serverID: "local", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%8",
+                conversationID: "native-orbiter-1",
+                displayName: "Orbiter",
+                workingDirectory: "/isolated/orbiter",
+                capabilities: nil,
+                readiness: .ready
+            )
+
+            struct Harness: View {
+                @Bindable var box: InputToolsBox
+                let prepareInstance: @MainActor (AgentChatPendingBotIdentity) async throws -> AgentWorkflowInstance
+                let stageFiles: @MainActor ([DroppedFile], AgentWorkflowInstance) async throws -> [String]
+
+                var body: some View {
+                    AgentChatInputTools(
+                        text: $box.text,
+                        title: "Orbiter",
+                        instance: box.instance,
+                        pendingBot: box.pendingBot,
+                        draftID: box.draftID,
+                        isVisible: box.isVisible,
+                        enabled: box.enabled,
+                        openTerminal: { },
+                        report: { box.reports.append($0) },
+                        prepareInstanceForAttachments: prepareInstance,
+                        stageFiles: stageFiles,
+                        uploading: $box.uploading,
+                        receiveAttachments: { scope, attachments in
+                            box.received.append((scope, attachments))
+                        },
+                        cacheStagedImagePreviews: { scope, previews in
+                            box.cachedPreviews.append((scope, previews))
+                        },
+                        editor: { Text("Editor") },
+                        model: { EmptyView() },
+                        refresh: { EmptyView() },
+                        navigation: { EmptyView() }
+                    )
+                    .testPasteImage(triggerID: box.pasteTriggerID)
+                    .environment(\.scenePhase, .active)
+                }
+            }
+
+            let box = InputToolsBox()
+            box.pendingBot = initialBot
+            let clipboardImage = LockIsolated<ClipboardImage?>(nil)
+            let clipboardNoteData = LockIsolated<Data?>(nil)
+            var prepareCount = 0
+            var stageCount = 0
+            var holdPrepare = false
+            var heldPrepare: CheckedContinuation<AgentWorkflowInstance, Error>?
+
+            try await withDependencies {
+                $0[ClipboardClient.self].getImage = { clipboardImage.value }
+                $0[ClipboardClient.self].getData = { type in
+                    type == RoomNoteClipboardClient.contentType ? clipboardNoteData.value : nil
+                }
+            } operation: {
+                let host = NSHostingView(rootView: Harness(
+                    box: box,
+                    prepareInstance: { expected in
+                        prepareCount += 1
+                        #expect(expected == initialBot)
+                        if holdPrepare {
+                            return try await withCheckedThrowingContinuation { heldPrepare = $0 }
+                        }
+                        // Simulate ChatConversationView adopting the newly started instance mid-upload.
+                        box.instance = preparedInstance
+                        return preparedInstance
+                    },
+                    stageFiles: { files, target in
+                        stageCount += 1
+                        #expect(target.matchesBinding(preparedInstance))
+                        return files.map { "/isolated/attachments/\($0.name)" }
+                    }
+                ))
+                let window = mount(host)
+                defer {
+                    heldPrepare?.resume(throwing: CancellationError())
+                    window.contentView = nil
+                    window.close()
+                }
+                host.layoutSubtreeIfNeeded()
+
+                // 1. Empty clipboard -> clear feedback, ZERO prepareBot or stageFiles calls.
+                box.pasteTriggerID = UUID()
+                try await wait("empty clipboard notice") { box.reports.count == 1 }
+                #expect(box.reports.last == "Copy an image before pasting.")
+                #expect(prepareCount == 0 && stageCount == 0 && !box.uploading)
+
+                // 2. Corrupt/unencodable clipboard image -> fails local validation BEFORE calling prepareBot!
+                clipboardImage.setValue(ClipboardImage(data: Data("not-an-image".utf8), format: .png))
+                box.pasteTriggerID = UUID()
+                try await wait("invalid clipboard image notice") { box.reports.count == 2 && !box.uploading }
+                #expect(box.reports.last?.contains("512 KB") == true)
+                #expect(prepareCount == 0 && stageCount == 0)
+
+                // 3. >16 Room Note images -> rejected locally BEFORE calling prepareBot!
+                let seventeenBlocks = try (0..<17).map { _ in
+                    try RoomNoteContent.Block.image(RoomNoteRichText.image(png))
+                }
+                let encodedSeventeen = try JSONEncoder().encode(RoomNoteContent(blocks: seventeenBlocks))
+                clipboardNoteData.setValue(encodedSeventeen)
+                clipboardImage.setValue(nil)
+                box.pasteTriggerID = UUID()
+                try await wait("too many images notice") { box.reports.count == 3 && !box.uploading }
+                #expect(box.reports.last == "Choose up to 16 images.")
+                #expect(prepareCount == 0 && stageCount == 0)
+                clipboardNoteData.setValue(nil)
+
+                // 4. Valid PNG on unstarted Orbiter -> prepares instance once, survives nil -> firstInstance
+                // transition without cancelling itself, caches thumbnail preview, and stages into draft.
+                clipboardImage.setValue(ClipboardImage(data: png, format: .png))
+                box.pasteTriggerID = UUID()
+                try await wait("unstarted orbiter staged clipboard image") {
+                    box.received.count == 1 && !box.uploading
+                }
+                #expect(prepareCount == 1 && stageCount == 1)
+                #expect(box.received.first?.1.count == 1)
+                #expect(box.cachedPreviews.first?.1.count == 1)
+                #expect(box.cachedPreviews.first?.1.first?.data.isEmpty == false)
+
+                // 5. Switching target while prepareInstanceForAttachments is in-flight cancels late writes.
+                box.instance = nil
+                box.received.removeAll()
+                box.cachedPreviews.removeAll()
+                // Let `onChange(of: instance)` settle before triggering the next unstarted-Orbiter paste.
+                try await Task.sleep(for: .milliseconds(40))
+                holdPrepare = true
+                box.pasteTriggerID = UUID()
+                try await wait("prepare held") { heldPrepare != nil }
+                // Switch to another Orbiter before prepare finishes -> reports target-change cancellation (#4).
+                let reportsBeforeSwitch = box.reports.count
+                box.draftID = "orbiter-2"
+                box.pendingBot = AgentChatPendingBotIdentity(hostID: hostID, conversationID: "orbiter-2", botRevision: 1)
+                try await wait("target switch cancelled upload with notice") {
+                    !box.uploading && box.reports.count == reportsBeforeSwitch + 1
+                }
+                #expect(box.reports.last == AgentChatPhotoPickerLifecycle.targetChangedAttachmentMessage)
+                let lateContinuation = try #require(heldPrepare)
+                heldPrepare = nil
+                lateContinuation.resume(returning: preparedInstance)
+                try await Task.sleep(for: .milliseconds(80))
+                #expect(stageCount == 1)
+                #expect(box.received.isEmpty && box.cachedPreviews.isEmpty)
+
+                // Idle conversation switch must NOT emit a false cancellation notice.
+                box.draftID = "orbiter-3"
+                box.pendingBot = AgentChatPendingBotIdentity(hostID: hostID, conversationID: "orbiter-3", botRevision: 1)
+                try await Task.sleep(for: .milliseconds(40))
+                #expect(box.reports.count == reportsBeforeSwitch + 1)
+            }
+        }
+
+        @Test
+        func cameraFirstTimeDenialReconnectRecoveryAndFilenameLengthPreflight() async throws {
+            let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
+            let hostID = UUID()
+            let initialBot = AgentChatPendingBotIdentity(hostID: hostID, conversationID: "orbiter-cam", botRevision: 1)
+            let preparedInstance = AgentWorkflowInstance(
+                hostID: hostID,
+                pluginID: "codex",
+                processID: 99,
+                processRuntimeID: "orbiter-cam-runtime",
+                workspacePane: .init(serverID: "local", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%10",
+                conversationID: "native-orbiter-cam",
+                displayName: "Camera Orbiter",
+                workingDirectory: "/isolated/cam",
+                capabilities: nil,
+                readiness: .ready
+            )
+
+            struct Harness: View {
+                @Bindable var box: InputToolsBox
+                let cameraStatus: @MainActor () -> AgentChatCameraAccessStatus
+                let requestAccess: @MainActor () async -> Bool
+                let prepareInstance: @MainActor (AgentChatPendingBotIdentity) async throws -> AgentWorkflowInstance
+                let stageFiles: @MainActor ([DroppedFile], AgentWorkflowInstance) async throws -> [String]
+
+                var body: some View {
+                    AgentChatInputTools(
+                        text: $box.text,
+                        title: "Camera Orbiter",
+                        instance: box.instance,
+                        pendingBot: box.pendingBot,
+                        draftID: box.draftID,
+                        isVisible: box.isVisible,
+                        enabled: box.enabled,
+                        openTerminal: { },
+                        report: { box.reports.append($0) },
+                        prepareInstanceForAttachments: prepareInstance,
+                        stageFiles: box.supportsStaging ? stageFiles : nil,
+                        uploading: $box.uploading,
+                        receiveAttachments: { scope, attachments in
+                            box.received.append((scope, attachments))
+                        },
+                        cacheStagedImagePreviews: { scope, previews in
+                            box.cachedPreviews.append((scope, previews))
+                        },
+                        editor: { Text("Editor") },
+                        model: { EmptyView() },
+                        refresh: { EmptyView() },
+                        navigation: { EmptyView() }
+                    )
+                    .testCameraFlow(
+                        available: { true },
+                        accessStatus: cameraStatus,
+                        requestAccess: requestAccess,
+                        presentTriggerID: box.cameraPresentTriggerID,
+                        captureTrigger: box.cameraCaptureTrigger
+                    )
+                    .testFileImport(
+                        trigger: box.fileImportTrigger,
+                        presentTriggerID: box.filePickerPresentTriggerID,
+                        cancelTriggerID: box.filePickerCancelTriggerID
+                    )
+                    .environment(\.scenePhase, box.scenePhase)
+                }
+            }
+
+            let box = InputToolsBox()
+            box.draftID = "orbiter-cam"
+            box.pendingBot = initialBot
+            var cameraStatus: AgentChatCameraAccessStatus = .notDetermined
+            var grantCamera = false
+            var authRequests = 0
+            var prepareCount = 0
+            var stageCount = 0
+
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-attach-name-\(UUID())")
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let tooLongURL = tempDir.appendingPathComponent(String(repeating: "a", count: 237) + ".txt") // 241 bytes
+            let validLengthURL = tempDir.appendingPathComponent(String(repeating: "b", count: 236) + ".txt") // 240 bytes
+            try Data("hello".utf8).write(to: tooLongURL)
+            try Data("hello".utf8).write(to: validLengthURL)
+
+            let host = NSHostingView(rootView: Harness(
+                box: box,
+                cameraStatus: { cameraStatus },
+                requestAccess: {
+                    authRequests += 1
+                    cameraStatus = grantCamera ? .authorized : .denied
+                    return grantCamera
+                },
+                prepareInstance: { expected in
+                    prepareCount += 1
+                    #expect(expected == initialBot)
+                    box.instance = preparedInstance
+                    return preparedInstance
+                },
+                stageFiles: { files, target in
+                    stageCount += 1
+                    #expect(target.matchesBinding(preparedInstance))
+                    return files.map { "/isolated/attachments/\($0.name)" }
+                }
+            ))
+            let window = mount(host)
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+            host.layoutSubtreeIfNeeded()
+
+            // #2: First-time `.notDetermined` camera authorization denied -> clear error, ZERO prepareBot, stays reusable.
+            box.cameraPresentTriggerID = UUID()
+            try await wait("camera denied error reported") {
+                authRequests == 1 && box.reports.count == 1
+            }
+            #expect(box.reports.last == AgentChatPhotoPickerLifecycle.cameraDeniedMessage)
+            #expect(prepareCount == 0 && stageCount == 0 && !box.uploading)
+
+            // #5: 241-byte filename fails locally BEFORE calling prepareBot.
+            box.fileImportTrigger = (UUID(), [tooLongURL])
+            try await wait("oversized filename rejected locally") {
+                box.reports.count == 2 && !box.uploading
+            }
+            #expect(box.reports.last == "An attachment has an invalid name.")
+            #expect(prepareCount == 0 && stageCount == 0)
+
+            // #3a: Real Host disconnect resets negotiated capabilities (`enabled == false` AND `stageFiles == nil`).
+            // Confirming a photo during disconnect defers cleanly, then uploads ONCE when both recover.
+            cameraStatus = .notDetermined
+            grantCamera = true
+            box.cameraPresentTriggerID = UUID()
+            try await wait("camera permission granted") { authRequests == 2 }
+            box.enabled = false
+            box.supportsStaging = false
+            try await Task.sleep(for: .milliseconds(30))
+            box.cameraCaptureTrigger = (UUID(), png)
+            try await wait("deferred camera reconnect notice") {
+                box.reports.count == 3
+            }
+            #expect(box.reports.last?.contains("Reconnecting") == true)
+            #expect(prepareCount == 0 && stageCount == 0)
+
+            // Reconnect + capability re-negotiation finishes on the same target -> uploads EXACTLY ONCE.
+            box.enabled = true
+            box.supportsStaging = true
+            try await wait("deferred camera photo staged after reconnect") {
+                box.received.count == 1 && !box.uploading
+            }
+            try await Task.sleep(for: .milliseconds(60))
+            #expect(prepareCount == 1 && stageCount == 1 && box.received.count == 1)
+            #expect(box.received.first?.1.first?.name.hasPrefix("camera-photo.") == true)
+            #expect(box.cachedPreviews.first?.1.count == 1)
+
+            // #5 preserved path: 240-byte filename stages cleanly.
+            box.fileImportTrigger = (UUID(), [validLengthURL])
+            try await wait("240-byte filename staged") {
+                box.received.count == 2 && !box.uploading
+            }
+            #expect(stageCount == 2)
+
+            // #3a unsupported Host after reconnect (`enabled == true` while `supportsStaging` stays `false`)
+            // fails cleanly with unsupported message and zero upload.
+            box.cameraPresentTriggerID = UUID()
+            try await Task.sleep(for: .milliseconds(30))
+            box.enabled = false
+            box.supportsStaging = false
+            try await Task.sleep(for: .milliseconds(30))
+            box.cameraCaptureTrigger = (UUID(), png)
+            try await wait("unsupported host deferred notice") { box.reports.count == 4 }
+            box.enabled = true
+            try await wait("confirmed unsupported host failure") { box.reports.count == 5 }
+            #expect(box.reports.last == "Attachments require an updated Host connection.")
+            #expect(stageCount == 2)
+            box.supportsStaging = true
+            try await Task.sleep(for: .milliseconds(30))
+
+            // #3b: Backgrounding while a captured photo is waiting for reconnect cancels it AND replaces
+            // the auto-upload promise; returning to `.active` produces zero upload.
+            box.cameraPresentTriggerID = UUID()
+            try await Task.sleep(for: .milliseconds(30))
+            box.enabled = false
+            box.supportsStaging = false
+            try await Task.sleep(for: .milliseconds(30))
+            box.cameraCaptureTrigger = (UUID(), png)
+            try await wait("background-test deferred notice") { box.reports.count == 6 }
+            box.scenePhase = .background
+            try await wait("background replaced pending camera promise") { box.reports.count == 7 }
+            #expect(box.reports.last == AgentChatPhotoPickerLifecycle.cancelledPendingCameraPhotoMessage)
+            box.scenePhase = .active
+            box.enabled = true
+            box.supportsStaging = true
+            try await Task.sleep(for: .milliseconds(60))
+            #expect(stageCount == 2 && box.received.count == 2)
+
+            // #4b: Cancelling file importer clears pickerScope so a subsequent idle conversation switch
+            // emits ZERO false interruption notices.
+            let reportsBeforeCancelTest = box.reports.count
+            box.filePickerPresentTriggerID = UUID()
+            try await Task.sleep(for: .milliseconds(30))
+            box.filePickerCancelTriggerID = UUID()
+            try await Task.sleep(for: .milliseconds(30))
+            box.draftID = "orbiter-after-cancel"
+            box.pendingBot = AgentChatPendingBotIdentity(hostID: hostID, conversationID: "orbiter-after-cancel", botRevision: 1)
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(box.reports.count == reportsBeforeCancelTest)
+
+            // #3a + #4: Target switch while a captured photo is deferred for disconnect clears it with notice
+            // and NEVER uploads into the new target when enabled & capabilities return to true.
+            box.instance = nil
+            try await Task.sleep(for: .milliseconds(30))
+            box.cameraPresentTriggerID = UUID()
+            try await Task.sleep(for: .milliseconds(30))
+            box.enabled = false
+            box.supportsStaging = false
+            try await Task.sleep(for: .milliseconds(30))
+            box.cameraCaptureTrigger = (UUID(), png)
+            try await wait("second deferred camera notice") { box.reports.count == reportsBeforeCancelTest + 1 }
+            box.draftID = "orbiter-other"
+            box.pendingBot = AgentChatPendingBotIdentity(hostID: hostID, conversationID: "orbiter-other", botRevision: 1)
+            try await wait("deferred camera target-change notice") { box.reports.count == reportsBeforeCancelTest + 2 }
+            #expect(box.reports.last == AgentChatPhotoPickerLifecycle.targetChangedAttachmentMessage)
+            box.enabled = true
+            box.supportsStaging = true
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(stageCount == 2 && box.received.count == 2)
+        }
+
+        @MainActor @Observable
+        final class OrbiterConversationBox {
+            var conversationID = "orbiter-a"
+            var botRevision = 1
+        }
+
+        @Test
+        func chatConversationViewShowsDraftThumbnailsAndUnstartedOrbiterStagesWithoutAutoSending() async throws {
+            let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
+            let hostID = UUID()
+            let creationID = UUID()
+            let preferences = PreferencesService.inMemory()
+            let drafts = ChatDrafts(preferences: preferences, namespace: "orbiter.attach.test.")
+            let cache = ChatStagedAttachmentCache()
+            let box = OrbiterConversationBox()
+
+            let startedInstance = AgentWorkflowInstance(
+                hostID: hostID,
+                pluginID: "codex",
+                processID: 321,
+                processRuntimeID: "orbiter-started-runtime",
+                workspacePane: .init(serverID: "local", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%12",
+                conversationID: "native-orbiter-a",
+                displayName: "Writer Orbiter",
+                workingDirectory: "/isolated/writer",
+                capabilities: nil,
+                readiness: .ready
+            )
+
+            func makeSnapshot(conversationID: String, botRevision: Int, instance: AgentWorkflowInstance?) -> ChatPageSnapshot {
+                var orbie = OrbieChatSnapshot(hostID: hostID)
+                orbie.conversationID = conversationID
+                orbie.title = conversationID == "orbiter-a" ? "Writer Orbiter" : "Other Orbiter"
+                orbie.enabled = true
+                orbie.hasCreation = true
+                orbie.creationID = creationID
+                orbie.instance = instance
+                orbie.botVersion = 1
+                orbie.botRevision = botRevision
+                orbie.sharedChatVersion = AgentChatWire.version
+                return ChatPageSnapshot(
+                    hostID: hostID,
+                    conversationID: conversationID,
+                    title: orbie.title,
+                    creationID: creationID,
+                    instance: instance,
+                    source: .saved,
+                    supportsStagedAttachmentPreview: true,
+                    orbieSnapshot: orbie
+                )
+            }
+
+            var currentInstanceByConversation: [String: AgentWorkflowInstance] = [:]
+            var loadedConversations: Set<String> = []
+            var prepareCount = 0
+            var stageCount = 0
+            var sendCount = 0
+            var holdPrepare = false
+            var heldPrepare: CheckedContinuation<ChatPageSnapshot, Error>?
+
+            struct Harness: View {
+                @Bindable var box: OrbiterConversationBox
+                let drafts: ChatDrafts
+                let cache: ChatStagedAttachmentCache
+                let makeAdapter: @MainActor (String, Int) -> ChatSessionAdapter
+
+                var body: some View {
+                    ChatConversationView(
+                        adapter: makeAdapter(box.conversationID, box.botRevision),
+                        drafts: drafts,
+                        stagedAttachmentCache: cache,
+                        isVisible: true,
+                        isActive: true
+                    )
+                    .environment(\.scenePhase, .active)
+                }
+            }
+
+            let makeAdapter: @MainActor (String, Int) -> ChatSessionAdapter = { conversationID, revision in
+                ChatSessionAdapter(
+                    id: "test-orbie",
+                    draftScopeHost: "local",
+                    initialDraftScope: conversationID,
+                    isRoleSession: true,
+                    title: conversationID == "orbiter-a" ? "Writer Orbiter" : "Other Orbiter",
+                    readScopeKey: "test-orbie:\(conversationID)",
+                    targetIdentityKey: "local:\(conversationID):\(revision)",
+                    supportsControlsOnly: { false },
+                    supportsModels: { false },
+                    isConnected: { true },
+                    isReady: { true },
+                    isSupported: { true },
+                    loadSnapshot: { _, _, _, _, _, _ in
+                        loadedConversations.insert(conversationID)
+                        return makeSnapshot(
+                            conversationID: conversationID,
+                            botRevision: revision,
+                            instance: currentInstanceByConversation[conversationID]
+                        )
+                    },
+                    loadText: { _, _, _ in "" },
+                    prepareBot: { state in
+                        prepareCount += 1
+                        if holdPrepare {
+                            return try await withCheckedThrowingContinuation { heldPrepare = $0 }
+                        }
+                        currentInstanceByConversation[state.conversationID] = startedInstance
+                        return makeSnapshot(
+                            conversationID: state.conversationID,
+                            botRevision: state.orbieSnapshot?.botRevision ?? revision,
+                            instance: startedInstance
+                        )
+                    },
+                    send: { _ in
+                        sendCount += 1
+                        return ChatMutationReceipt()
+                    },
+                    receipt: { _ in ChatMutationReceipt() },
+                    stopWaiting: { _, _ in ChatMutationReceipt() },
+                    respond: { _, _, _, _, _ in ChatMutationReceipt() },
+                    interrupt: { _, _, _ in ChatMutationReceipt() },
+                    stageAttachments: { files, target, _ in
+                        stageCount += 1
+                        #expect(target.matchesBinding(startedInstance))
+                        return files.map { "/isolated/attachments/\($0.name)" }
+                    },
+                    models: { _, _, _, _ in
+                        AgentModelSnapshot(runtimeID: "", models: [], selection: nil, unavailableReason: nil)
+                    }
+                )
+            }
+
+            let note = try RoomNoteContent(blocks: [.image(RoomNoteRichText.image(png))])
+            let encoded = try JSONEncoder().encode(note)
+
+            try await withDependencies {
+                $0[PreferencesService.self] = preferences
+                $0[ClipboardClient.self].getData = { type in type == RoomNoteClipboardClient.contentType ? encoded : nil }
+            } operation: {
+                let host = NSHostingView(rootView: Harness(box: box, drafts: drafts, cache: cache, makeAdapter: makeAdapter))
+                let window = mount(host)
+                defer {
+                    heldPrepare?.resume(throwing: CancellationError())
+                    window.contentView = nil
+                    window.close()
+                }
+
+                try await wait("unstarted orbiter composer ready") {
+                    self.editor(in: host)?.receiveImages != nil
+                        && (self.accessible("agent-chat-attachments", in: host)?.value(forKey: "accessibilityEnabled") as? Bool) == true
+                }
+
+                // 1. Pasting an image into an unstarted Orbiter prepares the bot, stages the attachment,
+                // displays BOTH chip & thumbnail, keeps Remove button working, and NEVER auto-sends.
+                let composer = try #require(editor(in: host))
+                composer.paste(nil)
+                try await wait("draft chip and thumbnail rendered") {
+                    self.accessible("agent-chat-attachment", in: host) != nil
+                        && self.accessible("agent-chat-attachment-thumbnail", in: host) != nil
+                }
+                #expect(prepareCount == 1)
+                #expect(stageCount == 1)
+                #expect(sendCount == 0)
+                let savedDraft = drafts.draft(host: "local", conversation: "orbiter-a")
+                #expect(savedDraft.attachments.count == 1)
+                let stagedPath = try #require(savedDraft.attachments.first?.path)
+                #expect(cache.data(for: .init(hostScope: "local", conversationScope: "orbiter-a", path: stagedPath)) != nil)
+
+                // Removing the staged attachment via its `×` button clears the draft chip cleanly.
+                let attachmentName = try #require(savedDraft.attachments.first?.name)
+                let removeButton = try #require(accessible("Remove \(attachmentName)", in: host, attribute: "accessibilityLabel"))
+                try press(removeButton)
+                try await wait("attachment removed") {
+                    self.accessible("agent-chat-attachment", in: host) == nil
+                        && drafts.draft(host: "local", conversation: "orbiter-a").attachments.isEmpty
+                }
+                #expect(sendCount == 0)
+
+                // 2. Switching to another conversation while prepareBot is suspended prevents late writes.
+                currentInstanceByConversation.removeAll()
+                loadedConversations.remove("orbiter-b")
+                box.conversationID = "orbiter-b"
+                try await wait("second unstarted orbiter ready") {
+                    loadedConversations.contains("orbiter-b")
+                        && self.editor(in: host)?.receiveImages != nil
+                        && (self.accessible("agent-chat-attachments", in: host)?.value(forKey: "accessibilityEnabled") as? Bool) == true
+                }
+                holdPrepare = true
+                let secondComposer = try #require(editor(in: host))
+                secondComposer.paste(nil)
+                try await wait("second prepareBot held") { heldPrepare != nil }
+
+                // Switch back to orbiter-a before orbiter-b's prepareBot finishes -> notice survives target switch & refresh (#4).
+                loadedConversations.remove("orbiter-a")
+                box.conversationID = "orbiter-a"
+                try await wait("target switch cancellation notice shown after refresh") {
+                    loadedConversations.contains("orbiter-a")
+                        && self.accessible("agent-chat-attachment-issue", in: host) != nil
+                }
+                let latePrepare = try #require(heldPrepare)
+                heldPrepare = nil
+                latePrepare.resume(returning: makeSnapshot(conversationID: "orbiter-b", botRevision: 1, instance: startedInstance))
+                try await Task.sleep(for: .milliseconds(80))
+                #expect(stageCount == 1)
+                #expect(sendCount == 0)
+                #expect(drafts.draft(host: "local", conversation: "orbiter-a").attachments.isEmpty)
+                #expect(drafts.draft(host: "local", conversation: "orbiter-b").attachments.isEmpty)
+
+                // Idle switch to a third conversation clears the prior notice and emits no new cancellation banner.
+                loadedConversations.remove("orbiter-c")
+                box.conversationID = "orbiter-c"
+                try await wait("idle switch clears prior notice") {
+                    loadedConversations.contains("orbiter-c")
+                        && self.accessible("agent-chat-attachment-issue", in: host) == nil
+                }
+            }
+        }
+
         private func mount(_ host: NSView) -> NSWindow {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))

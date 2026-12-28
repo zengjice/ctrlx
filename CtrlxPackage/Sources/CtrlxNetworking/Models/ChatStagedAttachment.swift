@@ -62,11 +62,23 @@ public enum ChatStagedAttachmentParser {
         return String(filename[afterDash...])
     }
 
+    public static let maximumUploadFilenameBytes = 240
+
     public static func isValidFilename(_ filename: String) -> Bool {
         // POSIX NAME_MAX (255 bytes) covers 240-byte uploads plus `16-` chat prefix and terminal drop suffixes.
         guard !filename.isEmpty, filename.utf8.count <= 255, filename != ".", filename != ".." else { return false }
         guard !filename.contains("/"), !filename.contains("\0") else { return false }
         return !filename.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+    }
+
+    /// Validates a user-selected attachment name before uploading to the Host, matching
+    /// `AgentChatAttachmentStore` so invalid or >240-byte names fail locally before any side effects.
+    public static func isValidUploadFilename(_ name: String) -> Bool {
+        let rawName = (name as NSString).lastPathComponent
+        guard !rawName.isEmpty, rawName.utf8.count <= maximumUploadFilenameBytes, rawName != ".", rawName != ".." else {
+            return false
+        }
+        return !rawName.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
     }
 
     public static func isStrictUUID(_ value: String) -> Bool {

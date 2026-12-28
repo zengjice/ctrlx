@@ -134,6 +134,13 @@ struct OrbieChatSidebar: View {
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
         .padding(.top, 12 + topTitlebarClearance)
+        .overlay(alignment: .top) {
+            if topTitlebarClearance > 0 {
+                FloatingPanelDragArea(allowsDoubleClickMaximize: true)
+                    .frame(height: topTitlebarClearance)
+                    .accessibilityIdentifier("orbie-sidebar-titlebar-drag")
+            }
+        }
         .frame(width: 224)
         .ctrlxSurface(.chromeBar)
         .accessibilityIdentifier("orbie-sidebar")

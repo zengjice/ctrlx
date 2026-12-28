@@ -181,7 +181,7 @@
         public internal(set) var connectedViewerManager: ConnectedViewerManager?
 
         /// Viewer connection manager for connecting to remote hosts (viewer mode)
-        public private(set) var viewerConnectionManager: ViewerConnectionManager?
+        public internal(set) var viewerConnectionManager: ViewerConnectionManager?
 
         /// Session store for remote host sessions (viewer mode)
         public internal(set) var remoteRoomStore: RoomStore?
@@ -215,6 +215,9 @@
 
         /// Holds "Claude wrote a markdown file — open it?" prompts per tmux session.
         public let markdownOpenSuggestionStore: MarkdownOpenSuggestionStore
+
+        @ObservationIgnored
+        @Dependency(AgentChatAttachmentStore.self) var chatAttachmentStore
 
         // MARK: - Editor Override (issue #591)
 

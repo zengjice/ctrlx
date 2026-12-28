@@ -124,6 +124,9 @@ struct RemoteOrbieConversation: View {
     private let hosts: [OrbieChatSidebar.HostItem]
     private let selectHost: ((String) -> Void)?
     private let externalIsVisible: Bool
+    private let usesHiddenTitleBar: Bool
+    private let onAttachmentInterrupted: ((String) -> Void)?
+    private let onConversationSwitch: (() -> Void)?
     private let onDismiss: (() -> Void)?
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.openWindow) private var openWindow
@@ -174,6 +177,9 @@ struct RemoteOrbieConversation: View {
         hosts: [OrbieChatSidebar.HostItem] = [],
         selectHost: ((String) -> Void)? = nil,
         externalIsVisible: Bool = true,
+        usesHiddenTitleBar: Bool = false,
+        onAttachmentInterrupted: ((String) -> Void)? = nil,
+        onConversationSwitch: (() -> Void)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.host = host
@@ -183,6 +189,9 @@ struct RemoteOrbieConversation: View {
         self.hosts = hosts
         self.selectHost = selectHost
         self.externalIsVisible = externalIsVisible
+        self.usesHiddenTitleBar = usesHiddenTitleBar
+        self.onAttachmentInterrupted = onAttachmentInterrupted
+        self.onConversationSwitch = onConversationSwitch
         self.onDismiss = onDismiss
         self.fileAccess = fileAccess ?? { file in
             guard let connection = manager.connection(for: host.id), connection.isHostConnected else { throw AgentWorkflowError("The source Agent is unavailable.") }
@@ -225,7 +234,8 @@ struct RemoteOrbieConversation: View {
     var body: some View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
-                if showsSidebar, geometry.size.width >= 840 {
+                let sidebarVisible = showsSidebar && geometry.size.width >= 840
+                if sidebarVisible {
                     OrbieChatSidebar(
                         items: conversations,
                         selection: conversation,
@@ -234,10 +244,11 @@ struct RemoteOrbieConversation: View {
                         selectedHostID: host.id,
                         selectHost: selectHost,
                         create: showBots != nil && snapshot?.enabled == true ? { botRoute = .init(.create) } : nil,
-                        manage: showBots.map { show in { show(.directory) } }
+                        manage: showBots.map { show in { show(.directory) } },
+                        topTitlebarClearance: usesHiddenTitleBar ? 28 : 0
                     )
                 }
-                content(sidebarAvailable: geometry.size.width >= 840)
+                content(sidebarAvailable: geometry.size.width >= 840, sidebarVisible: sidebarVisible)
             }
         }
         .tint(OrbieChatStyle.accent)
@@ -321,7 +332,7 @@ struct RemoteOrbieConversation: View {
         }
     }
 
-    private func content(sidebarAvailable: Bool) -> some View {
+    private func content(sidebarAvailable: Bool, sidebarVisible: Bool) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 if sidebarAvailable {
@@ -384,7 +395,14 @@ struct RemoteOrbieConversation: View {
                     .macKeyboardShortcut(.orbieActions, settings: coordinator.settings.keyboardShortcuts)
                     .help(coordinator.settings.keyboardShortcuts.help("Conversation options", for: .orbieActions))
                     .accessibilityIdentifier("remote-orbie-actions")
-            }.padding(.horizontal, 20).padding(.vertical, 12)
+            }
+            .padding(.leading, usesHiddenTitleBar && !sidebarVisible ? 76 : 20)
+            .padding(.trailing, 20)
+            .padding(.vertical, 12)
+            .background {
+                FloatingPanelDragArea(allowsDoubleClickMaximize: true)
+                    .accessibilityIdentifier("remote-orbie-titlebar-drag")
+            }
             OrbieChatShell(
                 endpoint: endpoint,
                 conversationID: conversation,
@@ -432,6 +450,13 @@ struct RemoteOrbieConversation: View {
                         source: .userSelection,
                         openWindow: openWindow
                     )
+                },
+                onAttachmentInterrupted: { message in
+                    if let onAttachmentInterrupted {
+                        onAttachmentInterrupted(message)
+                    } else {
+                        issue = message
+                    }
                 },
                 onDismiss: { onDismiss?() },
                 statusCard: { state in remoteStatusCard(state) },
@@ -543,6 +568,7 @@ struct RemoteOrbieConversation: View {
 
     private func select(_ id: String) {
         guard id != conversation else { return }
+        onConversationSwitch?()
         conversation = id
         snapshot = nil
         pagination = ChatPaginationState()
