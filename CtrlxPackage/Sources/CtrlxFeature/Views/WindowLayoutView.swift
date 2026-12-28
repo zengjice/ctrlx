@@ -30,17 +30,13 @@
         @Environment(\.colorSchemeContrast) private var colorSchemeContrast
         @Environment(\.agentWorkflowNavigation) private var workflowNavigation
         @Environment(\.openAgentWorkflowsSheet) private var openAgentWorkflowsSheet
+        @Environment(\.roomNotesSheetPresenter) private var notesSheetPresenter
+        @Environment(\.iosRoomNavigationEpoch) private var roomNavigationEpoch
 
         /// The currently selected window within the session
         @State private var selectedWindowId: String?
         @State private var didPrepareEntrySelection = false
         @State private var pendingFileLink: TerminalFileLinkRequest?
-        private struct NotesPresentation: Identifiable {
-            let id: UUID
-            let title: String
-            let newNote: Bool
-        }
-
         private struct ArchivedAgentsPresentation: Identifiable {
             let id: UUID
             let title: String
@@ -59,7 +55,7 @@
             let closesSession: Bool
         }
 
-        @State private var notesPresentation: NotesPresentation?
+        @State private var fallbackNotesPresentation: RoomNotesSheetPresenter.Presentation?
         @State private var archivedAgentsPresentation: ArchivedAgentsPresentation?
         @State private var pendingArchivedRoomNavigation: RoomNavigation?
         @State private var pendingArchivedLaunchTarget: PendingArchivedLaunchTarget?
@@ -148,6 +144,7 @@
         /// Service for the active pane's Claude session (nil if no session)
         @State private var activeService: SessionDetailService?
         @State private var isViewVisible = false
+        @State private var noteTerminalWorkspaceLifetime = IOSRoomNoteWorkspaceLifetime()
 
         @State private var roomInfoSource: RoomInfoSource?
         @State private var isApprovingHooks = false
@@ -496,9 +493,13 @@
             roomInfoSource.map { containsVisiblePane($0.pane) } == true
         }
 
+        private var isNotesSheetPresented: Bool {
+            fallbackNotesPresentation != nil || notesSheetPresenter?.isPresented == true
+        }
+
         private var terminalInputSuspension: TerminalInputSuspension {
             .init(
-                external: !terminalIsVisible || artifactPreview != nil || notesPresentation != nil || archivedAgentsPresentation != nil || pendingArchiveNoteWindow != nil,
+                external: !terminalIsVisible || artifactPreview != nil || isNotesSheetPresented || archivedAgentsPresentation != nil || pendingArchiveNoteWindow != nil,
                 quickActionEditor: quickActionPresentation.suspendsTerminalInput
             )
         }
@@ -519,7 +520,7 @@
         private var canAcknowledgeCompletion: Bool {
             isViewVisible && visibleTerminalWindow != nil && scenePhase == .active
                 && !showsTabPanel && copySnapshotPaneID == nil && !creationSheetIsPresented && roomInfoSource == nil
-                && notesPresentation == nil && archivedAgentsPresentation == nil && pendingArchiveNoteWindow == nil && pendingArchiveCloseRecovery == nil && !artifactPreviewIsPresented && pendingFileLink == nil && renamingWindow == nil
+                && !isNotesSheetPresented && archivedAgentsPresentation == nil && pendingArchiveNoteWindow == nil && pendingArchiveCloseRecovery == nil && !artifactPreviewIsPresented && pendingFileLink == nil && renamingWindow == nil
                 && closeConfirmation == nil && logoutConfirmation == nil && commandError == nil && hookTrustMessage == nil
                 && terminalLinkOrAlertPaneIDs.isEmpty && !attachmentPresentationIsActive && pendingBrowserLink == nil
         }
@@ -721,7 +722,7 @@
             .sensoryFeedback(.impact(weight: .light), trigger: edgeBounceFeedback)
             .modifier(TerminalVoiceInputOverlay(
                 session: voiceSession, context: activePhraseContext,
-                isSuspended: !terminalIsVisible || chatPaneIDs.contains(activePaneId ?? "") || artifactPreview != nil || notesPresentation != nil || archivedAgentsPresentation != nil || pendingArchiveNoteWindow != nil || quickActionPresentation.isPresented,
+                isSuspended: !terminalIsVisible || chatPaneIDs.contains(activePaneId ?? "") || artifactPreview != nil || isNotesSheetPresented || archivedAgentsPresentation != nil || pendingArchiveNoteWindow != nil || quickActionPresentation.isPresented,
                 insert: insertVoiceTranscript
             ))
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -1020,13 +1021,13 @@
                     }
                 }
                 .onDisappear(perform: saveFileWorkspace)
-                .sheet(item: $notesPresentation) { presentation in
+                .sheet(item: $fallbackNotesPresentation) { presentation in
                     RoomNotesView(
-                        access: relayClient.roomNotesAccess(roomID: presentation.id),
+                        access: presentation.access,
                         title: presentation.title,
                         newNote: presentation.newNote,
-                        terminalSender: roomNoteTerminalSender(for: presentation.id),
-                        close: { notesPresentation = nil }
+                        terminalSender: presentation.terminalSender,
+                        close: { fallbackNotesPresentation = nil }
                     )
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
@@ -1422,9 +1423,13 @@
 
         private var terminalLifecycleContent: some View {
             WindowLayoutContent { presentedContent }
+                .onAppear {
+                    noteTerminalWorkspaceLifetime.activate()
+                }
                 .task {
                     guard !Task.isCancelled else { return }
                     isViewVisible = true
+                    noteTerminalWorkspaceLifetime.activate()
                     reconcileWindowSelection(candidates: windowSelectionCandidates)
                     saveRecoverySelection()
                     fileWorkspaces.selectSession(fileWorkspace.recoveryReference)
@@ -1546,6 +1551,7 @@
                 }
                 .onDisappear {
                     isViewVisible = false
+                    noteTerminalWorkspaceLifetime.deactivate()
                     // A delayed creation reply must not redirect a later visit.
                     cancelCreationFollowUp()
                     browserSelection.cancelPendingCloses()
@@ -1836,15 +1842,30 @@
         }
 
         private func roomNoteTerminalSender(for roomID: UUID) -> RoomNoteTerminalSender {
-            RoomNoteTerminalSender(
-                canSendImages: { relayClient.hostSupportsRoomNoteImages },
-                lockTarget: { lockRoomNoteTerminalTarget(for: roomID) }
+            let workspaceLifetime = noteTerminalWorkspaceLifetime
+            let navigationEpochRef = roomNavigationEpoch
+            return IOSRoomNoteTerminalGuard.makeSender(
+                roomID: roomID,
+                workspace: workspaceLifetime,
+                navigationEpoch: { navigationEpochRef?.value ?? 0 },
+                canSendImages: { connectionManager.connection(for: hostId)?.relayClient.hostSupportsRoomNoteImages == true },
+                currentSnapshot: { currentRoomNoteTerminalSnapshot(for: roomID) },
+                paste: { content, locked, validateTarget in
+                    try await relayClient.pasteRoomNote(
+                        content,
+                        paneID: locked.paneID,
+                        binding: locked.binding,
+                        expectedEpoch: locked.epoch,
+                        validateTarget: validateTarget
+                    )
+                }
             )
         }
 
-        private func lockRoomNoteTerminalTarget(for roomID: UUID) -> RoomNoteTerminalTarget? {
+        private func currentRoomNoteTerminalSnapshot(for roomID: UUID) -> IOSRoomNoteTerminalGuard.Snapshot? {
             guard
                 sharedTabSessionID == roomID,
+                connectionManager.connection(for: hostId)?.relayClient === relayClient,
                 relayClient.isHostConnected,
                 relayClient.hostSupportsTerminalPaste,
                 relayClient.workspaceInputState.supportsIdentity,
@@ -1852,29 +1873,13 @@
                 let paneID = activePaneId ?? visibleTerminalWindow?.activePane?.paneId else { return nil }
             let binding = relayClient.workspaceInputState.binding(paneID: paneID)
             guard case let .pane(_, _, identity) = binding, identity.sessionID == roomID else { return nil }
-            let lockedEpoch = relayClient.hostConnectionEpoch
-            let canSendImages = relayClient.hostSupportsRoomNoteImages
-            return RoomNoteTerminalTarget(canSendImages: canSendImages) { content in
-                let isTargetStillActive: @MainActor () -> Bool = {
-                    sharedTabSessionID == roomID &&
-                        terminalIsVisible &&
-                        (activePaneId ?? visibleTerminalWindow?.activePane?.paneId) == paneID &&
-                        relayClient.isHostConnected &&
-                        relayClient.hostSupportsTerminalPaste &&
-                        relayClient.hostConnectionEpoch == lockedEpoch &&
-                        relayClient.workspaceInputState.binding(paneID: paneID) == binding
-                }
-                guard isTargetStillActive() else {
-                    throw RoomNotesWire.Failure("The target terminal changed, disconnected, or closed. Try sending again.")
-                }
-                try await relayClient.pasteRoomNote(
-                    content,
-                    paneID: paneID,
-                    binding: binding,
-                    expectedEpoch: lockedEpoch,
-                    validateTarget: isTargetStillActive
-                )
-            }
+            return IOSRoomNoteTerminalGuard.Snapshot(
+                roomID: roomID,
+                paneID: paneID,
+                binding: binding,
+                epoch: relayClient.hostConnectionEpoch,
+                canSendImages: relayClient.hostSupportsRoomNoteImages
+            )
         }
 
         private func legacyWindowShortcutButtons(_ window: TmuxWindow?, scope: WindowShortcutScope) -> some View {
@@ -1967,7 +1972,17 @@
 
         private func showRoomNotes(newNote: Bool) {
             guard let id = sharedTabSessionID, relayClient.isHostConnected, relayClient.hostSupportsRoomNotes else { return }
-            notesPresentation = .init(id: id, title: sessionName, newNote: newNote)
+            let presentation = RoomNotesSheetPresenter.Presentation(
+                access: connectionManager.liveRoomNotesAccess(hostID: hostId, roomID: id),
+                title: sessionName,
+                newNote: newNote,
+                terminalSender: roomNoteTerminalSender(for: id)
+            )
+            if let notesSheetPresenter {
+                notesSheetPresenter.present(presentation)
+            } else {
+                fallbackNotesPresentation = presentation
+            }
         }
 
         private func showArchivedAgents() {
@@ -2734,7 +2749,7 @@
                 let responseState = activeService?.responseState else { return false }
             return responseState.request.isBlocking
                 && AgentInputPresentation.showsResponseForm(
-                    isBlocking: true,
+                    for: responseState.request,
                     quickInputEnabled: settings.agentQuickInputEnabled,
                     keyboardActive: isKeyboardActive
                 )
@@ -2755,7 +2770,7 @@
                     let activeService,
                     let responseState = activeService.responseState,
                     AgentInputPresentation.showsResponseForm(
-                        isBlocking: responseState.request.isBlocking,
+                        for: responseState.request,
                         quickInputEnabled: settings.agentQuickInputEnabled,
                         keyboardActive: isKeyboardActive
                     ) {
@@ -3172,7 +3187,9 @@
         // MARK: - Active Pane Service
 
         private var activeRoomHasBlockingForm: Bool {
-            activeService?.session?.state.openForm?.request.isBlocking == true
+            activeService?.session?.state.openForm.map {
+                AgentInputPresentation.supportsTerminalResponseForm($0.request) && $0.request.isBlocking
+            } == true
         }
 
         private func markVisibleTerminalHandled() {

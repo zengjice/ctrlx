@@ -876,7 +876,7 @@
         }
 
         private var providerSettingsSection: some View {
-            let subscriptionPrefix: String = switch pluginID {
+            let subscriptionPrefix = switch pluginID {
             case ClaudeCodePluginCore.pluginID: "Anthropic"
             case AntigravityPluginCore.pluginID: "Google"
             default: "OpenAI"
@@ -947,7 +947,8 @@
                     }
                 }
 
-                if pluginID == AntigravityPluginCore.pluginID
+                if
+                    pluginID == AntigravityPluginCore.pluginID
                     && (hasLegacyAntigravityGeminiKey || vaultLegacyGemini != nil)
                     && !providers.contains(where: { $0.providerID == AntigravitySettings.legacyGeminiProviderID }) {
                     let geminiOutOfSync = coordinator.isVaultPolicyOutOfSync(
@@ -1381,28 +1382,29 @@
                             defaultProviderID = nil
                         }
                         let snapshot = formSnapshot()
-                        if let persistError = await coordinator.updatePluginSettings(id: targetPluginID, transform: { committedData in
-                            let latestDefault = targetPluginID == AntigravityPluginCore.pluginID
-                                ? AntigravitySettings.decode(from: committedData).effectiveSettingsDefaultProviderID()
-                                : PluginAgentSettingsPersistence.committedDefaultProviderID(
+                        if
+                            let persistError = await coordinator.updatePluginSettings(id: targetPluginID, transform: { committedData in
+                                let latestDefault = targetPluginID == AntigravityPluginCore.pluginID
+                                    ? AntigravitySettings.decode(from: committedData).effectiveSettingsDefaultProviderID()
+                                    : PluginAgentSettingsPersistence.committedDefaultProviderID(
+                                        pluginID: targetPluginID,
+                                        settingsData: committedData
+                                    )
+                                capturedCommittedDefault = latestDefault
+                                capturedRollbackTarget = PluginAgentSettingsPersistence.committedProviderDraft(
                                     pluginID: targetPluginID,
+                                    providerID: targetProviderID,
                                     settingsData: committedData
+                                ) ?? provider
+                                let clearDefault = (latestDefault == targetProviderID)
+                                return PluginAgentSettingsPersistence.encode(
+                                    pluginID: targetPluginID,
+                                    form: snapshot,
+                                    committedSettingsData: committedData,
+                                    explicitDefaultOverride: clearDefault ? .some(nil) : nil,
+                                    providerMutation: .remove(targetProviderID)
                                 )
-                            capturedCommittedDefault = latestDefault
-                            capturedRollbackTarget = PluginAgentSettingsPersistence.committedProviderDraft(
-                                pluginID: targetPluginID,
-                                providerID: targetProviderID,
-                                settingsData: committedData
-                            ) ?? provider
-                            let clearDefault = (latestDefault == targetProviderID)
-                            return PluginAgentSettingsPersistence.encode(
-                                pluginID: targetPluginID,
-                                form: snapshot,
-                                committedSettingsData: committedData,
-                                explicitDefaultOverride: clearDefault ? .some(nil) : nil,
-                                providerMutation: .remove(targetProviderID)
-                            )
-                        }) {
+                            }) {
                             providers = previousProviders
                             modelShortcutDefaults = previousShortcuts
                             defaultProviderID = previousDefault
@@ -1428,8 +1430,9 @@
                         }
                     }
                 )
-                if targetPluginID == AntigravityPluginCore.pluginID,
-                   targetProviderID == AntigravitySettings.legacyGeminiProviderID {
+                if
+                    targetPluginID == AntigravityPluginCore.pluginID,
+                    targetProviderID == AntigravitySettings.legacyGeminiProviderID {
                     await coordinator.refreshLegacyAntigravityGeminiKeyState(republish: false)
                 }
                 if error == nil {
@@ -1681,13 +1684,14 @@
                 let path = try await SettingsCommandValidation.resolve(draft, preserveCommandName: true)
                 let id = pluginID
                 let snapshot = formSnapshot(commandPath: path)
-                if let error = await coordinator.updatePluginSettings(id: id, transform: { committedData in
-                    PluginAgentSettingsPersistence.encode(
-                        pluginID: id,
-                        form: snapshot,
-                        committedSettingsData: committedData
-                    )
-                }) {
+                if
+                    let error = await coordinator.updatePluginSettings(id: id, transform: { committedData in
+                        PluginAgentSettingsPersistence.encode(
+                            pluginID: id,
+                            form: snapshot,
+                            committedSettingsData: committedData
+                        )
+                    }) {
                     writeError = error
                     return
                 }
@@ -1725,7 +1729,7 @@
             panel.canChooseFiles = false
             panel.canChooseDirectories = true
             panel.allowsMultipleSelection = false
-            panel.showsHiddenFiles = true
+            panel.showsHiddenFiles = FileOpeningPreferences.currentShowHiddenFilesByDefault()
             panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
             panel.message = "Select an additional config folder for \(agentDisplayName)"
             panel.prompt = "Add Folder"
@@ -2157,8 +2161,9 @@
             } else {
                 candidate = formDefaultProviderID
             }
-            if ManagedAccountPlugin(rawValue: pluginID) != nil,
-               ManagedSubscriptionProviderID.isOfficialSubscription(candidate, pluginID: pluginID) {
+            if
+                ManagedAccountPlugin(rawValue: pluginID) != nil,
+                ManagedSubscriptionProviderID.isOfficialSubscription(candidate, pluginID: pluginID) {
                 return nil
             }
             return candidate
@@ -2220,9 +2225,10 @@
             originalLoadedLegacyKey: String?
         ) -> String {
             let trimmed = currentInput.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !isNew,
-               let originalLoadedLegacyKey,
-               trimmed == originalLoadedLegacyKey {
+            if
+                !isNew,
+                let originalLoadedLegacyKey,
+                trimmed == originalLoadedLegacyKey {
                 return ""
             }
             return trimmed
@@ -2333,7 +2339,8 @@
 
             if effectiveUsesVault, !trimmedKey.isEmpty, let normalizedHTTPS {
                 do {
-                    if desiredAccessPolicy != nil
+                    if
+                        desiredAccessPolicy != nil
                         || expectedVaultRevision != .any
                         || expectedKeychainRevision != nil
                         || expectedCurrentPolicy != .any {
@@ -2374,12 +2381,13 @@
                     await rollbackSettings(original, providerID)
                     return error.localizedDescription
                 }
-            } else if effectiveUsesVault,
-                      trimmedKey.isEmpty,
-                      isExistingVaultManaged,
-                      let normalizedHTTPS,
-                      let desiredAccessPolicy,
-                      desiredAccessPolicy != existingAccessPolicy {
+            } else if
+                effectiveUsesVault,
+                trimmedKey.isEmpty,
+                isExistingVaultManaged,
+                let normalizedHTTPS,
+                let desiredAccessPolicy,
+                desiredAccessPolicy != existingAccessPolicy {
                 do {
                     // R06: Pass opened snapshot's index + Keychain revision +
                     // Keychain policy expectations + URL + authHeader so stale
@@ -2951,27 +2959,28 @@
             candidate.contextWindowTokens = contextWindowTokens
 
             var didMutateVault = false
-            if let saveError = await AgentProviderSaveWorkflow.commit(
-                pluginID: presentation.pluginID,
-                original: presentation.original,
-                draft: candidate,
-                trimmedKey: submittedKey,
-                usesWriteOnlyVault: canUseVault,
-                isExistingVaultManaged: isExistingVaultManaged,
-                isLoopback: loopback,
-                isClaude: isClaude,
-                desiredAccessPolicy: effectiveUsesVault ? accessPolicy : nil,
-                existingAccessPolicy: isExistingVaultManaged ? initialAccessPolicy : nil,
-                expectedVaultRevision: initialRevisionExpectation,
-                expectedKeychainRevision: initialKeychainRevisionExpectation,
-                expectedCurrentPolicy: initialCurrentPolicyExpectation,
-                onPartialCommit: onPartialCommit,
-                onVaultMutated: { didMutateVault = true },
-                secrets: secrets,
-                vaultHelper: vaultHelper,
-                persistSettings: onSave,
-                rollbackSettings: onRollback
-            ) {
+            if
+                let saveError = await AgentProviderSaveWorkflow.commit(
+                    pluginID: presentation.pluginID,
+                    original: presentation.original,
+                    draft: candidate,
+                    trimmedKey: submittedKey,
+                    usesWriteOnlyVault: canUseVault,
+                    isExistingVaultManaged: isExistingVaultManaged,
+                    isLoopback: loopback,
+                    isClaude: isClaude,
+                    desiredAccessPolicy: effectiveUsesVault ? accessPolicy : nil,
+                    existingAccessPolicy: isExistingVaultManaged ? initialAccessPolicy : nil,
+                    expectedVaultRevision: initialRevisionExpectation,
+                    expectedKeychainRevision: initialKeychainRevisionExpectation,
+                    expectedCurrentPolicy: initialCurrentPolicyExpectation,
+                    onPartialCommit: onPartialCommit,
+                    onVaultMutated: { didMutateVault = true },
+                    secrets: secrets,
+                    vaultHelper: vaultHelper,
+                    persistSettings: onSave,
+                    rollbackSettings: onRollback
+                ) {
                 errorMessage = saveError
                 return
             }

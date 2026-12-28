@@ -1,5 +1,7 @@
 import AppKit
 import ConcurrencyExtras
+import CryptoKit
+import CtrlxEncryption
 import CtrlxNetworking
 import Dependencies
 import Foundation
@@ -1080,6 +1082,786 @@ struct RoomNotesUXRedesignTests {
         }
     }
 
+    @Test("Cross-room New Note requests during an in-flight save serialize to the latest target without dropping either room")
+    func crossRoomSwitchWhileSavingOpensLatestTarget() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let store = AgentNotesStore()
+            let scopeA = RoomNoteScope(hostID: nil, roomID: UUID())
+            let scopeB = RoomNoteScope(hostID: nil, roomID: UUID())
+            let scopeC = RoomNoteScope(hostID: nil, roomID: UUID())
+            _ = try store.save("Existing A note", for: scopeA)
+
+            var saveStarted = false
+            var releaseSave: CheckedContinuation<Void, Never>?
+            let delayedAccessA = RoomNotesAccess(
+                revision: { store.revision },
+                perform: { operation in
+                    if case .save = operation {
+                        saveStarted = true
+                        await withCheckedContinuation { continuation in
+                            releaseSave = continuation
+                        }
+                    }
+                    return try store.apply(operation, for: scopeA)
+                }
+            )
+
+            let parent = KeyWindow(contentRect: .init(x: -10_000, y: -10_000, width: 1_000, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            parent.isReleasedWhenClosed = false
+            parent.contentView = NSTextView()
+            parent.makeKeyAndOrderFront(nil)
+            let controller = AgentNotesPanelController { frame in
+                TestPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
+            }
+            controller.attach(to: parent)
+            defer {
+                controller.window?.contentView = nil
+                controller.window?.close()
+                parent.close()
+            }
+
+            let shortcuts = MacKeyboardShortcuts(preferences: .inMemory())
+            await controller.show(scope: scopeA, access: delayedAccessA, title: "Room A", newNote: true, shortcuts: shortcuts)
+            let panelA = try #require(controller.window)
+            panelA.setFrameOrigin(.init(x: -10_000, y: -10_000))
+            let contentA = try #require(panelA.contentView)
+            let editorA = try await Self.waitForEditor(in: contentA)
+            editorA.insertText("Unsaved draft in Room A", replacementRange: .init(location: NSNotFound, length: 0))
+
+            // Start switching to Room B (begins async save of Room A), then immediately request Room C while A is still saving.
+            let switchB = Task {
+                await controller.show(scope: scopeB, access: store.access(for: scopeB), title: "Room B", newNote: true, shortcuts: shortcuts)
+            }
+            try await Self.wait { saveStarted }
+            await controller.show(scope: scopeC, access: store.access(for: scopeC), title: "Room C", newNote: true, shortcuts: shortcuts)
+
+            // Unblock Room A's save -> Room A disposes, superseded Room B is skipped, and Room C opens cleanly.
+            releaseSave?.resume()
+            releaseSave = nil
+            await switchB.value
+
+            let panelC = try #require(controller.window)
+            #expect(panelC !== panelA)
+            panelC.setFrameOrigin(.init(x: -10_000, y: -10_000))
+            try await Self.wait {
+                Self.values(in: panelC).contains("Room C") && Self.editor(in: panelC.contentView ?? NSView()) != nil
+            }
+            #expect(store.notes(for: scopeA).contains { $0.content.plainText == "Unsaved draft in Room A" })
+        }
+    }
+
+    @Test("Cross-room New Note switch preserves the active draft and aborts switching when the in-flight save fails")
+    func crossRoomSwitchPreservesDraftWhenInFlightSaveFails() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let store = AgentNotesStore()
+            let scopeA = RoomNoteScope(hostID: nil, roomID: UUID())
+            let scopeB = RoomNoteScope(hostID: nil, roomID: UUID())
+            let scopeC = RoomNoteScope(hostID: nil, roomID: UUID())
+
+            var saveStarted = false
+            var releaseSave: CheckedContinuation<Void, Never>?
+            let failingAccessA = RoomNotesAccess(
+                revision: { store.revision },
+                perform: { operation in
+                    if case .save = operation {
+                        saveStarted = true
+                        await withCheckedContinuation { continuation in
+                            releaseSave = continuation
+                        }
+                        throw RoomNotesWire.Failure("Disk full")
+                    }
+                    return try store.apply(operation, for: scopeA)
+                }
+            )
+
+            let parent = KeyWindow(contentRect: .init(x: -10_000, y: -10_000, width: 1_000, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            parent.isReleasedWhenClosed = false
+            parent.contentView = NSTextView()
+            parent.makeKeyAndOrderFront(nil)
+            let controller = AgentNotesPanelController { frame in
+                TestPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
+            }
+            controller.attach(to: parent)
+            defer {
+                controller.window?.contentView = nil
+                controller.window?.close()
+                parent.close()
+            }
+
+            let shortcuts = MacKeyboardShortcuts(preferences: .inMemory())
+            await controller.show(scope: scopeA, access: failingAccessA, title: "Room A", newNote: true, shortcuts: shortcuts)
+            let panelA = try #require(controller.window)
+            panelA.setFrameOrigin(.init(x: -10_000, y: -10_000))
+            let contentA = try #require(panelA.contentView)
+            let editorA = try await Self.waitForEditor(in: contentA)
+            editorA.insertText("Draft that must survive failure", replacementRange: .init(location: NSNotFound, length: 0))
+
+            let switchB = Task {
+                await controller.show(scope: scopeB, access: store.access(for: scopeB), title: "Room B", newNote: true, shortcuts: shortcuts)
+            }
+            try await Self.wait { saveStarted }
+            await controller.show(scope: scopeC, access: store.access(for: scopeC), title: "Room C", newNote: true, shortcuts: shortcuts)
+
+            releaseSave?.resume()
+            releaseSave = nil
+            await switchB.value
+
+            #expect(controller.window === panelA)
+            #expect(panelA.isVisible)
+            #expect(Self.editor(in: contentA)?.string == "Draft that must survive failure")
+        }
+    }
+
+    @Test("AppSettings showHiddenFilesByDefault defaults to true, persists false, and is discoverable in SettingsSearch")
+    func fileOpeningHiddenFilesSettingAndSearch() {
+        let preferences = PreferencesService.inMemory()
+        withDependencies { $0[PreferencesService.self] = preferences } operation: {
+            let settings = AppSettings()
+            #expect(settings.showHiddenFilesByDefault)
+            #expect(FileOpeningPreferences.showHiddenFilesByDefault(in: preferences))
+
+            settings.showHiddenFilesByDefault = false
+            #expect(preferences.optionalBool(FileOpeningPreferences.showHiddenFilesByDefaultKey) == false)
+            #expect(!FileOpeningPreferences.showHiddenFilesByDefault(in: preferences))
+            #expect(!AppSettings().showHiddenFilesByDefault)
+
+            #expect(SettingsSearchItem.matching("hidden").contains { $0.section == .fileOpening })
+            #expect(SettingsSearchItem.matching("隐藏").contains { $0.section == .fileOpening })
+        }
+    }
+
+    @Test("Panel-initiated Cmd+S save coordinates cross-room switch on success and preserves draft on failure", arguments: [false, true])
+    func panelInitiatedSaveCoordinatesCrossRoomSwitchAndFailure(shouldFailSave: Bool) async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let store = AgentNotesStore()
+            let scopeA = RoomNoteScope(hostID: nil, roomID: UUID())
+            let scopeB = RoomNoteScope(hostID: nil, roomID: UUID())
+            var saveStarted = false
+            var releaseSave: CheckedContinuation<Void, Never>?
+            let delayedAccessA = RoomNotesAccess(
+                revision: { store.revision },
+                perform: { operation in
+                    if case .save = operation {
+                        saveStarted = true
+                        await withCheckedContinuation { continuation in
+                            releaseSave = continuation
+                        }
+                        if shouldFailSave {
+                            throw RoomNotesWire.Failure("Disk full")
+                        }
+                    }
+                    return try store.apply(operation, for: scopeA)
+                }
+            )
+
+            let parent = KeyWindow(contentRect: .init(x: -10_000, y: -10_000, width: 1_000, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            parent.isReleasedWhenClosed = false
+            parent.contentView = NSTextView()
+            parent.makeKeyAndOrderFront(nil)
+            let controller = AgentNotesPanelController { frame in
+                TestPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
+            }
+            controller.attach(to: parent)
+            defer {
+                controller.window?.contentView = nil
+                controller.window?.close()
+                parent.close()
+            }
+
+            let shortcuts = MacKeyboardShortcuts(preferences: .inMemory())
+            await controller.show(scope: scopeA, access: delayedAccessA, title: "Room A", newNote: true, shortcuts: shortcuts)
+            let panelA = try #require(controller.window)
+            panelA.setFrameOrigin(.init(x: -10_000, y: -10_000))
+            let contentA = try #require(panelA.contentView)
+            let editorA = try await Self.waitForEditor(in: contentA)
+            let draftText = shouldFailSave ? "Cmd+S failing draft" : "Cmd+S succeeded draft"
+            editorA.insertText(draftText, replacementRange: .init(location: NSNotFound, length: 0))
+
+            // Trigger panel-initiated Cmd+S while controller.isTransitioning is still false.
+            let saveEvent = try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.command],
+                timestamp: 0, windowNumber: panelA.windowNumber, context: nil,
+                characters: "s", charactersIgnoringModifiers: "s",
+                isARepeat: false, keyCode: 1
+            ))
+            #expect(panelA.performKeyEquivalent(with: saveEvent))
+            try await Self.wait { saveStarted }
+
+            // Click Room B New Note while Room A's panel-initiated save is still in flight.
+            let switchB = Task {
+                await controller.show(scope: scopeB, access: store.access(for: scopeB), title: "Room B", newNote: true, shortcuts: shortcuts)
+            }
+            try await Task.sleep(for: .milliseconds(40))
+            releaseSave?.resume()
+            releaseSave = nil
+            await switchB.value
+
+            if shouldFailSave {
+                #expect(controller.window === panelA)
+                #expect(panelA.isVisible)
+                #expect(Self.editor(in: contentA)?.string == draftText)
+            } else {
+                let panelB = try #require(controller.window)
+                #expect(panelB !== panelA)
+                panelB.setFrameOrigin(.init(x: -10_000, y: -10_000))
+                try await Self.wait {
+                    Self.values(in: panelB).contains("Room B") && Self.editor(in: panelB.contentView ?? NSView()) != nil
+                }
+                #expect(store.notes(for: scopeA).contains { $0.content.plainText == draftText })
+            }
+        }
+    }
+
+    @Test("Consecutive dismiss calls during an in-flight save do not close the subsequent show")
+    func consecutiveDismissCallsDoNotCloseNextShow() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let store = AgentNotesStore()
+            let scopeA = RoomNoteScope(hostID: nil, roomID: UUID())
+            let scopeB = RoomNoteScope(hostID: nil, roomID: UUID())
+
+            var saveStarted = false
+            var releaseSave: CheckedContinuation<Void, Never>?
+            let delayedAccessA = RoomNotesAccess(
+                revision: { store.revision },
+                perform: { operation in
+                    if case .save = operation {
+                        saveStarted = true
+                        await withCheckedContinuation { continuation in
+                            releaseSave = continuation
+                        }
+                    }
+                    return try store.apply(operation, for: scopeA)
+                }
+            )
+
+            let parent = KeyWindow(contentRect: .init(x: -10_000, y: -10_000, width: 1_000, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            parent.isReleasedWhenClosed = false
+            parent.contentView = NSTextView()
+            parent.makeKeyAndOrderFront(nil)
+            let controller = AgentNotesPanelController { frame in
+                TestPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
+            }
+            controller.attach(to: parent)
+            defer {
+                controller.window?.contentView = nil
+                controller.window?.close()
+                parent.close()
+            }
+
+            let shortcuts = MacKeyboardShortcuts(preferences: .inMemory())
+            await controller.show(scope: scopeA, access: delayedAccessA, title: "Room A", newNote: true, shortcuts: shortcuts)
+            let panelA = try #require(controller.window)
+            panelA.setFrameOrigin(.init(x: -10_000, y: -10_000))
+            let contentA = try #require(panelA.contentView)
+            let editorA = try await Self.waitForEditor(in: contentA)
+            editorA.insertText("Draft before double dismiss", replacementRange: .init(location: NSNotFound, length: 0))
+
+            // Simulate consecutive room switches triggering overlapping dismiss() calls.
+            controller.dismiss()
+            try await Self.wait { saveStarted }
+            controller.dismiss()
+
+            releaseSave?.resume()
+            releaseSave = nil
+            try await Self.wait { controller.window == nil }
+            try await Task.sleep(for: .milliseconds(50))
+
+            // Subsequent New Note request must remain visible and not be closed by stale pendingDismiss.
+            await controller.show(scope: scopeB, access: store.access(for: scopeB), title: "Room B", newNote: true, shortcuts: shortcuts)
+            let panelB = try #require(controller.window)
+            panelB.setFrameOrigin(.init(x: -10_000, y: -10_000))
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(controller.window === panelB)
+            #expect(panelB.isVisible)
+            try await Self.wait {
+                Self.values(in: panelB).contains("Room B") && Self.editor(in: panelB.contentView ?? NSView()) != nil
+            }
+            #expect(store.notes(for: scopeA).contains { $0.content.plainText == "Draft before double dismiss" })
+        }
+    }
+
+    @Test("Unpairing a Host while editing a Room Note keeps the draft mounted, blocks saving, and leaves Copy and Discard usable")
+    func liveRoomNotesAccessPreservesDraftAfterHostUnpair() async throws {
+        var copied: RoomNoteContent?
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[RoomNoteClipboardClient.self] = .init(hasContent: { copied != nil }, read: { copied }, write: { copied = $0 })
+            $0.continuousClock = ImmediateClock()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let manager = try await ViewerConnectionManager()
+            let partnerKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let host = PairedHost(
+                id: "unpair-host",
+                hostName: "Remote Mac",
+                username: "dev",
+                partnerPublicKey: partnerKey.base64EncodedString(),
+                partnerPublicKeyId: "k1"
+            )
+            let e2ee = try await E2EEService()
+            let connection = ViewerConnection(pairedDevice: host, e2eeService: e2ee)
+            var commandCount = 0
+            let emptyPayload = Data("[]".utf8)
+            connection.relayClient.testCommandHandler = { command in
+                commandCount += 1
+                return CommandResponseMessage(
+                    commandId: command.id,
+                    success: true,
+                    roomNotes: .chunk(.init(revision: UUID(), offset: 0, total: emptyPayload.count, data: emptyPayload))
+                )
+            }
+            manager.registerConnectionForTesting(connection)
+
+            let roomID = UUID()
+            let access = manager.liveRoomNotesAccess(hostID: host.id, roomID: roomID)
+            var closeHandler: ((Bool) async -> Bool)?
+            var closed = false
+            let window = Self.makeWindow()
+            let view = RoomNotesView(
+                access: access,
+                title: "Room A",
+                newNote: true,
+                terminalSender: nil,
+                registerClose: { closeHandler = $0 },
+                close: { closed = true }
+            ).transaction { $0.disablesAnimations = true }
+            window.contentView = NSHostingView(rootView: view)
+            window.orderBack(nil)
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+
+            let content = try #require(window.contentView)
+            let editor = try await Self.waitForEditor(in: content)
+            editor.insertText("Unsaved draft before unpair", replacementRange: .init(location: NSNotFound, length: 0))
+
+            // Remove Host connection just like ViewerConnectionManager.onUnpaired.
+            await manager.disconnect(from: host.id)
+            let commandsAtUnpair = commandCount
+
+            // Attempting to close/save must fail cleanly without sending to the removed Host or losing the draft.
+            let closeSucceeded = await closeHandler?(false)
+            #expect(closeSucceeded == false)
+            #expect(!closed)
+            #expect(commandCount == commandsAtUnpair)
+            #expect(Self.editor(in: content)?.string == "Unsaved draft before unpair")
+            try await Self.wait {
+                Self.values(in: window).contains { $0.contains("no longer paired") }
+            }
+
+            // User can still copy the draft to rescue it and explicitly discard to close.
+            try await Self.press("agent-note-editor-copy", in: window)
+            try await Self.wait { copied?.plainText == "Unsaved draft before unpair" }
+
+            try await Self.press("agent-note-editor-discard", in: window)
+            try await Self.wait { closed }
+        }
+    }
+
+    @Test("Same-room presentation save failure aborts queued cross-room switch without retrying", arguments: [false, true])
+    func sameRoomPresentationSaveFailureStopsQueuedSwitchWithoutRetrying(shouldFailFirstSave: Bool) async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let store = AgentNotesStore()
+            let scopeA = RoomNoteScope(hostID: nil, roomID: UUID())
+            let scopeB = RoomNoteScope(hostID: nil, roomID: UUID())
+
+            var saveCount = 0
+            var releaseFirstSave: CheckedContinuation<Void, Never>?
+            let delayedAccessA = RoomNotesAccess(
+                revision: { store.revision },
+                perform: { operation in
+                    if case .save = operation {
+                        saveCount += 1
+                        let attempt = saveCount
+                        if attempt == 1 {
+                            await withCheckedContinuation { continuation in
+                                releaseFirstSave = continuation
+                            }
+                            if shouldFailFirstSave {
+                                throw RoomNotesWire.Failure("Disk full")
+                            }
+                        }
+                    }
+                    return try store.apply(operation, for: scopeA)
+                }
+            )
+
+            let parent = KeyWindow(contentRect: .init(x: -10_000, y: -10_000, width: 1_000, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            parent.isReleasedWhenClosed = false
+            parent.contentView = NSTextView()
+            parent.makeKeyAndOrderFront(nil)
+            let controller = AgentNotesPanelController { frame in
+                TestPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
+            }
+            controller.attach(to: parent)
+            defer {
+                controller.window?.contentView = nil
+                controller.window?.close()
+                parent.close()
+            }
+
+            let shortcuts = MacKeyboardShortcuts(preferences: .inMemory())
+            await controller.show(scope: scopeA, access: delayedAccessA, title: "Room A", newNote: true, shortcuts: shortcuts)
+            let panelA = try #require(controller.window)
+            panelA.setFrameOrigin(.init(x: -10_000, y: -10_000))
+            let contentA = try #require(panelA.contentView)
+            let editorA = try await Self.waitForEditor(in: contentA)
+            editorA.insertText("Same-room draft", replacementRange: .init(location: NSNotFound, length: 0))
+
+            // 1. Trigger same-room New Note (suspends on save #1 inside registerPresentation -> beginNew).
+            let sameRoomShow = Task {
+                await controller.show(scope: scopeA, access: delayedAccessA, title: "Room A", newNote: true, shortcuts: shortcuts)
+            }
+            try await Self.wait { saveCount == 1 }
+
+            // 2. While save #1 is in flight, queue cross-room New Note for Room B.
+            await controller.show(scope: scopeB, access: store.access(for: scopeB), title: "Room B", newNote: true, shortcuts: shortcuts)
+
+            // 3. Release save #1 and verify failure stops without retry while success proceeds once to Room B.
+            releaseFirstSave?.resume()
+            releaseFirstSave = nil
+            await sameRoomShow.value
+
+            #expect(saveCount == 1)
+            if shouldFailFirstSave {
+                #expect(controller.window === panelA)
+                #expect(panelA.isVisible)
+                #expect(Self.editor(in: contentA)?.string == "Same-room draft")
+            } else {
+                let panelB = try #require(controller.window)
+                #expect(panelB !== panelA)
+                panelB.setFrameOrigin(.init(x: -10_000, y: -10_000))
+                try await Self.wait {
+                    Self.values(in: panelB).contains("Room B") && Self.editor(in: panelB.contentView ?? NSView()) != nil
+                }
+                #expect(store.notes(for: scopeA).contains { $0.content.plainText == "Same-room draft" })
+            }
+        }
+    }
+
+    @Test("Unpairing the last paired Host keeps the root-hosted Room Notes sheet mounted with its draft intact")
+    func lastPairedHostUnpairKeepsRootNotesSheetMountedWithDraft() async throws {
+        var copied: RoomNoteContent?
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[RoomNoteClipboardClient.self] = .init(hasContent: { copied != nil }, read: { copied }, write: { copied = $0 })
+            $0.continuousClock = ImmediateClock()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let manager = try await ViewerConnectionManager()
+            let partnerKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let host = PairedHost(
+                id: "only-host",
+                hostName: "Only Mac",
+                username: "dev",
+                partnerPublicKey: partnerKey.base64EncodedString(),
+                partnerPublicKeyId: "k-only"
+            )
+            let e2ee = try await E2EEService()
+            let connection = ViewerConnection(pairedDevice: host, e2eeService: e2ee)
+            var commandCount = 0
+            let emptyPayload = Data("[]".utf8)
+            connection.relayClient.testCommandHandler = { command in
+                commandCount += 1
+                return CommandResponseMessage(
+                    commandId: command.id,
+                    success: true,
+                    roomNotes: .chunk(.init(revision: UUID(), offset: 0, total: emptyPayload.count, data: emptyPayload))
+                )
+            }
+            manager.registerConnectionForTesting(connection)
+
+            let rootState = PairingRootState(pairedHostIDs: [host.id])
+            let presenter = RoomNotesSheetPresenter()
+            let clipboardClient = RoomNoteClipboardClient(hasContent: { copied != nil }, read: { copied }, write: { copied = $0 })
+            var closeHandler: ((Bool) async -> Bool)?
+            let window = Self.makeWindow()
+            window.contentView = NSHostingView(rootView: RootSheetShell(
+                state: rootState,
+                presenter: presenter,
+                clipboard: clipboardClient,
+                registerClose: { closeHandler = $0 }
+            ).transaction { $0.disablesAnimations = true })
+            window.orderBack(nil)
+            defer {
+                for sheet in window.sheets {
+                    window.endSheet(sheet)
+                    sheet.close()
+                }
+                window.contentView = nil
+                window.close()
+            }
+
+            try await Self.wait { Self.values(in: window).contains("Paired Main Root") }
+
+            presenter.present(.init(
+                access: manager.liveRoomNotesAccess(hostID: host.id, roomID: UUID()),
+                title: "Only Room",
+                newNote: true,
+                terminalSender: nil
+            ))
+            try await Self.wait { window.sheets.first != nil }
+            let sheetBefore = try #require(window.sheets.first)
+            let sheetContent = try #require(sheetBefore.contentView)
+            let editor = try await Self.waitForEditor(in: sheetContent)
+            editor.insertText("Last host unsaved draft", replacementRange: .init(location: NSNotFound, length: 0))
+
+            // Remove the LAST paired Host just like ContentView.onUnpaired -> settings.isPaired becomes false.
+            await manager.disconnect(from: host.id)
+            rootState.pairedHostIDs.removeAll { $0 == host.id }
+            #expect(!rootState.isPaired)
+            try await Self.wait { Self.values(in: window).contains("Pairing Root") }
+            let commandsAtUnpair = commandCount
+
+            // The root-hosted sheet remains the exact same mounted window with the draft preserved.
+            #expect(presenter.isPresented)
+            #expect(window.sheets.first === sheetBefore)
+            #expect(Self.editor(in: sheetContent)?.string == "Last host unsaved draft")
+
+            let closeSucceeded = await closeHandler?(false)
+            #expect(closeSucceeded == false)
+            #expect(presenter.isPresented)
+            #expect(commandCount == commandsAtUnpair)
+
+            try await Self.press("agent-note-editor-copy", in: sheetBefore)
+            try await Self.wait { copied?.plainText == "Last host unsaved draft" }
+
+            try await Self.press("agent-note-editor-discard", in: sheetBefore)
+            try await Self.wait { !presenter.isPresented }
+        }
+    }
+
+    @Test("Existing note unsaved changes after Host unpair expose Discard and exit with zero writes")
+    func existingNoteUnsavedChangesAfterUnpairCanCopyAndDiscardWithoutWrites() async throws {
+        var copied: RoomNoteContent?
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[RoomNoteClipboardClient.self] = .init(hasContent: { copied != nil }, read: { copied }, write: { copied = $0 })
+            $0.continuousClock = ImmediateClock()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let store = AgentNotesStore()
+            let roomID = UUID()
+            let existingID = try #require(try store.save("Original saved note", for: .init(hostID: nil, roomID: roomID)))
+
+            let manager = try await ViewerConnectionManager()
+            let partnerKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let host = PairedHost(
+                id: "existing-note-host",
+                hostName: "Remote Mac",
+                username: "dev",
+                partnerPublicKey: partnerKey.base64EncodedString(),
+                partnerPublicKeyId: "k-existing"
+            )
+            let e2ee = try await E2EEService()
+            let connection = ViewerConnection(pairedDevice: host, e2eeService: e2ee)
+            var commandCount = 0
+            connection.relayClient.testCommandHandler = { command in
+                commandCount += 1
+                guard case let .manageRoomNotes(request) = command.command else {
+                    return CommandResponseMessage.success(for: command.id)
+                }
+                do {
+                    let reply = try await store.handleRequest(request, senderID: "viewer-test", isAvailable: { true })
+                    return CommandResponseMessage(commandId: command.id, success: true, roomNotes: reply)
+                } catch {
+                    return CommandResponseMessage(commandId: command.id, success: false, error: error.localizedDescription)
+                }
+            }
+            manager.registerConnectionForTesting(connection)
+
+            let liveAccess = manager.liveRoomNotesAccess(hostID: host.id, roomID: roomID)
+            let localScope = RoomNoteScope(hostID: nil, roomID: roomID)
+            let localAccess = store.access(for: localScope)
+            var writeCount = 0
+            let access = RoomNotesAccess(
+                revision: { manager.connection(for: host.id) != nil ? localAccess.revision() : liveAccess.revision() },
+                supportsImages: { manager.connection(for: host.id) != nil ? localAccess.supportsImages() : liveAccess.supportsImages() },
+                supportsCompletion: { manager.connection(for: host.id) != nil ? localAccess.supportsCompletion() : liveAccess.supportsCompletion() },
+                supportsStatus: { manager.connection(for: host.id) != nil ? localAccess.supportsStatus() : liveAccess.supportsStatus() },
+                supportsDates: { manager.connection(for: host.id) != nil ? localAccess.supportsDates() : liveAccess.supportsDates() },
+                load: { operation in
+                    if manager.connection(for: host.id) == nil {
+                        return try await liveAccess.load(operation)
+                    }
+                    if case .save = operation {
+                        writeCount += 1
+                    }
+                    if case .saveContent = operation {
+                        writeCount += 1
+                    }
+                    return try await localAccess.load(operation)
+                },
+                content: { summary in
+                    if manager.connection(for: host.id) == nil {
+                        return try await liveAccess.content(summary)
+                    }
+                    return try await localAccess.content(summary)
+                },
+                perform: { operation in
+                    if manager.connection(for: host.id) == nil {
+                        return try await liveAccess.perform(operation)
+                    }
+                    if case .save = operation {
+                        writeCount += 1
+                    }
+                    if case .saveContent = operation {
+                        writeCount += 1
+                    }
+                    return try await localAccess.perform(operation)
+                }
+            )
+
+            var closeHandler: ((Bool) async -> Bool)?
+            var closed = false
+            let window = Self.makeWindow()
+            window.contentView = NSHostingView(rootView: RoomNotesView(
+                access: access,
+                title: "Existing Room",
+                newNote: false,
+                terminalSender: nil,
+                registerClose: { closeHandler = $0 },
+                close: { closed = true }
+            ).transaction { $0.disablesAnimations = true })
+            window.orderBack(nil)
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+
+            let content = try #require(window.contentView)
+            try await Self.press("agent-note-open-\(existingID)", in: window)
+            let editor = try await Self.waitForEditor(in: content)
+            #expect(editor.string == "Original saved note")
+            // Healthy existing-note editing does not clutter the header with Discard.
+            #expect(Self.node("agent-note-editor-discard", in: window) == nil)
+
+            editor.setSelectedRange(.init(location: editor.string.utf16.count, length: 0))
+            editor.insertText(" + edited offline", replacementRange: .init(location: editor.string.utf16.count, length: 0))
+
+            // Unpair the Host while editing the existing note.
+            await manager.disconnect(from: host.id)
+            let commandsAtUnpair = commandCount
+            let writesAtUnpair = writeCount
+
+            // Saving/closing must fail without writing to the unpaired Host and reveal Discard.
+            let closeBeforeDiscard = await closeHandler?(false)
+            #expect(closeBeforeDiscard == false)
+            #expect(!closed)
+            #expect(commandCount == commandsAtUnpair)
+            #expect(writeCount == writesAtUnpair)
+            #expect(Self.editor(in: content)?.string == "Original saved note + edited offline")
+            try await Self.wait {
+                Self.values(in: window).contains { $0.contains("no longer paired") }
+            }
+            _ = try await Self.waitFor("agent-note-editor-discard", in: window)
+
+            // User can rescue modified text via Copy, then Discard and exit cleanly with zero writes.
+            try await Self.press("agent-note-editor-copy", in: window)
+            try await Self.wait { copied?.plainText == "Original saved note + edited offline" }
+
+            try await Self.press("agent-note-editor-discard", in: window)
+            try await Self.wait { Self.editor(in: content) == nil }
+            #expect(commandCount == commandsAtUnpair)
+            #expect(writeCount == writesAtUnpair)
+
+            let closeAfterDiscard = await closeHandler?(false)
+            #expect(closeAfterDiscard == true)
+            #expect(closed)
+            #expect(commandCount == commandsAtUnpair)
+            #expect(writeCount == writesAtUnpair)
+        }
+    }
+
+    @Test("SidebarRoomNewNoteContainer invokes New Note action without selecting the room and hides action when unavailable")
+    func sidebarRoomNewNoteActionDoesNotSelectRoom() async throws {
+        _ = NSApplication.shared
+        NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+        var selectedCount = 0
+        var newNoteCount = 0
+        let window = NSWindow(
+            contentRect: .init(x: -10_000, y: -10_000, width: 320, height: 180),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: VStack {
+            SidebarRoomNewNoteContainer(
+                roomName: "alpha",
+                accessibilityID: "room-row-new-note-local-alpha",
+                onNewNote: { newNoteCount += 1 }
+            ) {
+                Button("alpha") { selectedCount += 1 }
+            }
+            .accessibilityIdentifier("sidebar-room-container-alpha")
+            SidebarRoomNewNoteContainer(
+                roomName: "offline",
+                accessibilityID: "room-row-new-note-remote-offline",
+                onNewNote: nil
+            ) {
+                Button("offline") { selectedCount += 1 }
+            }
+            .accessibilityIdentifier("sidebar-room-container-offline")
+        })
+        window.orderBack(nil)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        try await Self.performAccessibilityAction("New Note", on: "sidebar-room-container-alpha", in: window)
+        #expect(newNoteCount == 1)
+        #expect(selectedCount == 0)
+
+        let disabledContainer = try await Self.waitFor("sidebar-room-container-offline", in: window)
+        let actionsSelector = NSSelectorFromString("accessibilityCustomActions")
+        let disabledActions = disabledContainer.responds(to: actionsSelector)
+            ? (disabledContainer.perform(actionsSelector)?.takeUnretainedValue() as? [NSAccessibilityCustomAction] ?? [])
+            : []
+        #expect(!disabledActions.contains { $0.name == "New Note" })
+    }
+
     @Test("Old Host capability gating disables image terminal paste when host lacks image support")
     func oldHostCapabilityGatingDisablesImageSend() async throws {
         try await withMainSerialExecutor {
@@ -1134,6 +1916,56 @@ struct RoomNotesUXRedesignTests {
     }
 
     // MARK: - Helpers
+
+    @Observable
+    @MainActor
+    final class PairingRootState {
+        var pairedHostIDs: [String]
+        var isPaired: Bool {
+            !pairedHostIDs.isEmpty
+        }
+
+        init(pairedHostIDs: [String]) {
+            self.pairedHostIDs = pairedHostIDs
+        }
+    }
+
+    @MainActor
+    private struct RootSheetShell: View {
+        let state: PairingRootState
+        @Bindable var presenter: RoomNotesSheetPresenter
+        let clipboard: RoomNoteClipboardClient
+        let registerClose: (@escaping (Bool) async -> Bool) -> Void
+
+        var body: some View {
+            Group {
+                if state.isPaired {
+                    Text("Paired Main Root")
+                } else {
+                    Text("Pairing Root")
+                }
+            }
+            .frame(width: 640, height: 480)
+            .sheet(item: $presenter.presentation) { presentation in
+                withDependencies {
+                    $0[PreferencesService.self] = .inMemory()
+                    $0[RoomNoteClipboardClient.self] = clipboard
+                    $0.continuousClock = ImmediateClock()
+                    $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+                } operation: {
+                    RoomNotesView(
+                        access: presentation.access,
+                        title: presentation.title,
+                        newNote: presentation.newNote,
+                        terminalSender: presentation.terminalSender,
+                        registerClose: registerClose,
+                        close: { presenter.dismiss() }
+                    )
+                    .frame(width: 540, height: 420)
+                }
+            }
+        }
+    }
 
     final private class KeyWindow: NSWindow {
         override var isKeyWindow: Bool {

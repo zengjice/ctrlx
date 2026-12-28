@@ -14,27 +14,42 @@ struct AgentChatPresentationTests {
     }
 
     @Test
-    func newPanesDefaultToChatWithoutWritingAnExplicitChoice() {
-        let preferences = PreferencesService.inMemory()
-        let presentation = AgentChatPresentation(preferences: preferences)
+    func newPanesFollowPlatformDefaultsWithoutWritingAnExplicitChoice() {
+        let macPreferences = PreferencesService.inMemory()
+        let macPresentation = AgentChatPresentation(preferences: macPreferences, defaultShowsChat: false)
         let first = endpoint("host:first"), second = endpoint("host:second")
-        #expect(presentation.showsChat(for: first))
-        #expect(preferences.optionalBool(first.preferenceKey) == nil)
-        presentation.setChat(false, for: first)
-        #expect(!presentation.showsChat(for: first))
-        #expect(presentation.showsChat(for: second))
-        #expect(preferences.optionalBool(second.preferenceKey) == nil)
-        #expect(!AgentChatPresentation(preferences: preferences).showsChat(for: first))
+        #if os(macOS)
+            #expect(!AgentChatPresentation.platformDefaultShowsChat)
+        #else
+            #expect(AgentChatPresentation.platformDefaultShowsChat)
+        #endif
+        #expect(!macPresentation.showsChat(for: first))
+        #expect(macPreferences.optionalBool(first.preferenceKey) == nil)
+        macPresentation.setChat(true, for: first)
+        #expect(macPresentation.showsChat(for: first))
+        #expect(!macPresentation.showsChat(for: second))
+        #expect(macPreferences.optionalBool(second.preferenceKey) == nil)
+        #expect(AgentChatPresentation(preferences: macPreferences, defaultShowsChat: false).showsChat(for: first))
+
+        let iosPreferences = PreferencesService.inMemory()
+        let iosPresentation = AgentChatPresentation(preferences: iosPreferences, defaultShowsChat: true)
+        #expect(iosPresentation.showsChat(for: first))
+        #expect(iosPreferences.optionalBool(first.preferenceKey) == nil)
+        iosPresentation.setChat(false, for: first)
+        #expect(!iosPresentation.showsChat(for: first))
+        #expect(iosPresentation.showsChat(for: second))
+        #expect(iosPreferences.optionalBool(second.preferenceKey) == nil)
+        #expect(!AgentChatPresentation(preferences: iosPreferences, defaultShowsChat: true).showsChat(for: first))
     }
 
     @Test(arguments: [false, true])
     func explicitChoicesSurviveReloadAndStayDeviceLocal(chat: Bool) {
         let macPreferences = PreferencesService.inMemory(), iosPreferences = PreferencesService.inMemory()
         let target = endpoint("host:pane")
-        let mac = AgentChatPresentation(preferences: macPreferences)
+        let mac = AgentChatPresentation(preferences: macPreferences, defaultShowsChat: false)
         mac.binding(for: target).wrappedValue = chat
-        #expect(AgentChatPresentation(preferences: macPreferences).showsChat(for: target) == chat)
-        #expect(AgentChatPresentation(preferences: iosPreferences).showsChat(for: target))
+        #expect(AgentChatPresentation(preferences: macPreferences, defaultShowsChat: false).showsChat(for: target) == chat)
+        #expect(AgentChatPresentation(preferences: iosPreferences, defaultShowsChat: true).showsChat(for: target))
         #expect(iosPreferences.optionalBool(target.preferenceKey) == nil)
     }
 

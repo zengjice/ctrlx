@@ -30,6 +30,7 @@ struct RemoteHostSidebarSection: View {
     let onSetEmoji: (String, String?) -> Void
     let onSetState: (String, CLIRoomState?) -> Void
     var onSetPinned: (String, Bool) -> Void = { _, _ in }
+    var onNewNote: ((RemoteRoom) -> Void)?
     let onToggleYolo: (String, Bool) -> Void
     let onCloseSession: (String) -> Void
 
@@ -231,6 +232,7 @@ struct RemoteHostSidebarSection: View {
             onSetEmoji: onSetEmoji,
             onSetState: onSetState,
             onSetPinned: onSetPinned,
+            onNewNote: onNewNote.map { action in { action(session) } },
             onToggleYolo: onToggleYolo,
             onCloseSession: onCloseSession
         )
@@ -312,6 +314,7 @@ struct RemoteRoomSidebarButton: View {
     let onSetEmoji: (String, String?) -> Void
     let onSetState: (String, CLIRoomState?) -> Void
     var onSetPinned: (String, Bool) -> Void = { _, _ in }
+    var onNewNote: (() -> Void)?
     let onToggleYolo: (String, Bool) -> Void
     let onCloseSession: (String) -> Void
 
@@ -319,28 +322,39 @@ struct RemoteRoomSidebarButton: View {
 
     var body: some View {
         let data = RoomSidebarData(session: session)
+        let canCreateNote = onNewNote != nil
+            && connection?.isHostConnected == true
+            && connection?.relayClient.hostSupportsRoomNotes == true
+            && (session.resourceRoom?.id ?? session.windows.lazy.flatMap(\.panes).compactMap { $0.workspaceIdentity?.sessionID }.first) != nil
+        let newNoteAction: (() -> Void)? = canCreateNote ? onNewNote : nil
 
-        Button {
-            #if os(macOS)
-                if NSApp.currentEvent?.clickCount == 2 {
-                    isRenameRequested = true
-                } else {
+        SidebarRoomNewNoteContainer(
+            roomName: session.sessionName,
+            accessibilityID: "room-row-new-note-\(host.id)-\(session.sessionName)",
+            onNewNote: newNoteAction
+        ) {
+            Button {
+                #if os(macOS)
+                    if NSApp.currentEvent?.clickCount == 2 {
+                        isRenameRequested = true
+                    } else {
+                        selectRemoteRoom()
+                    }
+                #else
                     selectRemoteRoom()
-                }
-            #else
-                selectRemoteRoom()
-            #endif
-        } label: {
-            RemoteRoomSidebarRow(
-                data: data,
-                homeDirectory: roomStore.homeDirectoryByHost[host.id],
-                hostBadge: hostBadge,
-                activityTimeLabel: activityTimeLabel
-            ).equatable()
-        }
-        .buttonStyle(.plain)
-        .accessibilityChildren {
-            RoomProgressAccessibilityProxy(progress: data.progress)
+                #endif
+            } label: {
+                RemoteRoomSidebarRow(
+                    data: data,
+                    homeDirectory: roomStore.homeDirectoryByHost[host.id],
+                    hostBadge: hostBadge,
+                    activityTimeLabel: activityTimeLabel
+                ).equatable()
+            }
+            .buttonStyle(.plain)
+            .accessibilityChildren {
+                RoomProgressAccessibilityProxy(progress: data.progress)
+            }
         }
         .modifier(RoomWorktreeStatusModifier(
             repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [],
@@ -356,6 +370,11 @@ struct RemoteRoomSidebarButton: View {
             onSetDescription: onSetDescription,
             onSetEmoji: onSetEmoji,
             additionalMenu: {
+                if let newNoteAction {
+                    Button(action: newNoteAction) {
+                        Label("New Note", symbol: .noteTextBadgePlus)
+                    }
+                }
                 if roomStore.hostsSupportingSessionPinning.contains(host.id) {
                     Button {
                         onSetPinned(session.sessionName, !data.isPinned)

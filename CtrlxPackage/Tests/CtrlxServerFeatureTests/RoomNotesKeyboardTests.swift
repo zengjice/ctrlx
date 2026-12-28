@@ -624,6 +624,59 @@ struct RoomNotesKeyboardTests {
         }
     }
 
+    @Test("A delayed cross-room save does not steal focus after switching away, but still opens when panel stays focused", arguments: [false, true])
+    func delayedCrossRoomSaveRespectsPostSaveFocus(keepPanelFocused: Bool) async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            let f = Fixture()
+            defer { f.dispose() }
+            let gate = AsyncStream<Void>.makeStream()
+            defer { gate.continuation.finish() }
+            var saving = false
+            let source = f.store.access(for: f.scope)
+            let access = RoomNotesAccess(revision: source.revision) { operation in
+                if case .save = operation {
+                    saving = true
+                    for await _ in gate.stream {
+                        break
+                    }
+                }
+                return try await source.perform(operation)
+            }
+            let panelA = try #require(try await f.open(newNote: true, access: access) as? Fixture.Panel)
+            try await Self.wait { Self.editor(panelA.contentView)?.isEditable == true }
+            let draftText = keepPanelFocused ? "Focused cross-room draft" : "Backgrounded cross-room draft"
+            try #require(Self.editor(panelA.contentView)).insertText(draftText, replacementRange: .init(location: 0, length: 0))
+
+            let otherScope = RoomNoteScope(hostID: nil, roomID: UUID())
+            let transition = Task {
+                await f.controller.show(
+                    scope: otherScope,
+                    access: f.store.access(for: otherScope),
+                    title: "Other Room",
+                    newNote: true,
+                    shortcuts: f.shortcuts
+                )
+            }
+            try await Self.wait { saving }
+            f.parent.fixtureKey = false
+            panelA.fixtureKey = keepPanelFocused
+            gate.continuation.yield()
+            await transition.value
+
+            #expect(f.store.notes(for: f.scope).map(\.text) == [draftText])
+            if keepPanelFocused {
+                let panelB = try #require(f.controller.window as? Fixture.Panel)
+                #expect(panelB !== panelA)
+                #expect(panelB.presentations == 1)
+            } else {
+                #expect(f.controller.window == nil)
+            }
+        }
+    }
+
     @MainActor
     final private class Fixture {
         final class Window: NSWindow {

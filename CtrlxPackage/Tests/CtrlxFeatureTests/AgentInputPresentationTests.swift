@@ -114,6 +114,46 @@ struct AgentInputPresentationTests {
         ))
     }
 
+    @Test("Terminal mode suppresses visual AskUserQuestion popups while keeping approvals and quick reply")
+    func terminalResponseFormSuppressesQuestionsOnly() {
+        let question = AgentResponseRequest.askUserQuestion(AskUserQuestionRequest(questions: [
+            .init(
+                id: "q1",
+                question: "Pick a target",
+                header: "Target",
+                options: [.init(id: "opt1", label: "Mac", description: "macOS app")],
+                multiSelect: false
+            ),
+        ]))
+        let permission = AgentResponseRequest.permission(PermissionRequest(title: "Run", description: "Allow command?"))
+        let plan = AgentResponseRequest.approvePlan(ApprovePlanRequest(title: "Plan", plan: "1. Edit"))
+        let prompt = AgentResponseRequest.prompt(PromptRequest(title: "Continue"))
+        let reply = AgentResponseRequest.replyAfterStop(ReplyAfterStopRequest(title: "Reply", summary: "Done"))
+
+        #expect(!AgentInputPresentation.supportsTerminalResponseForm(question))
+        for quickInput in [false, true] {
+            for keyboardActive in [false, true] {
+                #expect(!AgentInputPresentation.showsResponseForm(
+                    for: question,
+                    quickInputEnabled: quickInput,
+                    keyboardActive: keyboardActive
+                ))
+            }
+        }
+
+        #expect(AgentInputPresentation.supportsTerminalResponseForm(permission))
+        #expect(AgentInputPresentation.showsResponseForm(for: permission, quickInputEnabled: false, keyboardActive: true))
+        #expect(AgentInputPresentation.supportsTerminalResponseForm(plan))
+        #expect(AgentInputPresentation.showsResponseForm(for: plan, quickInputEnabled: false, keyboardActive: true))
+        #expect(AgentInputPresentation.supportsTerminalResponseForm(prompt))
+        #expect(AgentInputPresentation.showsResponseForm(for: prompt, quickInputEnabled: true, keyboardActive: false))
+        #expect(!AgentInputPresentation.showsResponseForm(for: prompt, quickInputEnabled: false, keyboardActive: true))
+        #expect(AgentInputPresentation.supportsTerminalResponseForm(reply))
+        #expect(AgentInputPresentation.showsResponseForm(for: reply, quickInputEnabled: true, keyboardActive: false))
+        #expect(!AgentInputPresentation.showsResponseForm(for: reply, quickInputEnabled: true, keyboardActive: true))
+        #expect(!AgentInputPresentation.showsResponseForm(for: reply, quickInputEnabled: false, keyboardActive: false))
+    }
+
     @Test("Paused workflow attention banner yields to an open blocking form and reappears after dismissal")
     @MainActor
     func workflowBannerCoordinationWithBlockingForm() {

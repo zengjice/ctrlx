@@ -19,6 +19,7 @@
         @Environment(DashboardStore.self) private var dashboardStore
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @Environment(\.hidesRootTabBar) private var hidesRootTabBar
+        @Environment(\.roomNotesSheetPresenter) private var notesSheetPresenter
 
         @State private var creatingSelection: ProjectPickerSelection?
         @State private var roomCreation = NewRoomCreation()
@@ -38,6 +39,7 @@
         @State private var closeConfirmation: TerminalCloseConfirmation<RoomNavigation>?
         @State private var closeError: String?
         @State private var pendingArchiveCloseRecovery: PendingRoomArchiveCloseRecovery?
+        @State private var fallbackNotesPresentation: RoomNotesSheetPresenter.Presentation?
         @State private var isClosingRoom = false
         @State private var attemptedNavigationRecovery = false
         @State private var searchText = ""
@@ -331,6 +333,19 @@
                 }
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
+            .sheet(item: $fallbackNotesPresentation) { presentation in
+                RoomNotesView(
+                    access: presentation.access,
+                    title: presentation.title,
+                    newNote: presentation.newNote,
+                    terminalSender: presentation.terminalSender,
+                    close: { fallbackNotesPresentation = nil }
+                )
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .presentationContentInteraction(.scrolls)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
+            }
         }
 
         // MARK: - Toolbar Controls
@@ -589,6 +604,9 @@
                             },
                             onSetPinned: { target, pinned in
                                 sendPinned(pinned, target: target, on: host)
+                            },
+                            onNewNote: { session in
+                                openNewRoomNote(for: session, on: host)
                             }
                         )
                     }
@@ -661,10 +679,43 @@
                 onSetPinned: { target, pinned in
                     sendPinned(pinned, target: target, on: host)
                 },
+                onNewNote: noteTarget(for: session, on: host).map { target in
+                    { presentRoomNotes(target) }
+                },
                 onClose: { sessionName in
                     requestCloseRoom(RoomNavigation(sessionName: sessionName, hostId: host.id))
                 }
             )
+        }
+
+        // MARK: - Room Notes
+
+        private func noteTarget(for session: RemoteRoom, on host: PairedHost) -> RoomNotesSheetPresenter.Presentation? {
+            guard
+                let connection = connectionManager.connection(for: host.id),
+                connection.isHostConnected,
+                connection.relayClient.hostSupportsRoomNotes,
+                let roomID = session.resourceRoom?.id ?? session.windows.lazy.flatMap(\.panes).compactMap({ $0.workspaceIdentity?.sessionID }).first
+            else { return nil }
+            return RoomNotesSheetPresenter.Presentation(
+                access: connectionManager.liveRoomNotesAccess(hostID: host.id, roomID: roomID),
+                title: session.sessionName,
+                newNote: true,
+                terminalSender: nil
+            )
+        }
+
+        private func presentRoomNotes(_ presentation: RoomNotesSheetPresenter.Presentation) {
+            if let notesSheetPresenter {
+                notesSheetPresenter.present(presentation)
+            } else {
+                fallbackNotesPresentation = presentation
+            }
+        }
+
+        private func openNewRoomNote(for session: RemoteRoom, on host: PairedHost) {
+            guard let target = noteTarget(for: session, on: host) else { return }
+            presentRoomNotes(target)
         }
 
         // MARK: - Room Mutation Commands
@@ -998,6 +1049,7 @@
         let onSetColor: (String, RoomColor?) -> Void
         let onSetState: (String, CLIRoomState?) -> Void
         let onSetPinned: (RemoteRoomPinTarget, Bool) -> Void
+        var onNewNote: (() -> Void)?
         let onClose: (String) -> Void
 
         @Environment(RoomStore.self) private var roomStore
@@ -1015,70 +1067,86 @@
             let sessionProgress = panes.effectiveProgress
             let workflows = RoomWorkflowPresentation.displayedStatuses(for: panes)
 
-            NavigationLink(value: RoomNavigation(
-                sessionName: session.sessionName,
-                hostId: host.id,
-                reference: roomStore.workspaceCatalogsByHost[host.id]?.reference(sessionName: session.sessionName)
-            )) {
-                VStack(spacing: 0) {
-                    if let claudePane = claudePaneInSession, let claudeSession = claudePane.agentSession, let status {
-                        RoomRowView(
-                            paneId: claudePane.paneId,
-                            sessionName: session.sessionName,
-                            session: claudeSession,
-                            status: status,
-                            isActive: roomStore.isPaneActive(paneId: claudePane.paneId, hostId: host.id),
-                            customDescription: session.customDescription,
-                            customEmoji: session.customEmoji,
-                            windowCount: session.windows.count,
-                            telemetry: claudePane.telemetry,
-                            permissionMode: claudePane.permissionMode,
-                            hostBadge: hostBadge,
-                            isPinned: session.isPinned,
-                            activityTimeLabel: activityTimeLabel
-                        )
-                    } else if let pane = activePaneInSession {
-                        TerminalRowView(
-                            pane: pane,
-                            status: status,
-                            customEmoji: session.customEmoji,
-                            windowCount: session.windows.count,
-                            hostBadge: hostBadge,
-                            isPinned: session.isPinned,
-                            activityTimeLabel: activityTimeLabel
-                        )
-                    } else {
-                        ResourceOnlyRoomRowView(
-                            sessionName: session.sessionName,
-                            hostBadge: hostBadge,
-                            isPinned: session.isPinned,
-                            activityTimeLabel: activityTimeLabel
-                        )
+            HStack(spacing: 4) {
+                NavigationLink(value: RoomNavigation(
+                    sessionName: session.sessionName,
+                    hostId: host.id,
+                    reference: roomStore.workspaceCatalogsByHost[host.id]?.reference(sessionName: session.sessionName)
+                )) {
+                    VStack(spacing: 0) {
+                        if let claudePane = claudePaneInSession, let claudeSession = claudePane.agentSession, let status {
+                            RoomRowView(
+                                paneId: claudePane.paneId,
+                                sessionName: session.sessionName,
+                                session: claudeSession,
+                                status: status,
+                                isActive: roomStore.isPaneActive(paneId: claudePane.paneId, hostId: host.id),
+                                customDescription: session.customDescription,
+                                customEmoji: session.customEmoji,
+                                windowCount: session.windows.count,
+                                telemetry: claudePane.telemetry,
+                                permissionMode: claudePane.permissionMode,
+                                hostBadge: hostBadge,
+                                isPinned: session.isPinned,
+                                activityTimeLabel: activityTimeLabel
+                            )
+                        } else if let pane = activePaneInSession {
+                            TerminalRowView(
+                                pane: pane,
+                                status: status,
+                                customEmoji: session.customEmoji,
+                                windowCount: session.windows.count,
+                                hostBadge: hostBadge,
+                                isPinned: session.isPinned,
+                                activityTimeLabel: activityTimeLabel
+                            )
+                        } else {
+                            ResourceOnlyRoomRowView(
+                                sessionName: session.sessionName,
+                                hostBadge: hostBadge,
+                                isPinned: session.isPinned,
+                                activityTimeLabel: activityTimeLabel
+                            )
+                        }
+                        ForEach(workflows, id: \.runID) { workflow in
+                            WorkflowPaneStatusLabel(status: workflow)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.leading, 32)
+                                .padding(.top, 4)
+                        }
                     }
-                    ForEach(workflows, id: \.runID) { workflow in
-                        WorkflowPaneStatusLabel(status: workflow)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, 32)
-                            .padding(.top, 4)
+                    // The visual progress bar is rendered as an .overlay outside
+                    // the NavigationLink (below) so the cell stays compact, but
+                    // overlays sit outside the row's combined Button AX element.
+                    // Mirror the bar's label/value into the button via an
+                    // invisible label so e2e queries (and VoiceOver) can find it.
+                    .overlay {
+                        if let sessionProgress {
+                            Text("Terminal progress \(sessionProgress.accessibilityValueString)")
+                                .accessibilityLabel("Terminal progress")
+                                .accessibilityValue(sessionProgress.accessibilityValueString)
+                                .font(.system(size: 1))
+                                .opacity(0)
+                        }
                     }
                 }
-                // The visual progress bar is rendered as an .overlay outside
-                // the NavigationLink (below) so the cell stays compact, but
-                // overlays sit outside the row's combined Button AX element.
-                // Mirror the bar's label/value into the button via an
-                // invisible label so e2e queries (and VoiceOver) can find it.
-                .overlay {
-                    if let sessionProgress {
-                        Text("Terminal progress \(sessionProgress.accessibilityValueString)")
-                            .accessibilityLabel("Terminal progress")
-                            .accessibilityValue(sessionProgress.accessibilityValueString)
-                            .font(.system(size: 1))
-                            .opacity(0)
-                    }
+                .accessibilityIdentifier("room-row-\(host.id)-\(session.sessionName)")
+                .accessibilityValue(status?.label ?? "")
+
+                Button {
+                    onNewNote?()
+                } label: {
+                    Symbols.noteTextBadgePlus.image
+                        .font(.body)
+                        .foregroundStyle(onNewNote != nil ? Color.accentColor : Color.secondary.opacity(0.4))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.borderless)
+                .disabled(onNewNote == nil)
+                .accessibilityLabel("New Note for \(session.sessionName)")
+                .accessibilityIdentifier("room-row-new-note-\(host.id)-\(session.sessionName)")
             }
-            .accessibilityIdentifier("room-row-\(host.id)-\(session.sessionName)")
-            .accessibilityValue(status?.label ?? "")
             .modifier(RoomWorktreeStatusModifier(
                 repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [],
                 paths: Set(session.windows.flatMap(\.panes).compactMap(\.gitWorktreePath))
@@ -1111,7 +1179,7 @@
                 onClose: onClose
             ))
             .listRowInsets(
-                EdgeInsets(top: 15, leading: 0, bottom: 0, trailing: 16)
+                EdgeInsets(top: 15, leading: 0, bottom: 0, trailing: 8)
             )
         }
     }
@@ -1139,6 +1207,7 @@
         var onSetEmoji: (String, String?) -> Void = { _, _ in }
         var onSetState: (String, CLIRoomState?) -> Void = { _, _ in }
         var onSetPinned: (RemoteRoomPinTarget, Bool) -> Void = { _, _ in }
+        var onNewNote: ((RemoteRoom) -> Void)?
 
         @Environment(RoomStore.self) private var roomStore
         @Environment(IOSSettings.self) private var settings
@@ -1207,6 +1276,10 @@
                         }
 
                         ForEach(sortedSessions) { session in
+                            let canCreateNote = onNewNote != nil
+                                && connection?.isHostConnected == true
+                                && connection?.relayClient.hostSupportsRoomNotes == true
+                                && (session.resourceRoom?.id ?? session.windows.lazy.flatMap(\.panes).compactMap { $0.workspaceIdentity?.sessionID }.first) != nil
                             IOSRoomRowCell(
                                 host: host,
                                 connection: connection,
@@ -1218,6 +1291,7 @@
                                 onSetColor: onSetColor,
                                 onSetState: onSetState,
                                 onSetPinned: onSetPinned,
+                                onNewNote: canCreateNote ? { onNewNote?(session) } : nil,
                                 onClose: onClose
                             )
                             .moveDisabled(session.isOrbie)

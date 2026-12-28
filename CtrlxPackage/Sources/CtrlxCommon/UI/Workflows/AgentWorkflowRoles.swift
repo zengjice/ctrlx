@@ -44,16 +44,6 @@ struct AgentWorkflowDirectoryWarningBanner: View {
                     .foregroundStyle(.primary)
                     .textSelection(.enabled)
             }
-            if context != .start {
-                ForEach(check.roles) { role in
-                    let isDifferent = role.differsFromTarget || role.differsFromPeers
-                    let pathText = role.rawDirectory ?? "Directory unknown (resolved on Host)"
-                    Text("\(role.roleName): \(pathText)")
-                        .font(.caption)
-                        .foregroundStyle(isDifferent ? Color.orange : Color.secondary)
-                        .textSelection(.enabled)
-                }
-            }
             Text(guidance)
                 .font(.caption)
                 .foregroundStyle(.secondary)

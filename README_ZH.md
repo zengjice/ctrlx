@@ -217,7 +217,7 @@ ctrlx context read --handoff <UUID>                        # 按需补读交接�
 
 除了核心闭环与开放控制面，高频开发中的细节也开箱即用：
 
-- **统一对话视图 & 可选 Agent Chat（实验性）**：Orbie、Orbiter 与实验性 Agent Chat 共用同一套结构化对话引擎；开启后支持的标签默认以 Chat 展示（底层 `tmux` 保持挂载），支持增量历史索引、记住阅读位置、内联 Markdown / Mermaid / HTML 预览与 Codex 原生发送/提问。
+- **统一对话视图 & 可选 Agent Chat（实验性）**：Orbie、Orbiter 与实验性 Agent Chat 共用同一套结构化对话引擎；按设备开启后，Mac 端支持的标签默认保持 Terminal 并提供 Chat 切换，iOS 端默认以 Chat 展示（底层 `tmux` 保持挂载），支持增量历史索引、记住阅读位置、内联 Markdown / Mermaid / HTML 预览与 Codex 原生发送/提问。
 - **⌘F 快捷 Fork + Git Worktree + 多 Provider 隔离**：按 `⌘F` 极速原生 Fork（保留实时模型与推理强度），顺手新建独立 **Git Worktree** 并切换兼容 API Provider（Keychain 进程级隔离）。
 - **上下文语音输入 + Room 图文便签**：中英混说语音结合终端路径与个人词库纠错；Room 便签支持内联图片、三态进度与 **Remind on** 到期高亮，跨端增量同步并可带图粘贴进终端或 Workflow。
 - **多 Host 活跃度视图、跨端置顶 & 稳健恢复**：支持按活跃度或 Host 分组与跨设备 Room 置顶，Mac 可直接拖拽运行中 Agent 跨 Room；内置多机去重额度 Dashboard、单设备重连与 `tmux 3.8` 无损重启恢复。
@@ -355,7 +355,7 @@ cd ctrlx
 | 功能 | 你能做什么 |
 | --- | --- |
 | 项目终端、分屏与跨 Room 拖移 | 在项目目录新建终端或接管已有 `tmux`；标签分组分屏对照结果；Mac 支持拖出独立原生窗口，或直接将运行中 Agent 拖进同 Host 另一个 Room 不断线。 |
-| 统一对话视图 & 可选 Agent Chat（实验性） | Orbie、Orbiter 与实验性 Agent Chat 共用统一对话视图（按设备开启后，Codex / Claude Code / Traex / Antigravity 默认以 Chat 展示并保留底层 `tmux`）；支持增量历史索引、重开记住阅读位置、内联预览 Markdown / Mermaid / HTML、Codex 原生发送/提问/导航、Skill 卡片、忙碌追发与 iOS 防误触/滑动切标签。 |
+| 统一对话视图 & 可选 Agent Chat（实验性） | Orbie、Orbiter 与实验性 Agent Chat 共用统一对话视图（按设备开启后，Mac 端 Codex / Claude Code / Traex / Antigravity 默认保持 Terminal 并可切至 Chat，iOS 端默认以 Chat 展示，底层均保留 `tmux`）；支持增量历史索引、重开记住阅读位置、内联预览 Markdown / Mermaid / HTML、Codex 原生发送/提问/导航、Skill 卡片、忙碌追发与 iOS 防误触/滑动切标签。 |
 | 多 Host 活跃度视图与跨设备置顶 | 在「活跃度优先（Active / Recent / 折叠 Host）」与「按 Host」间切换，Room 置顶跨端同步（含 `ctrlx set-pinned`），Recent 按真实用户交互排序不被终端刷屏打乱；全局关注按钮跨 Host 直达待处理标签。 |
 | 工作区恢复与连接稳定性 | 兼容 `tmux 3.8` 分屏/Fit 与停驻窗格重启恢复；Mac Viewer 复用近期远程终端并跳过无变化 Fit，远程输入与 Room Notes 低延迟优化；重启后无损重建布局与草稿（局部恢复保留存活窗口）；支持单设备独立重连、Relay 握手恢复与 Codex / Claude Code / Antigravity（含 CLI 1.6）保模 **Resume**。 |
 | 防休眠、明暗主题与快捷键 | 保持 Host 唤醒不断线；统一浅/深主题预设；支持 `⌘⇧T` 新建标签、`⌘N` 新建便签、`⌘J` 开关便签栏、`⌘⇧N` 新建 Room 及自定义冲突检测。 |

@@ -18,6 +18,7 @@
         @State private var dashboardStore = DashboardStore()
         @State private var fileWorkspaces = IOSFileBrowserWorkspaceStore()
         @State private var agentModelSwitches = AgentModelSwitches()
+        @State private var roomNotesSheetPresenter = RoomNotesSheetPresenter()
         @State private var initializationError: String?
         @State private var foregroundBadgeHosts: Set<String> = []
         @State private var shareInbox = IOSShareInbox.shared
@@ -69,7 +70,21 @@
                 .environment(roomStore)
                 .environment(dashboardStore)
                 .environment(fileWorkspaces)
+                .environment(\.roomNotesSheetPresenter, roomNotesSheetPresenter)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
+                .sheet(item: $roomNotesSheetPresenter.presentation) { presentation in
+                    RoomNotesView(
+                        access: presentation.access,
+                        title: presentation.title,
+                        newNote: presentation.newNote,
+                        terminalSender: presentation.terminalSender,
+                        close: { roomNotesSheetPresenter.dismiss() }
+                    )
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .presentationContentInteraction(.scrolls)
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
+                }
                 .fileBrowserCacheMaintenance()
                 .task(id: scenePhase) {
                     guard scenePhase == .active else { return }
@@ -368,6 +383,7 @@
         @State private var notificationSheetIsDismissing = false
         @State private var orbieSessionDestination: RoomNavigation?
         @State private var pendingOrbieWorkflowLaunch: PendingOrbieWorkflowLaunch?
+        @State private var roomNavigationEpoch = IOSRoomNavigationEpoch()
 
         @State private var pushService = PushNotificationService.shared
 
@@ -418,6 +434,7 @@
                 }
             )
             .onChange(of: selectedTab) { _, newTab in
+                roomNavigationEpoch.advance()
                 if newTab == .workflows {
                     IOSWorkflowTabRouting.syncHostForDirectTabEntry(
                         navigation: workflowNavigation,
@@ -601,6 +618,7 @@
                 await connectIfNeeded()
             }
             .onChange(of: roomsNavigationPath) {
+                roomNavigationEpoch.advance()
                 _ = pushService.consumePendingDeepLink()
             }
             .task(id: pushService.pendingDeepLink) {
@@ -611,6 +629,7 @@
                 }
             }
             .environment(\.agentWorkflowNavigation, workflowNavigation)
+            .environment(\.iosRoomNavigationEpoch, roomNavigationEpoch)
             .environment(\.openWorkflowsWindow) {
                 selectedTab = .workflows
             }

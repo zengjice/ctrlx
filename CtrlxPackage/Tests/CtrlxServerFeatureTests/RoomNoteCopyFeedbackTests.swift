@@ -112,7 +112,7 @@ struct RoomNoteCopyFeedbackTests {
     @MainActor
     final private class Callbacks {
         var finish: ((Bool) async -> Bool)?
-        var present: (@MainActor (RoomNotesView.PresentationAction) async -> Bool)?
+        var present: (@MainActor (RoomNotesView.PresentationAction) async -> RoomNotesView.PresentationOutcome)?
     }
 
     @MainActor

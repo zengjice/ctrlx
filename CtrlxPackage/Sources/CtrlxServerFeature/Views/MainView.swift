@@ -2083,6 +2083,11 @@ public struct MainView: View {
                     onSetPinned: { sessionName, pinned in
                         sendRemoteRoomPinned(pinned, for: sessionName, on: host)
                     },
+                    onNewNote: {
+                        if let target = remoteRoomNoteTarget(for: room, hostID: host.id) {
+                            showRoomNotes(target: target, newNote: true)
+                        }
+                    },
                     onToggleYolo: { paneId, enabled in
                         sendRemoteRoomYolo(enabled, paneId: paneId, on: host)
                     },
@@ -2328,6 +2333,11 @@ public struct MainView: View {
                     onSetPinned: { sessionName, pinned in
                         sendRemoteRoomPinned(pinned, for: sessionName, on: host)
                     },
+                    onNewNote: { room in
+                        if let target = remoteRoomNoteTarget(for: room, hostID: host.id) {
+                            showRoomNotes(target: target, newNote: true)
+                        }
+                    },
                     onToggleYolo: { paneId, enabled in
                         sendRemoteRoomYolo(enabled, paneId: paneId, on: host)
                     },
@@ -2360,31 +2370,41 @@ public struct MainView: View {
         let activeWindow = session.activeWindow
         let data = RoomSidebarData(session: session, paneStates: paneStates, includeTelemetry: settings.sidebarFields.contains(.tokenUsage))
         let renameKey = "\(renameScope):\(session.sessionName)"
-        return Button {
-            if NSApp.currentEvent?.clickCount == 2 {
-                localSessionRenameRequest = renameKey
-            } else {
-                selectLocalRoom(session)
+        let noteTarget = localRoomNoteTarget(for: session)
+        let newNoteAction: (() -> Void)? = noteTarget.map { target in
+            { showRoomNotes(target: target, newNote: true) }
+        }
+        return SidebarRoomNewNoteContainer(
+            roomName: session.sessionName,
+            accessibilityID: "room-row-new-note-local-\(session.sessionName)",
+            onNewNote: newNoteAction
+        ) {
+            Button {
+                if NSApp.currentEvent?.clickCount == 2 {
+                    localSessionRenameRequest = renameKey
+                } else {
+                    selectLocalRoom(session)
+                }
+            } label: {
+                RoomSidebarRow(
+                    data: data,
+                    hostBadge: hostBadge,
+                    activityTimeLabel: activityTimeLabel
+                ).equatable()
             }
-        } label: {
-            RoomSidebarRow(
-                data: data,
-                hostBadge: hostBadge,
-                activityTimeLabel: activityTimeLabel
-            ).equatable()
+            .buttonStyle(.plain)
+            .help(help ?? "")
+            .accessibilityChildren {
+                // When the row contains a "Working" ProgressView, SwiftUI merges
+                // the Button's children into one `AXBusyIndicator` element and
+                // its numeric value clobbers the inner `TerminalProgressBar`'s
+                // string `accessibilityValue`. The proxy injects an AX-only child
+                // that sits outside that merge so e2e queries (and VoiceOver) can
+                // read `Terminal progress` + `60%` regardless of working status.
+                RoomProgressAccessibilityProxy(progress: data.progress)
+            }
         }
         .id(usesScrollID ? session.sessionName : renameKey)
-        .buttonStyle(.plain)
-        .help(help ?? "")
-        .accessibilityChildren {
-            // When the row contains a "Working" ProgressView, SwiftUI merges
-            // the Button's children into one `AXBusyIndicator` element and
-            // its numeric value clobbers the inner `TerminalProgressBar`'s
-            // string `accessibilityValue`. The proxy injects an AX-only child
-            // that sits outside that merge so e2e queries (and VoiceOver) can
-            // read `Terminal progress` + `60%` regardless of working status.
-            RoomProgressAccessibilityProxy(progress: data.progress)
-        }
         .modifier(RoomWorktreeStatusModifier(
             repositories: windowManager.worktreeRepositories,
             paths: Set(session.windows.flatMap(\.panes).compactMap { paneStates[$0.paneId]?.gitWorktreePath })
@@ -2431,6 +2451,11 @@ public struct MainView: View {
                 }
             },
             additionalMenu: {
+                if let newNoteAction {
+                    Button(action: newNoteAction) {
+                        Label("New Note", symbol: .noteTextBadgePlus)
+                    }
+                }
                 Button {
                     toggleLocalRoomPinned(session, pinned: !data.isPinned)
                 } label: {
@@ -4756,21 +4781,37 @@ public struct MainView: View {
         )
     }
 
+    private func localRoomNoteTarget(for session: LocalRoom) -> (scope: RoomNoteScope, title: String)? {
+        guard let roomID = session.resourceRoom?.id ?? session.windows.lazy.flatMap(\.panes).compactMap({ $0.workspaceIdentity?.sessionID }).first else {
+            return nil
+        }
+        return (.init(hostID: nil, roomID: roomID), session.sessionName)
+    }
+
+    private func remoteRoomNoteTarget(for session: RemoteRoom, hostID: String) -> (scope: RoomNoteScope, title: String)? {
+        guard
+            hostSupportsRoomNotes(hostID: hostID),
+            let roomID = session.resourceRoom?.id ?? session.windows.lazy.flatMap(\.panes).compactMap({ $0.workspaceIdentity?.sessionID }).first
+        else { return nil }
+        return (.init(hostID: hostID, roomID: roomID), session.sessionName)
+    }
+
     private var roomNoteTarget: (scope: RoomNoteScope, title: String)? {
         if let remote = selectedRemoteRoom {
-            guard
-                let room = coordinator.remoteRoomStore?.room(named: remote.sessionName, hostId: remote.hostId),
-                let roomID = room.resourceRoom?.id ?? room.windows.lazy.flatMap(\.panes).compactMap({ $0.workspaceIdentity?.sessionID }).first else { return nil }
+            guard let room = coordinator.remoteRoomStore?.room(named: remote.sessionName, hostId: remote.hostId) else { return nil }
+            guard let roomID = room.resourceRoom?.id ?? room.windows.lazy.flatMap(\.panes).compactMap({ $0.workspaceIdentity?.sessionID }).first else { return nil }
             return (.init(hostID: remote.hostId, roomID: roomID), room.sessionName)
         }
-        guard
-            let room = currentLocalRoom(),
-            let roomID = room.resourceRoom?.id ?? room.windows.lazy.flatMap(\.panes).compactMap({ $0.workspaceIdentity?.sessionID }).first else { return nil }
-        return (.init(hostID: nil, roomID: roomID), room.sessionName)
+        guard let room = currentLocalRoom() else { return nil }
+        return localRoomNoteTarget(for: room)
     }
 
     private var hostSupportsRoomNotes: Bool {
-        guard let hostID = selectedRemoteRoom?.hostId else { return true }
+        hostSupportsRoomNotes(hostID: selectedRemoteRoom?.hostId)
+    }
+
+    private func hostSupportsRoomNotes(hostID: String?) -> Bool {
+        guard let hostID else { return true }
         guard let connection = coordinator.viewerConnectionManager?.connection(for: hostID), connection.isHostConnected else {
             return false
         }
@@ -4929,8 +4970,12 @@ public struct MainView: View {
         }
     }
 
-    private func showRoomNotes(newNote: Bool, toggle: Bool = false) {
-        guard let target = roomNoteTarget, hostSupportsRoomNotes else { return }
+    private func showRoomNotes(
+        target overrideTarget: (scope: RoomNoteScope, title: String)? = nil,
+        newNote: Bool,
+        toggle: Bool = false
+    ) {
+        guard let target = overrideTarget ?? roomNoteTarget, hostSupportsRoomNotes(hostID: target.scope.hostID) else { return }
         let scope = target.scope
         let access = coordinator.roomNotesAccess(for: scope)
         let sender = roomNoteTerminalSender(for: scope)

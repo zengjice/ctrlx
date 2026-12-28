@@ -7,9 +7,11 @@ import SwiftUI
 public struct RoomDirectoryBrowser: View {
     @Binding var path: String
     @Binding private var isCreatingDirectory: Bool
+    @Binding private var externalIncludeHidden: Bool
+    private let usesExternalIncludeHidden: Bool
     let source: RoomDirectorySource
 
-    @State private var includeHidden = false
+    @State private var localIncludeHidden: Bool
     @State private var retry = 0
     @State private var state = RoomDirectoryBrowseState()
     @State private var pendingImmediatePath: String?
@@ -18,10 +20,32 @@ public struct RoomDirectoryBrowser: View {
     @State private var folderName = ""
     @State private var folderPrompt: FolderPrompt?
 
-    public init(path: Binding<String>, source: RoomDirectorySource, isCreatingDirectory: Binding<Bool> = .constant(false)) {
+    public init(
+        path: Binding<String>,
+        source: RoomDirectorySource,
+        includeHidden: Binding<Bool>? = nil,
+        isCreatingDirectory: Binding<Bool> = .constant(false)
+    ) {
         _path = path
         _isCreatingDirectory = isCreatingDirectory
         self.source = source
+        if let includeHidden {
+            _externalIncludeHidden = includeHidden
+            self.usesExternalIncludeHidden = true
+            _localIncludeHidden = State(initialValue: includeHidden.wrappedValue)
+        } else {
+            _externalIncludeHidden = .constant(false)
+            self.usesExternalIncludeHidden = false
+            _localIncludeHidden = State(initialValue: FileOpeningPreferences.currentShowHiddenFilesByDefault())
+        }
+    }
+
+    private var includeHidden: Bool {
+        usesExternalIncludeHidden ? externalIncludeHidden : localIncludeHidden
+    }
+
+    private var includeHiddenBinding: Binding<Bool> {
+        usesExternalIncludeHidden ? $externalIncludeHidden : $localIncludeHidden
     }
 
     private struct FolderPrompt {
@@ -126,9 +150,10 @@ public struct RoomDirectoryBrowser: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            Toggle("Show hidden folders", isOn: $includeHidden)
+            Toggle("Show hidden folders", isOn: includeHiddenBinding)
                 .font(.caption)
                 .disabled(source.unavailableReason != nil)
+                .accessibilityIdentifier("directory-browser-show-hidden")
         }
         .disabled(creation.isCreating)
         .task(id: query) { await load() }

@@ -302,6 +302,7 @@ public struct AgentForkPanel: View {
     @State private var showsContextPreview = false
     @State private var acceptsCleanWorktree = false
     @State private var showsDirectoryBrowser = false
+    @State private var includeHidden: Bool
     @State private var isCreatingDirectory = false
     @State private var isLoading = false
     @State private var isLoadingHandoffPreview = false
@@ -319,6 +320,7 @@ public struct AgentForkPanel: View {
         let first = configuration.sources.first
         self._sourceID = State(initialValue: first?.paneID ?? "")
         self._targetPluginID = State(initialValue: first?.pluginID ?? "")
+        self._includeHidden = State(initialValue: FileOpeningPreferences.currentShowHiddenFilesByDefault())
     }
 
     private var source: AgentForkSource? {
@@ -631,9 +633,10 @@ public struct AgentForkPanel: View {
             }
         }
         .onChange(of: selectedCustomModelID) { _, next in
-            if let seeded = lastSeededCustomModel,
-               seeded.selected == next,
-               seeded.manual == manualModelID {
+            if
+                let seeded = lastSeededCustomModel,
+                seeded.selected == next,
+                seeded.manual == manualModelID {
                 reconcileCustomEffort()
                 return
             }
@@ -643,9 +646,10 @@ public struct AgentForkPanel: View {
             reconcileCustomEffort()
         }
         .onChange(of: manualModelID) { _, next in
-            if let seeded = lastSeededCustomModel,
-               seeded.selected == selectedCustomModelID,
-               seeded.manual == next {
+            if
+                let seeded = lastSeededCustomModel,
+                seeded.selected == selectedCustomModelID,
+                seeded.manual == next {
                 return
             }
             hasEditedCustomModel = true
@@ -777,14 +781,16 @@ public struct AgentForkPanel: View {
     ) -> String? {
         if useContextFork {
             let option = preparation.handoffTargets?.first { $0.pluginID == targetPluginID }
-            if let current = currentTargetProviderID,
-               option?.providers.contains(where: { $0.id == current }) == true {
+            if
+                let current = currentTargetProviderID,
+                option?.providers.contains(where: { $0.id == current }) == true {
                 return current
             }
             return option?.defaultProviderID
         }
-        if let current = currentTargetProviderID,
-           preparation.providers?.contains(where: { $0.id == current }) == true {
+        if
+            let current = currentTargetProviderID,
+            preparation.providers?.contains(where: { $0.id == current }) == true {
             return current
         }
         return preparation.sourceSettings?.providerID
@@ -812,9 +818,10 @@ public struct AgentForkPanel: View {
         for targetProviderID: String?,
         preparation: AgentForkPreparation
     ) -> (options: [AgentModelOption], compatibleWithSourceCatalog: Bool) {
-        if let targetProviderID,
-           let catalog = preparation.providerModelOptions?[targetProviderID],
-           !catalog.isEmpty {
+        if
+            let targetProviderID,
+            let catalog = preparation.providerModelOptions?[targetProviderID],
+            !catalog.isEmpty {
             return (catalog, targetProviderID == preparation.sourceSettings?.providerID)
         }
         let targetKind = targetProviderID.flatMap { id in preparation.providers?.first { $0.id == id }?.kind }
@@ -1278,7 +1285,9 @@ public struct AgentForkPanel: View {
                             .accessibilityIdentifier("agentFork.directory")
                         RoomDirectoryBrowser(
                             path: Binding(get: { draftDirectory.isEmpty ? directory : draftDirectory }, set: { draftDirectory = $0 }),
-                            source: directorySource, isCreatingDirectory: $isCreatingDirectory
+                            source: directorySource,
+                            includeHidden: $includeHidden,
+                            isCreatingDirectory: $isCreatingDirectory
                         )
                         Button("Use This Directory") {
                             let path = draftDirectory.isEmpty ? directory : draftDirectory
@@ -1361,7 +1370,7 @@ public struct AgentForkPanel: View {
                     switch modelPolicy {
                     case .inheritSource:
                         if let selection = settings?.modelSelection {
-                            let originSuffix: String = switch settings?.modelSource {
+                            let originSuffix = switch settings?.modelSource {
                             case .live: " (Live)"
                             case .startup: " (Startup)"
                             case nil: ""

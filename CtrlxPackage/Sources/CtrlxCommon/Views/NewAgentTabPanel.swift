@@ -174,6 +174,7 @@ private struct AgentTabLaunchCard: View {
     @State private var directory: String
     @State private var providerID: String?
     @State private var showsDirectories = false
+    @State private var includeHidden: Bool
     @State private var isCreatingDirectory = false
 
     init(
@@ -194,6 +195,7 @@ private struct AgentTabLaunchCard: View {
         // Seed a user-owned draft once, not a binding to a moving terminal cwd.
         _directory = State(initialValue: initialDirectory)
         _providerID = State(initialValue: nil)
+        _includeHidden = State(initialValue: FileOpeningPreferences.currentShowHiddenFilesByDefault())
     }
 
     var body: some View {
@@ -218,10 +220,16 @@ private struct AgentTabLaunchCard: View {
             if allowsDirectorySelection {
                 DisclosureGroup("Choose Directory…", isExpanded: $showsDirectories) {
                     if showsDirectories {
-                        RoomDirectoryBrowser(path: $directory, source: directorySource, isCreatingDirectory: $isCreatingDirectory)
-                            .padding(.top, 8)
+                        RoomDirectoryBrowser(
+                            path: $directory,
+                            source: directorySource,
+                            includeHidden: $includeHidden,
+                            isCreatingDirectory: $isCreatingDirectory
+                        )
+                        .padding(.top, 8)
                     }
                 }
+                .accessibilityIdentifier("new-agent-choose-directory-\(agent.id)")
             }
             HStack {
                 Spacer()

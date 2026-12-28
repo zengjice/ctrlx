@@ -469,7 +469,8 @@ public struct MacOrbiePanelView: View {
                     endpoint: coordinator.localBotEndpoint,
                     drafts: coordinator.localOrbieDrafts,
                     draftHost: "local",
-                    currentConversationID: conversationID
+                    currentConversationID: conversationID,
+                    directorySource: coordinator.workflowAgentDirectorySource
                 ) { id in
                     selectAgent(id == OrbieChatWire.mainConversation ? nil : id)
                     refreshRevision += 1

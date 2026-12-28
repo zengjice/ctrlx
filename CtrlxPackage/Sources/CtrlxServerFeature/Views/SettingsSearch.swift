@@ -99,7 +99,7 @@ struct SettingsSearchItem: Identifiable {
         .init(title: "Per-Domain Rules", tab: .browser, section: .browserRules, keywords: "domain override 域名"),
         .init(title: "Available & Visible Fields", tab: .sidebarLayout, section: .sidebarFields, keywords: "sidebar layout agent terminal 侧边栏 字段"),
         .init(title: "Sort Order", tab: .sidebarLayout, section: .sidebarSort, keywords: "manual automatic 排序"),
-        .init(title: "File Opening", tab: .editors, section: .fileOpening, keywords: "clicked links split tab 文件 分栏"),
+        .init(title: "File Opening", tab: .editors, section: .fileOpening, keywords: "clicked links split tab hidden dotfiles 隐藏 文件 分栏"),
         .init(title: "External Editors", tab: .editors, section: .editors, keywords: "add detect remove rename 编辑器"),
         .init(title: "Prompt editor (Ctrl-G)", tab: .editors, section: .promptEditor, keywords: "VISUAL shell override 提示词"),
         .init(title: "Paired Viewers", tab: .remoteAccess, section: .pairing, keywords: "unpair devices iPhone 配对"),
