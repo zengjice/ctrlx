@@ -2505,8 +2505,10 @@ import Testing
 
             let srcID = "01a29d8c-0000-70f0-a00e-101010101010"
             let bigRollout = srcSessions.appendingPathComponent("rollout-2026-12-28T10-00-00-\(srcID).jsonl")
+            // swiftlint:disable:next custom_no_number_decimals
+            let cliVersion = "0.180.0"
             var payload = Data("""
-            {"timestamp":"2026-12-28T10:00:00.000Z","type":"session_meta","payload":{"id":"\(srcID)","cwd":"/old","originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","model_provider":"openai","creator_user_id":"u-src","creator_account_id":"a-src"}}
+            {"timestamp":"2026-12-28T10:00:00.000Z","type":"session_meta","payload":{"id":"\(srcID)","cwd":"/old","originator":"codex_cli_rs","cli_version":"\(cliVersion)","source":"cli","model_provider":"openai","creator_user_id":"u-src","creator_account_id":"a-src"}}
             {"timestamp":"2026-12-28T10:00:01.000Z","type":"event_msg","payload":{"type":"thread_settings_applied","model":"gpt-5.4"}}
             {"timestamp":"2026-12-28T10:00:02.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"\(srcID)","turn_id":"t1"}}
             {"timestamp":"2026-12-28T10:00:02.500Z","type":"session_meta","payload":{"id":"\(srcID)","embedded":true}}

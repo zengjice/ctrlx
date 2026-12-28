@@ -2237,6 +2237,7 @@ struct AgentForkServiceTests {
             $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in activeSessionID.value }
             $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
                 mutateDuringInvocation.value?()
+                // swiftlint:disable:next custom_no_number_decimals
                 return AgentResumeInvocation(executable: "/usr/local/bin/codex", arguments: [], version: "codex-cli 0.180.0")
             }
             $0[ProcessRunner.self].run = { executable, args, _, _ in

@@ -506,7 +506,8 @@ struct ClaudeForkDefaultModelTests {
             toSessionID: dstID,
             requireNonEmpty: true
         )
-        let lines = String(decoding: rewritten, as: UTF8.self).split(separator: "\n")
+        let transcriptText = try #require(String(bytes: rewritten, encoding: .utf8))
+        let lines = transcriptText.split(separator: "\n")
         #expect(lines.count == 4) // blank line and trailing incomplete EOF fragment dropped
 
         let line0 = try #require(JSONSerialization.jsonObject(with: Data(lines[0].utf8)) as? [String: Any])
