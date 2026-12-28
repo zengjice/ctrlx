@@ -215,6 +215,7 @@
         private var pendingOutcome: AgentWorkflowTranscriptOutcome?
         private var lastOutcome: AgentWorkflowTranscriptOutcome?
         private var completionOffset: UInt64?
+        private var lastConsumedRecordOffset: UInt64?
         private var rejectedSubmission: VerifiedSubmission?
         private var locating: Bool
         private var readingStart = false
@@ -246,9 +247,11 @@
                 close(fd)
                 throw AgentWorkflowError("The native transcript must be a regular file owned by this user.")
             }
+            var boundParser = parser
+            boundParser.bindTranscriptPath(path)
             self.init(
                 handle: FileHandle(fileDescriptor: fd, closeOnDealloc: true), revision: FileRevision(info),
-                parser: parser, submissionRejectionWindow: submissionRejectionWindow, submissionAnchor: submissionAnchor
+                parser: boundParser, submissionRejectionWindow: submissionRejectionWindow, submissionAnchor: submissionAnchor
             )
         }
 
@@ -267,8 +270,12 @@
         }
 
         func updateCandidate(_ candidate: String) {
+            let previous = parser.recoveredCompletion
             let candidateOutcome = parser.updateCandidate(candidate)
             let recorded = parser.tracksCompletionAtEnd ? parser.recoveredCompletion : lastOutcome
+            if previous == nil, recorded != nil, let lastConsumedRecordOffset {
+                completionOffset = lastConsumedRecordOffset
+            }
             if recorded?.failureReason != nil {
                 pendingOutcome = recorded
             } else {
@@ -316,6 +323,10 @@
             readRevision.isCurrent(at: path)
         }
 
+        var hasPendingVerification: Bool {
+            parser.hasPendingVerification
+        }
+
         func isAtCompleteBoundary(at path: String) throws -> Bool {
             let info = try fileInfo()
             return !locating && !readingStart && pending.retained.isEmpty && buffered.isEmpty
@@ -345,6 +356,7 @@
             lastOutcome = nil
             pendingOutcome = nil
             completionOffset = nil
+            lastConsumedRecordOffset = nil
             rejectedSubmission = proof.isRejection ? proof : nil
             return proof.isCurrent
         }
@@ -1107,6 +1119,12 @@
             }
             guard found, stoppedAtNextSubmission || offset == boundaryEnd, revision.isCurrent(at: proof.turn.transcriptPath) else { return nil }
             let partial = !pending.retained.isEmpty
+            if !partial, parser.tracksCompletionAtEnd {
+                let previous = parser.recoveredCompletion
+                if parser.recheckPendingVerification() != nil, previous == nil {
+                    completionOffset = offset - UInt64(buffered.count)
+                }
+            }
             var outcome = parser.tracksCompletionAtEnd ? parser.recoveredCompletion : lastOutcome
             if partial {
                 outcome = nil
@@ -1172,13 +1190,23 @@
             if end == nil, bytesRead == 0, !fixedReadRevision {
                 readRevision = try FileRevision(fileInfo())
             }
-            return try poll(through: end, turnMetadataOnly: false) { line in
+            let result = try poll(through: end, turnMetadataOnly: false) { line in
+                let recordEnd = offset - UInt64(buffered.count)
                 let outcome = try consumeOutcome(line)
+                lastConsumedRecordOffset = recordEnd
                 if outcome.completion != nil {
-                    completionOffset = offset - UInt64(buffered.count)
+                    completionOffset = recordEnd
                 }
                 return outcome.announced
             }
+            if result.outcome == nil, result.reachedEnd, let resolved = parser.recheckPendingVerification() {
+                lastOutcome = resolved
+                if let lastConsumedRecordOffset {
+                    completionOffset = lastConsumedRecordOffset
+                }
+                return .init(outcome: resolved, reachedEnd: true)
+            }
+            return result
         }
 
         private func readSessionHeader(through end: UInt64) async throws {
