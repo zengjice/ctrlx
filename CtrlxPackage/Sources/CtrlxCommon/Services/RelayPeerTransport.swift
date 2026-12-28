@@ -391,7 +391,7 @@ public actor RelayPeerTransport {
                         } else {
                             plaintext = job.plaintext
                         }
-                        encoded = try RelayPlaintextCodec.encode(plaintext, compress: kind != .preview && kind != .audio && kind != .file)
+                        encoded = try RelayPlaintextCodec.encode(plaintext, compress: kind != .preview && kind != .audio && kind != .file && kind != .egress)
                     }
                     let started = ContinuousClock.now
                     let encrypted = try await job.encode(encoded)

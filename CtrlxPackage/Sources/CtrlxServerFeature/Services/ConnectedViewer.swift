@@ -154,6 +154,12 @@ final public class ConnectedViewer: Identifiable {
     private var relayTransportConfig: RelayTransportConfig?
     private var peerMaxTransportChunkBytes: Int?
     private var peerSupportsBinaryAttachments = false
+    public private(set) var peerSupportsEgressClient = false
+    private var egressGateway: HostEgressGateway?
+    private var egressAuthorizationProvider: (@MainActor @Sendable (_ publicKey: String, _ publicKeyID: String) -> Bool)?
+    private var fallbackEgressEpoch = UUID()
+    private var fallbackEgressChannel: EgressInboundChannel<EgressTunnelMessage>?
+    private var activeEgressGatewayEpoch: UUID?
     private var peerConnection: ViewerConnectedMessage?
     private var statePush: Task<Void, Never>?
     private var statePushRequested = false
@@ -173,6 +179,31 @@ final public class ConnectedViewer: Identifiable {
         terminalRuntime = runtime
         terminalExecutor = executor
         terminalConnections = connections
+    }
+
+    func configureEgressGateway(
+        _ gateway: HostEgressGateway,
+        authorizationProvider: @escaping @MainActor @Sendable (_ publicKey: String, _ publicKeyID: String) -> Bool
+    ) {
+        egressGateway = gateway
+        egressAuthorizationProvider = authorizationProvider
+    }
+
+    /// Whether the active Relay + peer session supports egress tunneling over v2 + CXP3.
+    public var canUseEgressTunnelTransport: Bool {
+        isViewerConnected
+            && relaySupportsTransport
+            && peerSupportsTransport
+            && peerSupportsBinaryAttachments
+            && localTransportHelloSent
+            && peerSupportsEgressClient
+    }
+
+    /// Refreshes and pushes the authoritative egress authorization state for this viewer.
+    public func refreshEgressAuthorization() async {
+        guard canUseEgressTunnelTransport, let egressGateway else { return }
+        let authorized = egressAuthorizationProvider?(partnerPublicKey, partnerPublicKeyId) ?? false
+        await egressGateway.setViewerAuthorization(viewerID: id, authorized: authorized)
     }
 
     /// Task for ping/pong keep-alive
@@ -234,6 +265,8 @@ final public class ConnectedViewer: Identifiable {
     public var onPartnerKeyReceived: (@MainActor @Sendable (String, String) async -> Void)?
 
     public var onStableAgentNotificationsReceived: (@MainActor @Sendable (Bool, String, String) -> Void)?
+
+    public var onEgressClientCapabilityReceived: (@MainActor @Sendable (Bool, String, String) -> Void)?
 
     /// Called when the partner's device name is received (for persisting to settings).
     /// Fires whenever the relay reports a (possibly updated) viewer device name —
@@ -687,7 +720,8 @@ final public class ConnectedViewer: Identifiable {
         let hello = PeerHelloMessage(
             appVersion: VersionCompatibility.currentAppVersion,
             minRequiredPartnerVersion: VersionCompatibility.minRequiredViewerVersion,
-            quickPhraseSync: quickPhraseSync?.offer
+            quickPhraseSync: quickPhraseSync?.offer,
+            supportsEgressGateway: true
         )
         logger.info(
             "Sending peerHello to viewer",
@@ -875,6 +909,7 @@ final public class ConnectedViewer: Identifiable {
                 viewerID: id,
                 streams: terminalRuntime,
                 executor: terminalExecutor,
+                egressGateway: egressGateway,
                 pingInterval: pingIntervalSeconds,
                 pongTimeout: pongTimeoutSeconds,
                 deliver: { [weak self, weak task] message, epoch, deadline, receivedAt in
@@ -933,12 +968,109 @@ final public class ConnectedViewer: Identifiable {
     }
 
     private func updateTerminalConnectionCapabilities() async {
+        let transportReady = relaySupportsTransport && peerSupportsTransport && localTransportHelloSent
+        let binaryReady = transportReady && peerSupportsBinaryAttachments
+        let egressReady = isViewerConnected && binaryReady && peerSupportsEgressClient && egressGateway != nil
+
+        var egressChannel: EgressInboundChannel<EgressTunnelMessage>?
+        if egressReady, let egressGateway {
+            let negotiated = RelayTransportConfig.negotiate(
+                relay: relaySupportsTransport ? relayTransportConfig : nil,
+                peerMaxChunkBytes: peerSupportsTransport ? peerMaxTransportChunkBytes : nil
+            )
+            let chunkBytes = negotiated.chunkBytes >= RelayTransportConfig.maximumChunkBytes
+                ? EgressLimits.expandedChunkBytes
+                : EgressLimits.defaultChunkBytes
+            let authorized = egressAuthorizationProvider?(partnerPublicKey, partnerPublicKeyId) ?? false
+
+            if let terminalConnection, let epoch = terminalMessageEpoch {
+                activeEgressGatewayEpoch = epoch
+                let channel = await egressGateway.attachViewer(
+                    viewerID: id,
+                    epoch: epoch,
+                    authorized: authorized,
+                    maxChunkBytes: chunkBytes,
+                    publishPolicy: false,
+                    send: { [weak terminalConnection] message, expectedEpoch in
+                        guard let terminalConnection else { return false }
+                        guard await terminalConnection.currentEpoch == expectedEpoch else { return false }
+                        return await terminalConnection.sendEncrypted(.egressTunnel(message))
+                    }
+                )
+                egressChannel = channel
+            } else {
+                let epoch = fallbackEgressEpoch
+                activeEgressGatewayEpoch = epoch
+                let generation = connectionGeneration.current
+                let channel = await egressGateway.attachViewer(
+                    viewerID: id,
+                    epoch: epoch,
+                    authorized: authorized,
+                    maxChunkBytes: chunkBytes,
+                    publishPolicy: false,
+                    send: { [weak self] message, expectedEpoch in
+                        guard let self else { return false }
+                        return await self.sendFallbackEgressMessage(message, expectedEpoch: expectedEpoch, expectedGeneration: generation)
+                    }
+                )
+                fallbackEgressChannel = channel
+                egressChannel = channel
+            }
+        } else {
+            fallbackEgressChannel = nil
+            if let oldEpoch = activeEgressGatewayEpoch {
+                activeEgressGatewayEpoch = nil
+                await egressGateway?.resetViewer(viewerID: id, expectedEpoch: oldEpoch)
+            }
+        }
+
         await terminalConnection?.configure(
             ready: isViewerConnected,
-            transport: relaySupportsTransport && peerSupportsTransport && localTransportHelloSent,
+            transport: transportReady,
+            binaryAttachments: binaryReady,
+            egressEnabled: egressReady,
+            egressChannel: egressChannel,
             peer: peerConnection,
             expectedEpoch: terminalMessageEpoch
         )
+
+        if egressReady, let egressGateway {
+            await egressGateway.publishPolicyUpdate(viewerID: id)
+        }
+    }
+
+    private func sendFallbackEgressMessage(
+        _ message: EgressTunnelMessage,
+        expectedEpoch: UUID,
+        expectedGeneration: UInt64
+    ) async -> Bool {
+        guard
+            connectionGeneration.isCurrent(expectedGeneration),
+            fallbackEgressEpoch == expectedEpoch,
+            canUseEgressTunnelTransport
+        else { return false }
+        final class DeliveredBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+
+            func set(_ newValue: Bool) {
+                lock.withLock { value = newValue }
+            }
+
+            func get() -> Bool {
+                lock.withLock { value }
+            }
+        }
+        let delivered = DeliveredBox()
+        await enqueueEncrypted(.egressTunnel(message), isValid: { [weak self] in
+            guard let self else { return false }
+            return self.connectionGeneration.isCurrent(expectedGeneration)
+                && self.fallbackEgressEpoch == expectedEpoch
+                && self.canUseEgressTunnelTransport
+        }, onSent: { sent in
+            delivered.set(sent)
+        }).value
+        return delivered.get()
     }
 
     private func receiveMessages(using task: URLSessionWebSocketTask) async {
@@ -1328,6 +1460,8 @@ final public class ConnectedViewer: Identifiable {
                     peerSupportsTransport = peerHello.relayTransportVersion == RelayTransportFrame.version
                     peerMaxTransportChunkBytes = peerHello.maxRelayTransportChunkBytes
                     peerSupportsBinaryAttachments = peerHello.supportsBinaryAttachments == true
+                    peerSupportsEgressClient = peerHello.supportsEgressClient == true
+                    onEgressClientCapabilityReceived?(peerSupportsEgressClient, partnerPublicKey, partnerPublicKeyId)
                     supportsStableAgentNotifications = peerHello.supportsStableAgentNotifications == true
                     onStableAgentNotificationsReceived?(supportsStableAgentNotifications, partnerPublicKey, partnerPublicKeyId)
                     quickPhraseSync?.receiveHello(peerHello.quickPhraseSync)
@@ -1343,6 +1477,16 @@ final public class ConnectedViewer: Identifiable {
         case let .quickPhraseSync(payload):
             guard case .encrypted = message, isViewerConnected, connectionGeneration.isCurrent(generation) else { return }
             quickPhraseSync?.receive(payload)
+
+        case let .egressTunnel(egress):
+            guard case .encrypted = message, canUseEgressTunnelTransport, connectionGeneration.isCurrent(generation) else { return }
+            if let channel = fallbackEgressChannel, !channel.enqueue(egress) {
+                let targetID = id
+                let epoch = fallbackEgressEpoch
+                Task { [egressGateway] in
+                    await egressGateway?.resetViewer(viewerID: targetID, expectedEpoch: epoch, reason: .protocolError)
+                }
+            }
 
         case .viewerDisconnected:
             logger.info("Viewer device disconnected")
@@ -1560,6 +1704,13 @@ final public class ConnectedViewer: Identifiable {
     }
 
     private func enqueueEncrypted(_ message: WebSocketMessage, isValid: @escaping @MainActor () -> Bool = { true }, onSent: @escaping @Sendable (Bool) -> Void = { _ in }) -> Task<Void, Never> {
+        if case .egressTunnel = message {
+            guard canUseEgressTunnelTransport else {
+                onSent(false)
+                return Task { }
+            }
+        }
+
         let generation = connectionGeneration.current
         let sendId = UUID()
         let queuedAt = ContinuousClock.now
@@ -1804,6 +1955,14 @@ final public class ConnectedViewer: Identifiable {
         peerSupportsTransport = false
         peerMaxTransportChunkBytes = nil
         peerSupportsBinaryAttachments = false
+        peerSupportsEgressClient = false
+        fallbackEgressChannel = nil
+        fallbackEgressEpoch = UUID()
+        if let egressGateway, let oldEpoch = activeEgressGatewayEpoch {
+            activeEgressGatewayEpoch = nil
+            let viewerID = id
+            Task { await egressGateway.resetViewer(viewerID: viewerID, expectedEpoch: oldEpoch) }
+        }
         fileRequests.cancelAll()
         let oldUploads = fileUploads
         fileUploads = HostFileUploads()

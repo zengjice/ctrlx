@@ -5,6 +5,7 @@ public enum RelayTrafficClass: String, CaseIterable, Sendable {
     case interactive
     case terminal
     case state
+    case egress
     case preview
     case audio
     case file
@@ -15,7 +16,8 @@ public enum RelayTrafficClass: String, CaseIterable, Sendable {
         case .interactive: 0
         case .terminal,
              .audio: 1
-        case .state: 2
+        case .state,
+             .egress: 2
         case .preview,
              .file,
              .background: 3
@@ -36,6 +38,7 @@ public extension WebSocketMessage {
             default: nil
             }
         case let .browserAudio(audio): audio.packets.reduce(0) { $0 + $1.count }
+        case let .egressTunnel(tunnel): tunnel.dataBytes
         case let .commandResponse(response):
             if let jpeg = response.browser?.frame?.jpeg {
                 jpeg.count
@@ -64,6 +67,7 @@ public extension WebSocketMessage {
         switch self {
         case .terminalStream: .terminal
         case .browserAudio: .audio
+        case .egressTunnel: .egress
         case .sessionState,
              .agentSessionStatus,
              .pluginPresentations: .state
@@ -213,6 +217,12 @@ public extension WebSocketMessage {
              .agentSessionStatus,
              .pluginPresentations: "state"
         case .browserAudio: "audio"
+        case let .egressTunnel(tunnel):
+            if let streamID = tunnel.streamID {
+                "egress:\(streamID)"
+            } else {
+                "egress:control"
+            }
         case let .commandResponse(response): "response:" + response.commandId.uuidString
         default: "events"
         }

@@ -17,6 +17,8 @@ public struct PeerHelloMessage: Codable, Sendable {
     public let supportsBinaryAttachments: Bool?
     public let quickPhraseSync: QuickPhraseSyncOffer?
     public let supportsStableAgentNotifications: Bool?
+    public let supportsEgressGateway: Bool?
+    public let supportsEgressClient: Bool?
 
     public init(
         appVersion: String,
@@ -25,7 +27,9 @@ public struct PeerHelloMessage: Codable, Sendable {
         supportsStableAgentNotifications: Bool? = true,
         relayTransportVersion: Int? = RelayTransportFrame.version,
         maxRelayTransportChunkBytes: Int? = RelayTransportConfig.maximumChunkBytes,
-        supportsBinaryAttachments: Bool? = true
+        supportsBinaryAttachments: Bool? = true,
+        supportsEgressGateway: Bool? = nil,
+        supportsEgressClient: Bool? = nil
     ) {
         self.relayTransportVersion = relayTransportVersion
         self.maxRelayTransportChunkBytes = maxRelayTransportChunkBytes
@@ -34,6 +38,8 @@ public struct PeerHelloMessage: Codable, Sendable {
         self.minRequiredPartnerVersion = minRequiredPartnerVersion
         self.quickPhraseSync = quickPhraseSync
         self.supportsStableAgentNotifications = supportsStableAgentNotifications
+        self.supportsEgressGateway = supportsEgressGateway
+        self.supportsEgressClient = supportsEgressClient
     }
 }
 

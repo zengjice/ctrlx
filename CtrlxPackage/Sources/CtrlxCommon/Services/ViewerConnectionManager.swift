@@ -61,6 +61,16 @@ final public class ViewerConnectionManager {
     /// Parameter is the pairId that was unpaired.
     public var onUnpaired: ((_ hostId: String) async -> Void)?
 
+    /// Called when an egress tunnel frame arrives from a paired host.
+    /// Parameters are: hostId (`pairId`), message, hostConnectionEpoch.
+    public var onEgressTunnelMessage: (@MainActor @Sendable (_ hostId: String, _ message: EgressTunnelMessage, _ epoch: UUID) -> Void)?
+
+    /// Called whenever a host connection's egress session resets (disconnect / reconnect / unpair).
+    public var onEgressSessionReset: (@MainActor @Sendable (_ hostId: String, _ newEpoch: UUID) -> Void)?
+
+    /// Called whenever a host publishes an updated egress authorization status.
+    public var onEgressAuthorizationChanged: (@MainActor @Sendable (_ hostId: String, _ authorized: Bool) -> Void)?
+
     // MARK: - Computed Properties
 
     /// All active connections
@@ -428,5 +438,14 @@ final public class ViewerConnectionManager {
                 await self.onUnpaired?(hostId)
             }
         )
+        connection.relayClient.onEgressTunnelMessage = { [weak self] message, epoch in
+            self?.onEgressTunnelMessage?(hostId, message, epoch)
+        }
+        connection.relayClient.onEgressSessionReset = { [weak self] newEpoch in
+            self?.onEgressSessionReset?(hostId, newEpoch)
+        }
+        connection.relayClient.onEgressAuthorizationChanged = { [weak self] authorized in
+            self?.onEgressAuthorizationChanged?(hostId, authorized)
+        }
     }
 }

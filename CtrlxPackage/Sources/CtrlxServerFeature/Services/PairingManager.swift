@@ -75,6 +75,10 @@ final public class PairingManager {
     /// Callback when a new viewer is successfully paired
     public var onViewerPaired: ((PairedViewer) -> Void)?
 
+    /// Callback invoked whenever one or more viewers are unpaired locally (UI, CLI, or E2E)
+    /// so active connections and `HostEgressGateway` sessions tear down immediately (Review #1).
+    public var onViewersUnpaired: (@MainActor @Sendable ([String]) async -> Void)?
+
     /// This Mac's advertised device name (overridable in E2E for deterministic screenshots).
     @ObservationIgnored
     @Dependency(DeviceNameClient.self) private var deviceNameClient
@@ -202,7 +206,8 @@ final public class PairingManager {
             if status.pairingCompleted == true || status.viewerConnected {
                 let viewer = PairedViewer(
                     id: pending.pairID, deviceName: status.viewerDeviceName ?? "Reviewer",
-                    partnerPublicKey: "", partnerPublicKeyId: "", pairedAt: .now
+                    partnerPublicKey: "", partnerPublicKeyId: "", pairedAt: .now,
+                    pairingOrigin: .reviewInvitation
                 )
                 settings.addPairing(viewer)
                 clearReviewInvitation()
@@ -336,9 +341,9 @@ final public class PairingManager {
             try? await deletePairing(pairId: deviceId)
         }
 
-        // Remove from local state
-        // Note: E2EE session cleanup happens in ConnectedViewerManager when the connection is removed
+        // Remove from local state and immediately revoke active connection & egress sessions.
         settings.removePairing(id: deviceId)
+        await onViewersUnpaired?([deviceId])
 
         logger.info("Viewer unpaired", metadata: ["deviceId": "\(deviceId)"])
     }
@@ -350,26 +355,30 @@ final public class PairingManager {
         pollingTask?.cancel()
         pollingTask = nil
 
+        let removedIDs = settings.pairedViewers.map(\.id)
+
         // Notify server for each viewer (best effort)
-        for viewer in settings.pairedViewers {
+        for viewerID in removedIDs {
             Task {
-                try? await deletePairing(pairId: viewer.id)
+                try? await deletePairing(pairId: viewerID)
             }
         }
 
-        // Clear all local state
-        // Note: E2EE session cleanup happens in ConnectedViewerManager when connections are removed
+        // Clear all local state and immediately revoke all active connections & egress sessions.
         settings.clearAllPairings()
         state = .idle
+        await onViewersUnpaired?(removedIDs)
 
         logger.info("All viewers unpaired")
     }
 
     /// Update partner's public key info after receiving it via WebSocket.
     /// Called by ConnectedViewerManager when viewer connects and sends its key.
+    /// Automatically revokes egress authorization and resets capability whenever the partner's key changes.
     public func updatePartnerPublicKey(deviceId: String, publicKey: String, publicKeyId: String) {
         guard let settings, var viewer = settings.getPairing(id: deviceId) else { return }
 
+        let sameKey = viewer.partnerPublicKey == publicKey && viewer.partnerPublicKeyId == publicKeyId
         viewer = PairedViewer(
             id: viewer.id,
             deviceName: viewer.deviceName,
@@ -377,8 +386,10 @@ final public class PairingManager {
             partnerPublicKeyId: publicKeyId,
             pairedAt: viewer.pairedAt,
             customName: viewer.customName,
-            supportsStableAgentNotifications: viewer.partnerPublicKey == publicKey && viewer.partnerPublicKeyId == publicKeyId
-                ? viewer.supportsStableAgentNotifications : nil
+            supportsStableAgentNotifications: sameKey ? viewer.supportsStableAgentNotifications : nil,
+            supportsEgressClient: sameKey ? viewer.supportsEgressClient : nil,
+            pairingOrigin: viewer.pairingOrigin,
+            egressAuthorization: sameKey ? viewer.egressAuthorization : nil
         )
         settings.updatePairing(viewer)
         logger.info("Partner public key updated for E2EE", metadata: ["deviceId": "\(deviceId)"])
@@ -477,7 +488,8 @@ final public class PairingManager {
             deviceName: viewerDeviceName ?? "Viewer",
             partnerPublicKey: "",
             partnerPublicKeyId: "",
-            pairedAt: Date()
+            pairedAt: Date(),
+            pairingOrigin: .standard
         )
         settings.addPairing(viewer)
 

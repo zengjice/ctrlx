@@ -11,6 +11,7 @@ actor HostTerminalConnection {
     private let viewerID: String
     private let streams: TerminalStreamService?
     private let executor: TmuxCommandExecutor?
+    private let egressGateway: HostEgressGateway?
     private let deliver: @MainActor @Sendable (WebSocketMessage, UUID, ContinuousClock.Instant?, ContinuousClock.Instant) async -> Void
     private let deliverDirectory: @MainActor @Sendable (CommandMessage, ListRoomDirectories, UUID, ContinuousClock.Instant?) async -> Void
     private let failed: @MainActor @Sendable () async -> Void
@@ -21,6 +22,9 @@ actor HostTerminalConnection {
     private var commandToken = UUID()
     private var admission: Task<Task<Bool, Never>, Never>?
     private var supportsTransport = false
+    private var supportsBinaryAttachments = false
+    private var egressEnabled = false
+    private var egressChannel: EgressInboundChannel<EgressTunnelMessage>?
     private var relayAdvertisedTransport = false
     private var peer: ViewerConnectedMessage?
     private struct UIMessage: Sendable {
@@ -65,6 +69,7 @@ actor HostTerminalConnection {
         viewerID: String,
         streams: TerminalStreamService?,
         executor: TmuxCommandExecutor?,
+        egressGateway: HostEgressGateway? = nil,
         pingInterval: Int,
         pongTimeout: Int,
         deliver: @escaping @MainActor @Sendable (WebSocketMessage, UUID, ContinuousClock.Instant?, ContinuousClock.Instant) async -> Void,
@@ -81,6 +86,7 @@ actor HostTerminalConnection {
         self.viewerID = viewerID
         self.streams = streams
         self.executor = executor
+        self.egressGateway = egressGateway
         self.deliver = deliver
         self.deliverDirectory = deliverDirectory
         self.failed = failed
@@ -88,11 +94,26 @@ actor HostTerminalConnection {
         self.selectionCommitted = selectionCommitted
     }
 
-    func configure(ready: Bool, transport: Bool, peer: ViewerConnectedMessage?, expectedEpoch: UUID?) {
+    func configure(
+        ready: Bool,
+        transport: Bool,
+        binaryAttachments: Bool = false,
+        egressEnabled: Bool = false,
+        egressChannel: EgressInboundChannel<EgressTunnelMessage>? = nil,
+        peer: ViewerConnectedMessage?,
+        expectedEpoch: UUID?
+    ) {
         guard expectedEpoch == epoch else { return }
         self.ready = ready
         supportsTransport = transport
+        supportsBinaryAttachments = binaryAttachments
+        self.egressEnabled = egressEnabled
+        self.egressChannel = egressChannel
         self.peer = peer
+    }
+
+    var currentEpoch: UUID {
+        epoch
     }
 
     func receive() async {
@@ -160,6 +181,21 @@ actor HostTerminalConnection {
                     authenticated = false
                 }
                 guard authenticated || !decrypted.shouldEncrypt else { throw RelayTransportError.invalidFrame }
+                if authenticated, case let .egressTunnel(egress) = decrypted {
+                    guard ready, egressEnabled else { continue }
+                    // Non-blocking bounded FIFO delivery directly to HostEgressGateway off MainActor.
+                    if let channel = egressChannel, !channel.enqueue(egress) {
+                        // Detach inbound channel immediately while keeping `egressEnabled = true`
+                        // so outbound `.policyUpdate(false)` and `.close(.protocolError)` still flush (Review #8).
+                        egressChannel = nil
+                        let targetViewerID = viewerID
+                        let targetEpoch = epoch
+                        Task { [egressGateway] in
+                            await egressGateway?.resetViewer(viewerID: targetViewerID, expectedEpoch: targetEpoch, reason: .protocolError)
+                        }
+                    }
+                    continue
+                }
                 if
                     authenticated, ready, streams != nil, let executor, case let .command(command) = decrypted,
                     Self.isTerminal(command.command) {
@@ -392,6 +428,11 @@ actor HostTerminalConnection {
         if !ready, message.messageType != "peerHello" {
             return Task { false }
         }
+        if case .egressTunnel = message {
+            guard supportsTransport, supportsBinaryAttachments, egressEnabled else {
+                return Task { false }
+            }
+        }
         if supportsTransport, message.shouldEncrypt, message.messageType != "peerHello" {
             let waitForForwarding = switch message {
             case .terminalStream,
@@ -475,7 +516,11 @@ actor HostTerminalConnection {
             await suspension.value
             return
         }
+        let previousEpoch = epoch
         ready = false
+        egressEnabled = false
+        egressChannel = nil
+        supportsBinaryAttachments = false
         epoch = UUID()
         commandToken = UUID()
         commands.removeAll()
@@ -489,8 +534,14 @@ actor HostTerminalConnection {
         }
         directoryDeliveries.removeAll()
         let cleanup = Task {
+            // Reset egress streams immediately in parallel with transport/terminal cleanup so
+            // slow tmux stream teardown can never delay egress socket release beyond < 200 ms (Review #13).
+            async let egressReset: Void = {
+                await egressGateway?.resetViewer(viewerID: viewerID, expectedEpoch: previousEpoch)
+            }()
             await transport.reset()
             await streams?.stopStreams(for: viewerID)
+            await egressReset
             suspension = nil
         }
         suspension = cleanup

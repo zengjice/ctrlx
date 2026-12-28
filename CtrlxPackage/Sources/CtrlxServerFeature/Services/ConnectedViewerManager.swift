@@ -15,6 +15,7 @@ final public class ConnectedViewerManager {
     nonisolated let terminalConnections = HostTerminalConnections()
     private var terminalRuntime: TerminalStreamService?
     private var terminalExecutor: TmuxCommandExecutor?
+    private var egressGateway: HostEgressGateway?
 
     func configureTerminalRuntime(_ runtime: TerminalStreamService, executor: TmuxCommandExecutor) {
         terminalRuntime = runtime
@@ -22,6 +23,27 @@ final public class ConnectedViewerManager {
         for connection in connections.values {
             connection.configureTerminalRuntime(runtime, executor: executor, connections: terminalConnections)
         }
+    }
+
+    func configureEgressGateway(_ gateway: HostEgressGateway) {
+        egressGateway = gateway
+        for (viewerID, connection) in connections {
+            connection.configureEgressGateway(gateway) { [weak self] publicKey, publicKeyID in
+                self?.isViewerEgressAuthorized(viewerID: viewerID, publicKey: publicKey, publicKeyID: publicKeyID) ?? false
+            }
+        }
+    }
+
+    /// Pushes an updated egress authorization decision for `viewerID` without reconnecting.
+    public func refreshEgressAuthorization(for viewerID: String) async {
+        await connections[viewerID]?.refreshEgressAuthorization()
+    }
+
+    private func isViewerEgressAuthorized(viewerID: String, publicKey: String, publicKeyID: String) -> Bool {
+        guard let viewer = settings?.getPairing(id: viewerID), viewer.isEgressAuthorized else {
+            return false
+        }
+        return viewer.partnerPublicKey == publicKey && viewer.partnerPublicKeyId == publicKeyID
     }
 
     // MARK: - Properties
@@ -217,6 +239,12 @@ final public class ConnectedViewerManager {
             connection = ConnectedViewer(pairedViewer: viewer, e2eeService: viewerE2EE)
             if let terminalRuntime, let terminalExecutor {
                 connection.configureTerminalRuntime(terminalRuntime, executor: terminalExecutor, connections: terminalConnections)
+            }
+            if let egressGateway {
+                let viewerID = viewer.id
+                connection.configureEgressGateway(egressGateway) { [weak self] publicKey, publicKeyID in
+                    self?.isViewerEgressAuthorized(viewerID: viewerID, publicKey: publicKey, publicKeyID: publicKeyID) ?? false
+                }
             }
             connection.configureQuickPhraseSync(store: settings.quickPhrases)
             setupConnectionCallbacks(connection)
@@ -583,6 +611,10 @@ final public class ConnectedViewerManager {
 
         connection.onStableAgentNotificationsReceived = { [weak self, viewerId] supported, publicKey, keyID in
             self?.settings?.recordStableAgentNotifications(supported, pairID: viewerId, publicKey: publicKey, keyID: keyID)
+        }
+
+        connection.onEgressClientCapabilityReceived = { [weak self, viewerId] supported, publicKey, keyID in
+            self?.settings?.recordEgressClientCapability(supported, pairID: viewerId, publicKey: publicKey, keyID: keyID)
         }
 
         connection.onUnpaired = { [weak self, viewerId] in
