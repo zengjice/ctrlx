@@ -13,6 +13,11 @@ struct AgentWorkflowAgentPicker: View {
         }
     }
 
+    private struct HighlightSyncKey: Equatable {
+        let primary: [AgentID]
+        let navigable: [AgentID]
+    }
+
     let instances: [AgentWorkflowInstance]
     let definition: AgentWorkflowDefinition
     let purpose: Purpose
@@ -22,6 +27,9 @@ struct AgentWorkflowAgentPicker: View {
     var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     var homeDirectory: String?
     var preferredRoomID: String?
+    var savedDefinition: AgentWorkflowDefinition?
+    var historyAnchorAgentID: AgentID?
+    var recentRuns: [AgentWorkflowRecentRun] = []
     var isPopover = false
     let refreshing: Bool
     let error: String?
@@ -37,6 +45,7 @@ struct AgentWorkflowAgentPicker: View {
     @State private var selectedPluginID: String?
     @State private var showUnavailableSection = false
     @State private var highlightedAgentID: AgentID?
+    @State private var userMovedHighlight = false
     @FocusState private var searchFocused: Bool
 
     private var model: AgentWorkflowAgentPickerModel {
@@ -49,6 +58,9 @@ struct AgentWorkflowAgentPicker: View {
             sessionDirectories: sessionDirectories,
             homeDirectory: homeDirectory,
             preferredRoomID: preferredRoomID,
+            savedDefinition: savedDefinition,
+            historyAnchorAgentID: historyAnchorAgentID,
+            recentRuns: recentRuns,
             searchQuery: search,
             availableOnly: availableOnly,
             sameDirectoryOnly: sameDirectoryOnly,
@@ -69,24 +81,34 @@ struct AgentWorkflowAgentPicker: View {
                 sheetBody(currentModel)
             }
         }
+        .onAppear {
+            syncHighlight(in: model, preferTopWhenUnmoved: true)
+        }
         .task {
             searchFocused = true
             await refresh()
         }
         .onChange(of: search) { _, _ in
-            syncHighlight(in: model)
+            userMovedHighlight = false
+            syncHighlight(in: model, preferTopWhenUnmoved: true)
         }
         .onChange(of: availableOnly) { _, _ in
-            syncHighlight(in: model)
+            userMovedHighlight = false
+            syncHighlight(in: model, preferTopWhenUnmoved: true)
         }
         .onChange(of: sameDirectoryOnly) { _, _ in
-            syncHighlight(in: model)
+            userMovedHighlight = false
+            syncHighlight(in: model, preferTopWhenUnmoved: true)
         }
         .onChange(of: selectedPluginID) { _, _ in
-            syncHighlight(in: model)
+            userMovedHighlight = false
+            syncHighlight(in: model, preferTopWhenUnmoved: true)
         }
-        .onChange(of: instances.map(\.agentID)) { _, _ in
-            syncHighlight(in: model)
+        .onChange(of: HighlightSyncKey(
+            primary: currentModel.primaryVisibleInstances.map(\.agentID),
+            navigable: currentModel.keyboardNavigableInstances(includingUnavailable: effectivelyShowingUnavailable).map(\.agentID)
+        )) { _, _ in
+            syncHighlight(in: model, preferTopWhenUnmoved: !userMovedHighlight)
         }
         #if os(macOS)
         .onKeyPress(.downArrow) {
@@ -280,11 +302,16 @@ struct AgentWorkflowAgentPicker: View {
             if !currentModel.recommended.isEmpty {
                 Section {
                     ForEach(currentModel.recommended) { instance in
-                        agentRow(instance, showRoomName: true, roomDirectory: nil)
+                        agentRow(
+                            instance,
+                            showRoomName: true,
+                            roomDirectory: nil,
+                            reason: currentModel.reasonsByAgentID[instance.agentID]
+                        )
                     }
                 } header: {
                     HStack(spacing: 6) {
-                        Label("Recommended · same directory", symbol: .wandAndStars)
+                        Label("Recommended", symbol: .wandAndStars)
                         if let dir = currentModel.referenceDisplayDirectory {
                             Text(dir)
                                 .font(.caption2)
@@ -299,7 +326,12 @@ struct AgentWorkflowAgentPicker: View {
             ForEach(currentModel.roomSections) { section in
                 Section {
                     ForEach(section.instances) { instance in
-                        agentRow(instance, showRoomName: false, roomDirectory: section.displayDirectory)
+                        agentRow(
+                            instance,
+                            showRoomName: false,
+                            roomDirectory: section.displayDirectory,
+                            reason: currentModel.reasonsByAgentID[instance.agentID]
+                        )
                     }
                 } header: {
                     HStack(spacing: 6) {
@@ -367,7 +399,12 @@ struct AgentWorkflowAgentPicker: View {
                     }
                     if effectivelyShowingUnavailable {
                         ForEach(currentModel.unavailableOrOccupied) { instance in
-                            agentRow(instance, showRoomName: true, roomDirectory: nil)
+                            agentRow(
+                                instance,
+                                showRoomName: true,
+                                roomDirectory: nil,
+                                reason: currentModel.reasonsByAgentID[instance.agentID]
+                            )
                         }
                     }
                 }
@@ -411,7 +448,12 @@ struct AgentWorkflowAgentPicker: View {
         #endif
     }
 
-    private func agentRow(_ instance: AgentWorkflowInstance, showRoomName: Bool, roomDirectory: String?) -> some View {
+    private func agentRow(
+        _ instance: AgentWorkflowInstance,
+        showRoomName: Bool,
+        roomDirectory: String?,
+        reason: AgentWorkflowAgentPickerModel.RecommendationReason?
+    ) -> some View {
         let occupied = occupancy.occupyingRun(for: instance)
         let isHighlighted = highlightedAgentID == instance.agentID
         let tabTitle = AgentWorkflowRoomGroup.tabName(fromDisplayName: instance.displayName)
@@ -426,6 +468,9 @@ struct AgentWorkflowAgentPicker: View {
             instance.pluginID,
             statusLabel,
         ]
+        if let reason {
+            accessibilityParts.append(reason.badgeTitle)
+        }
         if let occupied {
             accessibilityParts.append("In use by “\(occupied.name)” (\(occupied.status.title))")
         } else if let issue = instance.capabilityIssue {
@@ -452,12 +497,28 @@ struct AgentWorkflowAgentPicker: View {
                         .background(.quaternary, in: .capsule)
                     statusPill(for: instance, occupied: occupied)
                 }
-                if showDir {
-                    Text(shortenedDir)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                if showDir || reason != nil {
+                    HStack(spacing: 6) {
+                        if let reason {
+                            Text(reason.badgeTitle)
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .foregroundStyle(reason == .recentPartnerExactRole || reason == .recentPartner ? Color.accentColor : Color.secondary)
+                                .background(
+                                    (reason == .recentPartnerExactRole || reason == .recentPartner
+                                        ? Color.accentColor.opacity(0.14)
+                                        : Color.secondary.opacity(0.12)),
+                                    in: .capsule
+                                )
+                        }
+                        if showDir {
+                            Text(shortenedDir)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
                 }
                 if let occupied {
                     Text("In use by “\(occupied.name)” (\(occupied.status.title))")
@@ -530,9 +591,9 @@ struct AgentWorkflowAgentPicker: View {
         }
     }
 
-    private func syncHighlight(in currentModel: AgentWorkflowAgentPickerModel) {
+    private func syncHighlight(in currentModel: AgentWorkflowAgentPickerModel, preferTopWhenUnmoved: Bool = false) {
         let primary = currentModel.primaryVisibleInstances
-        if let highlightedAgentID {
+        if !preferTopWhenUnmoved, let highlightedAgentID {
             let navigable = currentModel.keyboardNavigableInstances(includingUnavailable: effectivelyShowingUnavailable)
             if navigable.contains(where: { $0.agentID == highlightedAgentID }) {
                 return
@@ -544,6 +605,7 @@ struct AgentWorkflowAgentPicker: View {
     }
 
     private func moveHighlight(delta: Int, in currentModel: AgentWorkflowAgentPickerModel) {
+        userMovedHighlight = true
         let items = currentModel.keyboardNavigableInstances(includingUnavailable: effectivelyShowingUnavailable)
         guard !items.isEmpty else {
             highlightedAgentID = nil

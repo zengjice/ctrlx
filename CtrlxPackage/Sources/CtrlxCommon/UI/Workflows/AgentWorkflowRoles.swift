@@ -75,6 +75,9 @@ struct AgentWorkflowRoles: View {
     var sessions: [AgentWorkflowLaunchCatalog.Session] = []
     var homeDirectory: String?
     var preferredRoomID: String?
+    var savedDefinition: AgentWorkflowDefinition?
+    var historyAnchorAgentID: ((UUID) -> AgentID?)?
+    var recentRuns: [AgentWorkflowRecentRun] = []
     var editable = false
     var compact = false
     var unassignedRoleIDs: Set<UUID> = []
@@ -83,7 +86,7 @@ struct AgentWorkflowRoles: View {
     var usePopoverPicker = false
     var refreshingPicker = false
     var pickerError: String?
-    var refreshPicker: (() async -> Void)?
+    var refreshPicker: ((UUID) async -> Void)?
     var selectAgentInline: ((UUID, AgentWorkflowInstance) -> Void)?
     let chooseAgent: (AgentWorkflowParticipant) -> Void
     var configureAutoCreate: ((AgentWorkflowParticipant) -> Void)?
@@ -245,10 +248,13 @@ struct AgentWorkflowRoles: View {
                         sessionDirectories: sessionDirectories,
                         homeDirectory: homeDirectory,
                         preferredRoomID: preferredRoomID,
+                        savedDefinition: savedDefinition,
+                        historyAnchorAgentID: historyAnchorAgentID?(role.id),
+                        recentRuns: recentRuns,
                         isPopover: true,
                         refreshing: refreshingPicker,
                         error: pickerError,
-                        refresh: { await refreshPicker?() },
+                        refresh: { await refreshPicker?(role.id) },
                         onAutoCreate: configureAutoCreate.map { action in { action(role) } },
                         onNewAgent: newAgent.map { action in { action(role) } }
                     ) { picked in

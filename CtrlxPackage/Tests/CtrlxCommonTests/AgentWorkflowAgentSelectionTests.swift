@@ -269,12 +269,13 @@ struct AgentWorkflowAgentSelectionTests {
         let revA = makeInstance(hostID: hostID, sessionID: roomA, pid: 2, roomName: "ctrlx", tabName: "rev", pluginID: "claude-code", directory: "/tmp/ctrlx")
         let busyA = makeInstance(hostID: hostID, sessionID: roomA, pid: 3, roomName: "ctrlx", tabName: "busy", pluginID: "codex", directory: "/tmp/ctrlx", readiness: .busy)
         let otherB = makeInstance(hostID: hostID, sessionID: roomB, pid: 4, roomName: "hearlo", tabName: "codex", pluginID: "codex", directory: "/Users/dev/hearlo")
+        let extraB = makeInstance(hostID: hostID, sessionID: roomB, pid: 5, roomName: "hearlo", tabName: "extra", pluginID: "codex", directory: "/Users/dev/hearlo")
 
         var (def, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID)
         def.bind(devA.target, to: devRole)
         def.bind(otherB.target, to: revRole)
 
-        let instances = [devA, revA, busyA, otherB]
+        let instances = [devA, revA, busyA, otherB, extraB]
         // Unknown occupancy: no automatic recommendations, manual room grouping still lists ready candidates.
         let unknownModel = AgentWorkflowAgentPickerModel.build(
             instances: instances,
@@ -291,7 +292,8 @@ struct AgentWorkflowAgentSelectionTests {
             for: revRole, definition: def, instances: instances, occupancy: .unknown, homeDirectory: "/Users/dev"
         ) == nil)
 
-        // Known occupancy: revA matches devA's normalized directory (/private/tmp == /tmp) and moves to Recommended.
+        // Known occupancy: revA (same Room) and otherB (saved binding, Tier 5) rank in Recommended;
+        // remaining ordinary candidates (extraB) stay grouped by Room.
         let knownModel = AgentWorkflowAgentPickerModel.build(
             instances: instances,
             definition: def,
@@ -299,8 +301,9 @@ struct AgentWorkflowAgentSelectionTests {
             occupancy: .known([]),
             homeDirectory: "/Users/dev"
         )
-        #expect(knownModel.recommended.map(\.agentID) == [revA.agentID])
+        #expect(knownModel.recommended.map(\.agentID) == [revA.agentID, otherB.agentID])
         #expect(knownModel.roomSections.map(\.roomName) == ["hearlo"])
+        #expect(knownModel.roomSections.flatMap(\.instances).map(\.agentID) == [extraB.agentID])
         #expect(knownModel.availablePluginIDs == ["claude-code", "codex"])
         #expect(AgentWorkflowRoleMatcher.sameDirectorySuggestion(
             for: revRole, definition: def, instances: instances, occupancy: .known([]), homeDirectory: "/Users/dev"
@@ -1709,6 +1712,765 @@ struct AgentWorkflowAgentSelectionTests {
         #expect(applied.agentTargets?[agentC.id] == agentC.target)
         #expect(applied.instance(for: agentC.id, in: instances)?.agentID == agentC.agentID)
     }
+
+    @Test("Prebind prioritizes recent same-workflow partners across Rooms with fallback, swapped roles, 3-role exact mapping, and guardrails")
+    func prebindPrioritizesRecentSameWorkflowPartnersAcrossRoomsFallbackAndGuardrails() throws {
+        let hostID = UUID()
+        let roomA = UUID(), roomB = UUID(), roomC = UUID(), roomD = UUID()
+        let devA = makeInstance(hostID: hostID, sessionID: roomA, pid: 101, roomName: "room-a", tabName: "dev", pluginID: "codex", directory: "/work/a")
+        let sameRoomIdle = makeInstance(hostID: hostID, sessionID: roomA, pid: 102, roomName: "room-a", tabName: "rev-local", pluginID: "claude-code", directory: "/work/a")
+        let recentPartner = makeInstance(hostID: hostID, sessionID: roomB, pid: 103, roomName: "room-b", tabName: "rev-partner", pluginID: "claude-code", directory: "/work/b")
+        let olderPartner = makeInstance(hostID: hostID, sessionID: roomC, pid: 104, roomName: "room-c", tabName: "rev-older", pluginID: "claude-code", directory: "/work/c")
+        let savedRev = makeInstance(hostID: hostID, sessionID: roomD, pid: 105, roomName: "room-d", tabName: "rev-saved", pluginID: "claude-code", directory: "/work/d")
+        let busyPartner = makeInstance(hostID: hostID, sessionID: roomB, pid: 106, roomName: "room-b", tabName: "rev-busy", pluginID: "claude-code", directory: "/work/b", readiness: .busy)
+        let now = Date()
+
+        var (def, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID)
+        def.bind(savedRev.target, to: revRole)
+        let otherWorkflowID = UUID()
+
+        // 1. Cross-Room/cross-dir recent partner of SAME workflow beats same-Room idle peer;
+        //    newer run of a DIFFERENT workflow is ignored.
+        let instances = [devA, sameRoomIdle, recentPartner, olderPartner, savedRev, busyPartner]
+        let runs: [AgentWorkflowRecentRun] = [
+            .init(runID: UUID(), definitionID: otherWorkflowID, createdAt: now, agentIDs: [devA.agentID, sameRoomIdle.agentID]),
+            .init(runID: UUID(), definitionID: def.id, createdAt: now.addingTimeInterval(-60), agentIDs: [devA.agentID, recentPartner.agentID]),
+            .init(runID: UUID(), definitionID: def.id, createdAt: now.addingTimeInterval(-120), agentIDs: [devA.agentID, olderPartner.agentID]),
+        ]
+        let crossRoomResult = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: def,
+            target: devA.target,
+            instances: instances,
+            occupancy: .known([]),
+            recentRuns: runs
+        )
+        #expect(crossRoomResult.definition.agentTargets?[devRole] == devA.target)
+        #expect(crossRoomResult.definition.agentTargets?[revRole] == recentPartner.target)
+        #expect(crossRoomResult.matchedRecentPartnerRoleIDs == [revRole])
+        #expect(crossRoomResult.matchedPeerRoleIDs.isEmpty)
+
+        // 2. When newest partner is occupied or busy, walk back to older matching run.
+        var activeRunDef = AgentWorkflowDefinition(
+            id: otherWorkflowID,
+            name: "Active",
+            hostID: hostID,
+            nodes: [],
+            edges: [],
+            entryNodeID: UUID()
+        )
+        activeRunDef.usesRoles = true
+        let activeRun = AgentWorkflowRun(
+            id: UUID(),
+            definition: activeRunDef,
+            instances: [recentPartner],
+            createdAt: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600)
+        )
+        let activeOccupancy = AgentWorkflowOccupancy.known([
+            AgentWorkflowRunSummary(activeRun, includingAgents: true),
+        ])
+        let busyNewestRuns: [AgentWorkflowRecentRun] = [
+            .init(runID: UUID(), definitionID: def.id, createdAt: now, agentIDs: [devA.agentID, busyPartner.agentID]),
+            .init(runID: UUID(), definitionID: def.id, createdAt: now.addingTimeInterval(-30), agentIDs: [devA.agentID, recentPartner.agentID]),
+            .init(runID: UUID(), definitionID: def.id, createdAt: now.addingTimeInterval(-90), agentIDs: [devA.agentID, olderPartner.agentID]),
+        ]
+        let walkBackResult = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: def,
+            target: devA.target,
+            instances: instances,
+            occupancy: activeOccupancy,
+            recentRuns: busyNewestRuns
+        )
+        #expect(walkBackResult.definition.agentTargets?[revRole] == olderPartner.target)
+        #expect(walkBackResult.matchedRecentPartnerRoleIDs == [revRole])
+
+        // 3. When ALL past partners are unavailable/occupied, fall back to same-Room idle peer.
+        let allPartnersBusyRuns: [AgentWorkflowRecentRun] = [
+            .init(runID: UUID(), definitionID: def.id, createdAt: now, agentIDs: [devA.agentID, busyPartner.agentID]),
+            .init(runID: UUID(), definitionID: def.id, createdAt: now.addingTimeInterval(-30), agentIDs: [devA.agentID, recentPartner.agentID]),
+        ]
+        let roomFallback = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: def,
+            target: devA.target,
+            instances: instances,
+            occupancy: activeOccupancy,
+            recentRuns: allPartnersBusyRuns
+        )
+        #expect(roomFallback.definition.agentTargets?[revRole] == sameRoomIdle.target)
+        #expect(roomFallback.matchedRecentPartnerRoleIDs.isEmpty)
+        #expect(roomFallback.matchedPeerRoleIDs == [revRole])
+
+        // 4. Swapped-role past run falls back to Tier 1 co-runner cleanly.
+        let swappedRuns: [AgentWorkflowRecentRun] = [
+            .init(
+                runID: UUID(),
+                definitionID: def.id,
+                createdAt: now,
+                agentIDs: [olderPartner.agentID, devA.agentID],
+                roleAgentIDs: [devRole: olderPartner.agentID, revRole: devA.agentID]
+            ),
+        ]
+        let swappedResult = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: def,
+            target: devA.target,
+            instances: instances,
+            occupancy: .known([]),
+            recentRuns: swappedRuns
+        )
+        #expect(swappedResult.definition.agentTargets?[revRole] == olderPartner.target)
+        #expect(swappedResult.matchedRecentPartnerRoleIDs == [revRole])
+
+        // 5. Unknown occupancy pauses recent-partner auto-matching and keeps non-colliding saved binding.
+        let unknownResult = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: def,
+            target: devA.target,
+            instances: instances,
+            occupancy: .unknown,
+            recentRuns: runs
+        )
+        #expect(unknownResult.definition.agentTargets?[revRole] == savedRev.target)
+        #expect(unknownResult.matchedRecentPartnerRoleIDs.isEmpty)
+
+        // 6. 3-role workflow maps exact `roleAgentIDs`, preserves Auto-create, and respects inactive-role conflict block.
+        let roleDev = UUID(), roleRev = UUID(), roleTester = UUID(), roleUnused = UUID()
+        let nodeDev = AgentWorkflowNode(name: "Dev", agentInstanceID: roleDev)
+        let nodeRev = AgentWorkflowNode(name: "Rev", agentInstanceID: roleRev)
+        let nodeTest = AgentWorkflowNode(name: "Test", agentInstanceID: roleTester)
+        var threeRoleDef = AgentWorkflowDefinition(
+            name: "Three Role",
+            hostID: hostID,
+            nodes: [nodeDev, nodeRev, nodeTest],
+            edges: [
+                .init(source: nodeDev.id, target: nodeRev.id),
+                .init(source: nodeRev.id, target: nodeTest.id),
+            ],
+            entryNodeID: nodeDev.id
+        )
+        threeRoleDef.participants = [
+            .init(agentInstanceID: roleDev, name: "Developer"),
+            .init(agentInstanceID: roleRev, name: "Reviewer"),
+            .init(agentInstanceID: roleTester, name: "Tester"),
+            .init(agentInstanceID: roleUnused, name: "Unused"),
+        ]
+        threeRoleDef.usesRoles = true
+        let pastRev = makeInstance(hostID: hostID, sessionID: roomB, pid: 107, roomName: "room-b", tabName: "past-rev", pluginID: "codex", directory: "/work/b")
+        let pastTester = makeInstance(hostID: hostID, sessionID: roomC, pid: 108, roomName: "room-c", tabName: "past-tester", pluginID: "claude-code", directory: "/work/c")
+        let threeRoleRuns: [AgentWorkflowRecentRun] = [
+            .init(
+                runID: UUID(),
+                definitionID: threeRoleDef.id,
+                createdAt: now,
+                agentIDs: [devA.agentID, pastRev.agentID, pastTester.agentID],
+                roleAgentIDs: [roleDev: devA.agentID, roleRev: pastRev.agentID, roleTester: pastTester.agentID]
+            ),
+        ]
+        let threeExact = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: threeRoleDef,
+            target: devA.target,
+            instances: [devA, sameRoomIdle, pastRev, pastTester],
+            occupancy: .known([]),
+            recentRuns: threeRoleRuns
+        )
+        #expect(threeExact.definition.agentTargets?[roleRev] == pastRev.target)
+        #expect(threeExact.definition.agentTargets?[roleTester] == pastTester.target)
+        #expect(Set(threeExact.matchedRecentPartnerRoleIDs) == [roleRev, roleTester])
+
+        // Auto-create on Tester stays preserved while Reviewer gets recent partner.
+        let spec = AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/a")
+        var withAutoCreate = threeRoleDef
+        withAutoCreate.setLaunchSpec(spec, for: roleTester)
+        let autoCreateResult = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: withAutoCreate,
+            target: devA.target,
+            instances: [devA, sameRoomIdle, pastRev, pastTester],
+            occupancy: .known([]),
+            recentRuns: threeRoleRuns
+        )
+        #expect(autoCreateResult.definition.agentTargets?[roleRev] == pastRev.target)
+        #expect(autoCreateResult.definition.launchSpec(for: roleTester) == spec)
+        #expect(autoCreateResult.definition.agentTargets?[roleTester] == nil)
+
+        // Inactive role owning devA still blocks prebind.
+        var inactiveConflictDef = threeRoleDef
+        inactiveConflictDef.bind(devA.target, to: roleUnused)
+        let blocked = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: inactiveConflictDef,
+            target: devA.target,
+            instances: [devA, sameRoomIdle, pastRev, pastTester],
+            occupancy: .known([]),
+            recentRuns: threeRoleRuns
+        )
+        #expect(blocked.blockedByInactiveRoleConflict)
+        #expect(blocked.matchedRecentPartnerRoleIDs.isEmpty)
+    }
+
+    @Test("Recent run loader makes 0 RPCs for 2-role workflows and bounds 3+ role hydration to 3 runs and 1s timeout")
+    func recentRunLoaderZeroRPCForTwoRoleAndBoundedTimeoutForMultiRole() async throws {
+        let hostID = UUID()
+        let roomA = UUID(), roomB = UUID(), roomC = UUID()
+        let devA = makeInstance(hostID: hostID, sessionID: roomA, pid: 201, roomName: "room-a", tabName: "dev", pluginID: "codex", directory: "/work/a")
+        let rev1 = makeInstance(hostID: hostID, sessionID: roomB, pid: 202, roomName: "room-b", tabName: "rev1", pluginID: "claude-code", directory: "/work/b")
+        let rev2 = makeInstance(hostID: hostID, sessionID: roomB, pid: 203, roomName: "room-b", tabName: "rev2", pluginID: "claude-code", directory: "/work/b")
+        let test1 = makeInstance(hostID: hostID, sessionID: roomC, pid: 204, roomName: "room-c", tabName: "test1", pluginID: "codex", directory: "/work/c")
+        let offlineBusy = makeInstance(hostID: hostID, sessionID: roomC, pid: 205, roomName: "room-c", tabName: "busy", pluginID: "codex", directory: "/work/c", readiness: .busy)
+        let instances = [devA, rev1, rev2, test1, offlineBusy]
+        let now = Date()
+
+        func makeRunSummary(
+            id: UUID = UUID(),
+            definition: AgentWorkflowDefinition,
+            runInstances: [AgentWorkflowInstance],
+            createdAt: Date
+        ) -> AgentWorkflowRunSummary {
+            var run = AgentWorkflowRun(
+                id: id,
+                definition: definition,
+                instances: runInstances,
+                createdAt: createdAt,
+                authorizationExpiresAt: createdAt.addingTimeInterval(3_600)
+            )
+            run.status = .completed
+            return AgentWorkflowRunSummary(run, includingAgents: true)
+        }
+
+        // 1. 2-role workflow: 0 `.runDefinition` RPCs.
+        let (twoDef, _, _) = makeTwoRoleDefinition(hostID: hostID)
+        let twoRunSummaries = [
+            makeRunSummary(definition: twoDef, runInstances: [devA, rev1], createdAt: now),
+            makeRunSummary(definition: twoDef, runInstances: [devA, rev2], createdAt: now.addingTimeInterval(-60)),
+        ]
+        let twoRoleFetchCount = LockIsolated(0)
+        let twoLoaded = try await AgentWorkflowRecentRunLoader.load(
+            for: twoDef,
+            runs: twoRunSummaries,
+            instances: instances,
+            occupancy: .known([]),
+            anchorAgentIDs: [devA.agentID],
+            peerRoleCount: 1,
+            fetchRunDefinition: { _ in
+                twoRoleFetchCount.withValue { $0 += 1 }
+                return nil
+            }
+        )
+        #expect(twoRoleFetchCount.value == 0)
+        #expect(twoLoaded.map(\.runID) == twoRunSummaries.map(\.id))
+
+        // 2. 3-role workflow with 5 matching runs: caps hydration at 3 runs and degrades cleanly on 1s timeout.
+        let rDev = UUID(), rRev = UUID(), rTest = UUID()
+        let nDev = AgentWorkflowNode(name: "Dev", agentInstanceID: rDev)
+        let nRev = AgentWorkflowNode(name: "Rev", agentInstanceID: rRev)
+        let nTest = AgentWorkflowNode(name: "Test", agentInstanceID: rTest)
+        var threeDef = AgentWorkflowDefinition(
+            name: "Three Role Loader",
+            hostID: hostID,
+            nodes: [nDev, nRev, nTest],
+            edges: [.init(source: nDev.id, target: nRev.id), .init(source: nRev.id, target: nTest.id)],
+            entryNodeID: nDev.id
+        )
+        threeDef.participants = [
+            .init(agentInstanceID: rDev, name: "Developer"),
+            .init(agentInstanceID: rRev, name: "Reviewer"),
+            .init(agentInstanceID: rTest, name: "Tester"),
+        ]
+        threeDef.usesRoles = true
+
+        var mutableFastDef = threeDef
+        mutableFastDef.bind(devA.target, to: rDev)
+        mutableFastDef.bind(rev1.target, to: rRev)
+        mutableFastDef.bind(test1.target, to: rTest)
+        let fastDef = mutableFastDef
+
+        let runIDs = (0..<5).map { _ in UUID() }
+        let busyOnlyRunID = UUID()
+        let threeRunSummaries: [AgentWorkflowRunSummary] = [
+            // All other agents in this newest run are busy -> skipped before counting toward the 3-run cap.
+            makeRunSummary(id: busyOnlyRunID, definition: threeDef, runInstances: [devA, offlineBusy], createdAt: now.addingTimeInterval(10)),
+        ] + runIDs.enumerated().map { idx, id in
+            makeRunSummary(
+                id: id,
+                definition: threeDef,
+                runInstances: [devA, rev1, test1],
+                createdAt: now.addingTimeInterval(TimeInterval(-idx * 30))
+            )
+        }
+
+        let clock = TestClock()
+        let requestedRunIDs = LockIsolated<[UUID]>([])
+        let loadTask = Task {
+            try await AgentWorkflowRecentRunLoader.load(
+                for: threeDef,
+                runs: threeRunSummaries,
+                instances: instances,
+                occupancy: .known([]),
+                anchorAgentIDs: [devA.agentID],
+                peerRoleCount: 2,
+                sleep: { try await clock.sleep(for: $0) },
+                fetchRunDefinition: { id in
+                    requestedRunIDs.withValue { $0.append(id) }
+                    if id == runIDs[0] {
+                        return fastDef
+                    }
+                    if id == runIDs[1] {
+                        throw AgentWorkflowError("Transient RPC failure")
+                    }
+                    // Simulate slow Host hanging past the 1s cap on runIDs[2].
+                    try await clock.sleep(for: .seconds(10))
+                    return fastDef
+                }
+            )
+        }
+
+        // Wait until all 3 bounded fetches have been issued, then advance TestClock past the 1s timeout.
+        let waitDeadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while requestedRunIDs.value.count < 3, ContinuousClock.now < waitDeadline {
+            await Task.yield()
+        }
+        #expect(Set(requestedRunIDs.value) == Set(runIDs.prefix(3)))
+        #expect(!requestedRunIDs.value.contains(busyOnlyRunID))
+        #expect(!requestedRunIDs.value.contains(runIDs[3]))
+        #expect(!requestedRunIDs.value.contains(runIDs[4]))
+
+        await clock.advance(by: .seconds(1))
+        let threeLoaded = try await loadTask.value
+        let byID = Dictionary(uniqueKeysWithValues: threeLoaded.map { ($0.runID, $0) })
+        #expect(byID[runIDs[0]]?.roleAgentIDs == [rDev: devA.agentID, rRev: rev1.agentID, rTest: test1.agentID])
+        // Errored run and timed-out run both degrade cleanly to empty roleAgentIDs while preserving agentIDs.
+        #expect(byID[runIDs[1]]?.roleAgentIDs.isEmpty == true)
+        #expect(byID[runIDs[1]]?.agentIDs == [devA.agentID, rev1.agentID, test1.agentID])
+        #expect(byID[runIDs[2]]?.roleAgentIDs.isEmpty == true)
+        #expect(byID[runIDs[2]]?.agentIDs == [devA.agentID, rev1.agentID, test1.agentID])
+    }
+
+    @Test("Picker model enforces unified 8-tier priority order, reason badges, cleared-role fallback, and unknown-occupancy guard")
+    func pickerModelFollowsUnifiedEightTierPriorityOrderAndUnknownOccupancyGuard() {
+        let hostID = UUID()
+        let roomA = UUID(), roomB = UUID(), roomC = UUID(), roomD = UUID(), roomE = UUID(), roomF = UUID()
+        let now = Date()
+
+        // Anchor role (`devA`) lives in roomA at `/work/repo`.
+        // Target role (`revRole`) originally prefers engine `"claude-code"`.
+        let devA = makeInstance(hostID: hostID, sessionID: roomA, pid: 301, roomName: "room-a", tabName: "dev", pluginID: "codex", directory: "/work/repo")
+        let tier0Exact = makeInstance(hostID: hostID, sessionID: roomE, pid: 302, roomName: "room-e", tabName: "exact-partner", pluginID: "codex", directory: "/work/e")
+        let tier1CoRunner = makeInstance(hostID: hostID, sessionID: roomF, pid: 303, roomName: "room-f", tabName: "corunner", pluginID: "codex", directory: "/work/f")
+        let tier3SameRoomSameEngine = makeInstance(hostID: hostID, sessionID: roomA, pid: 304, roomName: "room-a", tabName: "same-room-claude", pluginID: "claude-code", directory: "/work/repo")
+        let tier4SameRoomOtherEngine = makeInstance(hostID: hostID, sessionID: roomA, pid: 305, roomName: "room-a", tabName: "same-room-codex", pluginID: "codex", directory: "/work/repo")
+        let tier5SavedOtherRoom = makeInstance(hostID: hostID, sessionID: roomB, pid: 306, roomName: "room-b", tabName: "saved-other-room", pluginID: "claude-code", directory: "/work/other")
+        let tier7OrdinaryInRoomB = makeInstance(hostID: hostID, sessionID: roomB, pid: 312, roomName: "room-b", tabName: "ordinary-in-room-b", pluginID: "codex", directory: "/work/other")
+        let tier6SameDirOtherRoom = makeInstance(hostID: hostID, sessionID: roomC, pid: 307, roomName: "room-c", tabName: "same-dir-other-room", pluginID: "codex", directory: "/work/repo")
+        let tier7OtherAvailable = makeInstance(hostID: hostID, sessionID: roomD, pid: 308, roomName: "room-d", tabName: "other", pluginID: "codex", directory: "/work/unrelated")
+        let busyHighPriority = makeInstance(hostID: hostID, sessionID: roomA, pid: 309, roomName: "room-a", tabName: "busy-same-room", pluginID: "claude-code", directory: "/work/repo", readiness: .busy)
+        let busyLowPriority = makeInstance(hostID: hostID, sessionID: roomD, pid: 310, roomName: "room-d", tabName: "busy-other", pluginID: "codex", directory: "/work/unrelated", readiness: .busy)
+
+        var (savedDef, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID)
+        savedDef.bind(devA.target, to: devRole)
+        savedDef.bind(tier5SavedOtherRoom.target, to: revRole)
+
+        // Simulate `revRole` temporarily cleared to Needs Agent in working definition while savedDef retains its binding & engine.
+        var workingDef = savedDef
+        AgentWorkflowRoleMatcher.clearAssignment(for: revRole, in: &workingDef)
+
+        let recentRuns: [AgentWorkflowRecentRun] = [
+            .init(
+                runID: UUID(),
+                definitionID: savedDef.id,
+                createdAt: now,
+                agentIDs: [devA.agentID, tier0Exact.agentID],
+                roleAgentIDs: [devRole: devA.agentID, revRole: tier0Exact.agentID]
+            ),
+            .init(
+                runID: UUID(),
+                definitionID: savedDef.id,
+                createdAt: now.addingTimeInterval(-60),
+                agentIDs: [devA.agentID, tier1CoRunner.agentID],
+                roleAgentIDs: [devRole: tier1CoRunner.agentID, revRole: devA.agentID]
+            ),
+        ]
+
+        // Intentionally supply instances in reverse order to prove ranking is priority-driven, not input-order-driven.
+        let instances = [
+            busyLowPriority,
+            busyHighPriority,
+            tier7OtherAvailable,
+            tier7OrdinaryInRoomB,
+            tier6SameDirOtherRoom,
+            tier5SavedOtherRoom,
+            tier4SameRoomOtherEngine,
+            tier3SameRoomSameEngine,
+            tier1CoRunner,
+            tier0Exact,
+            devA,
+        ]
+
+        let model = AgentWorkflowAgentPickerModel.build(
+            instances: instances,
+            definition: workingDef,
+            roleID: revRole,
+            occupancy: .known([]),
+            savedDefinition: savedDef,
+            recentRuns: recentRuns
+        )
+
+        // Exact unified priority order (Finding #5: ordinary D in Room B never interleaves between B and C!):
+        // Tier 0 > Tier 1 > Tier 3 > Tier 4 > Tier 5 (B) > Tier 6 (C) > Tier 7 (ordinary Room-grouped D).
+        #expect(model.primaryVisibleInstances.map(\.agentID) == [
+            tier0Exact.agentID,
+            tier1CoRunner.agentID,
+            tier3SameRoomSameEngine.agentID,
+            tier4SameRoomOtherEngine.agentID,
+            tier5SavedOtherRoom.agentID,
+            tier6SameDirOtherRoom.agentID,
+            tier7OrdinaryInRoomB.agentID,
+            tier7OtherAvailable.agentID,
+        ])
+        #expect(model.recommended.map(\.agentID) == [
+            tier0Exact.agentID,
+            tier1CoRunner.agentID,
+            tier3SameRoomSameEngine.agentID,
+            tier4SameRoomOtherEngine.agentID,
+            tier5SavedOtherRoom.agentID,
+            tier6SameDirOtherRoom.agentID,
+        ])
+        #expect(model.roomSections.map(\.roomName) == ["room-b", "room-d"])
+        #expect(model.roomSections[0].instances.map(\.agentID) == [tier7OrdinaryInRoomB.agentID])
+        #expect(model.reasonsByAgentID[tier0Exact.agentID] == .recentPartnerExactRole)
+        #expect(model.reasonsByAgentID[tier1CoRunner.agentID] == .recentPartner)
+        #expect(model.reasonsByAgentID[tier3SameRoomSameEngine.agentID] == .sameRoomSameEngine)
+        #expect(model.reasonsByAgentID[tier4SameRoomOtherEngine.agentID] == .sameRoom)
+        #expect(model.reasonsByAgentID[tier5SavedOtherRoom.agentID] == .savedBinding)
+        #expect(model.reasonsByAgentID[tier6SameDirOtherRoom.agentID] == .sameDirectory)
+        #expect(model.reasonsByAgentID[tier7OtherAvailable.agentID] == nil)
+        #expect(model.unavailableOrOccupied.map(\.agentID) == [busyHighPriority.agentID, busyLowPriority.agentID])
+
+        // Sub-check Tier 2 (`savedBindingInRoom`): ranks after Tier 1 and before Tier 3.
+        let tier2SavedInRoom = makeInstance(hostID: hostID, sessionID: roomA, pid: 311, roomName: "room-a", tabName: "saved-in-room", pluginID: "codex", directory: "/work/repo")
+        var savedInRoomDef = savedDef
+        savedInRoomDef.bind(tier2SavedInRoom.target, to: revRole)
+        let tier2Model = AgentWorkflowAgentPickerModel.build(
+            instances: instances + [tier2SavedInRoom],
+            definition: workingDef,
+            roleID: revRole,
+            occupancy: .known([]),
+            savedDefinition: savedInRoomDef,
+            recentRuns: recentRuns
+        )
+        #expect(tier2Model.recommended.prefix(4).map(\.agentID) == [
+            tier0Exact.agentID,
+            tier1CoRunner.agentID,
+            tier2SavedInRoom.agentID,
+            tier4SameRoomOtherEngine.agentID, // savedInRoomDef's engine is codex -> sameRoomOtherEngine is now Tier 3!
+        ])
+        #expect(tier2Model.reasonsByAgentID[tier2SavedInRoom.agentID] == .savedInRoom)
+
+        // Sub-check `sameDirectoryOnly` filter removes cross-dir recent partners cleanly.
+        let sameDirOnlyModel = AgentWorkflowAgentPickerModel.build(
+            instances: instances,
+            definition: workingDef,
+            roleID: revRole,
+            occupancy: .known([]),
+            savedDefinition: savedDef,
+            recentRuns: recentRuns,
+            sameDirectoryOnly: true
+        )
+        #expect(sameDirOnlyModel.primaryVisibleInstances.map(\.agentID) == [
+            tier3SameRoomSameEngine.agentID,
+            tier4SameRoomOtherEngine.agentID,
+            tier6SameDirOtherRoom.agentID,
+        ])
+
+        // Sub-check unknown occupancy pauses Recommended & badges while keeping manual Room list intact.
+        let unknownModel = AgentWorkflowAgentPickerModel.build(
+            instances: instances,
+            definition: workingDef,
+            roleID: revRole,
+            occupancy: .unknown,
+            savedDefinition: savedDef,
+            recentRuns: recentRuns
+        )
+        #expect(unknownModel.recommended.isEmpty)
+        #expect(unknownModel.reasonsByAgentID.isEmpty)
+        #expect(unknownModel.primaryVisibleInstances.count == 8)
+
+        // Sub-check single-role / no bound anchor never emits spurious `.recentPartner` badges.
+        var noAnchorDef = savedDef
+        AgentWorkflowRoleMatcher.clearAssignment(for: devRole, in: &noAnchorDef)
+        AgentWorkflowRoleMatcher.clearAssignment(for: revRole, in: &noAnchorDef)
+        let noAnchorModel = AgentWorkflowAgentPickerModel.build(
+            instances: instances,
+            definition: noAnchorDef,
+            roleID: revRole,
+            occupancy: .known([]),
+            savedDefinition: savedDef,
+            recentRuns: recentRuns
+        )
+        #expect(noAnchorModel.reasonsByAgentID[tier0Exact.agentID] == nil)
+        #expect(noAnchorModel.reasonsByAgentID[tier1CoRunner.agentID] == nil)
+    }
+
+    @Test("Review round 1 #1–#4: deduplicates cross-page runs, locks newest-run roles first, pins history anchor, and unifies directory priority")
+    func reviewRound1FixesDeduplicationMultiRoleOrderingAnchorAndDirectoryPriority() async throws {
+        let hostID = UUID()
+        let roomA = UUID(), roomB = UUID(), roomC = UUID()
+        let now = Date()
+
+        // --- #1: Cross-page duplicate runIDs are deduplicated stably without wasting the 3-run hydration cap ---
+        let rDev = UUID(), rRev = UUID(), rTest = UUID()
+        let nDev = AgentWorkflowNode(name: "Dev", agentInstanceID: rDev)
+        let nRev = AgentWorkflowNode(name: "Rev", agentInstanceID: rRev)
+        let nTest = AgentWorkflowNode(name: "Test", agentInstanceID: rTest)
+        var threeDef = AgentWorkflowDefinition(
+            name: "Three Role R1",
+            hostID: hostID,
+            nodes: [nDev, nRev, nTest],
+            edges: [.init(source: nDev.id, target: nRev.id), .init(source: nRev.id, target: nTest.id)],
+            entryNodeID: nDev.id
+        )
+        threeDef.participants = [
+            .init(agentInstanceID: rDev, name: "Developer"),
+            .init(agentInstanceID: rRev, name: "Reviewer"),
+            .init(agentInstanceID: rTest, name: "Tester"),
+        ]
+        threeDef.usesRoles = true
+
+        let agentA = makeInstance(hostID: hostID, sessionID: roomA, pid: 601, roomName: "room-a", tabName: "a", pluginID: "codex", directory: "/work/a")
+        let agentB = makeInstance(hostID: hostID, sessionID: roomB, pid: 602, roomName: "room-b", tabName: "b", pluginID: "claude-code", directory: "/work/b")
+        let agentC = makeInstance(hostID: hostID, sessionID: roomC, pid: 603, roomName: "room-c", tabName: "c", pluginID: "codex", directory: "/work/c")
+        let agentD = makeInstance(hostID: hostID, sessionID: roomB, pid: 604, roomName: "room-b", tabName: "d-busy", pluginID: "claude-code", directory: "/work/b", readiness: .busy)
+        let agentE = makeInstance(hostID: hostID, sessionID: roomC, pid: 605, roomName: "room-c", tabName: "e", pluginID: "claude-code", directory: "/work/c")
+        let agentX = makeInstance(hostID: hostID, sessionID: roomB, pid: 606, roomName: "room-b", tabName: "x", pluginID: "codex", directory: "/work/b")
+        let agentY = makeInstance(hostID: hostID, sessionID: roomB, pid: 607, roomName: "room-b", tabName: "y", pluginID: "claude-code", directory: "/work/b")
+        let agentT = makeInstance(hostID: hostID, sessionID: roomC, pid: 608, roomName: "room-c", tabName: "t", pluginID: "codex", directory: "/work/c")
+
+        func makeSummary(id: UUID, runInstances: [AgentWorkflowInstance], createdAt: Date) -> AgentWorkflowRunSummary {
+            var run = AgentWorkflowRun(
+                id: id,
+                definition: threeDef,
+                instances: runInstances,
+                createdAt: createdAt,
+                authorizationExpiresAt: createdAt.addingTimeInterval(3_600)
+            )
+            run.status = .completed
+            return AgentWorkflowRunSummary(run, includingAgents: true)
+        }
+
+        let dupRun1 = UUID(), run2 = UUID(), run3 = UUID(), run4 = UUID()
+        let overlappingPages = [
+            makeSummary(id: dupRun1, runInstances: [agentA, agentB, agentC], createdAt: now),
+            // Duplicate of dupRun1 appearing at start of page 2 after a concurrent run insert.
+            makeSummary(id: dupRun1, runInstances: [agentA, agentB, agentC], createdAt: now),
+            makeSummary(id: run2, runInstances: [agentA, agentB, agentC], createdAt: now.addingTimeInterval(-30)),
+            makeSummary(id: run3, runInstances: [agentA, agentB, agentC], createdAt: now.addingTimeInterval(-60)),
+            makeSummary(id: run4, runInstances: [agentA, agentB, agentC], createdAt: now.addingTimeInterval(-90)),
+        ]
+        let dedupBaseline = AgentWorkflowRecentRunLoader.baselineRuns(for: threeDef.id, from: overlappingPages)
+        #expect(dedupBaseline.map(\.runID) == [dupRun1, run2, run3, run4])
+
+        let fetchedIDs = LockIsolated<[UUID]>([])
+        let loadedDedup = try await AgentWorkflowRecentRunLoader.load(
+            for: threeDef,
+            runs: overlappingPages,
+            instances: [agentA, agentB, agentC],
+            occupancy: .known([]),
+            anchorAgentIDs: [agentA.agentID],
+            peerRoleCount: 2,
+            fetchRunDefinition: { id in
+                fetchedIDs.withValue { $0.append(id) }
+                return nil
+            }
+        )
+        #expect(loadedDedup.map(\.runID) == [dupRun1, run2, run3, run4])
+        #expect(Set(fetchedIDs.value) == [dupRun1, run2, run3])
+        #expect(fetchedIDs.value.count == 3)
+
+        // Duplicate entries in `matching` also preserve non-empty `roleAgentIDs`.
+        let mergedMatching = AgentWorkflowRecentRun.matching([
+            .init(runID: dupRun1, definitionID: threeDef.id, createdAt: now, agentIDs: [agentA.agentID, agentB.agentID]),
+            .init(runID: dupRun1, definitionID: threeDef.id, createdAt: now, agentIDs: [agentA.agentID, agentB.agentID], roleAgentIDs: [rDev: agentA.agentID, rRev: agentB.agentID]),
+        ], definitionID: threeDef.id, anchorAgentIDs: [agentA.agentID])
+        #expect(mergedMatching.count == 1)
+        #expect(mergedMatching[0].roleAgentIDs == [rDev: agentA.agentID, rRev: agentB.agentID])
+
+        // --- #2: Multi-role walk-back assigns newest run's free exact-role partner B to Tester before older run can assign B to Reviewer ---
+        let multiRoleHistory: [AgentWorkflowRecentRun] = [
+            .init(runID: UUID(), definitionID: threeDef.id, createdAt: now, agentIDs: [agentA.agentID, agentD.agentID, agentB.agentID], roleAgentIDs: [rDev: agentA.agentID, rRev: agentD.agentID, rTest: agentB.agentID]),
+            .init(runID: UUID(), definitionID: threeDef.id, createdAt: now.addingTimeInterval(-30), agentIDs: [agentA.agentID, agentB.agentID, agentC.agentID], roleAgentIDs: [rDev: agentA.agentID, rRev: agentB.agentID, rTest: agentC.agentID]),
+            .init(runID: UUID(), definitionID: threeDef.id, createdAt: now.addingTimeInterval(-60), agentIDs: [agentA.agentID, agentE.agentID, agentC.agentID], roleAgentIDs: [rDev: agentA.agentID, rRev: agentE.agentID, rTest: agentC.agentID]),
+        ]
+        let multiRolePrebind = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: threeDef,
+            target: agentA.target,
+            instances: [agentA, agentB, agentC, agentD, agentE],
+            occupancy: .known([]),
+            recentRuns: multiRoleHistory
+        )
+        #expect(multiRolePrebind.definition.agentTargets?[rTest] == agentB.target)
+        #expect(multiRolePrebind.definition.agentTargets?[rRev] == agentE.target)
+        #expect(Set(multiRolePrebind.matchedRecentPartnerRoleIDs) == [rRev, rTest])
+
+        // --- #3: Pinned historyAnchorAgentID keeps Reviewer picker anchored on A (excluding X+Y+T from Recent partner) ---
+        var preboundWorking = threeDef
+        preboundWorking.bind(agentA.target, to: rDev)
+        preboundWorking.bind(agentB.target, to: rRev)
+        preboundWorking.bind(agentT.target, to: rTest)
+        let crossTeamRuns: [AgentWorkflowRecentRun] = [
+            .init(runID: UUID(), definitionID: threeDef.id, createdAt: now, agentIDs: [agentX.agentID, agentY.agentID, agentT.agentID], roleAgentIDs: [rDev: agentX.agentID, rRev: agentY.agentID, rTest: agentT.agentID]),
+            .init(runID: UUID(), definitionID: threeDef.id, createdAt: now.addingTimeInterval(-60), agentIDs: [agentA.agentID, agentB.agentID, agentT.agentID], roleAgentIDs: [rDev: agentA.agentID, rRev: agentB.agentID, rTest: agentT.agentID]),
+        ]
+        let anchoredPicker = AgentWorkflowAgentPickerModel.build(
+            instances: [agentA, agentB, agentT, agentX, agentY],
+            definition: preboundWorking,
+            roleID: rRev,
+            occupancy: .known([]),
+            savedDefinition: threeDef,
+            historyAnchorAgentID: agentA.agentID,
+            recentRuns: crossTeamRuns
+        )
+        #expect(anchoredPicker.primaryVisibleInstances.first?.agentID == agentB.agentID)
+        #expect(anchoredPicker.reasonsByAgentID[agentB.agentID] == .recentPartnerExactRole)
+        #expect(anchoredPicker.reasonsByAgentID[agentY.agentID] == nil)
+
+        // When entry role changes away from A to X, stale A anchor is ignored and X+Y+T matches cleanly.
+        var changedEntryWorking = preboundWorking
+        changedEntryWorking.bind(agentX.target, to: rDev)
+        let changedAnchorPicker = AgentWorkflowAgentPickerModel.build(
+            instances: [agentA, agentB, agentT, agentX, agentY],
+            definition: changedEntryWorking,
+            roleID: rRev,
+            occupancy: .known([]),
+            savedDefinition: threeDef,
+            historyAnchorAgentID: agentA.agentID,
+            recentRuns: crossTeamRuns
+        )
+        #expect(changedAnchorPicker.primaryVisibleInstances.first?.agentID == agentY.agentID)
+        #expect(changedAnchorPicker.reasonsByAgentID[agentY.agentID] == .recentPartnerExactRole)
+
+        // --- #4: Explicit workflow target directory overrides anchor Agent's directory in BOTH prebindForAgent and Picker ---
+        let peerCurrentDir = makeInstance(hostID: hostID, sessionID: roomA, pid: 609, roomName: "room-a", tabName: "peer-a", pluginID: "claude-code", directory: "/work/a")
+        let peerTargetDir = makeInstance(hostID: hostID, sessionID: roomA, pid: 610, roomName: "room-a", tabName: "peer-target", pluginID: "claude-code", directory: "/work/target")
+        let savedOfflineRev = makeInstance(hostID: hostID, sessionID: roomB, pid: 611, roomName: "room-b", tabName: "saved", pluginID: "claude-code", directory: "/work/other")
+        var (explicitDirDef, expDev, expRev) = makeTwoRoleDefinition(hostID: hostID, workingDirectory: "/work/target")
+        explicitDirDef.bind(savedOfflineRev.target, to: expRev)
+
+        let explicitDirInstances = [agentA, peerCurrentDir, peerTargetDir, savedOfflineRev]
+        let explicitPrebind = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: explicitDirDef,
+            target: agentA.target,
+            instances: explicitDirInstances,
+            occupancy: .known([])
+        )
+        let explicitPicker = AgentWorkflowAgentPickerModel.build(
+            instances: explicitDirInstances,
+            definition: explicitPrebind.definition,
+            roleID: expRev,
+            occupancy: .known([]),
+            savedDefinition: explicitDirDef,
+            historyAnchorAgentID: agentA.agentID
+        )
+        #expect(explicitPrebind.definition.agentTargets?[expRev] == peerTargetDir.target)
+        #expect(explicitPicker.primaryVisibleInstances.first?.agentID == peerTargetDir.agentID)
+        let dirCheck = AgentWorkflowDirectoryCheck.evaluate(
+            definition: explicitPrebind.definition,
+            instances: explicitDirInstances,
+            homeDirectory: nil
+        )
+        #expect(dirCheck.requiresConfirmation)
+    }
+
+    @Test("Review round 2 #3: bound peer agents excluded from Picker do not consume the 3-run hydration budget")
+    func reviewRound2ExcludedCandidatesDoNotConsumeHydrationBudget() async throws {
+        let hostID = UUID()
+        let roomA = UUID(), roomB = UUID(), roomC = UUID(), roomD = UUID()
+        let now = Date()
+
+        let agentA = makeInstance(hostID: hostID, sessionID: roomA, pid: 801, roomName: "room-a", tabName: "a", pluginID: "codex", directory: "/work/a")
+        let busyD1 = makeInstance(hostID: hostID, sessionID: roomB, pid: 802, roomName: "room-b", tabName: "d1", pluginID: "claude-code", directory: "/work/b", readiness: .busy)
+        let busyD2 = makeInstance(hostID: hostID, sessionID: roomB, pid: 803, roomName: "room-b", tabName: "d2", pluginID: "claude-code", directory: "/work/b", readiness: .busy)
+        let busyD3 = makeInstance(hostID: hostID, sessionID: roomB, pid: 804, roomName: "room-b", tabName: "d3", pluginID: "claude-code", directory: "/work/b", readiness: .busy)
+        let agentT = makeInstance(hostID: hostID, sessionID: roomC, pid: 805, roomName: "room-c", tabName: "t", pluginID: "codex", directory: "/work/c")
+        // B has a DIFFERENT engine ("codex") from Reviewer's saved engine ("claude-code"), whereas E matches "claude-code".
+        let agentB = makeInstance(hostID: hostID, sessionID: roomD, pid: 806, roomName: "room-d", tabName: "b-rev", pluginID: "codex", directory: "/work/d")
+        let agentE = makeInstance(hostID: hostID, sessionID: roomD, pid: 807, roomName: "room-d", tabName: "e-test", pluginID: "claude-code", directory: "/work/d")
+        let savedRev = makeInstance(hostID: hostID, sessionID: roomB, pid: 808, roomName: "room-b", tabName: "saved-rev", pluginID: "claude-code", directory: "/work/b", readiness: .unavailable)
+        let instances = [agentA, busyD1, busyD2, busyD3, agentT, agentB, agentE, savedRev]
+
+        let rDev = UUID(), rRev = UUID(), rTest = UUID()
+        let nDev = AgentWorkflowNode(name: "Dev", agentInstanceID: rDev)
+        let nRev = AgentWorkflowNode(name: "Rev", agentInstanceID: rRev)
+        let nTest = AgentWorkflowNode(name: "Test", agentInstanceID: rTest)
+        var savedDef = AgentWorkflowDefinition(
+            name: "Three Role Budget R2",
+            hostID: hostID,
+            nodes: [nDev, nRev, nTest],
+            edges: [.init(source: nDev.id, target: nRev.id), .init(source: nRev.id, target: nTest.id)],
+            entryNodeID: nDev.id
+        )
+        savedDef.participants = [
+            .init(agentInstanceID: rDev, name: "Developer"),
+            .init(agentInstanceID: rRev, name: "Reviewer"),
+            .init(agentInstanceID: rTest, name: "Tester"),
+        ]
+        savedDef.usesRoles = true
+        savedDef.bind(savedRev.target, to: rRev)
+
+        var workingDef = savedDef
+        workingDef.bind(agentA.target, to: rDev)
+        workingDef.bind(agentT.target, to: rTest)
+        AgentWorkflowRoleMatcher.clearAssignment(for: rRev, in: &workingDef)
+
+        var mutableRun4Def = savedDef
+        mutableRun4Def.bind(agentA.target, to: rDev)
+        mutableRun4Def.bind(agentB.target, to: rRev)
+        mutableRun4Def.bind(agentE.target, to: rTest)
+        let run4Def = mutableRun4Def
+
+        func summary(_ id: UUID, _ runInstances: [AgentWorkflowInstance], offsetSeconds: TimeInterval) -> AgentWorkflowRunSummary {
+            var run = AgentWorkflowRun(
+                id: id,
+                definition: savedDef,
+                instances: runInstances,
+                createdAt: now.addingTimeInterval(-offsetSeconds),
+                authorizationExpiresAt: now.addingTimeInterval(3_600)
+            )
+            run.status = .completed
+            return AgentWorkflowRunSummary(run, includingAgents: true)
+        }
+
+        let run1ID = UUID(), run2ID = UUID(), run3ID = UUID(), run4ID = UUID()
+        let summaries = [
+            summary(run1ID, [agentA, busyD1, agentT], offsetSeconds: 10),
+            summary(run2ID, [agentA, busyD2, agentT], offsetSeconds: 20),
+            summary(run3ID, [agentA, busyD3, agentT], offsetSeconds: 30),
+            summary(run4ID, [agentA, agentB, agentE], offsetSeconds: 40),
+        ]
+
+        let fetchedRunIDs = LockIsolated<[UUID]>([])
+        let loaded = try await AgentWorkflowRecentRunLoader.load(
+            for: workingDef,
+            runs: summaries,
+            instances: instances,
+            occupancy: .known([]),
+            anchorAgentIDs: [agentA.agentID],
+            excludedCandidateAgentIDs: [agentA.agentID, agentT.agentID],
+            peerRoleCount: 2,
+            fetchRunDefinition: { id in
+                fetchedRunIDs.withValue { $0.append(id) }
+                return id == run4ID ? run4Def : nil
+            }
+        )
+
+        #expect(fetchedRunIDs.value == [run4ID])
+        let pickerModel = AgentWorkflowAgentPickerModel.build(
+            instances: instances,
+            definition: workingDef,
+            roleID: rRev,
+            occupancy: .known([]),
+            savedDefinition: savedDef,
+            historyAnchorAgentID: agentA.agentID,
+            recentRuns: loaded
+        )
+        #expect(pickerModel.primaryVisibleInstances.first?.agentID == agentB.agentID)
+        #expect(pickerModel.reasonsByAgentID[agentB.agentID] == .recentPartnerExactRole)
+        #expect(pickerModel.reasonsByAgentID[agentE.agentID] == .recentPartner)
+    }
 }
 
 #if os(macOS)
@@ -1792,6 +2554,42 @@ struct AgentWorkflowAgentSelectionTests {
         @Observable
         final class SwitchableEndpoints {
             var includeRemote = true
+        }
+
+        @MainActor
+        @Observable
+        final class PickerHarnessState {
+            var instances: [AgentWorkflowInstance]
+            var occupancy: AgentWorkflowOccupancy = .unknown
+            var recentRuns: [AgentWorkflowRecentRun] = []
+            var chosen: AgentWorkflowInstance?
+            init(instances: [AgentWorkflowInstance]) {
+                self.instances = instances
+            }
+        }
+
+        @MainActor
+        struct PickerHarnessView: View {
+            let savedDef: AgentWorkflowDefinition
+            let workingDef: AgentWorkflowDefinition
+            let revRole: UUID
+            @Bindable var state: PickerHarnessState
+            var body: some View {
+                AgentWorkflowAgentPicker(
+                    instances: state.instances,
+                    definition: workingDef,
+                    purpose: .role(revRole),
+                    occupancy: state.occupancy,
+                    savedDefinition: savedDef,
+                    recentRuns: state.recentRuns,
+                    isPopover: false,
+                    refreshing: false,
+                    error: nil,
+                    refresh: { }
+                ) { picked in
+                    state.chosen = picked
+                }
+            }
         }
 
         private func element(_ value: String, in root: Any, attributeName: String = "accessibilityIdentifier") -> NSObject? {
@@ -8820,6 +9618,1112 @@ struct AgentWorkflowAgentSelectionTests {
                     && submitted.value[2].definitionID == specTwoRoleDef.id
                     && submitted.value[2].roleBindings == specTwoRoleDef.agentTargets
                     && submitted.value[2].roleLaunchSpecs == specTwoRoleDef.agentLaunchSpecs
+            }
+        }
+
+        @Test("Agent Start prebinds recent cross-Room partner with 0 RPCs for 2-role, bounded 1s timeout for 3-role, directory guard, and unconfirmed-start precedence")
+        func agentStartPrebindsRecentSameWorkflowPartnerCrossRoomWithDirectoryGuardAndTimeoutDegradation() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let room1 = UUID(), room2 = UUID(), room3 = UUID()
+            func inst(_ pid: Int32, room: UUID, name: String, pluginID: String, dir: String) -> AgentWorkflowInstance {
+                .init(
+                    hostID: hostID,
+                    pluginID: pluginID,
+                    processID: pid,
+                    processRuntimeID: "rt-rec-\(pid)",
+                    workspacePane: .init(serverID: "s1", sessionID: room, windowID: UUID(), paneID: UUID()),
+                    paneID: "%\(pid)",
+                    conversationID: "conv-rec-\(pid)",
+                    displayName: name,
+                    workingDirectory: dir,
+                    capabilities: .init(maximumInputBytes: 100_000),
+                    readiness: .ready
+                )
+            }
+            let devA = inst(401, room: room1, name: "room-1 · dev", pluginID: "codex", dir: "/work/r1")
+            let sameRoomPeer = inst(402, room: room1, name: "room-1 · rev-local", pluginID: "claude-code", dir: "/work/r1")
+            let recentPartner = inst(403, room: room2, name: "room-2 · rev-partner", pluginID: "claude-code", dir: "/work/r2")
+            let savedRev = inst(404, room: room3, name: "room-3 · rev-saved", pluginID: "claude-code", dir: "/work/r3")
+            let testerPartner = inst(405, room: room2, name: "room-2 · tester-partner", pluginID: "codex", dir: "/work/r2")
+            let manualTester = inst(406, room: room3, name: "room-3 · tester-manual", pluginID: "codex", dir: "/work/r3")
+            let allInstances = [devA, sameRoomPeer, recentPartner, savedRev, testerPartner, manualTester]
+
+            // 1. 2-role workflow: recent cross-Room/cross-dir partner wins over sameRoomPeer with 0 `.runDefinition` RPCs.
+            let devRole = UUID(), revRole = UUID()
+            let devNode = AgentWorkflowNode(name: "Implement", agentInstanceID: devRole)
+            let revNode = AgentWorkflowNode(name: "Review", agentInstanceID: revRole)
+            var twoRoleDef = AgentWorkflowDefinition(
+                name: "Two Role Recent",
+                hostID: hostID,
+                nodes: [devNode, revNode],
+                edges: [.init(source: devNode.id, target: revNode.id)],
+                entryNodeID: devNode.id
+            )
+            twoRoleDef.participants = [
+                .init(agentInstanceID: devRole, name: "Developer"),
+                .init(agentInstanceID: revRole, name: "Reviewer"),
+            ]
+            twoRoleDef.usesRoles = true
+            twoRoleDef.template = .init(scenarioID: "feature", version: 5)
+            twoRoleDef.bind(savedRev.target, to: revRole)
+
+            // 2. 3-role workflow: 4 matching past runs -> caps `.runDefinition` at 3 and degrades on 1s timeout.
+            let rDev = UUID(), rRev = UUID(), rTest = UUID()
+            let nDev = AgentWorkflowNode(name: "Dev", agentInstanceID: rDev)
+            let nRev = AgentWorkflowNode(name: "Rev", agentInstanceID: rRev)
+            let nTest = AgentWorkflowNode(name: "Test", agentInstanceID: rTest)
+            var threeRoleDef = AgentWorkflowDefinition(
+                name: "Three Role Timeout",
+                hostID: hostID,
+                nodes: [nDev, nRev, nTest],
+                edges: [.init(source: nDev.id, target: nRev.id), .init(source: nRev.id, target: nTest.id)],
+                entryNodeID: nDev.id
+            )
+            threeRoleDef.participants = [
+                .init(agentInstanceID: rDev, name: "Developer"),
+                .init(agentInstanceID: rRev, name: "Reviewer"),
+                .init(agentInstanceID: rTest, name: "Tester"),
+            ]
+            threeRoleDef.usesRoles = true
+            threeRoleDef.template = .init(scenarioID: "feature", version: 5)
+            threeRoleDef.bind(savedRev.target, to: rRev)
+            threeRoleDef.bind(manualTester.target, to: rTest)
+
+            var hydratedThreeRoleDef = threeRoleDef
+            hydratedThreeRoleDef.bind(devA.target, to: rDev)
+            hydratedThreeRoleDef.bind(recentPartner.target, to: rRev)
+            hydratedThreeRoleDef.bind(testerPartner.target, to: rTest)
+
+            let now = Date()
+            func makeCompletedSummary(
+                id: UUID = UUID(),
+                definition: AgentWorkflowDefinition,
+                runInstances: [AgentWorkflowInstance],
+                createdAt: Date
+            ) -> AgentWorkflowRunSummary {
+                var run = AgentWorkflowRun(
+                    id: id,
+                    definition: definition,
+                    instances: runInstances,
+                    createdAt: createdAt,
+                    authorizationExpiresAt: createdAt.addingTimeInterval(3_600)
+                )
+                run.status = .completed
+                return AgentWorkflowRunSummary(run, includingAgents: true)
+            }
+            let twoRoleRun = makeCompletedSummary(
+                definition: twoRoleDef,
+                runInstances: [devA, recentPartner],
+                createdAt: now.addingTimeInterval(-30)
+            )
+            let threeRoleRuns = (0..<4).map { idx in
+                makeCompletedSummary(
+                    definition: threeRoleDef,
+                    runInstances: [devA, recentPartner, testerPartner],
+                    createdAt: now.addingTimeInterval(TimeInterval(-idx * 30 - 10))
+                )
+            }
+
+            let clock = TestClock()
+            let runDefinitionCalls = LockIsolated<[UUID]>([])
+            let submittedStarts = LockIsolated<[(UUID, [UUID: AgentWorkflowTarget]?)]>([])
+            let (releaseSlowRunDef, slowRunDefContinuation) = AsyncStream<Void>.makeStream()
+            let slowGateStarted = LockIsolated(0)
+
+            let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case let .definition(id):
+                    response.definition = id == twoRoleDef.id ? twoRoleDef : threeRoleDef
+                case .catalog:
+                    response.instances = .init(items: allInstances, nextOffset: nil)
+                case .runs:
+                    response.runs = .init(items: [twoRoleRun] + threeRoleRuns, nextOffset: nil)
+                case let .runDefinition(runID):
+                    runDefinitionCalls.withValue { $0.append(runID) }
+                    slowGateStarted.withValue { $0 += 1 }
+                    for await _ in releaseSlowRunDef { break }
+                    response.definition = hydratedThreeRoleDef
+                case .attachments:
+                    response.attachments = []
+                case .launchCatalog:
+                    response.launchCatalog = .init(engines: [], sessions: [])
+                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _):
+                    submittedStarts.withValue { $0.append((id, roleBindings)) }
+                    let def = id == twoRoleDef.id ? twoRoleDef : threeRoleDef
+                    let started = AgentWorkflowRun(id: reqID, definition: def, instances: [devA], createdAt: Date(), authorizationExpiresAt: expiresAt)
+                    response.run = .init(started, currentInstances: [devA])
+                default:
+                    break
+                }
+                return response
+            }
+
+            // Case 1: 2-role recent cross-Room partner auto-selected with 0 `.runDefinition` calls + directory guard preserved.
+            let nav1 = AgentWorkflowNavigation()
+            let win1 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+            win1.isReleasedWhenClosed = false
+            win1.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: twoRoleDef.id,
+                initialActiveRuns: [],
+                preboundAgent: devA.target,
+                navigation: nav1,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            win1.orderBack(nil)
+            defer { win1.close() }
+
+            try await waitUntil("2-role Start prebinds cross-Room recent partner with cross-directory confirmation gate") {
+                element("workflow-start-room-fill-notice", in: win1) != nil
+                    && element("workflow-start-confirm-directory-mismatch", in: win1) != nil
+                    && element("workflow-start-confirm", in: win1).map { !isEnabled($0) } == true
+            }
+            #expect(runDefinitionCalls.value.isEmpty)
+            // Confirm cross-directory mismatch toggle and start -> submits devA + recentPartner!
+            _ = try press(#require(element("workflow-start-confirm-directory-mismatch", in: win1)))
+            try await waitUntil("Directory confirmation enables Start") {
+                element("workflow-start-confirm", in: win1).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-start-confirm", in: win1)))
+            try await waitUntil("Submitted recent cross-Room partner binding") {
+                submittedStarts.value.count == 1
+                    && submittedStarts.value[0].0 == twoRoleDef.id
+                    && submittedStarts.value[0].1?[devRole] == devA.target
+                    && submittedStarts.value[0].1?[revRole] == recentPartner.target
+            }
+            win1.close()
+
+            // Case 2: 3-role workflow caps `.runDefinition` at 3, degrades after 1s TestClock timeout, and never overwrites user edit.
+            let nav2 = AgentWorkflowNavigation()
+            let win2 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+            win2.isReleasedWhenClosed = false
+            win2.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: threeRoleDef.id,
+                initialActiveRuns: [],
+                preboundAgent: devA.target,
+                navigation: nav2,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            win2.orderBack(nil)
+            defer { win2.close() }
+
+            try await waitUntil("3-role workflow issues exactly 3 bounded .runDefinition fetches") {
+                slowGateStarted.value == 3
+            }
+            #expect(runDefinitionCalls.value.count == 3)
+            await clock.advance(by: .seconds(1))
+
+            try await waitUntil("3-role Start degrades cleanly on 1s timeout via co-runner fallback") {
+                element("workflow-role-agent-\(rTest)", in: win2).map(isEnabled) == true
+                    && element("workflow-start-confirm-directory-mismatch", in: win2) != nil
+            }
+            // User manually overrides Tester -> manualTester BEFORE late `.runDefinition` completes.
+            _ = try press(#require(element("workflow-role-agent-\(rTest)", in: win2)))
+            try await waitUntil("Picker opened for Tester with manualTester") {
+                win2.sheets.contains { element("workflow-choose-agent-\(manualTester.id)", in: $0) != nil }
+            }
+            let testSheet = try #require(win2.sheets.first { element("workflow-choose-agent-\(manualTester.id)", in: $0) != nil })
+            _ = try press(#require(element("workflow-choose-agent-\(manualTester.id)", in: testSheet)))
+            try await waitUntil("Picker dismissed after selecting manualTester") { win2.sheets.isEmpty }
+            // Release late `.runDefinition` responses and verify user's manual selection is preserved.
+            slowRunDefContinuation.finish()
+            try await Task.sleep(for: .milliseconds(80))
+            _ = try press(#require(element("workflow-start-confirm-directory-mismatch", in: win2)))
+            try await waitUntil("Start enabled after directory confirmation on 3-role workflow") {
+                element("workflow-start-confirm", in: win2).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-start-confirm", in: win2)))
+            try await waitUntil("Late .runDefinition did not overwrite user's manual Tester selection") {
+                submittedStarts.value.count == 2
+                    && submittedStarts.value[1].0 == threeRoleDef.id
+                    && submittedStarts.value[1].1?[rDev] == devA.target
+                    && submittedStarts.value[1].1?[rTest] == manualTester.target
+            }
+            win2.close()
+
+            // Case 3: Existing shared unconfirmed start takes precedence over recent-partner prebind.
+            let nav3 = AgentWorkflowNavigation()
+            let unconfirmedKey = AgentWorkflowNavigation.StartDraftKey(route: "local", hostID: hostID, definitionID: twoRoleDef.id)
+            let pendingID = UUID()
+            _ = nav3.unconfirmedStartStore.store(
+                .init(
+                    input: .init(text: "Keep my unconfirmed task"),
+                    taskInputModified: true,
+                    attachments: [:],
+                    importedIDs: [],
+                    roleTargets: [devRole: devA.target, revRole: savedRev.target],
+                    roleLaunchSpecs: nil,
+                    modifiedRoleIDs: [devRole, revRole],
+                    unfilledRoleIDs: [],
+                    selectedRoomID: nil,
+                    roomFillNotice: nil,
+                    roomFillUnavailableEngineNotice: nil,
+                    expiresAt: Date().addingTimeInterval(3_600),
+                    expiresAtModified: false,
+                    pendingStart: .start(
+                        definitionID: twoRoleDef.id,
+                        expectedRevision: twoRoleDef.revision,
+                        requestID: pendingID,
+                        authorizationExpiresAt: Date().addingTimeInterval(3_600),
+                        initialInput: .init(text: "Keep my unconfirmed task"),
+                        roleBindings: [devRole: devA.target, revRole: savedRev.target]
+                    )
+                ),
+                for: unconfirmedKey
+            )
+            let win3 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+            win3.isReleasedWhenClosed = false
+            win3.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: twoRoleDef.id,
+                initialActiveRuns: [],
+                preboundAgent: devA.target,
+                navigation: nav3,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            win3.orderBack(nil)
+            defer { win3.close() }
+
+            try await waitUntil("Shared unconfirmed start takes precedence over recent-partner prebind") {
+                element("workflow-start-unconfirmed", in: win3) != nil
+                    && element("workflow-start-room-fill-notice", in: win3) == nil
+            }
+            win3.close()
+
+            // Case 4: Normal StartView (no preboundAgent) on 3-role workflow makes 0 `.runDefinition` RPCs until Change Agent Picker opens,
+            // then hydrates bounded exact role bindings for the Picker so exact past Reviewer ranks above past Tester.
+            var mutableNormalThreeDef = threeRoleDef
+            mutableNormalThreeDef.bind(devA.target, to: rDev)
+            mutableNormalThreeDef.bind(savedRev.target, to: rRev)
+            mutableNormalThreeDef.bind(manualTester.target, to: rTest)
+            let normalThreeDef = mutableNormalThreeDef
+            let pickerRunDefCalls = LockIsolated(0)
+            let normalEndpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .definition:
+                    response.definition = normalThreeDef
+                case .catalog:
+                    response.instances = .init(items: allInstances, nextOffset: nil)
+                case .runs:
+                    response.runs = .init(items: threeRoleRuns, nextOffset: nil)
+                case .runDefinition:
+                    pickerRunDefCalls.withValue { $0 += 1 }
+                    response.definition = hydratedThreeRoleDef
+                case .attachments:
+                    response.attachments = []
+                case .launchCatalog:
+                    response.launchCatalog = .init(engines: [], sessions: [])
+                default:
+                    break
+                }
+                return response
+            }
+            let nav4 = AgentWorkflowNavigation()
+            let win4 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+            win4.isReleasedWhenClosed = false
+            win4.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: normalEndpoint,
+                hostID: hostID,
+                definitionID: normalThreeDef.id,
+                initialActiveRuns: [],
+                navigation: nav4,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            win4.orderBack(nil)
+            defer { win4.close() }
+
+            try await waitUntil("Normal 3-role StartView loaded without eager .runDefinition fetches") {
+                element("workflow-role-agent-\(rRev)", in: win4).map(isEnabled) == true
+            }
+            try await Task.sleep(for: .milliseconds(60))
+            #expect(pickerRunDefCalls.value == 0)
+
+            _ = try press(#require(element("workflow-role-agent-\(rRev)", in: win4)))
+            try await waitUntil("Picker opened and hydrated exact 3-role recent partners (max 3 RPCs)") {
+                pickerRunDefCalls.value == 3
+                    && win4.sheets.contains { sheet in
+                        guard let revNode = element("workflow-choose-agent-\(recentPartner.id)", in: sheet),
+                              let testerNode = element("workflow-choose-agent-\(testerPartner.id)", in: sheet) else {
+                            return false
+                        }
+                        let revLabel = (attribute("accessibilityLabel", from: revNode) as? String) ?? ""
+                        let revFrame = (revNode as? NSAccessibilityElementProtocol)?.accessibilityFrame()
+                            ?? (revNode.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue
+                        let testerFrame = (testerNode as? NSAccessibilityElementProtocol)?.accessibilityFrame()
+                            ?? (testerNode.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue
+                        return revLabel.contains("Recent partner")
+                            && (revFrame?.midY ?? 0) > (testerFrame?.midY ?? 0)
+                    }
+            }
+        }
+
+        @Test("Change Agent Picker renders unified priority order, reason badges, and preserves moved keyboard highlight across concurrent refresh")
+        func changeAgentPickerRanksByUnifiedPriorityShowsReasonBadgesAndHandlesConcurrentRefreshAndKeyboard() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let roomA = UUID(), roomB = UUID(), roomC = UUID(), roomD = UUID(), roomE = UUID()
+            func inst(_ pid: Int32, room: UUID, name: String, pluginID: String, dir: String) -> AgentWorkflowInstance {
+                .init(
+                    hostID: hostID,
+                    pluginID: pluginID,
+                    processID: pid,
+                    processRuntimeID: "rt-pick-\(pid)",
+                    workspacePane: .init(serverID: "s1", sessionID: room, windowID: UUID(), paneID: UUID()),
+                    paneID: "%\(pid)",
+                    conversationID: "conv-pick-\(pid)",
+                    displayName: name,
+                    workingDirectory: dir,
+                    capabilities: .init(maximumInputBytes: 100_000),
+                    readiness: .ready
+                )
+            }
+            let devA = inst(501, room: roomA, name: "room-a · dev", pluginID: "codex", dir: "/work/repo")
+            let recentPartner = inst(502, room: roomD, name: "room-d · partner", pluginID: "codex", dir: "/work/d")
+            let newerPartner = inst(503, room: roomD, name: "room-d · newer-partner", pluginID: "codex", dir: "/work/d")
+            let sameRoomSameEngine = inst(504, room: roomA, name: "room-a · rev-claude", pluginID: "claude-code", dir: "/work/repo")
+            let savedOtherRoom = inst(505, room: roomB, name: "room-b · rev-saved", pluginID: "claude-code", dir: "/work/b")
+            let sameDirOtherRoom = inst(506, room: roomC, name: "room-c · same-dir", pluginID: "codex", dir: "/work/repo")
+            let otherAvailable = inst(507, room: roomE, name: "room-e · other", pluginID: "codex", dir: "/work/e")
+
+            let devRole = UUID(), revRole = UUID()
+            let devNode = AgentWorkflowNode(name: "Implement", agentInstanceID: devRole)
+            let revNode = AgentWorkflowNode(name: "Review", agentInstanceID: revRole)
+            var savedDef = AgentWorkflowDefinition(
+                name: "Picker Priority Workflow",
+                hostID: hostID,
+                nodes: [devNode, revNode],
+                edges: [.init(source: devNode.id, target: revNode.id)],
+                entryNodeID: devNode.id
+            )
+            savedDef.participants = [
+                .init(agentInstanceID: devRole, name: "Developer"),
+                .init(agentInstanceID: revRole, name: "Reviewer"),
+            ]
+            savedDef.usesRoles = true
+            savedDef.bind(devA.target, to: devRole)
+            savedDef.bind(savedOtherRoom.target, to: revRole)
+
+            var workingDef = savedDef
+            AgentWorkflowRoleMatcher.clearAssignment(for: revRole, in: &workingDef)
+
+            let now = Date()
+            let initialRun = AgentWorkflowRecentRun(
+                runID: UUID(),
+                definitionID: savedDef.id,
+                createdAt: now.addingTimeInterval(-60),
+                agentIDs: [devA.agentID, recentPartner.agentID]
+            )
+            let newerRun = AgentWorkflowRecentRun(
+                runID: UUID(),
+                definitionID: savedDef.id,
+                createdAt: now,
+                agentIDs: [devA.agentID, newerPartner.agentID]
+            )
+
+            func frameMidY(of id: String, in window: NSWindow) throws -> CGFloat {
+                let node = try #require(element(id, in: window))
+                let frame = try #require(
+                    (node as? NSAccessibilityElementProtocol)?.accessibilityFrame()
+                        ?? (node.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue
+                )
+                return frame.midY
+            }
+
+            func label(of id: String, in window: NSWindow) -> String {
+                guard let node = element(id, in: window) else { return "" }
+                return (attribute("accessibilityLabel", from: node) as? String) ?? ""
+            }
+
+            // Part 1: Unknown -> concurrent refresh loads occupancy + recent partner; verify exact visual order, reason badges, and unmoved Return selects #1.
+            let state1 = PickerHarnessState(instances: [
+                otherAvailable,
+                sameDirOtherRoom,
+                savedOtherRoom,
+                sameRoomSameEngine,
+                recentPartner,
+                devA,
+            ])
+            let win1 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 580, height: 760), styleMask: [.titled], backing: .buffered, defer: false)
+            win1.isReleasedWhenClosed = false
+            win1.contentView = NSHostingView(rootView: PickerHarnessView(
+                savedDef: savedDef,
+                workingDef: workingDef,
+                revRole: revRole,
+                state: state1
+            ))
+            win1.orderBack(nil)
+            defer { win1.close() }
+
+            try await waitUntil("Picker renders unknown-occupancy banner with no badges initially") {
+                element("workflow-agent-picker-occupancy-unknown", in: win1) != nil
+                    && element("workflow-choose-agent-\(recentPartner.id)", in: win1) != nil
+                    && !label(of: "workflow-choose-agent-\(recentPartner.id)", in: win1).contains("Recent partner")
+            }
+
+            // Simulate concurrent occupancy + recentRuns arrival while Picker is open.
+            state1.occupancy = .known([])
+            state1.recentRuns = [initialRun]
+
+            try await waitUntil("Concurrent refresh displays priority reason badges in unified order") {
+                element("workflow-agent-picker-occupancy-unknown", in: win1) == nil
+                    && label(of: "workflow-choose-agent-\(recentPartner.id)", in: win1).contains("Recent partner")
+                    && label(of: "workflow-choose-agent-\(sameRoomSameEngine.id)", in: win1).contains("Same room · Same engine")
+                    && label(of: "workflow-choose-agent-\(savedOtherRoom.id)", in: win1).contains("Saved")
+                    && label(of: "workflow-choose-agent-\(sameDirOtherRoom.id)", in: win1).contains("Same dir")
+                    && !label(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1).contains("Recent partner")
+                    && !label(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1).contains("Same room")
+                    && !label(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1).contains("Saved")
+                    && !label(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1).contains("Same dir")
+            }
+
+            // macOS screen coordinates increase upward, so higher list rows have larger midY.
+            let yRecent = try frameMidY(of: "workflow-choose-agent-\(recentPartner.id)", in: win1)
+            let ySameRoom = try frameMidY(of: "workflow-choose-agent-\(sameRoomSameEngine.id)", in: win1)
+            let ySavedOther = try frameMidY(of: "workflow-choose-agent-\(savedOtherRoom.id)", in: win1)
+            let ySameDirOther = try frameMidY(of: "workflow-choose-agent-\(sameDirOtherRoom.id)", in: win1)
+            let yOther = try frameMidY(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1)
+            #expect(yRecent > ySameRoom)
+            #expect(ySameRoom > ySavedOther)
+            #expect(ySavedOther > ySameDirOther)
+            #expect(ySameDirOther > yOther)
+
+            // Focus the search field inside win1 and send Return: unmoved highlight synced to #1 (`recentPartner`).
+            if let searchControl = element("workflow-agent-picker-search", in: win1) as? NSView {
+                win1.makeFirstResponder(searchControl)
+            }
+            let returnEvent1 = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: win1.windowNumber,
+                context: nil,
+                characters: "\r",
+                charactersIgnoringModifiers: "\r",
+                isARepeat: false,
+                keyCode: 36
+            ))
+            win1.sendEvent(returnEvent1)
+            try await waitUntil("Return selects top-ranked recent partner after concurrent refresh") {
+                state1.chosen?.agentID == recentPartner.agentID
+            }
+            win1.close()
+
+            // Part 2: User moves highlight down with DownArrow -> concurrent refresh inserts a newer #1 partner -> highlight stays on user's chosen item.
+            let state2 = PickerHarnessState(instances: [
+                otherAvailable,
+                sameRoomSameEngine,
+                recentPartner,
+                devA,
+            ])
+            state2.occupancy = .known([])
+            state2.recentRuns = [initialRun]
+
+            let win2 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 580, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
+            win2.isReleasedWhenClosed = false
+            win2.contentView = NSHostingView(rootView: PickerHarnessView(
+                savedDef: savedDef,
+                workingDef: workingDef,
+                revRole: revRole,
+                state: state2
+            ))
+            win2.orderBack(nil)
+            defer { win2.close() }
+
+            try await waitUntil("Picker part 2 rendered with recentPartner and sameRoomSameEngine") {
+                element("workflow-choose-agent-\(recentPartner.id)", in: win2) != nil
+                    && element("workflow-choose-agent-\(sameRoomSameEngine.id)", in: win2) != nil
+            }
+            if let searchControl = element("workflow-agent-picker-search", in: win2) as? NSView {
+                win2.makeFirstResponder(searchControl)
+            }
+            let downArrow = String(UnicodeScalar(NSDownArrowFunctionKey)!)
+            let downEvent = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.numericPad, .function],
+                timestamp: 0,
+                windowNumber: win2.windowNumber,
+                context: nil,
+                characters: downArrow,
+                charactersIgnoringModifiers: downArrow,
+                isARepeat: false,
+                keyCode: 125
+            ))
+            win2.sendEvent(downEvent)
+            try await Task.sleep(for: .milliseconds(50))
+
+            // Concurrent refresh arrives with an even newer partner at #1.
+            state2.instances.append(newerPartner)
+            state2.recentRuns = [newerRun, initialRun]
+            try await waitUntil("Newer partner rendered at top of Picker") {
+                element("workflow-choose-agent-\(newerPartner.id)", in: win2) != nil
+            }
+
+            let returnEvent2 = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: win2.windowNumber,
+                context: nil,
+                characters: "\r",
+                charactersIgnoringModifiers: "\r",
+                isARepeat: false,
+                keyCode: 36
+            ))
+            win2.sendEvent(returnEvent2)
+            try await waitUntil("Return selects user's arrow-navigated item instead of being stolen by concurrent refresh") {
+                state2.chosen?.agentID == sameRoomSameEngine.agentID
+            }
+        }
+
+        @Test("Review round 1 #1/#3/#5/#6/#7: handles overlapping run pages, anchors 3-role Picker on prebound Agent, orders B > C > D, syncs highlight on readiness recovery, and updates walk-back copy")
+        func reviewRound1StartAndPickerUIRegressions() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let roomA = UUID(), roomB = UUID(), roomC = UUID(), roomD = UUID()
+            func inst(
+                _ pid: Int32,
+                room: UUID,
+                paneUUID: UUID = UUID(),
+                name: String,
+                pluginID: String,
+                dir: String,
+                readiness: AgentWorkflowReadiness = .ready
+            ) -> AgentWorkflowInstance {
+                .init(
+                    hostID: hostID,
+                    pluginID: pluginID,
+                    processID: pid,
+                    processRuntimeID: "rt-r1-\(pid)",
+                    workspacePane: .init(serverID: "s1", sessionID: room, windowID: UUID(), paneID: paneUUID),
+                    paneID: "%\(pid)",
+                    conversationID: "conv-r1-\(pid)",
+                    displayName: name,
+                    workingDirectory: dir,
+                    capabilities: .init(maximumInputBytes: 100_000),
+                    readiness: readiness
+                )
+            }
+            func frameMidY(of id: String, in root: Any) throws -> CGFloat {
+                let node = try #require(element(id, in: root))
+                let frame = try #require(
+                    (node as? NSAccessibilityElementProtocol)?.accessibilityFrame()
+                        ?? (node.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue
+                )
+                return frame.midY
+            }
+            func label(of id: String, in root: Any) -> String {
+                guard let node = element(id, in: root) else { return "" }
+                return (attribute("accessibilityLabel", from: node) as? String) ?? ""
+            }
+            func makeCompletedSummary(
+                id: UUID = UUID(),
+                definition: AgentWorkflowDefinition,
+                runInstances: [AgentWorkflowInstance],
+                createdAt: Date
+            ) -> AgentWorkflowRunSummary {
+                var run = AgentWorkflowRun(
+                    id: id,
+                    definition: definition,
+                    instances: runInstances,
+                    createdAt: createdAt,
+                    authorizationExpiresAt: createdAt.addingTimeInterval(3_600)
+                )
+                run.status = .completed
+                return AgentWorkflowRunSummary(run, includingAgents: true)
+            }
+
+            let now = Date()
+
+            // --- Part 1 (#1 + #7 + #3): Overlapping paged runs do not crash; walk-back copy says "from a previous run"; 3-role Picker stays anchored on A ---
+            let agentA = inst(701, room: roomA, name: "room-a · a", pluginID: "codex", dir: "/work/a")
+            let busyLatest = inst(702, room: roomB, name: "room-b · busy", pluginID: "claude-code", dir: "/work/b", readiness: .busy)
+            let agentB = inst(703, room: roomB, name: "room-b · b", pluginID: "claude-code", dir: "/work/b")
+            let agentT = inst(704, room: roomC, name: "room-c · t", pluginID: "codex", dir: "/work/c")
+            let agentX = inst(705, room: roomD, name: "room-d · x", pluginID: "codex", dir: "/work/d")
+            let agentY = inst(706, room: roomD, name: "room-d · y", pluginID: "claude-code", dir: "/work/d")
+
+            let rDev = UUID(), rRev = UUID(), rTest = UUID()
+            let nDev = AgentWorkflowNode(name: "Dev", agentInstanceID: rDev)
+            let nRev = AgentWorkflowNode(name: "Rev", agentInstanceID: rRev)
+            let nTest = AgentWorkflowNode(name: "Test", agentInstanceID: rTest)
+            var mutableThreeDef = AgentWorkflowDefinition(
+                name: "Three Role Anchored R1",
+                hostID: hostID,
+                nodes: [nDev, nRev, nTest],
+                edges: [.init(source: nDev.id, target: nRev.id), .init(source: nRev.id, target: nTest.id)],
+                entryNodeID: nDev.id
+            )
+            mutableThreeDef.participants = [
+                .init(agentInstanceID: rDev, name: "Developer"),
+                .init(agentInstanceID: rRev, name: "Reviewer"),
+                .init(agentInstanceID: rTest, name: "Tester"),
+            ]
+            mutableThreeDef.usesRoles = true
+            let threeDef = mutableThreeDef
+
+            var mutableXYTDef = threeDef
+            mutableXYTDef.bind(agentX.target, to: rDev)
+            mutableXYTDef.bind(agentY.target, to: rRev)
+            mutableXYTDef.bind(agentT.target, to: rTest)
+            let xytDef = mutableXYTDef
+
+            var mutableABTDef = threeDef
+            mutableABTDef.bind(agentA.target, to: rDev)
+            mutableABTDef.bind(agentB.target, to: rRev)
+            mutableABTDef.bind(agentT.target, to: rTest)
+            let abtDef = mutableABTDef
+
+            let xytRunID = UUID()
+            let busyRunID = UUID()
+            let abtRunID = UUID()
+            let xytSummary = makeCompletedSummary(id: xytRunID, definition: threeDef, runInstances: [agentX, agentY, agentT], createdAt: now)
+            let busySummary = makeCompletedSummary(id: busyRunID, definition: threeDef, runInstances: [agentA, busyLatest], createdAt: now.addingTimeInterval(-30))
+            let abtSummary = makeCompletedSummary(id: abtRunID, definition: threeDef, runInstances: [agentA, agentB, agentT], createdAt: now.addingTimeInterval(-60))
+
+            let requestedRunDefs = LockIsolated<[UUID]>([])
+            let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .definition:
+                    response.definition = threeDef
+                case .catalog:
+                    response.instances = .init(items: [agentA, busyLatest, agentB, agentT, agentX, agentY], nextOffset: nil)
+                case let .runs(offset):
+                    // Simulate concurrent run insert between pages so page 2 duplicates `busySummary` (overlapping runID).
+                    if offset == 0 {
+                        response.runs = .init(items: [xytSummary, busySummary], nextOffset: 2)
+                    } else {
+                        response.runs = .init(items: [busySummary, abtSummary], nextOffset: nil)
+                    }
+                case let .runDefinition(id):
+                    requestedRunDefs.withValue { $0.append(id) }
+                    response.definition = id == xytRunID ? xytDef : abtDef
+                case .attachments:
+                    response.attachments = []
+                case .launchCatalog:
+                    response.launchCatalog = .init(engines: [], sessions: [])
+                default:
+                    break
+                }
+                return response
+            }
+
+            let nav = AgentWorkflowNavigation()
+            let winStart = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+            winStart.isReleasedWhenClosed = false
+            winStart.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: threeDef.id,
+                initialActiveRuns: [],
+                preboundAgent: agentA.target,
+                navigation: nav,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            winStart.orderBack(nil)
+            defer { winStart.close() }
+
+            try await waitUntil("#1/#7: Overlapping run pages load cleanly and walk-back notice uses previous run wording") {
+                guard let notice = element("workflow-start-room-fill-notice", in: winStart) else { return false }
+                let text = (attribute("accessibilityValue", from: notice) as? String)
+                    ?? (attribute("accessibilityTitle", from: notice) as? String)
+                    ?? (attribute("accessibilityLabel", from: notice) as? String)
+                    ?? ""
+                return text.contains("from a previous run of this workflow")
+                    && element("workflow-role-agent-\(rRev)", in: winStart).map(isEnabled) == true
+            }
+            #expect(!requestedRunDefs.value.contains(xytRunID))
+            #expect(requestedRunDefs.value == [abtRunID])
+
+            // Open Change Agent Picker on Reviewer: stays anchored on A (B is #1 Recent partner, Y is NOT Recent partner, xytRunID never fetched).
+            _ = try press(#require(element("workflow-role-agent-\(rRev)", in: winStart)))
+            try await waitUntil("#3: Reviewer Picker refreshes with duplicate run pages, stays anchored on A, and ranks B above Y") {
+                winStart.sheets.contains { sheet in
+                    guard element("workflow-choose-agent-\(agentB.id)", in: sheet) != nil,
+                          element("workflow-choose-agent-\(agentY.id)", in: sheet) != nil else { return false }
+                    return label(of: "workflow-choose-agent-\(agentB.id)", in: sheet).contains("Recent partner")
+                        && !label(of: "workflow-choose-agent-\(agentY.id)", in: sheet).contains("Recent partner")
+                }
+            }
+            let revSheet = try #require(winStart.sheets.first { element("workflow-choose-agent-\(agentB.id)", in: $0) != nil })
+            let yB = try frameMidY(of: "workflow-choose-agent-\(agentB.id)", in: revSheet)
+            let yY = try frameMidY(of: "workflow-choose-agent-\(agentY.id)", in: revSheet)
+            #expect(yB > yY)
+            #expect(!requestedRunDefs.value.contains(xytRunID))
+            winStart.close()
+
+            // --- Part 2 (#5): Room B contains saved B + ordinary D; Room C contains same-dir C -> rendered order is strictly B > C > D ---
+            let pDev = UUID(), pRev = UUID()
+            let pDevNode = AgentWorkflowNode(name: "Implement", agentInstanceID: pDev)
+            let pRevNode = AgentWorkflowNode(name: "Review", agentInstanceID: pRev)
+            let anchorA = inst(710, room: roomA, name: "room-a · dev", pluginID: "codex", dir: "/work/repo")
+            let savedB = inst(711, room: roomB, name: "room-b · saved-b", pluginID: "claude-code", dir: "/work/b")
+            let ordinaryDInRoomB = inst(712, room: roomB, name: "room-b · ordinary-d", pluginID: "codex", dir: "/work/b")
+            let sameDirCInRoomC = inst(713, room: roomC, name: "room-c · same-dir-c", pluginID: "codex", dir: "/work/repo")
+
+            var savedBCD = AgentWorkflowDefinition(
+                name: "BCD Order",
+                hostID: hostID,
+                nodes: [pDevNode, pRevNode],
+                edges: [.init(source: pDevNode.id, target: pRevNode.id)],
+                entryNodeID: pDevNode.id
+            )
+            savedBCD.participants = [.init(agentInstanceID: pDev, name: "Dev"), .init(agentInstanceID: pRev, name: "Rev")]
+            savedBCD.usesRoles = true
+            savedBCD.bind(anchorA.target, to: pDev)
+            savedBCD.bind(savedB.target, to: pRev)
+
+            var workingBCD = savedBCD
+            AgentWorkflowRoleMatcher.clearAssignment(for: pRev, in: &workingBCD)
+
+            let stateBCD = PickerHarnessState(instances: [ordinaryDInRoomB, sameDirCInRoomC, savedB, anchorA])
+            stateBCD.occupancy = .known([])
+            let winBCD = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 580, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
+            winBCD.isReleasedWhenClosed = false
+            winBCD.contentView = NSHostingView(rootView: PickerHarnessView(
+                savedDef: savedBCD,
+                workingDef: workingBCD,
+                revRole: pRev,
+                state: stateBCD
+            ))
+            winBCD.orderBack(nil)
+            defer { winBCD.close() }
+
+            try await waitUntil("#5: Picker renders B, C, D") {
+                element("workflow-choose-agent-\(savedB.id)", in: winBCD) != nil
+                    && element("workflow-choose-agent-\(sameDirCInRoomC.id)", in: winBCD) != nil
+                    && element("workflow-choose-agent-\(ordinaryDInRoomB.id)", in: winBCD) != nil
+            }
+            let midYB = try frameMidY(of: "workflow-choose-agent-\(savedB.id)", in: winBCD)
+            let midYC = try frameMidY(of: "workflow-choose-agent-\(sameDirCInRoomC.id)", in: winBCD)
+            let midYD = try frameMidY(of: "workflow-choose-agent-\(ordinaryDInRoomB.id)", in: winBCD)
+            #expect(midYB > midYC)
+            #expect(midYC > midYD)
+            winBCD.close()
+
+            // --- Part 3 (#6): Readiness transition (.busy -> .ready) with identical AgentIDs/occupancy/recentRuns re-syncs unmoved highlight to new #1 ---
+            let partnerPaneUUID = UUID()
+            let partnerBusy = inst(720, room: roomD, paneUUID: partnerPaneUUID, name: "room-d · partner", pluginID: "codex", dir: "/work/d", readiness: .busy)
+            let partnerReady = inst(720, room: roomD, paneUUID: partnerPaneUUID, name: "room-d · partner", pluginID: "codex", dir: "/work/d", readiness: .ready)
+            let ordinaryReady = inst(721, room: roomC, name: "room-c · ordinary", pluginID: "codex", dir: "/work/c", readiness: .ready)
+            let secondOrdinaryReady = inst(722, room: roomC, name: "room-c · ordinary-2", pluginID: "codex", dir: "/work/c", readiness: .ready)
+
+            let partnerRun = AgentWorkflowRecentRun(
+                runID: UUID(),
+                definitionID: savedBCD.id,
+                createdAt: now,
+                agentIDs: [anchorA.agentID, partnerBusy.agentID]
+            )
+            // Keep exact same AgentID sequence, occupancy, and recentRuns across the readiness change.
+            let stateReady = PickerHarnessState(instances: [partnerBusy, ordinaryReady, anchorA])
+            stateReady.occupancy = .known([])
+            stateReady.recentRuns = [partnerRun]
+            let winReady = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 580, height: 560), styleMask: [.titled], backing: .buffered, defer: false)
+            winReady.isReleasedWhenClosed = false
+            winReady.contentView = NSHostingView(rootView: PickerHarnessView(
+                savedDef: savedBCD,
+                workingDef: workingBCD,
+                revRole: pRev,
+                state: stateReady
+            ))
+            winReady.orderBack(nil)
+            defer { winReady.close() }
+
+            try await waitUntil("#6a: Picker renders ordinaryReady while partnerBusy is collapsed") {
+                element("workflow-choose-agent-\(ordinaryReady.id)", in: winReady) != nil
+                    && element("workflow-choose-agent-\(partnerBusy.id)", in: winReady) == nil
+            }
+            // Flip partner from .busy to .ready (same AgentID array, same occupancy, same recentRuns).
+            stateReady.instances = [partnerReady, ordinaryReady, anchorA]
+            try await waitUntil("#6a: Partner becomes visible at top after readiness recovery") {
+                element("workflow-choose-agent-\(partnerReady.id)", in: winReady) != nil
+            }
+            if let searchControl = element("workflow-agent-picker-search", in: winReady) as? NSView {
+                winReady.makeFirstResponder(searchControl)
+            }
+            let returnKey = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: winReady.windowNumber,
+                context: nil,
+                characters: "\r",
+                charactersIgnoringModifiers: "\r",
+                isARepeat: false,
+                keyCode: 36
+            ))
+            winReady.sendEvent(returnKey)
+            try await waitUntil("#6a: Return selects newly-ready top partner instead of stale old top") {
+                stateReady.chosen?.agentID == partnerReady.agentID
+            }
+            winReady.close()
+
+            // #6b: User-moved highlight is STILL preserved when a busy partner recovers to .ready.
+            let stateMoved = PickerHarnessState(instances: [partnerBusy, ordinaryReady, secondOrdinaryReady, anchorA])
+            stateMoved.occupancy = .known([])
+            stateMoved.recentRuns = [partnerRun]
+            let winMoved = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 580, height: 560), styleMask: [.titled], backing: .buffered, defer: false)
+            winMoved.isReleasedWhenClosed = false
+            winMoved.contentView = NSHostingView(rootView: PickerHarnessView(
+                savedDef: savedBCD,
+                workingDef: workingBCD,
+                revRole: pRev,
+                state: stateMoved
+            ))
+            winMoved.orderBack(nil)
+            defer { winMoved.close() }
+
+            try await waitUntil("#6b: Both ordinary candidates rendered") {
+                element("workflow-choose-agent-\(ordinaryReady.id)", in: winMoved) != nil
+                    && element("workflow-choose-agent-\(secondOrdinaryReady.id)", in: winMoved) != nil
+            }
+            if let searchControl = element("workflow-agent-picker-search", in: winMoved) as? NSView {
+                winMoved.makeFirstResponder(searchControl)
+            }
+            let downArrow = String(UnicodeScalar(NSDownArrowFunctionKey)!)
+            let downKey = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.numericPad, .function],
+                timestamp: 0,
+                windowNumber: winMoved.windowNumber,
+                context: nil,
+                characters: downArrow,
+                charactersIgnoringModifiers: downArrow,
+                isARepeat: false,
+                keyCode: 125
+            ))
+            winMoved.sendEvent(downKey)
+            try await Task.sleep(for: .milliseconds(50))
+
+            // Partner recovers to .ready and inserts at #1, but user's moved highlight stays on secondOrdinaryReady.
+            stateMoved.instances = [partnerReady, ordinaryReady, secondOrdinaryReady, anchorA]
+            try await waitUntil("#6b: Partner rendered at top") {
+                element("workflow-choose-agent-\(partnerReady.id)", in: winMoved) != nil
+            }
+            let returnKey2 = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: winMoved.windowNumber,
+                context: nil,
+                characters: "\r",
+                charactersIgnoringModifiers: "\r",
+                isARepeat: false,
+                keyCode: 36
+            ))
+            winMoved.sendEvent(returnKey2)
+            try await waitUntil("#6b: Return keeps user's moved highlight across readiness recovery") {
+                stateMoved.chosen?.agentID == secondOrdinaryReady.agentID
+            }
+        }
+
+        @Test("Review round 2 #3: Picker refresh skips bound-peer-only runs, hydrates Run 4, ranks exact Reviewer partner B first, and Return chooses B")
+        func reviewRound2PickerHydrationExcludesBoundPeersAndSelectsExactPartnerOnReturn() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let roomA = UUID(), roomB = UUID(), roomC = UUID(), roomD = UUID()
+            func inst(_ pid: Int32, room: UUID, name: String, pluginID: String, dir: String, readiness: AgentWorkflowReadiness = .ready) -> AgentWorkflowInstance {
+                .init(
+                    hostID: hostID,
+                    pluginID: pluginID,
+                    processID: pid,
+                    processRuntimeID: "rt-r2-\(pid)",
+                    workspacePane: .init(serverID: "s1", sessionID: room, windowID: UUID(), paneID: UUID()),
+                    paneID: "%\(pid)",
+                    conversationID: "conv-r2-\(pid)",
+                    displayName: name,
+                    workingDirectory: dir,
+                    capabilities: .init(maximumInputBytes: 100_000),
+                    readiness: readiness
+                )
+            }
+            func frameMidY(of id: String, in root: Any) throws -> CGFloat {
+                let node = try #require(element(id, in: root))
+                let frame = try #require(
+                    (node as? NSAccessibilityElementProtocol)?.accessibilityFrame()
+                        ?? (node.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue
+                )
+                return frame.midY
+            }
+            func label(of id: String, in root: Any) -> String {
+                guard let node = element(id, in: root) else { return "" }
+                return (attribute("accessibilityLabel", from: node) as? String) ?? ""
+            }
+
+            let agentA = inst(851, room: roomA, name: "room-a · a", pluginID: "codex", dir: "/work/shared")
+            let busyD1 = inst(852, room: roomB, name: "room-b · d1", pluginID: "claude-code", dir: "/work/shared", readiness: .busy)
+            let busyD2 = inst(853, room: roomB, name: "room-b · d2", pluginID: "claude-code", dir: "/work/shared", readiness: .busy)
+            let busyD3 = inst(854, room: roomB, name: "room-b · d3", pluginID: "claude-code", dir: "/work/shared", readiness: .busy)
+            let agentT = inst(855, room: roomC, name: "room-c · t", pluginID: "codex", dir: "/work/shared")
+            // B (exact Reviewer in Run 4) uses "codex", whereas E (Tester in Run 4) matches Reviewer's saved engine "claude-code".
+            let agentB = inst(856, room: roomD, name: "room-d · b-rev", pluginID: "codex", dir: "/work/shared")
+            let agentE = inst(857, room: roomD, name: "room-d · e-test", pluginID: "claude-code", dir: "/work/shared")
+            let savedRev = inst(858, room: roomB, name: "room-b · saved-rev", pluginID: "claude-code", dir: "/work/shared", readiness: .unavailable)
+            let allInstances = [agentA, busyD1, busyD2, busyD3, agentT, agentB, agentE, savedRev]
+
+            let rDev = UUID(), rRev = UUID(), rTest = UUID()
+            let nDev = AgentWorkflowNode(name: "Dev", agentInstanceID: rDev)
+            let nRev = AgentWorkflowNode(name: "Rev", agentInstanceID: rRev)
+            let nTest = AgentWorkflowNode(name: "Test", agentInstanceID: rTest)
+            var mutableDef = AgentWorkflowDefinition(
+                name: "Four Run Picker Budget R2",
+                hostID: hostID,
+                nodes: [nDev, nRev, nTest],
+                edges: [.init(source: nDev.id, target: nRev.id), .init(source: nRev.id, target: nTest.id)],
+                entryNodeID: nDev.id
+            )
+            mutableDef.participants = [
+                .init(agentInstanceID: rDev, name: "Developer"),
+                .init(agentInstanceID: rRev, name: "Reviewer"),
+                .init(agentInstanceID: rTest, name: "Tester"),
+            ]
+            mutableDef.usesRoles = true
+            mutableDef.bind(savedRev.target, to: rRev)
+            let def = mutableDef
+
+            func makeRunDef(rev: AgentWorkflowInstance, test: AgentWorkflowInstance) -> AgentWorkflowDefinition {
+                var copy = def
+                copy.bind(agentA.target, to: rDev)
+                copy.bind(rev.target, to: rRev)
+                copy.bind(test.target, to: rTest)
+                return copy
+            }
+            let run1Def = makeRunDef(rev: busyD1, test: agentT)
+            let run2Def = makeRunDef(rev: busyD2, test: agentT)
+            let run3Def = makeRunDef(rev: busyD3, test: agentT)
+            let run4Def = makeRunDef(rev: agentB, test: agentE)
+
+            let now = Date()
+            func makeSummary(id: UUID, runInstances: [AgentWorkflowInstance], offsetSeconds: TimeInterval) -> AgentWorkflowRunSummary {
+                var run = AgentWorkflowRun(
+                    id: id,
+                    definition: def,
+                    instances: runInstances,
+                    createdAt: now.addingTimeInterval(-offsetSeconds),
+                    authorizationExpiresAt: now.addingTimeInterval(3_600)
+                )
+                run.status = .completed
+                return AgentWorkflowRunSummary(run, includingAgents: true)
+            }
+            let run1ID = UUID(), run2ID = UUID(), run3ID = UUID(), run4ID = UUID()
+            let runDefsByID: [UUID: AgentWorkflowDefinition] = [
+                run1ID: run1Def,
+                run2ID: run2Def,
+                run3ID: run3Def,
+                run4ID: run4Def,
+            ]
+            let summaries = [
+                makeSummary(id: run1ID, runInstances: [agentA, busyD1, agentT], offsetSeconds: 10),
+                makeSummary(id: run2ID, runInstances: [agentA, busyD2, agentT], offsetSeconds: 20),
+                makeSummary(id: run3ID, runInstances: [agentA, busyD3, agentT], offsetSeconds: 30),
+                makeSummary(id: run4ID, runInstances: [agentA, agentB, agentE], offsetSeconds: 40),
+            ]
+
+            let fetchedRunIDs = LockIsolated<[UUID]>([])
+            let submittedBindings = LockIsolated<[UUID: AgentWorkflowTarget]?>(nil)
+            let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .definition:
+                    response.definition = def
+                case .catalog:
+                    response.instances = .init(items: allInstances, nextOffset: nil)
+                case .runs:
+                    response.runs = .init(items: summaries, nextOffset: nil)
+                case let .runDefinition(id):
+                    fetchedRunIDs.withValue { $0.append(id) }
+                    response.definition = runDefsByID[id]
+                case .attachments:
+                    response.attachments = []
+                case .launchCatalog:
+                    response.launchCatalog = .init(engines: [], sessions: [])
+                case let .start(_, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _):
+                    submittedBindings.setValue(roleBindings)
+                    let started = AgentWorkflowRun(id: reqID, definition: def, instances: [agentA], createdAt: Date(), authorizationExpiresAt: expiresAt)
+                    response.run = .init(started, currentInstances: [agentA])
+                default:
+                    break
+                }
+                return response
+            }
+
+            let nav = AgentWorkflowNavigation()
+            let win = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+            win.isReleasedWhenClosed = false
+            win.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: def.id,
+                initialActiveRuns: [],
+                preboundAgent: agentA.target,
+                navigation: nav,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win.orderBack(nil)
+            defer { win.close() }
+
+            try await waitUntil("Initial 3-role Start loaded with Tester bound to T and Reviewer button ready") {
+                element("workflow-role-agent-\(rRev)", in: win).map(isEnabled) == true
+                    && element("workflow-role-status-\(rTest)", in: win) != nil
+            }
+            // Clear preload fetches so we assert strictly what Picker refresh hydrates.
+            fetchedRunIDs.setValue([])
+
+            _ = try press(#require(element("workflow-role-agent-\(rRev)", in: win)))
+            try await waitUntil("Picker refresh skips Run 1-3 (only bound A/T ready), hydrates Run 4, and places exact partner B above E") {
+                fetchedRunIDs.value == [run4ID]
+                    && win.sheets.contains { sheet in
+                        guard
+                            element("workflow-choose-agent-\(agentB.id)", in: sheet) != nil,
+                            element("workflow-choose-agent-\(agentE.id)", in: sheet) != nil else { return false }
+                        let bLabel = label(of: "workflow-choose-agent-\(agentB.id)", in: sheet)
+                        let bY = (try? frameMidY(of: "workflow-choose-agent-\(agentB.id)", in: sheet)) ?? 0
+                        let eY = (try? frameMidY(of: "workflow-choose-agent-\(agentE.id)", in: sheet)) ?? 0
+                        return bLabel.contains("Recent partner") && bY > eY
+                    }
+            }
+
+            let revSheet = try #require(win.sheets.first { element("workflow-choose-agent-\(agentB.id)", in: $0) != nil })
+            if let searchControl = element("workflow-agent-picker-search", in: revSheet) as? NSView {
+                revSheet.makeFirstResponder(searchControl)
+            }
+            let returnKey = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: revSheet.windowNumber,
+                context: nil,
+                characters: "\r",
+                charactersIgnoringModifiers: "\r",
+                isARepeat: false,
+                keyCode: 36
+            ))
+            revSheet.sendEvent(returnKey)
+            try await waitUntil("Return dismisses Picker sheet") { win.sheets.isEmpty }
+
+            _ = try press(#require(element("workflow-start-confirm", in: win)))
+            try await waitUntil("Start submits exact Reviewer partner B alongside Dev A and Tester T") {
+                submittedBindings.value?[rDev] == agentA.target
+                    && submittedBindings.value?[rRev] == agentB.target
+                    && submittedBindings.value?[rTest] == agentT.target
             }
         }
     }
