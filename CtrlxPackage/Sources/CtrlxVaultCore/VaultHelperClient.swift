@@ -1241,8 +1241,7 @@ extension VaultHelperClient: DependencyKey {
             }
             let error: Detail
         }
-        if let data = text.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode(JSONErrorBody.self, from: data),
+        if let decoded = try? JSONDecoder().decode(JSONErrorBody.self, from: Data(text.utf8)),
            decoded.error.code == code {
             return decoded.error.message
         }

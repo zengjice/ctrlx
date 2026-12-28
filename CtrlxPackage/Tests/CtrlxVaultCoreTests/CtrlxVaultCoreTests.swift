@@ -6348,7 +6348,7 @@
             )
             let revReadCount = LockedBox(0)
             var tornKeychain = tornKeychainBase
-            tornKeychain.storedRevisionStateThrowing = { pluginID, providerID in
+            tornKeychain.storedRevisionStateThrowing = { _, _ in
                 let callNum = revReadCount.withValue { n -> Int in
                     n += 1
                     return n

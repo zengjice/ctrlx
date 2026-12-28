@@ -345,10 +345,8 @@
                 // providers without `storage_mode` in settings.json and
                 // standalone Antigravity `gemini`) so verification failure never
                 // falls back to displaying unverified `Vault · Touch ID`.
-                for indexed in vaultMeta.list() {
-                    if fallback[indexed.id] == nil {
-                        fallback[indexed.id] = .some(nil)
-                    }
+                for indexed in vaultMeta.list() where fallback[indexed.id] == nil {
+                    fallback[indexed.id] = .some(nil)
                 }
                 let changed = Set(vaultPolicyMismatches.keys) != Set(fallback.keys)
                     || !vaultPolicySyncEntries.isEmpty
