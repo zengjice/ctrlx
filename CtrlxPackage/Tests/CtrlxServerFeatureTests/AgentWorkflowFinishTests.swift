@@ -1,8 +1,13 @@
+import AntigravityPluginCore
 import CodexPluginCore
 import ConcurrencyExtras
+import CtrlxCommon
+import CtrlxEncryption
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Dependencies
 import Foundation
+import OpenCodePluginCore
 import Testing
 @testable import CtrlxServerFeature
 
@@ -670,5 +675,992 @@ struct AgentWorkflowFinishTests {
         defer { try? FileManager.default.removeItem(at: f.directory) }
         #expect(await f.service.handle(f.request(reason: reason), peer: f.peer).error?.code == "invalid_params")
         #expect(try await f.store.snapshot().runs[0].finishRequest == nil)
+    }
+
+    @Test(arguments: [
+        "workflow.completeStep",
+        "workflow.exitLoop",
+        "workflow.finish",
+        "workflow.status",
+        "workflow.attachments",
+    ])
+    func mistypedInvocationAndForeignCallerReturnUniformNonOracleDenial(method: String) async throws {
+        let f = try await fixture(
+            allowsFinish: method == "workflow.finish",
+            completion: .explicit,
+            afterLoop: method == "workflow.exitLoop"
+        )
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        if method == "workflow.exitLoop", let path = f.invocation.nativeTranscriptPath {
+            try #require(await f.store.observeSubmission(.init(
+                kind: .submitted, nativeTurnID: "turn-1", transcriptPath: path, text: f.invocation.delivery.input.text
+            ), instance: f.instance) == .ready)
+        }
+        let expectedMessage =
+            "No workflow invocation matching this ID is owned by this caller. Verify the exact --invocation UUID supplied with this step."
+        let realRaw = f.invocation.id.uuidString
+        let flippedLast = realRaw.hasSuffix("0") ? "1" : "0"
+        let typoID = try #require(UUID(uuidString: String(realRaw.dropLast()) + flippedLast))
+        #expect(typoID != f.invocation.id)
+
+        func makeRequest(invocationID: UUID) -> JSONRPCRequest {
+            if method == "workflow.finish" || method == "workflow.exitLoop" {
+                return f.request(id: invocationID, method: method)
+            }
+            return .init(id: UUID().uuidString, method: method, params: ["invocationId": .string(invocationID.uuidString)])
+        }
+
+        let stranger = try #require(PluginIngressPeer.capture(peerPID: 99, userID: 501) { pid in
+            pid == 99 ? .init(processID: 99, parentProcessID: 1, userID: 501, startSeconds: 200, startMicroseconds: 0) : nil
+        })
+        let syncCalls = LockIsolated(0)
+        let inspectCalls = LockIsolated(0)
+        let blockSync = LockIsolated(true)
+        let service = AgentWorkflowAgentService(
+            store: f.store,
+            inspect: { instance in
+                inspectCalls.withValue { $0 += 1 }
+                return instance
+            },
+            synchronizeEvents: { _ in
+                syncCalls.withValue { $0 += 1 }
+                if blockSync.value {
+                    throw AgentWorkflowError("The Agent's current turn is awaiting receipt verification.")
+                }
+            },
+            provider: { _ in CodexPluginCore() }
+        )
+
+        let before = try await f.store.snapshot()
+        let ownerTypo = await service.handle(makeRequest(invocationID: typoID), peer: f.peer)
+        let foreignReal = await service.handle(makeRequest(invocationID: f.invocation.id), peer: stranger)
+        let foreignTypo = await service.handle(makeRequest(invocationID: typoID), peer: stranger)
+
+        for response in [ownerTypo, foreignReal, foreignTypo] {
+            #expect(response.result == nil)
+            #expect(response.error?.code == "workflow_denied")
+            #expect(response.error?.message == expectedMessage)
+            #expect(response.error?.message.contains(realRaw) != true)
+        }
+        #expect(syncCalls.value == 0)
+        #expect(inspectCalls.value == 0)
+        #expect(try await f.store.snapshot() == before)
+
+        // Working path: exact invocation UUID from the owning caller succeeds.
+        blockSync.setValue(false)
+        let valid = await service.handle(makeRequest(invocationID: f.invocation.id), peer: f.peer)
+        #expect(valid.ok, "\(valid.error?.message ?? "")")
+    }
+
+    @Test
+    func unacceptedExitLoopDoesNotLeakStateToForeignCaller() async throws {
+        let f = try await fixture(allowsFinish: false, completion: .explicit, afterLoop: true)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        _ = try await f.store.update(runID: f.run.id) { $0.end() }
+        let pendingRun = try await f.store.start(
+            definitionID: f.run.definition.id,
+            expectedRevision: f.run.definition.revision,
+            requestID: UUID(),
+            now: Date(),
+            authorizationExpiresAt: Date().addingTimeInterval(3_600)
+        )
+        let unaccepted = try await f.store.update(runID: pendingRun.id) {
+            _ = try $0.prepareInvocation(nodeID: f.run.definition.entryNodeID, now: Date())
+        }
+        let unacceptedID = try #require(unaccepted.invocations.first?.id)
+        let stranger = try #require(PluginIngressPeer.capture(peerPID: 99, userID: 501) { pid in
+            pid == 99 ? .init(processID: 99, parentProcessID: 1, userID: 501, startSeconds: 200, startMicroseconds: 0) : nil
+        })
+        let response = await f.service.handle(f.request(id: unacceptedID, method: "workflow.exitLoop"), peer: stranger)
+        let unknown = await f.service.handle(f.request(id: UUID(), method: "workflow.exitLoop"), peer: stranger)
+        let expectedMessage =
+            "No workflow invocation matching this ID is owned by this caller. Verify the exact --invocation UUID supplied with this step."
+        #expect(response.error?.code == "workflow_denied")
+        #expect(response.error?.message == expectedMessage)
+        #expect(unknown.error?.code == response.error?.code)
+        #expect(unknown.error?.message == response.error?.message)
+    }
+
+    @Test(arguments: [
+        ("workflow.completeStep", AgentWorkflowNode.Completion.replyEnded),
+        ("workflow.completeStep", AgentWorkflowNode.Completion.explicit),
+        ("workflow.exitLoop", AgentWorkflowNode.Completion.explicit),
+        ("workflow.finish", AgentWorkflowNode.Completion.explicit),
+        ("workflow.status", AgentWorkflowNode.Completion.replyEnded),
+        ("workflow.attachments", AgentWorkflowNode.Completion.replyEnded),
+    ])
+    func switchedConversationOnSameProcessIsRejectedUniformlyAcrossAllCommands(
+        method: String,
+        completion: AgentWorkflowNode.Completion
+    ) async throws {
+        let f = try await fixture(
+            allowsFinish: method == "workflow.finish",
+            completion: completion,
+            afterLoop: method == "workflow.exitLoop"
+        )
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        if method == "workflow.exitLoop", let path = f.invocation.nativeTranscriptPath {
+            try #require(await f.store.observeSubmission(.init(
+                kind: .submitted, nativeTurnID: "turn-1", transcriptPath: path, text: f.invocation.delivery.input.text
+            ), instance: f.instance) == .ready)
+        }
+        // Same tab and same PID executes /new, switching from conversation A to B, and catalog refreshes.
+        var switchedObservation = AgentWorkflowObservation(f.instance)
+        switchedObservation.conversationID = "conversation-b"
+        let switchedInstance = try #require(await f.store.reconcile([switchedObservation]).first)
+        #expect(switchedInstance.processID == f.instance.processID)
+        #expect(switchedInstance.processRuntimeID == f.instance.processRuntimeID)
+        #expect(switchedInstance.conversationID == "conversation-b")
+
+        let expectedMessage =
+            "No workflow invocation matching this ID is owned by this caller. Verify the exact --invocation UUID supplied with this step."
+        let syncCalls = LockIsolated(0)
+        let inspectCalls = LockIsolated(0)
+        let service = AgentWorkflowAgentService(
+            store: f.store,
+            inspect: { _ in
+                inspectCalls.withValue { $0 += 1 }
+                return switchedInstance
+            },
+            synchronizeEvents: { _ in
+                syncCalls.withValue { $0 += 1 }
+                throw AgentWorkflowError("The Agent's current turn is awaiting receipt verification.")
+            },
+            provider: { _ in CodexPluginCore() }
+        )
+
+        func makeRequest(invocationID: UUID) -> JSONRPCRequest {
+            if method == "workflow.finish" || method == "workflow.exitLoop" {
+                return f.request(id: invocationID, method: method)
+            }
+            return .init(id: UUID().uuidString, method: method, params: ["invocationId": .string(invocationID.uuidString)])
+        }
+
+        let before = try await f.store.snapshot()
+        let oldInvocation = await service.handle(makeRequest(invocationID: f.invocation.id), peer: f.peer)
+        let unknownInvocation = await service.handle(makeRequest(invocationID: UUID()), peer: f.peer)
+
+        for response in [oldInvocation, unknownInvocation] {
+            #expect(response.result == nil)
+            #expect(response.error?.code == "workflow_denied")
+            #expect(response.error?.message == expectedMessage)
+        }
+        #expect(syncCalls.value == 0)
+        #expect(inspectCalls.value == 0)
+        #expect(try await f.store.snapshot() == before)
+    }
+
+    @Test(arguments: [false, true])
+    func pendingExplicitContinuationSynchronizesBeforeOwnershipRecheck(promotesDuringSync: Bool) async throws {
+        let f = try await fixture(allowsFinish: false, completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let stopped = try await f.store.update(runID: f.run.id) { execution in
+            try execution.observeStepTurn(
+                invocationID: f.invocation.id,
+                instance: f.instance,
+                turn: .init(id: "turn-1", transcriptPath: "/fixture/native.jsonl", prompt: f.invocation.delivery.input.text)
+            )
+            try execution.stopStepTurn(invocationID: f.invocation.id, turnID: "turn-1")
+        }
+        var continuedObs = AgentWorkflowObservation(f.instance)
+        continuedObs.processID = 20
+        continuedObs.processRuntimeID = "501:20:200:0"
+        continuedObs.conversationID = "continued-conversation"
+        let continued = try #require(await f.store.reconcile([continuedObs]).first)
+        let stoppedInvocation = try #require(stopped.invocations.first)
+        let permit = try #require(await f.store.authorizeContinuation(stoppedInvocation, instance: continued))
+        try await f.store.finishContinuation(stoppedInvocation, authorization: permit, written: true)
+
+        let peer = try #require(PluginIngressPeer.capture(peerPID: 20, userID: 501) { pid in
+            pid == 20 ? .init(processID: 20, parentProcessID: 1, userID: 501, startSeconds: 200, startMicroseconds: 0) : nil
+        })
+        let syncCalls = LockIsolated(0)
+        let service = AgentWorkflowAgentService(
+            store: f.store,
+            inspect: { $0 },
+            synchronizeEvents: { _ in
+                syncCalls.withValue { $0 += 1 }
+                if promotesDuringSync {
+                    _ = try await f.store.update(runID: f.run.id) { execution in
+                        try execution.observeStepTurn(
+                            invocationID: f.invocation.id,
+                            instance: continued,
+                            turn: .init(id: "turn-2", transcriptPath: "/fixture/continued.jsonl", prompt: "Continue")
+                        )
+                    }
+                }
+            }
+        )
+        let request = JSONRPCRequest(id: "step", method: "workflow.completeStep", params: ["invocationId": .string(f.invocation.id.uuidString)])
+        let response = await service.handle(request, peer: peer)
+        #expect(syncCalls.value >= 1)
+        if promotesDuringSync {
+            #expect(response.ok, "\(response.error?.message ?? "")")
+            let updated = try await f.store.snapshot().runs[0].invocations[0]
+            #expect(updated.stepTurn?.id == "turn-2" && updated.stepTurn?.completionRequested == true)
+        } else {
+            #expect(response.error?.code == "workflow_denied")
+        }
+    }
+
+    @Test(arguments: [
+        ("workflow.completeStep", AgentWorkflowNode.Completion.replyEnded),
+        ("workflow.completeStep", AgentWorkflowNode.Completion.explicit),
+        ("workflow.exitLoop", AgentWorkflowNode.Completion.explicit),
+        ("workflow.finish", AgentWorkflowNode.Completion.explicit),
+        ("workflow.status", AgentWorkflowNode.Completion.replyEnded),
+        ("workflow.attachments", AgentWorkflowNode.Completion.replyEnded),
+    ])
+    func staleCatalogLiveConversationSwitchMatchesUnknownDenialAcrossAllCommands(
+        method: String,
+        completion: AgentWorkflowNode.Completion
+    ) async throws {
+        let f = try await fixture(
+            allowsFinish: method == "workflow.finish",
+            completion: completion,
+            afterLoop: method == "workflow.exitLoop"
+        )
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        if method == "workflow.exitLoop", let path = f.invocation.nativeTranscriptPath {
+            try #require(await f.store.observeSubmission(.init(
+                kind: .submitted, nativeTurnID: "turn-1", transcriptPath: path, text: f.invocation.delivery.input.text
+            ), instance: f.instance) == .ready)
+        }
+        // Catalog still holds conversation A, while live inspect already sees conversation B on the same PID.
+        var switched = f.instance
+        switched.conversationID = "conversation-b"
+        let liveSwitched = switched
+        let expectedMessage =
+            "No workflow invocation matching this ID is owned by this caller. Verify the exact --invocation UUID supplied with this step."
+        let syncCalls = LockIsolated(0)
+        let service = AgentWorkflowAgentService(
+            store: f.store,
+            inspect: { _ in liveSwitched },
+            synchronizeEvents: { _ in
+                syncCalls.withValue { $0 += 1 }
+                throw AgentWorkflowError("The Agent's current turn is awaiting receipt verification.")
+            },
+            provider: { _ in CodexPluginCore() }
+        )
+
+        func makeRequest(invocationID: UUID) -> JSONRPCRequest {
+            if method == "workflow.finish" || method == "workflow.exitLoop" {
+                return f.request(id: invocationID, method: method)
+            }
+            return .init(id: UUID().uuidString, method: method, params: ["invocationId": .string(invocationID.uuidString)])
+        }
+
+        let before = try await f.store.snapshot()
+        let switchedResp = await service.handle(makeRequest(invocationID: f.invocation.id), peer: f.peer)
+        let unknownResp = await service.handle(makeRequest(invocationID: UUID()), peer: f.peer)
+
+        for response in [switchedResp, unknownResp] {
+            #expect(response.result == nil)
+            #expect(response.error?.code == "workflow_denied")
+            #expect(response.error?.message == expectedMessage)
+        }
+        #expect(syncCalls.value == 0)
+        #expect(try await f.store.snapshot() == before)
+    }
+
+    @Test(arguments: [false, true])
+    func unboundFirstDeliveryAndPendingReceiptConflictRejectCrossConversationAccess(hasPendingReceiptForA: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-workflow-unbound-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let hostID = UUID()
+        let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("ledger.json"), hostID: hostID)
+        let unboundObs = AgentWorkflowObservation(
+            pluginID: "codex", processID: 10, processRuntimeID: "501:10:100:0",
+            workspacePane: .init(serverID: "1:100", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%1", conversationID: "", displayName: "Developer", workingDirectory: directory.path,
+            capabilities: .init(maximumInputBytes: 10_000), readiness: .ready
+        )
+        let unbound = try #require(await store.reconcile([unboundObs]).first)
+        let node = AgentWorkflowNode(name: "Developer", agentInstanceID: unbound.id, allowsFinish: true, completion: .explicit)
+        let definition = try await store.saveDefinition(
+            .init(name: "Unbound", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id),
+            expectedRevision: nil
+        )
+        let run = try await store.start(
+            definitionID: definition.id,
+            expectedRevision: definition.revision,
+            requestID: UUID(),
+            now: Date(),
+            authorizationExpiresAt: Date().addingTimeInterval(3_600)
+        )
+        let awaiting = try await store.update(runID: run.id) { execution in
+            let call = try execution.prepareInvocation(nodeID: node.id, now: Date())
+            try execution.beginWriting(invocationID: call.id, instance: unbound, now: Date())
+            try execution.didWrite(invocationID: call.id)
+        }
+        let call = try #require(awaiting.invocations.first)
+        if hasPendingReceiptForA {
+            var writerA = unbound
+            writerA.conversationID = UUID().uuidString
+            let recorded = try await store.recordPendingReceipt(.init(
+                runID: run.id,
+                invocation: call,
+                instance: writerA,
+                candidate: .init(
+                    kind: .submitted,
+                    nativeTurnID: "turn-a",
+                    transcriptPath: directory.appendingPathComponent("a.jsonl").path,
+                    text: call.delivery.input.text
+                ),
+                hookStartedAt: Date()
+            ))
+            #expect(recorded)
+        }
+        var switchedObs = unboundObs
+        switchedObs.conversationID = UUID().uuidString
+        let switchedB = try #require(await store.reconcile([switchedObs]).first)
+        let peer = try #require(PluginIngressPeer.capture(peerPID: 11, userID: 501) { pid in
+            switch pid {
+            case 11: .init(processID: 11, parentProcessID: 10, userID: 501, startSeconds: 101, startMicroseconds: 0)
+            case 10: .init(processID: 10, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
+            default: nil
+            }
+        })
+        let expectedMessage =
+            "No workflow invocation matching this ID is owned by this caller. Verify the exact --invocation UUID supplied with this step."
+        let syncCalls = LockIsolated(0)
+        let inspectCalls = LockIsolated(0)
+        let service = AgentWorkflowAgentService(
+            store: store,
+            inspect: { _ in
+                inspectCalls.withValue { $0 += 1 }
+                return switchedB
+            },
+            synchronizeEvents: { _ in
+                syncCalls.withValue { $0 += 1 }
+                throw AgentWorkflowError("The Agent's current turn is awaiting receipt verification.")
+            },
+            provider: { _ in CodexPluginCore() }
+        )
+
+        let statusResp = await service.handle(.init(id: "s", method: "workflow.status", params: ["invocationId": .string(call.id.uuidString)]), peer: peer)
+        let attachResp = await service.handle(.init(id: "a", method: "workflow.attachments", params: ["invocationId": .string(call.id.uuidString)]), peer: peer)
+        let exitResp = await service.handle(.init(id: "e", method: "workflow.exitLoop", params: ["invocationId": .string(call.id.uuidString), "reason": .string("Done")]), peer: peer)
+        for response in [statusResp, attachResp, exitResp] {
+            #expect(response.result == nil)
+            #expect(response.error?.code == "workflow_denied")
+            #expect(response.error?.message == expectedMessage)
+        }
+        #expect(syncCalls.value == 0)
+        #expect(inspectCalls.value == 0)
+
+        if hasPendingReceiptForA {
+            let completeResp = await service.handle(.init(id: "c", method: "workflow.completeStep", params: ["invocationId": .string(call.id.uuidString)]), peer: peer)
+            let finishResp = await service.handle(.init(id: "f", method: "workflow.finish", params: ["invocationId": .string(call.id.uuidString), "reason": .string("Done")]), peer: peer)
+            for response in [completeResp, finishResp] {
+                #expect(response.result == nil)
+                #expect(response.error?.code == "workflow_denied")
+                #expect(response.error?.message == expectedMessage)
+            }
+            #expect(syncCalls.value == 0)
+            #expect(inspectCalls.value == 0)
+        }
+    }
+
+    @Test(arguments: [
+        ("workflow.completeStep", AgentWorkflowNode.Completion.replyEnded),
+        ("workflow.completeStep", AgentWorkflowNode.Completion.explicit),
+        ("workflow.exitLoop", AgentWorkflowNode.Completion.explicit),
+        ("workflow.finish", AgentWorkflowNode.Completion.explicit),
+        ("workflow.status", AgentWorkflowNode.Completion.replyEnded),
+        ("workflow.attachments", AgentWorkflowNode.Completion.replyEnded),
+    ], ["unavailable", "identityError"])
+    func staleCatalogInspectionErrorsMatchUnknownDenialAcrossAllCommands(
+        command: (String, AgentWorkflowNode.Completion),
+        errorKind: String
+    ) async throws {
+        let (method, completion) = command
+        let f = try await fixture(
+            allowsFinish: method == "workflow.finish",
+            completion: completion,
+            afterLoop: method == "workflow.exitLoop"
+        )
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        if method == "workflow.exitLoop", let path = f.invocation.nativeTranscriptPath {
+            try #require(await f.store.observeSubmission(.init(
+                kind: .submitted, nativeTurnID: "turn-1", transcriptPath: path, text: f.invocation.delivery.input.text
+            ), instance: f.instance) == .ready)
+        }
+        let expectedMessage =
+            "No workflow invocation matching this ID is owned by this caller. Verify the exact --invocation UUID supplied with this step."
+        let syncCalls = LockIsolated(0)
+        let service = AgentWorkflowAgentService(
+            store: f.store,
+            inspect: { _ in
+                if errorKind == "unavailable" {
+                    throw AgentWorkflowInspectionUnavailable()
+                }
+                throw AgentWorkflowError("Cannot verify the Agent's current process and conversation.")
+            },
+            synchronizeEvents: { _ in
+                syncCalls.withValue { $0 += 1 }
+                throw AgentWorkflowError("The Agent's current turn is awaiting receipt verification.")
+            },
+            provider: { _ in CodexPluginCore() }
+        )
+
+        func makeRequest(invocationID: UUID) -> JSONRPCRequest {
+            if method == "workflow.finish" || method == "workflow.exitLoop" {
+                return f.request(id: invocationID, method: method)
+            }
+            return .init(id: UUID().uuidString, method: method, params: ["invocationId": .string(invocationID.uuidString)])
+        }
+
+        let before = try await f.store.snapshot()
+        let deniedResp = await service.handle(makeRequest(invocationID: f.invocation.id), peer: f.peer)
+        let unknownResp = await service.handle(makeRequest(invocationID: UUID()), peer: f.peer)
+
+        for response in [deniedResp, unknownResp] {
+            #expect(response.result == nil)
+            #expect(response.error?.code == "workflow_denied")
+            #expect(response.error?.message == expectedMessage)
+        }
+        #expect(syncCalls.value == 0)
+        #expect(try await f.store.snapshot() == before)
+    }
+
+    @Test(arguments: ["dualWriterAmbiguous", "nativeChatSwitched", "activeSingleWriter"])
+    @MainActor
+    func realCodexActiveSessionInspectionBlocksDualWritersAndAllowsActiveSession(scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-codex-dual-writer-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let sessionID = UUID()
+        let windowID = UUID()
+        let paneUUID = UUID()
+        let workspacePane = WorkspacePaneIdentity(serverID: "1:100", sessionID: sessionID, windowID: windowID, paneID: paneUUID)
+        let conversationA = UUID().uuidString
+        let conversationB = UUID().uuidString
+        let sep = String(PaneInfo.fieldSeparator)
+        let paneMetaRow = ["%1", "100", "codex", "0", "1:100", root.path].joined(separator: sep)
+        let targetRow = [
+            "%1", "Work", "0", "0", "codex", root.path, "120", "24", "1", "Codex", "", "Codex",
+            "1", "", "", "", "@1", "1:100", sessionID.uuidString, windowID.uuidString, paneUUID.uuidString,
+            "$1", "", "",
+        ].joined(separator: sep)
+        let targetPane = PaneState(
+            paneId: "%1", sessionName: "Work", tmuxWindowId: "@1",
+            currentPath: root.path, windowName: "Codex", workspaceIdentity: workspacePane
+        )
+
+        let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
+        let instanceA = try #require(await store.reconcile([.init(
+            pluginID: "codex", processID: 10, processRuntimeID: "501:10:100:0",
+            workspacePane: workspacePane, paneID: "%1", conversationID: conversationA,
+            displayName: "Work · Codex", workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 10_000), readiness: .ready
+        )]).first)
+        let node = AgentWorkflowNode(name: "Reviewer", agentInstanceID: instanceA.id, allowsFinish: true, completion: .explicit)
+        let repairNode = AgentWorkflowNode(name: "Repair", content: .init(text: "Fix findings"))
+        let summaryNode = AgentWorkflowNode(name: "Summary", content: .init(text: "Summarize"))
+        let definition = try await store.saveDefinition(
+            .init(
+                name: "DualWriter", hostID: hostID,
+                nodes: [node, repairNode, summaryNode],
+                edges: [
+                    .init(source: node.id, target: repairNode.id),
+                    .init(source: node.id, target: summaryNode.id),
+                ],
+                entryNodeID: node.id,
+                loop: .init(finalNodeID: repairNode.id, maximumRounds: 5, entryNodeID: node.id, exitNodeID: summaryNode.id)
+            ),
+            expectedRevision: nil
+        )
+        let started = try await store.start(
+            definitionID: definition.id, expectedRevision: definition.revision,
+            requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600)
+        )
+        let transcriptURL = root.appendingPathComponent("rollout-\(conversationA).jsonl")
+        let running = try await store.update(runID: started.id) { execution in
+            let call = try execution.prepareInvocation(nodeID: node.id, now: Date())
+            try execution.beginWriting(invocationID: call.id, instance: instanceA, now: Date())
+            try execution.accept(invocationID: call.id, instance: instanceA, nativeTurnID: "turn-1", transcriptPath: transcriptURL.path)
+            try execution.observeStepTurn(
+                invocationID: call.id, instance: instanceA,
+                turn: .init(id: "turn-1", transcriptPath: transcriptURL.path, prompt: call.delivery.input.text)
+            )
+        }
+        let call = try #require(running.invocations.first)
+        let peer = try #require(PluginIngressPeer.capture(peerPID: 11, userID: 501) { pid in
+            switch pid {
+            case 11: .init(processID: 11, parentProcessID: 10, userID: 501, startSeconds: 101, startMicroseconds: 0)
+            case 10: .init(processID: 10, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
+            default: nil
+            }
+        })
+
+        let activeSessionID: String? = switch scenario {
+        case "dualWriterAmbiguous": nil
+        case "nativeChatSwitched": conversationB
+        default: conversationA
+        }
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[AgentSessionIdentityClient.self] = .previewValue
+            $0[AgentSessionIdentityClient.self].runtimeID = { pid in
+                pid == "10" ? "501:10:100:0" : nil
+            }
+            // Both A and B remain open writable rollouts on PID 10 after /new.
+            $0[AgentSessionIdentityClient.self].codexOwnsSession = { pid, runtime, id in
+                pid == "10" && runtime == "501:10:100:0" && (id == conversationA || id == conversationB)
+            }
+            $0[AgentSessionIdentityClient.self].codexSessionID = { pid, runtime in
+                guard pid == "10", runtime == "501:10:100:0" else { return nil }
+                return activeSessionID
+            }
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                .init(executable: "/opt/homebrew/bin/codex", arguments: ["-C", root.path], version: "codex-cli 0.180.1")
+            }
+            $0[ProcessRunner.self].run = { executable, arguments, _, _ in
+                if executable == "/bin/ps" {
+                    let ps = "PID PPID COMM\n100 1 zsh\n10 100 /opt/homebrew/bin/codex\n"
+                    return ProcessResult(exitCode: 0, stdout: Data(ps.utf8), stderr: Data())
+                }
+                if arguments.contains("list-panes") {
+                    let output = arguments.contains(where: { $0.contains("pane_pid") }) ? paneMetaRow : targetRow
+                    return ProcessResult(exitCode: 0, stdout: Data((output + "\n").utf8), stderr: Data())
+                }
+                if arguments.contains("display-message") {
+                    return ProcessResult(exitCode: 0, stdout: Data((targetRow + "\n").utf8), stderr: Data())
+                }
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            let registry = PluginRegistry()
+            registry.installCoreForTesting("codex", core: CodexPluginCore())
+            coordinator.pluginRegistry = registry
+            coordinator.windowManager.setPaneStatesForPreview([targetPane])
+            let catalog = AgentRuntimeCatalog(hostID: hostID) { _ in [] }
+            try await catalog.seedBridges([
+                .init(
+                    pluginID: "codex", conversationID: conversationA, paneID: "%1",
+                    processID: 10, processRuntimeID: "501:10:100:0", version: PluginWorkflowHook.bridgeVersion
+                ),
+            ])
+            coordinator.agentRuntimeCatalog = catalog
+
+            // Preserved contract: authenticated receipt verification (verifyNativeWriter: true without requireActiveSession)
+            // continues to accept codexOwnsSession(A) even when /new retains both rollout files.
+            let receiptVerified = try await coordinator.inspectWorkflowInstance(instanceA, verifyNativeWriter: true)
+            #expect(receiptVerified.conversationID == conversationA)
+
+            let syncCalls = LockIsolated(0)
+            let service = AgentWorkflowAgentService(
+                store: store,
+                inspect: { try await coordinator.inspectWorkflowInstance($0, verifyNativeWriter: true, requireActiveSession: true) },
+                synchronizeEvents: { _ in syncCalls.withValue { $0 += 1 } },
+                provider: { _ in CodexPluginCore() }
+            )
+            let expectedMessage =
+                "No workflow invocation matching this ID is owned by this caller. Verify the exact --invocation UUID supplied with this step."
+
+            if scenario == "activeSingleWriter" {
+                let statusResp = await service.handle(
+                    .init(id: "status", method: "workflow.status", params: ["invocationId": .string(call.id.uuidString)]),
+                    peer: peer
+                )
+                #expect(statusResp.ok, "\(statusResp.error?.message ?? "")")
+                #expect(statusResp.result?["runId"] == .string(started.id.uuidString))
+
+                let completeResp = await service.handle(
+                    .init(id: "complete", method: "workflow.completeStep", params: ["invocationId": .string(call.id.uuidString)]),
+                    peer: peer
+                )
+                #expect(completeResp.ok, "\(completeResp.error?.message ?? "")")
+                #expect(try await store.snapshot().runs[0].invocations[0].stepTurn?.completionRequested == true)
+            } else {
+                let before = try await store.snapshot()
+                let methods = ["workflow.status", "workflow.attachments", "workflow.completeStep", "workflow.exitLoop", "workflow.finish"]
+                for method in methods {
+                    let params: [String: JSONValue] = (method == "workflow.exitLoop" || method == "workflow.finish")
+                        ? ["invocationId": .string(call.id.uuidString), "reason": .string("Done")]
+                        : ["invocationId": .string(call.id.uuidString)]
+                    let unknownParams: [String: JSONValue] = (method == "workflow.exitLoop" || method == "workflow.finish")
+                        ? ["invocationId": .string(UUID().uuidString), "reason": .string("Done")]
+                        : ["invocationId": .string(UUID().uuidString)]
+                    let actual = await service.handle(.init(id: method, method: method, params: params), peer: peer)
+                    let unknown = await service.handle(.init(id: "u-\(method)", method: method, params: unknownParams), peer: peer)
+                    #expect(actual.result == nil)
+                    #expect(actual.error?.code == "workflow_denied")
+                    #expect(actual.error?.message == expectedMessage)
+                    #expect(actual.error?.message == unknown.error?.message)
+                }
+                #expect(syncCalls.value == 0)
+                #expect(try await store.snapshot() == before)
+            }
+        }
+    }
+
+    @Test(arguments: ["switchedToB", "unknown", "lostControlAfterVerified", "activeA", "legacyUnavailable"])
+    @MainActor
+    func realOpenCodeActiveSessionInspectionEnforcesControlChannel(scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-opencode-active-session-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let sessionID = UUID()
+        let windowID = UUID()
+        let paneUUID = UUID()
+        let workspacePane = WorkspacePaneIdentity(serverID: "1:100", sessionID: sessionID, windowID: windowID, paneID: paneUUID)
+        let conversationA = "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let conversationB = "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let sep = String(PaneInfo.fieldSeparator)
+        let paneMetaRow = ["%1", "100", "opencode", "0", "1:100", root.path].joined(separator: sep)
+        let targetRow = [
+            "%1", "Work", "0", "0", "opencode", root.path, "120", "24", "1", "OpenCode", "", "OpenCode",
+            "1", "", "", "", "@1", "1:100", sessionID.uuidString, windowID.uuidString, paneUUID.uuidString,
+            "$1", "", "",
+        ].joined(separator: sep)
+        let targetPane = PaneState(
+            paneId: "%1", sessionName: "Work", tmuxWindowId: "@1",
+            currentPath: root.path, windowName: "OpenCode",
+            agentSession: .init(paneId: "%1", pluginID: "opencode", state: .idle, processRuntimeID: "501:10:100:0"),
+            claudeSessionID: conversationA,
+            workspaceIdentity: workspacePane
+        )
+        let savedSource = try #require(AgentForkSource(pane: targetPane))
+        let savedIdentity = AgentSessionIdentity(source: savedSource, processID: "10", runtimeID: "501:10:100:0")
+
+        let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
+        let instanceA = try #require(await store.reconcile([.init(
+            pluginID: "opencode", processID: 10, processRuntimeID: "501:10:100:0",
+            workspacePane: workspacePane, paneID: "%1", conversationID: conversationA,
+            displayName: "Work · OpenCode", workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 10_000), readiness: .ready
+        )]).first)
+        let node = AgentWorkflowNode(name: "Reviewer", agentInstanceID: instanceA.id, allowsFinish: true, completion: .explicit)
+        let repairNode = AgentWorkflowNode(name: "Repair", content: .init(text: "Fix findings"))
+        let summaryNode = AgentWorkflowNode(name: "Summary", content: .init(text: "Summarize"))
+        let definition = try await store.saveDefinition(
+            .init(
+                name: "OpenCodeActive", hostID: hostID,
+                nodes: [node, repairNode, summaryNode],
+                edges: [
+                    .init(source: node.id, target: repairNode.id),
+                    .init(source: node.id, target: summaryNode.id),
+                ],
+                entryNodeID: node.id,
+                loop: .init(finalNodeID: repairNode.id, maximumRounds: 5, entryNodeID: node.id, exitNodeID: summaryNode.id)
+            ),
+            expectedRevision: nil
+        )
+        let started = try await store.start(
+            definitionID: definition.id, expectedRevision: definition.revision,
+            requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600)
+        )
+        let transcriptURL = root.appendingPathComponent("opencode-\(conversationA).jsonl")
+        let running = try await store.update(runID: started.id) { execution in
+            let call = try execution.prepareInvocation(nodeID: node.id, now: Date())
+            try execution.beginWriting(invocationID: call.id, instance: instanceA, now: Date())
+            try execution.accept(invocationID: call.id, instance: instanceA, nativeTurnID: "msg_1", transcriptPath: transcriptURL.path)
+            try execution.observeStepTurn(
+                invocationID: call.id, instance: instanceA,
+                turn: .init(id: "msg_1", transcriptPath: transcriptURL.path, prompt: call.delivery.input.text)
+            )
+        }
+        let call = try #require(running.invocations.first)
+        let peer = try #require(PluginIngressPeer.capture(peerPID: 11, userID: 501) { pid in
+            switch pid {
+            case 11: .init(processID: 11, parentProcessID: 10, userID: 501, startSeconds: 101, startMicroseconds: 0)
+            case 10: .init(processID: 10, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
+            default: nil
+            }
+        })
+
+        let initialControlState: OpenCodeActiveSessionState = switch scenario {
+        case "switchedToB": .verified(conversationB)
+        case "unknown": .unknown
+        case "legacyUnavailable": .unavailable
+        default: .verified(conversationA)
+        }
+        let controlState = LockIsolated(initialControlState)
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[AgentSessionIdentityClient.self] = .previewValue
+            $0[AgentSessionIdentityClient.self].load = { paneID in paneID == "%1" ? savedIdentity : nil }
+            $0[AgentSessionIdentityClient.self].runtimeID = { pid in pid == "10" ? "501:10:100:0" : nil }
+            $0[OpenCodeNativeControlClient.self].activeSession = { _, _, _ in controlState.value }
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                .init(executable: "/opt/homebrew/bin/opencode", arguments: [], version: "opencode 1.0.0")
+            }
+            $0[ProcessRunner.self].run = { executable, arguments, _, _ in
+                if executable == "/bin/ps" {
+                    let ps = "PID PPID COMM\n100 1 zsh\n10 100 /opt/homebrew/bin/opencode\n"
+                    return ProcessResult(exitCode: 0, stdout: Data(ps.utf8), stderr: Data())
+                }
+                if arguments.contains("list-panes") {
+                    let output = arguments.contains(where: { $0.contains("pane_pid") }) ? paneMetaRow : targetRow
+                    return ProcessResult(exitCode: 0, stdout: Data((output + "\n").utf8), stderr: Data())
+                }
+                if arguments.contains("display-message") {
+                    return ProcessResult(exitCode: 0, stdout: Data((targetRow + "\n").utf8), stderr: Data())
+                }
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            let registry = PluginRegistry()
+            let ocCore = OpenCodePluginCore(sidecar: EchoPluginCore())
+            registry.installCoreForTesting("opencode", core: ocCore)
+            coordinator.pluginRegistry = registry
+            coordinator.windowManager.setPaneStatesForPreview([targetPane])
+            let catalog = AgentRuntimeCatalog(hostID: hostID) { _ in [] }
+            try await catalog.seedBridges([
+                .init(
+                    pluginID: "opencode", conversationID: conversationA, paneID: "%1",
+                    processID: 10, processRuntimeID: "501:10:100:0", version: PluginWorkflowHook.bridgeVersion
+                ),
+            ])
+            coordinator.agentRuntimeCatalog = catalog
+
+            let syncCalls = LockIsolated(0)
+            let service = AgentWorkflowAgentService(
+                store: store,
+                inspect: { try await coordinator.inspectWorkflowInstance($0, verifyNativeWriter: true, requireActiveSession: true) },
+                synchronizeEvents: { _ in syncCalls.withValue { $0 += 1 } },
+                provider: { _ in ocCore }
+            )
+            let expectedMessage =
+                "No workflow invocation matching this ID is owned by this caller. Verify the exact --invocation UUID supplied with this step."
+
+            if scenario == "lostControlAfterVerified" {
+                let first = await service.handle(
+                    .init(id: "s0", method: "workflow.status", params: ["invocationId": .string(call.id.uuidString)]),
+                    peer: peer
+                )
+                #expect(first.ok, "\(first.error?.message ?? "")")
+                controlState.setValue(.unavailable)
+            }
+
+            if scenario == "activeA" || scenario == "legacyUnavailable" {
+                let statusResp = await service.handle(
+                    .init(id: "status", method: "workflow.status", params: ["invocationId": .string(call.id.uuidString)]),
+                    peer: peer
+                )
+                #expect(statusResp.ok, "\(statusResp.error?.message ?? "")")
+                #expect(statusResp.result?["runId"] == .string(started.id.uuidString))
+
+                let completeResp = await service.handle(
+                    .init(id: "complete", method: "workflow.completeStep", params: ["invocationId": .string(call.id.uuidString)]),
+                    peer: peer
+                )
+                #expect(completeResp.ok, "\(completeResp.error?.message ?? "")")
+                #expect(try await store.snapshot().runs[0].invocations[0].stepTurn?.completionRequested == true)
+            } else {
+                let before = try await store.snapshot()
+                for method in ["workflow.status", "workflow.attachments", "workflow.completeStep", "workflow.exitLoop", "workflow.finish"] {
+                    let params: [String: JSONValue] = (method == "workflow.exitLoop" || method == "workflow.finish")
+                        ? ["invocationId": .string(call.id.uuidString), "reason": .string("Done")]
+                        : ["invocationId": .string(call.id.uuidString)]
+                    let unknownParams: [String: JSONValue] = (method == "workflow.exitLoop" || method == "workflow.finish")
+                        ? ["invocationId": .string(UUID().uuidString), "reason": .string("Done")]
+                        : ["invocationId": .string(UUID().uuidString)]
+                    let actual = await service.handle(.init(id: method, method: method, params: params), peer: peer)
+                    let unknown = await service.handle(.init(id: "u-\(method)", method: method, params: unknownParams), peer: peer)
+                    #expect(actual.result == nil)
+                    #expect(actual.error?.code == "workflow_denied")
+                    #expect(actual.error?.message == expectedMessage)
+                    #expect(actual.error?.message == unknown.error?.message)
+                }
+                #expect(syncCalls.value == 0)
+                #expect(try await store.snapshot() == before)
+            }
+        }
+    }
+
+    @Test(arguments: ["switchedToB", "absent", "unknown", "unavailableAfterRoot", "activeA"])
+    @MainActor
+    func realAntigravityActiveSessionInspectionEnforcesLivePresence(scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-active-session-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let sessionID = UUID()
+        let windowID = UUID()
+        let paneUUID = UUID()
+        let workspacePane = WorkspacePaneIdentity(serverID: "1:100", sessionID: sessionID, windowID: windowID, paneID: paneUUID)
+        let conversationA = UUID().uuidString
+        let conversationB = UUID().uuidString
+        let sep = String(PaneInfo.fieldSeparator)
+        let paneMetaRow = ["%1", "100", "agy", "0", "1:100", root.path].joined(separator: sep)
+        let targetRow = [
+            "%1", "Work", "0", "0", "agy", root.path, "120", "24", "1", "Antigravity", "", "Antigravity",
+            "1", "", "", "", "@1", "1:100", sessionID.uuidString, windowID.uuidString, paneUUID.uuidString,
+            "$1", "", "",
+        ].joined(separator: sep)
+        let targetPane = PaneState(
+            paneId: "%1", sessionName: "Work", tmuxWindowId: "@1",
+            currentPath: root.path, windowName: "Antigravity",
+            agentSession: .init(paneId: "%1", pluginID: "antigravity", state: .idle, processRuntimeID: "501:10:100:0"),
+            claudeSessionID: conversationA,
+            workspaceIdentity: workspacePane
+        )
+        let savedSource = try #require(AgentForkSource(pane: targetPane))
+        let savedIdentity = AgentSessionIdentity(source: savedSource, processID: "10", runtimeID: "501:10:100:0")
+
+        let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
+        let instanceA = try #require(await store.reconcile([.init(
+            pluginID: "antigravity", processID: 10, processRuntimeID: "501:10:100:0",
+            workspacePane: workspacePane, paneID: "%1", conversationID: conversationA,
+            displayName: "Work · Antigravity", workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 10_000), readiness: .ready
+        )]).first)
+        let node = AgentWorkflowNode(name: "Reviewer", agentInstanceID: instanceA.id, allowsFinish: true, completion: .explicit)
+        let repairNode = AgentWorkflowNode(name: "Repair", content: .init(text: "Fix findings"))
+        let summaryNode = AgentWorkflowNode(name: "Summary", content: .init(text: "Summarize"))
+        let definition = try await store.saveDefinition(
+            .init(
+                name: "AntigravityActive", hostID: hostID,
+                nodes: [node, repairNode, summaryNode],
+                edges: [
+                    .init(source: node.id, target: repairNode.id),
+                    .init(source: node.id, target: summaryNode.id),
+                ],
+                entryNodeID: node.id,
+                loop: .init(finalNodeID: repairNode.id, maximumRounds: 5, entryNodeID: node.id, exitNodeID: summaryNode.id)
+            ),
+            expectedRevision: nil
+        )
+        let started = try await store.start(
+            definitionID: definition.id, expectedRevision: definition.revision,
+            requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600)
+        )
+        let transcriptURL = root.appendingPathComponent("agy-\(conversationA).jsonl")
+        let running = try await store.update(runID: started.id) { execution in
+            let call = try execution.prepareInvocation(nodeID: node.id, now: Date())
+            try execution.beginWriting(invocationID: call.id, instance: instanceA, now: Date())
+            try execution.accept(invocationID: call.id, instance: instanceA, nativeTurnID: "step-0", transcriptPath: transcriptURL.path)
+            try execution.observeStepTurn(
+                invocationID: call.id, instance: instanceA,
+                turn: .init(id: "step-0", transcriptPath: transcriptURL.path, prompt: call.delivery.input.text)
+            )
+        }
+        let call = try #require(running.invocations.first)
+        let peer = try #require(PluginIngressPeer.capture(peerPID: 11, userID: 501) { pid in
+            switch pid {
+            case 11: .init(processID: 11, parentProcessID: 10, userID: 501, startSeconds: 101, startMicroseconds: 0)
+            case 10: .init(processID: 10, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
+            default: nil
+            }
+        })
+
+        let initialPresenceState: AntigravityLivePresenceState = switch scenario {
+        case "switchedToB": .verified(conversationB, configurationRoot: root.path)
+        case "absent": .absent(configurationRoot: root.path)
+        case "unknown": .unknown
+        default: .verified(conversationA, configurationRoot: root.path)
+        }
+        let presenceState = LockIsolated(initialPresenceState)
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[AgentSessionIdentityClient.self] = .previewValue
+            $0[AgentSessionIdentityClient.self].load = { paneID in paneID == "%1" ? savedIdentity : nil }
+            $0[AgentSessionIdentityClient.self].runtimeID = { pid in pid == "10" ? "501:10:100:0" : nil }
+            $0[AntigravityProcessSessionClient.self].livePresence = { _, _ in presenceState.value }
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                .init(executable: "/opt/homebrew/bin/agy", arguments: [], version: "agy 1.6.0")
+            }
+            $0[ProcessRunner.self].run = { executable, arguments, _, _ in
+                if executable == "/bin/ps" {
+                    let ps = "PID PPID COMM\n100 1 zsh\n10 100 /opt/homebrew/bin/agy\n"
+                    return ProcessResult(exitCode: 0, stdout: Data(ps.utf8), stderr: Data())
+                }
+                if arguments.contains("list-panes") {
+                    let output = arguments.contains(where: { $0.contains("pane_pid") }) ? paneMetaRow : targetRow
+                    return ProcessResult(exitCode: 0, stdout: Data((output + "\n").utf8), stderr: Data())
+                }
+                if arguments.contains("display-message") {
+                    return ProcessResult(exitCode: 0, stdout: Data((targetRow + "\n").utf8), stderr: Data())
+                }
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            let registry = PluginRegistry()
+            let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+            registry.installCoreForTesting("antigravity", core: agyCore)
+            coordinator.pluginRegistry = registry
+            coordinator.windowManager.setPaneStatesForPreview([targetPane])
+            let catalog = AgentRuntimeCatalog(hostID: hostID) { _ in [] }
+            try await catalog.seedBridges([
+                .init(
+                    pluginID: "antigravity", conversationID: conversationA, paneID: "%1",
+                    processID: 10, processRuntimeID: "501:10:100:0", version: PluginWorkflowHook.bridgeVersion
+                ),
+            ])
+            coordinator.agentRuntimeCatalog = catalog
+
+            let syncCalls = LockIsolated(0)
+            let service = AgentWorkflowAgentService(
+                store: store,
+                inspect: { try await coordinator.inspectWorkflowInstance($0, verifyNativeWriter: true, requireActiveSession: true) },
+                synchronizeEvents: { _ in syncCalls.withValue { $0 += 1 } },
+                provider: { _ in agyCore }
+            )
+            let expectedMessage =
+                "No workflow invocation matching this ID is owned by this caller. Verify the exact --invocation UUID supplied with this step."
+
+            if scenario == "unavailableAfterRoot" {
+                let first = await service.handle(
+                    .init(id: "s0", method: "workflow.status", params: ["invocationId": .string(call.id.uuidString)]),
+                    peer: peer
+                )
+                #expect(first.ok, "\(first.error?.message ?? "")")
+                presenceState.setValue(.unavailable)
+            }
+
+            if scenario == "activeA" {
+                let statusResp = await service.handle(
+                    .init(id: "status", method: "workflow.status", params: ["invocationId": .string(call.id.uuidString)]),
+                    peer: peer
+                )
+                #expect(statusResp.ok, "\(statusResp.error?.message ?? "")")
+                #expect(statusResp.result?["runId"] == .string(started.id.uuidString))
+
+                let completeResp = await service.handle(
+                    .init(id: "complete", method: "workflow.completeStep", params: ["invocationId": .string(call.id.uuidString)]),
+                    peer: peer
+                )
+                #expect(completeResp.ok, "\(completeResp.error?.message ?? "")")
+                #expect(try await store.snapshot().runs[0].invocations[0].stepTurn?.completionRequested == true)
+            } else {
+                let before = try await store.snapshot()
+                for method in ["workflow.status", "workflow.attachments", "workflow.completeStep", "workflow.exitLoop", "workflow.finish"] {
+                    let params: [String: JSONValue] = (method == "workflow.exitLoop" || method == "workflow.finish")
+                        ? ["invocationId": .string(call.id.uuidString), "reason": .string("Done")]
+                        : ["invocationId": .string(call.id.uuidString)]
+                    let unknownParams: [String: JSONValue] = (method == "workflow.exitLoop" || method == "workflow.finish")
+                        ? ["invocationId": .string(UUID().uuidString), "reason": .string("Done")]
+                        : ["invocationId": .string(UUID().uuidString)]
+                    let actual = await service.handle(.init(id: method, method: method, params: params), peer: peer)
+                    let unknown = await service.handle(.init(id: "u-\(method)", method: method, params: unknownParams), peer: peer)
+                    #expect(actual.result == nil)
+                    #expect(actual.error?.code == "workflow_denied")
+                    #expect(actual.error?.message == expectedMessage)
+                    #expect(actual.error?.message == unknown.error?.message)
+                }
+                #expect(syncCalls.value == 0)
+                #expect(try await store.snapshot() == before)
+            }
+        }
     }
 }
