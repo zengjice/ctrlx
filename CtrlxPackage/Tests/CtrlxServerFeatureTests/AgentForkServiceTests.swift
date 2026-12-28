@@ -367,7 +367,7 @@ struct AgentForkServiceTests {
         } operation: {
             let paneID = try await ForkBackgroundCaller().run(service: service, source: fixture.original, usingWorktree: usingWorktree)
             #expect(paneID == "%99")
-            #expect(fixture.refreshes == 3)
+            #expect(fixture.refreshes == (usingWorktree ? 3 : 2))
             #expect(fixture.launches.count == 1)
         }
     }
@@ -1939,6 +1939,97 @@ struct AgentForkServiceTests {
         }
     }
 
+    @Test("R07: Non-paginated Codex cross-account Fork (>=512 KiB) rejects symlinked target date directory before Worktree creation")
+    func nonPaginatedTargetDateDirectoryEscapeStopsBeforeWorktree() async throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r07-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let registry = AccountRegistry(homeDirectory: root.appendingPathComponent("h", isDirectory: true))
+        let srcAccount = try registry.allocateAccount(pluginID: "codex", alias: "Src")
+        try registry.registerAccount(srcAccount)
+        let dstAccount = try registry.allocateAccount(pluginID: "codex", alias: "Dst")
+        try registry.registerAccount(dstAccount)
+
+        let sessionID = "01a29d8c-0000-70f0-a00e-777777777777"
+        let srcDayDir = URL(fileURLWithPath: srcAccount.path, isDirectory: true)
+            .appendingPathComponent("sessions/2026/12/28", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDayDir, withIntermediateDirectories: true)
+        let rolloutURL = srcDayDir.appendingPathComponent("rollout-2026-12-28T10-00-00-\(sessionID).jsonl")
+        var data = Data("""
+        {"timestamp":"2026-12-28T10:00:00.000Z","type":"session_meta","payload":{"id":"\(sessionID)","cwd":"/repo"}}
+        """.utf8)
+        data.append(0x0A)
+        let pad = String(repeating: "a", count: 8_192)
+        while data.count < 600_000 {
+            data.append(Data("{\"timestamp\":\"2026-12-28T10:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\(pad)\"}]}}\n".utf8))
+        }
+        try data.write(to: rolloutURL)
+
+        let decoyOutside = root.appendingPathComponent("decoy-outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: decoyOutside, withIntermediateDirectories: true)
+        let dstSessions = URL(fileURLWithPath: dstAccount.path, isDirectory: true)
+            .appendingPathComponent("sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: dstSessions, withIntermediateDirectories: true)
+        let currentYear = String(format: "%04d", Calendar.current.component(.year, from: Date()))
+        try FileManager.default.createSymbolicLink(
+            at: dstSessions.appendingPathComponent(currentYear),
+            withDestinationURL: decoyOutside
+        )
+
+        let worktreeCalls = LockIsolated(0)
+        let workspace = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let source = try #require(AgentForkSource(pane: PaneState(
+            paneId: "%45",
+            sessionName: "r07",
+            tmuxWindowId: "@45",
+            currentPath: "/repo",
+            agentSession: .init(paneId: "%45", pluginID: "codex"),
+            claudeSessionID: sessionID,
+            workspaceIdentity: workspace
+        )))
+        let invocation = AgentResumeInvocation(
+            executable: "/opt/homebrew/bin/codex",
+            arguments: [],
+            configurationRoots: ["CODEX_HOME": srcAccount.path],
+            providerID: "openai:\(srcAccount.id)",
+            modelSelection: .init(model: "gpt-5.4", effort: "high")
+        )
+
+        await withDependencies {
+            $0[AccountRegistryClient.self] = .backed(by: registry)
+            $0[AgentForkHistoryClient.self].root = { _, _, _ in srcAccount.path }
+            $0[AgentForkHistoryClient.self].locate = { _, _, _ in .init(root: srcAccount.path, filePath: rolloutURL.path) }
+            $0[AgentResumeExecutableClient.self].resolve = { _, fallback in fallback }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+            $0[AgentForkWorktreeClient.self].create = { _, _ in
+                worktreeCalls.withValue { $0 += 1 }
+                return "/repo/.worktrees/wt-r07"
+            }
+        } operation: {
+            let codexCore = CodexPluginCore(distribution: .codex)
+            let forkService = AgentForkService(
+                source: { _ in source },
+                core: { _ in codexCore },
+                refresh: { },
+                inherit: { _, _ in Issue.record("Unexpected inherit call"); throw AgentForkError("unexpected") },
+                sourceSettings: { _ in .init(providerID: "openai:\(srcAccount.id)", modelSelection: .init(model: "gpt-5.4", effort: "high")) },
+                sourceInvocation: { _ in invocation },
+                launch: { _, _, _, _, _, _ in "%202" }
+            )
+
+            await #expect(throws: Error.self) {
+                _ = try await forkService.fork(ForkAgentSession(
+                    source: source,
+                    worktree: .init(name: "wt-r07", expectedHead: "deadbeef"),
+                    targetProviderID: "openai:\(dstAccount.id)"
+                ))
+            }
+            #expect(worktreeCalls.value == 0)
+            #expect((try? FileManager.default.contentsOfDirectory(atPath: decoyOutside.path))?.isEmpty == true)
+        }
+    }
+
     @Test("Prepare reuses a single sourceContext across preflight, defers Handoff export when includeHandoffPreview is false, and skips live models for targetDefault/custom Fork")
     func prepareDeduplicatesSourceContextDefersHandoffAndSkipsUnneededLiveModels() async throws {
         let sessionID = UUID().uuidString
@@ -2091,6 +2182,526 @@ struct AgentForkServiceTests {
             _ = try await service.fork(ForkAgentSession(source: source, targetProviderID: "openai:c2", modelPolicy: .inheritSource))
             #expect(invocationModelFlags.map(\.includeLiveModels) == [false, false, true])
             #expect(invocationModelFlags.map(\.skipRefresh) == [true, true, true])
+        }
+    }
+
+    @Test("Targeted single-pane Fork process validation runs one display-message (zero list-panes/list-clients) and rejects switched conversation, cwd, or peer process")
+    func targetedSinglePaneForkValidationEnforcesSecurityInvariants() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-single-pane-val-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sessionID = UUID().uuidString.lowercased()
+        let identity = WorkspacePaneIdentity(serverID: "99:1700000000", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let sep = String(PaneInfo.fieldSeparator)
+        let currentCwd = LockIsolated(root.path)
+        let currentSessionName = LockIsolated("work")
+        let currentWindowID = LockIsolated("@1")
+        let currentIdentity = LockIsolated(identity)
+        let psOutput = LockIsolated("100 1 zsh\n101 100 codex\n")
+        let activeSessionID = LockIsolated<String?>(sessionID)
+        let tmuxCommands = LockIsolated<[String]>([])
+
+        let makeSinglePaneRow: @Sendable () -> String = {
+            let liveIdentity = currentIdentity.value
+            let baseFields = [
+                "%1", currentSessionName.value, "0", "0", "codex", currentCwd.value, "120", "40", "1", "Codex", "", "dev", "1",
+                "", "", "", currentWindowID.value, liveIdentity.serverID,
+                liveIdentity.sessionID.uuidString, liveIdentity.windowID.uuidString, liveIdentity.paneID.uuidString,
+                "$1", "", "0", "", "",
+            ]
+            return (baseFields + ["100", "0"]).joined(separator: sep)
+        }
+
+        let source = try #require(AgentForkSource(pane: PaneState(
+            paneId: "%1",
+            sessionName: "work",
+            tmuxWindowId: "@1",
+            currentPath: root.path,
+            agentSession: .init(paneId: "%1", pluginID: "codex", state: .idle, processRuntimeID: "rt-101"),
+            claudeSessionID: sessionID,
+            workspaceIdentity: identity
+        )))
+
+        let savedIdentity = AgentSessionIdentity(source: source, processID: "101", runtimeID: "rt-101")
+
+        let mutateDuringInvocation = LockIsolated<(@Sendable () -> Void)?>(nil)
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[LoginShellPath.self] = .testValue
+            $0[AgentSessionIdentityClient.self].load = { paneID in paneID == "%1" ? savedIdentity : nil }
+            $0[AgentSessionIdentityClient.self].runtimeID = { pid in pid == "101" ? "rt-101" : "rt-other" }
+            $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in activeSessionID.value }
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                mutateDuringInvocation.value?()
+                return AgentResumeInvocation(executable: "/usr/local/bin/codex", arguments: [], version: "codex-cli 0.180.0")
+            }
+            $0[ProcessRunner.self].run = { executable, args, _, _ in
+                if executable == "/bin/ps" {
+                    return .init(exitCode: 0, stdout: Data(psOutput.value.utf8), stderr: Data())
+                }
+                if let subcommand = args.first {
+                    tmuxCommands.withValue { $0.append(subcommand) }
+                }
+                if args.first == "display-message" {
+                    let fmt = args.last ?? ""
+                    if fmt.contains("#{pane_pid}") {
+                        return .init(exitCode: 0, stdout: Data((makeSinglePaneRow() + "\n").utf8), stderr: Data())
+                    }
+                    let base = makeSinglePaneRow()
+                        .split(separator: PaneInfo.fieldSeparator, omittingEmptySubsequences: false)
+                        .prefix(26).joined(separator: sep)
+                    return .init(exitCode: 0, stdout: Data((base + "\n").utf8), stderr: Data())
+                }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)
+            let registry = PluginRegistry()
+            let settingsData = try JSONEncoder().encode(CodexSettings(commandPath: "/usr/local/bin/codex", exportTelemetry: false))
+            await registry.enable("codex", host: MockPluginHost(), env: .init(pluginRoot: root, stateDir: root, appVersion: "test", settings: settingsData, marketplaceSource: root))
+            coordinator.pluginRegistry = registry
+            coordinator.windowManager.setPaneStatesForPreview([
+                PaneState(
+                    paneId: "%1",
+                    sessionName: "work",
+                    tmuxWindowId: "@1",
+                    currentPath: root.path,
+                    agentSession: .init(paneId: "%1", pluginID: "codex", state: .idle, processRuntimeID: "rt-101"),
+                    claudeSessionID: sessionID,
+                    workspaceIdentity: identity
+                ),
+            ])
+            let preloaded: [String: TmuxService.DetectedAgentPane] = [
+                "%1": .init(path: root.path, pluginID: "codex", processIDs: ["101"], serverID: identity.serverID, serverProcessID: 99),
+            ]
+
+            // 1. Clean single-pane validation succeeds with ZERO `list-panes` or `list-clients` calls!
+            tmuxCommands.setValue([])
+            let inv = try await coordinator.agentForkSourceInvocation(
+                source,
+                scanMode: .preloaded(preloaded),
+                includeLiveModels: false
+            )
+            #expect(inv.executable == "/usr/local/bin/codex")
+            #expect(!tmuxCommands.value.contains("list-panes"))
+            #expect(!tmuxCommands.value.contains("list-clients"))
+            #expect(tmuxCommands.value.filter { $0 == "display-message" }.count == 2) // 1 in captureAgentBinding + 1 in validateForkProcess
+
+            // 2. Rejects when source Codex process switches to a different conversation during validation.
+            let checkCount = LockIsolated(0)
+            await withDependencies {
+                $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in
+                    let n = checkCount.withValue { $0 += 1; return $0 }
+                    return n == 1 ? sessionID : UUID().uuidString.lowercased()
+                }
+            } operation: {
+                await #expect(throws: AgentRestartError.self) {
+                    _ = try await coordinator.agentForkSourceInvocation(
+                        source,
+                        scanMode: .preloaded(preloaded),
+                        includeLiveModels: false
+                    )
+                }
+            }
+
+            // 3. Rejects when a second independent Agent process appears mid-flight during invocation.
+            mutateDuringInvocation.setValue {
+                psOutput.setValue("100 1 zsh\n101 100 codex\n102 100 codex\n")
+            }
+            await #expect(throws: AgentForkError.self) {
+                _ = try await coordinator.agentForkSourceInvocation(
+                    source,
+                    scanMode: .preloaded(preloaded),
+                    includeLiveModels: false
+                )
+            }
+
+            // 4. Rejects when the pane directory changes mid-flight during invocation.
+            psOutput.setValue("100 1 zsh\n101 100 codex\n")
+            mutateDuringInvocation.setValue {
+                currentCwd.setValue("/elsewhere")
+            }
+            await #expect(throws: AgentForkError.self) {
+                _ = try await coordinator.agentForkSourceInvocation(
+                    source,
+                    scanMode: .preloaded(preloaded),
+                    includeLiveModels: false
+                )
+            }
+
+            // 5. R02: Rejects when the pane moves to another tmux session, tmux window, or workspace window/session UUID mid-flight!
+            currentCwd.setValue(root.path)
+            mutateDuringInvocation.setValue {
+                currentSessionName.setValue("moved-session")
+            }
+            await #expect(throws: AgentForkError.self) {
+                _ = try await coordinator.agentForkSourceInvocation(
+                    source,
+                    scanMode: .preloaded(preloaded),
+                    includeLiveModels: false
+                )
+            }
+
+            currentSessionName.setValue("work")
+            mutateDuringInvocation.setValue {
+                currentWindowID.setValue("@99")
+            }
+            await #expect(throws: AgentForkError.self) {
+                _ = try await coordinator.agentForkSourceInvocation(
+                    source,
+                    scanMode: .preloaded(preloaded),
+                    includeLiveModels: false
+                )
+            }
+
+            currentWindowID.setValue("@1")
+            mutateDuringInvocation.setValue {
+                currentIdentity.setValue(WorkspacePaneIdentity(
+                    serverID: identity.serverID,
+                    sessionID: identity.sessionID,
+                    windowID: UUID(),
+                    paneID: identity.paneID
+                ))
+            }
+            await #expect(throws: AgentForkError.self) {
+                _ = try await coordinator.agentForkSourceInvocation(
+                    source,
+                    scanMode: .preloaded(preloaded),
+                    includeLiveModels: false
+                )
+            }
+
+            currentIdentity.setValue(identity)
+            mutateDuringInvocation.setValue {
+                currentIdentity.setValue(WorkspacePaneIdentity(
+                    serverID: identity.serverID,
+                    sessionID: UUID(),
+                    windowID: identity.windowID,
+                    paneID: identity.paneID
+                ))
+            }
+            await #expect(throws: AgentForkError.self) {
+                _ = try await coordinator.agentForkSourceInvocation(
+                    source,
+                    scanMode: .preloaded(preloaded),
+                    includeLiveModels: false
+                )
+            }
+
+            // 6. R01/R02 (Round 2): State mutating INSIDE async `codexSessionID` (while returning
+            //    original UUID) MUST be rejected by post-await final identity check on BOTH Fork
+            //    (`validateForkProcess`) and Restart/Handoff (`captureAgentForkIdentity`).
+            currentIdentity.setValue(identity)
+            mutateDuringInvocation.setValue(nil)
+            await withDependencies {
+                $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in
+                    // Mutate Host pane state during the async probe, yet return original `sessionID`!
+                    await MainActor.run {
+                        coordinator.windowManager.setPaneStatesForPreview([
+                            PaneState(
+                                paneId: "%1",
+                                sessionName: "work",
+                                tmuxWindowId: "@1",
+                                currentPath: "/changed-during-async-probe",
+                                agentSession: .init(paneId: "%1", pluginID: "codex", state: .idle, processRuntimeID: "rt-101"),
+                                claudeSessionID: sessionID,
+                                workspaceIdentity: identity
+                            ),
+                        ])
+                    }
+                    return sessionID
+                }
+            } operation: {
+                await #expect(throws: AgentRestartError.self) {
+                    _ = try await coordinator.captureAgentForkIdentity(source, scanMode: .preloaded(preloaded))
+                }
+            }
+            // Restore pane state and verify `validateForkProcess` rejects when mutation happens on the 2nd check (inside `validateForkProcess`).
+            coordinator.windowManager.setPaneStatesForPreview([
+                PaneState(
+                    paneId: "%1",
+                    sessionName: "work",
+                    tmuxWindowId: "@1",
+                    currentPath: root.path,
+                    agentSession: .init(paneId: "%1", pluginID: "codex", state: .idle, processRuntimeID: "rt-101"),
+                    claudeSessionID: sessionID,
+                    workspaceIdentity: identity
+                ),
+            ])
+            let asyncCheckIndex = LockIsolated(0)
+            await withDependencies {
+                $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in
+                    let n = asyncCheckIndex.withValue { $0 += 1; return $0 }
+                    if n == 2 {
+                        await MainActor.run {
+                            coordinator.windowManager.setPaneStatesForPreview([
+                                PaneState(
+                                    paneId: "%1",
+                                    sessionName: "work",
+                                    tmuxWindowId: "@1",
+                                    currentPath: "/changed-during-validate-probe",
+                                    agentSession: .init(paneId: "%1", pluginID: "codex", state: .idle, processRuntimeID: "rt-101"),
+                                    claudeSessionID: sessionID,
+                                    workspaceIdentity: identity
+                                ),
+                            ])
+                        }
+                    }
+                    return sessionID
+                }
+            } operation: {
+                await #expect(throws: AgentForkError.self) {
+                    _ = try await coordinator.agentForkSourceInvocation(
+                        source,
+                        scanMode: .preloaded(preloaded),
+                        includeLiveModels: false
+                    )
+                }
+            }
+
+            await registry.disable("codex")
+        }
+    }
+
+    @Test("R01: Antigravity live conversation verification blocks same-PID conversation switches and unverified process-detected sessions before ACP copy or Worktree creation")
+    func antigravityLiveConversationVerificationBlocksSamePIDSwitchAndUnverifiedSession() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r01-agy-live-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sessionA = "11111111-1111-4111-8111-111111111111"
+        let sessionB = "22222222-2222-4222-8222-222222222222"
+        let childID = "33333333-3333-4333-8333-333333333333"
+        let identity = WorkspacePaneIdentity(serverID: "99:1700000001", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let sep = String(PaneInfo.fieldSeparator)
+        let agyBin = root.appendingPathComponent("agy")
+        try Data("#!/bin/sh\necho 1.6.4\n".utf8).write(to: agyBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: agyBin.path)
+
+        let makeSinglePaneRow: @Sendable () -> String = {
+            let baseFields = [
+                "%7", "work", "0", "0", "agy", root.path, "120", "40", "1", "Antigravity", "", "dev", "1",
+                "", "", "", "@7", identity.serverID,
+                identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
+                "$1", "", "0", "", "",
+            ]
+            return (baseFields + ["700", "0"]).joined(separator: sep)
+        }
+
+        let source = try #require(AgentForkSource(pane: PaneState(
+            paneId: "%7",
+            sessionName: "work",
+            tmuxWindowId: "@7",
+            currentPath: root.path,
+            agentSession: .init(paneId: "%7", pluginID: "antigravity", state: .idle, processRuntimeID: "rt-701"),
+            claudeSessionID: sessionA,
+            workspaceIdentity: identity
+        )))
+        let savedIdentity = AgentSessionIdentity(source: source, processID: "701", runtimeID: "rt-701")
+
+        let liveAgySession = LockIsolated<String?>(sessionA)
+        let mutateDuringInvocation = LockIsolated<(@Sendable () -> Void)?>(nil)
+        let acpForkCalls = LockIsolated(0)
+        let worktreeCalls = LockIsolated(0)
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[LoginShellPath.self] = .testValue
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+            $0[AgentSessionIdentityClient.self].load = { paneID in paneID == "%7" ? savedIdentity : nil }
+            $0[AgentSessionIdentityClient.self].runtimeID = { pid in pid == "701" ? "rt-701" : nil }
+            $0[AntigravityProcessSessionClient.self].sessionID = { _, _ in liveAgySession.value }
+            $0[AntigravitySessionClient.self].verify = { _, _ in }
+            $0[AntigravityACPClient.self].fork = { _, _, _, _ in
+                acpForkCalls.withValue { $0 += 1 }
+                return childID
+            }
+            $0[AgentForkWorktreeClient.self].create = { _, _ in
+                worktreeCalls.withValue { $0 += 1 }
+                return root.appendingPathComponent(".worktrees/wt-agy").path
+            }
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                mutateDuringInvocation.value?()
+                return AgentResumeInvocation(
+                    executable: agyBin.path,
+                    arguments: ["--no-server", "--settings", #"{"agentViewOnStart":false}"#],
+                    version: "1.6.4",
+                    processVersion: "1.6.4"
+                )
+            }
+            $0[ProcessRunner.self].run = { executable, args, _, _ in
+                if executable == "/bin/ps" {
+                    return .init(exitCode: 0, stdout: Data("700 1 zsh\n701 700 agy\n".utf8), stderr: Data())
+                }
+                if args == ["--version"] {
+                    return .init(exitCode: 0, stdout: Data("1.6.4\n".utf8), stderr: Data())
+                }
+                if args.first == "display-message" {
+                    let fmt = args.last ?? ""
+                    if fmt.contains("#{pane_pid}") {
+                        return .init(exitCode: 0, stdout: Data((makeSinglePaneRow() + "\n").utf8), stderr: Data())
+                    }
+                    let base = makeSinglePaneRow()
+                        .split(separator: PaneInfo.fieldSeparator, omittingEmptySubsequences: false)
+                        .prefix(26).joined(separator: sep)
+                    return .init(exitCode: 0, stdout: Data((base + "\n").utf8), stderr: Data())
+                }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)
+            let registry = PluginRegistry()
+            let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+            registry.installCoreForTesting("antigravity", core: agyCore)
+            coordinator.pluginRegistry = registry
+
+            let preloaded: [String: TmuxService.DetectedAgentPane] = [
+                "%7": .init(path: root.path, pluginID: "antigravity", processIDs: ["701"], serverID: identity.serverID, serverProcessID: 99),
+            ]
+            let resetProcessDetectedPane: @MainActor () -> Void = {
+                coordinator.windowManager.setPaneStatesForPreview([
+                    PaneState(
+                        paneId: "%7",
+                        sessionName: "work",
+                        tmuxWindowId: "@7",
+                        currentPath: root.path,
+                        agentSession: nil,
+                        claudeSessionID: nil,
+                        workspaceIdentity: identity
+                    ),
+                ])
+                _ = coordinator.windowManager.reconcileDetectedAgentSessions(preloaded)
+                coordinator.windowManager.setPaneStatesForPreview([
+                    PaneState(
+                        paneId: "%7",
+                        sessionName: "work",
+                        tmuxWindowId: "@7",
+                        currentPath: root.path,
+                        agentSession: .init(paneId: "%7", pluginID: "antigravity", state: .idle, processRuntimeID: "rt-701"),
+                        claudeSessionID: sessionA,
+                        workspaceIdentity: identity
+                    ),
+                ])
+            }
+            resetProcessDetectedPane()
+            #expect(coordinator.windowManager.isProcessDetectedAgentPane("%7"))
+
+            let forkService = AgentForkService(
+                source: { paneID in coordinator.windowManager.paneStates[paneID].flatMap(AgentForkSource.init(pane:)) },
+                core: { id in coordinator.pluginRegistry?.core(id) as? any AgentSessionForking },
+                refresh: { },
+                refreshScan: { preloaded },
+                inheritWithOptions: { src, projectPath, scanMode in
+                    try await coordinator.inheritedAgentForkLaunch(src, projectPath: projectPath, scanMode: scanMode)
+                },
+                sourceInvocationWithOptions: { src, scanMode, includeLiveModels in
+                    try await coordinator.agentForkSourceInvocation(src, scanMode: scanMode, includeLiveModels: includeLiveModels)
+                },
+                launch: { _, _, _, _, _, _ in "%99" }
+            )
+
+            // 1. Same-PID switch A -> B mid-flight during invocation under targetDefault, custom, and inherit (with worktree):
+            //    ALL reject before ACP copy (acpForkCalls == 0) and before Worktree creation (worktreeCalls == 0).
+            for request in [
+                ForkAgentSession(source: source, modelPolicy: .targetDefault),
+                ForkAgentSession(source: source, worktree: .init(name: "wt-r01-custom", expectedHead: "deadbeef"), modelPolicy: .custom, modelSelection: .init(model: "gemini-4-neon-low", effort: nil)),
+                ForkAgentSession(source: source, worktree: .init(name: "wt-r01-inherit", expectedHead: "deadbeef"), inheritsSourceConfiguration: true),
+            ] {
+                resetProcessDetectedPane()
+                liveAgySession.setValue(sessionA)
+                mutateDuringInvocation.setValue {
+                    liveAgySession.setValue(sessionB)
+                }
+                await #expect(throws: Error.self) {
+                    _ = try await forkService.fork(request)
+                }
+            }
+            #expect(acpForkCalls.value == 0)
+            #expect(worktreeCalls.value == 0)
+
+            // 2. Process-detected Antigravity whose live conversation becomes unverified (`nil`) mid-flight:
+            //    rejects fail-closed with ZERO ACP copy and ZERO Worktree creation.
+            resetProcessDetectedPane()
+            liveAgySession.setValue(sessionA)
+            mutateDuringInvocation.setValue {
+                liveAgySession.setValue(nil)
+            }
+            await #expect(throws: Error.self) {
+                _ = try await forkService.fork(ForkAgentSession(
+                    source: source,
+                    worktree: .init(name: "wt-r01-nil", expectedHead: "deadbeef"),
+                    modelPolicy: .targetDefault
+                ))
+            }
+            #expect(acpForkCalls.value == 0)
+            #expect(worktreeCalls.value == 0)
+
+            // 3. Sibling Restart/Handoff capture path also rejects switched Antigravity conversation.
+            resetProcessDetectedPane()
+            liveAgySession.setValue(sessionB)
+            mutateDuringInvocation.setValue(nil)
+            await #expect(throws: AgentRestartError.self) {
+                _ = try await coordinator.captureAgentForkIdentity(source, scanMode: .preloaded(preloaded))
+            }
+
+            // 3b. R01/R02 (Round 2): Pane state mutating INSIDE async Antigravity `sessionID` probe
+            //     (while still returning original `sessionA`) MUST reject with ZERO ACP copy and ZERO Worktree!
+            resetProcessDetectedPane()
+            liveAgySession.setValue(sessionA)
+            mutateDuringInvocation.setValue(nil)
+            let agyAsyncCall = LockIsolated(0)
+            await withDependencies {
+                $0[AntigravityProcessSessionClient.self].sessionID = { _, _ in
+                    let n = agyAsyncCall.withValue { $0 += 1; return $0 }
+                    if n >= 2 {
+                        await MainActor.run {
+                            coordinator.windowManager.setPaneStatesForPreview([
+                                PaneState(
+                                    paneId: "%7",
+                                    sessionName: "work",
+                                    tmuxWindowId: "@7",
+                                    currentPath: "/moved-during-agy-probe",
+                                    agentSession: .init(paneId: "%7", pluginID: "antigravity", state: .idle, processRuntimeID: "rt-701"),
+                                    claudeSessionID: sessionA,
+                                    workspaceIdentity: identity
+                                ),
+                            ])
+                        }
+                    }
+                    return sessionA
+                }
+            } operation: {
+                await #expect(throws: Error.self) {
+                    _ = try await forkService.fork(ForkAgentSession(
+                        source: source,
+                        worktree: .init(name: "wt-r01-postawait", expectedHead: "deadbeef"),
+                        modelPolicy: .targetDefault
+                    ))
+                }
+            }
+            #expect(acpForkCalls.value == 0)
+            #expect(worktreeCalls.value == 0)
+
+            // 4. Preserved path: unchanged live conversation A succeeds with 1 ACP fork + 1 worktree create.
+            resetProcessDetectedPane()
+            liveAgySession.setValue(sessionA)
+            mutateDuringInvocation.setValue(nil)
+            let launchedPane = try await forkService.fork(ForkAgentSession(
+                source: source,
+                worktree: .init(name: "wt-r01-ok", expectedHead: "deadbeef"),
+                modelPolicy: .targetDefault
+            ))
+            #expect(launchedPane == "%99")
+            #expect(acpForkCalls.value == 1)
+            #expect(worktreeCalls.value == 1)
         }
     }
 }

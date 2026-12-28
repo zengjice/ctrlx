@@ -101,6 +101,54 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     var pendingStops: [String: PendingStop] = [:]
     var supersededStops: [String: [PendingStop]] = [:]
 
+    private struct VerifiedCLIVersionStamp: Hashable {
+        let resolvedPath: String
+        let device: UInt64
+        let inode: UInt64
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+
+        static func read(_ executable: String, pathEnv: String?) -> Self? {
+            guard let resolved = Self.resolvePath(executable, pathEnv: pathEnv) else { return nil }
+            var info = stat()
+            guard stat(resolved, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+            return Self(
+                resolvedPath: resolved,
+                device: UInt64(info.st_dev),
+                inode: UInt64(info.st_ino),
+                size: Int64(info.st_size),
+                modifiedSeconds: info.st_mtimespec.tv_sec,
+                modifiedNanoseconds: info.st_mtimespec.tv_nsec,
+                changedSeconds: info.st_ctimespec.tv_sec,
+                changedNanoseconds: info.st_ctimespec.tv_nsec
+            )
+        }
+
+        private static func resolvePath(_ executable: String, pathEnv: String?) -> String? {
+            guard !executable.isEmpty else { return nil }
+            let fm = FileManager.default
+            if executable.contains("/") {
+                guard executable.hasPrefix("/"), fm.isExecutableFile(atPath: executable) else { return nil }
+                return URL(fileURLWithPath: executable).resolvingSymlinksInPath().path
+            }
+            let searchPath = pathEnv ?? ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+            for entry in searchPath.split(separator: ":", omittingEmptySubsequences: false) {
+                guard entry.hasPrefix("/") else { return nil }
+                let candidate = URL(fileURLWithPath: String(entry), isDirectory: true)
+                    .appendingPathComponent(executable).path
+                if fm.isExecutableFile(atPath: candidate) {
+                    return URL(fileURLWithPath: candidate).resolvingSymlinksInPath().path
+                }
+            }
+            return nil
+        }
+    }
+
+    private var verifiedCLIVersionCache: [VerifiedCLIVersionStamp: String] = [:]
+
     /// Always strips loopback LS credentials and internal core-only flags before
     /// any frame reaches the sidecar.
     private func stripLSEndpointCredentials(from frame: IngressFrame) -> (stripped: IngressFrame, address: String?, csrf: String?) {
@@ -1394,11 +1442,51 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         requireIsolationOn16: Bool = false
     ) async throws -> String {
         @Dependency(ProcessRunner.self) var process
+        @Dependency(LoginShellPath.self) var loginShellPath
         var environment = environment
         environment["TMUX_PANE"] = ""
+        // R09 sibling: Match `ProcessRunner.run`'s effective PATH (`LoginShellPath`
+        // when `environment["PATH"]` is not explicitly overridden).
+        let pathEnv = environment["PATH"]
+            ?? ProcessRunner.effectivePath(
+                resolved: loginShellPath.resolve(),
+                inherited: ProcessInfo.processInfo.environment["PATH"]
+            )
+        let beforeStamp = VerifiedCLIVersionStamp.read(executable, pathEnv: pathEnv)
+
+        if let beforeStamp, let cached = verifiedCLIVersionCache[beforeStamp] {
+            if Self.supportedVersion(cached) != nil {
+                if requireManagedIsolation || (requireIsolationOn16 && Self.usesStandalone16Mode(cached)) {
+                    #if os(macOS)
+                        try accountProbe.verifyManagedIsolation(executable, environment)
+                    #endif
+                }
+                return cached
+            }
+            #if os(macOS)
+                if accountProbe.supportsIsolatedNewerVersion(executable, environment) {
+                    if requireManagedIsolation || requireIsolationOn16 {
+                        try accountProbe.verifyManagedIsolation(executable, environment)
+                    }
+                    return cached
+                }
+            #endif
+            verifiedCLIVersionCache.removeValue(forKey: beforeStamp)
+        }
+
         let check = try await process.run(executable, ["--version"], environment, 10)
         guard check.isSuccess else {
             throw AgentResumeConfigurationError("Could not verify the Antigravity CLI executable (exit status \(check.exitCode)).")
+        }
+        func cacheVerified(_ version: String) {
+            guard let beforeStamp,
+                  VerifiedCLIVersionStamp.read(executable, pathEnv: pathEnv) == beforeStamp else {
+                return
+            }
+            if verifiedCLIVersionCache.count >= 16 {
+                verifiedCLIVersionCache.removeAll(keepingCapacity: true)
+            }
+            verifiedCLIVersionCache[beforeStamp] = version
         }
         if let version = Self.supportedVersion(check.stdoutString) {
             if requireManagedIsolation || (requireIsolationOn16 && Self.usesStandalone16Mode(version)) {
@@ -1406,6 +1494,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
                     try accountProbe.verifyManagedIsolation(executable, environment)
                 #endif
             }
+            cacheVerified(version)
             return version
         }
         // Supplementary decision #2: allow newer agy releases (>= 1.6.0) ONLY
@@ -1417,6 +1506,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
                     if requireManagedIsolation || requireIsolationOn16 {
                         try accountProbe.verifyManagedIsolation(executable, environment)
                     }
+                    cacheVerified(newer)
                     return newer
                 }
             #endif

@@ -753,6 +753,1179 @@
             #expect(submitted?.windowName == "recovered-fork")
         }
 
+        @Test("R04: Deferred cold model catalog populates open Fork panel Custom picker without overwriting confirmed Worktree HEAD or user drafts")
+        func deferredModelCatalogPopulatesOpenPanelPreservingWorktreeBaseline() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let source = try #require(AgentForkSource(pane: .init(
+                paneId: "%12", sessionName: "fixture", currentPath: "/repo",
+                agentSession: .init(paneId: "%12", pluginID: "codex"), claudeSessionID: UUID().uuidString
+            )))
+            let catalogModels: [AgentModelOption] = [
+                .init(id: "gpt-5.4", name: "GPT-5.4", efforts: ["low", "high"], defaultEffort: "high"),
+                .init(id: "o3", name: "o3", efforts: ["medium"], defaultEffort: "medium"),
+            ]
+            let coldPrep = AgentForkPreparation(
+                source: source,
+                worktree: .init(repositoryRoot: "/repo", primaryRoot: "/repo", head: "head-A", relativeDirectory: "", hasUncommittedChanges: true),
+                providers: [.init(id: "openai:a", name: "Account A", kind: .officialSubscription)],
+                sourceSettings: .init(
+                    providerID: "openai:a",
+                    modelSelection: .init(model: "gpt-5.3", effort: "low"),
+                    modelName: nil,
+                    modelSource: .startup,
+                    modelOptions: nil
+                )
+            )
+            let deferredCatalogPrep = AgentForkPreparation(
+                source: source,
+                worktree: .init(repositoryRoot: "/repo", primaryRoot: "/repo", head: "head-B", relativeDirectory: "", hasUncommittedChanges: false),
+                providers: [.init(id: "openai:b", name: "Account B", kind: .officialSubscription)],
+                sourceSettings: .init(
+                    providerID: "openai:a",
+                    modelSelection: .init(model: "gpt-5.4", effort: "high"),
+                    modelName: "GPT-5.4",
+                    modelSource: .live,
+                    modelOptions: catalogModels
+                )
+            )
+
+            // 1. Pure helper preserves Worktree HEAD A and providers while filling modelOptions and upgrading `.startup` -> `.live`.
+            let merged = AgentForkPanel.mergingDeferredSourceModelCatalog(deferredCatalogPrep, into: coldPrep)
+            #expect(merged.worktree?.head == "head-A")
+            #expect(merged.worktree?.hasUncommittedChanges == true)
+            #expect(merged.providers?.map(\.id) == ["openai:a"])
+            #expect(merged.sourceSettings?.modelOptions?.map(\.id) == ["gpt-5.4", "o3"])
+            #expect(merged.sourceSettings?.modelSelection == .init(model: "gpt-5.4", effort: "high"))
+            #expect(merged.sourceSettings?.modelSource == .live)
+            #expect(merged.sourceSettings?.modelName == "GPT-5.4")
+
+            // 2. End-to-end panel: panel opens immediately on coldPrep; deferred catalog loads once in background
+            //    and updates Custom picker without overwriting confirmed Worktree HEAD A.
+            let catalogRelease = AsyncStream<Void>.makeStream()
+            var prepareCalls = 0
+            var catalogCalls = 0
+            var submitted: ForkAgentSession?
+            let configuration = AgentForkConfiguration(
+                sources: [source],
+                hostSupportsForkModelCustomization: true,
+                hostForkModelCustomizationPluginIDs: ["codex"],
+                prepare: { _ in
+                    prepareCalls += 1
+                    return coldPrep
+                },
+                prepareSourceModelCatalog: { _ in
+                    catalogCalls += 1
+                    for await _ in catalogRelease.stream { break }
+                    return deferredCatalogPrep
+                },
+                fork: { submitted = $0 }
+            )
+            let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+            host.sizingOptions = []
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer {
+                catalogRelease.continuation.finish()
+                window.close()
+            }
+
+            // Panel becomes interactive before deferred catalog returns, and starts deferred catalog once.
+            try await wait("panel ready while catalog pending") {
+                prepareCalls == 1 && catalogCalls == 1 && nodes(host).contains {
+                    attribute("accessibilityLabel", $0) as? String == "In New Worktree"
+                        || attribute("accessibilityIdentifier", $0) as? String == "agentFork.worktree"
+                }
+            }
+            let wtToggle = try #require(nodes(host).first {
+                attribute("accessibilityLabel", $0) as? String == "In New Worktree"
+                    || attribute("accessibilityIdentifier", $0) as? String == "agentFork.worktree"
+            })
+            #expect(action("accessibilityPerformPress", on: wtToggle))
+            try await wait("dirty ack shown") {
+                nodes(host).contains {
+                    attribute("accessibilityLabel", $0) as? String == "I understand the source has changes that will not be copied"
+                        || attribute("accessibilityIdentifier", $0) as? String == "agentFork.allowUncommittedChanges"
+                }
+            }
+            let ack = try #require(nodes(host).first {
+                attribute("accessibilityLabel", $0) as? String == "I understand the source has changes that will not be copied"
+                    || attribute("accessibilityIdentifier", $0) as? String == "agentFork.allowUncommittedChanges"
+            })
+            #expect(action("accessibilityPerformPress", on: ack))
+
+            // Release deferred catalog -> panel updates live model label to GPT-5.4 (Live) and preserves HEAD A on submit.
+            catalogRelease.continuation.yield(())
+            catalogRelease.continuation.finish()
+            try await wait("deferred live model shown") {
+                values(host).contains { $0.contains("GPT-5.4 (Live)") }
+            }
+            #expect(catalogCalls == 1)
+
+            let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+            name.stringValue = "wt-r04"
+            name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+            try await wait("submit enabled") {
+                nodes(host).contains {
+                    (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork")
+                        && action("isAccessibilityEnabled", on: $0)
+                }
+            }
+            let create = try #require(nodes(host).first {
+                attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                    || attribute("accessibilityLabel", $0) as? String == "Fork"
+            })
+            #expect(action("accessibilityPerformPress", on: create))
+            try await wait("submitted") { submitted != nil }
+            #expect(submitted?.worktree?.expectedHead == "head-A")
+            #expect(submitted?.worktree?.allowUncommittedChanges == true)
+        }
+
+        @Test("R04 (Round 2): Deferred model catalog preserves submitted retry requestID and manual Custom model edits/clears")
+        func deferredModelCatalogPreservesRetryRequestIDAndManualEdits() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+
+            @MainActor
+            final class MenuItemSelector: NSObject {
+                let targetTitle: String
+                var selected = false
+                init(_ targetTitle: String) { self.targetTitle = targetTitle }
+                @objc func opened(_ notification: Notification) {
+                    guard let menu = notification.object as? NSMenu else { return }
+                    if let index = menu.items.firstIndex(where: { $0.title == targetTitle }) {
+                        selected = true
+                        menu.performActionForItem(at: index)
+                    }
+                    menu.cancelTrackingWithoutAnimation()
+                }
+            }
+
+            @MainActor
+            func selectPolicyCustom(in host: NSView) async throws {
+                let selector = MenuItemSelector("Custom")
+                NotificationCenter.default.addObserver(
+                    selector,
+                    selector: #selector(MenuItemSelector.opened(_:)),
+                    name: NSMenu.didBeginTrackingNotification,
+                    object: nil
+                )
+                defer { NotificationCenter.default.removeObserver(selector) }
+                let control = try #require(nodes(host).first {
+                    attribute("accessibilityValue", $0) as? String == "Inherit Source"
+                        && ($0.responds(to: NSSelectorFromString("accessibilityPerformPress"))
+                            || $0.responds(to: NSSelectorFromString("accessibilityPerformShowMenu")))
+                })
+                _ = action("accessibilityPerformPress", on: control)
+                if !selector.selected {
+                    _ = action("accessibilityPerformShowMenu", on: control)
+                }
+                try await Task.sleep(for: .milliseconds(50))
+                #expect(selector.selected)
+            }
+
+            let catalogModels: [AgentModelOption] = [
+                .init(id: "gpt-5.4", name: "GPT-5.4", efforts: ["low", "high"], defaultEffort: "high"),
+                .init(id: "o3", name: "o3", efforts: ["medium"], defaultEffort: "medium"),
+            ]
+
+            // Case 1 (#1 R04 P1): Submit with pre-seeded cold startup model -> first reply times out/fails ->
+            // deferred catalog arrives while `request != nil` -> Retry MUST send the exact same `requestID`.
+            do {
+                let source = try #require(AgentForkSource(pane: .init(
+                    paneId: "%13", sessionName: "fixture", currentPath: "/repo",
+                    agentSession: .init(paneId: "%13", pluginID: "codex"), claudeSessionID: UUID().uuidString
+                )))
+                let coldPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: [.init(id: "openai:a", name: "Account A", kind: .officialSubscription)],
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.4", effort: nil),
+                        modelName: nil,
+                        modelSource: .startup,
+                        modelOptions: nil
+                    )
+                )
+                let deferredPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: [.init(id: "openai:a", name: "Account A", kind: .officialSubscription)],
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.4", effort: "high"),
+                        modelName: "GPT-5.4",
+                        modelSource: .live,
+                        modelOptions: catalogModels
+                    )
+                )
+                let catalogRelease = AsyncStream<Void>.makeStream()
+                var catalogCalls = 0
+                var submittedRequests: [ForkAgentSession] = []
+                let configuration = AgentForkConfiguration(
+                    sources: [source],
+                    hostSupportsForkModelCustomization: true,
+                    hostForkModelCustomizationPluginIDs: ["codex"],
+                    prepare: { _ in coldPrep },
+                    prepareSourceModelCatalog: { _ in
+                        catalogCalls += 1
+                        for await _ in catalogRelease.stream { break }
+                        return deferredPrep
+                    },
+                    fork: { req in
+                        submittedRequests.append(req)
+                        if submittedRequests.count == 1 {
+                            throw AgentForkError("Connection timed out before reply.")
+                        }
+                    }
+                )
+                let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer {
+                    catalogRelease.continuation.finish()
+                    window.close()
+                }
+
+                try await wait("loaded") { catalogCalls == 1 && values(host).contains("Inherit Source") }
+                try await selectPolicyCustom(in: host)
+                try await wait("manual seeded") {
+                    nodes(host).contains { ($0 as? NSTextField)?.stringValue == "gpt-5.4" }
+                }
+
+                let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+                name.stringValue = "retry-r04"
+                name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+                try await wait("submit enabled") {
+                    nodes(host).contains {
+                        (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                            || attribute("accessibilityLabel", $0) as? String == "Fork")
+                            && action("isAccessibilityEnabled", on: $0)
+                    }
+                }
+                let create = try #require(nodes(host).first {
+                    attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork"
+                })
+                #expect(action("accessibilityPerformPress", on: create))
+                try await wait("first attempt failed with retry button") {
+                    submittedRequests.count == 1 && values(host).contains("Retry Same Request")
+                }
+
+                // Release deferred catalog AFTER first submission failed (while `request != nil`).
+                catalogRelease.continuation.yield(())
+                catalogRelease.continuation.finish()
+                try await Task.sleep(for: .milliseconds(120))
+                // Button must STILL say "Retry Same Request" (not cleared back to "Fork")!
+                #expect(values(host).contains("Retry Same Request"))
+
+                let retry = try #require(nodes(host).first {
+                    attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Retry Same Request"
+                })
+                #expect(action("accessibilityPerformPress", on: retry))
+                try await wait("second attempt submitted") { submittedRequests.count == 2 }
+                #expect(submittedRequests[0].requestID == submittedRequests[1].requestID)
+                #expect(submittedRequests[1].modelSelection?.model == "gpt-5.4")
+            }
+
+            // Case 2 (#3 R04 P2): User edits pre-seeded cold model A -> B before deferred catalog arrives ->
+            // manual TextField stays visible and submission uses B; AND explicit clear stays empty (not refilled).
+            do {
+                let source = try #require(AgentForkSource(pane: .init(
+                    paneId: "%14", sessionName: "fixture", currentPath: "/repo",
+                    agentSession: .init(paneId: "%14", pluginID: "codex"), claudeSessionID: UUID().uuidString
+                )))
+                let coldPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: [.init(id: "openai:a", name: "Account A", kind: .officialSubscription)],
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "model-A", effort: nil),
+                        modelName: nil,
+                        modelSource: .startup,
+                        modelOptions: nil
+                    )
+                )
+                let deferredPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: [.init(id: "openai:a", name: "Account A", kind: .officialSubscription)],
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.4", effort: "high"),
+                        modelName: "GPT-5.4",
+                        modelSource: .live,
+                        modelOptions: catalogModels
+                    )
+                )
+                let catalogRelease = AsyncStream<Void>.makeStream()
+                var catalogCalls = 0
+                var submitted: ForkAgentSession?
+                let configuration = AgentForkConfiguration(
+                    sources: [source],
+                    hostSupportsForkModelCustomization: true,
+                    hostForkModelCustomizationPluginIDs: ["codex"],
+                    prepare: { _ in coldPrep },
+                    prepareSourceModelCatalog: { _ in
+                        catalogCalls += 1
+                        for await _ in catalogRelease.stream { break }
+                        return deferredPrep
+                    },
+                    fork: { submitted = $0 }
+                )
+                let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer {
+                    catalogRelease.continuation.finish()
+                    window.close()
+                }
+
+                try await wait("loaded") { catalogCalls == 1 && values(host).contains("Inherit Source") }
+                try await selectPolicyCustom(in: host)
+                try await wait("manual field seeded with model-A") {
+                    nodes(host).contains { ($0 as? NSTextField)?.stringValue == "model-A" }
+                }
+                let manualField = try #require(nodes(host).first { ($0 as? NSTextField)?.stringValue == "model-A" } as? NSTextField)
+                manualField.stringValue = "model-B"
+                manualField.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: manualField))
+                try await Task.sleep(for: .milliseconds(50))
+
+                // Release deferred catalog -> manual TextField MUST remain visible with "model-B" and submit "model-B"!
+                catalogRelease.continuation.yield(())
+                catalogRelease.continuation.finish()
+                try await wait("custom picker populated alongside manual field") {
+                    values(host).contains("Custom model ID…")
+                }
+                #expect(nodes(host).contains { ($0 as? NSTextField)?.stringValue == "model-B" })
+
+                let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+                name.stringValue = "manual-b-fork"
+                name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+                try await wait("submit enabled") {
+                    nodes(host).contains {
+                        (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                            || attribute("accessibilityLabel", $0) as? String == "Fork")
+                            && action("isAccessibilityEnabled", on: $0)
+                    }
+                }
+                let create = try #require(nodes(host).first {
+                    attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork"
+                })
+                #expect(action("accessibilityPerformPress", on: create))
+                try await wait("submitted") { submitted != nil }
+                #expect(submitted?.modelSelection?.model == "model-B")
+            }
+
+            // Case 3 (#3 R04 P2): Explicit user clear of manual model field MUST NOT be refilled when deferred catalog arrives.
+            do {
+                let source = try #require(AgentForkSource(pane: .init(
+                    paneId: "%15", sessionName: "fixture", currentPath: "/repo",
+                    agentSession: .init(paneId: "%15", pluginID: "codex"), claudeSessionID: UUID().uuidString
+                )))
+                let coldPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: [.init(id: "openai:a", name: "Account A", kind: .officialSubscription)],
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "model-A", effort: nil),
+                        modelName: nil,
+                        modelSource: .startup,
+                        modelOptions: nil
+                    )
+                )
+                let deferredPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: [.init(id: "openai:a", name: "Account A", kind: .officialSubscription)],
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.4", effort: "high"),
+                        modelName: "GPT-5.4",
+                        modelSource: .live,
+                        modelOptions: catalogModels
+                    )
+                )
+                let catalogRelease = AsyncStream<Void>.makeStream()
+                var catalogCalls = 0
+                let configuration = AgentForkConfiguration(
+                    sources: [source],
+                    hostSupportsForkModelCustomization: true,
+                    hostForkModelCustomizationPluginIDs: ["codex"],
+                    prepare: { _ in coldPrep },
+                    prepareSourceModelCatalog: { _ in
+                        catalogCalls += 1
+                        for await _ in catalogRelease.stream { break }
+                        return deferredPrep
+                    },
+                    fork: { _ in }
+                )
+                let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer {
+                    catalogRelease.continuation.finish()
+                    window.close()
+                }
+
+                try await wait("loaded") { catalogCalls == 1 && values(host).contains("Inherit Source") }
+                try await selectPolicyCustom(in: host)
+                try await wait("manual field seeded with model-A") {
+                    nodes(host).contains { ($0 as? NSTextField)?.stringValue == "model-A" }
+                }
+                let manualField = try #require(nodes(host).first { ($0 as? NSTextField)?.stringValue == "model-A" } as? NSTextField)
+                manualField.stringValue = ""
+                manualField.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: manualField))
+                let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+                name.stringValue = "cleared-fork"
+                name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+                try await Task.sleep(for: .milliseconds(50))
+
+                catalogRelease.continuation.yield(())
+                catalogRelease.continuation.finish()
+                try await wait("custom picker populated") {
+                    values(host).contains("Custom model ID…")
+                }
+                // Cleared manual model must NOT be refilled with gpt-5.4; submit remains disabled.
+                #expect(!nodes(host).contains { ($0 as? NSTextField)?.stringValue == "gpt-5.4" })
+                let create = try #require(nodes(host).first {
+                    attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork"
+                })
+                #expect(!action("isAccessibilityEnabled", on: create))
+            }
+        }
+
+        @Test("R04 (Round 3): Deferred model catalog preserves explicit Model default effort while still seeding unedited effort and surviving provider resets")
+        func deferredModelCatalogPreservesExplicitModelDefaultEffort() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+
+            @MainActor
+            final class MenuItemSelector: NSObject {
+                let targetTitle: String
+                var selected = false
+                var ended = false
+                init(_ targetTitle: String) { self.targetTitle = targetTitle }
+                @objc func opened(_ notification: Notification) {
+                    guard let menu = notification.object as? NSMenu else { return }
+                    let matchIndex = menu.items.firstIndex(where: { $0.title == targetTitle })
+                    if matchIndex != nil {
+                        selected = true
+                    }
+                    // Defer action + dismissal to the next MainActor turn so AppKit
+                    // finishes entering menu tracking and cleanly posts didEndTracking
+                    // before subsequent Pickers open in the same window.
+                    Task { @MainActor in
+                        if let matchIndex {
+                            menu.performActionForItem(at: matchIndex)
+                        }
+                        menu.cancelTrackingWithoutAnimation()
+                    }
+                }
+                @objc func closed(_ notification: Notification) {
+                    ended = true
+                }
+            }
+
+            @MainActor
+            func selectMenuItem(identifier: String, matching currentValue: String, targetTitle: String, in host: NSView) async throws {
+                host.layoutSubtreeIfNeeded()
+                host.window?.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(50))
+                let selector = MenuItemSelector(targetTitle)
+                NotificationCenter.default.addObserver(
+                    selector,
+                    selector: #selector(MenuItemSelector.opened(_:)),
+                    name: NSMenu.didBeginTrackingNotification,
+                    object: nil
+                )
+                NotificationCenter.default.addObserver(
+                    selector,
+                    selector: #selector(MenuItemSelector.closed(_:)),
+                    name: NSMenu.didEndTrackingNotification,
+                    object: nil
+                )
+                defer { NotificationCenter.default.removeObserver(selector) }
+                let allNodes = nodes(host)
+                var candidates: [NSObject] = []
+                var seenIDs = Set<ObjectIdentifier>()
+                for node in allNodes where attribute("accessibilityIdentifier", node) as? String == identifier {
+                    if seenIDs.insert(ObjectIdentifier(node)).inserted { candidates.append(node) }
+                }
+                for node in allNodes where attribute("accessibilityValue", node) as? String == currentValue {
+                    if seenIDs.insert(ObjectIdentifier(node)).inserted { candidates.append(node) }
+                }
+                #expect(!candidates.isEmpty)
+                for control in candidates {
+                    _ = action("accessibilityPerformPress", on: control)
+                    for _ in 0..<20 where !selector.selected {
+                        try await Task.sleep(for: .milliseconds(15))
+                    }
+                    if selector.selected { break }
+                    _ = action("accessibilityPerformShowMenu", on: control)
+                    for _ in 0..<10 where !selector.selected {
+                        try await Task.sleep(for: .milliseconds(15))
+                    }
+                    if selector.selected { break }
+                }
+                if selector.selected {
+                    for _ in 0..<20 where !selector.ended {
+                        try await Task.sleep(for: .milliseconds(15))
+                    }
+                }
+                #expect(selector.selected)
+            }
+
+            let catalogModels: [AgentModelOption] = [
+                .init(id: "gpt-5.4", name: "GPT-5.4", efforts: ["low", "high"], defaultEffort: "high"),
+                .init(id: "o3", name: "o3", efforts: ["medium"], defaultEffort: "medium"),
+            ]
+
+            // Case 1 (#1 R04 P2): Cold catalog seeds Custom effort = "high", user explicitly switches
+            // Reasoning Effort to "Model default" (""), then deferred catalog arrives -> model updates
+            // to "gpt-5.4" while submitted `modelSelection.effort` MUST remain `nil`.
+            do {
+                let source = try #require(AgentForkSource(pane: .init(
+                    paneId: "%16", sessionName: "fixture", currentPath: "/repo",
+                    agentSession: .init(paneId: "%16", pluginID: "codex"), claudeSessionID: UUID().uuidString
+                )))
+                let coldPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: [.init(id: "openai:a", name: "Account A", kind: .officialSubscription)],
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.3", effort: "high"),
+                        modelName: nil,
+                        modelSource: .startup,
+                        modelOptions: nil
+                    )
+                )
+                let deferredPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: [.init(id: "openai:a", name: "Account A", kind: .officialSubscription)],
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.4", effort: "high"),
+                        modelName: "GPT-5.4",
+                        modelSource: .live,
+                        modelOptions: catalogModels
+                    )
+                )
+                let catalogRelease = AsyncStream<Void>.makeStream()
+                var catalogCalls = 0
+                var submitted: ForkAgentSession?
+                let configuration = AgentForkConfiguration(
+                    sources: [source],
+                    hostSupportsForkModelCustomization: true,
+                    hostForkModelCustomizationPluginIDs: ["codex"],
+                    prepare: { _ in coldPrep },
+                    prepareSourceModelCatalog: { _ in
+                        catalogCalls += 1
+                        for await _ in catalogRelease.stream { break }
+                        return deferredPrep
+                    },
+                    fork: { submitted = $0 }
+                )
+                let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer {
+                    catalogRelease.continuation.finish()
+                    window.close()
+                }
+
+                try await wait("loaded") { catalogCalls == 1 && values(host).contains("Inherit Source") }
+                try await selectMenuItem(identifier: "agentFork.modelPolicy", matching: "Inherit Source", targetTitle: "Custom", in: host)
+                try await wait("effort picker seeded to high") {
+                    nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.customEffortPicker"
+                            && attribute("accessibilityValue", $0) as? String == "high"
+                    }
+                }
+
+                // User explicitly changes Reasoning Effort from "high" to "Model default".
+                try await selectMenuItem(identifier: "agentFork.customEffortPicker", matching: "high", targetTitle: "Model default", in: host)
+                try await wait("effort changed to Model default") {
+                    nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.customEffortPicker"
+                            && attribute("accessibilityValue", $0) as? String == "Model default"
+                    }
+                }
+
+                // Deferred catalog arrives -> model upgrades to GPT-5.4, effort stays Model default.
+                catalogRelease.continuation.yield(())
+                catalogRelease.continuation.finish()
+                try await wait("catalog loaded with GPT-5.4") { values(host).contains("GPT-5.4") }
+
+                let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+                name.stringValue = "explicit-default-effort"
+                name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+                try await wait("submit enabled") {
+                    nodes(host).contains {
+                        (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                            || attribute("accessibilityLabel", $0) as? String == "Fork")
+                            && action("isAccessibilityEnabled", on: $0)
+                    }
+                }
+                let create = try #require(nodes(host).first {
+                    attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork"
+                })
+                #expect(action("accessibilityPerformPress", on: create))
+                try await wait("submitted") { submitted != nil }
+                #expect(submitted?.modelSelection == .init(model: "gpt-5.4", effort: nil))
+            }
+
+            // Case 2 (Preserved path + provider switch reset): Unedited effort auto-seeds to "high"
+            // when deferred catalog arrives, even after a prior programmatic provider reset cleared effort.
+            do {
+                let source = try #require(AgentForkSource(pane: .init(
+                    paneId: "%17", sessionName: "fixture", currentPath: "/repo",
+                    agentSession: .init(paneId: "%17", pluginID: "codex"), claudeSessionID: UUID().uuidString
+                )))
+                let providers: [AgentProviderOption] = [
+                    .init(id: "openai:a", name: "Account A", kind: .officialSubscription),
+                    .init(id: "openai:b", name: "Account B", kind: .officialSubscription),
+                ]
+                let coldPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: providers,
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.3", effort: "low"),
+                        modelName: nil,
+                        modelSource: .startup,
+                        modelOptions: nil
+                    )
+                )
+                let deferredPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: providers,
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.4", effort: "high"),
+                        modelName: "GPT-5.4",
+                        modelSource: .live,
+                        modelOptions: catalogModels
+                    )
+                )
+                let catalogRelease = AsyncStream<Void>.makeStream()
+                var catalogCalls = 0
+                var submitted: ForkAgentSession?
+                let configuration = AgentForkConfiguration(
+                    sources: [source],
+                    hostSupportsForkModelCustomization: true,
+                    hostForkModelCustomizationPluginIDs: ["codex"],
+                    prepare: { _ in coldPrep },
+                    prepareSourceModelCatalog: { _ in
+                        catalogCalls += 1
+                        for await _ in catalogRelease.stream { break }
+                        return deferredPrep
+                    },
+                    fork: { submitted = $0 }
+                )
+                let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer {
+                    catalogRelease.continuation.finish()
+                    window.close()
+                }
+
+                try await wait("loaded") { catalogCalls == 1 && values(host).contains("Inherit Source") }
+                // Seed effort ("low"), then switch provider A -> B (programmatic reset) -> A without manual effort edit.
+                try await selectMenuItem(identifier: "agentFork.modelPolicy", matching: "Inherit Source", targetTitle: "Custom", in: host)
+                try await wait("effort picker seeded to low") {
+                    nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.customEffortPicker"
+                            && attribute("accessibilityValue", $0) as? String == "low"
+                    }
+                }
+                try await selectMenuItem(identifier: "agentFork.provider", matching: "Account A", targetTitle: "Account B", in: host)
+                try await wait("switched to Account B") {
+                    nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.provider"
+                            && attribute("accessibilityValue", $0) as? String == "Account B"
+                    }
+                }
+                try await selectMenuItem(identifier: "agentFork.provider", matching: "Account B", targetTitle: "Account A", in: host)
+                try await wait("switched back to Account A") {
+                    nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.provider"
+                            && attribute("accessibilityValue", $0) as? String == "Account A"
+                    }
+                }
+                // Let deferred catalog arrive before re-entering Custom -> unedited effort MUST still auto-seed to "high".
+                catalogRelease.continuation.yield(())
+                catalogRelease.continuation.finish()
+                try await wait("live model shown") { values(host).contains { $0.contains("GPT-5.4 (Live)") } }
+                try await selectMenuItem(identifier: "agentFork.modelPolicy", matching: "Inherit Source", targetTitle: "Custom", in: host)
+                try await wait("effort auto-seeded to high") {
+                    nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.customEffortPicker"
+                            && attribute("accessibilityValue", $0) as? String == "high"
+                    }
+                }
+
+                let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+                name.stringValue = "unedited-auto-effort"
+                name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+                try await wait("submit enabled") {
+                    nodes(host).contains {
+                        (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                            || attribute("accessibilityLabel", $0) as? String == "Fork")
+                            && action("isAccessibilityEnabled", on: $0)
+                    }
+                }
+                let create = try #require(nodes(host).first {
+                    attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork"
+                })
+                #expect(action("accessibilityPerformPress", on: create))
+                try await wait("submitted") { submitted != nil }
+                #expect(submitted?.modelSelection == .init(model: "gpt-5.4", effort: "high"))
+            }
+
+            // Case 3 (#1 R04 Round 4): User enters Custom on cold startup `gpt-5.3/low` and edits NOTHING;
+            // deferred live catalog upgrades to `gpt-5.4/high` (supporting both `low` and `high`) ->
+            // unedited effort MUST upgrade from `low` to `high` in place.
+            do {
+                let source = try #require(AgentForkSource(pane: .init(
+                    paneId: "%18", sessionName: "fixture", currentPath: "/repo",
+                    agentSession: .init(paneId: "%18", pluginID: "codex"), claudeSessionID: UUID().uuidString
+                )))
+                let providers: [AgentProviderOption] = [
+                    .init(id: "openai:a", name: "Account A", kind: .officialSubscription),
+                ]
+                let coldPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: providers,
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.3", effort: "low"),
+                        modelName: nil,
+                        modelSource: .startup,
+                        modelOptions: nil
+                    )
+                )
+                let deferredPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: providers,
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.4", effort: "high"),
+                        modelName: "GPT-5.4",
+                        modelSource: .live,
+                        modelOptions: catalogModels
+                    )
+                )
+                let catalogRelease = AsyncStream<Void>.makeStream()
+                var catalogCalls = 0
+                var submitted: ForkAgentSession?
+                let configuration = AgentForkConfiguration(
+                    sources: [source],
+                    hostSupportsForkModelCustomization: true,
+                    hostForkModelCustomizationPluginIDs: ["codex"],
+                    prepare: { _ in coldPrep },
+                    prepareSourceModelCatalog: { _ in
+                        catalogCalls += 1
+                        for await _ in catalogRelease.stream { break }
+                        return deferredPrep
+                    },
+                    fork: { submitted = $0 }
+                )
+                let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer {
+                    catalogRelease.continuation.finish()
+                    window.close()
+                }
+
+                try await wait("loaded") { catalogCalls == 1 && values(host).contains("Inherit Source") }
+                try await selectMenuItem(identifier: "agentFork.modelPolicy", matching: "Inherit Source", targetTitle: "Custom", in: host)
+                try await wait("cold effort seeded to low") {
+                    nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.customEffortPicker"
+                            && attribute("accessibilityValue", $0) as? String == "low"
+                    }
+                }
+
+                // Release deferred catalog while user stays on Custom without editing anything.
+                catalogRelease.continuation.yield(())
+                catalogRelease.continuation.finish()
+                try await wait("effort upgraded in place to high") {
+                    values(host).contains("GPT-5.4") && nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.customEffortPicker"
+                            && attribute("accessibilityValue", $0) as? String == "high"
+                    }
+                }
+
+                let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+                name.stringValue = "inplace-live-effort-upgrade"
+                name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+                try await wait("submit enabled") {
+                    nodes(host).contains {
+                        (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                            || attribute("accessibilityLabel", $0) as? String == "Fork")
+                            && action("isAccessibilityEnabled", on: $0)
+                    }
+                }
+                let create = try #require(nodes(host).first {
+                    attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork"
+                })
+                #expect(action("accessibilityPerformPress", on: create))
+                try await wait("submitted") { submitted != nil }
+                #expect(submitted?.modelSelection == .init(model: "gpt-5.4", effort: "high"))
+            }
+
+            // Case 4 (#1 R04 Round 4 sibling): Cold startup `gpt-5.3/low` -> user enters Custom without edits ->
+            // deferred live catalog returns `gpt-5.4/nil` -> unedited effort clears to `Model default` (`nil`).
+            do {
+                let source = try #require(AgentForkSource(pane: .init(
+                    paneId: "%19", sessionName: "fixture", currentPath: "/repo",
+                    agentSession: .init(paneId: "%19", pluginID: "codex"), claudeSessionID: UUID().uuidString
+                )))
+                let providers: [AgentProviderOption] = [
+                    .init(id: "openai:a", name: "Account A", kind: .officialSubscription),
+                ]
+                let coldPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: providers,
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.3", effort: "low"),
+                        modelName: nil,
+                        modelSource: .startup,
+                        modelOptions: nil
+                    )
+                )
+                let deferredPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: providers,
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.4", effort: nil),
+                        modelName: "GPT-5.4",
+                        modelSource: .live,
+                        modelOptions: catalogModels
+                    )
+                )
+                let catalogRelease = AsyncStream<Void>.makeStream()
+                var catalogCalls = 0
+                var submitted: ForkAgentSession?
+                let configuration = AgentForkConfiguration(
+                    sources: [source],
+                    hostSupportsForkModelCustomization: true,
+                    hostForkModelCustomizationPluginIDs: ["codex"],
+                    prepare: { _ in coldPrep },
+                    prepareSourceModelCatalog: { _ in
+                        catalogCalls += 1
+                        for await _ in catalogRelease.stream { break }
+                        return deferredPrep
+                    },
+                    fork: { submitted = $0 }
+                )
+                let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer {
+                    catalogRelease.continuation.finish()
+                    window.close()
+                }
+
+                try await wait("loaded") { catalogCalls == 1 && values(host).contains("Inherit Source") }
+                try await selectMenuItem(identifier: "agentFork.modelPolicy", matching: "Inherit Source", targetTitle: "Custom", in: host)
+                try await wait("cold effort seeded to low") {
+                    nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.customEffortPicker"
+                            && attribute("accessibilityValue", $0) as? String == "low"
+                    }
+                }
+
+                catalogRelease.continuation.yield(())
+                catalogRelease.continuation.finish()
+                try await wait("effort cleared in place to Model default") {
+                    values(host).contains("GPT-5.4") && nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.customEffortPicker"
+                            && attribute("accessibilityValue", $0) as? String == "Model default"
+                    }
+                }
+
+                let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+                name.stringValue = "inplace-live-effort-clear"
+                name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+                try await wait("submit enabled") {
+                    nodes(host).contains {
+                        (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                            || attribute("accessibilityLabel", $0) as? String == "Fork")
+                            && action("isAccessibilityEnabled", on: $0)
+                    }
+                }
+                let create = try #require(nodes(host).first {
+                    attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork"
+                })
+                #expect(action("accessibilityPerformPress", on: create))
+                try await wait("submitted") { submitted != nil }
+                #expect(submitted?.modelSelection == .init(model: "gpt-5.4", effort: nil))
+            }
+
+            // Case 5 (#1 R04 Round 5): Cold startup `gpt-5.3/nil` -> user enters Custom (unedited) ->
+            // switches back to `Inherit Source` -> deferred live catalog `gpt-5.4/high` arrives ->
+            // re-enters Custom -> MUST upgrade both model and effort to `gpt-5.4/high` (never `gpt-5.3/high`).
+            do {
+                let source = try #require(AgentForkSource(pane: .init(
+                    paneId: "%20", sessionName: "fixture", currentPath: "/repo",
+                    agentSession: .init(paneId: "%20", pluginID: "codex"), claudeSessionID: UUID().uuidString
+                )))
+                let providers: [AgentProviderOption] = [
+                    .init(id: "openai:a", name: "Account A", kind: .officialSubscription),
+                ]
+                let coldPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: providers,
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.3", effort: nil),
+                        modelName: nil,
+                        modelSource: .startup,
+                        modelOptions: nil
+                    )
+                )
+                let deferredPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: providers,
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.4", effort: "high"),
+                        modelName: "GPT-5.4",
+                        modelSource: .live,
+                        modelOptions: catalogModels
+                    )
+                )
+                let catalogRelease = AsyncStream<Void>.makeStream()
+                var catalogCalls = 0
+                var submitted: ForkAgentSession?
+                let configuration = AgentForkConfiguration(
+                    sources: [source],
+                    hostSupportsForkModelCustomization: true,
+                    hostForkModelCustomizationPluginIDs: ["codex"],
+                    prepare: { _ in coldPrep },
+                    prepareSourceModelCatalog: { _ in
+                        catalogCalls += 1
+                        for await _ in catalogRelease.stream { break }
+                        return deferredPrep
+                    },
+                    fork: { submitted = $0 }
+                )
+                let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer {
+                    catalogRelease.continuation.finish()
+                    window.close()
+                }
+
+                try await wait("loaded") { catalogCalls == 1 && values(host).contains("Inherit Source") }
+                try await selectMenuItem(identifier: "agentFork.modelPolicy", matching: "Inherit Source", targetTitle: "Custom", in: host)
+                try await wait("cold model seeded") {
+                    nodes(host).contains { ($0 as? NSTextField)?.stringValue == "gpt-5.3" }
+                }
+                // Switch back to Inherit Source BEFORE deferred catalog arrives.
+                try await selectMenuItem(identifier: "agentFork.modelPolicy", matching: "Custom", targetTitle: "Inherit Source", in: host)
+                try await wait("returned to Inherit Source") {
+                    nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.modelPolicy"
+                            && attribute("accessibilityValue", $0) as? String == "Inherit Source"
+                    }
+                }
+
+                // Deferred live catalog arrives while policy is Inherit Source.
+                catalogRelease.continuation.yield(())
+                catalogRelease.continuation.finish()
+                try await wait("live model shown on Inherit Source") { values(host).contains { $0.contains("GPT-5.4 (Live)") } }
+
+                // Re-enter Custom -> unedited cold draft MUST refresh to `gpt-5.4/high`.
+                try await selectMenuItem(identifier: "agentFork.modelPolicy", matching: "Inherit Source", targetTitle: "Custom", in: host)
+                try await wait("re-entered Custom with live GPT-5.4 and high") {
+                    values(host).contains("GPT-5.4") && nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.customEffortPicker"
+                            && attribute("accessibilityValue", $0) as? String == "high"
+                    }
+                }
+
+                let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+                name.stringValue = "reenter-custom-after-inherit"
+                name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+                try await wait("submit enabled") {
+                    nodes(host).contains {
+                        (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                            || attribute("accessibilityLabel", $0) as? String == "Fork")
+                            && action("isAccessibilityEnabled", on: $0)
+                    }
+                }
+                let create = try #require(nodes(host).first {
+                    attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork"
+                })
+                #expect(action("accessibilityPerformPress", on: create))
+                try await wait("submitted") { submitted != nil }
+                #expect(submitted?.modelSelection == .init(model: "gpt-5.4", effort: "high"))
+            }
+
+            // Case 6 (#1 R04 Round 5 sibling): Cold startup `gpt-5.3/low` -> Custom -> Target Account Default ->
+            // deferred live catalog `gpt-5.4/high` arrives -> re-enter Custom -> submits `gpt-5.4/high` (never `gpt-5.3/low`).
+            do {
+                let source = try #require(AgentForkSource(pane: .init(
+                    paneId: "%21", sessionName: "fixture", currentPath: "/repo",
+                    agentSession: .init(paneId: "%21", pluginID: "codex"), claudeSessionID: UUID().uuidString
+                )))
+                let providers: [AgentProviderOption] = [
+                    .init(id: "openai:a", name: "Account A", kind: .officialSubscription),
+                ]
+                let coldPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: providers,
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.3", effort: "low"),
+                        modelName: nil,
+                        modelSource: .startup,
+                        modelOptions: nil
+                    )
+                )
+                let deferredPrep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: providers,
+                    sourceSettings: .init(
+                        providerID: "openai:a",
+                        modelSelection: .init(model: "gpt-5.4", effort: "high"),
+                        modelName: "GPT-5.4",
+                        modelSource: .live,
+                        modelOptions: catalogModels
+                    )
+                )
+                let catalogRelease = AsyncStream<Void>.makeStream()
+                var catalogCalls = 0
+                var submitted: ForkAgentSession?
+                let configuration = AgentForkConfiguration(
+                    sources: [source],
+                    hostSupportsForkModelCustomization: true,
+                    hostForkModelCustomizationPluginIDs: ["codex"],
+                    prepare: { _ in coldPrep },
+                    prepareSourceModelCatalog: { _ in
+                        catalogCalls += 1
+                        for await _ in catalogRelease.stream { break }
+                        return deferredPrep
+                    },
+                    fork: { submitted = $0 }
+                )
+                let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer {
+                    catalogRelease.continuation.finish()
+                    window.close()
+                }
+
+                try await wait("loaded") { catalogCalls == 1 && values(host).contains("Inherit Source") }
+                try await selectMenuItem(identifier: "agentFork.modelPolicy", matching: "Inherit Source", targetTitle: "Custom", in: host)
+                try await wait("cold effort seeded to low") {
+                    nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.customEffortPicker"
+                            && attribute("accessibilityValue", $0) as? String == "low"
+                    }
+                }
+                try await selectMenuItem(identifier: "agentFork.modelPolicy", matching: "Custom", targetTitle: "Target Account Default", in: host)
+                try await wait("switched to Target Account Default") {
+                    nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.modelPolicy"
+                            && attribute("accessibilityValue", $0) as? String == "Target Account Default"
+                    }
+                }
+
+                catalogRelease.continuation.yield(())
+                catalogRelease.continuation.finish()
+                try await Task.sleep(for: .milliseconds(80))
+
+                try await selectMenuItem(identifier: "agentFork.modelPolicy", matching: "Target Account Default", targetTitle: "Custom", in: host)
+                try await wait("re-entered Custom with live GPT-5.4 and high") {
+                    values(host).contains("GPT-5.4") && nodes(host).contains {
+                        attribute("accessibilityIdentifier", $0) as? String == "agentFork.customEffortPicker"
+                            && attribute("accessibilityValue", $0) as? String == "high"
+                    }
+                }
+
+                let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+                name.stringValue = "reenter-custom-after-target-default"
+                name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+                try await wait("submit enabled") {
+                    nodes(host).contains {
+                        (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                            || attribute("accessibilityLabel", $0) as? String == "Fork")
+                            && action("isAccessibilityEnabled", on: $0)
+                    }
+                }
+                let create = try #require(nodes(host).first {
+                    attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork"
+                })
+                #expect(action("accessibilityPerformPress", on: create))
+                try await wait("submitted") { submitted != nil }
+                #expect(submitted?.modelSelection == .init(model: "gpt-5.4", effort: "high"))
+            }
+        }
+
         private func wait(_ stage: String, _ condition: () -> Bool) async throws {
             for _ in 0..<100 {
                 if condition() {
