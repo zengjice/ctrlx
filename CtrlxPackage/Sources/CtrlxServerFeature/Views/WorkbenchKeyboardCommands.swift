@@ -38,7 +38,11 @@ public struct WorkbenchKeyboardCommands: Commands {
             Button("Fork in Place") { actions?.fork?() }
                 .macKeyboardShortcut(.fork, settings: settings.keyboardShortcuts)
                 .disabled(actions?.fork == nil)
-                .help("Fork beside the source terminal with the same configuration")
+                .help(
+                    settings.openQuickForkInSplit
+                        ? "Fork beside the source terminal with the same configuration"
+                        : "Fork into a new tab with the same configuration"
+                )
             Divider()
             Button("New Room Note") { actions?.newAgentNote?() }
                 .macKeyboardShortcut(.newAgentNote, settings: settings.keyboardShortcuts)

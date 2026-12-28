@@ -506,6 +506,12 @@ final public class AppSettings {
         didSet { preferences.setBool(alwaysOpenLinksInSplit, Keys.alwaysOpenLinksInSplit) }
     }
 
+    /// Open Quick Fork (`Fork in Place`) beside the source terminal in a 1:1
+    /// split view instead of as a new tab in the current side. Off by default.
+    public var openQuickForkInSplit: Bool = Defaults.openQuickForkInSplit {
+        didSet { preferences.setBool(openQuickForkInSplit, Keys.openQuickForkInSplit) }
+    }
+
     /// Delay before attempting reconnection (in seconds)
     public var reconnectDelay: Int = Defaults.reconnectDelay {
         didSet { preferences.setInt(reconnectDelay, Keys.reconnectDelay) }
@@ -788,6 +794,7 @@ final public class AppSettings {
         ) ?? Defaults.browserLinkBehavior
         self.browserDomainRules = Self.loadCodable(from: preferences, key: Keys.browserDomainRules)
         self.alwaysOpenLinksInSplit = preferences.optionalBool(Keys.alwaysOpenLinksInSplit) ?? Defaults.alwaysOpenLinksInSplit
+        self.openQuickForkInSplit = preferences.optionalBool(Keys.openQuickForkInSplit) ?? Defaults.openQuickForkInSplit
         self.reconnectDelay = preferences.optionalInt(Keys.reconnectDelay) ?? Defaults.reconnectDelay
         self.tmuxPath = preferences.string(Keys.tmuxPath) ?? Defaults.tmuxPath
         self.tmuxSocket = preferences.string(Keys.tmuxSocket) ?? Defaults.tmuxSocket
@@ -921,6 +928,7 @@ final public class AppSettings {
         case browserLinkBehavior
         case browserDomainRules
         case alwaysOpenLinksInSplit
+        case openQuickForkInSplit
         case reconnectDelay
         case tmuxPath
         case tmuxSocket
@@ -974,6 +982,7 @@ final public class AppSettings {
         static let alwaysOpenFilesInSplit = false
         static let browserLinkBehavior = BrowserLinkBehavior.ask
         static let alwaysOpenLinksInSplit = false
+        static let openQuickForkInSplit = false
         static let reconnectDelay = 2
         static let tmuxPath = "/opt/homebrew/bin/tmux"
         static let tmuxSocket = ""

@@ -235,6 +235,10 @@ struct GeneralSettingsView: View {
                 Toggle("Auto-sync tab titles from Agent sessions", isOn: $settings.autoSyncAgentSessionTitle)
                     .help("Automatically update default Agent tab titles from each Agent's native session name. Manually renamed tabs are always preserved.")
 
+                Toggle("Open Quick Fork in split tab", isOn: $settings.openQuickForkInSplit)
+                    .accessibilityIdentifier("settings-open-quick-fork-in-split")
+                    .help("When using Fork in Place, open the new Agent beside the source terminal at 1:1 instead of as a new tab.")
+
                 Toggle("Keep this Mac awake", isOn: $settings.preventIdleSleep)
                     .help("Prevent system idle sleep while CtrlX is running. The display can still turn off.")
             }

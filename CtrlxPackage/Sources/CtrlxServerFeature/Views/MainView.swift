@@ -60,11 +60,23 @@ public struct MainView: View {
         return tmuxService.windows.first { $0.stableId == target.windowID }?.sessionName
     }
 
-    private func adoptCreatedWindow(hostID: String?, windowID: String, select: Bool = true) {
+    @discardableResult
+    private func adoptCreatedWindow(
+        hostID: String?,
+        windowID: String,
+        select: Bool = true,
+        onlyIfUnowned: Bool = false
+    ) -> Bool {
         guard
             let detachedWorkspace, coordinator.detachedWindows.workspaces[detachedWorkspace.id] != nil,
-            let target = DetachedTerminalTarget(hostID: hostID, windowID: windowID) else { return }
-        coordinator.detachedWindows.merge(target, into: detachedWorkspace.id, select: select, session: terminalSession)
+            let target = DetachedTerminalTarget(hostID: hostID, windowID: windowID) else { return false }
+        return coordinator.detachedWindows.merge(
+            target,
+            into: detachedWorkspace.id,
+            select: select,
+            allowStealingFromOtherWorkspace: !onlyIfUnowned,
+            session: terminalSession
+        )
     }
 
     private func selectDetachedWorkspace() {
@@ -430,7 +442,24 @@ public struct MainView: View {
     @State private var pendingRoomMove: (options: AgentTabMoveOptions, pairID: String?)?
     @State private var moveRoomName = ""
     @State private var pendingAgentFork: AgentForkConfiguration?
-    @State private var isQuickForkPending = false
+    @State private var quickForkProgress: QuickForkProgressState?
+    @State private var quickForkTracking: QuickForkTracking?
+    @State private var quickForkUserNavigationRevision = 0
+
+    private var isQuickForkPending: Bool {
+        quickForkProgress?.isForking == true
+    }
+
+    private func noteQuickForkUserNavigation() {
+        guard quickForkTracking?.isInFlight == true else { return }
+        quickForkUserNavigationRevision &+= 1
+        quickForkTracking?.markUserInterrupted()
+    }
+
+    private var quickForkObservedSnapshot: QuickForkInteractionSnapshot? {
+        guard quickForkTracking?.isInFlight == true else { return nil }
+        return currentQuickForkInteractionSnapshot()
+    }
     @State private var pendingTerminalRename: (@MainActor (String) -> Void)?
     @State private var terminalRenameName = ""
     @State private var renameSyncNotice: AgentSessionRenameNotice?
@@ -727,7 +756,7 @@ public struct MainView: View {
 
     @ViewBuilder private var workspaceContent: some View {
         if detachedWorkspace != nil {
-            ObservationScope { detailContent }
+            detailPaneWithOverlays
                 .environment(\.isRoomWorkspaceVisible, true)
                 .onGeometryChange(for: CGSize.self, of: { $0.size }) { detailPaneSize = $0 }
         } else {
@@ -763,7 +792,7 @@ public struct MainView: View {
                         : settings.theme.sidebarBackgroundColor.opacity(0.45)
                 )
             } detail: {
-                ObservationScope { detailContent }
+                detailPaneWithOverlays
                     .environment(\.isRoomWorkspaceVisible, true)
                     .background(settings.theme.workspaceBackgroundColor)
                     .onGeometryChange(for: CGSize.self) { proxy in
@@ -907,6 +936,15 @@ public struct MainView: View {
                 remoteTerminalViews.removeAll()
                 artifactPreviewWindow?.close()
                 artifactPreviewWindow = nil
+            }
+            .onChange(of: quickForkObservedSnapshot) { _, snapshot in
+                guard let snapshot else { return }
+                quickForkTracking?.observe(snapshot)
+            }
+            .onChange(of: quickForkProgress) { _, progress in
+                if progress == nil, quickForkTracking?.isInFlight != true {
+                    quickForkTracking = nil
+                }
             }
             .onChange(of: automaticTabFitInput) { fitSelectedTerminalIfReady() }
             .onChange(of: coordinator.pendingAgentCLILaunch, initial: true) { launchInstalledAgentIfNeeded() }
@@ -1459,11 +1497,31 @@ public struct MainView: View {
                 let restoredSharedLeft = windowManager.sharedTerminalLayouts[sessionName].map {
                     $0.leftWindowId == selectedWindow?.stableId && !previousIDs.contains($0.leftWindowId)
                 } ?? false
-                repairLocalLeftSelection(
+                let sessionPanes = newPanes.filter { $0.sessionName == sessionName }
+                let activePanes = active.map { id in
+                    sessionPanes.filter { $0.stableWindowId == id }
+                } ?? []
+                let activeScope = QuickForkInstanceScope.resolve(
+                    hostID: nil,
                     sessionName: sessionName,
-                    followsActive: !restoredSharedLeft && !selectedWasClosed && previousIDs.isSubset(of: currentIDs)
-                        && previousActive != nil && previousActive != active
+                    activeIdentities: activePanes.compactMap(\.workspaceIdentity),
+                    roomIdentities: sessionPanes.compactMap(\.workspaceIdentity),
+                    fallbackServerID: activePanes.compactMap(\.tmuxServerID).first
                 )
+                let baseFollowsActive = !restoredSharedLeft && !selectedWasClosed && previousIDs.isSubset(of: currentIDs)
+                    && previousActive != nil && previousActive != active
+                let followsActive = coordinator.detachedWindows.quickForkWindowGuard.shouldFollowActive(
+                    baseFollowsActive: baseFollowsActive,
+                    hostID: nil,
+                    sessionName: sessionName,
+                    serverID: activeScope.serverID,
+                    sessionID: activeScope.sessionID,
+                    previousWindowIDs: previousIDs,
+                    newActiveWindowID: active,
+                    newActiveWindowName: activePanes.first?.windowName,
+                    newActiveWindowPaneIDs: Set(activePanes.map(\.paneId))
+                )
+                repairLocalLeftSelection(sessionName: sessionName, followsActive: followsActive)
             }
     }
 
@@ -2556,11 +2614,32 @@ public struct MainView: View {
         let oldActive = old.first(where: \.isWindowActive)?.stableId
         let active = current.first(where: \.isWindowActive)?.stableId
         let tabs = remoteRoomTabsStates[remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)]
+        let previousIDs = Set(old.map(\.stableId))
+        let currentIDs = Set(current.map(\.stableId))
+        let activeWindow = active.flatMap { id in selectedRemoteRoomWindows.first { $0.stableId == id } }
+        let activeScope = QuickForkInstanceScope.resolve(
+            hostID: remote.hostId,
+            sessionName: remote.sessionName,
+            activeIdentities: activeWindow?.panes.compactMap(\.workspaceIdentity) ?? [],
+            roomIdentities: selectedRemoteRoomWindows.flatMap(\.panes).compactMap(\.workspaceIdentity)
+        )
+        let baseFollowsActive = detachedWorkspace == nil && oldActive != nil && oldActive != active
+            && previousIDs.isSubset(of: currentIDs)
+        let followsActive = coordinator.detachedWindows.quickForkWindowGuard.shouldFollowActive(
+            baseFollowsActive: baseFollowsActive,
+            hostID: remote.hostId,
+            sessionName: remote.sessionName,
+            serverID: activeScope.serverID,
+            sessionID: activeScope.sessionID,
+            previousWindowIDs: previousIDs,
+            newActiveWindowID: active,
+            newActiveWindowName: activeWindow?.windowName,
+            newActiveWindowPaneIDs: Set(activeWindow?.panes.map(\.paneId) ?? [])
+        )
         let id = WorkspaceTerminalSelection.leftWindowID(
             current: selected, orderedIDs: current.map(\.stableId), activeID: active,
             rightSide: tabs?.rightSideWindowIds ?? [],
-            followsActive: detachedWorkspace == nil && oldActive != nil && oldActive != active
-                && Set(old.map(\.stableId)).isSubset(of: Set(current.map(\.stableId))),
+            followsActive: followsActive,
             owns: { ownsTerminal(hostID: remote.hostId, windowID: $0) }
         )
         selectedRemoteWindowId = current.first { $0.stableId == id }?.id
@@ -2601,6 +2680,9 @@ public struct MainView: View {
                             // Right-side window: route the click to the
                             // right pane's selection so the left pane
                             // keeps showing whatever it had.
+                            if tabs?.selectedRight != payload || !targetsRightPane {
+                                noteQuickForkUserNavigation()
+                            }
                             recordUserTabSelection()
                             tabs?.selectRemoteRightTerminal(newWindow.stableId)
                             requestAutomaticTabFit(windowID: newWindow.stableId)
@@ -2739,6 +2821,9 @@ public struct MainView: View {
                                 // right pane's selection so the left pane
                                 // keeps showing whatever it had.
                                 if let tabs {
+                                    if tabs.selectedRight != payload || !targetsRightPane {
+                                        noteQuickForkUserNavigation()
+                                    }
                                     selectLocalRightTerminal(newWindow.stableId, sessionName: session.sessionName, tabs: tabs)
                                 }
                                 requestAutomaticTabFit(windowID: newWindow.stableId)
@@ -2761,6 +2846,7 @@ public struct MainView: View {
                             beginTerminalTabRename(hostID: nil, pane: pane)
                         },
                         onSelectFileBrowser: {
+                            noteQuickForkUserNavigation()
                             if fileBrowserStates[session.sessionName] == nil {
                                 fileBrowserStates[session.sessionName] = FileBrowserState()
                             }
@@ -5290,6 +5376,13 @@ public struct MainView: View {
         }
     }
 
+    private var detailPaneWithOverlays: some View {
+        ObservationScope { detailContent }
+            .overlay(alignment: .top) {
+                QuickForkProgressOverlay(progress: $quickForkProgress)
+            }
+    }
+
     private func showsLocalFileTree(for window: LocalTmuxWindow?) -> Bool {
         fileBrowserActiveWindowIds.contains(window?.id ?? "")
     }
@@ -5297,11 +5390,66 @@ public struct MainView: View {
     private var forkShortcutAction: (@MainActor () -> Void)? {
         guard forkShortcutTarget != nil else { return nil }
         return AgentForkShortcut.action(resolve: { forkShortcutTarget }) { target, request in
-            isQuickForkPending = true
+            guard let active = QuickForkProgressState.begin(
+                current: quickForkProgress,
+                sourceTabName: target.tabName,
+                opensInSplit: target.opensInSplit
+            ) else { return }
+            recordUserTabSelection()
+            let origin = target.origin
+            let scope = quickForkScope(hostID: origin.hostID, source: target.source)
+            coordinator.detachedWindows.quickForkWindowGuard.begin(
+                requestID: active.id,
+                hostID: scope.hostID,
+                sessionName: scope.sessionName,
+                serverID: scope.serverID,
+                sessionID: scope.sessionID,
+                expectedWindowName: request.windowName
+            )
+            quickForkTracking = QuickForkTracking(
+                requestID: active.id,
+                origin: origin,
+                initialSnapshot: currentQuickForkInteractionSnapshot()
+            )
+            quickForkProgress = active
             Task {
-                defer { isQuickForkPending = false }
-                do { try await createAgentFork(request, hostID: target.hostID, inputState: target.inputState, besideSource: true) }
-                catch { attachError = error.localizedDescription }
+                defer {
+                    coordinator.detachedWindows.quickForkWindowGuard.end(requestID: active.id)
+                }
+                do {
+                    let outcome = try await createAgentFork(
+                        request,
+                        hostID: target.hostID,
+                        inputState: target.inputState,
+                        quickForkOrigin: origin,
+                        quickForkRequestID: active.id
+                    )
+                    if quickForkTracking?.requestID == active.id {
+                        quickForkTracking?.isInFlight = false
+                    }
+                    quickForkProgress = QuickForkProgressState.finish(
+                        current: quickForkProgress,
+                        requestID: active.id,
+                        outcome: outcome
+                    )
+                } catch is CancellationError {
+                    if quickForkTracking?.requestID == active.id {
+                        quickForkTracking = nil
+                    }
+                    quickForkProgress = QuickForkProgressState.fail(
+                        current: quickForkProgress,
+                        requestID: active.id
+                    )
+                } catch {
+                    if quickForkTracking?.requestID == active.id {
+                        quickForkTracking = nil
+                    }
+                    quickForkProgress = QuickForkProgressState.fail(
+                        current: quickForkProgress,
+                        requestID: active.id
+                    )
+                    attachError = error.localizedDescription
+                }
             }
         }
     }
@@ -5331,7 +5479,100 @@ public struct MainView: View {
             let pane = panes.first(where: { $0.paneId == source.paneID }) else { return nil }
         let name = windowTabLabel(windowName: pane.windowName, windowIndex: pane.windowIndex)
         let inputState = hostID.flatMap { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.workspaceInputState }
-        return .init(source: source, tabName: name, hostID: hostID, inputState: inputState)
+        return .init(
+            source: source,
+            tabName: name,
+            hostID: hostID,
+            inputState: inputState,
+            sourceOnRight: targetsRightPane,
+            wasSplit: currentRoomTabs?.isSplit == true,
+            opensInSplit: settings.openQuickForkInSplit,
+            focusedPaneID: focused
+        )
+    }
+
+    private func currentQuickForkInteractionSnapshot() -> QuickForkInteractionSnapshot {
+        let currentHostID = selectedRemoteRoom?.hostId
+        let currentSessionName = selectedRemoteRoom?.sessionName ?? currentLocalRoomName
+        let tabs = currentRoomTabs
+        let isSplit = tabs?.isSplit == true
+        let isRightFocused = targetsRightPane
+        let activeTerminalWindowID: String?
+        if isPresentingRoomPicker || pendingAgentFork != nil {
+            activeTerminalWindowID = nil
+        } else if isRightFocused {
+            activeTerminalWindowID = tabs?.selectedRight?.windowId
+        } else if
+            tabs?.selectedFileTabId != nil || tabs?.selectedBrowserTabId != nil
+            || (selectedRemoteRoom == nil && (tabs?.isGitSelected == true || showsLocalFileTree(for: selectedWindow))) {
+            activeTerminalWindowID = nil
+        } else {
+            activeTerminalWindowID = selectedRemoteRoom == nil ? selectedWindow?.stableId : selectedRemoteWindow?.stableId
+        }
+        let focusedPaneID = terminalQuickActions.active.flatMap { $0.hostID == currentHostID && $0.isAvailable ? $0.paneID : nil }
+        return QuickForkInteractionSnapshot(
+            hostID: currentHostID,
+            sessionName: currentSessionName,
+            activeTerminalWindowID: activeTerminalWindowID,
+            isRightPaneFocused: isRightFocused,
+            isSplit: isSplit,
+            rightSide: tabs?.rightSide ?? [],
+            selectedRight: tabs?.selectedRight,
+            focusedPaneID: focusedPaneID,
+            detachedSelectionRevision: detachedWorkspace?.selectionRevision,
+            navigationRevision: quickForkUserNavigationRevision
+        )
+    }
+
+    private func currentQuickForkLiveState(for origin: QuickForkOrigin, snapshot: QuickForkInteractionSnapshot) -> QuickForkLiveState {
+        let originTabs = tabStore.existing(hostID: origin.hostID, session: origin.sessionName)
+        return QuickForkLiveState(
+            hostID: snapshot.hostID,
+            sessionName: snapshot.sessionName,
+            activeTerminalWindowID: snapshot.activeTerminalWindowID,
+            isRightPaneFocused: snapshot.isRightPaneFocused,
+            isSplit: snapshot.isSplit,
+            ownsSourceWindow: ownsTerminal(hostID: origin.hostID, windowID: origin.sourceWindowID),
+            sourceStillOnRight: originTabs?.rightSide.contains(.window(origin.sourceWindowID)) == true,
+            focusedPaneID: snapshot.focusedPaneID
+        )
+    }
+
+    private func quickForkScope(hostID: String?, source: AgentForkSource) -> QuickForkInstanceScope {
+        let roomIdentities: [WorkspacePaneIdentity] = if let hostID {
+            remoteRoomWindows(hostId: hostID, sessionName: source.sessionName).flatMap(\.panes).compactMap(\.workspaceIdentity)
+        } else {
+            tmuxService.panes.filter { $0.sessionName == source.sessionName }.compactMap(\.workspaceIdentity)
+        }
+        let fallbackServerID = hostID == nil
+            ? tmuxService.panes.first(where: { $0.paneId == source.paneID })?.tmuxServerID
+            : nil
+        return QuickForkInstanceScope.resolve(
+            hostID: hostID,
+            sessionName: source.sessionName,
+            activeIdentities: source.workspaceIdentity.map { [$0] } ?? [],
+            roomIdentities: roomIdentities,
+            fallbackServerID: fallbackServerID
+        )
+    }
+
+    private func recordRecentQuickForkWindow(
+        hostID: String?,
+        source: AgentForkSource,
+        windowID: String,
+        requestID: UUID?
+    ) {
+        if let requestID, quickForkTracking?.requestID == requestID {
+            quickForkTracking?.createdWindowID = windowID
+        }
+        let scope = quickForkScope(hostID: hostID, source: source)
+        coordinator.detachedWindows.quickForkWindowGuard.recordCreated(
+            hostID: scope.hostID,
+            sessionName: scope.sessionName,
+            serverID: scope.serverID,
+            sessionID: scope.sessionID,
+            windowID: windowID
+        )
     }
 
     private func focusRightTerminal(_ id: String) {
@@ -5467,6 +5708,9 @@ public struct MainView: View {
     }
 
     private func selectRightTab(_ entry: TabDragPayload) {
+        if currentRoomTabs?.selectedRight != entry || !targetsRightPane {
+            noteQuickForkUserNavigation()
+        }
         if case let .window(id) = entry, let sessionName = currentLocalRoomName, let tabs = currentRoomTabs {
             selectLocalRightTerminal(id, sessionName: sessionName, tabs: tabs)
         } else if case let .file(id) = entry, let sessionName = currentLocalRoomName {
@@ -6066,6 +6310,7 @@ public struct MainView: View {
     }
 
     private func openGitTab(sessionName: String, directory: String, windowID: String, selectingDirectory: Bool = false) {
+        noteQuickForkUserNavigation()
         ensureGitStore(sessionName: sessionName, directoryPath: directory, selectingDirectory: selectingDirectory)
         let tabs = tabStore.tabs(hostID: nil, session: sessionName)
         if !tabs.isGitOpen {
@@ -6507,6 +6752,16 @@ public struct MainView: View {
     }
 
     private func selectTerminalWindow(stableId: String, synchronizeLayout: Bool = true, localOnly: Bool = false) {
+        let activeLeftWindowID: String? = if
+            currentRoomTabs?.selectedFileTabId != nil || currentRoomTabs?.selectedBrowserTabId != nil
+            || (selectedRemoteRoom == nil && (currentRoomTabs?.isGitSelected == true || showsLocalFileTree(for: selectedWindow))) {
+            nil
+        } else {
+            selectedRemoteRoom == nil ? selectedWindow?.stableId : selectedRemoteWindow?.stableId
+        }
+        if targetsRightPane || activeLeftWindowID != stableId {
+            noteQuickForkUserNavigation()
+        }
         guard ownsTerminal(hostID: selectedRemoteRoom?.hostId, windowID: stableId) else {
             coordinator.detachedWindows.focus(hostID: selectedRemoteRoom?.hostId, windowID: stableId)
             return
@@ -6898,6 +7153,7 @@ public struct MainView: View {
         case let .window(window):
             selectTerminalWindow(stableId: window.stableId)
         case .fileBrowser:
+            noteQuickForkUserNavigation()
             fileBrowserActiveWindowIds.insert(windowID)
             sessionTabs?.isGitSelected = false
             if fileBrowserStates[session.sessionName] == nil {
@@ -6983,6 +7239,9 @@ public struct MainView: View {
     /// same terminal after a session round-trip. Shared by the sidebar row
     /// button and session navigation.
     private func selectLocalRoom(_ session: LocalRoom) {
+        if selectedRemoteRoom != nil || currentLocalRoomName != session.sessionName {
+            noteQuickForkUserNavigation()
+        }
         sidebarCycleSession = nil
         settings.recordRoomVisit(host: .local, sessionName: session.sessionName)
         coordinator.recordLocalRoomInteraction(session)
@@ -7462,6 +7721,7 @@ public struct MainView: View {
 
     private func selectRemoteFileTab(_ id: UUID, hostID: String, sessionName: String) {
         guard let tabs = remoteRoomTabsStates[remoteTabsKey(hostId: hostID, sessionName: sessionName)] else { return }
+        noteQuickForkUserNavigation()
         tabStore.userDidSelectTab(hostID: hostID, session: sessionName)
         if tabs.rightSide.contains(.file(id)) {
             tabs.selectedRight = .file(id)
@@ -7546,6 +7806,7 @@ public struct MainView: View {
         let payload = TabDragPayload.file(tabId)
         let onRight = tabs.rightSide.contains(payload)
         let selectionChanged = onRight ? tabs.selectedRight != payload : tabs.selectedFileTabId != tabId
+        noteQuickForkUserNavigation()
         tabStore.userDidSelectTab(hostID: nil, session: sessionName, onRight: onRight)
         if tabs.directoryTabs[tabId] == nil, fileBrowserStates[sessionName] == nil {
             fileBrowserStates[sessionName] = FileBrowserState()
@@ -7589,6 +7850,7 @@ public struct MainView: View {
         default: break
         }
 
+        noteQuickForkUserNavigation()
         tabStore.userDidSelectTab(hostID: nil, session: sessionName, onRight: !tabs.rightSide.contains(payload))
         if case let .window(id) = payload {
             placeLocalTerminal(id, onRight: !tabs.rightSide.contains(payload), sessionName: sessionName, tabs: tabs)
@@ -7885,6 +8147,7 @@ public struct MainView: View {
         let payload = TabDragPayload.browser(tabId)
         let onRight = tabs.rightSide.contains(payload)
         let changed = onRight ? tabs.selectedRight != payload : tabs.selectedBrowserTabId != tabId
+        noteQuickForkUserNavigation()
         tabStore.userDidSelectTab(hostID: nil, session: sessionName, onRight: onRight)
         if tabs.selectLinkedBrowserTab(tabId) {
             if let windowId {
@@ -8622,6 +8885,9 @@ public struct MainView: View {
     }
 
     private func selectRemoteRoom(_ selection: RemoteRoomSelection) {
+        if selectedRemoteRoom != selection {
+            noteQuickForkUserNavigation()
+        }
         sidebarCycleSession = nil
         settings.recordRoomVisit(host: .remote(hostID: selection.hostId), sessionName: selection.sessionName)
         sidebarClockNow = Date()
@@ -8695,6 +8961,7 @@ public struct MainView: View {
     ) {
         let key = remoteTabsKey(hostId: hostId, sessionName: sessionName)
         guard let tabs = remoteRoomTabsStates[key] else { return }
+        noteQuickForkUserNavigation()
         tabStore.userDidSelectTab(hostID: hostId, session: sessionName)
         _ = tabs.selectLinkedBrowserTab(tabId)
     }
@@ -8926,6 +9193,7 @@ public struct MainView: View {
         default: break
         }
 
+        noteQuickForkUserNavigation()
         let movesRight = !tabs.rightSide.contains(payload)
         let wasSelectedRight = tabs.selectedRight == payload
         if !movesRight {
@@ -9863,13 +10131,23 @@ public struct MainView: View {
                 }
                 return try await coordinator.prepareAgentFork(source, includeHandoffPreview: false, awaitModelCatalog: true)
             },
-            fork: { request in try await createAgentFork(request, hostID: hostID, inputState: inputState) }
+            fork: { request in _ = try await createAgentFork(request, hostID: hostID, inputState: inputState) }
         )
     }
 
-    private func createAgentFork(_ request: ForkAgentSession, hostID: String?, inputState: ViewerWorkspaceInputState?, besideSource: Bool = false) async throws {
+    @discardableResult
+    private func createAgentFork(
+        _ request: ForkAgentSession,
+        hostID: String?,
+        inputState: ViewerWorkspaceInputState?,
+        besideSource: Bool = false,
+        quickForkOrigin: QuickForkOrigin? = nil,
+        quickForkRequestID: UUID? = nil
+    ) async throws -> AgentForkPresentationOutcome {
         guard !isCreatingAgentTab else { throw AgentForkError("An Agent tab is already being created. Please wait.") }
-        recordUserTabSelection()
+        if quickForkOrigin == nil {
+            recordUserTabSelection()
+        }
         isCreatingAgentTab = true
         defer { isCreatingAgentTab = false }
         let paneID: String
@@ -9891,6 +10169,16 @@ public struct MainView: View {
             let response = try await connection.sendCommand(request, paneId: "", timeout: ForkAgentSession.commandTimeout, inputBinding: inputState?.binding(paneID: request.source.paneID) ?? .unavailable).get()
             guard let newPane = response.paneId else { throw AgentForkError("Host returned no new pane. Check its tabs before retrying.") }
             paneID = newPane
+            if quickForkOrigin != nil {
+                let scope = quickForkScope(hostID: hostID, source: request.source)
+                coordinator.detachedWindows.quickForkWindowGuard.recordCreatedPane(
+                    hostID: scope.hostID,
+                    sessionName: scope.sessionName,
+                    serverID: scope.serverID,
+                    sessionID: scope.sessionID,
+                    paneID: paneID
+                )
+            }
             await connection.relayClient.requestSessionState()
             for _ in 0..<PaneSurfaceRetry.attempts {
                 _ = try sessionBinding.expectedPane(current: connection.relayClient.workspaceInputState.sessionBinding(name: request.source.sessionName))
@@ -9898,45 +10186,161 @@ public struct MainView: View {
                     let window = coordinator.remoteRoomStore?.windows(for: hostID).first(where: {
                         $0.sessionName == request.source.sessionName && $0.panes.contains(where: { $0.paneId == paneID })
                     }) {
-                    presentAgentFork(windowID: window.stableId, source: request.source, hostID: hostID, besideSource: besideSource, existingPaneID: request.returnToHandoffID == nil ? nil : paneID)
-                    return
+                    return presentAgentFork(
+                        windowID: window.stableId,
+                        source: request.source,
+                        hostID: hostID,
+                        besideSource: besideSource,
+                        quickForkOrigin: quickForkOrigin,
+                        quickForkRequestID: quickForkRequestID,
+                        existingPaneID: request.returnToHandoffID == nil ? nil : paneID
+                    )
                 }
                 try await Task.sleep(for: PaneSurfaceRetry.delay)
             }
         } else {
             paneID = try await coordinator.forkAgentSession(request)
+            if quickForkOrigin != nil {
+                let scope = quickForkScope(hostID: nil, source: request.source)
+                coordinator.detachedWindows.quickForkWindowGuard.recordCreatedPane(
+                    hostID: scope.hostID,
+                    sessionName: scope.sessionName,
+                    serverID: scope.serverID,
+                    sessionID: scope.sessionID,
+                    paneID: paneID
+                )
+            }
             if let window = await PaneSurfaceRetry.localWindow(containing: paneID, windows: { tmuxService.windows }, refresh: { _ = await tmuxService.refreshPanes() }) {
                 guard
                     let identity = request.source.workspaceIdentity,
                     window.panes.contains(where: { $0.workspaceIdentity?.isSameSession(as: identity) == true }) else {
                     throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
                 }
-                presentAgentFork(windowID: window.stableId, source: request.source, hostID: nil, besideSource: besideSource, existingPaneID: request.returnToHandoffID == nil ? nil : paneID)
-                return
+                return presentAgentFork(
+                    windowID: window.stableId,
+                    source: request.source,
+                    hostID: nil,
+                    besideSource: besideSource,
+                    quickForkOrigin: quickForkOrigin,
+                    quickForkRequestID: quickForkRequestID,
+                    existingPaneID: request.returnToHandoffID == nil ? nil : paneID
+                )
             }
         }
         attachError = "Fork created but not visible yet. Select its tab when it appears; do not create another Fork."
+        return .notVisibleYet
     }
 
-    private func presentAgentFork(windowID: String, source: AgentForkSource, hostID: String?, besideSource: Bool, existingPaneID: String? = nil) {
+    @discardableResult
+    private func presentAgentFork(
+        windowID: String,
+        source: AgentForkSource,
+        hostID: String?,
+        besideSource: Bool,
+        quickForkOrigin: QuickForkOrigin? = nil,
+        quickForkRequestID: UUID? = nil,
+        existingPaneID: String? = nil
+    ) -> AgentForkPresentationOutcome {
         if let existingPaneID {
             let pane = hostID.flatMap { coordinator.remoteRoomStore?.paneState(for: existingPaneID, hostId: $0) }
                 ?? (hostID == nil ? windowManager.paneStates[existingPaneID] : nil)
             if let pane {
                 showSourcePane(pane, hostID: hostID)
             }
-            return
+            return .presentedForeground
         }
+
+        if let origin = quickForkOrigin {
+            recordRecentQuickForkWindow(hostID: hostID, source: source, windowID: windowID, requestID: quickForkRequestID)
+            let snapshot = currentQuickForkInteractionSnapshot()
+            if let quickForkRequestID, quickForkTracking?.requestID == quickForkRequestID {
+                quickForkTracking?.observe(snapshot)
+            }
+            let didUserInterrupt = quickForkRequestID.flatMap {
+                quickForkTracking?.requestID == $0 ? quickForkTracking?.didUserInterrupt : nil
+            } ?? false
+            if let quickForkRequestID, quickForkTracking?.requestID == quickForkRequestID {
+                quickForkTracking?.isInFlight = false
+            }
+            let live = currentQuickForkLiveState(for: origin, snapshot: snapshot)
+            let createdOwnerID = coordinator.detachedWindows.owner(hostID: hostID, windowID: windowID)
+            let returnedToMain = coordinator.detachedWindows.quickForkWindowGuard.wasExplicitlyReturnedToMain(
+                requestID: quickForkRequestID,
+                hostID: hostID,
+                windowID: windowID
+            )
+            let resolution = origin.resolveOwnership(
+                currentWorkspaceID: detachedWorkspace?.id,
+                createdWindowOwnerID: createdOwnerID,
+                wasExplicitlyReturnedToMain: returnedToMain,
+                live: live,
+                didUserInterrupt: didUserInterrupt
+            )
+            switch resolution {
+            case .claimedElsewhere:
+                return .createdInBackground
+            case let .proceed(decision, needsAdoption):
+                if needsAdoption {
+                    let adopted = adoptCreatedWindow(
+                        hostID: hostID,
+                        windowID: windowID,
+                        select: decision.selectsDetachedWindow,
+                        onlyIfUnowned: true
+                    )
+                    guard adopted else { return .createdInBackground }
+                } else if
+                    let detachedWorkspace,
+                    decision.selectsDetachedWindow,
+                    let target = DetachedTerminalTarget(hostID: hostID, windowID: windowID) {
+                    detachedWorkspace.select(target)
+                }
+                switch decision {
+                case .background:
+                    return .createdInBackground
+                case .foregroundLeftTab:
+                    selectTerminalWindow(stableId: windowID)
+                    return .presentedForeground
+                case .foregroundRightTab:
+                    let tabs = tabStore.tabs(hostID: hostID, session: source.sessionName)
+                    if detachedWorkspace == nil {
+                        if let hostID {
+                            let members = remoteRoomWindows(hostId: hostID, sessionName: source.sessionName).map(\.stableId)
+                            tabs.placeRemoteTerminal(windowID, onRight: true, sessionWindowIDs: members)
+                            tabs.selectRemoteRightTerminal(windowID)
+                        } else {
+                            recordUserTabSelection(onRight: true)
+                            placeLocalTerminal(windowID, onRight: true, sessionName: source.sessionName, tabs: tabs)
+                        }
+                    }
+                    tabs.showForkOnRight(forkWindowID: windowID)
+                    focusRightTerminal(windowID)
+                    return .presentedForeground
+                case .foregroundSplitBesideSource:
+                    presentForkSplitBesideSource(windowID: windowID, source: source, hostID: hostID)
+                    return .presentedForeground
+                }
+            }
+        }
+
         // A whole-window selection callback would replace the split's left source.
         adoptCreatedWindow(hostID: hostID, windowID: windowID, select: !besideSource)
         guard
             selectedRemoteRoom?.hostId == hostID,
-            (selectedRemoteRoom?.sessionName ?? currentLocalRoomName) == source.sessionName else { return }
+            (selectedRemoteRoom?.sessionName ?? currentLocalRoomName) == source.sessionName else {
+            return .createdInBackground
+        }
         guard besideSource else {
             selectTerminalWindow(stableId: windowID)
-            return
+            return .presentedForeground
         }
-        guard ownsTerminal(hostID: hostID, windowID: source.windowID) else { return }
+        guard ownsTerminal(hostID: hostID, windowID: source.windowID) else {
+            return .createdInBackground
+        }
+        presentForkSplitBesideSource(windowID: windowID, source: source, hostID: hostID)
+        return .presentedForeground
+    }
+
+    private func presentForkSplitBesideSource(windowID: String, source: AgentForkSource, hostID: String?) {
         let tabs = tabStore.tabs(hostID: hostID, session: source.sessionName)
         if detachedWorkspace == nil {
             if let hostID {

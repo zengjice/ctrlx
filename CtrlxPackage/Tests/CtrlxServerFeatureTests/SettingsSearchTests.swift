@@ -1,3 +1,5 @@
+import CtrlxCommon
+import Dependencies
 import Testing
 @testable import CtrlxServerFeature
 
@@ -11,6 +13,10 @@ struct SettingsSearchTests {
         ("Agent Chat", .appearance, .agentChat),
         ("双视图", .appearance, .agentChat),
         ("休眠", .general, .behavior),
+        ("Open Quick Fork in split tab", .general, .behavior),
+        ("Quick Fork", .general, .behavior),
+        ("快速 分屏", .general, .behavior),
+        ("分栏 fork", .general, .behavior),
         ("tmux socket", .general, .tmux),
         ("provider", .agents, .agentProviders),
         ("yolo", .agents, .agentBehavior),
@@ -82,6 +88,24 @@ struct SettingsSearchTests {
             let item = try #require(SettingsSearchItem.matching(query).first)
             #expect(item.tab == .voiceInput)
             #expect(item.section == .voiceInput)
+        }
+    }
+
+    @MainActor
+    @Test("Open Quick Fork in split tab defaults to false and persists across AppSettings reloads")
+    func quickForkSplitSettingDefaultAndPersistence() {
+        let preferences = PreferencesService.inMemory()
+        withDependencies {
+            $0[PreferencesService.self] = preferences
+        } operation: {
+            let initial = AppSettings()
+            #expect(!initial.openQuickForkInSplit)
+
+            initial.openQuickForkInSplit = true
+            #expect(AppSettings().openQuickForkInSplit)
+
+            initial.openQuickForkInSplit = false
+            #expect(!AppSettings().openQuickForkInSplit)
         }
     }
 }

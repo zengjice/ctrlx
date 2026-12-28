@@ -53,6 +53,7 @@ final class DetachedTerminalWindows {
     var mainRequest: Request?
     var restoredWindowIDs: [UUID] = []
     @ObservationIgnored weak var mainWindow: NSWindow?
+    @ObservationIgnored var quickForkWindowGuard = QuickForkActiveWindowGuard()
     @ObservationIgnored var restoredFrames: [UUID: CGRect] = [:]
     @ObservationIgnored var restoredMainFrame: CGRect?
     @ObservationIgnored private var windows: [UUID: NSWindow] = [:]
@@ -77,6 +78,7 @@ final class DetachedTerminalWindows {
         let workspace = DetachedTerminalWorkspace(target: target)
         workspaces[workspace.id] = workspace
         positions[workspace.id] = position
+        quickForkWindowGuard.clearUserReturnedToMain(target)
         return true
     }
 
@@ -158,6 +160,9 @@ final class DetachedTerminalWindows {
         destination.members = members
         workspaces[destination.id] = destination
         positions[destination.id] = position
+        for member in members {
+            quickForkWindowGuard.clearUserReturnedToMain(member)
+        }
         mainTabs.moveSession(hostID: hostID, session: name, to: destination.tabs, selection: selection)
         presentationRevision += 1
         return destination
@@ -169,6 +174,7 @@ final class DetachedTerminalWindows {
         _ target: DetachedTerminalTarget,
         into workspaceID: UUID,
         select: Bool = true,
+        allowStealingFromOtherWorkspace: Bool = true,
         session: (DetachedTerminalTarget) -> String?
     ) -> Bool {
         guard
@@ -177,11 +183,13 @@ final class DetachedTerminalWindows {
             destination.resolvedSession(using: session) == sourceSession else { return false }
         destination.sessionName = sourceSession
         if let old = workspace(containing: target), old !== destination {
+            guard allowStealingFromOtherWorkspace else { return false }
             old.members.removeAll { $0 == target }
         }
         if !destination.members.contains(target) {
             destination.members.append(target)
         }
+        quickForkWindowGuard.clearUserReturnedToMain(target)
         if select {
             destination.select(target)
         }
@@ -214,6 +222,7 @@ final class DetachedTerminalWindows {
     func returnToMain(_ target: DetachedTerminalTarget) {
         guard let workspace = workspace(containing: target) else { return }
         workspace.members.removeAll { $0 == target }
+        quickForkWindowGuard.recordUserReturnedToMain(target)
         closeEmptyWorkspaces()
     }
 
@@ -439,6 +448,13 @@ final class DetachedTerminalWindows {
             }
         }
         guard source.move(drag.tab, to: destination) else { return false }
+        if case let .window(id) = drag.tab, let target = DetachedTerminalTarget(hostID: drag.hostID, windowID: id) {
+            if destinationID == nil {
+                quickForkWindowGuard.recordUserReturnedToMain(target)
+            } else {
+                quickForkWindowGuard.clearUserReturnedToMain(target)
+            }
+        }
         if let destinationID, let group = workspaces[destinationID] {
             group.sessionName = drag.sessionName
             group.selection = drag.tab
@@ -520,6 +536,9 @@ final class DetachedTerminalWindows {
         positions.removeValue(forKey: id)
         workspaces[id]?.tabs.capturePresentation?()
         guard let workspace = workspaces.removeValue(forKey: id) else { return }
+        for target in workspace.members {
+            quickForkWindowGuard.recordUserReturnedToMain(target)
+        }
         for (session, tabs) in workspace.tabs.local {
             if workspace.isSessionWindow {
                 let selection = mainTabs.recoverySelection.flatMap { $0.hostID == nil && $0.sessionName == session ? workspace.tabs.recoverySelection : nil }
