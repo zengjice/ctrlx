@@ -32,10 +32,23 @@
         let close: () -> Void
         @Binding var isEditingPhrase: Bool
 
-        @ScaledMetric(relativeTo: .subheadline) private var minimumButtonWidth: CGFloat = 112
+        @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+        @ScaledMetric(relativeTo: .subheadline) private var scaledCardHeight: CGFloat = QuickPhraseGridLayout.iosBaseCardHeight
         @State private var hasSubmitted = false
         @State private var errorMessage: String?
         @State private var editingPhrase: QuickPhrase?
+
+        private var isAccessibilitySize: Bool {
+            dynamicTypeSize.isAccessibilitySize
+        }
+
+        private var cardHeight: CGFloat {
+            QuickPhraseGridLayout.resolvedIOSCardHeight(scaledCardHeight)
+        }
+
+        private var reorderAxis: Axis {
+            QuickPhraseGridLayout.reorderAxis(isAccessibilitySize: isAccessibilitySize)
+        }
 
         private var unavailableReason: String? {
             guard capturedContext.hasSameInput(as: currentContext) else {
@@ -57,10 +70,17 @@
 
         private var phraseList: some View {
             VStack(spacing: 0) {
-                TerminalQuickActionPanelHeader(title: "Quick Phrases", close: close)
+                TerminalQuickActionPanelHeader(title: "Quick Phrases", close: close) {
+                    Button { beginEditing(nil) } label: {
+                        Label("Add Phrase", symbol: .plus).labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.ctrlxToolbarIcon)
+                    .disabled(store.loadError != nil)
+                    .accessibilityIdentifier("terminal-quick-phrase-add")
+                }
                 Divider()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 10) {
                         if let message = store.loadError ?? unavailableReason {
                             Text(message)
                                 .font(.footnote)
@@ -71,55 +91,86 @@
                                 "No Quick Phrases",
                                 symbol: .textBubbleFill,
                                 description: "Add phrases to reuse in any terminal window."
-                            )
-                        }
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: minimumButtonWidth), spacing: 8)], spacing: 8) {
-                            ForEach(store.phrases) { phrase in
-                                Button { send(phrase) } label: {
-                                    Text(phrase.text)
-                                        .font(.subheadline.weight(.medium))
-                                        .fixedSize(horizontal: false, vertical: true)
-                                        .frame(maxWidth: .infinity, minHeight: 36)
+                            ) {
+                                Button { beginEditing(nil) } label: {
+                                    Label("Add Phrase", symbol: .plus)
                                 }
-                                // Offline phrases remain manageable; send() checks availability.
-                                .disabled(hasSubmitted || store.loadError != nil)
-                                .foregroundStyle(unavailableReason == nil ? Color.primary : .secondary)
-                                .accessibilityIdentifier("terminal-quick-phrase-\(phrase.id)")
-                                .contextMenu {
-                                    Button {
-                                        beginEditing(phrase)
-                                    } label: {
-                                        Label("Edit", symbol: .pencil)
-                                    }
-                                    Button(role: .destructive) {
-                                        remove(phrase)
-                                    } label: {
-                                        Label("Delete", symbol: .trash)
-                                    }
+                                .buttonStyle(.bordered)
+                                .disabled(store.loadError != nil)
+                                .accessibilityIdentifier("terminal-quick-phrase-empty-add")
+                            }
+                        } else {
+                            LazyVGrid(
+                                columns: QuickPhraseGridLayout.columns(isAccessibilitySize: isAccessibilitySize),
+                                spacing: QuickPhraseGridLayout.gridSpacing
+                            ) {
+                                ForEach(store.phrases) { phrase in
+                                    phraseCard(phrase)
                                 }
-                                .quickPhraseReordering(phrase, store: store) { errorMessage = $0 }
                             }
-                            Button { beginEditing(nil) } label: {
-                                Label("Add Phrase", symbol: .plus)
-                                    .font(.subheadline.weight(.medium))
-                                    .frame(maxWidth: .infinity, minHeight: 36)
-                            }
-                            .disabled(store.loadError != nil)
-                            .accessibilityIdentifier("terminal-quick-phrase-add")
+                            Text("Tap to send with Return. Drag to reorder. Long-press to preview, Edit, or Delete. Existing terminal input is kept.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.roundedRectangle(radius: 12))
-                        .tint(.primary)
-                        Text("Tap to send and Return. Drag onto a highlighted tile to reorder; its number shows the new position. Long-press to Edit or Delete. Existing terminal input is kept.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
                         if let errorMessage {
                             Text(errorMessage).font(.footnote).foregroundStyle(.red)
                         }
                     }
-                    .padding(16)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
                 }
             }
+        }
+
+        private func phraseCard(_ phrase: QuickPhrase) -> some View {
+            let radius = QuickPhraseGridLayout.cardCornerRadius
+            return Button { send(phrase) } label: {
+                Text(phrase.text)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(QuickPhraseGridLayout.cardLineLimit)
+                    .truncationMode(.tail)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, minHeight: cardHeight, maxHeight: cardHeight, alignment: .leading)
+                    .ctrlxSurface(.card, cornerRadius: radius)
+                    .contentShape(.rect(cornerRadius: radius))
+            }
+            .buttonStyle(.ctrlxPressable(pressedScale: 0.98, cornerRadius: radius))
+            // Offline phrases remain manageable; send() checks availability.
+            .disabled(hasSubmitted || store.loadError != nil)
+            .foregroundStyle(unavailableReason == nil ? Color.primary : .secondary)
+            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .accessibilityIdentifier("terminal-quick-phrase-\(phrase.id)")
+            .contextMenu {
+                Button {
+                    beginEditing(phrase)
+                } label: {
+                    Label("Edit", symbol: .pencil)
+                }
+                Button(role: .destructive) {
+                    remove(phrase)
+                } label: {
+                    Label("Delete", symbol: .trash)
+                }
+            } preview: {
+                phrasePreview(phrase)
+            }
+            .quickPhraseReordering(phrase, store: store, axis: reorderAxis) { errorMessage = $0 }
+        }
+
+        private func phrasePreview(_ phrase: QuickPhrase) -> some View {
+            Text(QuickPhraseGridLayout.contextPreviewText(for: phrase.text))
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(unavailableReason == nil ? Color.primary : .secondary)
+                .lineLimit(QuickPhraseGridLayout.previewLineLimit)
+                .truncationMode(.middle)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minWidth: 220, idealWidth: 280, maxWidth: 320, alignment: .leading)
+                .padding(14)
+                .ctrlxSurface(.card, cornerRadius: CtrlxCornerRadius.md)
         }
 
         private func send(_ phrase: QuickPhrase) {
@@ -134,8 +185,11 @@
         }
 
         private func remove(_ phrase: QuickPhrase) {
-            do { try store.remove(phrase.id) }
-            catch { errorMessage = error.localizedDescription }
+            do {
+                try store.remove(phrase.id)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
 
         private func beginEditing(_ phrase: QuickPhrase?) {

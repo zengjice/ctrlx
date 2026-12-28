@@ -1,6 +1,7 @@
 import CtrlxNetworking
 import Dependencies
 import Foundation
+import SwiftUI
 import Testing
 @testable import CtrlxCommon
 
@@ -244,5 +245,64 @@ struct QuickPhraseReorderingTests {
         let legacy = try JSONDecoder().decode(QuickPhraseSyncMessage.self, from: JSONEncoder().encode(old))
         #expect(legacy.ordering == nil)
         #expect(legacy.records == library.records)
+    }
+
+    @Test("Two-column standard layout uses horizontal reorder; accessibility single-column switches to vertical")
+    func gridLayoutColumnsAndReorderAxis() {
+        #expect(QuickPhraseGridLayout.columnCount(isAccessibilitySize: false) == 2)
+        #expect(QuickPhraseGridLayout.columns(isAccessibilitySize: false).count == 2)
+        #expect(QuickPhraseGridLayout.reorderAxis(isAccessibilitySize: false) == .horizontal)
+        #expect(QuickPhraseGridLayout.indicatorAlignment(axis: .horizontal, side: .before) == .leading)
+        #expect(QuickPhraseGridLayout.indicatorAlignment(axis: .horizontal, side: .after) == .trailing)
+
+        let size = CGSize(width: 168, height: 58)
+        #expect(QuickPhraseGridLayout.insertionSide(location: CGPoint(x: 30, y: 50), size: size, axis: .horizontal) == .before)
+        #expect(QuickPhraseGridLayout.insertionSide(location: CGPoint(x: 130, y: 5), size: size, axis: .horizontal) == .after)
+
+        #expect(QuickPhraseGridLayout.columnCount(isAccessibilitySize: true) == 1)
+        #expect(QuickPhraseGridLayout.columns(isAccessibilitySize: true).count == 1)
+        #expect(QuickPhraseGridLayout.reorderAxis(isAccessibilitySize: true) == .vertical)
+        #expect(QuickPhraseGridLayout.indicatorAlignment(axis: .vertical, side: .before) == .top)
+        #expect(QuickPhraseGridLayout.indicatorAlignment(axis: .vertical, side: .after) == .bottom)
+        #expect(QuickPhraseGridLayout.insertionSide(location: CGPoint(x: 150, y: 12), size: size, axis: .vertical) == .before)
+        #expect(QuickPhraseGridLayout.insertionSide(location: CGPoint(x: 10, y: 46), size: size, axis: .vertical) == .after)
+
+        // Dynamic Type height stays >= 44pt touch target and scales cleanly upward.
+        #expect(QuickPhraseGridLayout.resolvedIOSCardHeight(32) == 48)
+        #expect(QuickPhraseGridLayout.resolvedIOSCardHeight(58) == 58)
+        #expect(QuickPhraseGridLayout.resolvedIOSCardHeight(81.2) == 82)
+
+        // Default iPhone viewport (~351pt scroll area) fits 5 full rows (10 cards);
+        // Mac scroll area (280pt maxHeight) fits 4 full rows (8 cards).
+        let iosFiveRows = 12 + (5 * QuickPhraseGridLayout.iosBaseCardHeight) + (4 * QuickPhraseGridLayout.gridSpacing)
+        let macFourRows = 4 + (4 * QuickPhraseGridLayout.macCardHeight) + (3 * QuickPhraseGridLayout.gridSpacing)
+        #expect(iosFiveRows <= 351)
+        #expect(macFourRows <= 280)
+    }
+
+    @Test("Long-press preview preserves full normal phrases and keeps trailing distinctions on very long similar phrases")
+    func contextPreviewPreservesFullAndDistinguishesLongSimilarPhrases() {
+        let shortPhrase = "提交修改"
+        let mediumPhrase = "把报告整理成飞书文档，放到个人文档库，并在飞书群里同步给所有人 👩‍💻"
+        #expect(QuickPhraseGridLayout.contextPreviewText(for: shortPhrase) == shortPhrase)
+        #expect(QuickPhraseGridLayout.contextPreviewText(for: mediumPhrase) == mediumPhrase)
+
+        let sharedPrefix = String(repeating: "请按规范检查当前分支代码改动并补充测试验证 ", count: 9)
+        let stagingPhrase = sharedPrefix + "最终发布到 staging 泳道并通知研发群 👩‍💻"
+        let prodPhrase = sharedPrefix + "最终发布到 production 生产环境并归档报告 🚀"
+        #expect(stagingPhrase.count > QuickPhraseGridLayout.previewMaxCharacters)
+        #expect(prodPhrase.count > QuickPhraseGridLayout.previewMaxCharacters)
+
+        let stagingPreview = QuickPhraseGridLayout.contextPreviewText(for: stagingPhrase)
+        let prodPreview = QuickPhraseGridLayout.contextPreviewText(for: prodPhrase)
+        #expect(stagingPreview != prodPreview)
+        #expect(stagingPreview.count <= QuickPhraseGridLayout.previewMaxCharacters)
+        #expect(prodPreview.count <= QuickPhraseGridLayout.previewMaxCharacters)
+        #expect(stagingPreview.contains("…"))
+        #expect(prodPreview.contains("…"))
+        #expect(stagingPreview.hasPrefix("请按规范检查"))
+        #expect(prodPreview.hasPrefix("请按规范检查"))
+        #expect(stagingPreview.hasSuffix("staging 泳道并通知研发群 👩‍💻"))
+        #expect(prodPreview.hasSuffix("production 生产环境并归档报告 🚀"))
     }
 }

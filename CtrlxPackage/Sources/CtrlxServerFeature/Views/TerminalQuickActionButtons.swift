@@ -303,7 +303,7 @@ private struct MacAgentCommandPanel: View {
 }
 
 @MainActor
-private struct MacQuickPhrasePanel: View {
+struct MacQuickPhrasePanel: View {
     let store: QuickPhraseStore
     let targetLabel: String
     let unavailableReason: String?
@@ -327,6 +327,7 @@ private struct MacQuickPhrasePanel: View {
                     Label("Add Phrase", symbol: .plus)
                 }
                 .disabled(store.loadError != nil || showsEditor)
+                .accessibilityIdentifier("terminal-quick-phrase-add")
             }
             Text(targetLabel).font(.caption).foregroundStyle(.secondary)
             if let reason = store.loadError ?? error ?? unavailableReason {
@@ -350,39 +351,17 @@ private struct MacQuickPhrasePanel: View {
                 Text("No saved phrases yet.").foregroundStyle(.secondary).padding(.vertical, 16)
             } else {
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 145))], spacing: 8) {
+                    LazyVGrid(
+                        columns: QuickPhraseGridLayout.columns(isAccessibilitySize: false),
+                        spacing: QuickPhraseGridLayout.gridSpacing
+                    ) {
                         ForEach(store.phrases) { phrase in
-                            Button { submit(phrase) } label: {
-                                Text(phrase.text)
-                                    .lineLimit(3)
-                                    .frame(maxWidth: .infinity, minHeight: 30)
-                            }
-                            .buttonStyle(.bordered)
-                            .help(phrase.text)
-                            // Keep the button enabled for its context menu while
-                            // offline; submission itself checks live availability.
-                            .foregroundStyle(unavailableReason == nil ? Color.primary : .secondary)
-                            .contextMenu {
-                                Button {
-                                    beginEditing(phrase)
-                                } label: {
-                                    Label("Edit", symbol: .pencil)
-                                }
-                                .disabled(store.loadError != nil || showsEditor)
-                                Button(role: .destructive) {
-                                    do {
-                                        try store.remove(phrase.id)
-                                    } catch {
-                                        self.error = error.localizedDescription
-                                    }
-                                } label: {
-                                    Label("Delete", symbol: .trash)
-                                }
-                            }
-                            .quickPhraseReordering(phrase, store: store) { error = $0 }
+                            phraseCard(phrase)
                         }
                     }
+                    .padding(2)
                 }
+                .scrollBounceBehavior(.basedOnSize)
                 .frame(maxHeight: 280)
                 Text("Drag phrases to reorder. Right-click to Edit or Delete.")
                     .font(.caption)
@@ -391,6 +370,52 @@ private struct MacQuickPhrasePanel: View {
         }
         .padding(16)
         .frame(width: 380)
+    }
+
+    private func phraseCard(_ phrase: QuickPhrase) -> some View {
+        let radius = QuickPhraseGridLayout.cardCornerRadius
+        return Button { submit(phrase) } label: {
+            Text(phrase.text)
+                .font(.callout.weight(.medium))
+                .lineLimit(QuickPhraseGridLayout.cardLineLimit)
+                .truncationMode(.tail)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(
+                    maxWidth: .infinity,
+                    minHeight: QuickPhraseGridLayout.macCardHeight,
+                    maxHeight: QuickPhraseGridLayout.macCardHeight,
+                    alignment: .leading
+                )
+                .ctrlxSurface(.card, cornerRadius: radius)
+                .contentShape(.rect(cornerRadius: radius))
+        }
+        .buttonStyle(.ctrlxPressable(pressedScale: 0.98, showsHoverHighlight: true, cornerRadius: radius))
+        .help(phrase.text)
+        // Keep the button enabled for its context menu while
+        // offline; submission itself checks live availability.
+        .foregroundStyle(unavailableReason == nil ? Color.primary : .secondary)
+        .accessibilityIdentifier("terminal-quick-phrase-\(phrase.id)")
+        .contextMenu {
+            Button {
+                beginEditing(phrase)
+            } label: {
+                Label("Edit", symbol: .pencil)
+            }
+            .disabled(store.loadError != nil || showsEditor)
+            Button(role: .destructive) {
+                do {
+                    try store.remove(phrase.id)
+                } catch {
+                    self.error = error.localizedDescription
+                }
+            } label: {
+                Label("Delete", symbol: .trash)
+            }
+        }
+        .quickPhraseReordering(phrase, store: store, axis: .horizontal) { error = $0 }
     }
 
     private func savePhrase() {

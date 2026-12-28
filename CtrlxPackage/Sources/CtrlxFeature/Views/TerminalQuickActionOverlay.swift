@@ -194,9 +194,20 @@
     /// navigation environment, so they must not introduce another NavigationStack
     /// or use the environment dismiss action to implement panel-local navigation.
     @MainActor
-    struct TerminalQuickActionPanelHeader: View {
+    struct TerminalQuickActionPanelHeader<Trailing: View>: View {
         let title: LocalizedStringKey
         let close: () -> Void
+        @ViewBuilder let trailing: () -> Trailing
+
+        init(
+            title: LocalizedStringKey,
+            close: @escaping () -> Void,
+            @ViewBuilder trailing: @escaping () -> Trailing
+        ) {
+            self.title = title
+            self.close = close
+            self.trailing = trailing
+        }
 
         var body: some View {
             VStack(spacing: 4) {
@@ -205,9 +216,10 @@
                     .frame(width: 36, height: 4)
                     .padding(.top, 8)
                     .accessibilityHidden(true)
-                HStack {
+                HStack(spacing: 4) {
                     Text(title).font(.headline)
                     Spacer()
+                    trailing()
                     Button(action: close) {
                         Label("Close", symbol: .xmark).labelStyle(.iconOnly)
                     }
@@ -217,6 +229,12 @@
                 .padding(.horizontal, 16)
                 .padding(.bottom, 8)
             }
+        }
+    }
+
+    extension TerminalQuickActionPanelHeader where Trailing == EmptyView {
+        init(title: LocalizedStringKey, close: @escaping () -> Void) {
+            self.init(title: title, close: close, trailing: { EmptyView() })
         }
     }
 #endif
