@@ -7,6 +7,17 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.61 — Vault access preferences and smoother Mac workflows
+
+- Set Remote or Touch ID access per Vault provider, with policy and sync
+  commands in the CLI and access status in Mac Settings.
+- Open the active Workflow from the toolbar and preselect the current Agent
+  when drafting a new run.
+- Fix loading in floating Workflow panels and pause polling and voice capture
+  when the panel is hidden.
+- Improve sidebar switching, room notes saving, and floating panel dragging.
+- Keep the iOS root tab bar hidden inside an Agent room.
+
 ## 3.1.60 — Workflow capture and browser reliability
 
 - Fix a crash when capturing multiple Workflow terminal panes in Release builds,
