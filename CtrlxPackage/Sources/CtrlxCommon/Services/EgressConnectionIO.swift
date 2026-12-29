@@ -74,6 +74,88 @@ public enum EgressSecurityHelpers {
 
     /// Reusable Swift Concurrency helpers over `Network.framework` `NWConnection`.
     public enum EgressConnectionIO {
+        /// TCP parameters with OS-level keepalive enabled so silently dropped half-open
+        /// connections (without FIN/RST) are reaped automatically without disrupting
+        /// quiet long-lived SSE/gRPC streams.
+        public static func makeTCPParameters(allowLocalEndpointReuse: Bool = false) -> NWParameters {
+            let tcp = NWProtocolTCP.Options()
+            tcp.enableKeepalive = true
+            tcp.keepaliveIdle = 60
+            tcp.keepaliveInterval = 15
+            tcp.keepaliveCount = 4
+            let params = NWParameters(tls: nil, tcp: tcp)
+            if allowLocalEndpointReuse {
+                params.allowLocalEndpointReuse = true
+            }
+            return params
+        }
+
+        /// Installs a continuous terminal-failure observer on an established `NWConnection`.
+        /// Fires `onFailure` at most once if the connection transitions to `.failed(_)`
+        /// (including OS TCP keepalive timeouts while parked in `waitForReadWindow` without
+        /// active read/write I/O). Call `clearTerminalFailureObserver(on:)` before intentional
+        /// local cancellation or graceful EOF drain (Review #2).
+        public static func watchTerminalFailure(
+            on connection: NWConnection,
+            onFailure: @escaping @Sendable () -> Void
+        ) {
+            let fired = EgressOneShotFlag()
+            connection.stateUpdateHandler = { state in
+                if case .failed = state {
+                    guard fired.trySet() else { return }
+                    connection.stateUpdateHandler = nil
+                    onFailure()
+                }
+            }
+            if case .failed = connection.state {
+                guard fired.trySet() else { return }
+                connection.stateUpdateHandler = nil
+                onFailure()
+            }
+        }
+
+        /// Clears any installed terminal-failure observer before intentional close or EOF drain.
+        public static func clearTerminalFailureObserver(on connection: NWConnection) {
+            connection.stateUpdateHandler = nil
+        }
+
+        /// Returns `true` if `connection` has already entered a terminal `.failed` or `.cancelled` state.
+        public static func isTerminated(_ connection: NWConnection) -> Bool {
+            switch connection.state {
+            case .failed,
+                 .cancelled:
+                true
+            default:
+                false
+            }
+        }
+
+        /// Installs a one-shot observer for terminal `.failed` or `.cancelled` transitions on
+        /// `connection` without issuing an extra `receive()` call. Used during pre-active
+        /// admission waits so peer TCP RST immediately releases reserved drain slots (Review #3①-B).
+        public static func watchTermination(
+            on connection: NWConnection,
+            onTerminated: @escaping @Sendable () -> Void
+        ) {
+            let fired = EgressOneShotFlag()
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .failed,
+                     .cancelled:
+                    guard fired.trySet() else { return }
+                    connection.stateUpdateHandler = nil
+                    onTerminated()
+                default:
+                    break
+                }
+            }
+            if isTerminated(connection) {
+                guard fired.trySet() else { return }
+                connection.stateUpdateHandler = nil
+                onTerminated()
+            }
+        }
+
         /// Starts `connection` on `queue` and awaits `.ready` with bounded timeout and
         /// fail-fast handling for terminal `.waiting` errors (e.g. `ECONNREFUSED`).
         public static func start(

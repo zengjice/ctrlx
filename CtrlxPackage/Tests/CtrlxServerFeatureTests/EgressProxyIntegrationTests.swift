@@ -3,6 +3,7 @@ import CryptoKit
 import CtrlxCommon
 import CtrlxEncryption
 import CtrlxNetworking
+import Darwin
 import Dependencies
 import Foundation
 import Network
@@ -10,7 +11,7 @@ import Testing
 import Vapor
 @testable import CtrlxServerFeature
 
-@Suite("Egress Proxy Security, Policies and End-to-End Dual Protocol")
+@Suite("Egress Proxy Security, Policies and End-to-End Dual Protocol", .serialized)
 struct EgressProxyIntegrationTests {
     // MARK: - Pairing Origin & Public-Key-Bound Authorization
 
@@ -4167,6 +4168,2669 @@ struct EgressProxyIntegrationTests {
             #expect(try await httpConnectEcho(port: localPort, target: "api.openai.com:443", auth: "ctrlx:\(localPassword)", payload: recoveredPayload, queue: testQueue) == recoveredPayload)
         }
     }
+
+    @Test("Default LocalEgressProxy + HostEgressGateway sustain > 16 (24) simultaneous live tunnels without streamLimitExceeded")
+    func defaultProxyAndGatewaySupportMoreThan16ConcurrentTunnels() async throws {
+        let password = "high-concurrency-secret"
+        let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.highconcurrency")
+        let echoServer = try await LoopbackEchoServer.start()
+        defer { Task { await echoServer.stop() } }
+
+        let gateway = HostEgressGateway(
+            policy: EgressGatewayPolicy(upstreamMode: .direct),
+            dnsResolver: { _, _ in .success(["142.250.190.46"]) },
+            dialer: { _ in
+                try await EgressLiveDialer.dial(.directPinnedIP(ip: "127.0.0.1", port: echoServer.port), queue: testQueue)
+            }
+        )
+        let proxy = LocalEgressProxy(
+            hostID: "host-highconc",
+            port: 0,
+            username: "ctrlx",
+            password: password
+        )
+        let port = try await proxy.start()
+        defer {
+            Task {
+                await proxy.stop()
+                await gateway.shutdownAll()
+            }
+        }
+
+        let epoch = UUID()
+        let hostInbound = await gateway.attachViewer(viewerID: "v-highconc", epoch: epoch, authorized: true, publishPolicy: false) { msg, msgEpoch in
+            await proxy.enqueueRemoteInbound(epoch: msgEpoch, message: msg)
+            return true
+        }
+        _ = await proxy.attachRemoteSession(epoch: epoch, authorized: true) { msg, _ in
+            hostInbound.enqueue(msg)
+        }
+        await gateway.publishPolicyUpdate(viewerID: "v-highconc")
+
+        // Open 24 simultaneous live TCP tunnels (well past the legacy 16-stream ceiling) and keep all open concurrently.
+        let tunnelCount = 24
+        var connections: [NWConnection] = []
+        connections.reserveCapacity(tunnelCount)
+        defer {
+            for conn in connections {
+                conn.cancel()
+            }
+        }
+        for i in 0..<tunnelCount {
+            let conn = try await openAuthenticatedHTTPConnectSocket(
+                port: port,
+                target: "api.openai.com:443",
+                auth: "ctrlx:\(password)",
+                queue: testQueue
+            )
+            connections.append(conn)
+            let payload = Data("concurrent-tunnel-\(i)".utf8)
+            #expect(try await echoPayload(payload, over: conn) == payload)
+        }
+
+        #expect(await proxy.diagnostics().activeStreams == tunnelCount)
+        #expect(await gateway.diagnostics(for: "v-highconc")?.activeStreams == tunnelCount)
+
+        // Close all 24 tunnels cleanly and verify both ends release all slots and credits.
+        for conn in connections {
+            conn.cancel()
+        }
+        connections.removeAll()
+
+        for _ in 0..<150 {
+            let pDiag = await proxy.diagnostics()
+            let hDiag = await gateway.diagnostics(for: "v-highconc")
+            if
+                pDiag.activeStreams == 0,
+                hDiag?.activeStreams == 0,
+                pDiag.pairUnackedPeerBytes == 0,
+                hDiag?.pairUnackedPeerBytes == 0 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await proxy.diagnostics().activeStreams == 0)
+        #expect(await gateway.diagnostics(for: "v-highconc")?.activeStreams == 0)
+        #expect(await proxy.diagnostics().pairUnackedPeerBytes == 0)
+        #expect(await gateway.diagnostics(for: "v-highconc")?.pairUnackedPeerBytes == 0)
+    }
+
+    @Test("Review #1 (256-stream): Burst of 240 concurrent opens over real RelayPeerTransport with delayed ACKs never saturates 224-job queue or resets active stream")
+    func burstOpenControlsThroughDelayedRelayTransportNeverResetActiveStream() async throws {
+        try await withDependencies {
+            $0[SecretsService.self] = .inMemory()
+        } operation: {
+            let password = "burst-open-transport-secret"
+            let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.burstopen")
+            let echoServer = try await LoopbackEchoServer.start()
+            defer { Task { await echoServer.stop() } }
+
+            final class IdleOutboundStream: EgressOutboundStream, @unchecked Sendable {
+                private let gate = AsyncGate()
+                func read(maxBytes _: Int) async throws -> EgressReadResult {
+                    await gate.wait()
+                    throw EgressConnectionError.cancelled
+                }
+
+                func write(_: Data) async throws { }
+                func close() async {
+                    await gate.open()
+                }
+            }
+
+            final class PeakDepthBox: @unchecked Sendable {
+                private let lock = NSLock()
+                var peak = 0
+                func record(_ value: Int) {
+                    lock.withLock { peak = max(peak, value) }
+                }
+
+                func value() -> Int {
+                    lock.withLock { peak }
+                }
+            }
+
+            let viewerKey = StoredKeyPair.generateNew()
+            let hostKey = StoredKeyPair.generateNew()
+            let viewerE2EE = E2EEService(keyPair: viewerKey)
+            let hostE2EE = E2EEService(keyPair: hostKey)
+            try await viewerE2EE.establishSession(partnerPublicKey: hostKey.publicKeyData, partnerKeyId: hostKey.keyId, pairId: "burst-pair")
+            try await hostE2EE.establishSession(partnerPublicKey: viewerKey.publicKeyData, partnerKeyId: viewerKey.keyId, pairId: "burst-pair")
+
+            let viewerTransport = RelayPeerTransport()
+            let hostTransport = RelayPeerTransport()
+            let config = RelayTransportConfig(chunkBytes: 16_384, maximumInFlightChunks: 32)
+            await viewerTransport.configure(config, binaryAttachments: true)
+            await hostTransport.configure(config, binaryAttachments: true)
+
+            let gateway = HostEgressGateway(
+                policy: EgressGatewayPolicy(upstreamMode: .direct),
+                dnsResolver: { host, _ in
+                    if host == "burst.openai.com" {
+                        return .success(["142.250.190.48"])
+                    }
+                    return .success(["142.250.190.46"])
+                },
+                dialer: { plan in
+                    if case let .directPinnedIP(ip, _) = plan, ip == "142.250.190.48" {
+                        return IdleOutboundStream()
+                    }
+                    return try await EgressLiveDialer.dial(.directPinnedIP(ip: "127.0.0.1", port: echoServer.port), queue: testQueue)
+                }
+            )
+            let proxy = LocalEgressProxy(
+                hostID: "host-burstopen",
+                port: 0,
+                username: "ctrlx",
+                password: password
+            )
+            let port = try await proxy.start()
+            defer {
+                Task {
+                    await proxy.stop()
+                    await gateway.shutdownAll()
+                    await viewerTransport.reset()
+                    await hostTransport.reset()
+                }
+            }
+
+            let epoch = UUID()
+            let epochAlive = ToggleBox(true)
+            let ackDelayEnabled = ToggleBox(false)
+            let peakViewerDepth = PeakDepthBox()
+            let peakHostDepth = PeakDepthBox()
+            let openSentCount = CounterBox()
+            let openAckSentCount = CounterBox()
+            let openRejectedByTransport = CounterBox()
+            let openAckRejectedByTransport = CounterBox()
+
+            // Real RelayPeerTransport (224 normal queue cap) in BOTH directions with delayed forwarding ACKs!
+            let hostInbound = await gateway.attachViewer(viewerID: "v-burstopen", epoch: epoch, authorized: true, publishPolicy: false) { msg, msgEpoch in
+                if case .openAck = msg.operation {
+                    openAckSentCount.increment()
+                }
+                let sendTask = await hostTransport.enqueue(
+                    .egressTunnel(msg),
+                    isValid: { true },
+                    waitForForwarding: true,
+                    encode: { try await hostE2EE.encrypt($0) },
+                    send: { frameBytes in
+                        do {
+                            let frame = try RelayTransportFrame(decoding: frameBytes, maxChunkBytes: RelayTransportConfig.maximumChunkBytes)
+                            if let assembled = try await viewerTransport.receive(frameBytes) {
+                                let decrypted = try await viewerTransport.decrypt(assembled, using: viewerE2EE)
+                                if case let .egressTunnel(delivered) = decrypted {
+                                    await proxy.enqueueRemoteInbound(epoch: msgEpoch, message: delivered)
+                                }
+                            }
+                            let ack = try frame.acknowledgement.encode()
+                            Task {
+                                if ackDelayEnabled.get() {
+                                    try? await Task.sleep(for: .milliseconds(25))
+                                }
+                                _ = try? await hostTransport.receive(ack)
+                            }
+                            return true
+                        } catch {
+                            return false
+                        }
+                    }
+                )
+                peakHostDepth.record(await hostTransport.queueInfo.depth)
+                let ok = await sendTask.value
+                if !ok, case .openAck = msg.operation {
+                    openAckRejectedByTransport.increment()
+                }
+                return ok
+            }
+
+            _ = await proxy.attachRemoteSession(
+                epoch: epoch,
+                authorized: true,
+                isEpochCurrent: { _ in epochAlive.get() }
+            ) { msg, _ in
+                if case .open = msg.operation {
+                    openSentCount.increment()
+                }
+                let sendTask = await viewerTransport.enqueue(
+                    .egressTunnel(msg),
+                    isValid: { true },
+                    waitForForwarding: true,
+                    encode: { try await viewerE2EE.encrypt($0) },
+                    send: { frameBytes in
+                        do {
+                            let frame = try RelayTransportFrame(decoding: frameBytes, maxChunkBytes: RelayTransportConfig.maximumChunkBytes)
+                            if let assembled = try await hostTransport.receive(frameBytes) {
+                                let decrypted = try await hostTransport.decrypt(assembled, using: hostE2EE)
+                                if case let .egressTunnel(delivered) = decrypted {
+                                    _ = hostInbound.enqueue(delivered)
+                                }
+                            }
+                            let ack = try frame.acknowledgement.encode()
+                            Task {
+                                if ackDelayEnabled.get() {
+                                    try? await Task.sleep(for: .milliseconds(25))
+                                }
+                                _ = try? await viewerTransport.receive(ack)
+                            }
+                            return true
+                        } catch {
+                            return false
+                        }
+                    }
+                )
+                peakViewerDepth.record(await viewerTransport.queueInfo.depth)
+                let ok = await sendTask.value
+                if !ok, case .open = msg.operation {
+                    openRejectedByTransport.increment()
+                }
+                return ok
+            }
+            await gateway.publishPolicyUpdate(viewerID: "v-burstopen")
+
+            // 1. Establish a healthy active tunnel BEFORE the burst.
+            let activeConn = try await openAuthenticatedHTTPConnectSocket(
+                port: port,
+                target: "api.openai.com:443",
+                auth: "ctrlx:\(password)",
+                queue: testQueue
+            )
+            defer { activeConn.cancel() }
+            #expect(try await echoPayload(Data("pre-burst-ok".utf8), over: activeConn) == Data("pre-burst-ok".utf8))
+
+            // 2. Pre-connect 240 loopback sockets (paced below macOS `kern.ipc.somaxconn = 128` so
+            // kernel SYN backlog never drops handshakes), then release all 240 HTTP CONNECT requests
+            // at the exact same instant so > 224 `.open` / `.openAck` operations collide simultaneously
+            // on the real `RelayPeerTransport` (224-job normal queue cap) under 25 ms delayed ACKs.
+            let burstCount = 240
+            let connectGate = EgressConcurrencyGate(limit: 32)
+            let preconnected: [(Int, NWConnection)] = try await withThrowingTaskGroup(of: (Int, NWConnection).self) { group in
+                for i in 0..<burstCount {
+                    group.addTask {
+                        let connResult: Result<NWConnection, Error>? = await connectGate.withPermit {
+                            do {
+                                let conn = try await connectLocal(port: port, queue: testQueue)
+                                return .success(conn)
+                            } catch {
+                                return .failure(error)
+                            }
+                        }
+                        guard let connResult else {
+                            throw EgressConnectionError.cancelled
+                        }
+                        let conn = try connResult.get()
+                        return (i, conn)
+                    }
+                }
+                var list: [(Int, NWConnection)] = []
+                list.reserveCapacity(burstCount)
+                for try await pair in group {
+                    list.append(pair)
+                }
+                return list
+            }
+            defer {
+                for (_, conn) in preconnected {
+                    conn.cancel()
+                }
+            }
+
+            ackDelayEnabled.set(true)
+            let encodedAuth = Data("ctrlx:\(password)".utf8).base64EncodedString()
+            let connectRequest = Data(
+                "CONNECT burst.openai.com:443 HTTP/1.1\r\nHost: burst.openai.com:443\r\nProxy-Authorization: Basic \(encodedAuth)\r\n\r\n".utf8
+            )
+            let burstTask = Task { () -> [String] in
+                await withTaskGroup(of: String?.self) { group in
+                    for (i, conn) in preconnected {
+                        group.addTask {
+                            do {
+                                try await EgressConnectionIO.sendAll(connectRequest, on: conn)
+                            } catch {
+                                conn.cancel()
+                                return "send(\(i)): \(error)"
+                            }
+                            do {
+                                var buf = Data()
+                                let header = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn, buffer: &buf, maxBytes: 8_192)
+                                let firstLine = String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+                                guard firstLine.contains("200") else {
+                                    conn.cancel()
+                                    return "status(\(i)): \(firstLine)"
+                                }
+                                return nil
+                            } catch {
+                                conn.cancel()
+                                return "read(\(i)): \(error)"
+                            }
+                        }
+                    }
+                    var errors: [String] = []
+                    for await err in group {
+                        if let err {
+                            errors.append(err)
+                        }
+                    }
+                    return errors
+                }
+            }
+
+            // Continuously verify the existing active SSE/WebSocket tunnel stays healthy throughout the entire open storm!
+            for round in 0..<10 {
+                let chunk = Data("active-sse-chunk-\(round)".utf8)
+                let echoed = try await echoPayload(chunk, over: activeConn)
+                #expect(echoed == chunk)
+            }
+
+            let burstErrors = await burstTask.value
+            #expect(
+                burstErrors.isEmpty,
+                "Burst open failures (\(burstErrors.count)/\(burstCount)) openSent=\(openSentCount.value) openAckSent=\(openAckSentCount.value) openRej=\(openRejectedByTransport.value) ackRej=\(openAckRejectedByTransport.value) peakV=\(peakViewerDepth.value()) peakH=\(peakHostDepth.value()): \(burstErrors.prefix(8).joined(separator: " | "))"
+            )
+            #expect(openSentCount.value == burstCount + 1)
+            #expect(openAckSentCount.value == burstCount + 1)
+            #expect(openRejectedByTransport.value == 0)
+            #expect(openAckRejectedByTransport.value == 0)
+            #expect(peakViewerDepth.value() < 224)
+            #expect(peakHostDepth.value() < 224)
+            #expect(await gateway.diagnostics(for: "v-burstopen")?.activeStreams == burstCount + 1)
+            #expect(await proxy.diagnostics().activeStreams == burstCount + 1)
+            #expect(try await echoPayload(Data("post-burst-still-alive".utf8), over: activeConn) == Data("post-burst-still-alive".utf8))
+
+            // Tear down cleanly before exiting so the 241 loopback sockets and detached close
+            // tasks do not spill into subsequent serialized tests.
+            epochAlive.set(false)
+            for (_, conn) in preconnected {
+                conn.cancel()
+            }
+            activeConn.cancel()
+            await proxy.stop()
+            await gateway.shutdownAll()
+            await viewerTransport.reset()
+            await hostTransport.reset()
+            await echoServer.stop()
+        }
+    }
+
+    @Test("Review #2 (256-stream): Terminal failure observer cleans up credit-exhausted streams parked in waitForReadWindow and frees 1 MiB pair budget")
+    func backpressuredStreamFailureReleasesCreditsAndPairBudget() async throws {
+        let password = "backpressure-fail-secret"
+        let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.bpfail")
+        let echoServer = try await LoopbackEchoServer.start()
+        defer { Task { await echoServer.stop() } }
+
+        final class FailingOutboundStream: EgressOutboundStream, @unchecked Sendable {
+            private let lock = NSLock()
+            private var remainingToEmit: Int
+            private var onFailure: (@Sendable () -> Void)?
+            private var closed = false
+            private let blockGate = AsyncGate()
+
+            init(emitBytes: Int) {
+                self.remainingToEmit = emitBytes
+            }
+
+            func read(maxBytes: Int) async throws -> EgressReadResult {
+                let take: Int = lock.withLock {
+                    guard !closed else { return -1 }
+                    let n = min(maxBytes, remainingToEmit)
+                    remainingToEmit -= n
+                    return n
+                }
+                if take < 0 {
+                    throw EgressConnectionError.cancelled
+                }
+                if take > 0 {
+                    return EgressReadResult(data: Data(repeating: 0x5A, count: take), isEOF: false)
+                }
+                await blockGate.wait()
+                throw EgressConnectionError.cancelled
+            }
+
+            func write(_: Data) async throws { }
+
+            func setOnFailure(_ handler: (@Sendable () -> Void)?) {
+                lock.withLock { onFailure = handler }
+            }
+
+            func triggerFailure() {
+                let cb: (@Sendable () -> Void)? = lock.withLock {
+                    let existing = onFailure
+                    onFailure = nil
+                    return existing
+                }
+                cb?()
+            }
+
+            func close() async {
+                lock.withLock {
+                    closed = true
+                    onFailure = nil
+                }
+                await blockGate.open()
+            }
+        }
+
+        final class StreamCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var streams: [FailingOutboundStream] = []
+            func append(_ stream: FailingOutboundStream) {
+                lock.withLock { streams.append(stream) }
+            }
+
+            func all() -> [FailingOutboundStream] {
+                lock.withLock { streams }
+            }
+        }
+
+        let failingStreams = StreamCollector()
+        let blockWindowUpdates = ToggleBox(true)
+
+        let gateway = HostEgressGateway(
+            policy: EgressGatewayPolicy(upstreamMode: .direct),
+            dnsResolver: { host, _ in
+                if host == "healthy.openai.com" {
+                    return .success(["142.250.190.47"])
+                }
+                return .success(["142.250.190.46"])
+            },
+            dialer: { plan in
+                if case let .directPinnedIP(ip, _) = plan, ip == "142.250.190.47" {
+                    return try await EgressLiveDialer.dial(.directPinnedIP(ip: "127.0.0.1", port: echoServer.port), queue: testQueue)
+                }
+                // Emit 320 KiB (> 256 KiB per-stream window) so readTask exhausts its 256 KiB window
+                // and parks in `waitForReadWindow` with NO active `read()` or `write()` call!
+                let stream = FailingOutboundStream(emitBytes: 320 * 1_024)
+                failingStreams.append(stream)
+                return stream
+            }
+        )
+        let proxy = LocalEgressProxy(
+            hostID: "host-bpfail",
+            port: 0,
+            username: "ctrlx",
+            password: password
+        )
+        let port = try await proxy.start()
+        defer {
+            Task {
+                await proxy.stop()
+                await gateway.shutdownAll()
+            }
+        }
+
+        let epoch = UUID()
+        let hostInbound = await gateway.attachViewer(viewerID: "v-bpfail", epoch: epoch, authorized: true, publishPolicy: false) { msg, msgEpoch in
+            await proxy.enqueueRemoteInbound(epoch: msgEpoch, message: msg)
+            return true
+        }
+        _ = await proxy.attachRemoteSession(epoch: epoch, authorized: true) { msg, _ in
+            // Drop viewer-to-host `windowUpdate` so Host A exhausts the entire 1 MiB pair budget across 4 streams!
+            if blockWindowUpdates.get(), case .windowUpdate = msg.operation {
+                return true
+            }
+            return hostInbound.enqueue(msg)
+        }
+        await gateway.publishPolicyUpdate(viewerID: "v-bpfail")
+
+        // Open 4 streams without draining their local sockets; each consumes 256 KiB => 1 MiB total pair budget!
+        var deadClientConns: [NWConnection] = []
+        defer {
+            for c in deadClientConns {
+                c.cancel()
+            }
+        }
+        for _ in 0..<4 {
+            let conn = try await openAuthenticatedHTTPConnectSocket(
+                port: port,
+                target: "api.openai.com:443",
+                auth: "ctrlx:\(password)",
+                queue: testQueue
+            )
+            deadClientConns.append(conn)
+        }
+
+        // Wait until Host A has saturated the full 1 MiB pair budget across the 4 streams!
+        for _ in 0..<200 {
+            let h = await gateway.diagnostics(for: "v-bpfail")
+            if h?.activeStreams == 4, h?.pairUnackedPeerBytes == EgressLimits.maxPairInFlightBytes {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let saturated = await gateway.diagnostics(for: "v-bpfail")
+        #expect(saturated?.activeStreams == 4)
+        #expect(saturated?.pairUnackedPeerBytes == EgressLimits.maxPairInFlightBytes)
+
+        // Open a 5th healthy stream; while all 4 dead streams hold 1 MiB, simulate OS TCP keepalive
+        // `.failed` transitions on all 4 parked streams (with ZERO reverse writes!).
+        blockWindowUpdates.set(false)
+        let healthyConn = try await openAuthenticatedHTTPConnectSocket(
+            port: port,
+            target: "healthy.openai.com:443",
+            auth: "ctrlx:\(password)",
+            queue: testQueue
+        )
+        defer { healthyConn.cancel() }
+
+        for stream in failingStreams.all() {
+            stream.triggerFailure()
+        }
+
+        // All 4 failed streams and their 1 MiB credit MUST be released on BOTH Host A and Host B!
+        for _ in 0..<150 {
+            let h = await gateway.diagnostics(for: "v-bpfail")
+            let p = await proxy.diagnostics()
+            if h?.activeStreams == 1, h?.pairUnackedPeerBytes == 0, p.activeStreams == 1 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let afterFailureHost = await gateway.diagnostics(for: "v-bpfail")
+        let afterFailureProxy = await proxy.diagnostics()
+        #expect(afterFailureHost?.activeStreams == 1)
+        #expect(afterFailureHost?.pairUnackedPeerBytes == 0)
+        #expect(afterFailureProxy.activeStreams == 1)
+
+        // And the 5th healthy stream immediately echoes data!
+        let probe = Data("budget-freed-after-keepalive-failure".utf8)
+        #expect(try await echoPayload(probe, over: healthyConn) == probe)
+    }
+
+    @Test("Review #3 (256-stream): Bulk closes and post-stop detached flush run with bounded concurrency under delayed ACKs and never starve healthy windowUpdates")
+    func bulkCloseAndImmediateRestartFlushConcurrentlyUnderDelayedRelayACK() async throws {
+        let password = "bulk-close-parallel-secret"
+        let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.bulkclose")
+        let echoServer = try await LoopbackEchoServer.start()
+        defer { Task { await echoServer.stop() } }
+
+        let gateway = HostEgressGateway(
+            policy: EgressGatewayPolicy(upstreamMode: .direct),
+            dnsResolver: { _, _ in .success(["142.250.190.46"]) },
+            dialer: { _ in
+                try await EgressLiveDialer.dial(.directPinnedIP(ip: "127.0.0.1", port: echoServer.port), queue: testQueue)
+            }
+        )
+        defer { Task { await gateway.shutdownAll() } }
+
+        let sharedSequence = EgressStreamIDSequence()
+        let epoch = UUID()
+        let epochAlive = ToggleBox(true)
+        let activeProxy = ProxyRouterBox(LocalEgressProxy(hostID: "placeholder", port: 0, password: password))
+
+        let hostInbound = await gateway.attachViewer(viewerID: "v-bulkclose", epoch: epoch, authorized: true, publishPolicy: false) { msg, msgEpoch in
+            await activeProxy.forward(epoch: msgEpoch, message: msg)
+            return true
+        }
+
+        // Phase 1: Open 48 tunnels on proxy1, stop proxy1 under a 50 ms forwarding-ACK delay per `.close`
+        // (serial flush would take 48 * 50 ms = 2,400 ms!), immediately start proxy2 on the SAME live Relay
+        // epoch, and verify all 48 remote closes complete well under 1.2 s (16-way parallel ~150-300 ms)
+        // while proxy2 immediately serves fresh traffic.
+        let proxy1 = LocalEgressProxy(
+            hostID: "host-bulkclose-1",
+            port: 0,
+            username: "ctrlx",
+            password: password,
+            streamIDSequence: sharedSequence
+        )
+        let port1 = try await proxy1.start()
+        activeProxy.set(proxy1)
+        let closeDelayActive = ToggleBox(false)
+        final class PeakTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var active = 0
+            var peak = 0
+            func enter() {
+                lock.withLock {
+                    active += 1
+                    peak = max(peak, active)
+                }
+            }
+
+            func leave() {
+                lock.withLock { active -= 1 }
+            }
+        }
+        let closeConcurrencyPeak = PeakTracker()
+
+        _ = await proxy1.attachRemoteSession(
+            epoch: epoch,
+            authorized: true,
+            isEpochCurrent: { _ in epochAlive.get() }
+        ) { msg, _ in
+            if closeDelayActive.get(), case .close = msg.operation {
+                closeConcurrencyPeak.enter()
+                try? await Task.sleep(for: .milliseconds(50))
+                closeConcurrencyPeak.leave()
+            }
+            return hostInbound.enqueue(msg)
+        }
+
+        let bulkCount = 48
+        var conns1: [NWConnection] = []
+        conns1.reserveCapacity(bulkCount)
+        defer {
+            for c in conns1 {
+                c.cancel()
+            }
+        }
+        for _ in 0..<bulkCount {
+            let conn = try await openAuthenticatedHTTPConnectSocket(
+                port: port1,
+                target: "api.openai.com:443",
+                auth: "ctrlx:\(password)",
+                queue: testQueue
+            )
+            conns1.append(conn)
+        }
+        #expect(await gateway.diagnostics(for: "v-bulkclose")?.activeStreams == bulkCount)
+
+        // Enable 50 ms per-close forwarding ACK delay and stop proxy1, then immediately start proxy2!
+        closeDelayActive.set(true)
+        let stopStart = ContinuousClock.now
+        await proxy1.stop()
+
+        let proxy2 = LocalEgressProxy(
+            hostID: "host-bulkclose-2",
+            port: 0,
+            username: "ctrlx",
+            password: password,
+            streamIDSequence: sharedSequence
+        )
+        let port2 = try await proxy2.start()
+        defer { Task { await proxy2.stop() } }
+        activeProxy.set(proxy2)
+        _ = await proxy2.attachRemoteSession(
+            epoch: epoch,
+            authorized: true,
+            isEpochCurrent: { _ in epochAlive.get() }
+        ) { msg, _ in
+            if closeDelayActive.get(), case .close = msg.operation {
+                closeConcurrencyPeak.enter()
+                try? await Task.sleep(for: .milliseconds(50))
+                closeConcurrencyPeak.leave()
+            }
+            return hostInbound.enqueue(msg)
+        }
+
+        // Wait for Host A to release all 48 old streams from proxy1!
+        for _ in 0..<200 {
+            if await gateway.diagnostics(for: "v-bulkclose")?.activeStreams == 0 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let elapsed = stopStart.duration(to: .now)
+        #expect(await gateway.diagnostics(for: "v-bulkclose")?.activeStreams == 0)
+        // Serial 48 × 50 ms would be >= 2,400 ms; bounded 16-way parallel flush completes far faster!
+        #expect(elapsed < .milliseconds(1_200))
+        #expect(closeConcurrencyPeak.peak >= 8)
+        #expect(closeConcurrencyPeak.peak <= EgressLimits.maxInFlightControlFlushes)
+
+        // Immediately tunnel traffic through proxy2 on the SAME live Relay epoch!
+        let freshPayload = Data("immediate-restart-after-bulk-close".utf8)
+        #expect(try await httpConnectEcho(port: port2, target: "api.openai.com:443", auth: "ctrlx:\(password)", payload: freshPayload, queue: testQueue) == freshPayload)
+
+        // Phase 2: Also verify live `startControlFlushIfNeeded` on BOTH peers:
+        // (a) LocalEgressProxy flushes 32 simultaneous stream closes concurrently under 50 ms ACK delay
+        //     (< 900 ms vs 1,600 ms serial) while preserving a fair share for a healthy stream's idle `windowUpdate`;
+        // (b) HostEgressGateway flushes 32 simultaneous outbound closes concurrently under 50 ms ACK delay.
+        closeDelayActive.set(false)
+        let hostCloseDelayActive = ToggleBox(false)
+        let hostCloseConcurrencyPeak = PeakTracker()
+        let hostEpoch = UUID()
+        let closeableGatewayStreams = CloseableStreamCollector()
+
+        final class CloseableStreamCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var gates: [AsyncGate] = []
+            func append(_ gate: AsyncGate) {
+                lock.withLock { gates.append(gate) }
+            }
+
+            func triggerAllEOF() async {
+                let list = lock.withLock { gates }
+                for gate in list {
+                    await gate.open()
+                }
+            }
+        }
+
+        final class GateEOFOutboundStream: EgressOutboundStream, @unchecked Sendable {
+            private let eofGate: AsyncGate
+            init(eofGate: AsyncGate) {
+                self.eofGate = eofGate
+            }
+
+            func read(maxBytes _: Int) async throws -> EgressReadResult {
+                await eofGate.wait()
+                return EgressReadResult(data: Data(), isEOF: true)
+            }
+
+            func write(_: Data) async throws { }
+            func close() async {
+                await eofGate.open()
+            }
+        }
+
+        var conns2: [NWConnection] = []
+        conns2.reserveCapacity(32)
+        defer {
+            for c in conns2 {
+                c.cancel()
+            }
+        }
+        for _ in 0..<32 {
+            let conn = try await openAuthenticatedHTTPConnectSocket(
+                port: port2,
+                target: "api.openai.com:443",
+                auth: "ctrlx:\(password)",
+                queue: testQueue
+            )
+            conns2.append(conn)
+        }
+        // Keep a 33rd healthy stream alive alongside the 32 bulk closes and send < 64 KiB so
+        // its idle `windowUpdate` runs during the bulk close burst without being starved.
+        let healthyConn = try await openAuthenticatedHTTPConnectSocket(
+            port: port2,
+            target: "api.openai.com:443",
+            auth: "ctrlx:\(password)",
+            queue: testQueue
+        )
+        defer { healthyConn.cancel() }
+        let smallPayload = Data(repeating: 0x42, count: 8_192)
+        #expect(try await echoPayload(smallPayload, over: healthyConn) == smallPayload)
+        #expect(await gateway.diagnostics(for: "v-bulkclose")?.activeStreams == 33)
+
+        closeDelayActive.set(true)
+        let liveCloseStart = ContinuousClock.now
+        for c in conns2 {
+            c.cancel()
+        }
+        conns2.removeAll()
+        for _ in 0..<200 {
+            let diag = await gateway.diagnostics(for: "v-bulkclose")
+            if diag?.activeStreams == 1, diag?.pairUnackedPeerBytes == 0 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let liveCloseElapsed = liveCloseStart.duration(to: .now)
+        #expect(await gateway.diagnostics(for: "v-bulkclose")?.activeStreams == 1)
+        #expect(await gateway.diagnostics(for: "v-bulkclose")?.pairUnackedPeerBytes == 0)
+        #expect(liveCloseElapsed < .milliseconds(900))
+        #expect(try await echoPayload(Data("healthy-after-live-bulk-close".utf8), over: healthyConn) == Data("healthy-after-live-bulk-close".utf8))
+        epochAlive.set(false)
+
+        // Phase 3: Verify HostEgressGateway's own `startControlFlushIfNeeded` flushes 32 simultaneous
+        // remote EOF closes concurrently under 50 ms ACK delay (< 900 ms vs 1,600 ms serial).
+        let hostFlushGateway = HostEgressGateway(
+            policy: EgressGatewayPolicy(upstreamMode: .direct),
+            dnsResolver: { _, _ in .success(["142.250.190.46"]) },
+            dialer: { _ in
+                let gate = AsyncGate()
+                closeableGatewayStreams.append(gate)
+                return GateEOFOutboundStream(eofGate: gate)
+            }
+        )
+        let hostFlushProxy = LocalEgressProxy(hostID: "host-flush-3", port: 0, username: "ctrlx", password: password)
+        let hostFlushPort = try await hostFlushProxy.start()
+        defer {
+            Task {
+                await hostFlushProxy.stop()
+                await hostFlushGateway.shutdownAll()
+            }
+        }
+        let hostFlushInbound = await hostFlushGateway.attachViewer(viewerID: "v-hostflush", epoch: hostEpoch, authorized: true, publishPolicy: false) { msg, msgEpoch in
+            if hostCloseDelayActive.get(), case .close = msg.operation {
+                hostCloseConcurrencyPeak.enter()
+                try? await Task.sleep(for: .milliseconds(50))
+                hostCloseConcurrencyPeak.leave()
+            }
+            await hostFlushProxy.enqueueRemoteInbound(epoch: msgEpoch, message: msg)
+            return true
+        }
+        _ = await hostFlushProxy.attachRemoteSession(epoch: hostEpoch, authorized: true) { msg, _ in
+            hostFlushInbound.enqueue(msg)
+        }
+        var conns3: [NWConnection] = []
+        conns3.reserveCapacity(32)
+        defer {
+            for c in conns3 {
+                c.cancel()
+            }
+        }
+        for _ in 0..<32 {
+            let conn = try await openAuthenticatedHTTPConnectSocket(
+                port: hostFlushPort,
+                target: "api.openai.com:443",
+                auth: "ctrlx:\(password)",
+                queue: testQueue
+            )
+            conns3.append(conn)
+        }
+        #expect(await hostFlushProxy.diagnostics().activeStreams == 32)
+        hostCloseDelayActive.set(true)
+        let hostCloseStart = ContinuousClock.now
+        await closeableGatewayStreams.triggerAllEOF()
+        for _ in 0..<200 {
+            if await hostFlushProxy.diagnostics().activeStreams == 0 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let hostCloseElapsed = hostCloseStart.duration(to: .now)
+        #expect(await hostFlushProxy.diagnostics().activeStreams == 0)
+        #expect(hostCloseElapsed < .milliseconds(900))
+        #expect(hostCloseConcurrencyPeak.peak >= 8)
+        #expect(hostCloseConcurrencyPeak.peak <= EgressLimits.maxInFlightControlFlushes)
+    }
+
+    @Test("Review #3①: Immediate same-epoch restart at full stream capacity (48/48) coordinates detached close drain without streamLimitExceeded")
+    func fullCapacitySameEpochRestartCoordinatesDrainWithoutStreamLimitExceeded() async throws {
+        let password = "full-capacity-restart-secret"
+        let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.fullrestart")
+        let echoServer = try await LoopbackEchoServer.start()
+        defer { Task { await echoServer.stop() } }
+
+        let cap = 48
+        let customLimits = EgressFlowLimits(maxConcurrentStreams: cap)
+        let gateway = HostEgressGateway(
+            policy: EgressGatewayPolicy(upstreamMode: .direct),
+            flowLimits: customLimits,
+            dnsResolver: { _, _ in .success(["142.250.190.46"]) },
+            dialer: { _ in
+                try await EgressLiveDialer.dial(.directPinnedIP(ip: "127.0.0.1", port: echoServer.port), queue: testQueue)
+            }
+        )
+        defer { Task { await gateway.shutdownAll() } }
+
+        let sharedSequence = EgressStreamIDSequence()
+        let epoch = UUID()
+        let epochAlive = ToggleBox(true)
+        let closeDelayActive = ToggleBox(false)
+        let streamLimitRejects = CounterBox()
+        let activeProxy = ProxyRouterBox(LocalEgressProxy(hostID: "placeholder", port: 0, password: password))
+
+        let hostInbound = await gateway.attachViewer(viewerID: "v-fullrestart", epoch: epoch, authorized: true, publishPolicy: false) { msg, msgEpoch in
+            if case let .openAck(_, false, _, reason) = msg.operation, reason == .streamLimitExceeded {
+                streamLimitRejects.increment()
+            }
+            await activeProxy.forward(epoch: msgEpoch, message: msg)
+            return true
+        }
+
+        let proxy1 = LocalEgressProxy(
+            hostID: "host-fullrestart-1",
+            port: 0,
+            username: "ctrlx",
+            password: password,
+            flowLimits: customLimits,
+            streamIDSequence: sharedSequence
+        )
+        let port1 = try await proxy1.start()
+        activeProxy.set(proxy1)
+        _ = await proxy1.attachRemoteSession(
+            epoch: epoch,
+            authorized: true,
+            isEpochCurrent: { _ in epochAlive.get() }
+        ) { msg, _ in
+            if closeDelayActive.get(), case .close = msg.operation {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            return hostInbound.enqueue(msg)
+        }
+
+        // Saturate 100% of both peers' stream capacity (48 / 48).
+        var oldConns: [NWConnection] = []
+        oldConns.reserveCapacity(cap)
+        defer {
+            for c in oldConns {
+                c.cancel()
+            }
+        }
+        for _ in 0..<cap {
+            let conn = try await openAuthenticatedHTTPConnectSocket(
+                port: port1,
+                target: "api.openai.com:443",
+                auth: "ctrlx:\(password)",
+                queue: testQueue
+            )
+            oldConns.append(conn)
+        }
+        #expect(await gateway.diagnostics(for: "v-fullrestart")?.activeStreams == cap)
+
+        // Enable 50 ms `.close` ACK delay, stop proxy1, and WITHOUT waiting for Host A to drain,
+        // immediately start proxy2 on the SAME live epoch and fire 32 concurrent CONNECTs!
+        closeDelayActive.set(true)
+        await proxy1.stop()
+        #expect(sharedSequence.pendingDetachedCloseCount(for: epoch) > 0)
+
+        let proxy2 = LocalEgressProxy(
+            hostID: "host-fullrestart-2",
+            port: 0,
+            username: "ctrlx",
+            password: password,
+            flowLimits: customLimits,
+            streamIDSequence: sharedSequence
+        )
+        let port2 = try await proxy2.start()
+        defer { Task { await proxy2.stop() } }
+        activeProxy.set(proxy2)
+        _ = await proxy2.attachRemoteSession(
+            epoch: epoch,
+            authorized: true,
+            isEpochCurrent: { _ in epochAlive.get() }
+        ) { msg, _ in
+            if closeDelayActive.get(), case .close = msg.operation {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            return hostInbound.enqueue(msg)
+        }
+
+        let newConns: [NWConnection] = try await withThrowingTaskGroup(of: NWConnection.self) { group in
+            for i in 0..<32 {
+                group.addTask {
+                    let conn = try await openAuthenticatedHTTPConnectSocket(
+                        port: port2,
+                        target: "api.openai.com:443",
+                        auth: "ctrlx:\(password)",
+                        queue: testQueue
+                    )
+                    let payload = Data("restarted-stream-\(i)".utf8)
+                    let echoed = try await echoPayload(payload, over: conn)
+                    guard echoed == payload else {
+                        conn.cancel()
+                        throw EgressConnectionError.failed("Echo mismatch on restarted stream \(i)")
+                    }
+                    return conn
+                }
+            }
+            var list: [NWConnection] = []
+            list.reserveCapacity(32)
+            for try await conn in group {
+                list.append(conn)
+            }
+            return list
+        }
+        defer {
+            for c in newConns {
+                c.cancel()
+            }
+        }
+
+        #expect(newConns.count == 32)
+        #expect(streamLimitRejects.value == 0)
+
+        // Wait for all remaining detached closes to finish, then verify a genuine 49th stream
+        // over the 48-stream cap still fails closed immediately with HTTP 503 (no stall).
+        for _ in 0..<100 where sharedSequence.pendingDetachedCloseCount(for: epoch) > 0 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(sharedSequence.pendingDetachedCloseCount(for: epoch) == 0)
+        #expect(await gateway.diagnostics(for: "v-fullrestart")?.activeStreams == 32)
+
+        var fillConns: [NWConnection] = []
+        defer {
+            for c in fillConns {
+                c.cancel()
+            }
+        }
+        for _ in 0..<(cap - 32) {
+            let conn = try await openAuthenticatedHTTPConnectSocket(
+                port: port2,
+                target: "api.openai.com:443",
+                auth: "ctrlx:\(password)",
+                queue: testQueue
+            )
+            fillConns.append(conn)
+        }
+        let overflowStart = ContinuousClock.now
+        let overflow = try await rawHTTPConnect(port: port2, target: "api.openai.com:443", auth: "ctrlx:\(password)", queue: testQueue)
+        #expect(overflow.statusLine.contains("503"))
+        #expect(overflowStart.duration(to: .now) < .milliseconds(500))
+        epochAlive.set(false)
+    }
+
+    @Test("Review #3②: Round-robin control cursor prevents high-numbered stream windowUpdate starvation across 20 active small-packet streams")
+    func idleWindowUpdateRoundRobinPreventsHighStreamIDStarvation() async throws {
+        let password = "round-robin-window-secret"
+        let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.rrwindow")
+        let echoServer = try await LoopbackEchoServer.start()
+        defer { Task { await echoServer.stop() } }
+
+        // Use a 64 KiB stream window with a 128 KiB direct threshold so 100% of credit return
+        // goes through the idle `pendingWindowUpdates` control batch (`maxInFlightControlFlushes = 16`).
+        // Sending 12 × 8 KiB = 96 KiB (> 64 KiB window) across 20 streams simultaneously would
+        // hard-deadlock streams 17..20 under fixed ascending `streamID` sorting!
+        let limits = EgressFlowLimits(
+            maxConcurrentStreams: 32,
+            maxPairInFlightBytes: 4 * 1_024 * 1_024,
+            maxPairInFlightMessages: 256,
+            defaultStreamWindowBytes: 64 * 1_024,
+            windowUpdateThresholdBytes: 128 * 1_024
+        )
+
+        final class WindowCounterMap: @unchecked Sendable {
+            private let lock = NSLock()
+            private var counts: [UInt32: Int] = [:]
+            func record(_ streamID: UInt32) {
+                lock.withLock { counts[streamID, default: 0] += 1 }
+            }
+
+            func count(for streamID: UInt32) -> Int {
+                lock.withLock { counts[streamID] ?? 0 }
+            }
+        }
+
+        let hostWindowCounts = WindowCounterMap()
+        let proxyWindowCounts = WindowCounterMap()
+        let delayWindowAcks = ToggleBox(false)
+
+        let gateway = HostEgressGateway(
+            policy: EgressGatewayPolicy(upstreamMode: .direct),
+            flowLimits: limits,
+            dnsResolver: { _, _ in .success(["142.250.190.46"]) },
+            dialer: { _ in
+                try await EgressLiveDialer.dial(.directPinnedIP(ip: "127.0.0.1", port: echoServer.port), queue: testQueue)
+            }
+        )
+        let proxy = LocalEgressProxy(
+            hostID: "host-rrwindow",
+            port: 0,
+            username: "ctrlx",
+            password: password,
+            flowLimits: limits
+        )
+        let port = try await proxy.start()
+        defer {
+            Task {
+                await proxy.stop()
+                await gateway.shutdownAll()
+            }
+        }
+
+        let epoch = UUID()
+        let hostInbound = await gateway.attachViewer(viewerID: "v-rrwindow", epoch: epoch, authorized: true, publishPolicy: false) { msg, msgEpoch in
+            if case let .windowUpdate(streamID, _) = msg.operation {
+                hostWindowCounts.record(streamID)
+                if delayWindowAcks.get() {
+                    try? await Task.sleep(for: .milliseconds(45))
+                }
+            }
+            await proxy.enqueueRemoteInbound(epoch: msgEpoch, message: msg)
+            return true
+        }
+        _ = await proxy.attachRemoteSession(epoch: epoch, authorized: true) { msg, _ in
+            if case let .windowUpdate(streamID, _) = msg.operation {
+                proxyWindowCounts.record(streamID)
+                if delayWindowAcks.get() {
+                    try? await Task.sleep(for: .milliseconds(45))
+                }
+            }
+            return hostInbound.enqueue(msg)
+        }
+        await gateway.publishPolicyUpdate(viewerID: "v-rrwindow")
+
+        let streamCount = 20
+        var conns: [NWConnection] = []
+        conns.reserveCapacity(streamCount)
+        defer {
+            for c in conns {
+                c.cancel()
+            }
+        }
+        for _ in 0..<streamCount {
+            let conn = try await openAuthenticatedHTTPConnectSocket(
+                port: port,
+                target: "api.openai.com:443",
+                auth: "ctrlx:\(password)",
+                queue: testQueue
+            )
+            conns.append(conn)
+        }
+        #expect(await gateway.diagnostics(for: "v-rrwindow")?.activeStreams == streamCount)
+
+        // Pace 12 rounds of 8 KiB (96 KiB total > 64 KiB per-stream window) every 35 ms (> 25 ms
+        // idle flush delay) while `.windowUpdate` ACKs take 45 ms so low-numbered streams 1..16
+        // continuously re-accumulate credit before each batch finishes!
+        delayWindowAcks.set(true)
+        let chunk = Data(repeating: 0x6B, count: 8_192)
+        for round in 0..<12 {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for (index, conn) in conns.enumerated() {
+                    group.addTask {
+                        let echoed = try await echoPayload(chunk, over: conn)
+                        guard echoed == chunk else {
+                            throw EgressConnectionError.failed("Echo mismatch on stream \(index + 1) round \(round)")
+                        }
+                    }
+                }
+                try await group.waitForAll()
+            }
+            try? await Task.sleep(for: .milliseconds(35))
+        }
+
+        // Wait briefly for final idle window flushes to settle, then verify high-numbered streams 17..20
+        // received multiple windowUpdates on BOTH Host A and Host B (zero starvation).
+        for _ in 0..<100 {
+            let h = await gateway.diagnostics(for: "v-rrwindow")
+            let p = await proxy.diagnostics()
+            if h?.pairUnackedPeerBytes == 0, p.pairUnackedPeerBytes == 0 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        for streamID in UInt32(17)...UInt32(streamCount) {
+            #expect(hostWindowCounts.count(for: streamID) >= 2)
+            #expect(proxyWindowCounts.count(for: streamID) >= 2)
+        }
+        #expect(await gateway.diagnostics(for: "v-rrwindow")?.pairUnackedPeerBytes == 0)
+        #expect(await proxy.diagnostics().pairUnackedPeerBytes == 0)
+    }
+
+    @Test("Review #3①-A: Closing a short-lived stream on restarted proxy while its .close ACK is paused never admits a queued stream early or triggers streamLimitExceeded")
+    func shortLivedCloseDuringDrainWaitsForLiveCloseDeliveryWithoutStreamLimitExceeded() async throws {
+        let password = "live-close-drain-secret"
+        let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.liveclosedrain")
+        let echoServer = try await LoopbackEchoServer.start()
+        defer { Task { await echoServer.stop() } }
+
+        let customLimits = EgressFlowLimits(maxConcurrentStreams: 2)
+        let gateway = HostEgressGateway(
+            policy: EgressGatewayPolicy(upstreamMode: .direct),
+            flowLimits: customLimits,
+            dnsResolver: { _, _ in .success(["142.250.190.46"]) },
+            dialer: { _ in
+                try await EgressLiveDialer.dial(.directPinnedIP(ip: "127.0.0.1", port: echoServer.port), queue: testQueue)
+            }
+        )
+        defer { Task { await gateway.shutdownAll() } }
+
+        let sharedSequence = EgressStreamIDSequence()
+        let epoch = UUID()
+        let epochAlive = ToggleBox(true)
+        let streamLimitRejects = CounterBox()
+        let stream4OpenSent = ToggleBox(false)
+        let stream2CloseGate = AsyncGate()
+        let stream3CloseEntered = AsyncGate()
+        let stream3CloseRelease = AsyncGate()
+        let activeProxy = ProxyRouterBox(LocalEgressProxy(hostID: "placeholder", port: 0, password: password))
+
+        let hostInbound = await gateway.attachViewer(viewerID: "v-liveclose", epoch: epoch, authorized: true, publishPolicy: false) { msg, msgEpoch in
+            if case let .openAck(_, false, _, reason) = msg.operation, reason == .streamLimitExceeded {
+                streamLimitRejects.increment()
+            }
+            await activeProxy.forward(epoch: msgEpoch, message: msg)
+            return true
+        }
+
+        // Step 1: Saturate cap = 2 on proxy1 (streams 1 & 2), then stop proxy1 with stream 2's `.close` paused.
+        let proxy1 = LocalEgressProxy(
+            hostID: "host-liveclose-1",
+            port: 0,
+            username: "ctrlx",
+            password: password,
+            flowLimits: customLimits,
+            streamIDSequence: sharedSequence
+        )
+        let port1 = try await proxy1.start()
+        activeProxy.set(proxy1)
+        _ = await proxy1.attachRemoteSession(
+            epoch: epoch,
+            authorized: true,
+            isEpochCurrent: { _ in epochAlive.get() }
+        ) { msg, _ in
+            if case .close(2, _) = msg.operation {
+                await stream2CloseGate.wait()
+            }
+            return hostInbound.enqueue(msg)
+        }
+
+        let conn1 = try await openAuthenticatedHTTPConnectSocket(port: port1, target: "api.openai.com:443", auth: "ctrlx:\(password)", queue: testQueue)
+        let conn2 = try await openAuthenticatedHTTPConnectSocket(port: port1, target: "api.openai.com:443", auth: "ctrlx:\(password)", queue: testQueue)
+        defer {
+            conn1.cancel()
+            conn2.cancel()
+        }
+        #expect(await gateway.diagnostics(for: "v-liveclose")?.activeStreams == 2)
+
+        await proxy1.stop()
+        // Wait until stream 1's detached close finishes while stream 2 remains paused (`pending == 1`).
+        for _ in 0..<100 {
+            if sharedSequence.pendingDetachedCloseCount(for: epoch) == 1, await gateway.diagnostics(for: "v-liveclose")?.activeStreams == 1 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(sharedSequence.pendingDetachedCloseCount(for: epoch) == 1)
+        #expect(await gateway.diagnostics(for: "v-liveclose")?.activeStreams == 1)
+
+        // Step 2: Start proxy2 on the SAME epoch; open stream 3 (Host A now holds streams 2 & 3 = 2/2).
+        let proxy2 = LocalEgressProxy(
+            hostID: "host-liveclose-2",
+            port: 0,
+            username: "ctrlx",
+            password: password,
+            flowLimits: customLimits,
+            streamIDSequence: sharedSequence
+        )
+        let port2 = try await proxy2.start()
+        defer {
+            Task {
+                await stream2CloseGate.open()
+                await stream3CloseRelease.open()
+                await proxy2.stop()
+            }
+        }
+        activeProxy.set(proxy2)
+        _ = await proxy2.attachRemoteSession(
+            epoch: epoch,
+            authorized: true,
+            isEpochCurrent: { _ in epochAlive.get() }
+        ) { msg, _ in
+            if case .open(4, _, _, _) = msg.operation {
+                stream4OpenSent.set(true)
+            }
+            if case .close(3, _) = msg.operation {
+                await stream3CloseEntered.open()
+                await stream3CloseRelease.wait()
+            }
+            return hostInbound.enqueue(msg)
+        }
+
+        let conn3 = try await openAuthenticatedHTTPConnectSocket(port: port2, target: "api.openai.com:443", auth: "ctrlx:\(password)", queue: testQueue)
+        defer { conn3.cancel() }
+        #expect(await gateway.diagnostics(for: "v-liveclose")?.activeStreams == 2)
+
+        // Start stream 4 -> must park waiting for a remote slot while Host A holds {2, 3}.
+        let conn4Task = Task {
+            try await openAuthenticatedHTTPConnectSocket(port: port2, target: "api.openai.com:443", auth: "ctrlx:\(password)", queue: testQueue)
+        }
+        for _ in 0..<100 where await proxy2.pendingDrainAdmissionCount() < 1 {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await proxy2.pendingDrainAdmissionCount() == 1)
+        #expect(stream4OpenSent.get() == false)
+
+        // Step 3: Close stream 3 while its `.close(3)` control ACK is paused on `stream3CloseRelease`.
+        conn3.cancel()
+        try await stream3CloseEntered.wait(timeout: .seconds(2))
+        try? await Task.sleep(for: .milliseconds(60))
+
+        // Stream 4 MUST NOT have sent `.open(4)` before `.close(3)` finished delivering to Host A!
+        #expect(stream4OpenSent.get() == false)
+        #expect(streamLimitRejects.value == 0)
+        #expect(await gateway.diagnostics(for: "v-liveclose")?.activeStreams == 2)
+
+        // Step 4: Release `.close(3)` -> Host A releases stream 3, proxy2 wakes stream 4, stream 4 succeeds with 0 rejects!
+        await stream3CloseRelease.open()
+        let conn4 = try await conn4Task.value
+        defer { conn4.cancel() }
+        let payload = Data("stream-4-after-live-close-ack".utf8)
+        #expect(try await echoPayload(payload, over: conn4) == payload)
+        #expect(streamLimitRejects.value == 0)
+
+        await stream2CloseGate.open()
+        for _ in 0..<100 where sharedSequence.pendingDetachedCloseCount(for: epoch) > 0 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(sharedSequence.pendingDetachedCloseCount(for: epoch) == 0)
+        epochAlive.set(false)
+    }
+
+    @Test("Review #3①-B: Drain admission queue enforces maxConcurrentStreams during paused closes and immediately rejects over-limit HTTP 503 and SOCKS5 0x01")
+    func drainAdmissionQueueEnforcesConcurrentLimitDuringPausedCloses() async throws {
+        let password = "bounded-drain-wait-secret"
+        let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.boundeddrain")
+        let echoServer = try await LoopbackEchoServer.start()
+        defer { Task { await echoServer.stop() } }
+
+        let cap = 48
+        let customLimits = EgressFlowLimits(maxConcurrentStreams: cap)
+        let gateway = HostEgressGateway(
+            policy: EgressGatewayPolicy(upstreamMode: .direct),
+            flowLimits: customLimits,
+            dnsResolver: { _, _ in .success(["142.250.190.46"]) },
+            dialer: { _ in
+                try await EgressLiveDialer.dial(.directPinnedIP(ip: "127.0.0.1", port: echoServer.port), queue: testQueue)
+            }
+        )
+        defer { Task { await gateway.shutdownAll() } }
+
+        let sharedSequence = EgressStreamIDSequence()
+        let epoch = UUID()
+        let epochAlive = ToggleBox(true)
+        let pauseAllOldCloses = AsyncGate()
+        let streamLimitRejects = CounterBox()
+        let activeProxy = ProxyRouterBox(LocalEgressProxy(hostID: "placeholder", port: 0, password: password))
+
+        let hostInbound = await gateway.attachViewer(viewerID: "v-boundeddrain", epoch: epoch, authorized: true, publishPolicy: false) { msg, msgEpoch in
+            if case let .openAck(_, false, _, reason) = msg.operation, reason == .streamLimitExceeded {
+                streamLimitRejects.increment()
+            }
+            await activeProxy.forward(epoch: msgEpoch, message: msg)
+            return true
+        }
+
+        // Fill all 48 streams on proxy1, then stop proxy1 with ALL 48 detached closes paused.
+        let proxy1 = LocalEgressProxy(
+            hostID: "host-boundeddrain-1",
+            port: 0,
+            username: "ctrlx",
+            password: password,
+            flowLimits: customLimits,
+            streamIDSequence: sharedSequence
+        )
+        let port1 = try await proxy1.start()
+        activeProxy.set(proxy1)
+        _ = await proxy1.attachRemoteSession(
+            epoch: epoch,
+            authorized: true,
+            isEpochCurrent: { _ in epochAlive.get() }
+        ) { msg, _ in
+            if case .close = msg.operation {
+                await pauseAllOldCloses.wait()
+            }
+            return hostInbound.enqueue(msg)
+        }
+
+        var oldConns: [NWConnection] = []
+        oldConns.reserveCapacity(cap)
+        defer {
+            for c in oldConns {
+                c.cancel()
+            }
+        }
+        for _ in 0..<cap {
+            let conn = try await openAuthenticatedHTTPConnectSocket(
+                port: port1,
+                target: "api.openai.com:443",
+                auth: "ctrlx:\(password)",
+                queue: testQueue
+            )
+            oldConns.append(conn)
+        }
+        #expect(await gateway.diagnostics(for: "v-boundeddrain")?.activeStreams == cap)
+
+        await proxy1.stop()
+        #expect(sharedSequence.pendingDetachedCloseCount(for: epoch) == cap)
+
+        // Start proxy2 while all 48 old closes remain paused, and queue 48 authenticated CONNECTs.
+        let proxy2 = LocalEgressProxy(
+            hostID: "host-boundeddrain-2",
+            port: 0,
+            username: "ctrlx",
+            password: password,
+            flowLimits: customLimits,
+            streamIDSequence: sharedSequence
+        )
+        let port2 = try await proxy2.start()
+        defer {
+            Task {
+                await pauseAllOldCloses.open()
+                await proxy2.stop()
+            }
+        }
+        activeProxy.set(proxy2)
+        _ = await proxy2.attachRemoteSession(
+            epoch: epoch,
+            authorized: true,
+            isEpochCurrent: { _ in epochAlive.get() }
+        ) { msg, _ in
+            hostInbound.enqueue(msg)
+        }
+
+        let waitingTasks: [Task<NWConnection, Error>] = (0..<cap).map { _ in
+            Task {
+                try await openAuthenticatedHTTPConnectSocket(
+                    port: port2,
+                    target: "api.openai.com:443",
+                    auth: "ctrlx:\(password)",
+                    queue: testQueue
+                )
+            }
+        }
+        defer {
+            for t in waitingTasks {
+                t.cancel()
+            }
+        }
+
+        // Wait until all 48 requests occupy the bounded admission wait budget.
+        for _ in 0..<200 where await proxy2.pendingDrainAdmissionCount() < cap {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await proxy2.pendingDrainAdmissionCount() == cap)
+
+        // While ALL 48 old closes are still paused, the 49th HTTP CONNECT and 50th SOCKS5 CONNECT
+        // MUST be rejected immediately with HTTP 503 and SOCKS5 0x01 (not queued!).
+        let rejectStart = ContinuousClock.now
+        let httpOverflow = try await rawHTTPConnect(port: port2, target: "api.openai.com:443", auth: "ctrlx:\(password)", queue: testQueue)
+        let socksOverflow = try await rawSOCKS5Connect(
+            port: port2,
+            host: "api.openai.com",
+            targetPort: 443,
+            username: "ctrlx",
+            password: password,
+            queue: testQueue
+        )
+        #expect(rejectStart.duration(to: .now) < .milliseconds(500))
+        #expect(httpOverflow.statusLine.contains("503"))
+        #expect(socksOverflow.replyCode == 0x01)
+        #expect(await proxy2.pendingDrainAdmissionCount() == cap)
+
+        // Release all 48 paused closes -> all 48 queued CONNECTs promote cleanly with 0 Host A rejects!
+        await pauseAllOldCloses.open()
+        var promotedConns: [NWConnection] = []
+        promotedConns.reserveCapacity(cap)
+        defer {
+            for c in promotedConns {
+                c.cancel()
+            }
+        }
+        for task in waitingTasks {
+            let conn = try await task.value
+            promotedConns.append(conn)
+        }
+        #expect(promotedConns.count == cap)
+        #expect(streamLimitRejects.value == 0)
+        #expect(await proxy2.pendingDrainAdmissionCount() == 0)
+        #expect(await gateway.diagnostics(for: "v-boundeddrain")?.activeStreams == cap)
+        let probe = Data("promoted-after-bounded-drain".utf8)
+        #expect(try await echoPayload(probe, over: promotedConns[cap - 1]) == probe)
+        epochAlive.set(false)
+        for c in promotedConns {
+            c.cancel()
+        }
+        await proxy2.stop()
+        await gateway.shutdownAll()
+        await echoServer.stop()
+    }
+
+    @Test("Review #3①-B (TCP RST): Local client TCP RST during drain wait releases pendingDrainAdmissions slot, allows replacement, and never sends remote .open")
+    func clientTCPRSTDuringDrainWaitReleasesSlotAndSkipsRemoteOpen() async throws {
+        let password = "rst-drain-release-secret"
+        let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.rstdrain")
+        let echoServer = try await LoopbackEchoServer.start()
+        defer { Task { await echoServer.stop() } }
+
+        let cap = 48
+        let customLimits = EgressFlowLimits(maxConcurrentStreams: cap)
+        let gateway = HostEgressGateway(
+            policy: EgressGatewayPolicy(upstreamMode: .direct),
+            flowLimits: customLimits,
+            dnsResolver: { _, _ in .success(["142.250.190.46"]) },
+            dialer: { _ in
+                try await EgressLiveDialer.dial(.directPinnedIP(ip: "127.0.0.1", port: echoServer.port), queue: testQueue)
+            }
+        )
+        defer { Task { await gateway.shutdownAll() } }
+
+        let sharedSequence = EgressStreamIDSequence()
+        let epoch = UUID()
+        let epochAlive = ToggleBox(true)
+        let pauseAllOldCloses = AsyncGate()
+        let streamLimitRejects = CounterBox()
+        let rstClientOpenCount = CounterBox()
+        let replacementOpenCount = CounterBox()
+        let activeProxy = ProxyRouterBox(LocalEgressProxy(hostID: "placeholder", port: 0, password: password))
+
+        let hostInbound = await gateway.attachViewer(viewerID: "v-rstdrain", epoch: epoch, authorized: true, publishPolicy: false) { msg, msgEpoch in
+            if case let .openAck(_, false, _, reason) = msg.operation, reason == .streamLimitExceeded {
+                streamLimitRejects.increment()
+            }
+            await activeProxy.forward(epoch: msgEpoch, message: msg)
+            return true
+        }
+
+        // Step 1: Saturate 48/48 on proxy1 and stop proxy1 with ALL 48 detached closes paused.
+        let proxy1 = LocalEgressProxy(
+            hostID: "host-rstdrain-1",
+            port: 0,
+            username: "ctrlx",
+            password: password,
+            flowLimits: customLimits,
+            streamIDSequence: sharedSequence
+        )
+        let port1 = try await proxy1.start()
+        activeProxy.set(proxy1)
+        _ = await proxy1.attachRemoteSession(
+            epoch: epoch,
+            authorized: true,
+            isEpochCurrent: { _ in epochAlive.get() }
+        ) { msg, _ in
+            if case .close = msg.operation {
+                await pauseAllOldCloses.wait()
+            }
+            return hostInbound.enqueue(msg)
+        }
+
+        var oldConns: [NWConnection] = []
+        oldConns.reserveCapacity(cap)
+        defer {
+            for c in oldConns {
+                c.cancel()
+            }
+        }
+        for _ in 0..<cap {
+            let conn = try await openAuthenticatedHTTPConnectSocket(
+                port: port1,
+                target: "api.openai.com:443",
+                auth: "ctrlx:\(password)",
+                queue: testQueue
+            )
+            oldConns.append(conn)
+        }
+        #expect(await gateway.diagnostics(for: "v-rstdrain")?.activeStreams == cap)
+
+        await proxy1.stop()
+        #expect(sharedSequence.pendingDetachedCloseCount(for: epoch) == cap)
+
+        // Step 2: Start proxy2 on the SAME live epoch; queue 47 regular CONNECTs + 1 raw BSD socket CONNECT.
+        let proxy2 = LocalEgressProxy(
+            hostID: "host-rstdrain-2",
+            port: 0,
+            username: "ctrlx",
+            password: password,
+            flowLimits: customLimits,
+            streamIDSequence: sharedSequence
+        )
+        let port2 = try await proxy2.start()
+        defer {
+            Task {
+                await pauseAllOldCloses.open()
+                await proxy2.stop()
+            }
+        }
+        activeProxy.set(proxy2)
+        _ = await proxy2.attachRemoteSession(
+            epoch: epoch,
+            authorized: true,
+            isEpochCurrent: { _ in epochAlive.get() }
+        ) { msg, _ in
+            if case let .open(_, host, _, _) = msg.operation {
+                if host == "rst-client.openai.com" {
+                    rstClientOpenCount.increment()
+                } else if host == "replacement.openai.com" {
+                    replacementOpenCount.increment()
+                }
+            }
+            return hostInbound.enqueue(msg)
+        }
+
+        let regularTasks: [Task<NWConnection, Error>] = (0..<(cap - 1)).map { _ in
+            Task {
+                try await openAuthenticatedHTTPConnectSocket(
+                    port: port2,
+                    target: "api.openai.com:443",
+                    auth: "ctrlx:\(password)",
+                    queue: testQueue
+                )
+            }
+        }
+        defer {
+            for t in regularTasks {
+                t.cancel()
+            }
+        }
+
+        // Open the 48th waiting client over a raw POSIX TCP socket so we can emit a guaranteed
+        // wire-level TCP RST (`SO_LINGER { l_onoff = 1, l_linger = 0 }` + `close(fd)`).
+        let rstFD = try openRawLoopbackConnectSocket(
+            port: port2,
+            target: "rst-client.openai.com:443",
+            auth: "ctrlx:\(password)"
+        )
+        var rstClosed = false
+        defer {
+            if !rstClosed {
+                _ = Darwin.close(rstFD)
+            }
+        }
+
+        for _ in 0..<200 where await proxy2.pendingDrainAdmissionCount() < cap {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await proxy2.pendingDrainAdmissionCount() == cap)
+
+        // Step 3: Trigger a real TCP RST on the 48th queued socket while Relay stays online and all old closes remain paused.
+        var lingerOpt = Darwin.linger(l_onoff: 1, l_linger: 0)
+        _ = Darwin.setsockopt(rstFD, SOL_SOCKET, SO_LINGER, &lingerOpt, socklen_t(MemoryLayout<Darwin.linger>.size))
+        _ = Darwin.close(rstFD)
+        rstClosed = true
+
+        // Wait for the admission queue count to drop from 48 -> 47 promptly!
+        for _ in 0..<100 where await proxy2.pendingDrainAdmissionCount() == cap {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await proxy2.pendingDrainAdmissionCount() == cap - 1)
+
+        // Step 4: Replacement request MUST enter the freed 48th slot (not get 503).
+        let replacementTask = Task {
+            try await openAuthenticatedHTTPConnectSocket(
+                port: port2,
+                target: "replacement.openai.com:443",
+                auth: "ctrlx:\(password)",
+                queue: testQueue
+            )
+        }
+        defer { replacementTask.cancel() }
+
+        for _ in 0..<100 where await proxy2.pendingDrainAdmissionCount() < cap {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await proxy2.pendingDrainAdmissionCount() == cap)
+
+        // Release all 48 paused closes -> 47 regular + 1 replacement succeed; RST client NEVER sends `.open`!
+        await pauseAllOldCloses.open()
+        var promotedConns: [NWConnection] = []
+        promotedConns.reserveCapacity(cap)
+        defer {
+            for c in promotedConns {
+                c.cancel()
+            }
+        }
+        for task in regularTasks {
+            let conn = try await task.value
+            promotedConns.append(conn)
+        }
+        let replacementConn = try await replacementTask.value
+        promotedConns.append(replacementConn)
+
+        #expect(promotedConns.count == cap)
+        #expect(rstClientOpenCount.value == 0)
+        #expect(replacementOpenCount.value == 1)
+        #expect(streamLimitRejects.value == 0)
+        #expect(await proxy2.pendingDrainAdmissionCount() == 0)
+        #expect(await gateway.diagnostics(for: "v-rstdrain")?.activeStreams == cap)
+        let probe = Data("replacement-echo-after-client-rst".utf8)
+        #expect(try await echoPayload(probe, over: replacementConn) == probe)
+        epochAlive.set(false)
+        for c in promotedConns {
+            c.cancel()
+        }
+        await proxy2.stop()
+        await gateway.shutdownAll()
+        await echoServer.stop()
+    }
+
+    @Test("Review #3①-B (openSendGate RST): Client TCP RST while queued behind 32 in-flight .open permits releases pendingOpens + flow slot immediately and never sends .open")
+    func clientTCPRSTWhileWaitingForOpenSendGateReleasesSlotAndSkipsOpen() async throws {
+        let password = "rst-opengate-secret"
+        let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.rstopengate")
+        let echoServer = try await LoopbackEchoServer.start()
+        defer { Task { await echoServer.stop() } }
+
+        // Cap at 33 (= 32 openSendGate permits + 1 extra slot) so we verify BOTH `pendingOpens`
+        // AND the `flow` slot are released immediately when the 33rd client resets.
+        let gateCap = EgressLimits.maxInFlightOpenControls
+        let totalCap = gateCap + 1
+        let customLimits = EgressFlowLimits(maxConcurrentStreams: totalCap)
+        let gateway = HostEgressGateway(
+            policy: EgressGatewayPolicy(upstreamMode: .direct),
+            flowLimits: customLimits,
+            dnsResolver: { _, _ in .success(["142.250.190.46"]) },
+            dialer: { _ in
+                try await EgressLiveDialer.dial(.directPinnedIP(ip: "127.0.0.1", port: echoServer.port), queue: testQueue)
+            }
+        )
+        let proxy = LocalEgressProxy(
+            hostID: "host-rstopengate",
+            port: 0,
+            username: "ctrlx",
+            password: password,
+            flowLimits: customLimits
+        )
+        let port = try await proxy.start()
+        defer {
+            Task {
+                await proxy.stop()
+                await gateway.shutdownAll()
+            }
+        }
+
+        let epoch = UUID()
+        let releaseFirst32Opens = AsyncGate()
+        let pausedOpenCount = CounterBox()
+        let rstOpenSentCount = CounterBox()
+        let replacementOpenSentCount = CounterBox()
+
+        let hostInbound = await gateway.attachViewer(viewerID: "v-rstopengate", epoch: epoch, authorized: true, publishPolicy: false) { msg, msgEpoch in
+            await proxy.enqueueRemoteInbound(epoch: msgEpoch, message: msg)
+            return true
+        }
+        _ = await proxy.attachRemoteSession(epoch: epoch, authorized: true) { msg, _ in
+            if case let .open(_, host, _, _) = msg.operation {
+                if host == "rst-open-gate.openai.com" {
+                    rstOpenSentCount.increment()
+                } else if host == "replacement-open-gate.openai.com" {
+                    replacementOpenSentCount.increment()
+                } else {
+                    pausedOpenCount.increment()
+                    await releaseFirst32Opens.wait()
+                }
+            }
+            return hostInbound.enqueue(msg)
+        }
+        await gateway.publishPolicyUpdate(viewerID: "v-rstopengate")
+        defer { Task { await releaseFirst32Opens.open() } }
+
+        // Step 1: Saturate all 32 `openSendGate` permits with paused `.open` sends.
+        let first32Tasks: [Task<NWConnection, Error>] = (0..<gateCap).map { _ in
+            Task {
+                try await openAuthenticatedHTTPConnectSocket(
+                    port: port,
+                    target: "api.openai.com:443",
+                    auth: "ctrlx:\(password)",
+                    queue: testQueue
+                )
+            }
+        }
+        defer {
+            for t in first32Tasks {
+                t.cancel()
+            }
+        }
+
+        for _ in 0..<200 where pausedOpenCount.value < gateCap {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(pausedOpenCount.value == gateCap)
+        #expect(await proxy.diagnostics().pendingOpens == gateCap)
+
+        // Step 2: Launch the 33rd CONNECT over a raw BSD socket -> must queue behind `openSendGate` (`pendingOpens == 33`).
+        let rstFD = try openRawLoopbackConnectSocket(
+            port: port,
+            target: "rst-open-gate.openai.com:443",
+            auth: "ctrlx:\(password)"
+        )
+        var rstClosed = false
+        defer {
+            if !rstClosed {
+                _ = Darwin.close(rstFD)
+            }
+        }
+
+        for _ in 0..<100 where await proxy.diagnostics().pendingOpens < totalCap {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await proxy.diagnostics().pendingOpens == totalCap)
+        #expect(rstOpenSentCount.value == 0)
+
+        // Step 3: Trigger a real wire TCP RST on the 33rd client socket while all 32 permits stay paused.
+        var lingerOpt = Darwin.linger(l_onoff: 1, l_linger: 0)
+        _ = Darwin.setsockopt(rstFD, SOL_SOCKET, SO_LINGER, &lingerOpt, socklen_t(MemoryLayout<Darwin.linger>.size))
+        _ = Darwin.close(rstFD)
+        rstClosed = true
+
+        // `pendingOpens` MUST drop promptly from 33 -> 32, and a 34th replacement request MUST acquire
+        // the freed 33rd flow slot instead of receiving HTTP 503!
+        for _ in 0..<100 where await proxy.diagnostics().pendingOpens == totalCap {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await proxy.diagnostics().pendingOpens == gateCap)
+
+        let replacementTask = Task {
+            try await openAuthenticatedHTTPConnectSocket(
+                port: port,
+                target: "replacement-open-gate.openai.com:443",
+                auth: "ctrlx:\(password)",
+                queue: testQueue
+            )
+        }
+        defer { replacementTask.cancel() }
+
+        for _ in 0..<100 where await proxy.diagnostics().pendingOpens < totalCap {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await proxy.diagnostics().pendingOpens == totalCap)
+
+        // Step 4: Release the 32 paused `.open` permits -> 32 original + 1 replacement succeed; RST client NEVER sent `.open`!
+        await releaseFirst32Opens.open()
+        var openedConns: [NWConnection] = []
+        openedConns.reserveCapacity(totalCap)
+        defer {
+            for c in openedConns {
+                c.cancel()
+            }
+        }
+        for task in first32Tasks {
+            let conn = try await task.value
+            openedConns.append(conn)
+        }
+        let replacementConn = try await replacementTask.value
+        openedConns.append(replacementConn)
+
+        #expect(openedConns.count == totalCap)
+        #expect(rstOpenSentCount.value == 0)
+        #expect(replacementOpenSentCount.value == 1)
+        #expect(await proxy.diagnostics().pendingOpens == 0)
+        #expect(await gateway.diagnostics(for: "v-rstopengate")?.activeStreams == totalCap)
+        let probe = Data("replacement-echo-after-opengate-rst".utf8)
+        #expect(try await echoPayload(probe, over: replacementConn) == probe)
+        for c in openedConns {
+            c.cancel()
+        }
+        await proxy.stop()
+        await gateway.shutdownAll()
+        await echoServer.stop()
+    }
+
+    @Test("Review #3①-B (clientDisconnected race): Interleaving stop() or resetForProtocolError() before .clientDisconnected resumes still notifies Host A and zeroes dials, streams, and credits")
+    func clientDisconnectedInterleavedWithStopOrProtocolErrorStillClosesHostStream() async throws {
+        let password = "client-disc-race-secret"
+        let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.clientdiscrace")
+        let echoServer = try await LoopbackEchoServer.start()
+        defer { Task { await echoServer.stop() } }
+
+        for useProtocolError in [false, true] {
+            let dialEntered = AsyncGate()
+            let dialRelease = AsyncGate()
+            let pauseEntered = AsyncGate()
+            let pauseRelease = AsyncGate()
+            let closeDeliveryRelease = AsyncGate()
+            let epochAlive = ToggleBox(true)
+            let epoch = UUID()
+
+            let gateway = HostEgressGateway(
+                policy: EgressGatewayPolicy(upstreamMode: .direct),
+                dnsResolver: { _, _ in .success(["142.250.190.46"]) },
+                dialer: { _ in
+                    await dialEntered.open()
+                    await dialRelease.wait()
+                    return try await EgressLiveDialer.dial(.directPinnedIP(ip: "127.0.0.1", port: echoServer.port), queue: testQueue)
+                }
+            )
+            let proxy = LocalEgressProxy(
+                hostID: "host-clientdiscrace-\(useProtocolError ? "proto" : "stop")",
+                port: 0,
+                username: "ctrlx",
+                password: password
+            )
+            await proxy.setTestPauseHook { point in
+                if case .beforeHandleClientDisconnected(1) = point {
+                    await pauseEntered.open()
+                    await pauseRelease.wait()
+                }
+            }
+            let port = try await proxy.start()
+            defer {
+                Task {
+                    await dialRelease.open()
+                    await pauseRelease.open()
+                    await closeDeliveryRelease.open()
+                    epochAlive.set(false)
+                    await proxy.stop()
+                    await gateway.shutdownAll()
+                }
+            }
+
+            let hostInbound = await gateway.attachViewer(viewerID: "v-clientdiscrace", epoch: epoch, authorized: true, publishPolicy: false) { msg, msgEpoch in
+                await proxy.enqueueRemoteInbound(epoch: msgEpoch, message: msg)
+                return true
+            }
+            _ = await proxy.attachRemoteSession(
+                epoch: epoch,
+                authorized: true,
+                isEpochCurrent: { _ in epochAlive.get() }
+            ) { msg, _ in
+                if case .close = msg.operation {
+                    await closeDeliveryRelease.wait()
+                }
+                return hostInbound.enqueue(msg)
+            }
+            await gateway.publishPolicyUpdate(viewerID: "v-clientdiscrace")
+
+            // Step 1: Send CONNECT so `.open(1)` is delivered to Host A and Host A holds a slow in-flight dial.
+            let rstFD = try openRawLoopbackConnectSocket(
+                port: port,
+                target: "api.openai.com:443",
+                auth: "ctrlx:\(password)"
+            )
+            var rstClosed = false
+            defer {
+                if !rstClosed {
+                    _ = Darwin.close(rstFD)
+                }
+            }
+            try await dialEntered.wait(timeout: .seconds(2))
+            #expect(await gateway.diagnostics(for: "v-clientdiscrace")?.pendingDials == 1)
+            #expect(await proxy.diagnostics().pendingOpens == 1)
+
+            // Step 2: Client triggers TCP RST -> `completePendingOpen` removes `pendingOpens[1]` and
+            // resumes `handleLocalClient`, which pauses right at `.beforeHandleClientDisconnected(1)`.
+            var lingerOpt = Darwin.linger(l_onoff: 1, l_linger: 0)
+            _ = Darwin.setsockopt(rstFD, SOL_SOCKET, SO_LINGER, &lingerOpt, socklen_t(MemoryLayout<Darwin.linger>.size))
+            _ = Darwin.close(rstFD)
+            rstClosed = true
+
+            try await pauseEntered.wait(timeout: .seconds(2))
+            #expect(await proxy.diagnostics().pendingOpens == 0)
+
+            // Step 3: Interleave `stop()` or `resetForProtocolError()` BEFORE `.clientDisconnected` resumes!
+            if useProtocolError {
+                await proxy.resetForProtocolError(expectedEpoch: epoch)
+            } else {
+                await proxy.stop()
+            }
+
+            // Release `.clientDisconnected` continuation and allow `.close` delivery through Relay.
+            await pauseRelease.open()
+            await closeDeliveryRelease.open()
+
+            // Step 4: Host A MUST receive `.close(1)` and zero pendingDials, activeStreams, and credits!
+            for _ in 0..<150 {
+                let h = await gateway.diagnostics(for: "v-clientdiscrace")
+                if h?.pendingDials == 0, h?.activeStreams == 0, h?.pairUnackedPeerBytes == 0, h?.pairInFlightMessages == 0 {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            let hostAfterClose = await gateway.diagnostics(for: "v-clientdiscrace")
+            #expect(hostAfterClose?.pendingDials == 0)
+            #expect(hostAfterClose?.activeStreams == 0)
+            #expect(hostAfterClose?.pairUnackedPeerBytes == 0)
+            #expect(hostAfterClose?.pairInFlightMessages == 0)
+
+            // Even after releasing the slow dialer task, Host A must stay cleanly at 0 streams and 0 dials.
+            await dialRelease.open()
+            try? await Task.sleep(for: .milliseconds(30))
+            let hostFinal = await gateway.diagnostics(for: "v-clientdiscrace")
+            #expect(hostFinal?.pendingDials == 0)
+            #expect(hostFinal?.activeStreams == 0)
+            #expect(hostFinal?.pairUnackedPeerBytes == 0)
+            #expect(hostFinal?.pairInFlightMessages == 0)
+            epochAlive.set(false)
+        }
+    }
+
+    @Test("Review #5: Immediate remote .data (and pre-active .eof) arriving between openAck and activateOpenedStream is buffered without loss for both HTTP CONNECT and SOCKS5")
+    func preActiveFirstChunksPreservedForHTTPConnectAndSOCKS5() async throws {
+        let password = "preactive-first-chunk-secret"
+        let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.preactive")
+
+        let chunk1 = Data(repeating: 0x11, count: 10 * 1_024)
+        let chunk2 = Data(repeating: 0x22, count: 12 * 1_024)
+        let chunk3 = Data(repeating: 0x33, count: 10 * 1_024)
+        var expectedPayload = Data()
+        expectedPayload.append(chunk1)
+        expectedPayload.append(chunk2)
+        expectedPayload.append(chunk3)
+        let expectedHash = SHA256.hash(data: expectedPayload)
+
+        enum Mode: CaseIterable {
+            case httpConnect
+            case socks5
+            case httpConnectPreActiveEOF
+        }
+
+        for mode in Mode.allCases {
+            let epoch = UUID()
+            let pauseEntered = AsyncGate()
+            let pauseRelease = AsyncGate()
+            let proxy = LocalEgressProxy(
+                hostID: "host-preactive-\(mode)",
+                port: 0,
+                username: "ctrlx",
+                password: password
+            )
+            await proxy.setTestPauseHook { point in
+                if case .beforeActivateStream(1) = point {
+                    await pauseEntered.open()
+                    await pauseRelease.wait()
+                }
+            }
+            let port = try await proxy.start()
+            defer {
+                Task {
+                    await pauseRelease.open()
+                    await proxy.stop()
+                }
+            }
+
+            _ = await proxy.attachRemoteSession(epoch: epoch, authorized: true) { msg, msgEpoch in
+                if case let .open(streamID, _, _, _) = msg.operation {
+                    Task {
+                        // Deliver openAck(accepted: true), wait until `handleLocalClient` pauses at
+                        // `.beforeActivateStream` (BEFORE `activateOpenedStream` & `activeStreams`),
+                        // then immediately push 3 downstream `.data` chunks (plus `.eof` for sub-case 3).
+                        await proxy.enqueueRemoteInbound(
+                            epoch: msgEpoch,
+                            message: EgressTunnelMessage(.openAck(
+                                streamID: streamID,
+                                accepted: true,
+                                initialWindowBytes: EgressLimits.defaultStreamWindowBytes,
+                                rejectReason: nil
+                            ))
+                        )
+                        try? await pauseEntered.wait(timeout: .seconds(2))
+                        await proxy.enqueueRemoteInbound(epoch: msgEpoch, message: EgressTunnelMessage(.data(streamID: streamID, payload: chunk1)))
+                        await proxy.enqueueRemoteInbound(epoch: msgEpoch, message: EgressTunnelMessage(.data(streamID: streamID, payload: chunk2)))
+                        await proxy.enqueueRemoteInbound(epoch: msgEpoch, message: EgressTunnelMessage(.data(streamID: streamID, payload: chunk3)))
+                        if mode == .httpConnectPreActiveEOF {
+                            await proxy.enqueueRemoteInbound(epoch: msgEpoch, message: EgressTunnelMessage(.close(streamID: streamID, reason: .eof)))
+                        }
+                        // Give inbound consumer loop a brief moment to process all staged messages while still paused.
+                        try? await Task.sleep(for: .milliseconds(30))
+                        await pauseRelease.open()
+                    }
+                }
+                return true
+            }
+
+            let conn: NWConnection
+            var leftover = Data()
+            switch mode {
+            case .httpConnect,
+                 .httpConnectPreActiveEOF:
+                conn = try await connectLocal(port: port, queue: testQueue)
+                let encoded = Data("ctrlx:\(password)".utf8).base64EncodedString()
+                let req = "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\nProxy-Authorization: Basic \(encoded)\r\n\r\n"
+                try await EgressConnectionIO.sendAll(Data(req.utf8), on: conn)
+                let header = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn, buffer: &leftover, maxBytes: 8_192)
+                let firstLine = String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+                #expect(firstLine.contains("200"))
+
+            case .socks5:
+                conn = try await connectLocal(port: port, queue: testQueue)
+                try await socks5AuthPrefix(conn: conn, username: "ctrlx", password: password, buf: &leftover)
+                let hostBytes = Array("api.openai.com".utf8)
+                var req = Data([0x05, 0x01, 0x00, 0x03, UInt8(hostBytes.count)])
+                req.append(contentsOf: hostBytes)
+                req.append(UInt8((443 >> 8) & 0xFF))
+                req.append(UInt8(443 & 0xFF))
+                try await EgressConnectionIO.sendAll(req, on: conn)
+                let reply = try await EgressConnectionIO.readExact(count: 10, from: conn, buffer: &leftover)
+                #expect(reply[1] == 0x00)
+            }
+            defer { conn.cancel() }
+
+            if mode == .httpConnectPreActiveEOF {
+                var received = leftover
+                var sawEOF = false
+                while !sawEOF {
+                    let read = try await EgressConnectionIO.receiveChunk(from: conn, minLength: 1, maxLength: 32_768)
+                    if !read.data.isEmpty {
+                        received.append(read.data)
+                    }
+                    if read.isEOF {
+                        sawEOF = true
+                    }
+                }
+                #expect(sawEOF == true)
+                #expect(received.count == expectedPayload.count)
+                #expect(SHA256.hash(data: received) == expectedHash)
+                for _ in 0..<100 {
+                    let d = await proxy.diagnostics()
+                    if d.activeStreams == 0, d.drainingStreams == 0 {
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+                let diag = await proxy.diagnostics()
+                #expect(diag.activeStreams == 0)
+                #expect(diag.drainingStreams == 0)
+            } else {
+                let received = try await EgressConnectionIO.readExact(
+                    count: expectedPayload.count,
+                    from: conn,
+                    buffer: &leftover,
+                    maxChunk: 32_768
+                )
+                #expect(received.count == expectedPayload.count)
+                #expect(SHA256.hash(data: received) == expectedHash)
+            }
+
+            conn.cancel()
+            await proxy.stop()
+        }
+    }
+
+    @Test("Review #6: Remote graceful .close(.eof) arriving during handshake reply owns draining without writeTask or socket truncation on slow consumer")
+    func handshakeReplyGracefulEOFDrainsTailBytesAndCleanFINOnSlowConsumer() async throws {
+        let password = "handshake-eof-drain-secret"
+        let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.handshakeeof")
+
+        // Build 3 MiB across 96 × 32 KiB chunks (< 256 writeChannel cap) to genuinely saturate
+        // macOS loopback TCP send+receive buffers while the slow client has not started reading,
+        // guaranteeing `drainingStreams == 1` remains active across `.afterHandshakeReply` resume.
+        let chunkCount = 96
+        let chunkSize = 32 * 1_024
+        var chunks: [Data] = []
+        var expectedPayload = Data()
+        for i in 0..<chunkCount {
+            let chunk = Data(repeating: UInt8(0x40 + (i % 26)), count: chunkSize)
+            chunks.append(chunk)
+            expectedPayload.append(chunk)
+        }
+        let expectedHash = SHA256.hash(data: expectedPayload)
+
+        for useSOCKS5 in [false, true] {
+            let epoch = UUID()
+            let pauseEntered = AsyncGate()
+            let pauseRelease = AsyncGate()
+            let proxy = LocalEgressProxy(
+                hostID: "host-handshakeeof-\(useSOCKS5 ? "socks5" : "http")",
+                port: 0,
+                username: "ctrlx",
+                password: password
+            )
+            await proxy.setTestPauseHook { point in
+                if case .afterHandshakeReply(1) = point {
+                    await pauseEntered.open()
+                    await pauseRelease.wait()
+                }
+            }
+            let port = try await proxy.start()
+            defer {
+                Task {
+                    await pauseRelease.open()
+                    await proxy.stop()
+                }
+            }
+
+            _ = await proxy.attachRemoteSession(epoch: epoch, authorized: true) { msg, msgEpoch in
+                if case let .open(streamID, _, _, _) = msg.operation {
+                    Task {
+                        await proxy.enqueueRemoteInbound(
+                            epoch: msgEpoch,
+                            message: EgressTunnelMessage(.openAck(
+                                streamID: streamID,
+                                accepted: true,
+                                initialWindowBytes: EgressLimits.defaultStreamWindowBytes,
+                                rejectReason: nil
+                            ))
+                        )
+                    }
+                }
+                return true
+            }
+
+            // Connect and send handshake request, deliberately delaying reading the response/body
+            // so the local client acts as a slow receiver during graceful EOF drain.
+            let conn = try await connectLocal(port: port, queue: testQueue)
+            defer { conn.cancel() }
+            var leftover = Data()
+            if useSOCKS5 {
+                try await socks5AuthPrefix(conn: conn, username: "ctrlx", password: password, buf: &leftover)
+                let hostBytes = Array("api.openai.com".utf8)
+                var req = Data([0x05, 0x01, 0x00, 0x03, UInt8(hostBytes.count)])
+                req.append(contentsOf: hostBytes)
+                req.append(UInt8((443 >> 8) & 0xFF))
+                req.append(UInt8(443 & 0xFF))
+                try await EgressConnectionIO.sendAll(req, on: conn)
+            } else {
+                let encoded = Data("ctrlx:\(password)".utf8).base64EncodedString()
+                let req = "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\nProxy-Authorization: Basic \(encoded)\r\n\r\n"
+                try await EgressConnectionIO.sendAll(Data(req.utf8), on: conn)
+            }
+
+            // Wait until handshake reply was written and `handleLocalClient` paused at `.afterHandshakeReply(1)`.
+            try await pauseEntered.wait(timeout: .seconds(2))
+
+            // Inject all 192 KiB of tail chunks + graceful `.close(.eof)` BEFORE `handleLocalClient` resumes!
+            for chunk in chunks {
+                await proxy.enqueueRemoteInbound(epoch: epoch, message: EgressTunnelMessage(.data(streamID: 1, payload: chunk)))
+            }
+            await proxy.enqueueRemoteInbound(epoch: epoch, message: EgressTunnelMessage(.close(streamID: 1, reason: .eof)))
+
+            // Confirm `closeSingleStreamIfCurrent` moved stream 1 from `activeStreams` into `drainingStreams`.
+            for _ in 0..<100 {
+                let d = await proxy.diagnostics()
+                if d.activeStreams == 0, d.drainingStreams == 1 {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            let pausedDiag = await proxy.diagnostics()
+            #expect(pausedDiag.activeStreams == 0)
+            #expect(pausedDiag.drainingStreams == 1)
+
+            // Resume `handleLocalClient` (its post-reply guard sees `activeStreams[1] == nil` and returns):
+            // it MUST NOT cancel `writeTask` or `connection` while graceful EOF drain is still running!
+            await pauseRelease.open()
+            try? await Task.sleep(for: .milliseconds(50))
+            #expect(await proxy.diagnostics().drainingStreams == 1)
+
+            // Now slow consumer begins reading handshake reply + full 3 MiB tail + clean TCP FIN!
+            if useSOCKS5 {
+                let reply = try await EgressConnectionIO.readExact(count: 10, from: conn, buffer: &leftover)
+                #expect(reply[1] == 0x00)
+            } else {
+                let header = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn, buffer: &leftover, maxBytes: 8_192)
+                let firstLine = String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+                #expect(firstLine.contains("200"))
+            }
+
+            var received = leftover
+            var sawEOF = false
+            while !sawEOF {
+                let read = try await EgressConnectionIO.receiveChunk(from: conn, minLength: 1, maxLength: 32_768)
+                if !read.data.isEmpty {
+                    received.append(read.data)
+                }
+                if read.isEOF {
+                    sawEOF = true
+                }
+            }
+            #expect(sawEOF == true)
+            #expect(received.count == expectedPayload.count)
+            #expect(SHA256.hash(data: received) == expectedHash)
+
+            for _ in 0..<100 {
+                let d = await proxy.diagnostics()
+                if d.activeStreams == 0, d.drainingStreams == 0 {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            let finalDiag = await proxy.diagnostics()
+            #expect(finalDiag.activeStreams == 0)
+            #expect(finalDiag.drainingStreams == 0)
+
+            conn.cancel()
+            await proxy.stop()
+        }
+    }
+
+    @Test("Review #5 (cross-epoch): Stale epoch handshake resuming after reconnect does not delete new epoch preActiveStreams or flow record for reused streamID 1")
+    func crossEpochPreActiveHandshakeDoesNotCorruptNewEpochFirstChunksOrFlow() async throws {
+        let password = "cross-epoch-preactive-secret"
+        let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.crossepochpreactive")
+
+        let chunk1 = Data(repeating: 0xA1, count: 8 * 1_024)
+        let chunk2 = Data(repeating: 0xB2, count: 12 * 1_024)
+        let chunk3 = Data(repeating: 0xC3, count: 10 * 1_024)
+        var expectedPayload = Data()
+        expectedPayload.append(chunk1)
+        expectedPayload.append(chunk2)
+        expectedPayload.append(chunk3)
+        let expectedHash = SHA256.hash(data: expectedPayload)
+        let upstreamProbe = Data("epoch2-upstream-after-stale-epoch1-cleanup".utf8)
+
+        for useSOCKS5 in [false, true] {
+            let epoch1 = UUID()
+            let epoch2 = UUID()
+            let epoch1Paused = AsyncGate()
+            let epoch1Release = AsyncGate()
+            let epoch2Paused = AsyncGate()
+            let epoch2Release = AsyncGate()
+            let epoch2OpenedStream1 = AsyncGate()
+            let epoch2UpstreamReceived = AsyncGate()
+            let epoch2ClosedStream1 = AsyncGate()
+            let epoch2UnexpectedCloseCount = CounterBox()
+            let pauseCalls = CounterBox()
+            let epoch2UpstreamBox = CapturedDataBox()
+
+            let proxy = LocalEgressProxy(
+                hostID: "host-crossepoch-preactive-\(useSOCKS5 ? "socks5" : "http")",
+                port: 0,
+                username: "ctrlx",
+                password: password
+            )
+            await proxy.setTestPauseHook { point in
+                guard case .beforeActivateStream(1) = point else { return }
+                let callIndex = pauseCalls.incrementAndGet()
+                if callIndex == 1 {
+                    await epoch1Paused.open()
+                    await epoch1Release.wait()
+                } else if callIndex == 2 {
+                    await epoch2Paused.open()
+                    await epoch2Release.wait()
+                }
+            }
+            let port = try await proxy.start()
+            defer {
+                Task {
+                    await epoch1Release.open()
+                    await epoch2Release.open()
+                    await proxy.stop()
+                }
+            }
+
+            // Step 1: Attach epoch1, start client 1, receive openAck(1), and pause at `.beforeActivateStream(1)`.
+            _ = await proxy.attachRemoteSession(epoch: epoch1, authorized: true) { msg, msgEpoch in
+                if case let .open(streamID, _, _, _) = msg.operation {
+                    Task {
+                        await proxy.enqueueRemoteInbound(
+                            epoch: msgEpoch,
+                            message: EgressTunnelMessage(.openAck(
+                                streamID: streamID,
+                                accepted: true,
+                                initialWindowBytes: EgressLimits.defaultStreamWindowBytes,
+                                rejectReason: nil
+                            ))
+                        )
+                    }
+                }
+                return true
+            }
+
+            let conn1 = try await connectLocal(port: port, queue: testQueue)
+            defer { conn1.cancel() }
+            var leftover1 = Data()
+            if useSOCKS5 {
+                try await socks5AuthPrefix(conn: conn1, username: "ctrlx", password: password, buf: &leftover1)
+                let hostBytes = Array("api.openai.com".utf8)
+                var req = Data([0x05, 0x01, 0x00, 0x03, UInt8(hostBytes.count)])
+                req.append(contentsOf: hostBytes)
+                req.append(UInt8((443 >> 8) & 0xFF))
+                req.append(UInt8(443 & 0xFF))
+                try await EgressConnectionIO.sendAll(req, on: conn1)
+            } else {
+                let encoded = Data("ctrlx:\(password)".utf8).base64EncodedString()
+                let req = "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\nProxy-Authorization: Basic \(encoded)\r\n\r\n"
+                try await EgressConnectionIO.sendAll(Data(req.utf8), on: conn1)
+            }
+
+            try await epoch1Paused.wait(timeout: .seconds(2))
+
+            // Step 2: Rotate to epoch2 (`EgressStreamIDSequence` resets to streamID 1) and connect client 2.
+            let allowEpoch2Close = ToggleBox(false)
+            _ = await proxy.attachRemoteSession(epoch: epoch2, authorized: true) { msg, msgEpoch in
+                guard msgEpoch == epoch2 else { return false }
+                switch msg.operation {
+                case let .open(streamID, _, _, _):
+                    if streamID == 1 {
+                        Task {
+                            await epoch2OpenedStream1.open()
+                            await proxy.enqueueRemoteInbound(
+                                epoch: epoch2,
+                                message: EgressTunnelMessage(.openAck(
+                                    streamID: streamID,
+                                    accepted: true,
+                                    initialWindowBytes: EgressLimits.defaultStreamWindowBytes,
+                                    rejectReason: nil
+                                ))
+                            )
+                            try? await epoch2Paused.wait(timeout: .seconds(2))
+                            await proxy.enqueueRemoteInbound(epoch: epoch2, message: EgressTunnelMessage(.data(streamID: streamID, payload: chunk1)))
+                            await proxy.enqueueRemoteInbound(epoch: epoch2, message: EgressTunnelMessage(.data(streamID: streamID, payload: chunk2)))
+                            await proxy.enqueueRemoteInbound(epoch: epoch2, message: EgressTunnelMessage(.data(streamID: streamID, payload: chunk3)))
+                        }
+                    }
+                case let .data(streamID, payload) where streamID == 1:
+                    epoch2UpstreamBox.append(payload)
+                    if epoch2UpstreamBox.snapshot().count >= upstreamProbe.count {
+                        Task { await epoch2UpstreamReceived.open() }
+                    }
+                case let .close(streamID, _) where streamID == 1:
+                    if !allowEpoch2Close.get() {
+                        epoch2UnexpectedCloseCount.increment()
+                    }
+                    Task { await epoch2ClosedStream1.open() }
+                default:
+                    break
+                }
+                return true
+            }
+
+            let conn2 = try await connectLocal(port: port, queue: testQueue)
+            defer { conn2.cancel() }
+            var leftover2 = Data()
+            if useSOCKS5 {
+                try await socks5AuthPrefix(conn: conn2, username: "ctrlx", password: password, buf: &leftover2)
+                let hostBytes = Array("api.openai.com".utf8)
+                var req = Data([0x05, 0x01, 0x00, 0x03, UInt8(hostBytes.count)])
+                req.append(contentsOf: hostBytes)
+                req.append(UInt8((443 >> 8) & 0xFF))
+                req.append(UInt8(443 & 0xFF))
+                try await EgressConnectionIO.sendAll(req, on: conn2)
+            } else {
+                let encoded = Data("ctrlx:\(password)".utf8).base64EncodedString()
+                let req = "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\nProxy-Authorization: Basic \(encoded)\r\n\r\n"
+                try await EgressConnectionIO.sendAll(Data(req.utf8), on: conn2)
+            }
+
+            try await epoch2OpenedStream1.wait(timeout: .seconds(2))
+            try await epoch2Paused.wait(timeout: .seconds(2))
+            // Allow epoch2 inbound consumer loop to stage all 3 first chunks in `preActiveStreams[1]`.
+            try? await Task.sleep(for: .milliseconds(30))
+
+            // Step 3: Resume stale epoch1 FIRST while epoch2 stays paused at `.beforeActivateStream(1)`.
+            // Stale epoch1 MUST fail with 503/0x04 WITHOUT deleting epoch2's `preActiveStreams[1]` or `flow` stream 1!
+            await epoch1Release.open()
+            if useSOCKS5 {
+                let reply1 = try await EgressConnectionIO.readExact(count: 10, from: conn1, buffer: &leftover1)
+                #expect(reply1[1] == 0x04)
+            } else {
+                let header1 = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn1, buffer: &leftover1, maxBytes: 8_192)
+                let firstLine1 = String(decoding: header1, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+                #expect(firstLine1.contains("503"))
+            }
+            conn1.cancel()
+            #expect(epoch2UnexpectedCloseCount.value == 0)
+
+            // Step 4: Now resume epoch2 -> MUST succeed with 200/0x00, deliver all 3 buffered first chunks,
+            // AND still hold a valid `flow` stream 1 capable of sending upstream bytes!
+            await epoch2Release.open()
+            if useSOCKS5 {
+                let reply2 = try await EgressConnectionIO.readExact(count: 10, from: conn2, buffer: &leftover2)
+                #expect(reply2[1] == 0x00)
+            } else {
+                let header2 = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn2, buffer: &leftover2, maxBytes: 8_192)
+                let firstLine2 = String(decoding: header2, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+                #expect(firstLine2.contains("200"))
+            }
+
+            let received2 = try await EgressConnectionIO.readExact(
+                count: expectedPayload.count,
+                from: conn2,
+                buffer: &leftover2,
+                maxChunk: 32_768
+            )
+            #expect(received2.count == expectedPayload.count)
+            #expect(SHA256.hash(data: received2) == expectedHash)
+            #expect(await proxy.diagnostics().activeStreams == 1)
+            #expect(epoch2UnexpectedCloseCount.value == 0)
+
+            try await EgressConnectionIO.sendAll(upstreamProbe, on: conn2)
+            try await epoch2UpstreamReceived.wait(timeout: .seconds(2))
+            #expect(epoch2UpstreamBox.snapshot() == upstreamProbe)
+
+            // Normal close of client 2 sends `.close(1)` on epoch2 and zeroes local state.
+            allowEpoch2Close.set(true)
+            conn2.cancel()
+            try await epoch2ClosedStream1.wait(timeout: .seconds(2))
+            for _ in 0..<100 where await proxy.diagnostics().activeStreams > 0 {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(await proxy.diagnostics().activeStreams == 0)
+            await proxy.stop()
+        }
+    }
+
+    @Test("Review #5 (cross-epoch drain sibling): Stale epoch sendAll catch does not abort new epoch draining stream reusing streamID 1")
+    func crossEpochFailedHandshakeReplyDoesNotAbortNewEpochDrainingStream() async throws {
+        let password = "cross-epoch-drain-secret"
+        let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.crossepochdrain")
+
+        let chunkCount = 96
+        let chunkSize = 32 * 1_024
+        var chunks: [Data] = []
+        var expectedPayload = Data()
+        for i in 0..<chunkCount {
+            let chunk = Data(repeating: UInt8(0x41 + (i % 26)), count: chunkSize)
+            chunks.append(chunk)
+            expectedPayload.append(chunk)
+        }
+        let expectedHash = SHA256.hash(data: expectedPayload)
+
+        let epoch1 = UUID()
+        let epoch2 = UUID()
+        let epoch1BeforeReplyPaused = AsyncGate()
+        let epoch1BeforeReplyRelease = AsyncGate()
+        let epoch2AfterReplyReached = AsyncGate()
+        let beforeReplyCalls = CounterBox()
+
+        let proxy = LocalEgressProxy(
+            hostID: "host-crossepoch-drain",
+            port: 0,
+            username: "ctrlx",
+            password: password
+        )
+        await proxy.setTestPauseHook { point in
+            switch point {
+            case .beforeHandshakeReply(1):
+                if beforeReplyCalls.incrementAndGet() == 1 {
+                    await epoch1BeforeReplyPaused.open()
+                    await epoch1BeforeReplyRelease.wait()
+                }
+            case .afterHandshakeReply(1):
+                await epoch2AfterReplyReached.open()
+            default:
+                break
+            }
+        }
+        let port = try await proxy.start()
+        defer {
+            Task {
+                await epoch1BeforeReplyRelease.open()
+                await proxy.stop()
+            }
+        }
+
+        // Step 1: Epoch1 registers activeStreams[1] and pauses right BEFORE `sendAll("HTTP/1.1 200 ...")`.
+        _ = await proxy.attachRemoteSession(epoch: epoch1, authorized: true) { msg, msgEpoch in
+            if case let .open(streamID, _, _, _) = msg.operation {
+                Task {
+                    await proxy.enqueueRemoteInbound(
+                        epoch: msgEpoch,
+                        message: EgressTunnelMessage(.openAck(
+                            streamID: streamID,
+                            accepted: true,
+                            initialWindowBytes: EgressLimits.defaultStreamWindowBytes,
+                            rejectReason: nil
+                        ))
+                    )
+                }
+            }
+            return true
+        }
+
+        let conn1 = try await connectLocal(port: port, queue: testQueue)
+        defer { conn1.cancel() }
+        let encoded = Data("ctrlx:\(password)".utf8).base64EncodedString()
+        let req = "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\nProxy-Authorization: Basic \(encoded)\r\n\r\n"
+        try await EgressConnectionIO.sendAll(Data(req.utf8), on: conn1)
+        try await epoch1BeforeReplyPaused.wait(timeout: .seconds(2))
+
+        // Step 2: Rotate to epoch2 (`teardownRemoteWork` cancels conn1) and open slow-reading client 2 on reused streamID 1.
+        _ = await proxy.attachRemoteSession(epoch: epoch2, authorized: true) { msg, msgEpoch in
+            if case let .open(streamID, _, _, _) = msg.operation, msgEpoch == epoch2 {
+                Task {
+                    await proxy.enqueueRemoteInbound(
+                        epoch: epoch2,
+                        message: EgressTunnelMessage(.openAck(
+                            streamID: streamID,
+                            accepted: true,
+                            initialWindowBytes: EgressLimits.defaultStreamWindowBytes,
+                            rejectReason: nil
+                        ))
+                    )
+                }
+            }
+            return true
+        }
+
+        let conn2 = try await connectLocal(port: port, queue: testQueue)
+        defer { conn2.cancel() }
+        try await EgressConnectionIO.sendAll(Data(req.utf8), on: conn2)
+        try await epoch2AfterReplyReached.wait(timeout: .seconds(2))
+
+        // Step 3: Push 3 MiB + graceful `.close(.eof)` on epoch2 stream 1 while slow client 2 has not read yet,
+        // moving epoch2 stream 1 into `drainingStreams` (`activeStreams == 0`, `drainingStreams == 1`).
+        for chunk in chunks {
+            await proxy.enqueueRemoteInbound(epoch: epoch2, message: EgressTunnelMessage(.data(streamID: 1, payload: chunk)))
+        }
+        await proxy.enqueueRemoteInbound(epoch: epoch2, message: EgressTunnelMessage(.close(streamID: 1, reason: .eof)))
+
+        for _ in 0..<100 {
+            let d = await proxy.diagnostics()
+            if d.activeStreams == 0, d.drainingStreams == 1 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let beforeStaleResume = await proxy.diagnostics()
+        #expect(beforeStaleResume.activeStreams == 0)
+        #expect(beforeStaleResume.drainingStreams == 1)
+
+        // Step 4: Resume stale epoch1 -> `sendAll(200)` fails on cancelled conn1, enters `catch`, and calls
+        // `abortDrainingStream(for: 1, epoch: epoch1)`. It MUST NOT abort epoch2's draining stream 1!
+        await epoch1BeforeReplyRelease.open()
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(await proxy.diagnostics().drainingStreams == 1)
+
+        // Step 5: Slow client 2 drains HTTP 200 + all 3 MiB + clean TCP FIN with intact SHA-256!
+        var leftover2 = Data()
+        let header2 = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn2, buffer: &leftover2, maxBytes: 8_192)
+        let firstLine2 = String(decoding: header2, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+        #expect(firstLine2.contains("200"))
+
+        var received2 = leftover2
+        var sawEOF = false
+        while !sawEOF {
+            let read = try await EgressConnectionIO.receiveChunk(from: conn2, minLength: 1, maxLength: 32_768)
+            if !read.data.isEmpty {
+                received2.append(read.data)
+            }
+            if read.isEOF {
+                sawEOF = true
+            }
+        }
+        #expect(sawEOF == true)
+        #expect(received2.count == expectedPayload.count)
+        #expect(SHA256.hash(data: received2) == expectedHash)
+
+        for _ in 0..<100 {
+            let d = await proxy.diagnostics()
+            if d.activeStreams == 0, d.drainingStreams == 0 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let finalDiag = await proxy.diagnostics()
+        #expect(finalDiag.activeStreams == 0)
+        #expect(finalDiag.drainingStreams == 0)
+        conn2.cancel()
+        await proxy.stop()
+    }
+}
+
+private func openRawLoopbackConnectSocket(port: UInt16, target: String, auth: String) throws -> Int32 {
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else {
+        throw EgressConnectionError.failed("socket() failed with errno \(errno)")
+    }
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let connectResult = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+            Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard connectResult == 0 else {
+        let err = errno
+        _ = Darwin.close(fd)
+        throw EgressConnectionError.failed("connect() failed with errno \(err)")
+    }
+    let encoded = Data(auth.utf8).base64EncodedString()
+    let req = Data("CONNECT \(target) HTTP/1.1\r\nHost: \(target)\r\nProxy-Authorization: Basic \(encoded)\r\n\r\n".utf8)
+    let sent = req.withUnsafeBytes { raw in
+        Darwin.send(fd, raw.baseAddress, raw.count, 0)
+    }
+    guard sent == req.count else {
+        let err = errno
+        _ = Darwin.close(fd)
+        throw EgressConnectionError.failed("send() failed with errno \(err)")
+    }
+    return fd
 }
 
 // MARK: - Test Helpers
@@ -4204,6 +6868,26 @@ final private class CounterBox: @unchecked Sendable {
 
     func increment() {
         lock.withLock { count += 1 }
+    }
+
+    func incrementAndGet() -> Int {
+        lock.withLock {
+            count += 1
+            return count
+        }
+    }
+}
+
+final private class CapturedDataBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func append(_ chunk: Data) {
+        lock.withLock { data.append(chunk) }
+    }
+
+    func snapshot() -> Data {
+        lock.withLock { data }
     }
 }
 

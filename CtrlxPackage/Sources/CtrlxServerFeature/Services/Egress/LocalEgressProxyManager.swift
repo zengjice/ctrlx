@@ -318,6 +318,7 @@ final public class LocalEgressProxyManager {
     /// Called by `ViewerConnectionManager.onEgressSessionReset`.
     public func handleRemoteSessionReset(hostID: String, newEpoch: UUID) {
         protocolFailedEpochs.removeValue(forKey: hostID)
+        streamIDSequences[hostID]?.clearOtherEpochs(keeping: newEpoch)
         updateConnectionStatusProjection(for: hostID)
         activeInboundChannels.removeValue(forKey: hostID)
         enqueueSerialized(for: hostID) { [weak self] in

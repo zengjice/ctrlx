@@ -98,13 +98,64 @@ public enum EgressHTTPConnectParser {
     }
 }
 
-/// Epoch-scoped monotonic stream-ID allocator shared across local proxy listener
-/// restarts (port changes, token rotation, disable/re-enable) on the same Relay
-/// connection epoch so newly started listeners never collide with in-flight remote IDs.
+/// Epoch-scoped monotonic stream-ID allocator & detached-close drain coordinator shared
+/// across local proxy listener restarts (port changes, token rotation, disable/re-enable)
+/// on the same Relay connection epoch so newly started listeners:
+/// 1. never collide with in-flight remote stream IDs (Review #5);
+/// 2. wait for draining remote slots instead of racing ahead of detached `.close` flushes
+///    and triggering `.streamLimitExceeded` on Host A (Review #3①).
 final public class EgressStreamIDSequence: @unchecked Sendable {
+    final class DrainWaiter: @unchecked Sendable {
+        let id = UUID()
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var resumed = false
+
+        func install(_ continuation: CheckedContinuation<Void, Never>) {
+            let immediate: Bool = lock.withLock {
+                if resumed {
+                    return true
+                }
+                self.continuation = continuation
+                return false
+            }
+            if immediate {
+                continuation.resume()
+            }
+        }
+
+        func resumeOnce() {
+            let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                guard !resumed else { return nil }
+                resumed = true
+                let existing = continuation
+                continuation = nil
+                return existing
+            }
+            cont?.resume()
+        }
+
+        func wait() async {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    if Task.isCancelled {
+                        install(continuation)
+                        resumeOnce()
+                        return
+                    }
+                    install(continuation)
+                }
+            } onCancel: {
+                resumeOnce()
+            }
+        }
+    }
+
     private let lock = NSLock()
     private var activeEpoch: UUID?
     private var nextID: UInt32 = 1
+    private var pendingDetachedClosesByEpoch: [UUID: Set<UInt32>] = [:]
+    private var waitersByEpoch: [UUID: [UUID: DrainWaiter]] = [:]
 
     public init() { }
 
@@ -120,6 +171,105 @@ final public class EgressStreamIDSequence: @unchecked Sendable {
                 nextID = 1
             }
             return id
+        }
+    }
+
+    func registerDetachedCloses<S: Sequence>(_ streamIDs: S, for epoch: UUID) where S.Element == UInt32 {
+        lock.withLock {
+            var set = pendingDetachedClosesByEpoch[epoch] ?? []
+            for id in streamIDs {
+                set.insert(id)
+            }
+            if !set.isEmpty {
+                pendingDetachedClosesByEpoch[epoch] = set
+            }
+        }
+    }
+
+    func markDetachedCloseCompleted(_ streamID: UInt32, for epoch: UUID) {
+        let toWake: [DrainWaiter] = lock.withLock {
+            guard var set = pendingDetachedClosesByEpoch[epoch] else { return [] }
+            guard set.remove(streamID) != nil else { return [] }
+            if set.isEmpty {
+                pendingDetachedClosesByEpoch.removeValue(forKey: epoch)
+            } else {
+                pendingDetachedClosesByEpoch[epoch] = set
+            }
+            return Array(waitersByEpoch.removeValue(forKey: epoch)?.values ?? [:].values)
+        }
+        for waiter in toWake {
+            waiter.resumeOnce()
+        }
+    }
+
+    func clearDetachedCloses(for epoch: UUID) {
+        let toWake: [DrainWaiter] = lock.withLock {
+            pendingDetachedClosesByEpoch.removeValue(forKey: epoch)
+            return Array(waitersByEpoch.removeValue(forKey: epoch)?.values ?? [:].values)
+        }
+        for waiter in toWake {
+            waiter.resumeOnce()
+        }
+    }
+
+    public func clearOtherEpochs(keeping currentEpoch: UUID) {
+        let toWake: [DrainWaiter] = lock.withLock {
+            var woken: [DrainWaiter] = []
+            for key in Array(pendingDetachedClosesByEpoch.keys) where key != currentEpoch {
+                pendingDetachedClosesByEpoch.removeValue(forKey: key)
+            }
+            for key in Array(waitersByEpoch.keys) where key != currentEpoch {
+                if let map = waitersByEpoch.removeValue(forKey: key) {
+                    woken.append(contentsOf: map.values)
+                }
+            }
+            return woken
+        }
+        for waiter in toWake {
+            waiter.resumeOnce()
+        }
+    }
+
+    public func pendingDetachedCloseCount(for epoch: UUID) -> Int {
+        lock.withLock { pendingDetachedClosesByEpoch[epoch]?.count ?? 0 }
+    }
+
+    func waitForDetachedCloseProgress(
+        for epoch: UUID,
+        observedCount: Int,
+        waiter: DrainWaiter
+    ) async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let shouldResumeImmediately: Bool = lock.withLock {
+                    let currentCount = pendingDetachedClosesByEpoch[epoch]?.count ?? 0
+                    if Task.isCancelled || currentCount != observedCount {
+                        return true
+                    }
+                    waitersByEpoch[epoch, default: [:]][waiter.id] = waiter
+                    return false
+                }
+                waiter.install(continuation)
+                if shouldResumeImmediately {
+                    removeWaiter(id: waiter.id, for: epoch)
+                    waiter.resumeOnce()
+                }
+            }
+        } onCancel: {
+            removeWaiter(id: waiter.id, for: epoch)
+            waiter.resumeOnce()
+        }
+    }
+
+    func removeWaiter(id: UUID, for epoch: UUID) {
+        lock.withLock {
+            guard var map = waitersByEpoch[epoch] else { return }
+            map.removeValue(forKey: id)
+            if map.isEmpty {
+                waitersByEpoch.removeValue(forKey: epoch)
+            } else {
+                waitersByEpoch[epoch] = map
+            }
         }
     }
 }
@@ -164,11 +314,14 @@ public actor LocalEgressProxy {
         var maxChunkBytes: Int
         var send: SendClosure
         var isEpochCurrent: EpochValidityClosure?
+        let openSendGate = EgressConcurrencyGate(limit: EgressLimits.maxInFlightOpenControls)
     }
 
     enum TestPausePoint: Sendable {
         case beforeActivateStream(UInt32)
+        case beforeHandshakeReply(UInt32)
         case afterHandshakeReply(UInt32)
+        case beforeHandleClientDisconnected(UInt32)
     }
 
     typealias TestPauseHook = @Sendable (TestPausePoint) async -> Void
@@ -186,6 +339,7 @@ public actor LocalEgressProxy {
         case rejected(EgressRejectReason)
         case timedOut
         case disconnected
+        case clientDisconnected(openSent: Bool)
     }
 
     private static let gracefulDrainTimeoutSeconds: TimeInterval = 5
@@ -194,12 +348,12 @@ public actor LocalEgressProxy {
     private static let defaultSustainedControlRetryIntervalMilliseconds = 250
     private static let maxUnmonitoredPostStopRetries = 120
 
-    private enum PendingControlKey: Equatable {
+    private enum PendingControlKey: Equatable, Sendable {
         case close(UInt32, EgressCloseReason)
         case windowUpdate(UInt32, Int)
     }
 
-    private struct PendingControlDispatch {
+    private struct PendingControlDispatch: Sendable {
         let key: PendingControlKey
         let message: EgressTunnelMessage
         let send: SendClosure
@@ -234,6 +388,7 @@ public actor LocalEgressProxy {
 
     private struct ActiveClientStream {
         let streamID: UInt32
+        let epoch: UUID
         let connection: NWConnection
         let readTask: Task<Void, Never>
         let writeChannel: EgressInboundChannel<Data>
@@ -241,9 +396,65 @@ public actor LocalEgressProxy {
         let idleFlush: IdleFlushBox
     }
 
+    private struct PreActiveStream {
+        let epoch: UUID
+        let writeChannel: EgressInboundChannel<Data>
+        var pendingRemoteClose: EgressCloseReason?
+        var writeOverflowed = false
+    }
+
     private struct DrainingClientStream {
+        let streamID: UInt32
+        let epoch: UUID
         let task: Task<Void, Never>
         let abort: @Sendable () -> Void
+    }
+
+    final private class ClientTerminationLatch: @unchecked Sendable {
+        private let lock = NSLock()
+        private var terminated = false
+        private var onWake: (@Sendable () -> Void)?
+
+        var isTerminated: Bool {
+            lock.withLock { terminated }
+        }
+
+        func markTerminated() {
+            let wake: (@Sendable () -> Void)? = lock.withLock {
+                terminated = true
+                let existing = onWake
+                onWake = nil
+                return existing
+            }
+            wake?()
+        }
+
+        func setWakeHandler(_ handler: (@Sendable () -> Void)?) {
+            let alreadyTerminated: Bool = lock.withLock {
+                if terminated {
+                    onWake = nil
+                    return true
+                }
+                onWake = handler
+                return false
+            }
+            if alreadyTerminated {
+                handler?()
+            }
+        }
+    }
+
+    final private class OpenSendTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var started = false
+
+        var wasStarted: Bool {
+            lock.withLock { started }
+        }
+
+        func markStarted() {
+            lock.withLock { started = true }
+        }
     }
 
     private let logger = Logger(label: "com.jicezeng.ctrlx.egress.localproxy")
@@ -261,6 +472,7 @@ public actor LocalEgressProxy {
 
     private var listener: NWListener?
     private var stopped = false
+    private var stoppedEpoch: UUID?
     public private(set) var boundPort: UInt16 = 0
 
     private var selfRelayHosts: Set<String>
@@ -269,11 +481,15 @@ public actor LocalEgressProxy {
     private var consumerTask: Task<Void, Never>?
 
     private var handshakingConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var slotDrainWaiters: [UUID: @Sendable () -> Void] = [:]
     private var pendingOpens: [UInt32: PendingOpen] = [:]
+    private var preActiveStreams: [UInt32: PreActiveStream] = [:]
     private var activeStreams: [UInt32: ActiveClientStream] = [:]
     private var drainingStreams: [UUID: DrainingClientStream] = [:]
     private var pendingCloses: [UInt32: EgressCloseReason] = [:]
     private var pendingWindowUpdates: [UInt32: Int] = [:]
+    private var lastWindowControlStreamID: UInt32 = 0
+    private var lastCloseControlStreamID: UInt32 = 0
     private var controlFlushTask: Task<Void, Never>?
     private var testPauseHook: TestPauseHook?
 
@@ -318,8 +534,7 @@ public actor LocalEgressProxy {
             return boundPort
         }
 
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
+        let params = EgressConnectionIO.makeTCPParameters(allowLocalEndpointReuse: true)
         let nwPort: NWEndpoint.Port = requestedPort == 0
             ? .any
             : (NWEndpoint.Port(rawValue: requestedPort) ?? .any)
@@ -387,6 +602,7 @@ public actor LocalEgressProxy {
         // suspending to await `activeListener.cancel()`, eliminating the reentrancy window
         // where a concurrent `sendAll` or EOF could drop a stream without notifying Host A (Review #5 & #8).
         let stoppedSession = remoteSession
+        stoppedEpoch = stoppedSession?.epoch
         await teardownRemoteWork(reason: .disconnected, notifyPeer: true)
         controlFlushTask?.cancel()
         controlFlushTask = nil
@@ -471,10 +687,13 @@ public actor LocalEgressProxy {
         }
 
         // Switching to a brand-new Relay epoch: drop previous epoch's pending controls without notifying old peer.
+        streamIDSequence.clearOtherEpochs(keeping: epoch)
         controlFlushTask?.cancel()
         controlFlushTask = nil
         pendingCloses.removeAll()
         pendingWindowUpdates.removeAll()
+        lastWindowControlStreamID = 0
+        lastCloseControlStreamID = 0
         await teardownRemoteWork(reason: .disconnected, notifyPeer: false)
         inboundChannel?.finish()
         consumerTask?.cancel()
@@ -527,10 +746,13 @@ public actor LocalEgressProxy {
 
     /// Immediately resets all pending opens and active local connections when the Relay link drops.
     public func resetRemoteSession(newEpoch: UUID = UUID()) async {
+        streamIDSequence.clearOtherEpochs(keeping: newEpoch)
         controlFlushTask?.cancel()
         controlFlushTask = nil
         pendingCloses.removeAll()
         pendingWindowUpdates.removeAll()
+        lastWindowControlStreamID = 0
+        lastCloseControlStreamID = 0
         await teardownRemoteWork(reason: .disconnected, notifyPeer: false)
         inboundChannel?.finish()
         inboundChannel = nil
@@ -538,6 +760,10 @@ public actor LocalEgressProxy {
         consumerTask = nil
         remoteSession = nil
         _ = await flow.reset(newEpoch: newEpoch)
+    }
+
+    func pendingDrainAdmissionCount() async -> Int {
+        await flow.pendingDrainAdmissionCount
     }
 
     public func diagnostics() async -> Diagnostics {
@@ -655,8 +881,96 @@ public actor LocalEgressProxy {
         let sessionSend = session.send
         let sessionIsEpochCurrent = session.isEpochCurrent
         let streamID = streamIDSequence.next(for: epoch)
-        guard await flow.registerOpeningStream(streamID, expectedEpoch: epoch) else {
-            await sendProtocolReject(connection, proto: parsed.proto, reason: .streamLimitExceeded)
+        let admissionDeadline = ContinuousClock.now + .seconds(openAckTimeoutSeconds)
+
+        // Observe local TCP termination (e.g. peer TCP RST) while waiting for remote drain
+        // slots so dead clients immediately release `pendingDrainAdmissions` and never send `.open` (Review #3①-B).
+        let clientTerminated = ClientTerminationLatch()
+        EgressConnectionIO.watchTermination(on: connection) {
+            clientTerminated.markTerminated()
+        }
+        defer {
+            if !keepOpenForStream {
+                EgressConnectionIO.clearTerminalFailureObserver(on: connection)
+            }
+        }
+
+        var holdingDrainAdmission = false
+        while true {
+            if clientTerminated.isTerminated || EgressConnectionIO.isTerminated(connection) {
+                if holdingDrainAdmission {
+                    await flow.cancelPendingDrainAdmission(streamID, expectedEpoch: epoch)
+                    wakeSlotDrainWaiters()
+                }
+                return
+            }
+            guard !Task.isCancelled, !stopped, let live = remoteSession, live.epoch == epoch, live.isAuthorized else {
+                if holdingDrainAdmission {
+                    await flow.cancelPendingDrainAdmission(streamID, expectedEpoch: epoch)
+                    wakeSlotDrainWaiters()
+                }
+                await sendProtocolUnavailable(connection, proto: parsed.proto)
+                return
+            }
+            let detachedCloses = streamIDSequence.pendingDetachedCloseCount(for: epoch)
+            let liveCloses = pendingCloses.count
+            let pendingRemoteCloses = detachedCloses + liveCloses
+            switch await flow.tryRegisterOpeningStream(
+                streamID,
+                expectedEpoch: epoch,
+                pendingRemoteCloses: pendingRemoteCloses
+            ) {
+            case .registered:
+                holdingDrainAdmission = false
+            case .streamLimitExceeded:
+                holdingDrainAdmission = false
+                await sendProtocolReject(connection, proto: parsed.proto, reason: .streamLimitExceeded)
+                return
+            case .epochMismatch:
+                holdingDrainAdmission = false
+                await sendProtocolUnavailable(connection, proto: parsed.proto)
+                return
+            case .waitingForRemoteSlotDrain:
+                holdingDrainAdmission = true
+                let remaining = ContinuousClock.now.duration(to: admissionDeadline)
+                guard remaining > .zero else {
+                    await flow.cancelPendingDrainAdmission(streamID, expectedEpoch: epoch)
+                    holdingDrainAdmission = false
+                    wakeSlotDrainWaiters()
+                    await sendProtocolUnavailable(connection, proto: parsed.proto)
+                    return
+                }
+                await waitForRemoteSlotDrain(
+                    epoch: epoch,
+                    observedDetachedCount: detachedCloses,
+                    observedLiveCloseCount: liveCloses,
+                    clientTerminated: clientTerminated,
+                    connection: connection,
+                    timeout: remaining
+                )
+                continue
+            }
+            break
+        }
+
+        // Re-verify BOTH live remote session AND local client liveness before entering
+        // `requestRemoteOpen`, keeping `watchTermination` active through `openSendGate`,
+        // `openAck` wait, and `activateOpenedStream` until `activeStreams` takes over (Review #3①-B).
+        let clientDeadBeforeOpen = clientTerminated.isTerminated || EgressConnectionIO.isTerminated(connection)
+        guard
+            !clientDeadBeforeOpen,
+            !stopped,
+            let liveSessionForOpen = remoteSession,
+            liveSessionForOpen.epoch == epoch,
+            liveSessionForOpen.isAuthorized
+        else {
+            await flow.closeStream(streamID, expectedEpoch: epoch)
+            if remoteSession?.epoch == epoch {
+                wakeSlotDrainWaiters()
+            }
+            if !clientDeadBeforeOpen {
+                await sendProtocolUnavailable(connection, proto: parsed.proto)
+            }
             return
         }
 
@@ -665,7 +979,9 @@ public actor LocalEgressProxy {
             streamID: streamID,
             host: validatedHost,
             port: parsed.port,
-            session: session
+            session: liveSessionForOpen,
+            clientTerminated: clientTerminated,
+            connection: connection
         )
 
         switch openResult {
@@ -673,46 +989,83 @@ public actor LocalEgressProxy {
             if let testPauseHook {
                 await testPauseHook(.beforeActivateStream(streamID))
             }
-            let activated: Bool = if !stopped, let preSession = remoteSession, preSession.epoch == epoch, preSession.isAuthorized {
+            let clientAlivePreActivate = !clientTerminated.isTerminated && !EgressConnectionIO.isTerminated(connection)
+            let preStillPresent = preActiveStreams[streamID]?.epoch == epoch
+            let activated: Bool = if preStillPresent, clientAlivePreActivate, !stopped, let preSession = remoteSession, preSession.epoch == epoch, preSession.isAuthorized {
                 await flow.activateOpenedStream(streamID, initialPeerWindow: initialPeerWindow, expectedEpoch: epoch)
             } else {
                 false
             }
+            let preActive = removePreActiveStream(streamID: streamID, epoch: epoch)
+            let clientDeadPostActivate = clientTerminated.isTerminated || EgressConnectionIO.isTerminated(connection)
+            let remoteClosedAbortively: Bool = if let remoteClose = preActive?.pendingRemoteClose {
+                remoteClose != .eof
+            } else {
+                false
+            }
+            let preWriteOverflowed = preActive?.writeOverflowed == true
             // Re-check actor reentrancy AFTER awaiting `activateOpenedStream` so a `stop()`,
-            // revocation, or same-epoch protocol error interleaved between `completePendingOpen`
-            // and `activeStreams` registration never registers a stream and always closes Host A's
-            // stream when Host A still holds it (Review #5 & #8).
+            // revocation, client TCP RST, pre-active write overflow, abortive remote `.close`,
+            // or same-epoch protocol error never registers a stream and always closes Host A's
+            // stream when Host A still holds it (Review #5, #8 & #3①-B).
             guard
                 activated,
+                let preActive,
+                !preWriteOverflowed,
+                !remoteClosedAbortively,
+                !clientDeadPostActivate,
                 !stopped,
                 let currentSession = remoteSession,
                 currentSession.epoch == epoch,
                 currentSession.isAuthorized
             else {
-                await flow.closeStream(streamID)
-                if stopped {
-                    launchDetachedCloseFlush(
-                        closes: [streamID: .disconnected],
-                        epoch: epoch,
-                        send: sessionSend,
-                        isEpochCurrent: sessionIsEpochCurrent
-                    )
-                } else if let live = remoteSession, live.epoch == epoch, live.isAuthorized || live.isProtocolFailed {
-                    let closeReason: EgressCloseReason = live.isProtocolFailed ? .protocolError : .disconnected
-                    enqueueCloseNotification(streamID: streamID, reason: closeReason, epoch: epoch)
+                preActive?.writeChannel.finish()
+                // Notify Host A only when `preActive` was NOT already claimed by `teardownRemoteWork`,
+                // Host A did not already send `.close`, and pre-active overflow did not already send `.protocolError`.
+                let needsRemoteClose = preActive != nil && preActive?.pendingRemoteClose == nil && !preWriteOverflowed
+                if needsRemoteClose {
+                    if stopped, stoppedEpoch == epoch {
+                        launchDetachedCloseFlush(
+                            closes: [streamID: .disconnected],
+                            epoch: epoch,
+                            send: sessionSend,
+                            isEpochCurrent: sessionIsEpochCurrent
+                        )
+                    } else if let live = remoteSession, live.epoch == epoch, live.isAuthorized || live.isProtocolFailed {
+                        let closeReason: EgressCloseReason = if live.isProtocolFailed {
+                            .protocolError
+                        } else if clientDeadPostActivate {
+                            .reset
+                        } else {
+                            .disconnected
+                        }
+                        enqueueCloseNotification(streamID: streamID, reason: closeReason, epoch: epoch)
+                    }
                 }
-                await sendProtocolUnavailable(connection, proto: parsed.proto)
+                await flow.closeStream(streamID, expectedEpoch: epoch)
+                if remoteSession?.epoch == epoch, pendingCloses[streamID] == nil {
+                    wakeSlotDrainWaiters()
+                }
+                if !clientDeadPostActivate {
+                    await sendProtocolUnavailable(connection, proto: parsed.proto)
+                }
                 return
             }
 
-            // Install inbound write channel before replying success to local client
-            // so any immediate downstream bytes from Host A are queued in order.
-            let writeChannel = EgressInboundChannel<Data>(capacity: EgressLimits.maxInboundQueuedMessages)
+            // Adopt the bounded `writeChannel` created synchronously on `openAck(accepted: true)`
+            // so any immediate downstream first chunks from Host A are preserved in FIFO order,
+            // while gating `writeTask` behind `replySentGate` so tunnel bytes never interleave
+            // before the HTTP 200 / SOCKS5 0x00 handshake reply (Review #5).
+            let writeChannel = preActive.writeChannel
+            let preActiveEOF = preActive.pendingRemoteClose == .eof
+            let replySentGate = EgressStreamIDSequence.DrainWaiter()
             let idleFlush = IdleFlushBox()
             let send = currentSession.send
             let flow = self.flow
             let writeTask = Task { [weak self] in
                 defer { idleFlush.cancel() }
+                await replySentGate.wait()
+                guard !Task.isCancelled else { return }
                 for await chunk in writeChannel.stream {
                     guard !Task.isCancelled else { break }
                     do {
@@ -750,12 +1103,36 @@ public actor LocalEgressProxy {
             let placeholderRead = Task<Void, Never> { }
             activeStreams[streamID] = ActiveClientStream(
                 streamID: streamID,
+                epoch: epoch,
                 connection: connection,
                 readTask: placeholderRead,
                 writeChannel: writeChannel,
                 writeTask: writeTask,
                 idleFlush: idleFlush
             )
+            // Transfer socket ownership exclusively to `activeStreams` / `drainingStreams`
+            // BEFORE awaiting `sendAll(200/0x00)` so a graceful remote `.eof` arriving during
+            // handshake reply owns write draining and final socket close without premature
+            // cancellation by `handleLocalClient` or its `defer` (Review #6).
+            keepOpenForStream = true
+            handshakingConnections.removeValue(forKey: connID)
+
+            // Continuously observe terminal TCP failures (e.g. OS keepalive timeout while
+            // parked in `waitForReadWindow` without active I/O) so dead streams release credits (Review #2).
+            EgressConnectionIO.watchTerminalFailure(on: connection) { [weak self] in
+                Task {
+                    await self?.closeSingleStreamIfCurrent(
+                        epoch: epoch,
+                        streamID: streamID,
+                        reason: .reset,
+                        notifyPeer: true
+                    )
+                }
+            }
+
+            if let testPauseHook {
+                await testPauseHook(.beforeHandshakeReply(streamID))
+            }
 
             // Now send protocol success response to Surge / local client.
             do {
@@ -765,8 +1142,14 @@ public actor LocalEgressProxy {
                 case .socks5:
                     try await EgressConnectionIO.sendAll(Data([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]), on: connection)
                 }
+                replySentGate.resumeOnce()
             } catch {
-                await closeSingleStreamIfCurrent(epoch: epoch, streamID: streamID, reason: .reset, notifyPeer: true)
+                replySentGate.resumeOnce()
+                if activeStreams[streamID]?.epoch == epoch {
+                    await closeSingleStreamIfCurrent(epoch: epoch, streamID: streamID, reason: .reset, notifyPeer: true)
+                } else {
+                    abortDrainingStream(for: streamID, epoch: epoch)
+                }
                 return
             }
 
@@ -774,29 +1157,37 @@ public actor LocalEgressProxy {
                 await testPauseHook(.afterHandshakeReply(streamID))
             }
 
-            // Re-check actor reentrancy after awaiting `sendAll`: a concurrent revocation,
-            // remote `.close`, session reset, or proxy `stop()` may have torn down this stream
-            // while the 200/SOCKS5 reply was completing on the socket.
+            // If Host A already sent `.close(.eof)` during pre-activation (before `activeStreams` existed),
+            // hand off to graceful EOF draining now that the 200/SOCKS5 reply has been written (Review #5 & #6).
+            if preActiveEOF, activeStreams[streamID]?.epoch == epoch {
+                await closeSingleStreamIfCurrent(epoch: epoch, streamID: streamID, reason: .eof, notifyPeer: false)
+                return
+            }
+
+            // Re-check actor reentrancy after awaiting `sendAll`:
+            // - If `activeStreams[streamID]` is already `nil`, either graceful EOF draining
+            //   (`drainingStreams`) or abortive teardown already owns `writeTask` and `connection`,
+            //   so return WITHOUT cancelling `writeTask` or `connection` (Review #6).
+            // - If `activeStreams[streamID]` is still present while stopped/revoked/epoch-changed,
+            //   close it abortively through `closeSingleStreamIfCurrent`.
             guard
                 !stopped,
                 let liveSession = remoteSession,
                 liveSession.epoch == epoch,
                 liveSession.isAuthorized,
-                activeStreams[streamID] != nil
+                activeStreams[streamID]?.epoch == epoch
             else {
-                await closeSingleStreamIfCurrent(
-                    epoch: epoch,
-                    streamID: streamID,
-                    reason: .reset,
-                    notifyPeer: (stopped || remoteSession?.isProtocolFailed == true) && activeStreams[streamID] != nil
-                )
-                idleFlush.cancel()
-                writeChannel.finish()
-                writeTask.cancel()
+                if activeStreams[streamID]?.epoch == epoch {
+                    await closeSingleStreamIfCurrent(
+                        epoch: epoch,
+                        streamID: streamID,
+                        reason: .reset,
+                        notifyPeer: stopped || remoteSession?.isProtocolFailed == true
+                    )
+                }
                 return
             }
 
-            keepOpenForStream = true
             let trailingBytes = buffer
             let maxChunkBytes = currentSession.maxChunkBytes
             let readTask = Task<Void, Never> { [weak self] in
@@ -812,6 +1203,7 @@ public actor LocalEgressProxy {
             }
             activeStreams[streamID] = ActiveClientStream(
                 streamID: streamID,
+                epoch: epoch,
                 connection: connection,
                 readTask: readTask,
                 writeChannel: writeChannel,
@@ -820,13 +1212,19 @@ public actor LocalEgressProxy {
             )
 
         case let .rejected(reason):
-            await flow.closeStream(streamID)
+            await flow.closeStream(streamID, expectedEpoch: epoch)
+            if remoteSession?.epoch == epoch {
+                wakeSlotDrainWaiters()
+            }
             await sendProtocolReject(connection, proto: parsed.proto, reason: reason)
 
         case .timedOut:
-            await flow.closeStream(streamID)
-            if let current = remoteSession, current.epoch == epoch {
-                enqueueCloseNotification(streamID: streamID, reason: .timeout, epoch: epoch)
+            // `completePendingOpen` already registered `.close(.timeout)` synchronously before
+            // resuming this continuation so a concurrent `stop()` or `resetForProtocolError()`
+            // can never drop the close notification (Review #3①-B).
+            await flow.closeStream(streamID, expectedEpoch: epoch)
+            if remoteSession?.epoch == epoch, pendingCloses[streamID] == nil {
+                wakeSlotDrainWaiters()
             }
             switch parsed.proto {
             case .httpConnect:
@@ -836,8 +1234,24 @@ public actor LocalEgressProxy {
             }
 
         case .disconnected:
-            await flow.closeStream(streamID)
+            await flow.closeStream(streamID, expectedEpoch: epoch)
+            if remoteSession?.epoch == epoch {
+                wakeSlotDrainWaiters()
+            }
             await sendProtocolUnavailable(connection, proto: parsed.proto)
+
+        case let .clientDisconnected(openSent):
+            if let testPauseHook {
+                await testPauseHook(.beforeHandleClientDisconnected(streamID))
+            }
+            // If `.open` already entered `send`, `completePendingOpen` synchronously registered
+            // `.close(.reset)` before removing `pendingOpens[streamID]` and resuming here so a
+            // concurrent `stop()` or `resetForProtocolError()` never leaks Host A's stream (Review #3①-B).
+            _ = openSent
+            await flow.closeStream(streamID, expectedEpoch: epoch)
+            if remoteSession?.epoch == epoch, pendingCloses[streamID] == nil {
+                wakeSlotDrainWaiters()
+            }
         }
     }
 
@@ -909,16 +1323,25 @@ public actor LocalEgressProxy {
         streamID: UInt32,
         host: String,
         port: UInt16,
-        session: RemoteSession
+        session: RemoteSession,
+        clientTerminated: ClientTerminationLatch,
+        connection: NWConnection
     ) async -> OpenResult {
         let epoch = session.epoch
         let send = session.send
         let isEpochCurrent = session.isEpochCurrent
+        let openSendGate = session.openSendGate
         let initialWindow = await flow.limits.defaultStreamWindowBytes
 
+        if clientTerminated.isTerminated || EgressConnectionIO.isTerminated(connection) {
+            return .clientDisconnected(openSent: false)
+        }
         guard !stopped, let live = remoteSession, live.epoch == epoch, live.isAuthorized else {
             return .disconnected
         }
+
+        let openSendTracker = OpenSendTracker()
+        defer { clientTerminated.setWakeHandler(nil) }
 
         return await withCheckedContinuation { continuation in
             let timeoutTask = Task { [weak self] in
@@ -931,21 +1354,41 @@ public actor LocalEgressProxy {
             }
             let sendTask = Task { [weak self] in
                 guard !Task.isCancelled else { return }
-                let sent = await send(
-                    EgressTunnelMessage(.open(
-                        streamID: streamID,
-                        host: host,
-                        port: port,
-                        initialWindowBytes: initialWindow
-                    )),
-                    epoch
-                )
+                // Pace burst `.open` sends so 256 simultaneous streams cannot saturate
+                // `RelayPeerTransport`'s 224-job queue and reset active streams (Review #1).
+                let sent: Bool? = await openSendGate.withPermit {
+                    guard
+                        let self,
+                        !clientTerminated.isTerminated,
+                        !EgressConnectionIO.isTerminated(connection),
+                        await self.isPendingOpenAuthorized(streamID: streamID, epoch: epoch)
+                    else {
+                        return nil
+                    }
+                    // Final synchronous liveness check right before sending `.open` so a client
+                    // TCP RST arriving during `openSendGate` wait or actor hop never emits `.open` (Review #3①-B).
+                    guard !clientTerminated.isTerminated, !EgressConnectionIO.isTerminated(connection) else {
+                        return nil
+                    }
+                    openSendTracker.markStarted()
+                    return await send(
+                        EgressTunnelMessage(.open(
+                            streamID: streamID,
+                            host: host,
+                            port: port,
+                            initialWindowBytes: initialWindow
+                        )),
+                        epoch
+                    )
+                } ?? nil
+                guard let sent else { return }
                 if !sent {
                     await self?.completePendingOpen(streamID: streamID, expectedEpoch: epoch, result: .disconnected)
                 } else {
                     await self?.reconcileSentOpenIfTornDown(
                         streamID: streamID,
                         epoch: epoch,
+                        clientDisconnected: clientTerminated.isTerminated || EgressConnectionIO.isTerminated(connection),
                         send: send,
                         isEpochCurrent: isEpochCurrent
                     )
@@ -958,17 +1401,44 @@ public actor LocalEgressProxy {
                 timeoutTask: timeoutTask,
                 sendTask: sendTask
             )
+            clientTerminated.setWakeHandler { [weak self] in
+                Task { [weak self] in
+                    await self?.completePendingOpen(
+                        streamID: streamID,
+                        expectedEpoch: epoch,
+                        result: .clientDisconnected(openSent: openSendTracker.wasStarted)
+                    )
+                }
+            }
         }
+    }
+
+    private func isPendingOpenAuthorized(streamID: UInt32, epoch: UUID) -> Bool {
+        guard
+            !stopped,
+            let live = remoteSession,
+            live.epoch == epoch,
+            live.isAuthorized,
+            pendingOpens[streamID]?.epoch == epoch
+        else {
+            return false
+        }
+        return true
     }
 
     private func reconcileSentOpenIfTornDown(
         streamID: UInt32,
         epoch: UUID,
+        clientDisconnected: Bool,
         send: @escaping SendClosure,
         isEpochCurrent: EpochValidityClosure?
     ) {
-        guard pendingOpens[streamID] == nil, activeStreams[streamID] == nil else { return }
-        if stopped {
+        guard
+            pendingOpens[streamID]?.epoch != epoch,
+            preActiveStreams[streamID]?.epoch != epoch,
+            activeStreams[streamID]?.epoch != epoch
+        else { return }
+        if stopped, stoppedEpoch == epoch {
             launchDetachedCloseFlush(
                 closes: [streamID: .disconnected],
                 epoch: epoch,
@@ -977,11 +1447,29 @@ public actor LocalEgressProxy {
             )
         } else if let live = remoteSession, live.epoch == epoch, live.isProtocolFailed {
             enqueueCloseNotification(streamID: streamID, reason: .protocolError, epoch: epoch)
+        } else if clientDisconnected, let live = remoteSession, live.epoch == epoch, live.isAuthorized {
+            // Client RST raced with in-flight `send(.open)` completing: ensure a `.close(.reset)`
+            // is ordered after the sent `.open` so Host A never leaks the remote stream.
+            enqueueCloseNotification(streamID: streamID, reason: .reset, epoch: epoch)
         }
     }
 
     private func completePendingOpen(streamID: UInt32, expectedEpoch: UUID, result: OpenResult) {
         guard let pending = pendingOpens[streamID], pending.epoch == expectedEpoch else { return }
+        // Synchronously enqueue any required remote `.close` BEFORE removing `pendingOpens[streamID]`
+        // and resuming `continuation`, so `stop()` or `resetForProtocolError()` interleaved before
+        // `handleLocalClient` resumes still flushes Host A's stream cleanup (Review #3①-B).
+        switch result {
+        case .timedOut:
+            enqueueCloseNotification(streamID: streamID, reason: .timeout, epoch: expectedEpoch)
+        case let .clientDisconnected(openSent) where openSent:
+            enqueueCloseNotification(streamID: streamID, reason: .reset, epoch: expectedEpoch)
+        case .accepted,
+             .rejected,
+             .disconnected,
+             .clientDisconnected:
+            break
+        }
         pendingOpens.removeValue(forKey: streamID)
         pending.timeoutTask.cancel()
         pending.sendTask.cancel()
@@ -1090,9 +1578,16 @@ public actor LocalEgressProxy {
 
         case let .openAck(streamID, accepted, initialWindowBytes, rejectReason):
             if accepted {
-                if pendingOpens[streamID] != nil {
+                if pendingOpens[streamID]?.epoch == epoch {
+                    // Synchronously stage a bounded inbound write channel before removing `pendingOpens`
+                    // so immediate downstream `.data`/`.close` frames arriving before `activateOpenedStream`
+                    // finishes are buffered in FIFO order instead of dropped (Review #5).
+                    preActiveStreams[streamID] = PreActiveStream(
+                        epoch: epoch,
+                        writeChannel: EgressInboundChannel<Data>(capacity: EgressLimits.maxStreamWriteQueuedMessages)
+                    )
                     completePendingOpen(streamID: streamID, expectedEpoch: epoch, result: .accepted(initialWindowBytes: initialWindowBytes))
-                } else if activeStreams[streamID] == nil {
+                } else if activeStreams[streamID]?.epoch != epoch, preActiveStreams[streamID]?.epoch != epoch {
                     // Late accepted `openAck` for an already cancelled/stopped pending open: notify Host A (Review #5).
                     enqueueCloseNotification(streamID: streamID, reason: .disconnected, epoch: epoch)
                 }
@@ -1101,20 +1596,37 @@ public actor LocalEgressProxy {
             }
 
         case let .data(streamID, payload):
-            guard let active = activeStreams[streamID] else { return }
-            if !payload.isEmpty, !active.writeChannel.enqueue(payload) {
-                logger.warning("Local client TCP write queue overflow for stream \(streamID); resetting")
-                await closeSingleStreamIfCurrent(epoch: epoch, streamID: streamID, reason: .protocolError, notifyPeer: true)
+            if let active = activeStreams[streamID], active.epoch == epoch {
+                if !payload.isEmpty, !active.writeChannel.enqueue(payload) {
+                    logger.warning("Local client TCP write queue overflow for stream \(streamID); resetting")
+                    await closeSingleStreamIfCurrent(epoch: epoch, streamID: streamID, reason: .protocolError, notifyPeer: true)
+                }
+            } else if var pre = preActiveStreams[streamID], pre.epoch == epoch {
+                if !payload.isEmpty, pre.pendingRemoteClose == nil, !pre.writeOverflowed {
+                    if !pre.writeChannel.enqueue(payload) {
+                        logger.warning("Local client pre-active TCP write queue overflow for stream \(streamID); resetting")
+                        pre.writeOverflowed = true
+                        pre.writeChannel.finish()
+                        preActiveStreams[streamID] = pre
+                        enqueueCloseNotification(streamID: streamID, reason: .protocolError, epoch: epoch)
+                    }
+                }
             }
 
         case let .windowUpdate(streamID, deltaBytes):
             await flow.receiveWindowUpdate(streamID: streamID, deltaBytes: deltaBytes, expectedEpoch: epoch)
 
         case let .close(streamID, reason):
-            if pendingOpens[streamID] != nil {
+            if pendingOpens[streamID]?.epoch == epoch {
                 completePendingOpen(streamID: streamID, expectedEpoch: epoch, result: .disconnected)
+            } else if var pre = preActiveStreams[streamID], pre.epoch == epoch {
+                if pre.pendingRemoteClose == nil {
+                    pre.pendingRemoteClose = reason
+                    preActiveStreams[streamID] = pre
+                }
+            } else {
+                await closeSingleStreamIfCurrent(epoch: epoch, streamID: streamID, reason: reason, notifyPeer: false)
             }
-            await closeSingleStreamIfCurrent(epoch: epoch, streamID: streamID, reason: reason, notifyPeer: false)
 
         case .open:
             break
@@ -1130,13 +1642,18 @@ public actor LocalEgressProxy {
         guard let session = remoteSession, session.epoch == epoch else { return }
         let sessionSend = session.send
         let sessionIsEpochCurrent = session.isEpochCurrent
-        let active = activeStreams.removeValue(forKey: streamID)
+        let active: ActiveClientStream? = if activeStreams[streamID]?.epoch == epoch {
+            activeStreams.removeValue(forKey: streamID)
+        } else {
+            nil
+        }
         pendingWindowUpdates.removeValue(forKey: streamID)
         let allowGracefulDrain = reason == .eof && !stopped && session.isAuthorized
         // Atomically transition `active` into `drainingStreams` (or cancel abortively)
         // in the same synchronous actor turn BEFORE awaiting `flow.closeStream`, so a
         // concurrent revocation/disconnect/stop can never miss this connection (Review #3).
         if let active {
+            EgressConnectionIO.clearTerminalFailureObserver(on: active.connection)
             active.readTask.cancel()
             active.idleFlush.cancel()
             active.writeChannel.finish()
@@ -1156,6 +1673,8 @@ public actor LocalEgressProxy {
                     await self?.finishDrainingStream(drainID: drainID)
                 }
                 drainingStreams[drainID] = DrainingClientStream(
+                    streamID: streamID,
+                    epoch: epoch,
                     task: drainTask,
                     abort: {
                         active.writeTask.cancel()
@@ -1167,7 +1686,8 @@ public actor LocalEgressProxy {
                 active.connection.cancel()
             }
         }
-        await flow.closeStream(streamID)
+        // Record any peer `.close` BEFORE releasing the local `flow` slot so remote occupancy
+        // (`flow + pendingCloses + detachedCloses`) is strictly conserved until delivery (Review #3①-A).
         if notifyPeer, active != nil {
             if !stopped, remoteSession?.epoch == epoch {
                 enqueueCloseNotification(streamID: streamID, reason: reason, epoch: epoch)
@@ -1176,8 +1696,8 @@ public actor LocalEgressProxy {
                 // record in `pendingCloses` so `stop()` flushes it via `launchDetachedCloseFlush` (Review #8).
                 pendingCloses[streamID] = reason
             } else if stopped, remoteSession == nil {
-                // `stop()` already finished clearing `remoteSession` while `flow.closeStream` was suspended:
-                // flush directly so Host A never leaks the remote stream (Review #8).
+                // `stop()` already finished clearing `remoteSession`: flush directly so Host A
+                // never leaks the remote stream and subsequent restarts count this close (Review #8 & #3①-A).
                 launchDetachedCloseFlush(
                     closes: [streamID: reason],
                     epoch: epoch,
@@ -1185,6 +1705,12 @@ public actor LocalEgressProxy {
                     isEpochCurrent: sessionIsEpochCurrent
                 )
             }
+        }
+        await flow.closeStream(streamID, expectedEpoch: epoch)
+        // Wake admission waiters only if Host A already closed this stream (`!notifyPeer`),
+        // no active stream existed, or `.close` already completed delivery while suspending.
+        if remoteSession?.epoch == epoch, !notifyPeer || active == nil || pendingCloses[streamID] == nil {
+            wakeSlotDrainWaiters()
         }
     }
 
@@ -1218,13 +1744,34 @@ public actor LocalEgressProxy {
             var attempt = 0
             while !Task.isCancelled {
                 guard let self else { return }
-                guard let dispatch = await self.nextPendingControl(epoch: epoch) else {
-                    return
+                let batch = await self.claimPendingControlBatch(
+                    epoch: epoch,
+                    maxCount: EgressLimits.maxInFlightControlFlushes
+                )
+                guard !batch.isEmpty else { return }
+                let results: [(PendingControlKey, Bool)] = await withTaskGroup(of: (PendingControlKey, Bool).self) { group in
+                    for dispatch in batch {
+                        group.addTask {
+                            let delivered = await dispatch.send(dispatch.message, epoch)
+                            return (dispatch.key, delivered)
+                        }
+                    }
+                    var collected: [(PendingControlKey, Bool)] = []
+                    collected.reserveCapacity(batch.count)
+                    for await result in group {
+                        collected.append(result)
+                    }
+                    return collected
                 }
-                if await dispatch.send(dispatch.message, epoch) {
+                let allDelivered = results.allSatisfy(\.1)
+                let anyDelivered = results.contains { $0.1 }
+                await self.completeControlBatch(epoch: epoch, results: results)
+                if allDelivered {
                     attempt = 0
-                    await self.markControlDelivered(epoch: epoch, key: dispatch.key)
                     continue
+                }
+                if anyDelivered {
+                    attempt = 0
                 }
                 // Relay queue saturated: keep retrying control delivery while this epoch remains
                 // live without tearing down unrelated healthy streams (Review #8).
@@ -1235,54 +1782,102 @@ public actor LocalEgressProxy {
         }
     }
 
-    private func nextPendingControl(epoch: UUID) -> PendingControlDispatch? {
+    private func claimPendingControlBatch(epoch: UUID, maxCount: Int) -> [PendingControlDispatch] {
         guard !stopped, let session = remoteSession, session.epoch == epoch else {
             controlFlushTask = nil
-            return nil
+            return []
         }
-        if let next = pendingCloses.min(by: { $0.key < $1.key }) {
-            return PendingControlDispatch(
-                key: .close(next.key, next.value),
-                message: EgressTunnelMessage(.close(streamID: next.key, reason: next.value)),
-                send: session.send
-            )
-        }
-        while let nextWindow = pendingWindowUpdates.min(by: { $0.key < $1.key }) {
-            guard activeStreams[nextWindow.key] != nil, nextWindow.value > 0 else {
-                pendingWindowUpdates.removeValue(forKey: nextWindow.key)
-                continue
+        let budget = max(1, maxCount)
+        var batch: [PendingControlDispatch] = []
+        batch.reserveCapacity(budget)
+        var claimedStreams = Set<UInt32>()
+
+        // Prune stale window updates for closed streams before scheduling.
+        for streamID in Array(pendingWindowUpdates.keys) {
+            if activeStreams[streamID] == nil || pendingCloses[streamID] != nil || (pendingWindowUpdates[streamID] ?? 0) <= 0 {
+                pendingWindowUpdates.removeValue(forKey: streamID)
             }
-            return PendingControlDispatch(
-                key: .windowUpdate(nextWindow.key, nextWindow.value),
-                message: EgressTunnelMessage(.windowUpdate(streamID: nextWindow.key, deltaBytes: nextWindow.value)),
-                send: session.send
-            )
         }
-        controlFlushTask = nil
-        return nil
+
+        // Reserve a fair slice for healthy streams' idle window updates during bulk closes,
+        // using round-robin cursors so active low-numbered streams never starve higher IDs (Review #3②).
+        let orderedWindowIDs = EgressControlScheduler.roundRobinStreamIDs(
+            pendingWindowUpdates.keys,
+            after: lastWindowControlStreamID
+        )
+        let orderedCloseIDs = EgressControlScheduler.roundRobinStreamIDs(
+            pendingCloses.keys,
+            after: lastCloseControlStreamID
+        )
+        let reservedWindowCount = orderedCloseIDs.isEmpty ? budget : min(orderedWindowIDs.count, max(1, budget / 4))
+
+        for streamID in orderedWindowIDs.prefix(reservedWindowCount) where batch.count < budget {
+            guard let delta = pendingWindowUpdates[streamID], delta > 0 else { continue }
+            claimedStreams.insert(streamID)
+            lastWindowControlStreamID = streamID
+            batch.append(PendingControlDispatch(
+                key: .windowUpdate(streamID, delta),
+                message: EgressTunnelMessage(.windowUpdate(streamID: streamID, deltaBytes: delta)),
+                send: session.send
+            ))
+        }
+
+        for streamID in orderedCloseIDs where batch.count < budget {
+            guard let reason = pendingCloses[streamID], claimedStreams.insert(streamID).inserted else { continue }
+            lastCloseControlStreamID = streamID
+            batch.append(PendingControlDispatch(
+                key: .close(streamID, reason),
+                message: EgressTunnelMessage(.close(streamID: streamID, reason: reason)),
+                send: session.send
+            ))
+        }
+
+        for streamID in orderedWindowIDs.dropFirst(reservedWindowCount) where batch.count < budget {
+            guard let delta = pendingWindowUpdates[streamID], delta > 0, claimedStreams.insert(streamID).inserted else { continue }
+            lastWindowControlStreamID = streamID
+            batch.append(PendingControlDispatch(
+                key: .windowUpdate(streamID, delta),
+                message: EgressTunnelMessage(.windowUpdate(streamID: streamID, deltaBytes: delta)),
+                send: session.send
+            ))
+        }
+
+        if batch.isEmpty {
+            controlFlushTask = nil
+        }
+        return batch
     }
 
-    private func markControlDelivered(epoch: UUID, key: PendingControlKey) {
+    private func completeControlBatch(epoch: UUID, results: [(PendingControlKey, Bool)]) {
         guard let session = remoteSession, session.epoch == epoch else { return }
-        switch key {
-        case let .close(streamID, reason):
-            if pendingCloses[streamID] == reason {
-                pendingCloses.removeValue(forKey: streamID)
-            }
-        case let .windowUpdate(streamID, sentDelta):
-            if let remaining = pendingWindowUpdates[streamID] {
-                let updated = remaining - sentDelta
-                if updated > 0 {
-                    pendingWindowUpdates[streamID] = updated
-                } else {
-                    pendingWindowUpdates.removeValue(forKey: streamID)
+        var releasedRemoteClose = false
+        for (key, delivered) in results where delivered {
+            switch key {
+            case let .close(streamID, reason):
+                if pendingCloses[streamID] == reason {
+                    pendingCloses.removeValue(forKey: streamID)
+                    releasedRemoteClose = true
+                }
+            case let .windowUpdate(streamID, sentDelta):
+                if let remaining = pendingWindowUpdates[streamID] {
+                    let updated = remaining - sentDelta
+                    if updated > 0 {
+                        pendingWindowUpdates[streamID] = updated
+                    } else {
+                        pendingWindowUpdates.removeValue(forKey: streamID)
+                    }
                 }
             }
+        }
+        if releasedRemoteClose {
+            wakeSlotDrainWaiters()
         }
     }
 
     /// Flushes remaining `.close` notifications after `LocalEgressProxy.stop()` on a
-    /// still-live Relay epoch until delivered or the epoch ends (Review #8).
+    /// still-live Relay epoch with bounded concurrency across distinct streams until
+    /// delivered or the epoch ends, while updating `streamIDSequence` so a restarted
+    /// listener on the same epoch waits for freed remote slots instead of oversubscribing (Review #8 & #3①).
     private func launchDetachedCloseFlush(
         closes: [UInt32: EgressCloseReason],
         epoch: UUID,
@@ -1290,38 +1885,141 @@ public actor LocalEgressProxy {
         isEpochCurrent: EpochValidityClosure?
     ) {
         let sorted = closes.sorted { $0.key < $1.key }
+        guard !sorted.isEmpty else { return }
+        let sequence = streamIDSequence
+        sequence.registerDetachedCloses(sorted.map(\.key), for: epoch)
         let backoffs = controlRetryBackoffsMilliseconds
         let sustainedDelay = sustainedControlRetryIntervalMilliseconds
+        let maxConcurrency = min(sorted.count, EgressLimits.maxInFlightControlFlushes)
         Task {
-            for (streamID, reason) in sorted {
-                let message = EgressTunnelMessage(.close(streamID: streamID, reason: reason))
-                var attempt = 0
-                while !Task.isCancelled {
-                    if let isEpochCurrent, await !isEpochCurrent(epoch) {
-                        return
+            await withTaskGroup(of: Void.self) { group in
+                var nextIndex = 0
+                func enqueueNext() {
+                    guard nextIndex < sorted.count else { return }
+                    let (streamID, reason) = sorted[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        defer { sequence.markDetachedCloseCompleted(streamID, for: epoch) }
+                        let message = EgressTunnelMessage(.close(streamID: streamID, reason: reason))
+                        var attempt = 0
+                        while !Task.isCancelled {
+                            if let isEpochCurrent, await !isEpochCurrent(epoch) {
+                                sequence.clearDetachedCloses(for: epoch)
+                                return
+                            }
+                            if await send(message, epoch) {
+                                return
+                            }
+                            if isEpochCurrent == nil, attempt >= backoffs.count + Self.maxUnmonitoredPostStopRetries {
+                                return
+                            }
+                            let delayMs = attempt < backoffs.count ? backoffs[attempt] : sustainedDelay
+                            attempt += 1
+                            try? await Task.sleep(for: .milliseconds(delayMs))
+                        }
                     }
-                    if await send(message, epoch) {
-                        break
-                    }
-                    if isEpochCurrent == nil, attempt >= backoffs.count + Self.maxUnmonitoredPostStopRetries {
-                        return
-                    }
-                    let delayMs = attempt < backoffs.count ? backoffs[attempt] : sustainedDelay
-                    attempt += 1
-                    try? await Task.sleep(for: .milliseconds(delayMs))
+                }
+                for _ in 0..<maxConcurrency {
+                    enqueueNext()
+                }
+                while await group.next() != nil {
+                    enqueueNext()
                 }
             }
         }
+    }
+
+    private func waitForRemoteSlotDrain(
+        epoch: UUID,
+        observedDetachedCount: Int,
+        observedLiveCloseCount: Int,
+        clientTerminated: ClientTerminationLatch,
+        connection: NWConnection,
+        timeout: Duration
+    ) async {
+        // Re-check actor state and client liveness synchronously before installing the waiter so
+        // a concurrent `stop()`, revocation, epoch rotation, completed live `.close`, or client
+        // TCP RST can never park a waiter.
+        guard
+            !Task.isCancelled,
+            !stopped,
+            !clientTerminated.isTerminated,
+            !EgressConnectionIO.isTerminated(connection),
+            let live = remoteSession,
+            live.epoch == epoch,
+            live.isAuthorized
+        else {
+            return
+        }
+        if pendingCloses.count != observedLiveCloseCount {
+            return
+        }
+        let waiter = EgressStreamIDSequence.DrainWaiter()
+        let waiterID = waiter.id
+        let sequence = streamIDSequence
+        let wake: @Sendable () -> Void = {
+            sequence.removeWaiter(id: waiterID, for: epoch)
+            waiter.resumeOnce()
+        }
+        slotDrainWaiters[waiterID] = wake
+        clientTerminated.setWakeHandler(wake)
+        let timeoutTask = Task {
+            try? await Task.sleep(for: timeout)
+            wake()
+        }
+        defer {
+            timeoutTask.cancel()
+            clientTerminated.setWakeHandler(nil)
+            slotDrainWaiters.removeValue(forKey: waiterID)
+            sequence.removeWaiter(id: waiterID, for: epoch)
+        }
+        if observedDetachedCount > 0 {
+            await sequence.waitForDetachedCloseProgress(
+                for: epoch,
+                observedCount: observedDetachedCount,
+                waiter: waiter
+            )
+        } else {
+            await waiter.wait()
+        }
+    }
+
+    private func wakeSlotDrainWaiters() {
+        let waiters = Array(slotDrainWaiters.values)
+        slotDrainWaiters.removeAll()
+        for wake in waiters {
+            wake()
+        }
+    }
+
+    private func removePreActiveStream(streamID: UInt32, epoch: UUID) -> PreActiveStream? {
+        guard preActiveStreams[streamID]?.epoch == epoch else { return nil }
+        return preActiveStreams.removeValue(forKey: streamID)
     }
 
     private func finishDrainingStream(drainID: UUID) {
         drainingStreams.removeValue(forKey: drainID)
     }
 
+    private func abortDrainingStream(for streamID: UInt32, epoch: UUID) {
+        let matchingIDs = drainingStreams.compactMap { id, entry in
+            entry.streamID == streamID && entry.epoch == epoch ? id : nil
+        }
+        for drainID in matchingIDs {
+            if let entry = drainingStreams.removeValue(forKey: drainID) {
+                entry.task.cancel()
+                entry.abort()
+            }
+        }
+    }
+
     private func teardownRemoteWork(reason: EgressCloseReason, notifyPeer: Bool) async {
+        wakeSlotDrainWaiters()
         let currentSession = remoteSession
         let opens = pendingOpens
         pendingOpens.removeAll()
+        let preActive = preActiveStreams
+        preActiveStreams.removeAll()
         let draining = drainingStreams
         drainingStreams.removeAll()
         let streams = activeStreams
@@ -1333,11 +2031,15 @@ public actor LocalEgressProxy {
             pending.sendTask.cancel()
             pending.continuation.resume(returning: .disconnected)
         }
+        for (_, pre) in preActive {
+            pre.writeChannel.finish()
+        }
         for (_, entry) in draining {
             entry.task.cancel()
             entry.abort()
         }
         for (streamID, active) in streams {
+            EgressConnectionIO.clearTerminalFailureObserver(on: active.connection)
             active.readTask.cancel()
             active.idleFlush.cancel()
             active.writeChannel.finish()
@@ -1349,6 +2051,9 @@ public actor LocalEgressProxy {
         }
         if notifyPeer, currentSession != nil {
             for streamID in opens.keys {
+                pendingCloses[streamID] = reason
+            }
+            for (streamID, pre) in preActive where pre.pendingRemoteClose == nil && !pre.writeOverflowed {
                 pendingCloses[streamID] = reason
             }
             if !stopped, let session = currentSession, !pendingCloses.isEmpty {
