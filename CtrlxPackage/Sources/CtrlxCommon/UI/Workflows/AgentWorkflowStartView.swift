@@ -403,6 +403,12 @@ struct AgentWorkflowStartView: View {
                         role: role,
                         initial: definition.launchSpec(for: role.id),
                         workflowWorkingDirectory: definition.workingDirectory,
+                        followedWorkingDirectory: AgentWorkflowModelSettings.followedWorkingDirectory(
+                            for: role.id,
+                            in: definition,
+                            instances: instances,
+                            sessionDirectories: sessionDirectories
+                        ),
                         allowsRemoval: false
                     ) { spec in
                         updateRoleAssignment(for: role.id) { $0.setLaunchSpec(spec, for: role.id) }

@@ -390,6 +390,7 @@ struct AgentWorkflowEditor: View {
                                     hostID: draft.hostID,
                                     instance: draft.instance(for: node.agentInstanceID, in: instances),
                                     launchSpec: draft.launchSpec(for: node.agentInstanceID),
+                                    launchWorkingDirectory: launchWorkingDirectory(for: node.agentInstanceID),
                                     selection: $node.modelSelection
                                 )
                                 .accessibilityIdentifier("workflow-model-\(node.id)")
@@ -633,7 +634,8 @@ struct AgentWorkflowEditor: View {
                 hostID: draft.hostID,
                 role: role,
                 initial: draft.launchSpec(for: role.id),
-                workflowWorkingDirectory: trimmedDraft.workingDirectory
+                workflowWorkingDirectory: trimmedDraft.workingDirectory,
+                followedWorkingDirectory: followedWorkingDirectory(for: role.id)
             ) { spec in
                 guard !importing else { return }
                 if creatingRoleID == role.id {
@@ -753,6 +755,24 @@ struct AgentWorkflowEditor: View {
             }
         }
         return choices
+    }
+
+    private func launchWorkingDirectory(for roleID: UUID?) -> String? {
+        AgentWorkflowModelSettings.resolvedLaunchWorkingDirectory(
+            for: roleID,
+            in: trimmedDraft,
+            instances: instances,
+            sessionDirectories: sessionDirectories
+        )
+    }
+
+    private func followedWorkingDirectory(for roleID: UUID) -> String? {
+        AgentWorkflowModelSettings.followedWorkingDirectory(
+            for: roleID,
+            in: trimmedDraft,
+            instances: instances,
+            sessionDirectories: sessionDirectories
+        )
     }
 
     private func refreshSessionDirectories() async {

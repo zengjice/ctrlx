@@ -252,4 +252,16 @@ public struct CodexSettings: Codable, Sendable, Equatable {
         guard !data.isEmpty else { return CodexSettings() }
         return (try? JSONDecoder().decode(CodexSettings.self, from: data)) ?? CodexSettings()
     }
+
+    /// Strict decoder used on launch/save boundaries so malformed on-disk
+    /// settings fail closed instead of silently resetting to Official defaults.
+    /// Empty `Data` represents a genuinely absent `settings.json` (`ENOENT`).
+    public static func decodeStrict(from data: Data) throws -> CodexSettings {
+        guard !data.isEmpty else { return CodexSettings() }
+        let object = try JSONSerialization.jsonObject(with: data)
+        guard object is [String: Any] else {
+            throw AgentProviderError("Codex settings must be a valid JSON object.")
+        }
+        return try JSONDecoder().decode(CodexSettings.self, from: data)
+    }
 }

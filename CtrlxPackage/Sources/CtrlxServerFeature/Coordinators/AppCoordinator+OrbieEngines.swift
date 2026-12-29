@@ -135,6 +135,7 @@ extension AppCoordinator {
     func validateOrbieLaunchModel(
         pluginID: String,
         providerID: String?,
+        workingDirectory: String? = nil,
         selection: AgentModelSelection,
         loadModels: (@MainActor (String, String?) async throws -> [AgentModelOption])? = nil
     ) async throws -> AgentModelSelection {
@@ -146,7 +147,11 @@ extension AppCoordinator {
         }
         for attempt in 0..<2 {
             let startRevision = pluginSettingsRevision
-            let resolvedProvider = providerID ?? agentProviderPresentation(id: pluginID).defaultProviderID
+            let resolvedProvider = try resolvedPrelaunchModelProviderID(
+                pluginID: pluginID,
+                requestedProviderID: providerID,
+                workingDirectory: workingDirectory
+            )
             do {
                 var models = try await cachedOrbieProviderModels(
                     pluginID: pluginID,
@@ -244,18 +249,34 @@ extension AppCoordinator {
 
         if !query.includeModels {
             for engine in selectedEngines {
-                let effectiveProvider = query.providerID ?? engine.defaultProviderID
-                if let warm = warmCachedModels(pluginID: engine.id, providerID: effectiveProvider, now: now) {
-                    modelsByPlugin[engine.id] = warm
+                do {
+                    let effectiveProvider = try resolvedPrelaunchModelProviderID(
+                        pluginID: engine.id,
+                        requestedProviderID: query.providerID
+                    )
+                    if let warm = warmCachedModels(pluginID: engine.id, providerID: effectiveProvider, now: now) {
+                        modelsByPlugin[engine.id] = warm
+                    }
+                } catch {
+                    continue
                 }
             }
         } else {
             await withTaskGroup(of: (String, [AgentModelOption]?, String?).self) { group in
                 for engine in selectedEngines {
                     let id = engine.id
-                    let effectiveProvider = query.providerID ?? engine.defaultProviderID
                     if let issue = readinessByPlugin[id]?.launchIssue {
                         modelsIssueByPlugin[id] = issue
+                        continue
+                    }
+                    let effectiveProvider: String?
+                    do {
+                        effectiveProvider = try resolvedPrelaunchModelProviderID(
+                            pluginID: id,
+                            requestedProviderID: query.providerID
+                        )
+                    } catch {
+                        modelsIssueByPlugin[id] = error.localizedDescription
                         continue
                     }
                     group.addTask {

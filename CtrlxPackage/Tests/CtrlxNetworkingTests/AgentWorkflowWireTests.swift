@@ -796,4 +796,42 @@ struct AgentWorkflowWireTests {
         #expect(!ManageAgentWorkflows.Operation.terminal(pane).isFixedSizeRead)
         #expect(!ManageAgentWorkflows.Operation.pause(runID, expectedRevision: 1).isFixedSizeRead)
     }
+
+    @Test
+    func r03LaunchCatalogWorkingDirectoryWireCompatibility() throws {
+        let hostID = UUID()
+        let withDir = ManageAgentWorkflows(
+            .launchCatalog(pluginID: "codex", providerID: nil, refresh: true, workingDirectory: "/work/bound"),
+            expectedHostID: hostID
+        )
+        let encoded = try JSONEncoder().encode(withDir)
+        let decoded = try JSONDecoder().decode(ManageAgentWorkflows.self, from: encoded)
+        #expect(decoded == withDir)
+        if case let .launchCatalog(pluginID, providerID, refresh, workingDirectory) = decoded.operation {
+            #expect(pluginID == "codex")
+            #expect(providerID == nil)
+            #expect(refresh == true)
+            #expect(workingDirectory == "/work/bound")
+        } else {
+            Issue.record("Expected launchCatalog operation")
+        }
+
+        // Legacy Viewer wire payload omitting `workingDirectory` must decode cleanly with `nil`.
+        var raw = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var op = try #require(raw["operation"] as? [String: Any])
+        var payload = try #require(op["launchCatalog"] as? [String: Any])
+        payload.removeValue(forKey: "workingDirectory")
+        op["launchCatalog"] = payload
+        raw["operation"] = op
+        let legacyData = try JSONSerialization.data(withJSONObject: raw)
+        let decodedLegacy = try JSONDecoder().decode(ManageAgentWorkflows.self, from: legacyData)
+        if case let .launchCatalog(pluginID, providerID, refresh, workingDirectory) = decodedLegacy.operation {
+            #expect(pluginID == "codex")
+            #expect(providerID == nil)
+            #expect(refresh == true)
+            #expect(workingDirectory == nil)
+        } else {
+            Issue.record("Expected legacy launchCatalog operation to decode cleanly")
+        }
+    }
 }

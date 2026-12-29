@@ -292,7 +292,7 @@ extension OrbieManagementService {
                 let pluginID = try OrbieAPIParameters.string(p, "pluginID")
                 let providerID = p["providerID"]?.stringValue
                 let modelSelection: AgentModelSelection? = if link.launchToken == nil {
-                    try await resolvedLaunchModelSelection(p, pluginID: pluginID, providerID: providerID)
+                    try await resolvedLaunchModelSelection(p, pluginID: pluginID, providerID: providerID, workingDirectory: directory)
                 } else {
                     try parseRawLaunchModelSelection(p)
                 }

@@ -265,7 +265,7 @@
             }
         }
 
-        @ObservationIgnored private var pendingPluginSettings: [String: Data] = [:]
+        @ObservationIgnored private var pendingPluginSettings: [String: Data?] = [:]
         @ObservationIgnored var agentModelCatalogs: [String: AgentModelRuntimeCache] = [:]
         @ObservationIgnored var agentModelCatalogCache = AgentModelCatalogCache()
         @ObservationIgnored var agentHookTrustRequests: Set<String> = []
@@ -1691,13 +1691,42 @@
         /// `plugins/<id>` directory; falls back to the state dir when a plugin
         /// (e.g. echo) ships no manifest so `enable` can still construct the core
         /// via the factory table.
+        /// Reads raw plugin `settings.json` bytes for plugin initialization / reload.
+        /// Returns empty `Data()` ONLY when the file genuinely does not exist (`ENOENT`);
+        /// an existing 0-byte or unreadable file returns a non-empty invalid JSON payload
+        /// so strict plugin decoders fail closed instead of treating corruption as fresh install.
+        func pluginSettingsPayloadForRuntime(id: String, paths: CtrlxPaths) -> Data {
+            if let committed = pendingPluginSettings[id] {
+                guard let data = committed else { return Data() }
+                return data.isEmpty ? Data(" ".utf8) : data
+            }
+            let url = paths.pluginSettingsPath(id)
+            do {
+                let data = try Data(contentsOf: url)
+                return data.isEmpty ? Data(" ".utf8) : data
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                return Data()
+            } catch let error as POSIXError where error.code == .ENOENT {
+                return Data()
+            } catch {
+                let nsError = error as NSError
+                if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+                    return Data()
+                }
+                if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+                    return Data()
+                }
+                return Data(" ".utf8)
+            }
+        }
+
         private func makePluginEnv(
             id: String,
             registry: PluginRegistry,
             paths: CtrlxPaths
         ) -> PluginEnv {
             let pluginRoot = registry.pluginRoot(id) ?? paths.pluginStateDir(id)
-            let settingsData = (try? Data(contentsOf: paths.pluginSettingsPath(id))) ?? Data()
+            let settingsData = pluginSettingsPayloadForRuntime(id: id, paths: paths)
             // Marketplace source resolution:
             //   • Sidecar (folder-drop): check for a `marketplace/` subdir inside the
             //     plugin root; fall back to the root itself when absent.
@@ -2127,6 +2156,12 @@
                 }
         }
 
+        static func defaultsToOfficialProvider(for pluginID: String) -> Bool {
+            pluginID == CodexPluginCore.pluginID
+                || pluginID == ClaudeCodePluginCore.pluginID
+                || pluginID == AntigravityPluginCore.pluginID
+        }
+
         /// Launch choices for this Mac. Provider metadata comes from the same
         /// settings the remote presentation uses, so local and Viewer pickers
         /// cannot drift.
@@ -2140,7 +2175,8 @@
                     id: id,
                     name: manifest.displayName,
                     providers: providers.options,
-                    defaultProviderID: providers.defaultProviderID
+                    defaultProviderID: providers.defaultProviderID,
+                    defaultsToOfficialProvider: Self.defaultsToOfficialProvider(for: id)
                 )
             }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         }
@@ -2163,7 +2199,7 @@
         /// Raw settings.json bytes for a plugin (empty Data if none yet).
         public func pluginSettingsData(id: String) -> Data {
             if let committed = pendingPluginSettings[id] {
-                return committed
+                return committed ?? Data()
             }
             guard let paths = ctrlxPaths else { return Data() }
             return (try? Data(contentsOf: paths.pluginSettingsPath(id))) ?? Data()
@@ -2180,6 +2216,22 @@
             guard let paths = ctrlxPaths else {
                 throw AgentProviderError("Plugin state not initialised")
             }
+            return try readPluginSettingsDataStrict(id: id, paths: paths)
+        }
+
+        /// Same strict semantics as `readPluginSettingsDataStrict(id:)`, returning
+        /// `nil` before `ctrlxPaths` is configured (e.g., isolated unit-test harnesses).
+        func readPluginSettingsDataStrictIfConfigured(id: String) throws -> Data? {
+            if let committed = pendingPluginSettings[id] {
+                return committed
+            }
+            guard let paths = ctrlxPaths else {
+                return nil
+            }
+            return try readPluginSettingsDataStrict(id: id, paths: paths)
+        }
+
+        private func readPluginSettingsDataStrict(id: String, paths: CtrlxPaths) throws -> Data? {
             let url = paths.pluginSettingsPath(id)
             do {
                 return try Data(contentsOf: url)
@@ -2253,7 +2305,7 @@
             }
             // Menus and Viewer presentations must not read the unconfirmed file
             // while the core is validating/synchronizing its native configuration.
-            pendingPluginSettings[id] = previous ?? Data()
+            pendingPluginSettings[id] = previous
             defer { pendingPluginSettings.removeValue(forKey: id) }
             if let core = pluginRegistry?.core(id) {
                 let result: SettingsResult
@@ -2298,7 +2350,8 @@
                 guard !providers.options.isEmpty else { return presentation }
                 return presentation.withProviders(
                     providers.options,
-                    defaultProviderID: providers.defaultProviderID
+                    defaultProviderID: providers.defaultProviderID,
+                    defaultsToOfficialProvider: Self.defaultsToOfficialProvider(for: presentation.id)
                 )
             }
         }

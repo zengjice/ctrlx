@@ -122,7 +122,7 @@
             var modelQueries = 0
             let endpoint = AgentWorkflowEndpoint(id: "autocreate-r12", name: "Host", connected: { true }, supported: { true }) { request in
                 var response = AgentWorkflowResponse(hostID: hostID)
-                guard case let .launchCatalog(pluginID, _, _) = request.operation else {
+                guard case let .launchCatalog(pluginID, _, _, _) = request.operation else {
                     throw AgentWorkflowError("Unexpected operation")
                 }
                 if pluginID != nil {
@@ -304,6 +304,870 @@
             #expect(!revStepTexts.contains("Agent unavailable"))
             #expect(devRoleTexts.contains("Agent unavailable"))
             #expect(devStepTexts.contains("Agent unavailable"))
+        }
+
+        @Test("R03: Workflow auto-create and step model pickers resolve target workingDirectory and forward it in launchCatalog requests")
+        func r03WorkflowModelCatalogTracksEffectiveWorkingDirectoryAndPassesItToHost() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let paneA = WorkspacePaneIdentity(serverID: "srv-1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let paneB = WorkspacePaneIdentity(serverID: "srv-1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let sessionA = AgentWorkflowSessionReference(paneA)
+            let sessionB = AgentWorkflowSessionReference(paneB)
+            let sessions: [AgentWorkflowLaunchCatalog.Session] = [
+                .init(name: "Room A", identity: paneA, directory: "/work/room-a"),
+                .init(name: "Room B", identity: paneB, directory: "/work/room-b"),
+            ]
+
+            // 1. Pure directory precedence & reload key logic for AgentWorkflowAutoCreateRoleView.
+            #expect(AgentWorkflowAutoCreateRoleView.effectiveModelWorkingDirectory(
+                roleWorkingDirectory: "/work/override",
+                workflowWorkingDirectory: "/work/workflow",
+                destination: .existingRoom,
+                selectedSession: sessionA,
+                sessions: sessions,
+                followedWorkingDirectory: "/work/followed"
+            ) == "/work/override")
+            #expect(AgentWorkflowAutoCreateRoleView.effectiveModelWorkingDirectory(
+                roleWorkingDirectory: "   ",
+                workflowWorkingDirectory: "/work/workflow",
+                destination: .existingRoom,
+                selectedSession: sessionA,
+                sessions: sessions,
+                followedWorkingDirectory: "/work/followed"
+            ) == "/work/workflow")
+            #expect(AgentWorkflowAutoCreateRoleView.effectiveModelWorkingDirectory(
+                roleWorkingDirectory: "",
+                workflowWorkingDirectory: nil,
+                destination: .existingRoom,
+                selectedSession: sessionB,
+                sessions: sessions,
+                followedWorkingDirectory: "/work/followed"
+            ) == "/work/room-b")
+            #expect(AgentWorkflowAutoCreateRoleView.effectiveModelWorkingDirectory(
+                roleWorkingDirectory: "",
+                workflowWorkingDirectory: nil,
+                destination: .followBoundRole,
+                selectedSession: nil,
+                sessions: sessions,
+                followedWorkingDirectory: "/work/followed"
+            ) == "/work/followed")
+            #expect(AgentWorkflowAutoCreateRoleView.effectiveModelWorkingDirectory(
+                roleWorkingDirectory: "",
+                workflowWorkingDirectory: nil,
+                destination: .newRoom,
+                selectedSession: sessionA,
+                sessions: sessions,
+                followedWorkingDirectory: "/work/followed"
+            ) == nil)
+
+            // Reload key changes on directory edits when using Engine default (providerID == nil),
+            // and stays stable across directory edits when an explicit providerID is chosen.
+            let autoDirA = AgentWorkflowAutoCreateRoleView.modelLoadTaskID(
+                pluginID: "codex", providerID: nil, effectiveDirectory: "/work/room-a", reloadToken: 0
+            )
+            let autoDirB = AgentWorkflowAutoCreateRoleView.modelLoadTaskID(
+                pluginID: "codex", providerID: nil, effectiveDirectory: "/work/room-b", reloadToken: 0
+            )
+            #expect(autoDirA != autoDirB)
+            let explicitDirA = AgentWorkflowAutoCreateRoleView.modelLoadTaskID(
+                pluginID: "codex", providerID: "openai", effectiveDirectory: "/work/room-a", reloadToken: 0
+            )
+            let explicitDirB = AgentWorkflowAutoCreateRoleView.modelLoadTaskID(
+                pluginID: "codex", providerID: "openai", effectiveDirectory: "/work/room-b", reloadToken: 0
+            )
+            #expect(explicitDirA == explicitDirB)
+
+            // 2. Pure directory resolution for AgentWorkflowModelSettings (editor step model & followed role).
+            let devRole = UUID(), revRole = UUID()
+            let devNode = AgentWorkflowNode(name: "Develop", agentInstanceID: devRole)
+            let revNode = AgentWorkflowNode(name: "Review", agentInstanceID: revRole)
+            var definition = AgentWorkflowDefinition(
+                name: "Bound Catalog",
+                hostID: hostID,
+                nodes: [devNode, revNode],
+                edges: [.init(source: devNode.id, target: revNode.id)],
+                entryNodeID: devNode.id,
+                participants: [
+                    .init(agentInstanceID: devRole, name: "Developer"),
+                    .init(agentInstanceID: revRole, name: "Reviewer"),
+                ]
+            )
+            definition.usesRoles = true
+            let devInstance = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 100, processRuntimeID: "rt-1",
+                workspacePane: paneA, paneID: "%1", conversationID: "conv-1", displayName: "Dev",
+                workingDirectory: "/work/bound-dev", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+            definition.bind(devInstance.target, to: devRole)
+            definition.setLaunchSpec(.init(pluginID: "codex", destination: .followBoundRole), for: revRole)
+            #expect(AgentWorkflowModelSettings.followedWorkingDirectory(
+                for: revRole, in: definition, instances: [devInstance], sessionDirectories: [:]
+            ) == "/work/bound-dev")
+            #expect(AgentWorkflowModelSettings.resolvedLaunchWorkingDirectory(
+                for: revRole, in: definition, instances: [devInstance], sessionDirectories: [:]
+            ) == "/work/bound-dev")
+
+            definition.setLaunchSpec(.init(pluginID: "codex", destination: .existingRoom, session: sessionB), for: revRole)
+            #expect(AgentWorkflowModelSettings.resolvedLaunchWorkingDirectory(
+                for: revRole, in: definition, instances: [devInstance], sessionDirectories: [sessionB: "/work/room-b"]
+            ) == "/work/room-b")
+            // Falls back to live instance directory for that session if sessionDirectories isn't loaded yet.
+            let roomBInstance = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 101, processRuntimeID: "rt-2",
+                workspacePane: paneB, paneID: "%2", conversationID: "conv-2", displayName: "Other",
+                workingDirectory: "/work/room-b-live", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+            #expect(AgentWorkflowModelSettings.resolvedLaunchWorkingDirectory(
+                for: revRole, in: definition, instances: [devInstance, roomBInstance], sessionDirectories: [:]
+            ) == "/work/room-b-live")
+
+            // 3. Live AgentWorkflowAutoCreateRoleView forwards workingDirectory in `.launchCatalog`.
+            var autoCreateRequests: [(pluginID: String?, providerID: String?, workingDirectory: String?)] = []
+            let autoEndpoint = AgentWorkflowEndpoint(id: "r03-autocreate", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                if case let .launchCatalog(pluginID, providerID, _, workingDirectory) = request.operation {
+                    autoCreateRequests.append((pluginID, providerID, workingDirectory))
+                    response.launchCatalog = .init(
+                        engines: [.init(id: "codex", name: "Codex", providers: [.init(id: "openai", name: "OpenAI")], defaultProviderID: nil, supportsLaunchModelSelection: true)],
+                        sessions: sessions,
+                        models: workingDirectory == "/work/bound-dir"
+                            ? [.init(id: "bound-only", name: "Bound Only", efforts: ["high"], defaultEffort: "high")]
+                            : [.init(id: "global-only", name: "Global Only", efforts: ["high"], defaultEffort: "high")]
+                    )
+                }
+                return response
+            }
+            let autoHost = NSHostingView(rootView: Color.clear.frame(width: 520, height: 560).sheet(isPresented: .constant(true)) {
+                AgentWorkflowAutoCreateRoleView(
+                    endpoint: autoEndpoint,
+                    hostID: hostID,
+                    role: .init(agentInstanceID: revRole, name: "Reviewer"),
+                    initial: .init(pluginID: "codex", destination: .followBoundRole),
+                    followedWorkingDirectory: "/work/bound-dir"
+                ) { _ in }
+            })
+            let autoWindow = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            autoWindow.isReleasedWhenClosed = false
+            autoWindow.contentView = autoHost
+            autoWindow.orderBack(nil)
+            defer { autoWindow.close() }
+            for _ in 0..<100 where !autoCreateRequests.contains(where: { $0.pluginID == "codex" && $0.workingDirectory == "/work/bound-dir" }) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let matchedAutoCreate = autoCreateRequests.contains {
+                $0.pluginID == "codex" && $0.providerID == nil && $0.workingDirectory == "/work/bound-dir"
+            }
+            #expect(matchedAutoCreate)
+
+            // 4. Live AgentWorkflowModelSettings forwards launchWorkingDirectory in `.launchCatalog`.
+            var stepRequests: [(pluginID: String?, providerID: String?, workingDirectory: String?)] = []
+            var stepSelection: AgentModelSelection?
+            let stepEndpoint = AgentWorkflowEndpoint(id: "r03-step-model", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                if case let .launchCatalog(pluginID, providerID, _, workingDirectory) = request.operation {
+                    stepRequests.append((pluginID, providerID, workingDirectory))
+                    response.launchCatalog = .init(
+                        engines: [.init(id: "codex", name: "Codex", providers: [], defaultProviderID: nil, supportsLaunchModelSelection: true)],
+                        sessions: sessions,
+                        models: [.init(id: "bound-only", name: "Bound Only", efforts: ["high"], defaultEffort: "high")]
+                    )
+                }
+                return response
+            }
+            let stepHost = NSHostingView(rootView: AgentWorkflowModelSettings(
+                endpoint: stepEndpoint,
+                hostID: hostID,
+                instance: nil,
+                launchSpec: .init(pluginID: "codex", destination: .followBoundRole),
+                launchWorkingDirectory: "/work/bound-step",
+                selection: Binding(get: { stepSelection }, set: { stepSelection = $0 })
+            ).padding())
+            let stepWindow = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 420), styleMask: .titled, backing: .buffered, defer: false)
+            stepWindow.isReleasedWhenClosed = false
+            stepWindow.contentView = stepHost
+            stepWindow.orderBack(nil)
+            defer { stepWindow.close() }
+            let openBtn = try await waitFor("workflow-model-open", window: stepWindow, enabled: true)
+            #expect(action("accessibilityPerformPress", on: openBtn))
+            for _ in 0..<100 where !stepRequests.contains(where: { $0.pluginID == "codex" && $0.workingDirectory == "/work/bound-step" }) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let matchedStepRequest = stepRequests.contains {
+                $0.pluginID == "codex" && $0.providerID == nil && $0.workingDirectory == "/work/bound-step"
+            }
+            #expect(matchedStepRequest)
+            _ = try action("accessibilityPerformPress", on: await waitFor("workflow-model-cancel", window: stepWindow, enabled: true))
+        }
+
+        @MainActor
+        private final class DirectoryBox: ObservableObject {
+            @Published var directory: String?
+            init(_ directory: String?) { self.directory = directory }
+        }
+
+        @MainActor
+        private struct DynamicStepModelHost: View {
+            @ObservedObject var box: DirectoryBox
+            let endpoint: AgentWorkflowEndpoint
+            let hostID: UUID
+            let spec: AgentWorkflowAgentLaunchSpec
+            @Binding var selection: AgentModelSelection?
+
+            var body: some View {
+                AgentWorkflowModelSettings(
+                    endpoint: endpoint,
+                    hostID: hostID,
+                    instance: nil,
+                    launchSpec: spec,
+                    launchWorkingDirectory: box.directory,
+                    selection: $selection
+                ).padding()
+            }
+        }
+
+        @MainActor
+        private struct DynamicAutoCreateHost: View {
+            @ObservedObject var box: DirectoryBox
+            let endpoint: AgentWorkflowEndpoint
+            let hostID: UUID
+            let role: AgentWorkflowParticipant
+            let initial: AgentWorkflowAgentLaunchSpec
+            let onSave: (AgentWorkflowAgentLaunchSpec?) -> Void
+
+            var body: some View {
+                Color.clear.frame(width: 520, height: 560).sheet(isPresented: .constant(true)) {
+                    AgentWorkflowAutoCreateRoleView(
+                        endpoint: endpoint,
+                        hostID: hostID,
+                        role: role,
+                        initial: initial,
+                        followedWorkingDirectory: box.directory,
+                        onSave: onSave
+                    )
+                }
+            }
+        }
+
+        @Test("R03 (Round 2): Step model sheet refreshes on delayed workingDirectory, drops stale responses, clears stale candidates on failure, and Auto-create clears stale candidates while keeping draft")
+        func r03Round2DelayedDirectoryRefreshesStepModelAndAutoCreateClearsStaleModels() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+
+            // --- Case 3a: Step model opens with nil directory -> loads global-only -> delayed directory arrives -> reloads & submits bound-only ---
+            let boxA = DirectoryBox(nil)
+            var selectionA: AgentModelSelection?
+            var requestedDirsA: [String?] = []
+            let endpointA = AgentWorkflowEndpoint(id: "r03-r2-step-a", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                if case let .launchCatalog(_, _, _, dir) = request.operation {
+                    requestedDirsA.append(dir)
+                    response.launchCatalog = .init(
+                        engines: [.init(id: "codex", name: "Codex", providers: [], defaultProviderID: nil, supportsLaunchModelSelection: true)],
+                        sessions: [],
+                        models: dir == "/work/bound"
+                            ? [.init(id: "bound-only", name: "Bound Only", efforts: ["high"], defaultEffort: "high")]
+                            : [.init(id: "global-only", name: "Global Only", efforts: ["low"], defaultEffort: "low")]
+                    )
+                }
+                return response
+            }
+            let hostA = NSHostingView(rootView: DynamicStepModelHost(
+                box: boxA,
+                endpoint: endpointA,
+                hostID: hostID,
+                spec: .init(pluginID: "codex", destination: .followBoundRole),
+                selection: Binding(get: { selectionA }, set: { selectionA = $0 })
+            ))
+            let winA = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 420), styleMask: .titled, backing: .buffered, defer: false)
+            winA.isReleasedWhenClosed = false
+            winA.contentView = hostA
+            winA.orderBack(nil)
+            defer { winA.close() }
+
+            #expect(action("accessibilityPerformPress", on: try await waitFor("workflow-model-open", window: winA, enabled: true)))
+            _ = try await waitFor("workflow-model-apply", window: winA, enabled: true)
+            #expect(requestedDirsA == [nil])
+
+            // Delayed room directory arrives while sheet is open.
+            boxA.directory = "/work/bound"
+            for _ in 0..<100 where !requestedDirsA.contains("/work/bound") {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let applyBtnA = try await waitFor("workflow-model-apply", window: winA, enabled: true)
+            #expect(action("accessibilityPerformPress", on: applyBtnA))
+            for _ in 0..<100 where selectionA == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(selectionA == .init(model: "bound-only", effort: "high"))
+
+            // --- Case 3b: Slow nil-directory response returning AFTER bound-directory response must NOT overwrite bound-only ---
+            let boxB = DirectoryBox(nil)
+            var selectionB: AgentModelSelection?
+            var slowNilContinuation: CheckedContinuation<AgentWorkflowResponse, Never>?
+            var boundCompleted = false
+            let endpointB = AgentWorkflowEndpoint(id: "r03-r2-step-b", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                if case let .launchCatalog(_, _, _, dir) = request.operation {
+                    if dir == nil {
+                        return await withCheckedContinuation { cont in
+                            slowNilContinuation = cont
+                        }
+                    }
+                    response.launchCatalog = .init(
+                        engines: [.init(id: "codex", name: "Codex", providers: [], defaultProviderID: nil, supportsLaunchModelSelection: true)],
+                        sessions: [],
+                        models: [.init(id: "bound-only", name: "Bound Only", efforts: ["high"], defaultEffort: "high")]
+                    )
+                    boundCompleted = true
+                }
+                return response
+            }
+            let hostB = NSHostingView(rootView: DynamicStepModelHost(
+                box: boxB,
+                endpoint: endpointB,
+                hostID: hostID,
+                spec: .init(pluginID: "codex", destination: .followBoundRole),
+                selection: Binding(get: { selectionB }, set: { selectionB = $0 })
+            ))
+            let winB = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 420), styleMask: .titled, backing: .buffered, defer: false)
+            winB.isReleasedWhenClosed = false
+            winB.contentView = hostB
+            winB.orderBack(nil)
+            defer { winB.close() }
+
+            #expect(action("accessibilityPerformPress", on: try await waitFor("workflow-model-open", window: winB, enabled: true)))
+            for _ in 0..<100 where slowNilContinuation == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            boxB.directory = "/work/bound"
+            for _ in 0..<100 where !boundCompleted {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            _ = try await waitFor("workflow-model-apply", window: winB, enabled: true)
+
+            // Resume stale nil-directory request late with `global-only`; it must be ignored.
+            var staleResp = AgentWorkflowResponse(hostID: hostID)
+            staleResp.launchCatalog = .init(
+                engines: [.init(id: "codex", name: "Codex", providers: [], defaultProviderID: nil, supportsLaunchModelSelection: true)],
+                sessions: [],
+                models: [.init(id: "global-only", name: "Global Only", efforts: ["low"], defaultEffort: "low")]
+            )
+            slowNilContinuation?.resume(returning: staleResp)
+            try await Task.sleep(for: .milliseconds(80))
+
+            #expect(action("accessibilityPerformPress", on: try await waitFor("workflow-model-apply", window: winB, enabled: true)))
+            for _ in 0..<100 where selectionB == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(selectionB == .init(model: "bound-only", effort: "high"))
+
+            // --- Case 3c: Directory changes to failing catalog -> stale candidates cleared & Apply disabled ---
+            let boxC = DirectoryBox("/work/bound")
+            var selectionC: AgentModelSelection?
+            let endpointC = AgentWorkflowEndpoint(id: "r03-r2-step-c", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                if case let .launchCatalog(_, _, _, dir) = request.operation {
+                    if dir == "/work/broken" {
+                        throw AgentWorkflowError("Bound catalog unavailable")
+                    }
+                    response.launchCatalog = .init(
+                        engines: [.init(id: "codex", name: "Codex", providers: [], defaultProviderID: nil, supportsLaunchModelSelection: true)],
+                        sessions: [],
+                        models: [.init(id: "bound-only", name: "Bound Only", efforts: ["high"], defaultEffort: "high")]
+                    )
+                }
+                return response
+            }
+            let hostC = NSHostingView(rootView: DynamicStepModelHost(
+                box: boxC,
+                endpoint: endpointC,
+                hostID: hostID,
+                spec: .init(pluginID: "codex", destination: .followBoundRole),
+                selection: Binding(get: { selectionC }, set: { selectionC = $0 })
+            ))
+            let winC = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 420), styleMask: .titled, backing: .buffered, defer: false)
+            winC.isReleasedWhenClosed = false
+            winC.contentView = hostC
+            winC.orderBack(nil)
+            defer { winC.close() }
+
+            #expect(action("accessibilityPerformPress", on: try await waitFor("workflow-model-open", window: winC, enabled: true)))
+            _ = try await waitFor("workflow-model-apply", window: winC, enabled: true)
+
+            boxC.directory = "/work/broken"
+            for _ in 0..<100 where !allTexts(in: winC).contains(where: { $0.contains("Bound catalog unavailable") }) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            _ = try await waitFor("workflow-model-apply", window: winC, enabled: false)
+            _ = try action("accessibilityPerformPress", on: await waitFor("workflow-model-cancel", window: winC, enabled: true))
+
+            // --- Case 3d (Preserved): Explicit providerID does not re-query on directory updates & keeps initial saved selection ---
+            let boxD = DirectoryBox(nil)
+            var selectionD: AgentModelSelection? = .init(model: "saved-explicit", effort: "high")
+            var explicitCalls = 0
+            let endpointD = AgentWorkflowEndpoint(id: "r03-r2-step-d", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                if case .launchCatalog = request.operation {
+                    explicitCalls += 1
+                    response.launchCatalog = .init(
+                        engines: [.init(id: "codex", name: "Codex", providers: [.init(id: "openai", name: "OpenAI")], defaultProviderID: nil, supportsLaunchModelSelection: true)],
+                        sessions: [],
+                        models: [
+                            .init(id: "saved-explicit", name: "Saved Explicit", efforts: ["low", "high"], defaultEffort: "low"),
+                            .init(id: "other", name: "Other", efforts: ["low"], defaultEffort: "low"),
+                        ]
+                    )
+                }
+                return response
+            }
+            let hostD = NSHostingView(rootView: DynamicStepModelHost(
+                box: boxD,
+                endpoint: endpointD,
+                hostID: hostID,
+                spec: .init(pluginID: "codex", providerID: "openai", destination: .followBoundRole),
+                selection: Binding(get: { selectionD }, set: { selectionD = $0 })
+            ))
+            let winD = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 420), styleMask: .titled, backing: .buffered, defer: false)
+            winD.isReleasedWhenClosed = false
+            winD.contentView = hostD
+            winD.orderBack(nil)
+            defer { winD.close() }
+
+            #expect(action("accessibilityPerformPress", on: try await waitFor("workflow-model-open", window: winD, enabled: true)))
+            _ = try await waitFor("workflow-model-apply", window: winD, enabled: true)
+            #expect(explicitCalls == 1)
+            boxD.directory = "/work/bound"
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(explicitCalls == 1)
+            #expect(action("accessibilityPerformPress", on: try await waitFor("workflow-model-apply", window: winD, enabled: true)))
+            #expect(selectionD == .init(model: "saved-explicit", effort: "high"))
+
+            // --- Case 4 (R03 P3): Auto-create role clears old directory candidates on directory change failure while preserving saved draft ---
+            let autoBox = DirectoryBox("/work/dir-a")
+            var savedAutoSpec: AgentWorkflowAgentLaunchSpec?
+            let autoRole = AgentWorkflowParticipant(agentInstanceID: UUID(), name: "Reviewer")
+            let autoEndpoint = AgentWorkflowEndpoint(id: "r03-r2-autocreate", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                if case let .launchCatalog(pluginID, _, _, dir) = request.operation {
+                    if pluginID != nil, dir == "/work/dir-b" {
+                        throw AgentWorkflowError("Dir B catalog failed")
+                    }
+                    response.launchCatalog = .init(
+                        engines: [.init(id: "codex", name: "Codex", providers: [.init(id: "openai", name: "OpenAI")], defaultProviderID: nil, supportsLaunchModelSelection: true)],
+                        sessions: [],
+                        models: pluginID != nil
+                            ? [.init(id: "dir-a-only", name: "Dir A Only", efforts: ["low"], defaultEffort: "low")]
+                            : nil
+                    )
+                }
+                return response
+            }
+            let autoHost = NSHostingView(rootView: DynamicAutoCreateHost(
+                box: autoBox,
+                endpoint: autoEndpoint,
+                hostID: hostID,
+                role: autoRole,
+                initial: .init(
+                    pluginID: "codex",
+                    modelSelection: .init(model: "dir-a-only", effort: "low"),
+                    destination: .followBoundRole
+                ),
+                onSave: { savedAutoSpec = $0 }
+            ))
+            let autoWin = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            autoWin.isReleasedWhenClosed = false
+            autoWin.contentView = autoHost
+            autoWin.orderBack(nil)
+            defer { autoWin.close() }
+
+            // Wait until dir-a-only is loaded and selected (so Picker shows "Dir A Only", NOT "Configured · dir-a-only").
+            for _ in 0..<100 where !allTexts(in: autoWin).contains(where: { $0.contains("Dir A Only") }) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+
+            // Switch to dir-b which fails: old `dir-a-only` option must be cleared from `models` (falling back
+            // to the preserved draft label `Configured · dir-a-only` + preserved effort), and Save keeps the draft.
+            autoBox.directory = "/work/dir-b"
+            for _ in 0..<100 where !allTexts(in: autoWin).contains(where: { $0.contains("Dir B catalog failed") }) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let textsAfterFailure = allTexts(in: autoWin)
+            #expect(!textsAfterFailure.contains("Dir A Only"))
+            #expect(element("workflow-autocreate-preserved-effort", in: autoWin) != nil)
+            let saveBtn = try await waitFor("workflow-autocreate-save", window: autoWin, enabled: true)
+            #expect(action("accessibilityPerformPress", on: saveBtn))
+            for _ in 0..<100 where savedAutoSpec == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(savedAutoSpec?.modelSelection == .init(model: "dir-a-only", effort: "low"))
+        }
+
+        @Test("R03 (Round 3): Provisional catalog during initial Existing Room or Follow Bound Role directory resolution never overwrites saved effort")
+        func r03Round3ExistingRoomInitialDirectoryResolutionPreservesSavedEffort() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let roomPane = WorkspacePaneIdentity(serverID: "srv-1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let roomRef = AgentWorkflowSessionReference(roomPane)
+            let roomSessions: [AgentWorkflowLaunchCatalog.Session] = [
+                .init(name: "Bound Room", identity: roomPane, directory: "/work/bound"),
+            ]
+            let engines: [AgentWorkflowLaunchCatalog.Engine] = [
+                .init(id: "codex", name: "Codex", providers: [.init(id: "openai", name: "OpenAI")], defaultProviderID: nil, supportsLaunchModelSelection: true),
+            ]
+            let provisionalLowOnly = [AgentModelOption(id: "M", name: "Model M", efforts: ["low"], defaultEffort: "low")]
+            let boundLowAndHigh = [AgentModelOption(id: "M", name: "Model M", efforts: ["low", "high"], defaultEffort: "low")]
+
+            // --- Case A: Existing Room initial `nil` response returns sessions + M(low), then bound request returns M(low, high) ---
+            var requestedDirsA: [String?] = []
+            var savedA: AgentWorkflowAgentLaunchSpec?
+            let endpointA = AgentWorkflowEndpoint(id: "r03-r3-existing-ok", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                if case let .launchCatalog(pluginID, _, _, dir) = request.operation {
+                    if pluginID == nil {
+                        // Delay initial catalog slightly so the provisional `loadModels(dir: nil)` response lands first.
+                        try await Task.sleep(for: .milliseconds(60))
+                        response.launchCatalog = .init(engines: engines, sessions: roomSessions)
+                    } else {
+                        requestedDirsA.append(dir)
+                        response.launchCatalog = .init(
+                            engines: engines,
+                            sessions: roomSessions,
+                            models: dir == "/work/bound" ? boundLowAndHigh : provisionalLowOnly
+                        )
+                    }
+                }
+                return response
+            }
+            let hostA = NSHostingView(rootView: Color.clear.frame(width: 520, height: 560).sheet(isPresented: .constant(true)) {
+                AgentWorkflowAutoCreateRoleView(
+                    endpoint: endpointA,
+                    hostID: hostID,
+                    role: .init(agentInstanceID: UUID(), name: "Reviewer"),
+                    initial: .init(
+                        pluginID: "codex",
+                        modelSelection: .init(model: "M", effort: "high"),
+                        destination: .existingRoom,
+                        session: roomRef
+                    )
+                ) { savedA = $0 }
+            })
+            let winA = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            winA.isReleasedWhenClosed = false
+            winA.contentView = hostA
+            winA.orderBack(nil)
+            defer { winA.close() }
+
+            for _ in 0..<100 where !requestedDirsA.contains("/work/bound") {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try await Task.sleep(for: .milliseconds(80))
+            let saveBtnA = try await waitFor("workflow-autocreate-save", window: winA, enabled: true)
+            #expect(action("accessibilityPerformPress", on: saveBtnA))
+            for _ in 0..<100 where savedA == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(requestedDirsA.contains(nil))
+            #expect(requestedDirsA.contains("/work/bound"))
+            #expect(savedA?.modelSelection == .init(model: "M", effort: "high"))
+
+            // --- Case B: Existing Room initial `nil` response returns sessions + M(low), then bound request FAILS ---
+            var requestedDirsB: [String?] = []
+            var savedB: AgentWorkflowAgentLaunchSpec?
+            let endpointB = AgentWorkflowEndpoint(id: "r03-r3-existing-fail", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                if case let .launchCatalog(pluginID, _, _, dir) = request.operation {
+                    if pluginID == nil {
+                        try await Task.sleep(for: .milliseconds(60))
+                        response.launchCatalog = .init(engines: engines, sessions: roomSessions)
+                    } else {
+                        requestedDirsB.append(dir)
+                        if dir == "/work/bound" {
+                            throw AgentWorkflowError("Bound room model probe failed")
+                        }
+                        response.launchCatalog = .init(
+                            engines: engines,
+                            sessions: roomSessions,
+                            models: provisionalLowOnly
+                        )
+                    }
+                }
+                return response
+            }
+            let hostB = NSHostingView(rootView: Color.clear.frame(width: 520, height: 560).sheet(isPresented: .constant(true)) {
+                AgentWorkflowAutoCreateRoleView(
+                    endpoint: endpointB,
+                    hostID: hostID,
+                    role: .init(agentInstanceID: UUID(), name: "Reviewer"),
+                    initial: .init(
+                        pluginID: "codex",
+                        modelSelection: .init(model: "M", effort: "high"),
+                        destination: .existingRoom,
+                        session: roomRef
+                    )
+                ) { savedB = $0 }
+            })
+            let winB = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            winB.isReleasedWhenClosed = false
+            winB.contentView = hostB
+            winB.orderBack(nil)
+            defer { winB.close() }
+
+            for _ in 0..<100 where !allTexts(in: winB).contains(where: { $0.contains("Bound room model probe failed") }) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(element("workflow-autocreate-preserved-effort", in: winB) != nil)
+            let saveBtnB = try await waitFor("workflow-autocreate-save", window: winB, enabled: true)
+            #expect(action("accessibilityPerformPress", on: saveBtnB))
+            for _ in 0..<100 where savedB == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(requestedDirsB.contains(nil))
+            #expect(requestedDirsB.contains("/work/bound"))
+            #expect(savedB?.modelSelection == .init(model: "M", effort: "high"))
+
+            // --- Case C (Sibling): Follow Bound Role where followedWorkingDirectory arrives after provisional M(low) response ---
+            let followBox = DirectoryBox(nil)
+            var requestedDirsC: [String?] = []
+            var savedC: AgentWorkflowAgentLaunchSpec?
+            let endpointC = AgentWorkflowEndpoint(id: "r03-r3-follow-delayed", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                if case let .launchCatalog(pluginID, _, _, dir) = request.operation {
+                    if pluginID != nil {
+                        requestedDirsC.append(dir)
+                    }
+                    response.launchCatalog = .init(
+                        engines: engines,
+                        sessions: roomSessions,
+                        models: pluginID == nil ? nil : (dir == "/work/bound" ? boundLowAndHigh : provisionalLowOnly)
+                    )
+                }
+                return response
+            }
+            let hostC = NSHostingView(rootView: DynamicAutoCreateHost(
+                box: followBox,
+                endpoint: endpointC,
+                hostID: hostID,
+                role: .init(agentInstanceID: UUID(), name: "Reviewer"),
+                initial: .init(
+                    pluginID: "codex",
+                    modelSelection: .init(model: "M", effort: "high"),
+                    destination: .followBoundRole
+                ),
+                onSave: { savedC = $0 }
+            ))
+            let winC = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            winC.isReleasedWhenClosed = false
+            winC.contentView = hostC
+            winC.orderBack(nil)
+            defer { winC.close() }
+
+            for _ in 0..<100 where !requestedDirsC.contains(nil) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try await Task.sleep(for: .milliseconds(60))
+            followBox.directory = "/work/bound"
+            for _ in 0..<100 where !requestedDirsC.contains("/work/bound") {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try await Task.sleep(for: .milliseconds(60))
+            let saveBtnC = try await waitFor("workflow-autocreate-save", window: winC, enabled: true)
+            #expect(action("accessibilityPerformPress", on: saveBtnC))
+            for _ in 0..<100 where savedC == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(savedC?.modelSelection == .init(model: "M", effort: "high"))
+        }
+
+        @MainActor
+        private final class EffortMenuSelector: NSObject {
+            let targetTitle: String
+            var selected = false
+            init(_ targetTitle: String) { self.targetTitle = targetTitle }
+
+            @objc
+            func opened(_ notification: Notification) {
+                guard let menu = notification.object as? NSMenu else { return }
+                if let index = menu.items.firstIndex(where: { $0.title == targetTitle }) {
+                    selected = true
+                    menu.performActionForItem(at: index)
+                }
+                menu.cancelTrackingWithoutAnimation()
+            }
+        }
+
+        private func selectMenuOption(_ title: String, on control: NSObject) async throws {
+            let selector = EffortMenuSelector(title)
+            NotificationCenter.default.addObserver(
+                selector,
+                selector: #selector(EffortMenuSelector.opened(_:)),
+                name: NSMenu.didBeginTrackingNotification,
+                object: nil
+            )
+            defer { NotificationCenter.default.removeObserver(selector) }
+            _ = action("accessibilityPerformPress", on: control)
+            if !selector.selected {
+                _ = action("accessibilityPerformShowMenu", on: control)
+            }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(selector.selected)
+        }
+
+        @Test("R03 (Round 4): Model with empty efforts exposes saved effort for clearing to nil in both Auto-create and Step model sheets while hiding Picker when effort is already nil")
+        func r03Round4EmptyEffortsModelExposesSavedEffortAndAllowsClearingToDefault() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let roomPane = WorkspacePaneIdentity(serverID: "srv-1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let roomRef = AgentWorkflowSessionReference(roomPane)
+            let roomSessions: [AgentWorkflowLaunchCatalog.Session] = [
+                .init(name: "Bound Room", identity: roomPane, directory: "/work/bound"),
+            ]
+            let engines: [AgentWorkflowLaunchCatalog.Engine] = [
+                .init(id: "claude-code", name: "Claude Code", providers: [.init(id: "anthropic", name: "Anthropic")], defaultProviderID: nil, supportsLaunchModelSelection: true),
+            ]
+            let provisionalLowOnly = [AgentModelOption(id: "M", name: "Model M", efforts: ["low"], defaultEffort: "low")]
+            let boundNoEfforts = [AgentModelOption(id: "M", name: "Model M", efforts: [], defaultEffort: nil)]
+
+            // --- Part 1: Auto-create role transitions from provisional M(low) to bound M(efforts: []) with saved M/high ---
+            var requestedDirs: [String?] = []
+            var savedAuto: AgentWorkflowAgentLaunchSpec?
+            let autoEndpoint = AgentWorkflowEndpoint(id: "r03-r4-auto-empty-efforts", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                if case let .launchCatalog(pluginID, _, _, dir) = request.operation {
+                    if pluginID == nil {
+                        try await Task.sleep(for: .milliseconds(60))
+                        response.launchCatalog = .init(engines: engines, sessions: roomSessions)
+                    } else {
+                        requestedDirs.append(dir)
+                        response.launchCatalog = .init(
+                            engines: engines,
+                            sessions: roomSessions,
+                            models: dir == "/work/bound" ? boundNoEfforts : provisionalLowOnly
+                        )
+                    }
+                }
+                return response
+            }
+            let autoHost = NSHostingView(rootView: Color.clear.frame(width: 520, height: 560).sheet(isPresented: .constant(true)) {
+                AgentWorkflowAutoCreateRoleView(
+                    endpoint: autoEndpoint,
+                    hostID: hostID,
+                    role: .init(agentInstanceID: UUID(), name: "Reviewer"),
+                    initial: .init(
+                        pluginID: "claude-code",
+                        modelSelection: .init(model: "M", effort: "high"),
+                        destination: .existingRoom,
+                        session: roomRef
+                    )
+                ) { savedAuto = $0 }
+            })
+            let autoWin = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            autoWin.isReleasedWhenClosed = false
+            autoWin.contentView = autoHost
+            autoWin.orderBack(nil)
+            defer { autoWin.close() }
+
+            for _ in 0..<100 where !requestedDirs.contains("/work/bound") {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try await Task.sleep(for: .milliseconds(60))
+            let autoEffortPicker = try await waitFor("workflow-autocreate-effort", window: autoWin, enabled: true)
+            #expect(allTexts(in: autoWin).contains("Configured · high"))
+
+            // User clears saved effort back to "Use engine default" (`nil`), then saves.
+            try await selectMenuOption("Use engine default", on: autoEffortPicker)
+            for _ in 0..<50 where element("workflow-autocreate-effort", in: autoWin) != nil || autoWin.sheets.contains(where: { element("workflow-autocreate-effort", in: $0) != nil }) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let autoSaveBtn = try await waitFor("workflow-autocreate-save", window: autoWin, enabled: true)
+            #expect(action("accessibilityPerformPress", on: autoSaveBtn))
+            for _ in 0..<100 where savedAuto == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(savedAuto?.modelSelection == .init(model: "M", effort: nil))
+
+            // --- Part 2 (Sibling): Step model sheet with M(efforts: []) and saved M/high exposes Effort Picker so user can clear to nil ---
+            var stepSelection: AgentModelSelection? = .init(model: "M", effort: "high")
+            let stepEndpoint = AgentWorkflowEndpoint(id: "r03-r4-step-empty-efforts", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                if case .launchCatalog = request.operation {
+                    response.launchCatalog = .init(
+                        engines: engines,
+                        sessions: roomSessions,
+                        models: boundNoEfforts
+                    )
+                }
+                return response
+            }
+            let stepHost = NSHostingView(rootView: AgentWorkflowModelSettings(
+                endpoint: stepEndpoint,
+                hostID: hostID,
+                instance: nil,
+                launchSpec: .init(pluginID: "claude-code", destination: .newRoom, workingDirectory: "/work/bound"),
+                launchWorkingDirectory: "/work/bound",
+                selection: Binding(get: { stepSelection }, set: { stepSelection = $0 })
+            ).padding())
+            let stepWin = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 420), styleMask: .titled, backing: .buffered, defer: false)
+            stepWin.isReleasedWhenClosed = false
+            stepWin.contentView = stepHost
+            stepWin.orderBack(nil)
+            defer { stepWin.close() }
+
+            #expect(action("accessibilityPerformPress", on: try await waitFor("workflow-model-open", window: stepWin, enabled: true)))
+            // Initially invalid because `high` is unsupported when `efforts == []`.
+            _ = try await waitFor("workflow-model-apply", window: stepWin, enabled: false)
+            let stepEffortPicker = try await waitFor("workflow-step-effort", window: stepWin, enabled: true)
+            #expect(allTexts(in: stepWin).contains("Unavailable · high"))
+
+            // Clearing to "Use native setting" (`nil`) re-enables Apply and submits `effort == nil`.
+            try await selectMenuOption("Use native setting", on: stepEffortPicker)
+            let stepApplyBtn = try await waitFor("workflow-model-apply", window: stepWin, enabled: true)
+            #expect(action("accessibilityPerformPress", on: stepApplyBtn))
+            for _ in 0..<100 where stepSelection?.effort != nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(stepSelection == .init(model: "M", effort: nil))
+
+            // --- Part 3 (Preserved): When model has empty efforts AND effort is nil, Effort Picker stays hidden ---
+            var cleanLoaded = false
+            let cleanEndpoint = AgentWorkflowEndpoint(id: "r03-r4-clean-empty-efforts", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                if case let .launchCatalog(pluginID, _, _, _) = request.operation {
+                    if pluginID != nil { cleanLoaded = true }
+                    response.launchCatalog = .init(engines: engines, sessions: [], models: pluginID == nil ? nil : boundNoEfforts)
+                }
+                return response
+            }
+            let cleanHost = NSHostingView(rootView: Color.clear.frame(width: 520, height: 560).sheet(isPresented: .constant(true)) {
+                AgentWorkflowAutoCreateRoleView(
+                    endpoint: cleanEndpoint,
+                    hostID: hostID,
+                    role: .init(agentInstanceID: UUID(), name: "Reviewer"),
+                    initial: .init(
+                        pluginID: "claude-code",
+                        modelSelection: .init(model: "M", effort: nil),
+                        destination: .newRoom,
+                        workingDirectory: "/work/bound"
+                    )
+                ) { _ in }
+            })
+            let cleanWin = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            cleanWin.isReleasedWhenClosed = false
+            cleanWin.contentView = cleanHost
+            cleanWin.orderBack(nil)
+            defer { cleanWin.close() }
+
+            for _ in 0..<100 where !cleanLoaded {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try await Task.sleep(for: .milliseconds(80))
+            let hasEffortPicker = element("workflow-autocreate-effort", in: cleanWin) != nil
+                || cleanWin.sheets.contains(where: { element("workflow-autocreate-effort", in: $0) != nil })
+            #expect(!hasEffortPicker)
         }
     }
 #endif

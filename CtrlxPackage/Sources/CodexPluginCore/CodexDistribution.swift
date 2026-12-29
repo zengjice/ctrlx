@@ -83,4 +83,17 @@ public enum CodexDistribution: Sendable, Equatable {
         }
         return settings
     }
+
+    public func settingsStrict(from data: Data) throws -> CodexSettings {
+        var settings = try CodexSettings.decodeStrict(from: data)
+        if data.isEmpty {
+            settings.commandPath = command
+            return settings
+        }
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        if object?["command_path"] == nil {
+            settings.commandPath = command
+        }
+        return settings
+    }
 }

@@ -12,7 +12,7 @@ final class OrbieManagementService {
     private let workflows: () -> AgentWorkflowService?
     private let homeDirectory: () -> String
     private let engines: (OrbieEnginesQuery) async throws -> JSONValue
-    let validateLaunchModel: (String, String?, AgentModelSelection) async throws -> AgentModelSelection
+    let validateLaunchModel: (String, String?, String?, AgentModelSelection) async throws -> AgentModelSelection
     private let open: (String) async throws -> Void
     private let vocabulary: PersonalVocabularyClient
 
@@ -23,7 +23,7 @@ final class OrbieManagementService {
         vocabulary: PersonalVocabularyClient = .liveValue,
         homeDirectory: @escaping () -> String = { FileManager.default.homeDirectoryForCurrentUser.path },
         engines: @escaping (OrbieEnginesQuery) async throws -> JSONValue = { _ in .array([]) },
-        validateLaunchModel: @escaping (String, String?, AgentModelSelection) async throws -> AgentModelSelection = { _, _, selection in selection },
+        validateLaunchModel: @escaping (String, String?, String?, AgentModelSelection) async throws -> AgentModelSelection = { _, _, _, selection in selection },
         open: @escaping (String) async throws -> Void = { _ in throw AgentWorkflowError("Open is unavailable.") }
     ) {
         self.orbiters = orbiters
@@ -126,13 +126,14 @@ final class OrbieManagementService {
             let providerID = p["providerID"]?.stringValue
             let rawModelSelection = try parseRawLaunchModelSelection(p)
             let draft = try OrbiterDraft(id: OrbieAPIParameters.uuid(p, "requestID"), title: OrbieAPIParameters.string(p, "title"), goal: OrbieAPIParameters.string(p, "goal"), directory: OrbieAPIParameters.string(p, "directory"))
+            let resolvedDirectory = resolvedLaunchDirectory(draft.directory)
             let id = try await orbiters.create(
                 pluginID: pluginID,
                 providerID: providerID,
                 requestedModelSelection: rawModelSelection,
                 resolveModelSelection: {
                     guard let rawModelSelection else { return nil }
-                    return try await self.validateLaunchModel(pluginID, providerID, rawModelSelection)
+                    return try await self.validateLaunchModel(pluginID, providerID, resolvedDirectory, rawModelSelection)
                 },
                 configuration: draft,
                 reuseCreation: true,
@@ -208,9 +209,21 @@ final class OrbieManagementService {
         }
     }
 
-    func resolvedLaunchModelSelection(_ p: [String: JSONValue], pluginID: String, providerID: String?) async throws -> AgentModelSelection? {
+    func resolvedLaunchDirectory(_ directory: String?) -> String? {
+        guard let trimmed = directory?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return RoomDirectoryPath.expanded(trimmed, hostHome: homeDirectory()) ?? trimmed
+    }
+
+    func resolvedLaunchModelSelection(
+        _ p: [String: JSONValue],
+        pluginID: String,
+        providerID: String?,
+        workingDirectory: String? = nil
+    ) async throws -> AgentModelSelection? {
         guard let raw = try parseRawLaunchModelSelection(p) else { return nil }
-        return try await validateLaunchModel(pluginID, providerID, raw)
+        return try await validateLaunchModel(pluginID, providerID, resolvedLaunchDirectory(workingDirectory), raw)
     }
 
     func parseRawLaunchModelSelection(_ p: [String: JSONValue]) throws -> AgentModelSelection? {

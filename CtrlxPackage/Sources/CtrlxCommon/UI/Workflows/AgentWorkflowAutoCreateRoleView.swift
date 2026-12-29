@@ -8,6 +8,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
     let role: AgentWorkflowParticipant
     let initial: AgentWorkflowAgentLaunchSpec?
     var workflowWorkingDirectory: String?
+    var followedWorkingDirectory: String?
     var allowsRemoval = true
     let onSave: (AgentWorkflowAgentLaunchSpec?) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -26,6 +27,8 @@ struct AgentWorkflowAutoCreateRoleView: View {
     @State private var loadingCatalog = false
     @State private var loadingModels = false
     @State private var modelReloadToken = 0
+    @State private var loadedModelScopeKey: String?
+    @State private var modelRequestGeneration = 0
     @State private var error: String?
 
     static func showsProviderPicker(
@@ -41,12 +44,69 @@ struct AgentWorkflowAutoCreateRoleView: View {
         return true
     }
 
+    static func effectiveModelWorkingDirectory(
+        roleWorkingDirectory: String,
+        workflowWorkingDirectory: String?,
+        destination: AgentWorkflowAgentLaunchSpec.Destination,
+        selectedSession: AgentWorkflowSessionReference?,
+        sessions: [AgentWorkflowLaunchCatalog.Session],
+        followedWorkingDirectory: String? = nil
+    ) -> String? {
+        let trimmedRole = roleWorkingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedRole.isEmpty {
+            return trimmedRole
+        }
+        if let trimmedWorkflow = workflowWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedWorkflow.isEmpty {
+            return trimmedWorkflow
+        }
+        switch destination {
+        case .existingRoom:
+            if let selectedSession,
+               let matched = sessions.first(where: { AgentWorkflowSessionReference($0.identity) == selectedSession }) {
+                let trimmedSessionDir = matched.directory.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedSessionDir.isEmpty {
+                    return trimmedSessionDir
+                }
+            }
+        case .followBoundRole:
+            if let trimmedFollowed = followedWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmedFollowed.isEmpty {
+                return trimmedFollowed
+            }
+        case .newRoom:
+            break
+        }
+        return nil
+    }
+
+    static func modelLoadScopeKey(
+        pluginID: String,
+        providerID: String?,
+        effectiveDirectory: String?
+    ) -> String {
+        let directoryKey = (providerID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? ""
+            : (effectiveDirectory ?? "")
+        return "\(pluginID)|\(providerID ?? "")|\(directoryKey)"
+    }
+
+    static func modelLoadTaskID(
+        pluginID: String,
+        providerID: String?,
+        effectiveDirectory: String?,
+        reloadToken: Int
+    ) -> String {
+        "\(modelLoadScopeKey(pluginID: pluginID, providerID: providerID, effectiveDirectory: effectiveDirectory))|\(reloadToken)"
+    }
+
     init(
         endpoint: AgentWorkflowEndpoint,
         hostID: UUID,
         role: AgentWorkflowParticipant,
         initial: AgentWorkflowAgentLaunchSpec?,
         workflowWorkingDirectory: String? = nil,
+        followedWorkingDirectory: String? = nil,
         allowsRemoval: Bool = true,
         onSave: @escaping (AgentWorkflowAgentLaunchSpec?) -> Void
     ) {
@@ -55,6 +115,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
         self.role = role
         self.initial = initial
         self.workflowWorkingDirectory = workflowWorkingDirectory
+        self.followedWorkingDirectory = followedWorkingDirectory
         self.allowsRemoval = allowsRemoval
         self.onSave = onSave
         self._pluginID = State(initialValue: initial?.pluginID ?? "")
@@ -111,6 +172,17 @@ struct AgentWorkflowAutoCreateRoleView: View {
             return nil
         }
         return trimmed
+    }
+
+    private var effectiveModelWorkingDirectory: String? {
+        Self.effectiveModelWorkingDirectory(
+            roleWorkingDirectory: workingDirectory,
+            workflowWorkingDirectory: workflowWorkingDirectory,
+            destination: destination,
+            selectedSession: session,
+            sessions: sessions,
+            followedWorkingDirectory: followedWorkingDirectory
+        )
     }
 
     private var validationError: String? {
@@ -180,11 +252,14 @@ struct AgentWorkflowAutoCreateRoleView: View {
                                 }
                             }
                             .accessibilityIdentifier("workflow-autocreate-model")
-                            if let selectedModel, !selectedModel.efforts.isEmpty {
+                            if let selectedModel, !selectedModel.efforts.isEmpty || (effort?.isEmpty == false) {
                                 Picker("Effort", selection: $effort) {
                                     Text("Use engine default").tag(String?.none)
                                     ForEach(selectedModel.efforts, id: \.self) { level in
                                         Text(level).tag(Optional(level))
+                                    }
+                                    if let effort, !effort.isEmpty, !selectedModel.efforts.contains(effort) {
+                                        Text("Configured · \(effort)").tag(Optional(effort))
                                     }
                                 }
                                 .accessibilityIdentifier("workflow-autocreate-effort")
@@ -312,9 +387,15 @@ struct AgentWorkflowAutoCreateRoleView: View {
         .frame(minWidth: 460, idealWidth: 520, minHeight: 460, idealHeight: 560)
         #endif
         .task { await loadInitialCatalog() }
-        .task(id: "\(pluginID)|\(providerID ?? "")|\(modelReloadToken)") {
+        .task(id: Self.modelLoadTaskID(
+            pluginID: pluginID,
+            providerID: providerID,
+            effectiveDirectory: effectiveModelWorkingDirectory,
+            reloadToken: modelReloadToken
+        )) {
             guard !pluginID.isEmpty else {
                 models = []
+                loadedModelScopeKey = nil
                 modelsUnavailableReason = nil
                 return
             }
@@ -371,26 +452,60 @@ struct AgentWorkflowAutoCreateRoleView: View {
     }
 
     private func loadModels(refresh: Bool) async {
+        let scopeKey = Self.modelLoadScopeKey(
+            pluginID: pluginID,
+            providerID: providerID,
+            effectiveDirectory: effectiveModelWorkingDirectory
+        )
+        modelRequestGeneration += 1
+        let generation = modelRequestGeneration
+        if loadedModelScopeKey != scopeKey {
+            loadedModelScopeKey = scopeKey
+            // Invalidate stale candidates from the previous directory/provider
+            // while preserving any saved `modelID` / `effort` draft.
+            models = []
+        }
         loadingModels = true
         modelsUnavailableReason = nil
-        defer { loadingModels = false }
+        defer {
+            if generation == modelRequestGeneration {
+                loadingModels = false
+            }
+        }
         do {
             let response = try await endpoint.request(
-                .launchCatalog(pluginID: pluginID, providerID: providerID, refresh: refresh),
+                .launchCatalog(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    refresh: refresh,
+                    workingDirectory: effectiveModelWorkingDirectory
+                ),
                 hostID: hostID
             )
             try Task.checkCancellation()
+            guard generation == modelRequestGeneration else { return }
             if let loaded = response.launchCatalog {
                 catalog = loaded
+                let postCatalogScopeKey = Self.modelLoadScopeKey(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    effectiveDirectory: effectiveModelWorkingDirectory
+                )
+                guard postCatalogScopeKey == scopeKey else {
+                    // Merging `sessions` changed the effective directory (e.g.
+                    // an existing Room's path just arrived); discard this
+                    // provisional model list so `.task(id:)` loads the bound one.
+                    models = []
+                    modelsUnavailableReason = nil
+                    return
+                }
                 models = loaded.models ?? []
                 modelsUnavailableReason = loaded.modelsUnavailableReason
-                if !modelID.isEmpty, let resolved = selectedModel, let current = effort, !resolved.efforts.contains(current) {
-                    effort = resolved.defaultEffort
-                }
             }
         } catch is CancellationError {
             return
         } catch {
+            guard generation == modelRequestGeneration else { return }
             modelsUnavailableReason = error.localizedDescription
         }
     }

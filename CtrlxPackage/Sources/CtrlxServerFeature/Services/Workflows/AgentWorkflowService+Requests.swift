@@ -25,8 +25,8 @@ extension AgentWorkflowService {
                 throw AgentWorkflowError("This Agent is no longer available. Refresh the Agent list.")
             }
             response.modelSnapshot = try await models(instance, refresh)
-        case let .launchCatalog(pluginID, providerID, refresh):
-            response.launchCatalog = try await launchCatalog(pluginID, providerID, refresh)
+        case let .launchCatalog(pluginID, providerID, refresh, workingDirectory):
+            response.launchCatalog = try await launchCatalog(pluginID, providerID, refresh, workingDirectory)
         case let .terminal(pane):
             let matches = archive.runs.reversed().filter { run in
                 run.instances.contains { $0.workspacePane.isSamePane(as: pane) }

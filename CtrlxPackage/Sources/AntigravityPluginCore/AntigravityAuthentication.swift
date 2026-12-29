@@ -120,6 +120,9 @@ extension AntigravityPluginCore: AgentProviderSelecting {
         providerID: String?,
         overridingArguments: [String]?
     ) async throws -> LaunchCommand? {
+        if let settingsLoadError {
+            throw AgentProviderError(settingsLoadError)
+        }
         guard let baseLaunch = await sidecar.commandForLaunch(projectPath: projectPath) else { return nil }
         let target = try resolveLaunchTarget(explicitProviderID: providerID, projectPath: projectPath)
 
@@ -159,13 +162,12 @@ extension AntigravityPluginCore: AgentProviderSelecting {
         )
     }
 
-    /// Resolves launch provider in unified Host/CLI precedence order (D02):
+    /// Resolves launch provider in unified Host/CLI precedence order:
     /// 1. Explicit `providerID` (`cli` mapped to default Google, `google:gN`, `adc`, custom profile, `gemini`)
     /// 2. Longest-prefix `--here` project binding in `AccountRegistry`
     /// 3. Global custom API / ADC default in `AntigravitySettings` (including legacy `native_authentication`)
     /// 4. Global subscription default in `AccountRegistry` (`default_account_id`)
-    /// 5. Legacy `native_authentication == "cli"`
-    /// 6. Untouched native CLI fallback
+    /// 5. Built-in official Google default (`google`, scrubbing conflicting API/ADC env and pinning `modelProvider: ""`)
     func resolveLaunchTarget(
         explicitProviderID: String?,
         projectPath: String?
@@ -197,10 +199,7 @@ extension AntigravityPluginCore: AgentProviderSelecting {
             }
         #endif
 
-        if settings.nativeAuthentication == AntigravitySettings.legacyCLIProviderID {
-            return .defaultGoogle(explicitMarker: AntigravitySettings.builtInProviderID, scrubAPIEnv: true)
-        }
-        return .defaultGoogle(explicitMarker: nil, scrubAPIEnv: false)
+        return .defaultGoogle(explicitMarker: AntigravitySettings.builtInProviderID, scrubAPIEnv: true)
     }
 
     func resolveExplicitProviderTarget(_ rawID: String) throws -> ResolvedAuthTarget {
@@ -260,8 +259,8 @@ extension AntigravityPluginCore: AgentProviderSelecting {
         private func resolvedTarget(from resolved: ResolvedSubscriptionLaunch) -> ResolvedAuthTarget {
             if resolved.usesDefaultDirectory {
                 return .defaultGoogle(
-                    explicitMarker: resolved.isExplicitOrConfigured ? AntigravitySettings.builtInProviderID : nil,
-                    scrubAPIEnv: resolved.isExplicitOrConfigured
+                    explicitMarker: AntigravitySettings.builtInProviderID,
+                    scrubAPIEnv: true
                 )
             }
             return .managedGoogle(

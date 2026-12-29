@@ -60,17 +60,20 @@ public struct RoomLaunchAgent: Identifiable, Sendable, Equatable {
     public let name: String
     public let providers: [AgentProviderOption]
     public let defaultProviderID: String?
+    public let defaultsToOfficialProvider: Bool
 
     public init(
         id: String,
         name: String,
         providers: [AgentProviderOption] = [],
-        defaultProviderID: String? = nil
+        defaultProviderID: String? = nil,
+        defaultsToOfficialProvider: Bool = false
     ) {
         self.id = id
         self.name = name
         self.providers = providers
         self.defaultProviderID = defaultProviderID
+        self.defaultsToOfficialProvider = defaultsToOfficialProvider
     }
 
     public var defaultProvider: AgentProviderOption? {

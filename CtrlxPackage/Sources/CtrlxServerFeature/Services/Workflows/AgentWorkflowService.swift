@@ -24,7 +24,7 @@ actor AgentWorkflowService {
     private let onFailure: @Sendable (String) -> Void
     private let automaticResume: AgentWorkflowAutoResume?
     let models: @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot
-    let launchCatalog: @Sendable (String?, String?, Bool) async throws -> AgentWorkflowLaunchCatalog
+    let launchCatalog: @Sendable (String?, String?, Bool, String?) async throws -> AgentWorkflowLaunchCatalog
     private let validateAutoCreateRoles: @Sendable (AgentWorkflowDefinition, [AgentWorkflowInstance]) async throws -> [UUID: AgentWorkflowCapabilities]
     private let livePaneSnapshot: @Sendable () async throws -> AgentWorkflowLivePaneSnapshot
     private let hostHomeDirectory: @Sendable () -> String?
@@ -62,7 +62,7 @@ actor AgentWorkflowService {
         recoverResults: @escaping @Sendable (AgentWorkflowRun) async throws -> AgentWorkflowRun = { $0 },
         backgroundRecovery: AgentWorkflowResultRecovery? = nil,
         models: @escaping @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot = { _, _ in throw AgentWorkflowError("This Agent does not support model selection.") },
-        launchCatalog: @escaping @Sendable (String?, String?, Bool) async throws -> AgentWorkflowLaunchCatalog = { _, _, _ in
+        launchCatalog: @escaping @Sendable (String?, String?, Bool, String?) async throws -> AgentWorkflowLaunchCatalog = { _, _, _, _ in
             AgentWorkflowLaunchCatalog(engines: [], sessions: [])
         },
         validateAutoCreateRoles: @escaping @Sendable (AgentWorkflowDefinition, [AgentWorkflowInstance]) async throws -> [UUID: AgentWorkflowCapabilities] = { _, _ in [:] },

@@ -52,7 +52,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
     public enum Operation: Codable, Equatable, Sendable {
         case catalog(offset: Int)
         case models(instanceID: UUID, refresh: Bool)
-        case launchCatalog(pluginID: String?, providerID: String?, refresh: Bool)
+        case launchCatalog(pluginID: String?, providerID: String?, refresh: Bool, workingDirectory: String? = nil)
         case terminal(WorkspacePaneIdentity)
         case definitions(offset: Int)
         case definition(UUID)

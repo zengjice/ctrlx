@@ -357,9 +357,14 @@ extension AppCoordinator {
                 let snapshot = try await handleAgentModels(.init(workspacePane: instance.workspacePane, refresh: refresh), paneID: instance.paneID)
                 guard snapshot.runtimeID == instance.processRuntimeID else { throw AgentWorkflowError("The Agent restarted. Refresh the Agent list.") }
                 return snapshot
-            }, launchCatalog: { [weak self] pluginID, providerID, refresh in
+            }, launchCatalog: { [weak self] pluginID, providerID, refresh, workingDirectory in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-                return try await workflowLaunchCatalog(pluginID: pluginID, providerID: providerID, refresh: refresh)
+                return try await workflowLaunchCatalog(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    workingDirectory: workingDirectory,
+                    refresh: refresh
+                )
             }, validateAutoCreateRoles: { [weak self] definition, instances in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 return try await validateWorkflowAutoCreateRoles(definition, instances: instances)

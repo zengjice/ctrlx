@@ -82,12 +82,7 @@
             pluginID: String,
             builtInProvider: AgentProviderOption?
         ) -> String {
-            let fallbackDestination: String = switch pluginID {
-            case CodexPluginCore.pluginID: "your native codex CLI environment"
-            case ClaudeCodePluginCore.pluginID: "your native claude CLI environment"
-            case AntigravityPluginCore.pluginID: "your native agy CLI environment"
-            default: builtInProvider?.name ?? "the current CLI configuration"
-            }
+            let fallbackDestination = builtInProvider?.name ?? "the current CLI configuration"
             return "This removes \(providerName), its stored API key and its model shortcuts. If it is the launch default, launches using the default will return to \(fallbackDestination)."
         }
 
@@ -1022,21 +1017,6 @@
                 }
                 .accessibilityIdentifier("agentDefaultProvider-\(pluginID)")
 
-                if let builtInProvider, defaultProviderID == nil, let cliName = nativeCLICommandName {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text("Not explicitly configured — new sessions follow your native \(cliName) CLI environment.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 8)
-                        Button("Use \(builtInProvider.name)") {
-                            applyDefaultProviderSelection(builtInProvider.id)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .accessibilityIdentifier("agentUseOfficialDefault-\(pluginID)")
-                    }
-                }
-
                 if builtInProvider == nil {
                     LabeledContent("Current CLI configuration") {
                         modelShortcutsButton(providerID: nil, name: "Current CLI configuration")
@@ -1364,15 +1344,6 @@
                 } catch {
                     writeError = error.localizedDescription
                 }
-            }
-        }
-
-        private var nativeCLICommandName: String? {
-            switch pluginID {
-            case CodexPluginCore.pluginID: "codex"
-            case ClaudeCodePluginCore.pluginID: "claude"
-            case AntigravityPluginCore.pluginID: "agy"
-            default: nil
             }
         }
 

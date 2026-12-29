@@ -25,7 +25,7 @@ struct OrbieManagementTests {
             tabPanes: @escaping @Sendable () async -> [String: PaneState] = { [:] },
             livePaneSnapshot: @escaping @Sendable () async throws -> AgentWorkflowLivePaneSnapshot = { .init() },
             engines: @escaping (OrbieEnginesQuery) async throws -> JSONValue = { _ in .array([]) },
-            validateLaunchModel: @escaping (String, String?, AgentModelSelection) async throws -> AgentModelSelection = { _, _, selection in selection }
+            validateLaunchModel: @escaping (String, String?, String?, AgentModelSelection) async throws -> AgentModelSelection = { _, _, _, selection in selection }
         ) async throws {
             let f = try await AgentInteractionTestSupport(nativeChat: nativeChat)
             self.f = f
@@ -1165,7 +1165,7 @@ struct OrbieManagementTests {
     func agentsCreateRetryWithModelIsIdempotentEvenWhenCatalogBecomesUnavailable() async throws {
         var catalogAvailable = true
         var validationCalls = 0
-        let x = try await Fixture(validateLaunchModel: { pluginID, _, selection in
+        let x = try await Fixture(validateLaunchModel: { pluginID, _, _, selection in
             validationCalls += 1
             guard catalogAvailable else {
                 throw AgentModelError("Model catalog unavailable")
@@ -1341,7 +1341,7 @@ struct OrbieManagementTests {
         var validatedModels = 0
         let x = try await Fixture(
             homeDirectory: { fakeHome.path },
-            validateLaunchModel: { _, _, selection in
+            validateLaunchModel: { _, _, _, selection in
                 validatedModels += 1
                 return selection
             }
@@ -1631,6 +1631,71 @@ struct OrbieManagementTests {
         #expect(!newStartOfLegacy.ok)
         #expect(try await x.workflowStore.snapshot().runs.count == 2)
         _ = legacyRunRoleID
+
+        try await x.f.cleanup()
+    }
+
+    @Test("R02: orbie.agents.create passes tilde-expanded workingDirectory into validateLaunchModel")
+    func r02AgentsCreatePassesExpandedWorkingDirectoryToValidateLaunchModel() async throws {
+        let fakeHome = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r02-home-\(UUID().uuidString.prefix(6))")
+        let boundDir = fakeHome.appendingPathComponent("bound-proj", isDirectory: true)
+        try FileManager.default.createDirectory(at: boundDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fakeHome) }
+
+        var observed: [(pluginID: String, providerID: String?, workingDirectory: String?, model: String)] = []
+        let x = try await Fixture(
+            homeDirectory: { fakeHome.path },
+            validateLaunchModel: { pluginID, providerID, workingDirectory, selection in
+                observed.append((pluginID, providerID, workingDirectory, selection.model))
+                let isBoundAccount = providerID == nil && workingDirectory == boundDir.path
+                let allowedModel = isBoundAccount ? "bound-only" : "global-only"
+                guard selection.model == allowedModel else {
+                    throw AgentModelError("Model '\(selection.model)' is unavailable for \(isBoundAccount ? "bound" : "global") account.")
+                }
+                return selection
+            }
+        )
+
+        // 1. Omitting providerID in `~/bound-proj`: rejects global-only model with zero launches.
+        let rejected = await x.call("agents.create", [
+            "requestID": .string(UUID().uuidString),
+            "title": .string("Bound Reject"),
+            "goal": .string("Check bound model"),
+            "directory": .string("~/bound-proj"),
+            "pluginID": .string("codex"),
+            "model": .string("global-only"),
+        ])
+        #expect(!rejected.ok)
+        #expect(x.f.launches.count == 1)
+        #expect(observed.last?.workingDirectory == boundDir.path)
+        #expect(observed.last?.providerID == nil)
+
+        // 2. Omitting providerID in `~/bound-proj`: accepts bound-only model with expanded directory.
+        let accepted = await x.call("agents.create", [
+            "requestID": .string(UUID().uuidString),
+            "title": .string("Bound Accept"),
+            "goal": .string("Run with bound model"),
+            "directory": .string("~/bound-proj"),
+            "pluginID": .string("codex"),
+            "model": .string("bound-only"),
+        ])
+        #expect(accepted.ok, "\(accepted.error?.message ?? "")")
+        #expect(x.f.launches.count == 2)
+        #expect(observed.last?.workingDirectory == boundDir.path)
+
+        // 3. Preserved path: explicit providerID still overrides project binding.
+        let explicit = await x.call("agents.create", [
+            "requestID": .string(UUID().uuidString),
+            "title": .string("Explicit Provider"),
+            "goal": .string("Run with explicit provider"),
+            "directory": .string("~/bound-proj"),
+            "pluginID": .string("codex"),
+            "providerID": .string("openai"),
+            "model": .string("global-only"),
+        ])
+        #expect(explicit.ok, "\(explicit.error?.message ?? "")")
+        #expect(observed.last?.providerID == "openai")
+        #expect(observed.last?.workingDirectory == boundDir.path)
 
         try await x.f.cleanup()
     }

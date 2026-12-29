@@ -113,7 +113,12 @@ extension AppCoordinator {
         }
     }
 
-    func workflowLaunchCatalog(pluginID: String?, providerID: String?, refresh: Bool) async throws -> AgentWorkflowLaunchCatalog {
+    func workflowLaunchCatalog(
+        pluginID: String?,
+        providerID: String?,
+        workingDirectory: String? = nil,
+        refresh: Bool
+    ) async throws -> AgentWorkflowLaunchCatalog {
         let launchOptions = workflowAgentLaunchOptions()
         let supportsModelsByID: [String: Bool] = Dictionary(uniqueKeysWithValues: launchOptions.map { option in
             let core = pluginRegistry?.core(option.id)
@@ -158,11 +163,14 @@ extension AppCoordinator {
         var models: [AgentModelOption]?
         var modelsUnavailableReason: String?
         if let pluginID, !pluginID.isEmpty {
-            let option = launchOptions.first { $0.id == pluginID }
-            let resolvedProvider = providerID ?? option?.defaultProviderID
             let core = pluginRegistry?.core(pluginID)
             if (core as? any AgentModelProviding)?.supportsLaunchModelSelection == true {
                 do {
+                    let resolvedProvider = try resolvedPrelaunchModelProviderID(
+                        pluginID: pluginID,
+                        requestedProviderID: providerID,
+                        workingDirectory: workingDirectory
+                    )
                     models = try await cachedOrbieProviderModels(pluginID: pluginID, providerID: resolvedProvider, refresh: refresh)
                 } catch {
                     modelsUnavailableReason = error.localizedDescription
@@ -283,28 +291,13 @@ extension AppCoordinator {
                     throw AgentWorkflowStartRejection("\(role.name) (\(spec.pluginID)): Selected Provider '\(providerID)' is no longer available.")
                 }
             }
-            var selectionsToValidate: [AgentModelSelection] = []
-            if let selection = spec.modelSelection {
-                selectionsToValidate.append(selection)
-            }
-            for node in definition.nodes where node.kind == .agent && node.agentInstanceID == role.id {
-                if let selection = node.modelSelection, !selectionsToValidate.contains(selection) {
-                    selectionsToValidate.append(selection)
-                }
-            }
-            for selection in selectionsToValidate {
-                do {
-                    _ = try await validateOrbieLaunchModel(pluginID: spec.pluginID, providerID: spec.providerID, selection: selection)
-                } catch {
-                    throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
-                }
-            }
             let explicitOrTargetDir = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? workflowTargetDir
+            let resolvedTargetDir: String?
             switch spec.destination {
             case .followBoundRole:
                 if let explicit = explicitOrTargetDir {
                     do {
-                        _ = try await directories.resolve(explicit)
+                        resolvedTargetDir = try await directories.resolve(explicit)
                     } catch {
                         throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
                     }
@@ -313,8 +306,8 @@ extension AppCoordinator {
                         throw AgentWorkflowStartRejection("\(role.name): Follow-bound-role destination requires another active role with a bound Agent or an explicit room/directory.")
                     }
                     switch source {
-                    case .boundInstance:
-                        break
+                    case let .boundInstance(bound):
+                        resolvedTargetDir = bound.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
                     case let .existingRoom(sessionRef, otherDir):
                         guard
                             let pane = livePanes.first(where: {
@@ -323,13 +316,13 @@ extension AppCoordinator {
                             throw AgentWorkflowStartRejection("\(role.name): The room referenced by the followed role is no longer available.")
                         }
                         do {
-                            _ = try await directories.resolve(otherDir ?? pane.currentPath)
+                            resolvedTargetDir = try await directories.resolve(otherDir ?? pane.currentPath)
                         } catch {
                             throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
                         }
                     case let .explicitDirectory(otherDir):
                         do {
-                            _ = try await directories.resolve(otherDir)
+                            resolvedTargetDir = try await directories.resolve(otherDir)
                         } catch {
                             throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
                         }
@@ -346,7 +339,7 @@ extension AppCoordinator {
                     throw AgentWorkflowStartRejection("\(role.name): The configured room is no longer available. Choose another room or switch to New room.")
                 }
                 do {
-                    _ = try await directories.resolve(explicitOrTargetDir ?? pane.currentPath)
+                    resolvedTargetDir = try await directories.resolve(explicitOrTargetDir ?? pane.currentPath)
                 } catch {
                     throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
                 }
@@ -355,7 +348,28 @@ extension AppCoordinator {
                     throw AgentWorkflowStartRejection("\(role.name): Specify a working directory for the new room.")
                 }
                 do {
-                    _ = try await directories.resolve(dir)
+                    resolvedTargetDir = try await directories.resolve(dir)
+                } catch {
+                    throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
+                }
+            }
+            var selectionsToValidate: [AgentModelSelection] = []
+            if let selection = spec.modelSelection {
+                selectionsToValidate.append(selection)
+            }
+            for node in definition.nodes where node.kind == .agent && node.agentInstanceID == role.id {
+                if let selection = node.modelSelection, !selectionsToValidate.contains(selection) {
+                    selectionsToValidate.append(selection)
+                }
+            }
+            for selection in selectionsToValidate {
+                do {
+                    _ = try await validateOrbieLaunchModel(
+                        pluginID: spec.pluginID,
+                        providerID: spec.providerID,
+                        workingDirectory: resolvedTargetDir,
+                        selection: selection
+                    )
                 } catch {
                     throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
                 }
@@ -432,20 +446,6 @@ extension AppCoordinator {
                 writeAuthorization: writeAuthorization
             )
             trustLease = launchTrustLease
-            let validatedModel: AgentModelSelection? = if let selection = spec.modelSelection {
-                try await validateOrbieLaunchModel(pluginID: spec.pluginID, providerID: spec.providerID, selection: selection)
-            } else {
-                nil
-            }
-            let launchedModel = validatedModel == nil ? nil : spec.modelSelection
-            var workflowLaunchEnv: [String: String] = [:]
-            if
-                let launchedModel,
-                RoomLaunchPreparation.supportsPayloadShell(tmuxService.loginShellPath),
-                let encoded = WorkflowProvisionedPaneLookup.encodeLaunchedModel(launchedModel) {
-                workflowLaunchEnv[WorkflowProvisionedPaneLookup.launchIDEnvKey] = record.creationID.uuidString
-                workflowLaunchEnv[WorkflowProvisionedPaneLookup.launchModelEnvKey] = encoded
-            }
             let provisioningPanes: [PaneInfo]? = switch spec.destination {
             case .existingRoom,
                  .followBoundRole:
@@ -469,6 +469,25 @@ extension AppCoordinator {
                 orbieDirectory: orbieDirectory,
                 roleName: roleName
             )
+            let validatedModel: AgentModelSelection? = if let selection = spec.modelSelection {
+                try await validateOrbieLaunchModel(
+                    pluginID: spec.pluginID,
+                    providerID: spec.providerID,
+                    workingDirectory: resolved.workingDirectory,
+                    selection: selection
+                )
+            } else {
+                nil
+            }
+            let launchedModel = validatedModel == nil ? nil : spec.modelSelection
+            var workflowLaunchEnv: [String: String] = [:]
+            if
+                let launchedModel,
+                RoomLaunchPreparation.supportsPayloadShell(tmuxService.loginShellPath),
+                let encoded = WorkflowProvisionedPaneLookup.encodeLaunchedModel(launchedModel) {
+                workflowLaunchEnv[WorkflowProvisionedPaneLookup.launchIDEnvKey] = record.creationID.uuidString
+                workflowLaunchEnv[WorkflowProvisionedPaneLookup.launchModelEnvKey] = encoded
+            }
             let shortcutDefaults: AgentModelShortcuts
             let createdPaneID: String
             let createdServerID: String

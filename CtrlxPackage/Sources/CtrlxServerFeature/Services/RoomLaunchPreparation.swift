@@ -350,7 +350,7 @@ struct RoomLaunchPreparation: Sendable {
             case let .autoRunDisabled(id):
                 "Agent '\(id)' declined the launch. Enable Auto-run in the Host's Settings → Agents and retry."
             case let .unsupportedShell(shell):
-                "Agent environment overrides cannot be applied safely in shell '\(shell)'. Use zsh, bash, sh, dash or ksh."
+                "Agent environment overrides cannot be applied safely in shell '\(shell)'. Use zsh, bash, sh, dash or ksh, or launch via offline 'ctrlx agent run'."
             }
         }
     }
