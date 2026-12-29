@@ -7,6 +7,16 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.63 — Mac network egress and faster access to everyday tools
+
+- Add opt-in network egress between paired Macs through Relay v2, with a local
+  HTTP CONNECT and SOCKS5 proxy for Surge.
+- Add a Quick Fork shortcut with split placement and a progress overlay.
+- Improve Antigravity Workflow recovery for network errors and preserve manual
+  continuation when a retry is pending.
+- Refine chat defaults, room notes, hidden-file visibility, and Quick Phrases.
+- Prevent the iOS tab bar from appearing inside Agent room workspaces.
+
 ## 3.1.62 — Browser compatibility and faster Agent Fork
 
 - Require the playback-verified H.264/AAC browser engine for Mac releases and

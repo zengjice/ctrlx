@@ -4117,7 +4117,7 @@ private func rawHTTPConnect(port: UInt16, target: String, auth: String?, queue: 
     try await EgressConnectionIO.sendAll(Data(req.utf8), on: conn)
     var buf = Data()
     let header = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn, buffer: &buf, maxBytes: 8_192)
-    let firstLine = String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+    let firstLine = String(bytes: header, encoding: .utf8)?.components(separatedBy: "\r\n").first ?? ""
     return (firstLine, buf)
 }
 
@@ -4128,7 +4128,7 @@ private func rawPlainHTTPGet(port: UInt16, queue: DispatchQueue) async throws ->
     try await EgressConnectionIO.sendAll(Data(req.utf8), on: conn)
     var buf = Data()
     let header = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn, buffer: &buf, maxBytes: 8_192)
-    return String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+    return String(bytes: header, encoding: .utf8)?.components(separatedBy: "\r\n").first ?? ""
 }
 
 private func openAuthenticatedHTTPConnectSocket(port: UInt16, target: String, auth: String, queue: DispatchQueue) async throws -> NWConnection {
@@ -4138,7 +4138,7 @@ private func openAuthenticatedHTTPConnectSocket(port: UInt16, target: String, au
     try await EgressConnectionIO.sendAll(Data(req.utf8), on: conn)
     var buf = Data()
     let header = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn, buffer: &buf, maxBytes: 8_192)
-    let firstLine = String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+    let firstLine = String(bytes: header, encoding: .utf8)?.components(separatedBy: "\r\n").first ?? ""
     guard firstLine.contains("200") else {
         conn.cancel()
         throw EgressConnectionError.failed("Unexpected CONNECT status: \(firstLine)")

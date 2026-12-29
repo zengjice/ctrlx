@@ -19,6 +19,7 @@ public enum EgressHTTPConnectParser {
         expectedUsername: String,
         expectedPassword: String
     ) -> EgressHTTPConnectParseResult {
+        // swiftlint:disable:next optional_data_string_conversion - Other headers may contain non-UTF-8 bytes.
         let text = String(decoding: headerBytes, as: UTF8.self)
         let lines = text.components(separatedBy: "\r\n")
         guard let requestLine = lines.first, !requestLine.isEmpty else {
@@ -901,6 +902,7 @@ public actor LocalEgressProxy {
         let domainData = try await EgressConnectionIO.readExact(count: domainLen, from: connection, buffer: &buffer)
         let portData = try await EgressConnectionIO.readExact(count: 2, from: connection, buffer: &buffer)
         let port = (UInt16(portData[0]) << 8) | UInt16(portData[1])
+        // swiftlint:disable:next optional_data_string_conversion - Keep domain validation in the shared Host policy.
         let host = String(decoding: domainData, as: UTF8.self)
         return (host, port)
     }

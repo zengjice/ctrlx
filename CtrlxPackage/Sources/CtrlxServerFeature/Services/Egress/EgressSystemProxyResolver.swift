@@ -154,12 +154,8 @@ public enum EgressSystemProxyResolver {
                     0,
                     NI_NUMERICHOST
                 )
-                if rc == 0 {
-                    let length = hostBuffer.firstIndex(of: 0) ?? hostBuffer.count
-                    let ip = String(decoding: hostBuffer.prefix(length).map { UInt8(bitPattern: $0) }, as: UTF8.self)
-                    if !addresses.contains(ip) {
-                        addresses.append(ip)
-                    }
+                if rc == 0, let ip = String(validatingCString: hostBuffer), !addresses.contains(ip) {
+                    addresses.append(ip)
                 }
             }
             cursor = current.pointee.ai_next

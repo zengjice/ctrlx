@@ -1205,7 +1205,6 @@ struct AgentWorkflowAutoCreateTests {
             $0[AgentCLIClient.self].inspect = { agent, _ in
                 switch agent {
                 case .antigravity:
-                    // swiftlint:disable:next custom_no_number_decimals - Keep all components of the version fixture.
                     .available(path: "/usr/local/bin/agy", version: "agy 1.6.1")
                 default:
                     // swiftlint:disable:next custom_no_number_decimals - Keep all components of the version fixture.
@@ -1213,7 +1212,6 @@ struct AgentWorkflowAutoCreateTests {
                 }
             }
             $0[AgentResumeExecutableClient.self].resolve = { _, configured in "/usr/local/bin/\(configured)" }
-            // swiftlint:disable:next custom_no_number_decimals - Keep all components of the version fixture.
             $0[WorkspaceAgentProcessClient.self].version = { _ in "agy 1.6.1" }
         } operation: {
             let coordinator = AppCoordinator()

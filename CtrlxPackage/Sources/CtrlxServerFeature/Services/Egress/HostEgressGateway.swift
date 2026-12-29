@@ -95,6 +95,7 @@ public enum EgressLiveDialer {
                     buffer: &buffer,
                     maxBytes: EgressLimits.maxControlHeaderBytes
                 )
+                // swiftlint:disable:next optional_data_string_conversion - Read the status even if unused headers contain non-UTF-8 bytes.
                 let headerText = String(decoding: headerBytes, as: UTF8.self)
                 let statusLine = headerText.split(separator: "\r\n", maxSplits: 1).first ?? ""
                 let parts = statusLine.split(separator: " ", maxSplits: 2)

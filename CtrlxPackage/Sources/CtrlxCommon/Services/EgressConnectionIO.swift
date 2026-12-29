@@ -222,7 +222,7 @@ public enum EgressSecurityHelpers {
 
         /// Sends a graceful TCP FIN (`isComplete: true`) with a bounded timeout so the peer
         /// observes clean EOF after all prior `sendAll` bytes have been delivered.
-        public static func sendEOF(on connection: NWConnection, timeoutSeconds: TimeInterval = 1.0) async {
+        public static func sendEOF(on connection: NWConnection, timeoutSeconds: TimeInterval = 1) async {
             let timeoutTask = Task {
                 try? await Task.sleep(for: .seconds(timeoutSeconds))
                 connection.cancel()

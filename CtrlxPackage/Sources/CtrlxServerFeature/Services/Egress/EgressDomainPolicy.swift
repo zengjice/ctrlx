@@ -336,7 +336,7 @@ public enum EgressIPValidator {
         } // 192.0.2.0/24 TEST-NET-1
         if a == 192, b == 88, c == 99 {
             return false
-        } // 192.88.99.0/24 deprecated 6to4
+        } // Deprecated 6to4 relay anycast
         if a == 192, b == 168 {
             return false
         } // 192.168.0.0/16 RFC1918
@@ -345,10 +345,10 @@ public enum EgressIPValidator {
         } // 198.18.0.0/15 Benchmarking / Surge Fake-IP
         if a == 198, b == 51, c == 100 {
             return false
-        } // 198.51.100.0/24 TEST-NET-2
+        } // TEST-NET-2
         if a == 203, b == 0, c == 113 {
             return false
-        } // 203.0.113.0/24 TEST-NET-3
+        } // TEST-NET-3
         if a >= 224 {
             return false
         } // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
