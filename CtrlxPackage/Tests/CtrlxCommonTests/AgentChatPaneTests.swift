@@ -273,8 +273,9 @@
                 defer { window.contentView = nil
                     window.close()
                 }
-                let expected = savedChoice ?? true
+                let expected = savedChoice ?? AgentChatPresentation.platformDefaultShowsChat
                 try await wait { fixture.mode == expected && fixture.terminalVisible != expected }
+                #expect(accessible("agent-display-mode", in: host) != nil)
                 if expected {
                     _ = try await webView(in: host)
                 } else {
@@ -1726,12 +1727,14 @@
         func supportedChatRetainsRendererAndDraftAcrossDisconnect(lateCapability: Bool) async throws {
             _ = NSApplication.shared
             let fixture = Fixture(plugin: "codex")
+            let presentation = AgentChatPresentation(preferences: fixture.preferences, defaultShowsChat: true)
             fixture.connection.supported = !lateCapability
             fixture.connection.ready = !lateCapability
             try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
                 @MainActor
                 func root() -> some View {
                     AgentChatPane(endpoint: fixture.endpoint, onModeChange: { fixture.mode = $0 }) { _ in TerminalProbe(fixture: fixture) }
+                        .environment(\.agentChatPresentation, presentation)
                         .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active)
                 }
                 let host = NSHostingView(rootView: root()), window = mount(host)

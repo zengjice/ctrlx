@@ -2993,8 +2993,9 @@ clearing drafts or mode choices. Existing open Chat readers become inactive just
 as when switching back to Terminal. Host Chat capabilities remain available to
 other devices that opt in, and Orbie is independent of this setting.
 With the experiment enabled, panes without an explicit mode choice initially
-use Chat. Saved Terminal/Chat choices still take precedence. The experiment
-switch and mode preferences remain local to each device and Host/pane.
+use Terminal on Mac (while exposing the Terminal/Chat switcher) and Chat on iOS.
+Saved Terminal/Chat choices still take precedence. The experiment switch and mode
+preferences remain local to each device and Host/pane.
 Both presentations use the same native process and conversation. The terminal
 stream remains mounted when Chat is visible. `AgentChatPane` wraps the same
 shared `ChatConversationView` kernel and `ChatSessionAdapter` used by

@@ -263,7 +263,8 @@
                 // to avoid hiding when response view's own TextField activates the keyboard
                 if
                     !isInteractive,
-                    let responseState {
+                    let responseState,
+                    AgentInputPresentation.supportsTerminalResponseForm(responseState.request) {
                     responseState.request.responseView(
                         isConnected: isConnected,
                         submit: submitResponse,

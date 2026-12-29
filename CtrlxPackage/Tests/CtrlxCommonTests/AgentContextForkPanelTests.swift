@@ -160,6 +160,7 @@
                 init(_ targetTitle: String) {
                     self.targetTitle = targetTitle
                 }
+
                 @objc
                 func opened(_ notification: Notification) {
                     guard let menu = notification.object as? NSMenu else { return }
@@ -465,7 +466,7 @@
             #expect(navElapsed < .milliseconds(500))
             try await Task.sleep(for: .milliseconds(400))
             #expect(listRequests.count == 2)
-            #expect(listRequests.last == ListRoomDirectories(path: "/repo/child-0/", includeHidden: false))
+            #expect(listRequests.last == ListRoomDirectories(path: "/repo/child-0/", includeHidden: true))
         }
 
         @Test("Deferred Handoff preview loads on demand only when switching to Context Fork")
@@ -690,10 +691,15 @@
             final class ReturnMenuSelector: NSObject {
                 let targetTitle: String
                 var selected = false
-                init(_ targetTitle: String) { self.targetTitle = targetTitle }
-                @objc func opened(_ notification: Notification) {
-                    guard let menu = notification.object as? NSMenu,
-                          let item = menu.items.first(where: { $0.title.contains(targetTitle) }) else { return }
+                init(_ targetTitle: String) {
+                    self.targetTitle = targetTitle
+                }
+
+                @objc
+                func opened(_ notification: Notification) {
+                    guard
+                        let menu = notification.object as? NSMenu,
+                        let item = menu.items.first(where: { $0.title.contains(targetTitle) }) else { return }
                     let idx = menu.index(of: item)
                     if idx >= 0 {
                         menu.performActionForItem(at: idx)
@@ -816,7 +822,9 @@
                 },
                 prepareSourceModelCatalog: { _ in
                     catalogCalls += 1
-                    for await _ in catalogRelease.stream { break }
+                    for await _ in catalogRelease.stream {
+                        break
+                    }
                     return deferredCatalogPrep
                 },
                 fork: { submitted = $0 }
@@ -893,8 +901,12 @@
             final class MenuItemSelector: NSObject {
                 let targetTitle: String
                 var selected = false
-                init(_ targetTitle: String) { self.targetTitle = targetTitle }
-                @objc func opened(_ notification: Notification) {
+                init(_ targetTitle: String) {
+                    self.targetTitle = targetTitle
+                }
+
+                @objc
+                func opened(_ notification: Notification) {
                     guard let menu = notification.object as? NSMenu else { return }
                     if let index = menu.items.firstIndex(where: { $0.title == targetTitle }) {
                         selected = true
@@ -973,7 +985,9 @@
                     prepare: { _ in coldPrep },
                     prepareSourceModelCatalog: { _ in
                         catalogCalls += 1
-                        for await _ in catalogRelease.stream { break }
+                        for await _ in catalogRelease.stream {
+                            break
+                        }
                         return deferredPrep
                     },
                     fork: { req in
@@ -1077,7 +1091,9 @@
                     prepare: { _ in coldPrep },
                     prepareSourceModelCatalog: { _ in
                         catalogCalls += 1
-                        for await _ in catalogRelease.stream { break }
+                        for await _ in catalogRelease.stream {
+                            break
+                        }
                         return deferredPrep
                     },
                     fork: { submitted = $0 }
@@ -1169,7 +1185,9 @@
                     prepare: { _ in coldPrep },
                     prepareSourceModelCatalog: { _ in
                         catalogCalls += 1
-                        for await _ in catalogRelease.stream { break }
+                        for await _ in catalogRelease.stream {
+                            break
+                        }
                         return deferredPrep
                     },
                     fork: { _ in }
@@ -1223,8 +1241,12 @@
                 let targetTitle: String
                 var selected = false
                 var ended = false
-                init(_ targetTitle: String) { self.targetTitle = targetTitle }
-                @objc func opened(_ notification: Notification) {
+                init(_ targetTitle: String) {
+                    self.targetTitle = targetTitle
+                }
+
+                @objc
+                func opened(_ notification: Notification) {
                     guard let menu = notification.object as? NSMenu else { return }
                     let matchIndex = menu.items.firstIndex(where: { $0.title == targetTitle })
                     if matchIndex != nil {
@@ -1240,7 +1262,9 @@
                         menu.cancelTrackingWithoutAnimation()
                     }
                 }
-                @objc func closed(_ notification: Notification) {
+
+                @objc
+                func closed(_ notification: Notification) {
                     ended = true
                 }
             }
@@ -1268,10 +1292,14 @@
                 var candidates: [NSObject] = []
                 var seenIDs = Set<ObjectIdentifier>()
                 for node in allNodes where attribute("accessibilityIdentifier", node) as? String == identifier {
-                    if seenIDs.insert(ObjectIdentifier(node)).inserted { candidates.append(node) }
+                    if seenIDs.insert(ObjectIdentifier(node)).inserted {
+                        candidates.append(node)
+                    }
                 }
                 for node in allNodes where attribute("accessibilityValue", node) as? String == currentValue {
-                    if seenIDs.insert(ObjectIdentifier(node)).inserted { candidates.append(node) }
+                    if seenIDs.insert(ObjectIdentifier(node)).inserted {
+                        candidates.append(node)
+                    }
                 }
                 #expect(!candidates.isEmpty)
                 for control in candidates {
@@ -1279,12 +1307,16 @@
                     for _ in 0..<20 where !selector.selected {
                         try await Task.sleep(for: .milliseconds(15))
                     }
-                    if selector.selected { break }
+                    if selector.selected {
+                        break
+                    }
                     _ = action("accessibilityPerformShowMenu", on: control)
                     for _ in 0..<10 where !selector.selected {
                         try await Task.sleep(for: .milliseconds(15))
                     }
-                    if selector.selected { break }
+                    if selector.selected {
+                        break
+                    }
                 }
                 if selector.selected {
                     for _ in 0..<20 where !selector.ended {
@@ -1341,7 +1373,9 @@
                     prepare: { _ in coldPrep },
                     prepareSourceModelCatalog: { _ in
                         catalogCalls += 1
-                        for await _ in catalogRelease.stream { break }
+                        for await _ in catalogRelease.stream {
+                            break
+                        }
                         return deferredPrep
                     },
                     fork: { submitted = $0 }
@@ -1444,7 +1478,9 @@
                     prepare: { _ in coldPrep },
                     prepareSourceModelCatalog: { _ in
                         catalogCalls += 1
-                        for await _ in catalogRelease.stream { break }
+                        for await _ in catalogRelease.stream {
+                            break
+                        }
                         return deferredPrep
                     },
                     fork: { submitted = $0 }
@@ -1559,7 +1595,9 @@
                     prepare: { _ in coldPrep },
                     prepareSourceModelCatalog: { _ in
                         catalogCalls += 1
-                        for await _ in catalogRelease.stream { break }
+                        for await _ in catalogRelease.stream {
+                            break
+                        }
                         return deferredPrep
                     },
                     fork: { submitted = $0 }
@@ -1657,7 +1695,9 @@
                     prepare: { _ in coldPrep },
                     prepareSourceModelCatalog: { _ in
                         catalogCalls += 1
-                        for await _ in catalogRelease.stream { break }
+                        for await _ in catalogRelease.stream {
+                            break
+                        }
                         return deferredPrep
                     },
                     fork: { submitted = $0 }
@@ -1755,7 +1795,9 @@
                     prepare: { _ in coldPrep },
                     prepareSourceModelCatalog: { _ in
                         catalogCalls += 1
-                        for await _ in catalogRelease.stream { break }
+                        for await _ in catalogRelease.stream {
+                            break
+                        }
                         return deferredPrep
                     },
                     fork: { submitted = $0 }
@@ -1862,7 +1904,9 @@
                     prepare: { _ in coldPrep },
                     prepareSourceModelCatalog: { _ in
                         catalogCalls += 1
-                        for await _ in catalogRelease.stream { break }
+                        for await _ in catalogRelease.stream {
+                            break
+                        }
                         return deferredPrep
                     },
                     fork: { submitted = $0 }

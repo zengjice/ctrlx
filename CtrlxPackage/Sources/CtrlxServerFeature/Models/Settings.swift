@@ -539,6 +539,13 @@ final public class AppSettings {
         didSet { preferences.setBool(alwaysOpenFilesInSplit, Keys.alwaysOpenFilesInSplit) }
     }
 
+    /// Whether directory pickers and newly created Files tabs show hidden
+    /// dotfiles and directories by default. Existing tabs and saved snapshots
+    /// retain their own choice.
+    public var showHiddenFilesByDefault: Bool = Defaults.showHiddenFilesByDefault {
+        didSet { preferences.setBool(showHiddenFilesByDefault, Keys.showHiddenFilesByDefault) }
+    }
+
     /// Where a clicked http/https/ftp link in the terminal should open.
     /// `.ask` shows a confirmation dialog with a remember-my-choice toggle that
     /// flips this setting on the user's behalf.
@@ -863,6 +870,7 @@ final public class AppSettings {
         self.autoSyncAgentSessionTitle = preferences.optionalBool(Keys.autoSyncAgentSessionTitle) ?? Defaults.autoSyncAgentSessionTitle
         self.openClickedFileInNewTab = preferences.optionalBool(Keys.openClickedFileInNewTab) ?? Defaults.openClickedFileInNewTab
         self.alwaysOpenFilesInSplit = preferences.optionalBool(Keys.alwaysOpenFilesInSplit) ?? Defaults.alwaysOpenFilesInSplit
+        self.showHiddenFilesByDefault = preferences.optionalBool(Keys.showHiddenFilesByDefault) ?? Defaults.showHiddenFilesByDefault
         self.browserLinkBehavior = BrowserLinkBehavior(
             rawValue: preferences.string(Keys.browserLinkBehavior) ?? ""
         ) ?? Defaults.browserLinkBehavior
@@ -1009,6 +1017,7 @@ final public class AppSettings {
         case autoSyncAgentSessionTitle
         case openClickedFileInNewTab
         case alwaysOpenFilesInSplit
+        case showHiddenFilesByDefault
         case browserLinkBehavior
         case browserDomainRules
         case alwaysOpenLinksInSplit
@@ -1066,6 +1075,7 @@ final public class AppSettings {
         static let autoSyncAgentSessionTitle = true
         static let openClickedFileInNewTab = true
         static let alwaysOpenFilesInSplit = false
+        static let showHiddenFilesByDefault = FileOpeningPreferences.defaultShowHiddenFiles
         static let browserLinkBehavior = BrowserLinkBehavior.ask
         static let alwaysOpenLinksInSplit = false
         static let openQuickForkInSplit = false

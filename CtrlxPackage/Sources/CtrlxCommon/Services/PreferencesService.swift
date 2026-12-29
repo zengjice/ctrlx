@@ -111,6 +111,10 @@ final private class InMemoryStore: @unchecked Sendable {
 // MARK: - DependencyKey
 
 extension PreferencesService: DependencyKey {
+    public static var testValue: PreferencesService {
+        .inMemory()
+    }
+
     public static var previewValue: PreferencesService {
         .inMemory()
     }

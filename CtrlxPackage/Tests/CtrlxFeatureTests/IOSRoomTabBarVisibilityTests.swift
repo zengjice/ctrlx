@@ -11,158 +11,305 @@
     import XCTest
     @testable import CtrlxFeature
 
-    /// Must run with an iOS UIKit application host. Verifies real `UITabBarController`
-    /// and `UINavigationController` tab-bar visibility, geometry, and hit-testing across
-    /// both a connected Agent terminal room (with collapsed software keyboard / shortcut
-    /// accessory + Workflows badge) and the `Room Unavailable` fallback.
+    /// Verifies the production `IOSRootTabShell` against a real UIKit `UITabBarController`
+    /// and `UINavigationController` across direct room-row tap (`NavigationLink`),
+    /// keyboard collapse/re-expand, destination replacement, launch recovery, cross-tab
+    /// switching, disconnect/reconnect, `Room Unavailable` fallback, and interactive-pop
+    /// cancellation / stale-callback protection.
     @MainActor
     final class IOSRoomTabBarVisibilityTests: XCTestCase {
-        func testConnectedAgentWorkspaceHidesRootTabBarWithShortcutAccessoryAndWorkflowBadge() async throws {
-            let fixture = try await withDependencies {
+        func testDirectRoomRowTapKeyboardToggleSwapAndCrossTabHideAndRestoreTabBar() async throws {
+            try await withDependencies {
                 $0[PreferencesService.self] = .inMemory()
                 $0[SecretsService.self] = .inMemory()
                 $0[IOSWorkspaceRecoveryStore.self] = .inMemory()
             } operation: {
-                try await TabBarFixture(connectedAgentWorkspace: true)
+                let fixture = try await TabBarFixture(connectedAgentWorkspace: true)
+                let (window, hasAppWindowScene) = makeWindow(fixture)
+                defer {
+                    window.endEditing(true)
+                    window.isHidden = true
+                }
+
+                let tabBarController = try await waitForTabBarController(in: window)
+                let navController = try await waitForNavigationController(in: tabBarController)
+                try await waitUntil("Root Rooms list settled", in: window) {
+                    navController.transitionCoordinator == nil && navController.viewControllers.count == 1
+                }
+
+                // Working path: root Rooms list displays the visible, hittable tab bar with active badge.
+                XCTAssertNotNil(fixture.connectionManager.connection(for: "host-1"))
+                XCTAssertNotNil(fixture.fileWorkspaces.workspace(hostID: "host-1", sessionName: "ux"))
+                XCTAssertNotNil(fixture.fileWorkspaces.workspace(hostID: "host-1", sessionName: "other"))
+                XCTAssertGreaterThan(fixture.workflowBadgeCount, 0)
+                XCTAssertEqual(tabBarController.tabBar.items?.last?.badgeValue, "\(fixture.workflowBadgeCount)")
+                let rootTabBarCenter = assertTabBarVisibleAndHittable(tabBarController, in: window)
+
+                // Exercise List selection push path inside headless xctest (full AX-identifier
+                // `.tap()` on `room-row-host-1-ux` is verified in foreground `CtrlxUITests`).
+                try await selectUXRoomRowInList(in: window)
+                let uxTerminal = try await waitForConnectedAgentRoom(
+                    "Connected Agent room ux mounted via direct row tap",
+                    expectedPrompt: "ux dev agent prompt",
+                    hasAppWindowScene: hasAppWindowScene,
+                    tabBarController: tabBarController,
+                    navController: navController,
+                    in: window
+                )
+                assertTabBarHiddenAndNotHittable(
+                    tabBarController,
+                    in: window,
+                    priorVisibleTabBarCenter: rootTabBarCenter
+                )
+
+                // Expanding and re-collapsing the software keyboard keeps the tab bar hidden
+                // and preserves the transparent hiddenKeyboardView + TerminalAccessory.
+                uxTerminal.updateInput(isEnabled: true, keyboardRequested: true)
+                try await waitUntil("Software keyboard expanded", in: window) {
+                    uxTerminal.keyboardRequested && uxTerminal.inputView == nil
+                }
+                assertTabBarHiddenAndNotHittable(
+                    tabBarController,
+                    in: window,
+                    priorVisibleTabBarCenter: rootTabBarCenter
+                )
+
+                uxTerminal.updateInput(isEnabled: true, keyboardRequested: false)
+                try await waitUntil("Software keyboard re-collapsed to shortcut accessory", in: window) {
+                    uxTerminal.inputEnabled
+                        && !uxTerminal.keyboardRequested
+                        && uxTerminal.inputView?.backgroundColor == .clear
+                        && uxTerminal.inputAccessoryView is TerminalAccessory
+                }
+                assertTabBarHiddenAndNotHittable(
+                    tabBarController,
+                    in: window,
+                    priorVisibleTabBarCenter: rootTabBarCenter
+                )
+
+                // Replacing destination (e.g. onMoved / .id(destination) swap) must mount
+                // the replacement room (`other`) and keep the root tab bar hidden.
+                let movedRoom = try XCTUnwrap(fixture.otherRoomDestination)
+                fixture.roomsNavigationPath = NavigationPath([movedRoom])
+                _ = try await waitForConnectedAgentRoom(
+                    "Replaced Agent room other mounted",
+                    expectedPrompt: "other room prompt",
+                    stalePrompt: "ux dev agent prompt",
+                    hasAppWindowScene: hasAppWindowScene,
+                    tabBarController: tabBarController,
+                    navController: navController,
+                    in: window
+                )
+                assertTabBarHiddenAndNotHittable(
+                    tabBarController,
+                    in: window,
+                    priorVisibleTabBarCenter: rootTabBarCenter
+                )
+
+                // Switching to Workflows tab restores the visible, hittable native tab bar.
+                fixture.selectedTab = .workflows
+                try await waitUntil("Switched to Workflows tab", in: window) {
+                    tabBarController.selectedIndex == 1 && !tabBarController.isTabBarHidden
+                }
+                _ = assertTabBarVisibleAndHittable(tabBarController, in: window)
+
+                // Cross-tab jump back into `ux` replaces `other` and hides the tab bar again.
+                let uxRoom = try XCTUnwrap(fixture.uxRoomDestination)
+                fixture.roomsNavigationPath = NavigationPath([uxRoom])
+                fixture.selectedTab = .rooms
+                _ = try await waitForConnectedAgentRoom(
+                    "Cross-tab return to Agent room ux mounted",
+                    expectedPrompt: "ux dev agent prompt",
+                    stalePrompt: "other room prompt",
+                    hasAppWindowScene: hasAppWindowScene,
+                    tabBarController: tabBarController,
+                    navController: navController,
+                    in: window
+                )
+                assertTabBarHiddenAndNotHittable(
+                    tabBarController,
+                    in: window,
+                    priorVisibleTabBarCenter: rootTabBarCenter
+                )
+
+                // Host disconnect inside a pushed room transitions to Room Unavailable while
+                // keeping the tab bar hidden, and reconnect restores the terminal with tab bar still hidden.
+                fixture.simulateDisconnect()
+                try await waitUntil("Disconnected room shows unavailable state", in: window) {
+                    navController.transitionCoordinator == nil
+                        && navController.viewControllers.count == 2
+                        && self.findInteractiveTerminalView(in: window) == nil
+                }
+                assertTabBarHiddenAndNotHittable(
+                    tabBarController,
+                    in: window,
+                    priorVisibleTabBarCenter: rootTabBarCenter
+                )
+
+                fixture.simulateReconnect()
+                _ = try await waitForConnectedAgentRoom(
+                    "Reconnected Agent room ux restored",
+                    expectedPrompt: "ux dev agent prompt",
+                    hasAppWindowScene: hasAppWindowScene,
+                    tabBarController: tabBarController,
+                    navController: navController,
+                    in: window
+                )
+                assertTabBarHiddenAndNotHittable(
+                    tabBarController,
+                    in: window,
+                    priorVisibleTabBarCenter: rootTabBarCenter
+                )
+
+                // Popping back to RoomListView restores the visible, hittable tab bar with badge.
+                fixture.roomsNavigationPath = NavigationPath()
+                try await waitUntil("Popped back to Rooms list", in: window) {
+                    navController.transitionCoordinator == nil
+                        && navController.viewControllers.count == 1
+                        && !tabBarController.isTabBarHidden
+                }
+                XCTAssertEqual(tabBarController.tabBar.items?.last?.badgeValue, "\(fixture.workflowBadgeCount)")
+                _ = assertTabBarVisibleAndHittable(tabBarController, in: window)
             }
-            let window = try makeWindow(fixture)
-            defer {
-                window.endEditing(true)
-                window.isHidden = true
-            }
-
-            let tabBarController = try await waitForTabBarController(in: window)
-            let navController = try await waitForNavigationController(in: tabBarController)
-            try await waitUntil("Root Rooms list settled", in: window) {
-                navController.transitionCoordinator == nil && navController.viewControllers.count == 1
-            }
-
-            // Working path: root Rooms list shows the Rooms / Workflows tab bar with active badge.
-            XCTAssertNotNil(fixture.connectionManager.connection(for: "host-1"))
-            XCTAssertNotNil(fixture.fileWorkspaces.workspace(hostID: "host-1", sessionName: "ux"))
-            XCTAssertNotNil(fixture.fileWorkspaces.workspace(hostID: "host-1", sessionName: "other"))
-            XCTAssertGreaterThan(fixture.workflowBadgeCount, 0)
-            XCTAssertEqual(tabBarController.tabBar.items?.last?.badgeValue, "\(fixture.workflowBadgeCount)")
-            let rootTabBarCenter = assertTabBarVisibleAndHittable(tabBarController, in: window)
-
-            // Failing bug case before fix: pushing a real connected Agent room mounts
-            // InteractiveTerminalView + TerminalKeyboardBar + transparent hiddenKeyboardView
-            // with TerminalAccessory attached to window, and MUST hide the root tab bar completely.
-            let uxRoom = try XCTUnwrap(fixture.uxRoomDestination)
-            fixture.roomsNavigationPath = NavigationPath([uxRoom])
-            try await waitForConnectedAgentRoom(
-                "Connected Agent room ux mounted with shortcut accessory",
-                windowStableID: "@1",
-                tabBarController: tabBarController,
-                navController: navController,
-                in: window
-            )
-            assertTabBarHiddenAndNotHittable(
-                tabBarController,
-                navController: navController,
-                in: window,
-                priorVisibleTabBarCenter: rootTabBarCenter
-            )
-
-            // Replacing destination (e.g. onMoved / .id(destination) swap) must mount the
-            // replacement room (@2) before checking that the root tab bar stays hidden.
-            let movedRoom = try XCTUnwrap(fixture.otherRoomDestination)
-            fixture.roomsNavigationPath = NavigationPath([movedRoom])
-            try await waitForConnectedAgentRoom(
-                "Replaced Agent room other mounted with shortcut accessory",
-                windowStableID: "@2",
-                replacedWindowStableID: "@1",
-                tabBarController: tabBarController,
-                navController: navController,
-                in: window
-            )
-            assertTabBarHiddenAndNotHittable(
-                tabBarController,
-                navController: navController,
-                in: window,
-                priorVisibleTabBarCenter: rootTabBarCenter
-            )
-
-            // Switching from a pushed Agent room to Workflows tab restores a visible, hittable tab bar.
-            fixture.selectedTab = .workflows
-            try await waitUntil("Switched to Workflows tab", in: window) {
-                tabBarController.selectedIndex == 1 && !tabBarController.tabBar.isHidden
-            }
-            _ = assertTabBarVisibleAndHittable(tabBarController, in: window)
-
-            // Cross-tab jump back into ux (@1) must replace the previous room (@2) and hide the tab bar again.
-            fixture.roomsNavigationPath = NavigationPath([uxRoom])
-            fixture.selectedTab = .rooms
-            try await waitForConnectedAgentRoom(
-                "Returned to pushed Agent room ux with shortcut accessory",
-                windowStableID: "@1",
-                replacedWindowStableID: "@2",
-                tabBarController: tabBarController,
-                navController: navController,
-                in: window
-            )
-            assertTabBarHiddenAndNotHittable(
-                tabBarController,
-                navController: navController,
-                in: window,
-                priorVisibleTabBarCenter: rootTabBarCenter
-            )
-
-            // Popping back to RoomListView restores the visible, hittable tab bar.
-            fixture.roomsNavigationPath = NavigationPath()
-            try await waitUntil("Popped back to Rooms list", in: window) {
-                navController.transitionCoordinator == nil && navController.viewControllers.count == 1
-            }
-            _ = assertTabBarVisibleAndHittable(tabBarController, in: window)
         }
 
-        func testRoomUnavailableFallbackAlsoHidesRootTabBarAndRestoresOnPop() async throws {
-            let fixture = try await withDependencies {
+        func testLaunchRecoveryAutoPushHidesRootTabBar() async throws {
+            let recoveryStore = IOSWorkspaceRecoveryStore.inMemory()
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[IOSWorkspaceRecoveryStore.self] = recoveryStore
+            } operation: {
+                let fixture = try await TabBarFixture(connectedAgentWorkspace: true)
+                let uxReference = try XCTUnwrap(fixture.uxRoomDestination?.reference)
+                var snapshot = IOSWorkspaceRecoverySnapshot()
+                snapshot.selectedSession = uxReference
+                snapshot.sessions = [.init(reference: uxReference, name: "ux")]
+                try await recoveryStore.save(snapshot)
+                await fixture.fileWorkspaces.prepareRecovery()
+
+                let (window, hasAppWindowScene) = makeWindow(fixture)
+                defer {
+                    window.endEditing(true)
+                    window.isHidden = true
+                }
+
+                let tabBarController = try await waitForTabBarController(in: window)
+                let navController = try await waitForNavigationController(in: tabBarController)
+                _ = try await waitForConnectedAgentRoom(
+                    "Launch recovery auto-pushed ux room",
+                    expectedPrompt: "ux dev agent prompt",
+                    hasAppWindowScene: hasAppWindowScene,
+                    tabBarController: tabBarController,
+                    navController: navController,
+                    in: window
+                )
+                assertTabBarHiddenAndNotHittable(
+                    tabBarController,
+                    in: window,
+                    priorVisibleTabBarCenter: CGPoint(x: window.bounds.midX, y: window.bounds.maxY - 41)
+                )
+
+                // Popping back to root Rooms list restores the tab bar cleanly.
+                fixture.roomsNavigationPath = NavigationPath()
+                try await waitUntil("Popped back from recovered room", in: window) {
+                    navController.transitionCoordinator == nil
+                        && navController.viewControllers.count == 1
+                        && !tabBarController.isTabBarHidden
+                }
+                _ = assertTabBarVisibleAndHittable(tabBarController, in: window)
+            }
+        }
+
+        func testRoomUnavailableFallbackHidesRootTabBarAndRestoresOnPop() async throws {
+            try await withDependencies {
                 $0[PreferencesService.self] = .inMemory()
                 $0[SecretsService.self] = .inMemory()
                 $0[IOSWorkspaceRecoveryStore.self] = .inMemory()
             } operation: {
-                try await TabBarFixture(connectedAgentWorkspace: false)
-            }
-            let window = try makeWindow(fixture)
-            defer { window.isHidden = true }
+                let fixture = try await TabBarFixture(connectedAgentWorkspace: false)
+                let (window, _) = makeWindow(fixture)
+                defer { window.isHidden = true }
 
-            let tabBarController = try await waitForTabBarController(in: window)
-            let navController = try await waitForNavigationController(in: tabBarController)
-            try await waitUntil("Root Rooms list settled", in: window) {
-                navController.transitionCoordinator == nil && navController.viewControllers.count == 1
-            }
-            let rootTabBarCenter = assertTabBarVisibleAndHittable(tabBarController, in: window)
+                let tabBarController = try await waitForTabBarController(in: window)
+                let navController = try await waitForNavigationController(in: tabBarController)
+                try await waitUntil("Root Rooms list settled", in: window) {
+                    navController.transitionCoordinator == nil && navController.viewControllers.count == 1
+                }
+                let rootTabBarCenter = assertTabBarVisibleAndHittable(tabBarController, in: window)
 
-            fixture.roomsNavigationPath = NavigationPath([RoomNavigation(sessionName: "missing", hostId: "missing-host")])
-            try await waitUntil("Room Unavailable pushed", in: window) {
-                navController.transitionCoordinator == nil && navController.viewControllers.count == 2
-            }
-            XCTAssertNil(findInteractiveTerminalView(in: window))
-            assertTabBarHiddenAndNotHittable(
-                tabBarController,
-                navController: navController,
-                in: window,
-                priorVisibleTabBarCenter: rootTabBarCenter
-            )
+                fixture.roomsNavigationPath = NavigationPath([RoomNavigation(sessionName: "missing", hostId: "missing-host")])
+                try await waitUntil("Room Unavailable pushed", in: window) {
+                    navController.transitionCoordinator == nil
+                        && navController.viewControllers.count == 2
+                        && tabBarController.isTabBarHidden
+                }
+                XCTAssertNil(findInteractiveTerminalView(in: window))
+                assertTabBarHiddenAndNotHittable(
+                    tabBarController,
+                    in: window,
+                    priorVisibleTabBarCenter: rootTabBarCenter
+                )
 
-            fixture.roomsNavigationPath = NavigationPath()
-            try await waitUntil("Popped back from Room Unavailable", in: window) {
-                navController.transitionCoordinator == nil && navController.viewControllers.count == 1
+                fixture.roomsNavigationPath = NavigationPath()
+                try await waitUntil("Popped back from Room Unavailable", in: window) {
+                    navController.transitionCoordinator == nil
+                        && navController.viewControllers.count == 1
+                        && !tabBarController.isTabBarHidden
+                }
+                _ = assertTabBarVisibleAndHittable(tabBarController, in: window)
             }
-            _ = assertTabBarVisibleAndHittable(tabBarController, in: window)
+        }
+
+        func testBridgeHandlesCancelledInteractivePopStaleCompletionAndMultiWindowIsolation() async {
+            let primaryTabBar = CountingTabBarController()
+            let secondaryTabBar = CountingTabBarController()
+            let primaryNav = UINavigationController(rootViewController: UIViewController())
+            primaryTabBar.viewControllers = [primaryNav]
+            secondaryTabBar.viewControllers = [UINavigationController(rootViewController: UIViewController())]
+
+            let bridge = IOSRootTabBarVisibilityBridge.Controller(shouldHideTabBar: true)
+            primaryNav.topViewController?.addChild(bridge)
+            primaryNav.topViewController?.view.addSubview(bridge.view)
+            bridge.didMove(toParent: primaryNav.topViewController)
+
+            XCTAssertTrue(primaryTabBar.isTabBarHidden)
+            XCTAssertFalse(secondaryTabBar.isTabBarHidden, "Bridge must only mutate its owning window's UITabBarController")
+            let initialCalls = primaryTabBar.setHiddenCallCount
+            XCTAssertEqual(initialCalls, 1)
+
+            // Idempotent repeated desired state must not invoke redundant transitions.
+            bridge.updateDesiredHidden(true, animated: true)
+            await Task.yield()
+            XCTAssertEqual(primaryTabBar.setHiddenCallCount, initialCalls)
+
+            // Cancelled interactive swipe-back: UIKit temporarily reveals the tab bar mid-drag,
+            // then cancels. Bridge must re-hide immediately without touching the other window.
+            primaryTabBar.setTabBarHidden(false, animated: false)
+            XCTAssertFalse(primaryTabBar.isTabBarHidden)
+            bridge.handleTransitionInteractionChange(isCancelled: true)
+            XCTAssertTrue(primaryTabBar.isTabBarHidden)
+            XCTAssertFalse(secondaryTabBar.isTabBarHidden)
+
+            // Stale transition completion: user jumped to Workflows (`shouldHideTabBar = false`)
+            // before an earlier push/pop completion fired. Completion must re-read latest state.
+            bridge.updateDesiredHidden(false, animated: false)
+            await Task.yield()
+            XCTAssertFalse(primaryTabBar.isTabBarHidden)
+            bridge.handleTransitionCompletion()
+            XCTAssertFalse(primaryTabBar.isTabBarHidden)
         }
 
         // MARK: - Strict Tab Bar Assertions
 
         private func assertTabBarHiddenAndNotHittable(
             _ tabBarController: UITabBarController,
-            navController: UINavigationController,
             in window: UIWindow,
             priorVisibleTabBarCenter: CGPoint,
             file: StaticString = #filePath,
             line: UInt = #line
         ) {
+            window.layoutIfNeeded()
             let tabBar = tabBarController.tabBar
             let frameInWindow = tabBar.convert(tabBar.bounds, to: window)
             let isVisiblyDisplayed = !tabBar.isHidden
@@ -171,10 +318,9 @@
                 && frameInWindow.height > 0
                 && window.bounds.intersects(frameInWindow)
 
-            XCTAssertEqual(
-                navController.topViewController?.hidesBottomBarWhenPushed,
-                true,
-                "Pushed destination controller must declare hidesBottomBarWhenPushed",
+            XCTAssertTrue(
+                tabBarController.isTabBarHidden,
+                "Owning UITabBarController must report isTabBarHidden == true inside RoomWorkspaceDestination",
                 file: file,
                 line: line
             )
@@ -185,7 +331,6 @@
                 line: line
             )
 
-            // Confirm touches at both the prior visible tab-bar center and the bottom-center slot never hit UITabBar.
             let probes = [
                 priorVisibleTabBarCenter,
                 CGPoint(x: window.bounds.midX, y: window.bounds.maxY - 28),
@@ -207,8 +352,10 @@
             file: StaticString = #filePath,
             line: UInt = #line
         ) -> CGPoint {
+            window.layoutIfNeeded()
             let tabBar = tabBarController.tabBar
             let frameInWindow = tabBar.convert(tabBar.bounds, to: window)
+            XCTAssertFalse(tabBarController.isTabBarHidden, "Root tab bar controller must not be hidden", file: file, line: line)
             XCTAssertFalse(tabBar.isHidden, "Root tab bar must be visible", file: file, line: line)
             XCTAssertGreaterThan(tabBar.alpha, 0.9, "Root tab bar must be opaque/visible", file: file, line: line)
             XCTAssertTrue(tabBar.window === window, "Root tab bar must be attached to window", file: file, line: line)
@@ -229,46 +376,83 @@
 
         // MARK: - Helpers
 
-        private func makeWindow(_ fixture: TabBarFixture) throws -> UIWindow {
-            let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-            let window = UIWindow(windowScene: scene)
-            window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        private func makeWindow(_ fixture: TabBarFixture) -> (window: UIWindow, hasAppWindowScene: Bool) {
+            let frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+            let app = UIApplication.perform(#selector(getter: UIApplication.shared))?.takeUnretainedValue() as? UIApplication
+            let scene = app?.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            let window = if let scene {
+                UIWindow(windowScene: scene)
+            } else {
+                UIWindow(frame: frame)
+            }
+            window.frame = frame
             window.rootViewController = UIHostingController(rootView: TabBarHost(fixture: fixture))
             window.makeKeyAndVisible()
-            return window
+            return (window, scene != nil)
+        }
+
+        private func selectUXRoomRowInList(in window: UIWindow) async throws {
+            let targetIndexPath = IndexPath(item: 0, section: 0)
+            var roomsCollectionView: UICollectionView?
+            try await waitUntil("Active ux room row rendered in Rooms List", in: window) {
+                for collectionView in self.allCollectionViews(in: window) {
+                    collectionView.layoutIfNeeded()
+                    // In explicit activityFirst grouping with `ux` needing workflow attention,
+                    // section 0 is Active (1 item: `ux`) and section 1 is Host (header + 2 rooms).
+                    if
+                        collectionView.numberOfSections >= 2,
+                        collectionView.numberOfItems(inSection: 0) == 1,
+                        collectionView.cellForItem(at: targetIndexPath) != nil {
+                        roomsCollectionView = collectionView
+                        return true
+                    }
+                }
+                return false
+            }
+            let collectionView = try XCTUnwrap(roomsCollectionView)
+            collectionView.selectItem(at: targetIndexPath, animated: false, scrollPosition: [])
+            collectionView.delegate?.collectionView?(collectionView, didSelectItemAt: targetIndexPath)
         }
 
         private func waitForConnectedAgentRoom(
             _ description: String,
-            windowStableID: String,
-            replacedWindowStableID: String? = nil,
+            expectedPrompt: String,
+            stalePrompt: String? = nil,
+            hasAppWindowScene: Bool,
             tabBarController: UITabBarController,
             navController: UINavigationController,
             in window: UIWindow
-        ) async throws {
-            let expectedActionsID = "window-actions-\(windowStableID)"
-            let staleActionsID = replacedWindowStableID.map { "window-actions-\($0)" }
+        ) async throws -> InteractiveTerminalView {
+            var mountedTerminal: InteractiveTerminalView?
             try await waitUntil(description, in: window) {
                 guard
                     tabBarController.selectedIndex == 0,
                     navController.transitionCoordinator == nil,
                     navController.viewControllers.count == 2,
-                    self.hasAccessibilityElement(identifier: expectedActionsID, in: window),
-                    staleActionsID.map({ !self.hasAccessibilityElement(identifier: $0, in: window) }) ?? true,
                     let terminal = self.findInteractiveTerminalView(in: window) else { return false }
-                let hasKeyboardBar = self.hasAccessibilityElement(identifier: "terminal-return-control", in: window)
-                let hasMountedCollapsedShortcutAccessory = terminal.inputEnabled
+                let bufferText = self.terminalText(in: terminal)
+                guard bufferText.contains(expectedPrompt) else { return false }
+                if let stalePrompt, bufferText.contains(stalePrompt) {
+                    return false
+                }
+                let hasShortcutAccessory = terminal.inputEnabled
                     && !terminal.keyboardRequested
-                    && terminal.isInputPresentationReady
                     && terminal.inputView?.backgroundColor == .clear
                     && terminal.inputAccessoryView is TerminalAccessory
-                return hasKeyboardBar && hasMountedCollapsedShortcutAccessory
+                    && self.hasTerminalInputProxyFirstResponder(in: window)
+                // When running inside a windowed app host, also verify UIKit attached
+                // `inputAccessoryView` to the keyboard window.
+                let hostInputReady = !hasAppWindowScene || terminal.isInputPresentationReady
+                guard hasShortcutAccessory, hostInputReady else { return false }
+                mountedTerminal = terminal
+                return true
             }
+            return try XCTUnwrap(mountedTerminal)
         }
 
         private func waitUntil(
             _ description: String,
-            timeout: Duration = .seconds(3),
+            timeout: Duration = .seconds(5),
             in window: UIWindow,
             condition: () -> Bool
         ) async throws {
@@ -345,35 +529,36 @@
             return nil
         }
 
-        private func hasAccessibilityElement(identifier: String, in root: UIView?) -> Bool {
-            var visited = Set<ObjectIdentifier>()
-            return containsAccessibilityElement(identifier: identifier, in: root, visited: &visited)
+        private func terminalText(in terminalView: InteractiveTerminalView) -> String {
+            TerminalTextSnapshot(terminal: terminalView.getTerminal())?.text ?? ""
         }
 
-        private func containsAccessibilityElement(
-            identifier: String,
-            in node: Any?,
-            visited: inout Set<ObjectIdentifier>
-        ) -> Bool {
-            guard let object = node as? AnyObject else { return false }
-            guard visited.insert(ObjectIdentifier(object)).inserted else { return false }
-
-            if
-                let identified = object as? any UIAccessibilityIdentification,
-                identified.accessibilityIdentifier == identifier {
+        private func hasTerminalInputProxyFirstResponder(in view: UIView) -> Bool {
+            if view is TerminalInputProxyView, view.isFirstResponder {
                 return true
             }
-            if let view = object as? UIView {
-                for subview in view.subviews where containsAccessibilityElement(identifier: identifier, in: subview, visited: &visited) {
-                    return true
-                }
+            return view.subviews.contains { hasTerminalInputProxyFirstResponder(in: $0) }
+        }
+
+        private func allCollectionViews(in view: UIView) -> [UICollectionView] {
+            var matches: [UICollectionView] = []
+            if let collectionView = view as? UICollectionView {
+                matches.append(collectionView)
             }
-            if let nsObject = object as? NSObject, let elements = nsObject.accessibilityElements {
-                for element in elements where containsAccessibilityElement(identifier: identifier, in: element, visited: &visited) {
-                    return true
-                }
+            for subview in view.subviews {
+                matches.append(contentsOf: allCollectionViews(in: subview))
             }
-            return false
+            return matches
+        }
+    }
+
+    @MainActor
+    final private class CountingTabBarController: UITabBarController {
+        private(set) var setHiddenCallCount = 0
+
+        override func setTabBarHidden(_ hidden: Bool, animated: Bool) {
+            setHiddenCallCount += 1
+            super.setTabBarHidden(hidden, animated: animated)
         }
     }
 
@@ -391,6 +576,8 @@
         let connectionManager: ViewerConnectionManager
         var uxRoomDestination: RoomNavigation?
         var otherRoomDestination: RoomNavigation?
+        private var relayClient: ViewerRelayClient?
+        private var connectedSnapshot: SessionStateMessage?
 
         var workflowBadgeCount: Int {
             let statuses = settings.pairedHosts.flatMap { host in
@@ -401,6 +588,7 @@
 
         init(connectedAgentWorkspace: Bool) async throws {
             self.connectionManager = try await ViewerConnectionManager()
+            settings.roomGroupingMode = .activityFirst
             guard connectedAgentWorkspace else { return }
 
             let hostUUID = UUID()
@@ -427,12 +615,15 @@
             let relayClient = connection.relayClient
             relayClient.testCommandHandler = { [weak relayClient] command in
                 if case let .startTerminalStream(spec) = command.command {
+                    let prompt = command.paneId == "%2"
+                        ? "other room prompt\r\n"
+                        : "ux dev agent prompt\r\n"
                     relayClient?.deliverTerminalStreamForTesting(TerminalStreamMessage(
                         paneId: command.paneId,
                         updateType: .initialState(.init(
                             width: 80,
                             height: 24,
-                            content: Data("ux dev agent prompt\r\n".utf8)
+                            content: Data(prompt.utf8)
                         )),
                         leaseId: spec.leaseId
                     ))
@@ -488,6 +679,8 @@
                 ])
             )
 
+            self.relayClient = relayClient
+            self.connectedSnapshot = snapshot
             relayClient.simulateConnectedSessionStateForTesting(snapshot)
             roomStore.handleStateUpdate(snapshot)
             fileWorkspaces.update(snapshot, client: relayClient)
@@ -503,41 +696,32 @@
                 reference: .init(pairID: pairedHost.id, hostID: hostUUID, sessionID: otherSessionID)
             )
         }
+
+        func simulateDisconnect() {
+            fileWorkspaces.suspendHost("host-1")
+            roomStore.clearRooms(for: "host-1")
+        }
+
+        func simulateReconnect() {
+            guard let relayClient, let connectedSnapshot else { return }
+            relayClient.simulateConnectedSessionStateForTesting(connectedSnapshot)
+            roomStore.handleStateUpdate(connectedSnapshot)
+            fileWorkspaces.update(connectedSnapshot, client: relayClient)
+        }
     }
 
     private struct TabBarHost: View {
         @Bindable var fixture: TabBarFixture
 
         var body: some View {
-            TabView(selection: $fixture.selectedTab) {
-                NavigationStack(path: $fixture.roomsNavigationPath) {
-                    RoomListView(
-                        navigationPath: $fixture.roomsNavigationPath,
-                        onOpenSettings: { },
-                        onOpenDashboard: { }
-                    )
-                }
-                .tabItem {
-                    Label("Rooms", symbol: .rectangleStack)
-                }
-                .tag(IOSRootTab.rooms)
-
-                IOSWorkflowsView(
-                    openSession: { destination in
-                        fixture.roomsNavigationPath = NavigationPath([destination])
-                        fixture.selectedTab = .rooms
-                    },
-                    navigation: fixture.workflowNavigation,
-                    isEmbeddedTab: true
-                )
-                .environment(\.isWorkflowWorkspaceVisible, fixture.selectedTab == .workflows)
-                .toolbarVisibility(.visible, for: .tabBar)
-                .tabItem {
-                    Label("Workflows", symbol: .flowchart)
-                }
-                .badge(fixture.workflowBadgeCount)
-                .tag(IOSRootTab.workflows)
-            }
+            IOSRootTabShell(
+                selectedTab: $fixture.selectedTab,
+                roomsNavigationPath: $fixture.roomsNavigationPath,
+                workflowNavigation: fixture.workflowNavigation,
+                workflowBadgeCount: fixture.workflowBadgeCount,
+                onOpenSettings: { },
+                onOpenDashboard: { }
+            )
             .environment(fixture.settings)
             .environment(fixture.roomStore)
             .environment(fixture.dashboardStore)

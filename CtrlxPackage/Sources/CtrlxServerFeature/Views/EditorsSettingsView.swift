@@ -23,6 +23,8 @@ struct EditorsSettingsView: View {
                     Toggle("Open clicked file links in a new tab", isOn: $settings.openClickedFileInNewTab)
                         .accessibilityIdentifier("settings-open-clicked-file-in-new-tab")
                     Toggle("Always open files in split tab", isOn: $settings.alwaysOpenFilesInSplit)
+                    Toggle("Show hidden files and folders by default", isOn: $settings.showHiddenFilesByDefault)
+                        .accessibilityIdentifier("settings-show-hidden-files-by-default")
                 }
                 .settingsAnchor(.fileOpening)
 

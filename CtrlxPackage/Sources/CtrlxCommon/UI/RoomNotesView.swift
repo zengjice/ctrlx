@@ -12,13 +12,19 @@ import UniformTypeIdentifiers
 public struct RoomNotesView: View {
     public enum PresentationAction: Sendable { case newNote, showList, toggleList }
 
+    public enum PresentationOutcome: Sendable, Equatable {
+        case show
+        case hidden
+        case failed
+    }
+
     public static let confirmedMultilinePasteKey = "roomNotesConfirmedMultilinePaste"
 
     let access: RoomNotesAccess
     let title: String
     let terminalSender: RoomNoteTerminalSender?
     let registerClose: (@escaping (Bool) async -> Bool) -> Void
-    let registerPresentation: (@escaping @MainActor (PresentationAction) async -> Bool) -> Void
+    let registerPresentation: (@escaping @MainActor (PresentationAction) async -> PresentationOutcome) -> Void
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.calendar) private var calendar
@@ -75,6 +81,11 @@ public struct RoomNotesView: View {
         }
     }
 
+    @MainActor
+    final private class ActiveMutation {
+        var task: Task<Bool, Never>?
+    }
+
     @State private var loading: Bool
     @State private var didLoad: Bool
     @State private var hasShownList: Bool
@@ -84,6 +95,7 @@ public struct RoomNotesView: View {
     @State private var activeAlert: ActiveAlert?
     @State private var loadError: String?
     @State private var busy = false
+    @State private var activeMutation = ActiveMutation()
     @State private var originalContent: RoomNoteContent?
     @State private var originalReminderDate: RoomNoteDate?
     @State private var draftReminderDate: RoomNoteDate?
@@ -114,7 +126,7 @@ public struct RoomNotesView: View {
         newNote: Bool,
         terminalSender: RoomNoteTerminalSender? = nil,
         registerClose: @escaping (@escaping (Bool) async -> Bool) -> Void = { _ in },
-        registerPresentation: @escaping (@escaping @MainActor (PresentationAction) async -> Bool) -> Void = { _ in },
+        registerPresentation: @escaping (@escaping @MainActor (PresentationAction) async -> PresentationOutcome) -> Void = { _ in },
         close: @escaping () -> Void
     ) {
         self.access = access
@@ -356,32 +368,28 @@ public struct RoomNotesView: View {
                 registerClose { animated in await finish(animated: animated) }
                 registerPresentation { action in
                     if case .toggleList = action, !editing {
-                        _ = await finish(animated: true)
-                        return false
+                        return await finish(animated: true) ? .hidden : .failed
                     }
                     let reopening = !presented
                     presented = true
                     switch action {
                     case .newNote:
-                        await beginNew()
+                        return await beginNew() ? .show : .failed
                     case .showList,
                          .toggleList:
                         if reopening {
                             let revisionMatches = matchesCurrentRevision(access.revision())
                             if didLoad, revisionMatches {
                                 if notes.isEmpty || (!showingDone && activeCount == 0) {
-                                    await beginNew()
-                                    return true
+                                    return await beginNew() ? .show : .failed
                                 }
                             } else {
                                 didApplyInitialEmptyAutoNew = false
-                                await showList(suppressEmptyAutoNew: false)
-                                return true
+                                return await showList(suppressEmptyAutoNew: false) ? .show : .failed
                             }
                         }
-                        await showList()
+                        return await showList() ? .show : .failed
                     }
-                    return true
                 }
             }
             .task(id: RefreshID(revision: access.revision(), busy: busy || sendingToTerminal, presented: presented)) {
@@ -493,14 +501,14 @@ public struct RoomNotesView: View {
                 Spacer(minLength: 4)
             }
             .allowsHitTesting(false)
-            if editing, noteID == nil, hasContent {
+            if canDiscardUnsavedDraft {
                 Button("Discard", role: .destructive) {
                     discardUnsavedDraft()
                 }
                 .font(.subheadline)
                 .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
                 .contentShape(Rectangle())
-                .help("Discard unsaved note")
+                .help(noteID == nil ? "Discard unsaved note" : "Discard unsaved changes")
                 .accessibilityIdentifier("agent-note-editor-discard")
                 .disabled(importingImages || choosingImages)
             }
@@ -1399,7 +1407,39 @@ public struct RoomNotesView: View {
         }
     }
 
+    private var canDiscardUnsavedDraft: Bool {
+        guard editing else { return false }
+        if noteID == nil {
+            return hasContent
+        }
+        return hasUnsavedDraftChanges && (error != nil || loadError != nil)
+    }
+
+    private func awaitActiveMutation() async -> Bool {
+        while let pending = activeMutation.task {
+            let succeeded = await pending.value
+            guard succeeded else { return false }
+        }
+        return true
+    }
+
+    @discardableResult
+    private func runMutation(_ work: @escaping @MainActor () async -> Bool) async -> Bool {
+        guard !busy, !sendingToTerminal else { return false }
+        busy = true
+        let task = Task<Bool, Never> { @MainActor in
+            defer {
+                activeMutation.task = nil
+                busy = false
+            }
+            return await work()
+        }
+        activeMutation.task = task
+        return await task.value
+    }
+
     private func finish(animated _: Bool) async -> Bool {
+        guard await awaitActiveMutation() else { return false }
         guard !busy, !sendingToTerminal else { return false }
         contentRequest = nil
         activeAlert = nil
@@ -1413,23 +1453,36 @@ public struct RoomNotesView: View {
             close()
             return true
         }
-        busy = true
-        defer { busy = false }
-        guard await saveDraft() else { return false }
-        presented = false
-        close()
-        return true
+        return await runMutation {
+            guard await saveDraft() else { return false }
+            presented = false
+            close()
+            return true
+        }
     }
 
     private func saveInPlace() async {
-        guard !busy, !sendingToTerminal, presented else { return }
-        busy = true
-        defer { busy = false }
-        _ = await saveDraft()
+        guard presented else { return }
+        await runMutation {
+            await saveDraft()
+        }
     }
 
     private func discardUnsavedDraft() {
-        guard editing, noteID == nil, !busy, !sendingToTerminal, !importingImages, !choosingImages else { return }
+        guard canDiscardUnsavedDraft, !busy, !sendingToTerminal, !importingImages, !choosingImages else { return }
+        if noteID != nil {
+            draft = originalContent ?? RoomNoteContent()
+            draftReminderDate = originalReminderDate
+            error = nil
+            editing = false
+            if notes.isEmpty {
+                presented = false
+                close()
+            } else {
+                listFocused = true
+            }
+            return
+        }
         didApplyInitialEmptyAutoNew = true
         draft = RoomNoteContent()
         draftReminderDate = nil
@@ -1447,41 +1500,45 @@ public struct RoomNotesView: View {
         }
     }
 
-    private func beginNew() async {
-        guard !busy, !sendingToTerminal else { return }
-        contentRequest = nil
-        activeAlert = nil
-        didApplyInitialEmptyAutoNew = true
-        busy = true
-        defer { busy = false }
-        guard await saveDraft() else { return }
-        noteID = nil
-        originalContent = nil
-        originalReminderDate = nil
-        draftReminderDate = nil
-        pendingID = UUID()
-        draft = RoomNoteContent()
-        editing = true
-        editorID = UUID()
-        error = nil
+    @discardableResult
+    private func beginNew() async -> Bool {
+        guard await awaitActiveMutation() else { return false }
+        return await runMutation {
+            contentRequest = nil
+            activeAlert = nil
+            didApplyInitialEmptyAutoNew = true
+            guard await saveDraft() else { return false }
+            noteID = nil
+            originalContent = nil
+            originalReminderDate = nil
+            draftReminderDate = nil
+            pendingID = UUID()
+            draft = RoomNoteContent()
+            editing = true
+            editorID = UUID()
+            error = nil
+            return true
+        }
     }
 
-    private func showList(suppressEmptyAutoNew: Bool = true) async {
-        guard !busy, !sendingToTerminal else { return }
-        if suppressEmptyAutoNew {
-            didApplyInitialEmptyAutoNew = true
+    @discardableResult
+    private func showList(suppressEmptyAutoNew: Bool = true) async -> Bool {
+        guard await awaitActiveMutation() else { return false }
+        return await runMutation {
+            if suppressEmptyAutoNew {
+                didApplyInitialEmptyAutoNew = true
+            }
+            guard await saveDraft() else { return false }
+            if editing, let note = notes.first(where: { $0.id == noteID }) {
+                showingDone = note.isCompleted
+                selectedIndex = visibleNotes.firstIndex(where: { $0.id == note.id }) ?? 0
+            } else if editing, !hasContent {
+                reconcileListFilterAfterCancelledNewNote()
+            }
+            editing = false
+            listFocused = true
+            return true
         }
-        busy = true
-        defer { busy = false }
-        guard await saveDraft() else { return }
-        if editing, let note = notes.first(where: { $0.id == noteID }) {
-            showingDone = note.isCompleted
-            selectedIndex = visibleNotes.firstIndex(where: { $0.id == note.id }) ?? 0
-        } else if editing, !hasContent {
-            reconcileListFilterAfterCancelledNewNote()
-        }
-        editing = false
-        listFocused = true
     }
 
     private func reconcileListFilterAfterCancelledNewNote() {
@@ -1517,24 +1574,25 @@ public struct RoomNotesView: View {
     }
 
     private func deleteNote(_ note: RoomNoteSummary) async {
-        guard !busy, !sendingToTerminal else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            try await updateNotes(.delete(id: note.id))
-            if noteID == note.id {
-                didApplyInitialEmptyAutoNew = true
-                noteID = nil
-                originalContent = nil
-                originalReminderDate = nil
-                draftReminderDate = nil
-                draft = .init()
-                pendingID = UUID()
-                editing = false
+        await runMutation {
+            do {
+                try await updateNotes(.delete(id: note.id))
+                if noteID == note.id {
+                    didApplyInitialEmptyAutoNew = true
+                    noteID = nil
+                    originalContent = nil
+                    originalReminderDate = nil
+                    draftReminderDate = nil
+                    draft = .init()
+                    pendingID = UUID()
+                    editing = false
+                }
+                error = nil
+                return true
+            } catch {
+                self.error = error.localizedDescription
+                return false
             }
-            error = nil
-        } catch {
-            self.error = error.localizedDescription
         }
     }
 
@@ -1566,41 +1624,43 @@ public struct RoomNotesView: View {
         targetStatus: RoomNoteStatus,
         useStatusOperation: Bool
     ) async {
-        guard !busy, !sendingToTerminal, presented, !importingImages, !choosingImages, contentRequest == nil else { return }
-        busy = true
-        defer { busy = false }
-        if editing {
-            guard await saveDraft() else { return }
-        }
-        let targetID = selectedNote?.id ?? noteID
-        guard let targetID, let note = notes.first(where: { $0.id == targetID }) else { return }
-        // Stop if another device already reached the target or moved the note to a conflicting state.
-        guard note.status == expectedStatus else {
+        guard presented, !importingImages, !choosingImages, contentRequest == nil else { return }
+        await runMutation {
             if editing {
-                noteID = note.id
-                originalReminderDate = note.reminderDate
-                draftReminderDate = note.reminderDate
+                guard await saveDraft() else { return false }
+            }
+            let targetID = selectedNote?.id ?? noteID
+            guard let targetID, let note = notes.first(where: { $0.id == targetID }) else { return true }
+            // Stop if another device already reached the target or moved the note to a conflicting state.
+            guard note.status == expectedStatus else {
+                if editing {
+                    noteID = note.id
+                    originalReminderDate = note.reminderDate
+                    draftReminderDate = note.reminderDate
+                    error = nil
+                }
+                return true
+            }
+            guard useStatusOperation ? access.supportsStatus() : access.supportsCompletion() else { return true }
+            let operation: ManageRoomNotes.Operation = useStatusOperation
+                ? .setStatus(id: note.id, status: targetStatus)
+                : .setCompleted(id: note.id, completed: targetStatus == .done)
+            do {
+                try await updateNotes(operation)
+                if editing {
+                    // Keep the user in the editor with updated status and draft preserved.
+                    noteID = note.id
+                    originalReminderDate = notes.first(where: { $0.id == note.id })?.reminderDate
+                    draftReminderDate = originalReminderDate
+                } else if presented {
+                    listFocused = true
+                }
                 error = nil
+                return true
+            } catch {
+                self.error = error.localizedDescription
+                return false
             }
-            return
-        }
-        guard useStatusOperation ? access.supportsStatus() : access.supportsCompletion() else { return }
-        let operation: ManageRoomNotes.Operation = useStatusOperation
-            ? .setStatus(id: note.id, status: targetStatus)
-            : .setCompleted(id: note.id, completed: targetStatus == .done)
-        do {
-            try await updateNotes(operation)
-            if editing {
-                // Keep the user in the editor with updated status and draft preserved.
-                noteID = note.id
-                originalReminderDate = notes.first(where: { $0.id == note.id })?.reminderDate
-                draftReminderDate = originalReminderDate
-            } else if presented {
-                listFocused = true
-            }
-            error = nil
-        } catch {
-            self.error = error.localizedDescription
         }
     }
 }

@@ -222,7 +222,14 @@
                             endpoint: endpoint,
                             drafts: drafts,
                             draftHost: host.id,
-                            currentConversationID: conversation
+                            currentConversationID: conversation,
+                            directorySource: .remote(
+                                hostID: host.id,
+                                connection: connection,
+                                supportsBrowsing: sessions.hostsSupportingDirectoryBrowsing.contains(host.id),
+                                supportsCreation: sessions.hostsSupportingDirectoryCreation.contains(host.id),
+                                supportsWorktrees: false
+                            )
                         ) { id in
                             select(id)
                             refreshRevision += 1

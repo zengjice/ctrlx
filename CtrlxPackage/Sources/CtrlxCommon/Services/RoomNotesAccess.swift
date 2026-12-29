@@ -1,6 +1,8 @@
 import CtrlxNetworking
 import Dependencies
 import Foundation
+import Observation
+import SwiftUI
 
 /// The editor talks to the owning Host; it never stores a second Viewer archive.
 @MainActor
@@ -333,4 +335,81 @@ public extension ViewerRelayClient {
             return reply
         }
     }
+}
+
+public extension ViewerConnectionManager {
+    /// Live-lookup wrapper so presenting `RoomNotesView` never depends on a
+    /// structural `if/else` branch around the Host connection: if the Host is
+    /// unpaired while editing, the sheet stays mounted, preserves the draft,
+    /// rejects submissions, and leaves Copy/Discard available.
+    func liveRoomNotesAccess(hostID: String, roomID: UUID) -> RoomNotesAccess {
+        let unpairedMessage = "This Host is no longer paired. Copy your note before discarding or closing."
+        let current: @MainActor () throws -> RoomNotesAccess = { [weak self] in
+            guard let client = self?.connection(for: hostID)?.relayClient else {
+                throw RoomNotesWire.Failure(unpairedMessage)
+            }
+            return client.roomNotesAccess(roomID: roomID)
+        }
+        return RoomNotesAccess(
+            revision: { [weak self] in self?.connection(for: hostID)?.relayClient.roomNotesRevision },
+            supportsImages: { [weak self] in self?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteImages ?? false },
+            supportsCompletion: { [weak self] in self?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteCompletion ?? false },
+            supportsStatus: { [weak self] in self?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteStatus ?? false },
+            supportsDates: { [weak self] in self?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteDates ?? false },
+            cachedCatalog: { [weak self] in self?.connection(for: hostID)?.relayClient.roomNotesAccess(roomID: roomID).cachedCatalog() },
+            invalidateCatalog: { [weak self] in self?.connection(for: hostID)?.relayClient.roomNotesAccess(roomID: roomID).invalidateCatalog() },
+            update: { operation, known in try await current().update(operation, known) },
+            load: { operation in try await current().load(operation) },
+            content: { summary in try await current().content(summary) },
+            thumbnail: { summary in try await current().thumbnail(summary) },
+            perform: { operation in try await current().perform(operation) }
+        )
+    }
+}
+
+/// Root-level sheet coordinator for iOS Room Notes so unpairing even the last
+/// paired Host swaps the underlying root view without tearing down an active
+/// note editor and losing its unsaved draft.
+@Observable
+@MainActor
+final public class RoomNotesSheetPresenter {
+    public struct Presentation: Identifiable {
+        public let id = UUID()
+        public let access: RoomNotesAccess
+        public let title: String
+        public let newNote: Bool
+        public let terminalSender: RoomNoteTerminalSender?
+
+        public init(
+            access: RoomNotesAccess,
+            title: String,
+            newNote: Bool,
+            terminalSender: RoomNoteTerminalSender? = nil
+        ) {
+            self.access = access
+            self.title = title
+            self.newNote = newNote
+            self.terminalSender = terminalSender
+        }
+    }
+
+    public var presentation: Presentation?
+
+    public var isPresented: Bool {
+        presentation != nil
+    }
+
+    public init() { }
+
+    public func present(_ presentation: Presentation) {
+        self.presentation = presentation
+    }
+
+    public func dismiss() {
+        presentation = nil
+    }
+}
+
+public extension EnvironmentValues {
+    @Entry var roomNotesSheetPresenter: RoomNotesSheetPresenter?
 }

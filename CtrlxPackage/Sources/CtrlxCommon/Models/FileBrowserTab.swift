@@ -21,7 +21,7 @@ final public class FileBrowserTab: Identifiable {
     public private(set) var path: String?
     private var requestedPath: String?
     public var pathInput: String
-    public var includeHidden = false
+    public var includeHidden: Bool
     public var query = ""
     public var searchMode = FileBrowserSearchMode.name
     public var expanded: Set<String> = []
@@ -60,12 +60,13 @@ final public class FileBrowserTab: Identifiable {
     let openSession = FileBrowserOpenSession()
     let uploadSession = FileBrowserUploadSession()
 
-    public init(id: UUID = UUID(), path: String? = nil, sourcePaneID: String? = nil) {
+    public init(id: UUID = UUID(), path: String? = nil, sourcePaneID: String? = nil, includeHidden: Bool? = nil) {
         self.id = id
         self.path = path
         self.requestedPath = path
         self.pathInput = path ?? ""
         self.sourcePaneID = sourcePaneID
+        self.includeHidden = includeHidden ?? FileOpeningPreferences.currentShowHiddenFilesByDefault()
         previewSession.onEvict = { [weak self] in
             self?.previewData = nil
             self?.previewURL = nil

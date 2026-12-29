@@ -18,6 +18,7 @@
         @State private var dashboardStore = DashboardStore()
         @State private var fileWorkspaces = IOSFileBrowserWorkspaceStore()
         @State private var agentModelSwitches = AgentModelSwitches()
+        @State private var roomNotesSheetPresenter = RoomNotesSheetPresenter()
         @State private var initializationError: String?
         @State private var foregroundBadgeHosts: Set<String> = []
         @State private var shareInbox = IOSShareInbox.shared
@@ -69,7 +70,21 @@
                 .environment(roomStore)
                 .environment(dashboardStore)
                 .environment(fileWorkspaces)
+                .environment(\.roomNotesSheetPresenter, roomNotesSheetPresenter)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
+                .sheet(item: $roomNotesSheetPresenter.presentation) { presentation in
+                    RoomNotesView(
+                        access: presentation.access,
+                        title: presentation.title,
+                        newNote: presentation.newNote,
+                        terminalSender: presentation.terminalSender,
+                        close: { roomNotesSheetPresenter.dismiss() }
+                    )
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .presentationContentInteraction(.scrolls)
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
+                }
                 .fileBrowserCacheMaintenance()
                 .task(id: scenePhase) {
                     guard scenePhase == .active else { return }
@@ -368,6 +383,7 @@
         @State private var notificationSheetIsDismissing = false
         @State private var orbieSessionDestination: RoomNavigation?
         @State private var pendingOrbieWorkflowLaunch: PendingOrbieWorkflowLaunch?
+        @State private var roomNavigationEpoch = IOSRoomNavigationEpoch()
 
         @State private var pushService = PushNotificationService.shared
 
@@ -390,55 +406,35 @@
         }
 
         var body: some View {
-            TabView(selection: $selectedTab) {
-                NavigationStack(path: $roomsNavigationPath) {
-                    RoomListView(
-                        navigationPath: $roomsNavigationPath,
-                        onOpenSettings: {
-                            pushService.pendingWorkflow = nil
-                            _ = pushService.consumePendingDeepLink()
-                            showingSettings = true
-                        },
-                        onOpenDashboard: {
-                            pushService.pendingWorkflow = nil
-                            _ = pushService.consumePendingDeepLink()
-                            showingDashboard = true
-                        },
-                        onOpenAttention: openAttention,
-                        onOpenWorkflows: {
-                            pushService.pendingWorkflow = nil
-                            _ = pushService.consumePendingDeepLink()
-                            openWorkflowsDirectly()
-                        },
-                        onOpenOrbie: { host in
-                            pushService.pendingWorkflow = nil
-                            _ = pushService.consumePendingDeepLink()
-                            orbieChat = .init(pairID: host.id)
-                        }
-                    )
+            IOSRootTabShell(
+                selectedTab: $selectedTab,
+                roomsNavigationPath: $roomsNavigationPath,
+                workflowNavigation: workflowNavigation,
+                workflowBadgeCount: workflowSummary.badgeCount,
+                onOpenSettings: {
+                    pushService.pendingWorkflow = nil
+                    _ = pushService.consumePendingDeepLink()
+                    showingSettings = true
+                },
+                onOpenDashboard: {
+                    pushService.pendingWorkflow = nil
+                    _ = pushService.consumePendingDeepLink()
+                    showingDashboard = true
+                },
+                onOpenAttention: openAttention,
+                onOpenWorkflows: {
+                    pushService.pendingWorkflow = nil
+                    _ = pushService.consumePendingDeepLink()
+                    openWorkflowsDirectly()
+                },
+                onOpenOrbie: { host in
+                    pushService.pendingWorkflow = nil
+                    _ = pushService.consumePendingDeepLink()
+                    orbieChat = .init(pairID: host.id)
                 }
-                .tabItem {
-                    Label("Rooms", symbol: .rectangleStack)
-                }
-                .tag(IOSRootTab.rooms)
-
-                IOSWorkflowsView(
-                    openSession: { destination in
-                        roomsNavigationPath = NavigationPath([destination])
-                        selectedTab = .rooms
-                    },
-                    navigation: workflowNavigation,
-                    isEmbeddedTab: true
-                )
-                .environment(\.isWorkflowWorkspaceVisible, selectedTab == .workflows)
-                .toolbarVisibility(.visible, for: .tabBar)
-                .tabItem {
-                    Label("Workflows", symbol: .flowchart)
-                }
-                .badge(workflowSummary.badgeCount)
-                .tag(IOSRootTab.workflows)
-            }
+            )
             .onChange(of: selectedTab) { _, newTab in
+                roomNavigationEpoch.advance()
                 if newTab == .workflows {
                     IOSWorkflowTabRouting.syncHostForDirectTabEntry(
                         navigation: workflowNavigation,
@@ -622,6 +618,7 @@
                 await connectIfNeeded()
             }
             .onChange(of: roomsNavigationPath) {
+                roomNavigationEpoch.advance()
                 _ = pushService.consumePendingDeepLink()
             }
             .task(id: pushService.pendingDeepLink) {
@@ -632,6 +629,7 @@
                 }
             }
             .environment(\.agentWorkflowNavigation, workflowNavigation)
+            .environment(\.iosRoomNavigationEpoch, roomNavigationEpoch)
             .environment(\.openWorkflowsWindow) {
                 selectedTab = .workflows
             }

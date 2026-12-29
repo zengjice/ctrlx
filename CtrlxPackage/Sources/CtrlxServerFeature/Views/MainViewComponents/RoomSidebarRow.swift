@@ -2,6 +2,58 @@ import CtrlxCommon
 import CtrlxNetworking
 import SwiftUI
 
+/// Wraps a sidebar room button with a hover-revealed trailing New Note button
+/// while keeping the inner `Equatable` row content pure and fast to diff.
+struct SidebarRoomNewNoteContainer<Content: View>: View {
+    let roomName: String
+    let accessibilityID: String
+    let onNewNote: (() -> Void)?
+    @ViewBuilder let content: () -> Content
+    @State private var isRowHovered = false
+    @State private var isButtonHovered = false
+
+    var body: some View {
+        rowContent
+            .onHover { hovering in
+                isRowHovered = hovering
+                if !hovering {
+                    isButtonHovered = false
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var rowContent: some View {
+        let base = HStack(spacing: 2) {
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let onNewNote, isRowHovered {
+                Button(action: onNewNote) {
+                    Symbols.noteTextBadgePlus.image
+                        .font(.caption)
+                        .foregroundStyle(isButtonHovered ? .primary : .secondary)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            isButtonHovered ? Color.primary.opacity(0.08) : .clear,
+                            in: RoundedRectangle(cornerRadius: CtrlxCornerRadius.xs, style: .continuous)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("New Note")
+                .accessibilityLabel("New Note for \(roomName)")
+                .accessibilityIdentifier(accessibilityID)
+                .onHover { isButtonHovered = $0 }
+            }
+        }
+        if let onNewNote {
+            base.accessibilityAction(named: "New Note", onNewNote)
+        } else {
+            base
+        }
+    }
+}
+
 /// A row displaying a tmux session in the sidebar
 struct RoomSidebarRow: View, Equatable {
     @Environment(AppSettings.self) private var settings

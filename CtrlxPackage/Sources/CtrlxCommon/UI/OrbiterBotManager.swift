@@ -26,6 +26,7 @@ public struct OrbiterBotManager: View {
     private let drafts: OrbieChatDrafts?
     private let draftHost: String?
     private let currentConversationID: String?
+    private let directorySource: RoomDirectorySource?
     private let select: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var directory: OrbiterDirectory?
@@ -38,6 +39,7 @@ public struct OrbiterBotManager: View {
     @State private var report: String?
     @State private var history: [OrbieChatConversation] = []
     @State private var working = false
+    @State private var isCreatingDirectory = false
     @State private var issue: String?
     @State private var pendingState: OrbiterBot.State?
     @State private var confirmsClearBaseline = false
@@ -50,6 +52,7 @@ public struct OrbiterBotManager: View {
         drafts: OrbieChatDrafts? = nil,
         draftHost: String? = nil,
         currentConversationID: String? = nil,
+        directorySource: RoomDirectorySource? = nil,
         select: @escaping (String) -> Void
     ) {
         self.route = route
@@ -58,6 +61,7 @@ public struct OrbiterBotManager: View {
         self.drafts = drafts
         self.draftHost = draftHost
         self.currentConversationID = currentConversationID
+        self.directorySource = directorySource
         self.select = select
     }
 
@@ -90,6 +94,8 @@ public struct OrbiterBotManager: View {
                             bot: bot,
                             zone: directory.timeZoneID,
                             availableEngines: directory.availableEngines ?? [],
+                            directorySource: directorySource,
+                            isCreatingDirectory: $isCreatingDirectory,
                             nextRun: savedSchedule == bot.wrappedValue.schedule ? nextRun : nil,
                             report: $report,
                             canRunNow: supportsManagement && bot.wrappedValue.revision > 0 && bot.wrappedValue.kind != .vocabulary && bot.wrappedValue.effectiveState == .active,
@@ -136,7 +142,7 @@ public struct OrbiterBotManager: View {
                                     open(id)
                                 }
                             }
-                        }.disabled(working || bot.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || bot.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }.disabled(working || isCreatingDirectory || bot.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || bot.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
             }
@@ -151,7 +157,7 @@ public struct OrbiterBotManager: View {
         .confirmationDialog("Clear the saved comparison baseline? Future verified checks will start a fresh baseline. Saved chat messages are kept.", isPresented: $confirmsClearBaseline, titleVisibility: .visible) {
             Button("Clear Baseline", role: .destructive) { clearBaseline() }
         }
-        .interactiveDismissDisabled(working)
+        .interactiveDismissDisabled(working || isCreatingDirectory)
         .task { await load() }
         #if os(macOS)
             .frame(minWidth: 460, idealWidth: 490, minHeight: 400, idealHeight: 520)
@@ -418,6 +424,8 @@ private struct BotEditor: View {
     @Binding var bot: OrbiterBot
     let zone: String
     let availableEngines: [OrbiterEngineOption]
+    let directorySource: RoomDirectorySource?
+    @Binding var isCreatingDirectory: Bool
     let nextRun: Date?
     @Binding var report: String?
     let canRunNow: Bool
@@ -426,11 +434,16 @@ private struct BotEditor: View {
     let runNow: () -> Void
     @State private var referencesExpanded: Bool
     @State private var executionExpanded = false
+    @State private var showsDirectoryBrowser = false
+    @State private var draftDirectory = ""
+    @State private var includeHidden: Bool
 
     init(
         bot: Binding<OrbiterBot>,
         zone: String,
         availableEngines: [OrbiterEngineOption] = [],
+        directorySource: RoomDirectorySource? = nil,
+        isCreatingDirectory: Binding<Bool> = .constant(false),
         nextRun: Date?,
         report: Binding<String?>,
         canRunNow: Bool,
@@ -441,6 +454,8 @@ private struct BotEditor: View {
         self._bot = bot
         self.zone = zone
         self.availableEngines = availableEngines
+        self.directorySource = directorySource
+        self._isCreatingDirectory = isCreatingDirectory
         self.nextRun = nextRun
         self._report = report
         self.canRunNow = canRunNow
@@ -449,6 +464,12 @@ private struct BotEditor: View {
         self.runNow = runNow
         let value = bot.wrappedValue
         _referencesExpanded = State(initialValue: report.wrappedValue != nil || !value.memory.isEmpty || !value.materials.isEmpty)
+        _includeHidden = State(initialValue: FileOpeningPreferences.currentShowHiddenFilesByDefault())
+    }
+
+    private var initialBrowseDirectory: String {
+        let trimmed = bot.directory.trimmingCharacters(in: .whitespacesAndNewlines)
+        return RoomDirectoryPath.isValid(trimmed) ? trimmed : "~/"
     }
 
     private var engineChoices: [OrbiterEngineOption] {
@@ -550,7 +571,29 @@ private struct BotEditor: View {
             }
         }
         Section {
-            DisclosureGroup(isExpanded: $executionExpanded) {
+            Button {
+                executionExpanded.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Symbols.chevronRight.image
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(executionExpanded ? 90 : 0))
+                        .accessibilityHidden(true)
+                    Text("Advanced execution")
+                    Spacer()
+                    Text("\(bot.icon) · \(selectedEngineOption?.name ?? bot.engine)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("orbiter-bot-advanced-execution")
+            .accessibilityValue(executionExpanded ? "expanded" : "collapsed")
+
+            if executionExpanded {
                 VStack(alignment: .leading, spacing: 6) {
                     TextField("Icon", text: $bot.icon)
                     HStack(spacing: 6) {
@@ -564,6 +607,88 @@ private struct BotEditor: View {
                     Text("Use a single emoji or symbol without spaces.").font(.caption2).foregroundStyle(.secondary)
                 }
                 TextField("Working directory (default private)", text: $bot.directory)
+                    .autocorrectionDisabled()
+                #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                #endif
+                    .disabled(isCreatingDirectory)
+                    .accessibilityIdentifier("orbiter-bot-working-directory")
+                if let directorySource {
+                    Button {
+                        showsDirectoryBrowser.toggle()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Symbols.chevronRight.image
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .rotationEffect(.degrees(showsDirectoryBrowser ? 90 : 0))
+                                .accessibilityHidden(true)
+                            Text("Choose Directory…")
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isCreatingDirectory)
+                    .accessibilityIdentifier("orbiter-bot-choose-directory-toggle")
+                    .accessibilityValue(showsDirectoryBrowser ? "expanded" : "collapsed")
+                    .onChange(of: showsDirectoryBrowser) { _, expanded in
+                        if expanded, draftDirectory.isEmpty {
+                            draftDirectory = initialBrowseDirectory
+                        }
+                    }
+
+                    if showsDirectoryBrowser {
+                        VStack(alignment: .leading, spacing: 8) {
+                            TextField(
+                                "Directory on Host",
+                                text: $draftDirectory,
+                                prompt: Text(initialBrowseDirectory)
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                            #endif
+                                .disabled(isCreatingDirectory)
+                                .accessibilityIdentifier("orbiter-bot-directory-draft")
+                            RoomDirectoryBrowser(
+                                path: Binding(
+                                    get: { draftDirectory.isEmpty ? initialBrowseDirectory : draftDirectory },
+                                    set: { draftDirectory = $0 }
+                                ),
+                                source: directorySource,
+                                includeHidden: $includeHidden,
+                                isCreatingDirectory: $isCreatingDirectory
+                            )
+                            HStack {
+                                Button("Use This Directory") {
+                                    let chosen = draftDirectory.isEmpty ? initialBrowseDirectory : draftDirectory
+                                    bot.directory = chosen
+                                    showsDirectoryBrowser = false
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(
+                                    isCreatingDirectory
+                                        || !RoomDirectoryPath.isValid(draftDirectory.isEmpty ? initialBrowseDirectory : draftDirectory)
+                                )
+                                .accessibilityIdentifier("orbiter-bot-confirm-directory")
+                                if !bot.directory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Button("Use Default Private") {
+                                        bot.directory = ""
+                                        draftDirectory = ""
+                                        showsDirectoryBrowser = false
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .disabled(isCreatingDirectory)
+                                    .accessibilityIdentifier("orbiter-bot-reset-directory")
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
                 Picker("Engine", selection: $bot.engine) {
                     ForEach(engineChoices) { option in
                         Text(option.name).tag(option.id)
@@ -580,12 +705,6 @@ private struct BotEditor: View {
                     TextField("Provider ID (optional)", text: Binding(get: { bot.providerID ?? "" }, set: { bot.providerID = $0.isEmpty ? nil : $0 }))
                 }
                 Text("Changing the engine or workspace starts a fresh Agent on next use. Your messages and the old tab are kept.").font(.caption).foregroundStyle(.secondary)
-            } label: {
-                HStack {
-                    Text("Advanced execution")
-                    Spacer()
-                    Text("\(bot.icon) · \(selectedEngineOption?.name ?? bot.engine)").font(.caption).foregroundStyle(.secondary)
-                }
             }
         }
     }

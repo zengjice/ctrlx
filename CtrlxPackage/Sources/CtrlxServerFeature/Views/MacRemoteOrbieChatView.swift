@@ -278,7 +278,14 @@ struct RemoteOrbieConversation: View {
                     endpoint: endpoint,
                     drafts: drafts,
                     draftHost: host.id,
-                    currentConversationID: conversation
+                    currentConversationID: conversation,
+                    directorySource: .remote(
+                        hostID: host.id,
+                        connection: manager.connection(for: host.id),
+                        supportsBrowsing: coordinator.remoteRoomStore?.hostsSupportingDirectoryBrowsing.contains(host.id) == true,
+                        supportsCreation: coordinator.remoteRoomStore?.hostsSupportingDirectoryCreation.contains(host.id) == true,
+                        supportsWorktrees: false
+                    )
                 ) { id in
                     select(id)
                     refreshRevision += 1

@@ -25,6 +25,7 @@ struct MacOrbitersView: View {
     @State private var forkProvider: String?
     @State private var selectedConversationID: UUID?
     @State private var showsDirectories = false
+    @State private var includeHidden: Bool
     @State private var isCreatingDirectory = false
     @State private var notice: String?
     @State private var files: AgentMaterialFiles?
@@ -38,6 +39,7 @@ struct MacOrbitersView: View {
         self.service = service
         _selectedID = State(initialValue: initialSelection)
         _creationSource = State(initialValue: initialSource)
+        _includeHidden = State(initialValue: FileOpeningPreferences.currentShowHiddenFilesByDefault())
         self.requestedForkSource = requestedForkSource
     }
 
@@ -224,7 +226,12 @@ struct MacOrbitersView: View {
             TextField("Project directory", text: $service.draft.directory).accessibilityIdentifier("orbiter-directory")
             DisclosureGroup("Choose Directory…", isExpanded: $showsDirectories) {
                 if showsDirectories {
-                    RoomDirectoryBrowser(path: $service.draft.directory, source: coordinator.workflowAgentDirectorySource, isCreatingDirectory: $isCreatingDirectory)
+                    RoomDirectoryBrowser(
+                        path: $service.draft.directory,
+                        source: coordinator.workflowAgentDirectorySource,
+                        includeHidden: $includeHidden,
+                        isCreatingDirectory: $isCreatingDirectory
+                    )
                 }
             }
             DisclosureGroup("Source and selected materials") {
