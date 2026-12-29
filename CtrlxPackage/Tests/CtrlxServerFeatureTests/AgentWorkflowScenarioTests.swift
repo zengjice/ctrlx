@@ -79,6 +79,7 @@ struct AgentWorkflowScenarioTests {
         #expect(review.input.text.contains("this workflow's changes"))
         #expect(review.input.text.contains("Reuse unchanged evidence"))
         #expect(review.input.text.contains("give repro steps if writes are needed"))
+        #expect(review.input.text.contains("Verify context"))
         #expect(review.input.text.contains("reachable edge/concurrency/state/failure bugs"))
         #expect(review.input.text.contains("skip hypotheticals"))
         #expect(review.input.text.contains("(location, trigger, evidence)"))
@@ -88,11 +89,13 @@ struct AgentWorkflowScenarioTests {
         #expect(judge.completion == .explicit)
         #expect(judge.input.text.contains("skip heavy runs"))
         #expect(judge.input.text.contains("sibling paths to close together"))
+        #expect(judge.input.text.contains("only touched targets/checks; note reusable prior evidence"))
         #expect(judge.input.text.contains("2 consecutive rounds"))
         #expect(judge.input.text.contains("do not complete—summarize both sides and ask the user to rule"))
         #expect(repair.completion == .replyEnded)
         #expect(repair.input.text.contains("close sibling paths in one pass"))
-        #expect(repair.input.text.contains("one consolidated affected regression"))
+        #expect(repair.input.text.contains("focused checks for touched targets/paths"))
+        #expect(repair.input.text.contains("reuse prior evidence for untouched suites, platforms and read-only checks"))
         #expect(repair.input.text.contains("Reject, Needs context or user ruling"))
         if scenario == .feature {
             let defineAcceptance = try #require(draft.nodes.first { $0.name == "Define acceptance" })
@@ -119,7 +122,15 @@ struct AgentWorkflowScenarioTests {
         let withCommit = try scenario.definition(hostID: hostID, commit: true)
         #expect(withCommit.nodes.dropLast().map(\.input.text) == draft.nodes.dropLast().map(\.input.text))
         let commit = try #require(withCommit.nodes.last)
-        #expect(commit.completion == .explicit && commit.input.text.contains("diff changed") && commit.input.text.contains(scenario.deliverable))
+        #expect(commit.input.text.split(whereSeparator: \.isWhitespace).count <= 80, "\(scenario.id)/Commit")
+        #expect(
+            commit.completion == .explicit
+                && commit.input.text.contains("diff changed")
+                && commit.input.text.contains("final read-only hygiene/boundary checks without editing files")
+                && commit.input.text.contains("if any check fails, do not commit or complete—report the failure and wait")
+                && commit.input.text.contains("Otherwise commit reviewed changes locally")
+                && commit.input.text.contains(scenario.deliverable)
+        )
     }
 
     @Test
@@ -168,7 +179,7 @@ struct AgentWorkflowScenarioTests {
              .investigation,
              .codeReview: nil
         }
-        #expect(AgentWorkflowScenario.currentVersion == 6)
+        #expect(AgentWorkflowScenario.currentVersion == 7)
         #expect(scenario.defaultMaximumRounds() == expectedRounds)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("ledger.json")
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
@@ -405,7 +416,7 @@ struct AgentWorkflowScenarioTests {
         for item in templates {
             let entry = try #require(item.objectValue)
             let id = try #require(entry["id"]?.stringValue)
-            #expect(entry["version"] == .int(6))
+            #expect(entry["version"] == .int(7))
             let expected = try #require(expectedListRounds[id])
             #expect(entry["loop_max_rounds"] == (expected.map(JSONValue.int) ?? .null), "Unexpected CLI loop_max_rounds for \(id)")
         }
@@ -416,11 +427,11 @@ struct AgentWorkflowScenarioTests {
             let rawDef = try #require(response.result?["definition"])
             let draft = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(rawDef))
             let expected = try #require(expectedListRounds[scenario.id])
-            #expect(draft.template?.version == 6)
+            #expect(draft.template?.version == 7)
             #expect(draft.loop?.maximumRounds == expected)
         }
 
-        // Release with publish=true (both default artifacts and --no-artifacts) uses 10 rounds at v6.
+        // Release with publish=true (both default artifacts and --no-artifacts) uses 10 rounds at v7.
         for requiresArtifacts in [true, false] {
             let response = await call(
                 "workflow.template",
@@ -429,7 +440,7 @@ struct AgentWorkflowScenarioTests {
             #expect(response.ok)
             let rawDef = try #require(response.result?["definition"])
             let draft = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(rawDef))
-            #expect(draft.template?.version == 6)
+            #expect(draft.template?.version == 7)
             #expect(draft.loop?.maximumRounds == 10)
             #expect(draft.nodes.first { $0.kind == .approval }?.requiresArtifacts == requiresArtifacts)
         }
