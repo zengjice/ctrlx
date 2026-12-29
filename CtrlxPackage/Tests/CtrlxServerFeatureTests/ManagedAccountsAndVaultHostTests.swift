@@ -1,5 +1,6 @@
 #if os(macOS)
     import AntigravityPluginCore
+    import AppKit
     import ClaudeCodePluginCore
     import CodexPluginCore
     @testable import CtrlxCommon
@@ -10,6 +11,7 @@
     import CtrlxVaultProtocol
     import Dependencies
     import Foundation
+    import SwiftUI
     import Testing
     @testable import CtrlxServerFeature
 
@@ -2685,11 +2687,11 @@
                 let coordinator = AppCoordinator()
                 coordinator.ctrlxPaths = paths
 
-                // 1. Enriched presentation exposes google, google:g1, adc, and legacy gemini with legacy default resolved.
+                // 1. Enriched presentation exposes google, google:g1, and legacy gemini (ADC hidden when not configured).
                 let initial = coordinator.enrichedProviderPresentation(id: "antigravity")
                 #expect(initial.options.contains(where: { $0.id == "google" && $0.kind == .officialSubscription }))
                 #expect(initial.options.contains(where: { $0.id == "google:g1" && $0.name == "Google · Work Google" }))
-                #expect(initial.options.contains(where: { $0.id == "adc" && $0.kind == nil }))
+                #expect(!initial.options.contains(where: { $0.id == "adc" }))
                 #expect(initial.options.contains(where: { $0.id == "gemini" && $0.kind == .customAPI }))
                 #expect(initial.defaultProviderID == "gemini")
 
@@ -2896,18 +2898,19 @@
                 let coordinator = AppCoordinator()
                 coordinator.ctrlxPaths = paths
 
-                // 1. Fresh Antigravity with zero custom providers must NOT expose legacy "gemini" or a phantom Custom API section.
+                // 1. Fresh Antigravity with zero custom providers must NOT expose legacy "gemini", unconfigured "adc", or a phantom Custom API section.
                 try JSONEncoder().encode(AntigravitySettings()).write(to: agySettingsURL)
                 let fresh = coordinator.enrichedProviderPresentation(id: "antigravity")
-                #expect(fresh.options.map(\.id) == ["google", "adc"])
+                #expect(fresh.options.map(\.id) == ["google"])
                 let freshAgent = RoomLaunchAgent(id: "antigravity", name: "Antigravity CLI", providers: fresh.options, defaultProviderID: fresh.defaultProviderID)
                 #expect(AgentLaunchProviderPicker.groupedSections(for: freshAgent) == nil)
 
                 // 2. Reproducing screenshot: user added custom Vault provider "Gemini API" (UUID id) with NO legacy key.
-                //    Custom API section must show ONLY the user's "Gemini API [Vault · Touch ID]", never "Gemini API key [Legacy]".
+                //    Custom API section must show ONLY the user's "Gemini API [Vault · Touch ID]", never "Gemini API key [Legacy]" or "ADC" ("Other").
                 try JSONEncoder().encode(AntigravitySettings(providers: [userProfile])).write(to: agySettingsURL)
                 let withUserCustom = coordinator.enrichedProviderPresentation(id: "antigravity")
                 #expect(!withUserCustom.options.contains(where: { $0.id == "gemini" }))
+                #expect(!withUserCustom.options.contains(where: { $0.id == "adc" }))
                 let launchAgent = RoomLaunchAgent(
                     id: "antigravity",
                     name: "Antigravity CLI",
@@ -2915,7 +2918,7 @@
                     defaultProviderID: withUserCustom.defaultProviderID
                 )
                 let sections = try #require(AgentLaunchProviderPicker.groupedSections(for: launchAgent))
-                #expect(sections.map(\.title) == ["Subscriptions", "Custom API", "Other"])
+                #expect(sections.map(\.title) == ["Subscriptions", "Custom API"])
                 let customSection = try #require(sections.first(where: { $0.title == "Custom API" }))
                 #expect(customSection.providers.count == 1)
                 #expect(customSection.providers.first?.id == userProfile.id)
@@ -5120,6 +5123,341 @@
                 #expect(preserved.autoRun == true)
                 #expect(preserved.defaultProviderID == customID)
                 #expect(preserved.providers.map(\.id) == [customID])
+            }
+        }
+
+        @Test("AC-1/AC-2/AC-6/AC-7: Antigravity Settings hides ADC & CLI config, avoids disk writes on open, keeps implicit native vs explicit official with rollback, and Traex keeps CLI config")
+        func settingsHidesADCAndRedundantCLIConfigWithImplicitNativeRollbackAndTraexPreservation() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent("ctrlx-settings-provider-ui-\(UUID())")
+            let paths = CtrlxPaths(stateRootOverride: root)
+            let ctrlxRoot = root.appendingPathComponent(".cx", isDirectory: true)
+            let agySettingsDir = root.appendingPathComponent("plugins/antigravity", isDirectory: true)
+            let agySettingsURL = agySettingsDir.appendingPathComponent("settings.json")
+            try fm.createDirectory(at: agySettingsDir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: root) }
+
+            let registry = AccountRegistry(ctrlxRootDirectory: ctrlxRoot, homeDirectory: root)
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: ctrlxRoot)
+            let failSetDefault = LockIsolated(true)
+            var registryClient = AccountRegistryClient.backed(by: registry)
+            let realSetDefault = registryClient.setDefaultAccount
+            registryClient.setDefaultAccount = { pluginID, accountID in
+                if failSetDefault.value {
+                    throw VaultError.processFailure("Injected registry write failure")
+                }
+                try realSetDefault(pluginID, accountID)
+            }
+
+            func allNodes(_ rootNode: NSObject) -> [NSObject] {
+                var queue = [rootNode], result: [NSObject] = [], seen = Set<ObjectIdentifier>()
+                while !queue.isEmpty {
+                    let node = queue.removeFirst()
+                    guard seen.insert(ObjectIdentifier(node)).inserted else { continue }
+                    if let view = node as? NSView, view.isHiddenOrHasHiddenAncestor { continue }
+                    result.append(node)
+                    let childrenSel = NSSelectorFromString("accessibilityChildren")
+                    if node.responds(to: childrenSel), let kids = node.perform(childrenSel)?.takeUnretainedValue() as? [NSObject] {
+                        queue += kids
+                    }
+                    queue += (node as? NSView)?.subviews.filter { !$0.isHidden } ?? []
+                }
+                return result
+            }
+            func accessibilityNodes(_ rootNode: NSObject) -> [NSObject] {
+                var queue = [rootNode], result: [NSObject] = [], seen = Set<ObjectIdentifier>()
+                while !queue.isEmpty {
+                    let node = queue.removeFirst()
+                    guard seen.insert(ObjectIdentifier(node)).inserted else { continue }
+                    result.append(node)
+                    let childrenSel = NSSelectorFromString("accessibilityChildren")
+                    if node.responds(to: childrenSel), let kids = node.perform(childrenSel)?.takeUnretainedValue() as? [NSObject] {
+                        queue += kids
+                    }
+                }
+                return result
+            }
+            func attr(_ name: String, _ node: NSObject) -> String? {
+                let sel = NSSelectorFromString(name)
+                return node.responds(to: sel) ? node.perform(sel)?.takeUnretainedValue() as? String : nil
+            }
+            func allTextValues(_ rootNode: NSObject) -> [String] {
+                allNodes(rootNode).flatMap { [attr("accessibilityValue", $0), attr("accessibilityLabel", $0), attr("accessibilityTitle", $0)].compactMap { $0 } }
+            }
+            func press(_ node: NSObject) -> Bool {
+                let sel = NSSelectorFromString("accessibilityPerformPress")
+                guard node.responds(to: sel), let imp = node.method(for: sel) else { return false }
+                return unsafeBitCast(imp, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(node, sel)
+            }
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = registryClient
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[SecretsService.self] = .inMemory()
+                $0[VaultHelperClient.self] = .testValue
+                $0[StopFinalityClassifier.self].availability = { .unsupported }
+                $0[ProcessRunner.self].run = { _, _, _, _ in ProcessResult(exitCode: 0, stdout: Data(), stderr: Data()) }
+            } operation: {
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = paths
+                let pluginReg = PluginRegistry()
+                pluginReg.installCoreForTesting("antigravity", core: AntigravityPluginCore(sidecar: StubAntigravitySidecar()))
+                pluginReg.installCoreForTesting("codex", core: CodexPluginCore(distribution: .codex))
+                pluginReg.installCoreForTesting("claude-code", core: ClaudeCodePluginCore())
+                pluginReg.installCoreForTesting("traex", core: CodexPluginCore(distribution: .traex))
+                coordinator.pluginRegistry = pluginReg
+                defer {
+                    Task {
+                        await pluginReg.disable("antigravity")
+                        await pluginReg.disable("codex")
+                        await pluginReg.disable("claude-code")
+                        await pluginReg.disable("traex")
+                    }
+                }
+
+                // 1. Fresh Antigravity: ADC hidden; explicit default_provider_id or native_authentication == "adc" exposes it.
+                #expect(coordinator.enrichedProviderPresentation(id: "antigravity").options.map(\.id) == ["google"])
+                try JSONEncoder().encode(AntigravitySettings(nativeAuthentication: "adc")).write(to: agySettingsURL)
+                let withLegacyADC = coordinator.enrichedProviderPresentation(id: "antigravity")
+                #expect(withLegacyADC.options.map(\.id) == ["google", "adc"])
+                #expect(withLegacyADC.defaultProviderID == "adc")
+                try fm.removeItem(at: agySettingsURL)
+                #expect(!fm.fileExists(atPath: agySettingsURL.path))
+
+                // 2. Open AgentsSettingsView on untouched Antigravity (defaultProviderID == nil):
+                //    zero disk writes on open, Picker hides "Current CLI configuration" & "ADC",
+                //    shows implicit-native notice + explicit "Use Google (official login)" button,
+                //    and hides "Current CLI configuration" Model Shortcuts row.
+                let drafts = SettingsDrafts()
+                drafts.selectedPluginID = "antigravity"
+                let host = NSHostingView(rootView: AgentsSettingsView(drafts: drafts).environment(coordinator).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 1000), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer { window.close() }
+
+                for _ in 0..<80 {
+                    if allNodes(host).contains(where: { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity" }) {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                #expect(!fm.fileExists(atPath: agySettingsURL.path))
+                #expect(!fm.fileExists(atPath: registry.accountsFileURL.path))
+
+                // Verify Launch Default Provider option lists directly via the view's single-source-of-truth builder.
+                let freshAgyEntries = AgentsSettingsView.launchDefaultProviderEntries(
+                    pluginID: "antigravity",
+                    builtInProvider: AntigravitySettings.builtInProvider,
+                    managedOptions: [.init(id: "google:g1", name: "Google · Work", kind: .officialSubscription)],
+                    customProviders: [("gw", "Gemini API")],
+                    currentDefaultProviderID: nil,
+                    showLegacyGeminiEntry: false
+                )
+                #expect(freshAgyEntries.map(\.providerID) == ["google", "google:g1", "gw"])
+                #expect(!freshAgyEntries.contains { $0.providerID == nil || $0.providerID == "adc" })
+
+                let configuredADCAgyEntries = AgentsSettingsView.launchDefaultProviderEntries(
+                    pluginID: "antigravity",
+                    builtInProvider: AntigravitySettings.builtInProvider,
+                    managedOptions: [],
+                    customProviders: [],
+                    currentDefaultProviderID: "adc",
+                    showLegacyGeminiEntry: false
+                )
+                #expect(configuredADCAgyEntries.map(\.providerID) == ["google", "adc"])
+
+                let codexEntries = AgentsSettingsView.launchDefaultProviderEntries(
+                    pluginID: "codex",
+                    builtInProvider: CodexSettings.builtInProvider,
+                    managedOptions: [],
+                    customProviders: [("or", "OpenRouter")],
+                    currentDefaultProviderID: nil,
+                    showLegacyGeminiEntry: false
+                )
+                #expect(codexEntries.map(\.providerID) == ["openai", "or"])
+                #expect(!codexEntries.contains { $0.providerID == nil })
+
+                let claudeEntries = AgentsSettingsView.launchDefaultProviderEntries(
+                    pluginID: "claude-code",
+                    builtInProvider: ClaudeCodeSettings.builtInProvider,
+                    managedOptions: [],
+                    customProviders: [],
+                    currentDefaultProviderID: nil,
+                    showLegacyGeminiEntry: false
+                )
+                #expect(claudeEntries.map(\.providerID) == ["anthropic"])
+                #expect(!claudeEntries.contains { $0.providerID == nil })
+
+                let traexEntries = AgentsSettingsView.launchDefaultProviderEntries(
+                    pluginID: "traex",
+                    builtInProvider: nil,
+                    managedOptions: [],
+                    customProviders: [("team", "Team")],
+                    currentDefaultProviderID: nil,
+                    showLegacyGeminiEntry: false
+                )
+                #expect(traexEntries.map(\.providerID) == [nil, "team"])
+                #expect(traexEntries.first?.title == "Current CLI configuration")
+
+                // Verify live rendered accessibility values in NSHostingView.
+                let agyPickerNode = try #require(accessibilityNodes(host).first { attr("accessibilityIdentifier", $0) == "agentDefaultProvider-antigravity" })
+                #expect(attr("accessibilityValue", agyPickerNode) == "Google (official login)")
+                // Exclusion: Antigravity "Execution mode" keeps "Current CLI configuration".
+                #expect(accessibilityNodes(host).contains {
+                    attr("accessibilityRole", $0) == NSAccessibility.Role.popUpButton.rawValue
+                        && attr("accessibilityIdentifier", $0) != "agentDefaultProvider-antigravity"
+                        && attr("accessibilityValue", $0) == "Current CLI configuration"
+                })
+
+                let textsBefore = allTextValues(host)
+                #expect(textsBefore.contains { $0.contains("Not explicitly configured") })
+                #expect(!textsBefore.contains { $0.contains("Application Default Credentials (ADC)") })
+                #expect(!textsBefore.contains("Default model shortcuts for Current CLI configuration"))
+                #expect(textsBefore.contains("Default model shortcuts for Google (official login)"))
+
+                // 3. Wait for loadSettings() to finish (`isLoaded == true`, shown by CLI status text),
+                //    then test failure rollback: clicking explicit official button while registry throws
+                //    restores implicit-native UI & shows error.
+                for _ in 0..<120 {
+                    host.layoutSubtreeIfNeeded()
+                    host.window?.layoutIfNeeded()
+                    let values = allTextValues(host)
+                    if values.contains("Available") || values.contains("Not found") {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                let useOfficialBtn = try #require(
+                    accessibilityNodes(host).first {
+                        attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity"
+                            && attr("accessibilityRole", $0) == NSAccessibility.Role.button.rawValue
+                    } ?? accessibilityNodes(host).first {
+                        attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity"
+                    }
+                )
+                #expect(press(useOfficialBtn))
+                for _ in 0..<120 {
+                    host.layoutSubtreeIfNeeded()
+                    if allTextValues(host).contains(where: { $0.contains("Injected registry write failure") }) {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                #expect(allTextValues(host).contains { $0.contains("Injected registry write failure") })
+                #expect(accessibilityNodes(host).contains { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity" })
+                #expect(coordinator.enrichedProviderPresentation(id: "antigravity").defaultProviderID == nil)
+
+                // 4. Success: clicking explicit official button persists default == "google" and hides implicit-native notice/button.
+                failSetDefault.setValue(false)
+                let retryBtn = try #require(
+                    accessibilityNodes(host).first {
+                        attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity"
+                            && attr("accessibilityRole", $0) == NSAccessibility.Role.button.rawValue
+                    } ?? accessibilityNodes(host).first {
+                        attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity"
+                    }
+                )
+                #expect(press(retryBtn))
+                for _ in 0..<120 {
+                    host.layoutSubtreeIfNeeded()
+                    host.window?.layoutIfNeeded()
+                    if coordinator.enrichedProviderPresentation(id: "antigravity").defaultProviderID == "google"
+                        && !accessibilityNodes(host).contains(where: { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity" }) {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                #expect(coordinator.enrichedProviderPresentation(id: "antigravity").defaultProviderID == "google")
+                #expect(!accessibilityNodes(host).contains { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity" })
+
+                // 5. R04: Codex and Claude Code also show implicit-native notice & explicit Official button when unconfigured,
+                //    with zero disk writes on open, persist on click, and accurate delete-provider confirmation copy.
+                #expect(AgentsSettingsView.deleteProviderConfirmationMessage(
+                    providerName: "OpenRouter",
+                    pluginID: "codex",
+                    builtInProvider: CodexSettings.builtInProvider
+                ).contains("your native codex CLI environment"))
+                #expect(AgentsSettingsView.deleteProviderConfirmationMessage(
+                    providerName: "DeepSeek",
+                    pluginID: "claude-code",
+                    builtInProvider: ClaudeCodeSettings.builtInProvider
+                ).contains("your native claude CLI environment"))
+                #expect(AgentsSettingsView.deleteProviderConfirmationMessage(
+                    providerName: "Gateway",
+                    pluginID: "antigravity",
+                    builtInProvider: AntigravitySettings.builtInProvider
+                ).contains("your native agy CLI environment"))
+                #expect(AgentsSettingsView.deleteProviderConfirmationMessage(
+                    providerName: "Team",
+                    pluginID: "traex",
+                    builtInProvider: nil
+                ).contains("the current CLI configuration"))
+
+                for (targetPluginID, cliName, officialID) in [
+                    ("codex", "codex", "openai"),
+                    ("claude-code", "claude", "anthropic"),
+                ] {
+                    let pluginSettingsURL = root.appendingPathComponent("plugins/\(targetPluginID)/settings.json")
+                    #expect(!fm.fileExists(atPath: pluginSettingsURL.path))
+                    drafts.selectedPluginID = targetPluginID
+                    for _ in 0..<120 {
+                        host.layoutSubtreeIfNeeded()
+                        host.window?.layoutIfNeeded()
+                        let values = allTextValues(host)
+                        if accessibilityNodes(host).contains(where: { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-\(targetPluginID)" })
+                            && (values.contains("Available") || values.contains("Not found")) {
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(25))
+                    }
+                    #expect(!fm.fileExists(atPath: pluginSettingsURL.path))
+                    #expect(allTextValues(host).contains { $0.contains("follow your native \(cliName) CLI environment") })
+                    #expect(coordinator.enrichedProviderPresentation(id: targetPluginID).defaultProviderID == nil)
+
+                    let officialBtn = try #require(
+                        accessibilityNodes(host).first {
+                            attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-\(targetPluginID)"
+                                && attr("accessibilityRole", $0) == NSAccessibility.Role.button.rawValue
+                        } ?? accessibilityNodes(host).first {
+                            attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-\(targetPluginID)"
+                        }
+                    )
+                    #expect(press(officialBtn))
+                    for _ in 0..<120 {
+                        host.layoutSubtreeIfNeeded()
+                        host.window?.layoutIfNeeded()
+                        if coordinator.enrichedProviderPresentation(id: targetPluginID).defaultProviderID == officialID
+                            && !accessibilityNodes(host).contains(where: { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-\(targetPluginID)" }) {
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(25))
+                    }
+                    #expect(coordinator.enrichedProviderPresentation(id: targetPluginID).defaultProviderID == officialID)
+                    #expect(!accessibilityNodes(host).contains { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-\(targetPluginID)" })
+                }
+
+                // 6. Traex (no built-in Official) retains "Current CLI configuration" in both Launch Default Provider and Model Shortcuts
+                //    and does NOT show the implicit-native Official button.
+                drafts.selectedPluginID = "traex"
+                for _ in 0..<60 {
+                    host.layoutSubtreeIfNeeded()
+                    if accessibilityNodes(host).contains(where: { attr("accessibilityIdentifier", $0) == "agentDefaultProvider-traex" }) {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                let traexPickerNode = try #require(accessibilityNodes(host).first { attr("accessibilityIdentifier", $0) == "agentDefaultProvider-traex" })
+                #expect(attr("accessibilityValue", traexPickerNode) == "Current CLI configuration")
+                #expect(!accessibilityNodes(host).contains { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-traex" })
+                #expect(allTextValues(host).contains("Default model shortcuts for Current CLI configuration"))
             }
         }
     }

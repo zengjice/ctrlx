@@ -210,12 +210,16 @@ public struct ClaudeCodeSettings: Codable, Sendable, Equatable {
     }
 
     public func modelShortcuts(forProviderID providerID: String?) -> AgentModelShortcuts {
-        let id = providerID ?? resolvedDefaultProviderID ?? ""
+        let id = providerID ?? resolvedDefaultProviderID ?? Self.builtInProviderID
         if let saved = modelShortcutDefaults[id] {
             return saved
         }
+        let isOfficial = id == Self.builtInProviderID || id.hasPrefix("\(Self.builtInProviderID):")
         if id.hasPrefix("\(Self.builtInProviderID):"), let builtIn = modelShortcutDefaults[Self.builtInProviderID] {
             return builtIn
+        }
+        if isOfficial, let legacyEmpty = modelShortcutDefaults[""] {
+            return legacyEmpty
         }
         return .init()
     }

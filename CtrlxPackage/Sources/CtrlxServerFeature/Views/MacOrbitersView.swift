@@ -61,6 +61,27 @@ struct MacOrbitersView: View {
         return coordinator.localAgentLaunchAgents().first { $0.id == pluginID }
     }
 
+    private var forkSourceProviderID: String? {
+        let pluginID = forkEngine?.id
+        let raw: String?
+        if let paneID = requestedForkSource?.paneID ?? coordinator.orbie?.instance?.paneID,
+           let live = coordinator.resolvePaneAccountIdentity(paneID: paneID).providerID,
+           !live.isEmpty {
+            raw = live
+        } else if requestedForkSource == nil,
+                  let created = coordinator.orbie?.record?.creation?.providerID,
+                  !created.isEmpty {
+            raw = created
+        } else {
+            raw = nil
+        }
+        guard let raw else { return nil }
+        if pluginID == "antigravity", raw == "cli" {
+            return "google"
+        }
+        return raw
+    }
+
     private var availableConversations: [AgentWorkflowInstance] {
         let associated = Set(service.agents.compactMap(\.agentID) + [coordinator.orbie?.record?.target?.agentID].compactMap { $0 })
         return service.instances.filter { $0.capabilities != nil && !associated.contains($0.agentID) }
@@ -189,7 +210,8 @@ struct MacOrbitersView: View {
         .textFieldStyle(.roundedBorder)
         .disabled(service.isBusy)
         .onChange(of: selectedEngine?.id, initial: true) { providerID = selectedEngine?.initialProviderID }
-        .onChange(of: forkEngine?.id) { forkProvider = nil }
+        .onChange(of: forkEngine?.id, initial: true) { forkProvider = forkSourceProviderID }
+        .onChange(of: forkSourceProviderID) { forkProvider = forkSourceProviderID }
     }
 
     private var newConversationForm: some View {
@@ -234,7 +256,7 @@ struct MacOrbitersView: View {
             if creationSource == .fork {
                 LabeledContent("Engine", value: engine.name)
                 if !engine.providers.isEmpty {
-                    providerPicker(engine, selection: $forkProvider, defaultLabel: "Current CLI configuration")
+                    forkProviderPicker(engine, selection: $forkProvider)
                 }
             } else {
                 Picker("Engine", selection: Binding(get: { selectedEngine?.id }, set: { engineID = $0 })) {
@@ -251,10 +273,22 @@ struct MacOrbitersView: View {
         }
     }
 
-    private func providerPicker(_ engine: RoomLaunchAgent, selection: Binding<String?>, defaultLabel: String) -> some View {
-        Picker("Provider", selection: selection) {
-            Text(defaultLabel).tag(String?.none)
+    private func forkProviderPicker(_ engine: RoomLaunchAgent, selection: Binding<String?>) -> some View {
+        let sourceSettings = AgentForkPreparation.SourceSettings(providerID: forkSourceProviderID, modelSelection: nil)
+        let cliOptionLabel = AgentForkPanel.cliConfigurationOptionLabel(
+            providers: engine.providers,
+            sourceSettings: sourceSettings,
+            selectedProviderID: selection.wrappedValue,
+            isCrossAgentHandoff: false
+        )
+        return Picker("Provider", selection: selection) {
             ForEach(engine.providers) { Text($0.name).tag(Optional($0.id)) }
+            if let sourceID = forkSourceProviderID, !engine.providers.contains(where: { $0.id == sourceID }) {
+                Text(AgentForkPanel.fallbackProviderDisplayName(for: sourceID, pluginID: engine.id)).tag(Optional(sourceID))
+            }
+            if let cliOptionLabel {
+                Text(cliOptionLabel).tag(String?.none)
+            }
         }.accessibilityIdentifier("orbiter-provider")
     }
 

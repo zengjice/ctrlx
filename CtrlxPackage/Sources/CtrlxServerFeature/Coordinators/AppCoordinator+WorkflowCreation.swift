@@ -274,10 +274,12 @@ extension AppCoordinator {
                     throw AgentWorkflowStartRejection("\(role.name) (\(spec.pluginID)): Engine does not support Provider selection.")
                 }
                 let options = await selector.providerOptions()
-                // D02: Preserve compatibility with saved Antigravity workflows
-                // that explicitly recorded legacy `"cli"` (now mapped to `"google"`).
+                // D02 / ADC compat: Preserve saved Antigravity workflows that
+                // recorded legacy `"cli"` (mapped to `"google"`) or explicit
+                // `"adc"` even when ADC is hidden from default provider pickers.
                 let normalizedProviderID = (spec.pluginID == "antigravity" && providerID == "cli") ? "google" : providerID
-                guard options.contains(where: { $0.id == providerID || $0.id == normalizedProviderID }) else {
+                let isLegacyAntigravityADC = spec.pluginID == "antigravity" && providerID == "adc"
+                guard isLegacyAntigravityADC || options.contains(where: { $0.id == providerID || $0.id == normalizedProviderID }) else {
                     throw AgentWorkflowStartRejection("\(role.name) (\(spec.pluginID)): Selected Provider '\(providerID)' is no longer available.")
                 }
             }
@@ -467,7 +469,7 @@ extension AppCoordinator {
                 orbieDirectory: orbieDirectory,
                 roleName: roleName
             )
-            let shortcutDefaults = newAgentModelShortcuts(pluginID: spec.pluginID, providerID: spec.providerID)
+            let shortcutDefaults: AgentModelShortcuts
             let createdPaneID: String
             let createdServerID: String
             let createdDir: String?
@@ -493,7 +495,7 @@ extension AppCoordinator {
                     windowName: roleName,
                     modelSelection: validatedModel
                 )
-                createdPaneID = try await TmuxWindowCreation.create(
+                let created = try await TmuxWindowCreation.createWithResolvedProvider(
                     request,
                     core: core,
                     tmux: tmuxService,
@@ -504,8 +506,14 @@ extension AppCoordinator {
                     trustLease: launchTrustLease,
                     beforeCreate: verifyBeforeLaunch
                 )
+                createdPaneID = created.paneID
                 createdServerID = session.identity.serverID
                 createdDir = verifiedDir
+                shortcutDefaults = newAgentModelShortcuts(
+                    pluginID: spec.pluginID,
+                    providerID: created.resolvedProviderID ?? spec.providerID,
+                    workingDirectory: verifiedDir
+                )
             } else {
                 let prepared = try await RoomLaunchPreparation.prepare(
                     path: resolved.workingDirectory,
@@ -522,6 +530,12 @@ extension AppCoordinator {
                         roleName: roleName
                     )
                 }
+                shortcutDefaults = newAgentModelShortcuts(
+                    pluginID: spec.pluginID,
+                    providerID: spec.providerID,
+                    workingDirectory: prepared.workingDirectory ?? resolved.workingDirectory,
+                    prepared: prepared
+                )
                 try await verifyBeforeLaunch()
                 let launch = try tmuxService.agentLaunch(prepared)
                 let promptLaunch: TmuxService.AgentPromptLaunchContext? = if launch != nil, let directory = prepared.workingDirectory {

@@ -34,6 +34,63 @@
         @State private var pluginToRemove: String?
         @State private var showRemoveConfirmation = false
 
+        struct LaunchDefaultProviderEntry: Equatable, Identifiable {
+            let providerID: String?
+            let title: String
+            var id: String { providerID ?? "__cli_default__" }
+        }
+
+        static func launchDefaultProviderEntries(
+            pluginID: String,
+            builtInProvider: AgentProviderOption?,
+            managedOptions: [AgentProviderOption],
+            customProviders: [(id: String, name: String)],
+            currentDefaultProviderID: String?,
+            showLegacyGeminiEntry: Bool
+        ) -> [LaunchDefaultProviderEntry] {
+            var entries: [LaunchDefaultProviderEntry] = []
+            if builtInProvider == nil {
+                entries.append(.init(providerID: nil, title: "Current CLI configuration"))
+            }
+            if let builtInProvider {
+                entries.append(.init(providerID: builtInProvider.id, title: builtInProvider.name))
+            }
+            entries.append(contentsOf: managedOptions.map {
+                .init(providerID: $0.id, title: $0.name)
+            })
+            if pluginID == AntigravityPluginCore.pluginID,
+               currentDefaultProviderID == AntigravitySettings.adcProviderID {
+                entries.append(.init(
+                    providerID: AntigravitySettings.adcProviderID,
+                    title: AntigravitySettings.adcProvider.name
+                ))
+            }
+            entries.append(contentsOf: customProviders.map {
+                .init(providerID: $0.id, title: $0.name.isEmpty ? "Unnamed Provider" : $0.name)
+            })
+            if showLegacyGeminiEntry {
+                entries.append(.init(
+                    providerID: AntigravitySettings.legacyGeminiProviderID,
+                    title: AntigravitySettings.legacyGeminiProvider.name
+                ))
+            }
+            return entries
+        }
+
+        static func deleteProviderConfirmationMessage(
+            providerName: String,
+            pluginID: String,
+            builtInProvider: AgentProviderOption?
+        ) -> String {
+            let fallbackDestination: String = switch pluginID {
+            case CodexPluginCore.pluginID: "your native codex CLI environment"
+            case ClaudeCodePluginCore.pluginID: "your native claude CLI environment"
+            case AntigravityPluginCore.pluginID: "your native agy CLI environment"
+            default: builtInProvider?.name ?? "the current CLI configuration"
+            }
+            return "This removes \(providerName), its stored API key and its model shortcuts. If it is the launch default, launches using the default will return to \(fallbackDestination)."
+        }
+
         public init() {
             self.drafts = SettingsDrafts()
         }
@@ -423,8 +480,13 @@
                         }
                         Text("Applies to new sessions, including those started from paired devices. Use the exact name shown by agy agents. Existing sessions keep their current mode and agent.")
                             .font(.caption).foregroundStyle(.secondary)
-                        Text("Application Default Credentials (ADC) uses Google credentials configured on this Host; CtrlX stores only their location. Default ~/.gemini sign-in remains owned by the native agy CLI.")
-                            .font(.caption).foregroundStyle(.secondary)
+                        if defaultProviderID == AntigravitySettings.adcProviderID {
+                            Text("Application Default Credentials (ADC) uses Google credentials configured on this Host; CtrlX stores only their location. Default ~/.gemini sign-in remains owned by the native agy CLI.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("Default ~/.gemini sign-in remains owned by the native agy CLI.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }
 
@@ -762,18 +824,59 @@
                 .accessibilityIdentifier("agentConfirmDeleteProvider-\(pluginID)")
                 Button("Cancel", role: .cancel) { providerToDelete = nil }
             } message: { provider in
-                Text("This removes \(provider.name), its stored API key and its model shortcuts. If it is the launch default, launches using the default will return to the current CLI configuration.")
+                Text(AgentsSettingsView.deleteProviderConfirmationMessage(
+                    providerName: provider.name,
+                    pluginID: pluginID,
+                    builtInProvider: builtInProvider
+                ))
             }
         }
 
         // MARK: - Computed helpers
 
+        private func applyDefaultProviderSelection(_ newValue: String?) {
+            guard isLoaded else { return }
+            if ManagedAccountPlugin(rawValue: pluginID) != nil {
+                let committed = coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID
+                guard committed != newValue else {
+                    defaultProviderID = committed
+                    return
+                }
+                defaultProviderID = newValue
+                let targetID = pluginID
+                Task {
+                    do {
+                        try await coordinator.setDefaultProviderSelection(pluginID: targetID, providerID: newValue)
+                        writeError = nil
+                    } catch {
+                        writeError = error.localizedDescription
+                        defaultProviderID = coordinator.enrichedProviderPresentation(id: targetID).defaultProviderID
+                    }
+                }
+            } else {
+                defaultProviderID = newValue
+                persist()
+            }
+        }
+
         private func modelShortcuts(forProviderID providerID: String?) -> AgentModelShortcuts {
-            guard pluginID == CodexPluginCore.pluginID else { return modelShortcutDefaults[providerID ?? ""] ?? .init() }
-            return CodexSettings(
-                providers: providers.map { $0.codexProfile() },
-                modelShortcutDefaults: modelShortcutDefaults
-            ).modelShortcuts(forProviderID: providerID ?? "")
+            switch pluginID {
+            case CodexPluginCore.pluginID:
+                return CodexSettings(
+                    providers: providers.map { $0.codexProfile() },
+                    modelShortcutDefaults: modelShortcutDefaults
+                ).modelShortcuts(forProviderID: providerID)
+            case ClaudeCodePluginCore.pluginID:
+                return ClaudeCodeSettings(
+                    modelShortcutDefaults: modelShortcutDefaults
+                ).modelShortcuts(forProviderID: providerID)
+            case AntigravityPluginCore.pluginID:
+                return AntigravitySettings(
+                    modelShortcutDefaults: modelShortcutDefaults
+                ).modelShortcuts(forProviderID: providerID)
+            default:
+                return modelShortcutDefaults[providerID ?? ""] ?? .init()
+            }
         }
 
         private var managedAccountsSection: some View {
@@ -894,49 +997,50 @@
             let showLegacyGeminiEntry = pluginID == AntigravityPluginCore.pluginID
                 && !providers.contains(where: { $0.providerID == AntigravitySettings.legacyGeminiProviderID })
                 && (hasLegacyAntigravityGeminiKey || vaultLegacyGemini != nil || defaultProviderID == AntigravitySettings.legacyGeminiProviderID)
-            return Section {
-                Picker("Launch Default Provider", selection: $defaultProviderID) {
-                    Text("Current CLI configuration").tag(String?.none)
-                    if let builtInProvider {
-                        Text(builtInProvider.name).tag(Optional(builtInProvider.id))
-                    }
-                    ForEach(managedOptions) { option in
-                        Text(option.name).tag(Optional(option.id))
-                    }
-                    if pluginID == AntigravityPluginCore.pluginID {
-                        Text(AntigravitySettings.adcProvider.name).tag(Optional(AntigravitySettings.adcProviderID))
-                    }
-                    ForEach(providers) { provider in
-                        Text(provider.name.isEmpty ? "Unnamed Provider" : provider.name)
-                            .tag(Optional(provider.providerID))
-                    }
-                    if showLegacyGeminiEntry {
-                        Text(AntigravitySettings.legacyGeminiProvider.name)
-                            .tag(Optional(AntigravitySettings.legacyGeminiProviderID))
-                    }
+            let defaultProviderEntries = AgentsSettingsView.launchDefaultProviderEntries(
+                pluginID: pluginID,
+                builtInProvider: builtInProvider,
+                managedOptions: managedOptions,
+                customProviders: providers.map { ($0.providerID, $0.name) },
+                currentDefaultProviderID: defaultProviderID,
+                showLegacyGeminiEntry: showLegacyGeminiEntry
+            )
+            let defaultProviderSelection = Binding<String?>(
+                get: {
+                    if let defaultProviderID { return defaultProviderID }
+                    return builtInProvider?.id
+                },
+                set: { newValue in
+                    applyDefaultProviderSelection(newValue)
                 }
-                .onChange(of: defaultProviderID) { _, newValue in
-                    guard isLoaded else { return }
-                    if ManagedAccountPlugin(rawValue: pluginID) != nil {
-                        guard coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID != newValue else { return }
-                        let targetID = pluginID
-                        Task {
-                            do {
-                                try await coordinator.setDefaultProviderSelection(pluginID: targetID, providerID: newValue)
-                                writeError = nil
-                            } catch {
-                                writeError = error.localizedDescription
-                                defaultProviderID = coordinator.enrichedProviderPresentation(id: targetID).defaultProviderID
-                            }
-                        }
-                    } else {
-                        persist()
+            )
+            return Section {
+                Picker("Launch Default Provider", selection: defaultProviderSelection) {
+                    ForEach(defaultProviderEntries) { entry in
+                        Text(entry.title).tag(entry.providerID)
                     }
                 }
                 .accessibilityIdentifier("agentDefaultProvider-\(pluginID)")
 
-                LabeledContent("Current CLI configuration") {
-                    modelShortcutsButton(providerID: nil, name: "Current CLI configuration")
+                if let builtInProvider, defaultProviderID == nil, let cliName = nativeCLICommandName {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text("Not explicitly configured — new sessions follow your native \(cliName) CLI environment.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        Button("Use \(builtInProvider.name)") {
+                            applyDefaultProviderSelection(builtInProvider.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("agentUseOfficialDefault-\(pluginID)")
+                    }
+                }
+
+                if builtInProvider == nil {
+                    LabeledContent("Current CLI configuration") {
+                        modelShortcutsButton(providerID: nil, name: "Current CLI configuration")
+                    }
                 }
                 if let builtInProvider {
                     LabeledContent("Built in") {
@@ -1259,6 +1363,15 @@
                 } catch {
                     writeError = error.localizedDescription
                 }
+            }
+        }
+
+        private var nativeCLICommandName: String? {
+            switch pluginID {
+            case CodexPluginCore.pluginID: "codex"
+            case ClaudeCodePluginCore.pluginID: "claude"
+            case AntigravityPluginCore.pluginID: "agy"
+            default: nil
             }
         }
 

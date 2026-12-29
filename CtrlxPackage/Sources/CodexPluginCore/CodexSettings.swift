@@ -216,14 +216,18 @@ public struct CodexSettings: Codable, Sendable, Equatable {
     }
 
     public func modelShortcuts(forProviderID providerID: String?) -> AgentModelShortcuts {
-        let id = providerID ?? resolvedDefaultProviderID ?? ""
+        let id = providerID ?? resolvedDefaultProviderID ?? Self.builtInProviderID
         if let saved = modelShortcutDefaults[id] {
             return saved
         }
         // Scoped official subscription accounts (`openai:<shortID>`) inherit
         // the official OpenAI model shortcut defaults when no scoped entry exists.
+        let isOfficial = id == Self.builtInProviderID || id.hasPrefix("\(Self.builtInProviderID):")
         if id.hasPrefix("\(Self.builtInProviderID):"), let builtIn = modelShortcutDefaults[Self.builtInProviderID] {
             return builtIn
+        }
+        if isOfficial, let legacyEmpty = modelShortcutDefaults[""] {
+            return legacyEmpty
         }
         guard providers.contains(where: { $0.id == id }) else { return .init() }
         // Custom catalogs advertise every level, without verifying endpoint support.

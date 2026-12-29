@@ -150,7 +150,7 @@ import Testing
                 let options = await core.providerOptions()
                 #expect(options.contains(where: { $0.id == "google" }))
                 #expect(options.contains(where: { $0.id == "google:g1" && $0.name == "Google · Work Google" }))
-                #expect(options.contains(where: { $0.id == "adc" }))
+                #expect(!options.contains(where: { $0.id == "adc" }))
 
                 // 1. Managed account launch: prepends --gemini_dir g1, sets file token storage & scrubs API keys.
                 let managed = try #require(try await core.commandForLaunch(projectPath: "/tmp/proj", providerID: "google:g1"))
@@ -1494,9 +1494,43 @@ import Testing
             } operation: {
                 let core = AntigravityPluginCore(sidecar: VaultFixtureSidecar())
 
-                // 1. Fresh config with zero custom providers omits legacy "gemini".
+                // 1. Fresh config with zero custom providers omits legacy "gemini" and unconfigured "adc".
                 let freshOptions = await core.providerOptions()
-                #expect(freshOptions.map(\.id) == ["google", "adc"])
+                #expect(freshOptions.map(\.id) == ["google"])
+
+                // 1b. Explicit defaultProviderID or legacy native_authentication == "adc" exposes "adc".
+                _ = await core.applySettings(try JSONEncoder().encode(AntigravitySettings(defaultProviderID: "adc")))
+                #expect((await core.providerOptions()).map(\.id) == ["google", "adc"])
+                _ = await core.applySettings(try JSONEncoder().encode(AntigravitySettings(nativeAuthentication: "adc")))
+                #expect((await core.providerOptions()).map(\.id) == ["google", "adc"])
+
+                // 1c. Model shortcuts for Official ("google" / "google:g1") and unconfigured default (`nil`)
+                //     prefer explicit "google" over legacy "cli" / "", while explicit "" stays isolated for unmanaged Fork.
+                let legacyEmptyShortcuts = AgentModelShortcuts(models: ["legacy-empty-model"])
+                let legacyCLIShortcuts = AgentModelShortcuts(models: ["legacy-cli-model"])
+                let explicitOfficialShortcuts = AgentModelShortcuts(models: ["official-model"])
+                let emptyFallbackSettings = AntigravitySettings(modelShortcutDefaults: ["": legacyEmptyShortcuts])
+                #expect(emptyFallbackSettings.modelShortcuts(forProviderID: "google") == legacyEmptyShortcuts)
+                #expect(emptyFallbackSettings.modelShortcuts(forProviderID: "google:g1") == legacyEmptyShortcuts)
+                #expect(emptyFallbackSettings.modelShortcuts(forProviderID: nil) == legacyEmptyShortcuts)
+                #expect(emptyFallbackSettings.modelShortcuts(forProviderID: "") == legacyEmptyShortcuts)
+                #expect(emptyFallbackSettings.modelShortcuts(forProviderID: "custom-gw") == .init())
+                let cliOverEmptySettings = AntigravitySettings(modelShortcutDefaults: ["": legacyEmptyShortcuts, "cli": legacyCLIShortcuts])
+                #expect(cliOverEmptySettings.modelShortcuts(forProviderID: "google") == legacyCLIShortcuts)
+                #expect(cliOverEmptySettings.modelShortcuts(forProviderID: "google:g1") == legacyCLIShortcuts)
+                #expect(cliOverEmptySettings.modelShortcuts(forProviderID: nil) == legacyCLIShortcuts)
+                let explicitOverLegacySettings = AntigravitySettings(modelShortcutDefaults: ["": legacyEmptyShortcuts, "google": explicitOfficialShortcuts])
+                #expect(explicitOverLegacySettings.modelShortcuts(forProviderID: "google") == explicitOfficialShortcuts)
+                #expect(explicitOverLegacySettings.modelShortcuts(forProviderID: "google:g1") == explicitOfficialShortcuts)
+                #expect(explicitOverLegacySettings.modelShortcuts(forProviderID: nil) == explicitOfficialShortcuts)
+                #expect(explicitOverLegacySettings.modelShortcuts(forProviderID: "") == legacyEmptyShortcuts)
+                let freshOfficialOnlySettings = AntigravitySettings(modelShortcutDefaults: ["google": explicitOfficialShortcuts])
+                #expect(freshOfficialOnlySettings.modelShortcuts(forProviderID: nil) == explicitOfficialShortcuts)
+                #expect(freshOfficialOnlySettings.modelShortcuts(forProviderID: "") == .init())
+                let explicitClearSettings = AntigravitySettings(modelShortcutDefaults: ["": legacyEmptyShortcuts, "google": .init()])
+                #expect(explicitClearSettings.modelShortcuts(forProviderID: "google") == .init())
+                #expect(explicitClearSettings.modelShortcuts(forProviderID: nil) == .init())
+                #expect(explicitClearSettings.modelShortcuts(forProviderID: "") == legacyEmptyShortcuts)
 
                 // 2. User-added UUID custom provider shows ONLY that custom provider, never phantom "gemini".
                 _ = await core.applySettings(customOnlySettings)

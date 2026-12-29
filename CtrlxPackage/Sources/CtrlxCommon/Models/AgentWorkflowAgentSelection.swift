@@ -416,7 +416,11 @@ public enum AgentWorkflowRoleMatcher {
             let existingSpec = originalDefinition.launchSpec(for: roleID),
             let engine = availableEngines.first(where: { $0.id == existingSpec.pluginID }) {
             let providerValid: Bool = if let providerID = existingSpec.providerID {
-                engine.providers.isEmpty || engine.providers.contains(where: { $0.id == providerID })
+                engine.providers.isEmpty
+                    || engine.providers.contains(where: { $0.id == providerID })
+                    || (engine.id == "antigravity"
+                        && (providerID == "adc"
+                            || (providerID == "cli" && engine.providers.contains(where: { $0.id == "google" }))))
             } else {
                 true
             }

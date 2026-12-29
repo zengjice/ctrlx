@@ -1,3 +1,4 @@
+import AntigravityPluginCore
 import CodexPluginCore
 import ConcurrencyExtras
 import CryptoKit
@@ -5,6 +6,9 @@ import CtrlxCommon
 import CtrlxEncryption
 import CtrlxNetworking
 import CtrlxPluginProtocol
+#if os(macOS)
+    import CtrlxVaultCore
+#endif
 import Dependencies
 import Foundation
 import Testing
@@ -1198,8 +1202,19 @@ struct AgentWorkflowAutoCreateTests {
                 list: { _ in throw CancellationError() },
                 create: { _ in throw CancellationError() }
             )
+            $0[AgentCLIClient.self].inspect = { agent, _ in
+                switch agent {
+                case .antigravity:
+                    // swiftlint:disable:next custom_no_number_decimals - Keep all components of the version fixture.
+                    .available(path: "/usr/local/bin/agy", version: "agy 1.6.1")
+                default:
+                    // swiftlint:disable:next custom_no_number_decimals - Keep all components of the version fixture.
+                    .available(path: "/usr/local/bin/codex", version: "codex-cli 0.165.0")
+                }
+            }
+            $0[AgentResumeExecutableClient.self].resolve = { _, configured in "/usr/local/bin/\(configured)" }
             // swiftlint:disable:next custom_no_number_decimals - Keep all components of the version fixture.
-            $0[AgentCLIClient.self].inspect = { _, _ in .available(path: "/usr/local/bin/codex", version: "codex-cli 0.165.0") }
+            $0[WorkspaceAgentProcessClient.self].version = { _ in "agy 1.6.1" }
         } operation: {
             let coordinator = AppCoordinator()
             coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)
@@ -1265,6 +1280,31 @@ struct AgentWorkflowAutoCreateTests {
                 Issue.record("Expected unresolvable followBoundRole to fail preflight")
             } catch let rejection as AgentWorkflowStartRejection {
                 #expect(rejection.message.contains("Follow-bound-role"))
+            }
+
+            // 5. Legacy Antigravity ADC workflow stays valid even when ADC is hidden from default providerOptions(),
+            //    while genuinely removed/unknown Antigravity providerIDs are still rejected.
+            let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+            #expect(!(await agyCore.providerOptions()).contains(where: { $0.id == "adc" }))
+            registry.installCoreForTesting("antigravity", core: agyCore)
+            defer { Task { await registry.disable("antigravity") } }
+
+            definition.setLaunchSpec(
+                .init(pluginID: "antigravity", providerID: "adc", modelSelection: nil, destination: .newRoom, workingDirectory: "/work/repo"),
+                for: roleID
+            )
+            let validLegacyADC = try await coordinator.validateWorkflowAutoCreateRoles(definition, instances: [])
+            #expect(validLegacyADC[roleID] != nil)
+
+            definition.setLaunchSpec(
+                .init(pluginID: "antigravity", providerID: "deleted-agy-provider", modelSelection: nil, destination: .newRoom, workingDirectory: "/work/repo"),
+                for: roleID
+            )
+            do {
+                _ = try await coordinator.validateWorkflowAutoCreateRoles(definition, instances: [])
+                Issue.record("Expected unknown Antigravity providerID to fail preflight")
+            } catch let rejection as AgentWorkflowStartRejection {
+                #expect(rejection.message.contains("Provider"))
             }
         }
     }
@@ -3024,4 +3064,217 @@ struct AgentWorkflowAutoCreateTests {
             #expect(spawnedCommands.value.isEmpty)
         }
     }
+
+    #if os(macOS)
+        @Test("R03 (Round 2): Workflow auto-create initializes project-bound shortcuts for existing and new Rooms while preserving unbound Official fallback", arguments: ["existingRoom", "newRoom"])
+        @MainActor
+        func provisionWorkflowRoleInitializesProjectBoundModelShortcutsForExistingAndNewRooms(destinationMode: String) async throws {
+            let root = URL(fileURLWithPath: "/tmp/cx-wfr03-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            let boundDir = root.appendingPathComponent("bound-proj", isDirectory: true)
+            let unboundDir = root.appendingPathComponent("unbound-proj", isDirectory: true)
+            let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state"))
+            try FileManager.default.createDirectory(at: boundDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: unboundDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let accountRegistry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let managed = try accountRegistry.allocateAccount(pluginID: "codex", alias: "BoundWork")
+            try accountRegistry.registerAccount(managed)
+            try accountRegistry.bindProject(pluginID: "codex", directory: boundDir.path, identifier: managed.id)
+
+            let officialShortcuts = AgentModelShortcuts(models: ["official-hidden"])
+            let boundShortcuts = AgentModelShortcuts(models: ["bound-hidden"], efforts: ["low"])
+            let codexSettingsData = try JSONEncoder().encode(CodexSettings(
+                autoRun: true,
+                exportTelemetry: false,
+                defaultProviderID: nil,
+                modelShortcutDefaults: [
+                    "openai": officialShortcuts,
+                    managed.providerID: boundShortcuts,
+                ]
+            ))
+
+            func runProvision(directory: URL) async throws -> (AgentModelShortcuts?, AgentModelShortcuts?) {
+                let hostID = UUID()
+                let roleID = UUID()
+                let nodeID = UUID()
+                let existingSessionID = UUID()
+                let existingWindowID = UUID()
+                let existingPaneUUID = UUID()
+                let existingIdentity = WorkspacePaneIdentity(
+                    serverID: "1:500",
+                    sessionID: existingSessionID,
+                    windowID: existingWindowID,
+                    paneID: existingPaneUUID
+                )
+                let createdWindowID = UUID()
+                let createdPaneUUID = UUID()
+                let createdIdentity = WorkspacePaneIdentity(
+                    serverID: "1:500",
+                    sessionID: existingSessionID,
+                    windowID: createdWindowID,
+                    paneID: createdPaneUUID
+                )
+                let sessionRef = AgentWorkflowSessionReference(existingIdentity)
+                let spec: AgentWorkflowAgentLaunchSpec = destinationMode == "existingRoom"
+                    ? .init(pluginID: "codex", providerID: nil, destination: .existingRoom, session: sessionRef, workingDirectory: directory.path)
+                    : .init(pluginID: "codex", providerID: nil, destination: .newRoom, workingDirectory: directory.path)
+
+                var definition = AgentWorkflowDefinition(
+                    name: "R03 Workflow Shortcuts",
+                    hostID: hostID,
+                    nodes: [AgentWorkflowNode(id: nodeID, name: "Worker", agentInstanceID: roleID, input: .init(text: "Run"))],
+                    edges: [],
+                    entryNodeID: nodeID,
+                    initialInput: .init(text: "Task"),
+                    participants: [.init(agentInstanceID: roleID, name: "Worker")]
+                )
+                definition.usesRoles = true
+                definition.setLaunchSpec(spec, for: roleID)
+
+                let gate = AgentWorkflowInputGate()
+                let store = AgentWorkflowStore(
+                    fileURL: root.appendingPathComponent("workflow-\(UUID().uuidString.prefix(6)).json"),
+                    hostID: hostID,
+                    inputGate: gate
+                )
+                let saved = try await store.saveDefinition(definition, expectedRevision: nil)
+                let startedRun = try await store.start(
+                    definitionID: saved.id,
+                    expectedRevision: saved.revision,
+                    requestID: UUID(),
+                    now: now,
+                    authorizationExpiresAt: now.addingTimeInterval(3_600)
+                )
+                let creationID = UUID()
+                let runWithRecord = try await store.update(runID: startedRun.id) { execution in
+                    _ = try execution.beginProvisioningRole(
+                        roleID: roleID,
+                        creationID: creationID,
+                        pluginID: "codex",
+                        workingDirectory: directory.path,
+                        now: now
+                    )
+                }
+                let roleRecord = try #require(runWithRecord.provisionedRoles?[roleID])
+
+                let sep = String(PaneInfo.fieldSeparator)
+                let existingPaneRow = [
+                    "%1", "Work", "0", "0", "bash", directory.path, "120", "40", "1", "shell", "", "shell",
+                    "1", "", "", "", "@1", "1:500", existingSessionID.uuidString, existingWindowID.uuidString, existingPaneUUID.uuidString,
+                    "$1", "", "",
+                ].joined(separator: sep)
+                let createdPaneRow = [
+                    "%12", "Work", "1", "0", "codex", directory.path, "120", "40", "1", "Worker", "", "codex",
+                    "1", "", "", "", "@2", "1:500", existingSessionID.uuidString, createdWindowID.uuidString, createdPaneUUID.uuidString,
+                    "$1", "", "",
+                ].joined(separator: sep)
+
+                let hasCreatedPane = LockIsolated(false)
+                let codexCapabilities = CodexPluginCore().workflowCapabilities
+                let createdObservation = AgentWorkflowObservation(
+                    pluginID: "codex",
+                    processID: 4_343,
+                    processRuntimeID: "501:4343:100:0",
+                    workspacePane: createdIdentity,
+                    paneID: "%12",
+                    conversationID: UUID().uuidString,
+                    displayName: "Worker",
+                    workingDirectory: directory.path,
+                    capabilities: codexCapabilities,
+                    readiness: .ready
+                )
+                let catalog = AgentRuntimeCatalog(hostID: hostID) { _ in
+                    hasCreatedPane.value ? [createdObservation] : []
+                }
+                let workflowService = AgentWorkflowService(
+                    store: store,
+                    scan: { _ in
+                        try await catalog.snapshotEntries(refresh: true).map { AgentWorkflowObservation($0.instance) }
+                    },
+                    schedule: { _ in }
+                )
+
+                let paneListFormat = TmuxService.paneListFormat
+                return try await withDependencies {
+                    $0[PreferencesService.self] = .inMemory()
+                    $0[SecretsService.self] = .inMemory()
+                    $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                    $0[AccountRegistryClient.self] = .backed(by: accountRegistry)
+                    $0[RoomDirectoryClient.self] = .liveValue
+                    $0[WorkspaceAgentProcessClient.self].environment = { _, _ in [:] }
+                    let handleTmux: @Sendable ([String]) -> ProcessResult = { arguments in
+                        if arguments.contains(where: { $0.contains("new-window") || $0.contains("new-session") }) {
+                            hasCreatedPane.setValue(true)
+                            return ProcessResult(exitCode: 0, stdout: Data("1:500\u{1f}%12\n".utf8), stderr: Data())
+                        }
+                        if arguments.contains("list-sessions") {
+                            return ProcessResult(exitCode: 0, stdout: Data((destinationMode == "existingRoom" ? "Work\n" : "").utf8), stderr: Data())
+                        }
+                        if arguments.contains("display-message"), arguments.contains(paneListFormat) {
+                            return ProcessResult(exitCode: 0, stdout: Data((createdPaneRow + "\n").utf8), stderr: Data())
+                        }
+                        if arguments.contains("list-panes") {
+                            if arguments.contains(WorkflowProvisionedPaneLookup.listFormat) {
+                                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                            }
+                            let rows = hasCreatedPane.value ? "\(existingPaneRow)\n\(createdPaneRow)\n" : "\(existingPaneRow)\n"
+                            return ProcessResult(exitCode: 0, stdout: Data(rows.utf8), stderr: Data())
+                        }
+                        return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                    }
+                    $0[ProcessRunner.self].run = { _, arguments, _, _ in
+                        handleTmux(arguments)
+                    }
+                    $0[ProcessRunner.self].runWithLaunch = { _, arguments, _, _, launch in
+                        try await launch { }
+                        return handleTmux(arguments)
+                    }
+                    $0[ProcessRunner.self].runWithInput = { _, _, _, _, _ in
+                        ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                    }
+                } operation: {
+                    let coordinator = AppCoordinator()
+                    coordinator.ctrlxPaths = paths
+                    #expect(await coordinator.setPluginSettings(id: "codex", codexSettingsData) == nil)
+                    let pluginRegistry = PluginRegistry()
+                    await pluginRegistry.enable("codex", host: MockPluginHost(), env: PluginEnv(
+                        pluginRoot: root.appendingPathComponent("plugin"),
+                        stateDir: paths.pluginStateDir("codex"),
+                        appVersion: "test",
+                        settings: codexSettingsData,
+                        marketplaceSource: root
+                    ))
+                    defer { Task { await pluginRegistry.disable("codex") } }
+                    coordinator.pluginRegistry = pluginRegistry
+                    coordinator.agentWorkflowStore = store
+                    coordinator.agentRuntimeCatalog = catalog
+                    coordinator.agentWorkflowService = workflowService
+                    coordinator.tmuxService.workflowInputGate = gate
+
+                    _ = try await coordinator.provisionWorkflowRole(
+                        run: runWithRecord,
+                        roleID: roleID,
+                        spec: spec,
+                        record: roleRecord,
+                        readyComposerSettleDelay: .milliseconds(10),
+                        readinessPollInterval: .milliseconds(10),
+                        verifyBeforeLaunch: { },
+                        onPaneCreated: { _, _, _ in }
+                    )
+                    let key = AgentModelPreferences.Key(hostID: "local", windowID: createdWindowID)
+                    return (coordinator.agentModelPreferences.defaults[key], coordinator.agentModelPreferences.tabs[key])
+                }
+            }
+
+            let boundResult = try await runProvision(directory: boundDir)
+            #expect(boundResult.0 == boundShortcuts)
+            #expect(boundResult.1 == boundShortcuts)
+
+            // Preserved path: unbound directory falls back to Official ("openai") shortcuts.
+            let unboundResult = try await runProvision(directory: unboundDir)
+            #expect(unboundResult.0 == officialShortcuts)
+            #expect(unboundResult.1 == officialShortcuts)
+        }
+    #endif
 }

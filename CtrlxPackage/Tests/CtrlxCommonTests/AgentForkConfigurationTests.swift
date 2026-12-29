@@ -883,22 +883,111 @@ struct AgentForkConfigurationTests {
                 ),
             ]
         )
+        // D07 + R01: User-edited provider stays preserved across Context Fork toggle, while
+        // untouched auto-seeded source provider resets to target default (or nil / Auto) on
+        // Context Fork and restores source provider when toggled back to Native Fork.
+        // Programmatic fallbacks (including nil -> source/default) clear `preservesUserEdit`,
+        // and cross-Agent targets never fall back to the source Agent's provider.
         #expect(AgentForkPanel.resolvedTargetProviderOnContextForkToggle(
             currentTargetProviderID: "google:g2",
             useContextFork: true,
             targetPluginID: "antigravity",
             source: agy,
-            preparation: agyPrep
-        ) == "google:g2")
+            preparation: agyPrep,
+            hasEditedTargetProvider: true
+        ) == .init(providerID: "google:g2", preservesUserEdit: true))
         #expect(AgentForkPanel.resolvedTargetProviderOnContextForkToggle(
             currentTargetProviderID: "invalid-id",
             useContextFork: true,
             targetPluginID: "antigravity",
             source: agy,
-            preparation: agyPrep
-        ) == "google")
+            preparation: agyPrep,
+            hasEditedTargetProvider: true
+        ) == .init(providerID: "google", preservesUserEdit: false))
+        #expect(AgentForkPanel.resolvedTargetProviderOnContextForkToggle(
+            currentTargetProviderID: "google:g1",
+            useContextFork: true,
+            targetPluginID: "antigravity",
+            source: agy,
+            preparation: agyPrep,
+            hasEditedTargetProvider: false
+        ) == .init(providerID: "google", preservesUserEdit: false))
+        #expect(AgentForkPanel.resolvedTargetProviderOnContextForkToggle(
+            currentTargetProviderID: "google",
+            useContextFork: false,
+            targetPluginID: "antigravity",
+            source: agy,
+            preparation: agyPrep,
+            hasEditedTargetProvider: false
+        ) == .init(providerID: "google:g1", preservesUserEdit: false))
+        let agyNoDefaultPrep = AgentForkPreparation(
+            source: agy,
+            worktree: nil,
+            providers: agyPrep.providers,
+            sourceSettings: .init(providerID: "google:g1", modelSelection: nil),
+            handoffTargets: [
+                .init(
+                    pluginID: "antigravity",
+                    displayName: "Antigravity",
+                    isNativeFork: true,
+                    providers: agyPrep.providers ?? [],
+                    defaultProviderID: nil
+                ),
+                .init(
+                    pluginID: "claude-code",
+                    displayName: "Claude Code",
+                    isNativeFork: false,
+                    providers: [
+                        .init(id: "anthropic", name: "Anthropic (official login)", kind: .officialSubscription),
+                    ],
+                    defaultProviderID: "anthropic"
+                ),
+            ]
+        )
+        #expect(AgentForkPanel.resolvedTargetProviderOnContextForkToggle(
+            currentTargetProviderID: "google:g1",
+            useContextFork: true,
+            targetPluginID: "antigravity",
+            source: agy,
+            preparation: agyNoDefaultPrep,
+            hasEditedTargetProvider: false
+        ) == .init(providerID: nil, preservesUserEdit: false))
+        // R01 (Round 2): User explicitly picked Auto (`nil`, hasEdited == true), then toggled OFF ->
+        // programmatically restores source `google:g1` with `preservesUserEdit == false` so toggling back ON
+        // returns to `nil` (Auto) instead of treating restored `google:g1` as a user edit.
+        #expect(AgentForkPanel.resolvedTargetProviderOnContextForkToggle(
+            currentTargetProviderID: nil,
+            useContextFork: false,
+            targetPluginID: "antigravity",
+            source: agy,
+            preparation: agyNoDefaultPrep,
+            hasEditedTargetProvider: true
+        ) == .init(providerID: "google:g1", preservesUserEdit: false))
+        // R01 (Round 2): Cross-Agent target with `useContextFork == false` NEVER restores source `google:g1`.
+        #expect(AgentForkPanel.resolvedTargetProviderOnContextForkToggle(
+            currentTargetProviderID: "anthropic",
+            useContextFork: false,
+            targetPluginID: "claude-code",
+            source: agy,
+            preparation: agyNoDefaultPrep,
+            hasEditedTargetProvider: false
+        ) == .init(providerID: "anthropic", preservesUserEdit: false))
 
-        // D08: AgentLaunchProviderPicker preserves uncategorized options (ADC) when grouped into sections.
+        // D08: AgentLaunchProviderPicker preserves uncategorized options (ADC) when explicitly present,
+        // while default Antigravity without ADC omits the trailing "Other" section cleanly.
+        let agyDefaultLaunch = RoomLaunchAgent(
+            id: "antigravity",
+            name: "Antigravity",
+            providers: [
+                .init(id: "google", name: "Google (official login)", kind: .officialSubscription),
+                .init(id: "google:g1", name: "Google · Work", kind: .officialSubscription),
+                .init(id: "gw", name: "Gateway", kind: .customAPI, storageBadge: "Vault · Touch ID"),
+            ],
+            defaultProviderID: "google:g1"
+        )
+        let defaultSections = try #require(AgentLaunchProviderPicker.groupedSections(for: agyDefaultLaunch))
+        #expect(defaultSections.map(\.title) == ["Subscriptions", "Custom API"])
+
         let agyLaunch = RoomLaunchAgent(
             id: "antigravity",
             name: "Antigravity",
@@ -914,6 +1003,142 @@ struct AgentForkConfigurationTests {
         #expect(sections.map(\.title) == ["Subscriptions", "Custom API", "Other"])
         #expect(sections.last?.providers.map(\.id) == ["adc"])
         #expect(AgentLaunchProviderPicker.autoMenuLabel(for: agyLaunch) == "Auto (Project binding or Google · Work)")
+
+        // AC-3 / AC-4: Provider CLI option visibility & legacy Host compatibility across native Fork, Handoff, and Traex.
+        let officialProviders: [AgentProviderOption] = [
+            .init(id: "google", name: "Google (official login)", kind: .officialSubscription),
+            .init(id: "gw", name: "Gateway", kind: .customAPI),
+        ]
+        #expect(AgentForkPanel.cliConfigurationOptionLabel(
+            providers: officialProviders,
+            sourceSettings: .init(providerID: "google", modelSelection: nil),
+            selectedProviderID: "google",
+            isCrossAgentHandoff: false
+        ) == nil)
+        #expect(AgentForkPanel.cliConfigurationOptionLabel(
+            providers: officialProviders,
+            sourceSettings: .init(providerID: "adc", modelSelection: nil),
+            selectedProviderID: "adc",
+            isCrossAgentHandoff: false
+        ) == nil)
+        #expect(AgentForkPanel.fallbackProviderDisplayName(for: "adc", pluginID: "antigravity") == "Application Default Credentials (ADC)")
+        #expect(AgentForkPanel.fallbackProviderDisplayName(for: "adc", pluginID: "codex") == "adc")
+        #expect(AgentForkPanel.fallbackProviderDisplayName(for: "adc", pluginID: "claude-code") == "adc")
+        #expect(AgentForkPanel.fallbackProviderDisplayName(for: "adc", pluginID: nil) == "adc")
+
+        // R02: Workflow Auto-create keeps Provider picker visible (Engine default + provider)
+        // when only one concrete provider exists (e.g., fresh Antigravity after hiding ADC),
+        // while keeping it hidden for engines with zero providers and no preserved providerID.
+        #expect(AgentWorkflowAutoCreateRoleView.showsProviderPicker(
+            providers: [.init(id: "google", name: "Google (official login)")],
+            selectedProviderID: nil
+        ))
+        #expect(AgentWorkflowAutoCreateRoleView.showsProviderPicker(
+            providers: [.init(id: "google", name: "Google (official login)")],
+            selectedProviderID: "google"
+        ))
+        #expect(AgentWorkflowAutoCreateRoleView.showsProviderPicker(
+            providers: [.init(id: "google", name: "Google (official login)")],
+            selectedProviderID: "adc"
+        ))
+        #expect(!AgentWorkflowAutoCreateRoleView.showsProviderPicker(providers: [], selectedProviderID: nil))
+        #expect(AgentWorkflowAutoCreateRoleView.showsProviderPicker(providers: [], selectedProviderID: "removed"))
+        #expect(AgentForkPanel.cliConfigurationOptionLabel(
+            providers: officialProviders,
+            sourceSettings: .init(providerID: nil, modelSelection: nil),
+            selectedProviderID: nil,
+            isCrossAgentHandoff: false
+        ) == "Source CLI configuration")
+        // Older Host omitting sourceSettings keeps "Current CLI configuration" without forcing inheritsSourceConfiguration.
+        #expect(AgentForkPanel.cliConfigurationOptionLabel(
+            providers: officialProviders,
+            sourceSettings: nil,
+            selectedProviderID: nil,
+            isCrossAgentHandoff: false
+        ) == "Current CLI configuration")
+        let legacyHostConfig = AgentForkConfiguration(sources: [agy], prepare: { _ in agyPrep }, fork: { _ in })
+        let legacyHostPrep = AgentForkPreparation(source: agy, worktree: nil, providers: officialProviders, sourceSettings: nil)
+        let legacyReq = try legacyHostConfig.forkRequest(
+            source: agy,
+            preparation: legacyHostPrep,
+            name: "legacy-host",
+            allowUncommittedChanges: false,
+            targetProviderID: nil
+        )
+        #expect(legacyReq.inheritsSourceConfiguration == nil)
+        #expect(legacyReq.targetProviderID == nil)
+
+        // Handoff / Context Fork: valid default hides CLI option; nil default shows and selects "Auto" for --here bindings.
+        #expect(AgentForkPanel.cliConfigurationOptionLabel(
+            providers: officialProviders,
+            sourceSettings: nil,
+            selectedProviderID: "google",
+            isCrossAgentHandoff: true,
+            handoffDefaultProviderID: "google"
+        ) == nil)
+        #expect(AgentForkPanel.cliConfigurationOptionLabel(
+            providers: officialProviders,
+            sourceSettings: nil,
+            selectedProviderID: nil,
+            isCrossAgentHandoff: true,
+            handoffDefaultProviderID: nil
+        ) == "Auto")
+        // Traex (no official built-in) and legacy Host omitting `kind` always keep Current CLI configuration.
+        let traexProviders: [AgentProviderOption] = [.init(id: "team", name: "Team", kind: .customAPI)]
+        #expect(AgentForkPanel.cliConfigurationOptionLabel(
+            providers: traexProviders,
+            sourceSettings: .init(providerID: "team", modelSelection: nil),
+            selectedProviderID: "team",
+            isCrossAgentHandoff: false
+        ) == "Current CLI configuration")
+        let legacyNoKindProviders: [AgentProviderOption] = [.init(id: "openai", name: "OpenAI (official login)", kind: nil)]
+        #expect(AgentForkPanel.cliConfigurationOptionLabel(
+            providers: legacyNoKindProviders,
+            sourceSettings: .init(providerID: "openai", modelSelection: nil),
+            selectedProviderID: "openai",
+            isCrossAgentHandoff: false
+        ) == "Current CLI configuration")
+
+        // Constraint #2: AgentWorkflowRoleMatcher preserves legacy Antigravity "adc" and "cli" specs when ADC is hidden.
+        let hostID = UUID(), roleID = UUID()
+        let wfNode = AgentWorkflowNode(name: "Run", agentInstanceID: roleID)
+        var legacyADCDraft = AgentWorkflowDefinition(
+            name: "Legacy ADC Workflow",
+            hostID: hostID,
+            nodes: [wfNode],
+            edges: [],
+            entryNodeID: wfNode.id,
+            participants: [.init(agentInstanceID: roleID, name: "Worker")]
+        )
+        legacyADCDraft.usesRoles = true
+        legacyADCDraft.setLaunchSpec(
+            .init(pluginID: "antigravity", providerID: "adc", destination: .newRoom, workingDirectory: "/repo"),
+            for: roleID
+        )
+        let agyEngineWithoutADC = AgentWorkflowLaunchCatalog.Engine(
+            id: "antigravity",
+            name: "Antigravity",
+            providers: [.init(id: "google", name: "Google (official login)")],
+            defaultProviderID: "google"
+        )
+        let roomGroup = AgentWorkflowRoomGroup(
+            id: "room",
+            name: "room",
+            sessionReference: nil,
+            directory: "/repo",
+            normalizedDirectory: "/repo",
+            instances: [],
+            readyFreeCount: 0
+        )
+        let reusedADC = AgentWorkflowRoleMatcher.autoCreateSpec(
+            for: roleID,
+            originalDefinition: legacyADCDraft,
+            instances: [],
+            room: roomGroup,
+            engines: [agyEngineWithoutADC]
+        )
+        #expect(reusedADC?.pluginID == "antigravity")
+        #expect(reusedADC?.providerID == "adc")
     }
 
     #if os(macOS)

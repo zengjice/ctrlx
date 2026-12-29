@@ -1926,6 +1926,504 @@
             }
         }
 
+        @Test("AC-2/AC-3/AC-4: Fork Target Provider hides redundant CLI config for official agents, preserves ADC/manual sources, and uses Auto for Handoff without global default")
+        func forkTargetProviderHidesRedundantCLIConfigAndUsesAutoForHandoff() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+
+            @MainActor
+            final class MenuInspector: NSObject {
+                var capturedTitles: [String] = []
+                @objc func opened(_ notification: Notification) {
+                    guard let menu = notification.object as? NSMenu else { return }
+                    capturedTitles = menu.items.map(\.title)
+                    Task { @MainActor in
+                        menu.cancelTrackingWithoutAnimation()
+                    }
+                }
+            }
+
+            @MainActor
+            func inspectMenuTitles(identifier: String, in host: NSView) async throws -> [String] {
+                host.layoutSubtreeIfNeeded()
+                host.window?.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(50))
+                let inspector = MenuInspector()
+                NotificationCenter.default.addObserver(
+                    inspector,
+                    selector: #selector(MenuInspector.opened(_:)),
+                    name: NSMenu.didBeginTrackingNotification,
+                    object: nil
+                )
+                defer { NotificationCenter.default.removeObserver(inspector) }
+                let control = try #require(nodes(host).first {
+                    attribute("accessibilityIdentifier", $0) as? String == identifier
+                })
+                _ = action("accessibilityPerformPress", on: control)
+                for _ in 0..<20 where inspector.capturedTitles.isEmpty {
+                    try await Task.sleep(for: .milliseconds(15))
+                }
+                return inspector.capturedTitles
+            }
+
+            let agyProviders: [AgentProviderOption] = [
+                .init(id: "google", name: "Google (official login)", kind: .officialSubscription, subtitle: "50% left (quota)"),
+                .init(id: "google:g1", name: "Google · Gravtice", kind: .officialSubscription),
+                .init(id: "gw", name: "Gemini API", kind: .customAPI, storageBadge: "Vault · Touch ID"),
+            ]
+
+            // 1. Native Fork on Antigravity official login: NO "Current CLI configuration", NO "ADC".
+            do {
+                let source = try #require(AgentForkSource(pane: .init(
+                    paneId: "%30", sessionName: "fixture", currentPath: "/repo",
+                    agentSession: .init(paneId: "%30", pluginID: "antigravity"), claudeSessionID: UUID().uuidString
+                )))
+                let prep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: agyProviders,
+                    sourceSettings: .init(providerID: "google", modelSelection: nil)
+                )
+                let config = AgentForkConfiguration(sources: [source], prepare: { _ in prep }, fork: { _ in })
+                let host = NSHostingView(rootView: AgentForkPanel(configuration: config).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer { window.close() }
+
+                try await wait("agy provider loaded") { values(host).contains { $0.contains("Google (official login)") } }
+                let titles = try await inspectMenuTitles(identifier: "agentFork.provider", in: host)
+                #expect(!titles.isEmpty)
+                #expect(!titles.contains("Current CLI configuration"))
+                #expect(!titles.contains("Source CLI configuration"))
+                #expect(!titles.contains { $0.contains("Application Default Credentials") })
+            }
+
+            // 2. Native Fork on active ADC source: shows fallback "Application Default Credentials (ADC)" and hides "Current CLI configuration".
+            do {
+                let source = try #require(AgentForkSource(pane: .init(
+                    paneId: "%31", sessionName: "fixture", currentPath: "/repo",
+                    agentSession: .init(paneId: "%31", pluginID: "antigravity"), claudeSessionID: UUID().uuidString
+                )))
+                let prep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: agyProviders,
+                    sourceSettings: .init(providerID: "adc", modelSelection: nil)
+                )
+                var submitted: ForkAgentSession?
+                let config = AgentForkConfiguration(sources: [source], prepare: { _ in prep }, fork: { submitted = $0 })
+                let host = NSHostingView(rootView: AgentForkPanel(configuration: config).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer { window.close() }
+
+                try await wait("adc fallback selected") { values(host).contains("Application Default Credentials (ADC)") }
+                let titles = try await inspectMenuTitles(identifier: "agentFork.provider", in: host)
+                #expect(titles.contains("Application Default Credentials (ADC)"))
+                #expect(!titles.contains("Current CLI configuration"))
+
+                let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+                name.stringValue = "adc-inherit"
+                name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+                try await wait("case2 submit enabled") {
+                    nodes(host).contains {
+                        (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                            || attribute("accessibilityLabel", $0) as? String == "Fork")
+                            && action("isAccessibilityEnabled", on: $0)
+                    }
+                }
+                let create = try #require(nodes(host).first {
+                    (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork")
+                        && action("isAccessibilityEnabled", on: $0)
+                })
+                #expect(action("accessibilityPerformPress", on: create))
+                try await wait("submitted") { submitted != nil }
+                #expect(submitted?.inheritsSourceConfiguration == true)
+                #expect(submitted?.targetProviderID == nil)
+            }
+
+            // 3. R01: Context Fork from an auto-seeded non-nil source provider (`openai`) with nil target
+            //    global default switches to "Auto" (`targetProviderID == nil` so --here bindings win),
+            //    toggling back restores source `openai`, while an explicit user edit (`openai:c1`) is preserved (D07).
+            do {
+                @MainActor
+                final class MenuPicker: NSObject {
+                    let targetTitle: String
+                    var selected = false
+                    init(_ targetTitle: String) { self.targetTitle = targetTitle }
+                    @objc func opened(_ notification: Notification) {
+                        guard let menu = notification.object as? NSMenu else { return }
+                        let index = menu.items.firstIndex(where: { $0.title == targetTitle })
+                        Task { @MainActor in
+                            if let index {
+                                self.selected = true
+                                menu.performActionForItem(at: index)
+                            }
+                            menu.cancelTrackingWithoutAnimation()
+                        }
+                    }
+                }
+
+                let source = try #require(AgentForkSource(pane: .init(
+                    paneId: "%32", sessionName: "fixture", currentPath: "/repo",
+                    agentSession: .init(paneId: "%32", pluginID: "codex"), claudeSessionID: UUID().uuidString
+                )))
+                let prep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: [
+                        .init(id: "openai", name: "OpenAI (official login)", kind: .officialSubscription),
+                        .init(id: "openai:c1", name: "OpenAI · Work", kind: .officialSubscription),
+                    ],
+                    sourceSettings: .init(providerID: "openai", modelSelection: nil),
+                    handoffTargets: [
+                        .init(
+                            pluginID: "codex",
+                            displayName: "Codex",
+                            isNativeFork: true,
+                            providers: [
+                                .init(id: "openai", name: "OpenAI (official login)", kind: .officialSubscription),
+                                .init(id: "openai:c1", name: "OpenAI · Work", kind: .officialSubscription),
+                            ],
+                            defaultProviderID: nil
+                        ),
+                        .init(
+                            pluginID: "claude-code",
+                            displayName: "Claude Code",
+                            isNativeFork: false,
+                            providers: [
+                                .init(id: "anthropic", name: "Anthropic (official login)", kind: .officialSubscription),
+                                .init(id: "anthropic:k1", name: "Anthropic · Team", kind: .officialSubscription),
+                            ],
+                            defaultProviderID: "anthropic"
+                        ),
+                    ],
+                    handoffPreview: .init(
+                        sourcePluginID: "codex", sourceDisplayName: "Codex",
+                        totalItemCount: 1, includedItemCount: 1, omittedItemCount: 0,
+                        estimatedBytes: 64, targetMaximumInputBytes: 65_536, truncated: false
+                    )
+                )
+                var submissions: [ForkAgentSession] = []
+                let config = AgentForkConfiguration(
+                    sources: [source],
+                    hostSupportsHandoff: true,
+                    hostSupportsSameAgentContextFork: true,
+                    prepare: { _ in prep },
+                    fork: { submissions.append($0) }
+                )
+                let host = NSHostingView(rootView: AgentForkPanel(configuration: config).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer { window.close() }
+
+                // 3a. Initial Native Fork pre-seeds source `openai`, then ticking Use Context Fork switches to "Auto".
+                try await wait("source openai pre-seeded") {
+                    values(host).contains("OpenAI (official login)")
+                        && nodes(host).contains { attribute("accessibilityLabel", $0) as? String == "Use Context Fork" }
+                }
+                let toggle = try #require(nodes(host).first { attribute("accessibilityLabel", $0) as? String == "Use Context Fork" })
+                #expect(action("accessibilityPerformPress", on: toggle))
+
+                try await wait("handoff Auto shown") { values(host).contains("Auto") }
+                let titles = try await inspectMenuTitles(identifier: "agentFork.provider", in: host)
+                #expect(titles.contains("Auto"))
+                #expect(!titles.contains("Current CLI configuration"))
+
+                let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+                name.stringValue = "handoff-auto-binding"
+                name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+                try await wait("case3 submit enabled") {
+                    nodes(host).contains {
+                        (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                            || attribute("accessibilityLabel", $0) as? String == "Context Fork")
+                            && action("isAccessibilityEnabled", on: $0)
+                    }
+                }
+                let create = try #require(nodes(host).first {
+                    (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Context Fork")
+                        && action("isAccessibilityEnabled", on: $0)
+                })
+                #expect(action("accessibilityPerformPress", on: create))
+                try await wait("submitted auto") { submissions.count == 1 }
+                #expect(submissions[0].useContextFork == true)
+                #expect(submissions[0].targetPluginID == "codex")
+                #expect(submissions[0].targetProviderID == nil)
+
+                // 3b. Unchecking Use Context Fork without editing Provider restores auto-seeded source `openai`.
+                let toggleBack = try #require(nodes(host).first { attribute("accessibilityLabel", $0) as? String == "Use Context Fork" })
+                #expect(action("accessibilityPerformPress", on: toggleBack))
+                try await wait("restored source openai") { values(host).contains("OpenAI (official login)") }
+
+                // 3c. D07 preserved path: manually selecting "OpenAI · Work" before toggling Context Fork preserves it.
+                let pickerHelper = MenuPicker("OpenAI · Work")
+                NotificationCenter.default.addObserver(
+                    pickerHelper,
+                    selector: #selector(MenuPicker.opened(_:)),
+                    name: NSMenu.didBeginTrackingNotification,
+                    object: nil
+                )
+                defer { NotificationCenter.default.removeObserver(pickerHelper) }
+                let providerControl = try #require(nodes(host).first { attribute("accessibilityIdentifier", $0) as? String == "agentFork.provider" })
+                _ = action("accessibilityPerformPress", on: providerControl)
+                try await wait("manual provider selected") { pickerHelper.selected && values(host).contains("OpenAI · Work") }
+
+                let toggleWithEdit = try #require(nodes(host).first { attribute("accessibilityLabel", $0) as? String == "Use Context Fork" })
+                #expect(action("accessibilityPerformPress", on: toggleWithEdit))
+                try await wait("manual provider preserved in context fork") {
+                    values(host).contains("OpenAI · Work")
+                        && nodes(host).contains {
+                            (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                                || attribute("accessibilityLabel", $0) as? String == "Context Fork")
+                                && action("isAccessibilityEnabled", on: $0)
+                        }
+                }
+                let createManual = try #require(nodes(host).first {
+                    (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Context Fork")
+                        && action("isAccessibilityEnabled", on: $0)
+                })
+                #expect(action("accessibilityPerformPress", on: createManual))
+                try await wait("submitted manual") { submissions.count == 2 }
+                #expect(submissions[1].useContextFork == true)
+                #expect(submissions[1].targetProviderID == "openai:c1")
+
+                // 3d. R01 (Round 2): User explicitly picks "Auto" in Context Fork, toggles Context Fork OFF
+                //     (programmatically restoring source `openai`), then toggles Context Fork back ON ->
+                //     MUST return to "Auto" (`targetProviderID == nil`), NOT treat restored `openai` as a user edit.
+                NotificationCenter.default.removeObserver(pickerHelper)
+                let autoPicker = MenuPicker("Auto")
+                NotificationCenter.default.addObserver(
+                    autoPicker,
+                    selector: #selector(MenuPicker.opened(_:)),
+                    name: NSMenu.didBeginTrackingNotification,
+                    object: nil
+                )
+                defer { NotificationCenter.default.removeObserver(autoPicker) }
+                let providerControlForAuto = try #require(nodes(host).first { attribute("accessibilityIdentifier", $0) as? String == "agentFork.provider" })
+                _ = action("accessibilityPerformPress", on: providerControlForAuto)
+                try await wait("explicit Auto selected") { autoPicker.selected && values(host).contains("Auto") }
+
+                let toggleOffAfterAuto = try #require(nodes(host).first { attribute("accessibilityLabel", $0) as? String == "Use Context Fork" })
+                #expect(action("accessibilityPerformPress", on: toggleOffAfterAuto))
+                try await wait("source openai restored after explicit Auto") { values(host).contains("OpenAI (official login)") }
+
+                let toggleOnAgainAfterAuto = try #require(nodes(host).first { attribute("accessibilityLabel", $0) as? String == "Use Context Fork" })
+                #expect(action("accessibilityPerformPress", on: toggleOnAgainAfterAuto))
+                try await wait("Auto restored on second Context Fork toggle") {
+                    values(host).contains("Auto")
+                        && nodes(host).contains {
+                            (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                                || attribute("accessibilityLabel", $0) as? String == "Context Fork")
+                                && action("isAccessibilityEnabled", on: $0)
+                        }
+                }
+                let createAutoAgain = try #require(nodes(host).first {
+                    (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Context Fork")
+                        && action("isAccessibilityEnabled", on: $0)
+                })
+                #expect(action("accessibilityPerformPress", on: createAutoAgain))
+                try await wait("submitted auto after round-trip") { submissions.count == 3 }
+                #expect(submissions[2].useContextFork == true)
+                #expect(submissions[2].targetPluginID == "codex")
+                #expect(submissions[2].targetProviderID == nil)
+
+                // 3e. R01 (Round 2): Switching Target Agent from Codex (with Context Fork checked) to Claude Code
+                //     MUST select Claude's default ("Anthropic (official login)") and NEVER restore Codex's `openai`.
+                NotificationCenter.default.removeObserver(autoPicker)
+                let agentPicker = MenuPicker("Claude Code")
+                NotificationCenter.default.addObserver(
+                    agentPicker,
+                    selector: #selector(MenuPicker.opened(_:)),
+                    name: NSMenu.didBeginTrackingNotification,
+                    object: nil
+                )
+                defer { NotificationCenter.default.removeObserver(agentPicker) }
+                let targetAgentControl = try #require(nodes(host).first { attribute("accessibilityIdentifier", $0) as? String == "agentFork.targetAgent" })
+                _ = action("accessibilityPerformPress", on: targetAgentControl)
+                try await wait("switched to Claude Code with Anthropic default") {
+                    agentPicker.selected
+                        && values(host).contains("Anthropic (official login)")
+                        && !values(host).contains("openai")
+                }
+                try await wait("handoff submit enabled") {
+                    nodes(host).contains {
+                        (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                            || attribute("accessibilityLabel", $0) as? String == "Hand Off")
+                            && action("isAccessibilityEnabled", on: $0)
+                    }
+                }
+                let createHandoff = try #require(nodes(host).first {
+                    (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Hand Off")
+                        && action("isAccessibilityEnabled", on: $0)
+                })
+                #expect(action("accessibilityPerformPress", on: createHandoff))
+                try await wait("submitted cross-agent handoff") { submissions.count == 4 }
+                #expect(submissions[3].useContextFork == nil)
+                #expect(submissions[3].targetPluginID == "claude-code")
+                #expect(submissions[3].targetProviderID == "anthropic")
+            }
+
+            // 4. Antigravity managed-account same-root Fork (`google:g1`): selects `Google · Gravtice`,
+            //    hides ADC & CLI options, and submits source-inheriting Fork without cross-account override.
+            do {
+                let source = try #require(AgentForkSource(pane: .init(
+                    paneId: "%33", sessionName: "fixture", currentPath: "/repo",
+                    agentSession: .init(paneId: "%33", pluginID: "antigravity"), claudeSessionID: UUID().uuidString
+                )))
+                let prep = AgentForkPreparation(
+                    source: source,
+                    worktree: nil,
+                    providers: agyProviders,
+                    sourceSettings: .init(providerID: "google:g1", modelSelection: nil)
+                )
+                var submitted: ForkAgentSession?
+                let config = AgentForkConfiguration(sources: [source], prepare: { _ in prep }, fork: { submitted = $0 })
+                let host = NSHostingView(rootView: AgentForkPanel(configuration: config).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer { window.close() }
+
+                try await wait("managed account selected") { values(host).contains("Google · Gravtice") }
+                let titles = try await inspectMenuTitles(identifier: "agentFork.provider", in: host)
+                #expect(titles.contains("Google · Gravtice"))
+                #expect(!titles.contains("Current CLI configuration"))
+                #expect(!titles.contains("Source CLI configuration"))
+                #expect(!titles.contains { $0.contains("Application Default Credentials") })
+
+                let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+                name.stringValue = "agy-managed-same-root"
+                name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+                try await wait("case4 submit enabled") {
+                    nodes(host).contains {
+                        (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                            || attribute("accessibilityLabel", $0) as? String == "Fork")
+                            && action("isAccessibilityEnabled", on: $0)
+                    }
+                }
+                let create = try #require(nodes(host).first {
+                    (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork")
+                        && action("isAccessibilityEnabled", on: $0)
+                })
+                #expect(action("accessibilityPerformPress", on: create))
+                try await wait("submitted") { submitted != nil }
+                #expect(submitted?.inheritsSourceConfiguration == true)
+                #expect(submitted?.targetProviderID == nil)
+            }
+        }
+
+        @Test("R02 & R05: Workflow Auto-create keeps Engine default picker for single-provider Antigravity and scopes ADC fallback name to Antigravity")
+        func workflowAutoCreateKeepsEngineDefaultAndScopesADCFallback() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+
+            let hostID = UUID()
+            let role = AgentWorkflowParticipant(agentInstanceID: UUID(), name: "Worker")
+            let catalog = AgentWorkflowLaunchCatalog(
+                engines: [
+                    .init(
+                        id: "antigravity",
+                        name: "Antigravity CLI",
+                        providers: [.init(id: "google", name: "Google (official login)")],
+                        defaultProviderID: nil
+                    ),
+                    .init(
+                        id: "codex",
+                        name: "Codex",
+                        providers: [.init(id: "openai", name: "OpenAI (official login)")],
+                        defaultProviderID: nil
+                    ),
+                ],
+                sessions: []
+            )
+            let endpoint = AgentWorkflowEndpoint(
+                id: "local",
+                name: "Local",
+                connected: { true },
+                supported: { true },
+                perform: { _ in
+                    var response = AgentWorkflowResponse(hostID: hostID)
+                    response.launchCatalog = catalog
+                    return response
+                }
+            )
+
+            // 1. Fresh Antigravity with only `[google]` still renders `workflow-autocreate-provider` showing "Engine default".
+            do {
+                let initial = AgentWorkflowAgentLaunchSpec(
+                    pluginID: "antigravity",
+                    providerID: nil,
+                    destination: .newRoom,
+                    workingDirectory: "/repo"
+                )
+                let host = NSHostingView(rootView: AgentWorkflowAutoCreateRoleView(
+                    endpoint: endpoint,
+                    hostID: hostID,
+                    role: role,
+                    initial: initial,
+                    onSave: { _ in }
+                ).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 520, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer { window.close() }
+
+                try await wait("antigravity provider picker shown") {
+                    nodes(host).contains { attribute("accessibilityIdentifier", $0) as? String == "workflow-autocreate-provider" }
+                }
+                let picker = try #require(nodes(host).first { attribute("accessibilityIdentifier", $0) as? String == "workflow-autocreate-provider" })
+                #expect(attribute("accessibilityValue", picker) as? String == "Engine default")
+            }
+
+            // 2. Codex with deleted custom provider `"adc"` renders `"adc"` (NOT Google ADC).
+            do {
+                let initial = AgentWorkflowAgentLaunchSpec(
+                    pluginID: "codex",
+                    providerID: "adc",
+                    destination: .newRoom,
+                    workingDirectory: "/repo"
+                )
+                let host = NSHostingView(rootView: AgentWorkflowAutoCreateRoleView(
+                    endpoint: endpoint,
+                    hostID: hostID,
+                    role: role,
+                    initial: initial,
+                    onSave: { _ in }
+                ).environment(\.scenePhase, .active))
+                host.sizingOptions = []
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 520, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                defer { window.close() }
+
+                try await wait("codex adc fallback shown") {
+                    nodes(host).contains { attribute("accessibilityIdentifier", $0) as? String == "workflow-autocreate-provider" }
+                }
+                let picker = try #require(nodes(host).first { attribute("accessibilityIdentifier", $0) as? String == "workflow-autocreate-provider" })
+                #expect(attribute("accessibilityValue", picker) as? String == "adc")
+            }
+        }
+
         private func wait(_ stage: String, _ condition: () -> Bool) async throws {
             for _ in 0..<100 {
                 if condition() {

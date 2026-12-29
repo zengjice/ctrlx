@@ -177,6 +177,10 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         return trimmed == legacyCLIProviderID ? builtInProviderID : trimmed
     }
 
+    public var exposesADCProvider: Bool {
+        effectiveSettingsDefaultProviderID() == Self.adcProviderID
+    }
+
     public var providerOptions: [AgentProviderOption] {
         providerOptions(
             managedAccounts: [],
@@ -191,6 +195,7 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         vaultBadges: [String: String] = [:]
     ) -> [AgentProviderOption] {
         var seen = Set<String>()
+        let adcEntry = exposesADCProvider ? [Self.adcProvider] : []
         let custom = providers.map { profile in
             let badge: String? = switch profile.storageMode {
             case "vault_data_protection": vaultBadges[profile.id] ?? "Vault · Touch ID"
@@ -215,7 +220,7 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         } else {
             legacyEntry = []
         }
-        return ([Self.builtInProvider] + managedAccounts + [Self.adcProvider] + custom + legacyEntry)
+        return ([Self.builtInProvider] + managedAccounts + adcEntry + custom + legacyEntry)
             .filter { seen.insert($0.id).inserted }
     }
 
@@ -239,15 +244,22 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
     }
 
     public func modelShortcuts(forProviderID providerID: String?) -> AgentModelShortcuts {
-        let normalized = Self.normalizedProviderID(providerID) ?? effectiveSettingsDefaultProviderID() ?? ""
+        if let providerID, providerID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return modelShortcutDefaults[""] ?? .init()
+        }
+        let normalized = Self.normalizedProviderID(providerID) ?? effectiveSettingsDefaultProviderID() ?? Self.builtInProviderID
         if let saved = modelShortcutDefaults[normalized] {
             return saved
         }
+        let isOfficial = normalized == Self.builtInProviderID || normalized.hasPrefix("\(Self.builtInProviderID):")
         if normalized.hasPrefix("\(Self.builtInProviderID):"), let builtIn = modelShortcutDefaults[Self.builtInProviderID] {
             return builtIn
         }
-        if normalized == Self.builtInProviderID, let legacy = modelShortcutDefaults[Self.legacyCLIProviderID] {
+        if isOfficial, let legacy = modelShortcutDefaults[Self.legacyCLIProviderID] {
             return legacy
+        }
+        if isOfficial, let legacyEmpty = modelShortcutDefaults[""] {
+            return legacyEmpty
         }
         return .init()
     }

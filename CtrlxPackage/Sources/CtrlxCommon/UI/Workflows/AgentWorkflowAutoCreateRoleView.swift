@@ -28,6 +28,19 @@ struct AgentWorkflowAutoCreateRoleView: View {
     @State private var modelReloadToken = 0
     @State private var error: String?
 
+    static func showsProviderPicker(
+        providers: [AgentWorkflowLaunchCatalog.Engine.Provider],
+        selectedProviderID: String?
+    ) -> Bool {
+        if !providers.isEmpty {
+            return true
+        }
+        guard let selectedProviderID, !selectedProviderID.isEmpty else {
+            return false
+        }
+        return true
+    }
+
     init(
         endpoint: AgentWorkflowEndpoint,
         hostID: UUID,
@@ -137,11 +150,16 @@ struct AgentWorkflowAutoCreateRoleView: View {
                         if let issue = selectedEngine?.unavailableReason {
                             Text(issue).font(.caption).foregroundStyle(.orange)
                         }
-                        if let providers = selectedEngine?.providers, providers.count > 1 {
+                        let providers = selectedEngine?.providers ?? []
+                        if Self.showsProviderPicker(providers: providers, selectedProviderID: providerID) {
                             Picker("Provider", selection: $providerID) {
                                 Text("Engine default").tag(String?.none)
                                 ForEach(providers) { provider in
                                     Text(provider.name).tag(Optional(provider.id))
+                                }
+                                if let providerID, !providers.contains(where: { $0.id == providerID }) {
+                                    Text(AgentForkPanel.fallbackProviderDisplayName(for: providerID, pluginID: pluginID))
+                                        .tag(Optional(providerID))
                                 }
                             }
                             .accessibilityIdentifier("workflow-autocreate-provider")
