@@ -82,6 +82,12 @@ actor AgentWorkflowEventRouter {
         }
     }
 
+    private struct DelayedCheckInAdoption {
+        let prompt: String
+        let proof: AgentWorkflowTranscriptFile.VerifiedSubmission
+        let submissionHookStartedAt: Date?
+    }
+
     private struct PendingSubmission {
         let generation = UUID()
         let context: AgentWorkflowTurnContext
@@ -94,6 +100,8 @@ actor AgentWorkflowEventRouter {
         var revision = 0
         var following: HookCompletion?
         var continuations: [PendingContinuation] = []
+        var delayedCheckInAdoption: DelayedCheckInAdoption?
+        var retriesTransientInspectionErrors = false
         var retry: Task<Void, Never>?
         var lastBlockingReason: String?
     }
@@ -256,7 +264,7 @@ actor AgentWorkflowEventRouter {
 
     private func discardSettledSubmissions(in run: AgentWorkflowRun) {
         for (id, submission) in pending where submission.context.runID == run.id {
-            if !Self.isUnsettled(id, in: run) {
+            if !Self.isUnsettled(submission, in: run) {
                 pending.removeValue(forKey: id)?.retry?.cancel()
                 resumeVerificationWaiters(for: id)
             }
@@ -265,11 +273,25 @@ actor AgentWorkflowEventRouter {
 
     private func discardSettledSubmissions(using archive: AgentWorkflowArchive) {
         for (id, submission) in pending where !archive.runs.contains(where: {
-            $0.id == submission.context.runID && Self.isUnsettled(id, in: $0)
+            $0.id == submission.context.runID && Self.isUnsettled(submission, in: $0)
         }) {
             pending.removeValue(forKey: id)?.retry?.cancel()
             resumeVerificationWaiters(for: id)
         }
+    }
+
+    private static func isUnsettled(_ submission: PendingSubmission, in run: AgentWorkflowRun) -> Bool {
+        let id = submission.context.invocation.id
+        if submission.delayedCheckInAdoption != nil {
+            return !run.status.isTerminal
+                && run.status == .paused
+                && run.automaticRetrySuppressed != true
+                && run.invocations.last(where: { $0.nodeID == submission.context.invocation.nodeID && $0.round == run.round })?.id == id
+                && run.invocations.contains {
+                    $0.id == id && $0.status == .failed && $0.pendingCheckInPrompt?.isEmpty == false
+                }
+        }
+        return isUnsettled(id, in: run)
     }
 
     private static func isUnsettled(_ id: UUID, in run: AgentWorkflowRun) -> Bool {
@@ -343,7 +365,15 @@ actor AgentWorkflowEventRouter {
                     && run.instance(for: invocation).map(matchesAgent) == true
             }
         }
-        return run.map { failure ? !$0.status.isTerminal : $0.definition.notifyOnAgentCompletion != true } ?? false
+        if let run {
+            return failure ? !run.status.isTerminal : run.definition.notifyOnAgentCompletion != true
+        }
+        if
+            let native = event.workflow, native.kind != .submitted,
+            let matched = try await findStopOnlyBackfillCandidate(event, native: native, peer: peer, archive: archive) {
+            return failure ? !matched.run.status.isTerminal : matched.run.definition.notifyOnAgentCompletion != true
+        }
+        return false
     }
 
     private func isSupersededSubmission(
@@ -716,6 +746,38 @@ actor AgentWorkflowEventRouter {
         guard !stopped, let native = event.workflow, native.kind != .submitted else { return false }
         let archive = try await store.snapshot()
         discardSettledSubmissions(using: archive)
+        if try await bufferInMemoryCompletion(event, native: native, peer: peer, archive: archive) {
+            return true
+        }
+        if
+            !hasSavedContinuation(for: event, native: native, in: archive),
+            try await findStopOnlyBackfillCandidate(event, native: native, peer: peer, archive: archive) != nil {
+            return false
+        }
+        return try await quarantineUnmatchedCompletion(event, native: native, peer: peer, archive: archive)
+    }
+
+    private func hasSavedContinuation(
+        for event: PluginEvent,
+        native: PluginWorkflowEvent,
+        in archive: AgentWorkflowArchive
+    ) -> Bool {
+        archive.runs.contains { run in
+            !run.status.isTerminal && run.invocations.contains { call in
+                archive.pendingReceipts?[call.id]?.continuations?.contains(where: { entry in
+                    entry.writer.conversationID == event.sessionID
+                        && AgentReplyEvidence.turn(native, id: entry.submission.nativeTurnID, path: entry.submission.transcriptPath)
+                }) == true
+            }
+        }
+    }
+
+    private func bufferInMemoryCompletion(
+        _ event: PluginEvent,
+        native: PluginWorkflowEvent,
+        peer: PluginIngressPeer,
+        archive: AgentWorkflowArchive
+    ) async throws -> Bool {
         for id in archive.pendingReceipts?.keys ?? [UUID: AgentWorkflowPendingReceipt]().keys {
             restoreContinuations(id, from: archive)
         }
@@ -762,14 +824,25 @@ actor AgentWorkflowEventRouter {
                 if submission.following?.event.kind != .failed, follows {
                     pending[id]?.following = .init(event: native, startedAt: startedAt)
                     pending[id]?.revision += 1
-                    try await store.recordCompletionEvidence(.init(
-                        runID: context.runID, invocation: context.invocation, instance: context.instance, candidate: native, hookStartedAt: startedAt
-                    ))
+                    if submission.delayedCheckInAdoption == nil {
+                        try await store.recordCompletionEvidence(.init(
+                            runID: context.runID, invocation: context.invocation, instance: context.instance, candidate: native, hookStartedAt: startedAt
+                        ))
+                    }
                 }
                 scheduleSubmissionRetry(id)
                 return true
             }
         }
+        return false
+    }
+
+    private func quarantineUnmatchedCompletion(
+        _ event: PluginEvent,
+        native: PluginWorkflowEvent,
+        peer: PluginIngressPeer,
+        archive: AgentWorkflowArchive
+    ) async throws -> Bool {
         // A native Stop can reach the socket before its submitted hook.
         // Keep it quarantined until a matching, verified submission owns it.
         if
@@ -832,6 +905,885 @@ actor AgentWorkflowEventRouter {
         return false
     }
 
+    private enum StopOnlyBackfillKind {
+        case unacceptedDelivery(bindsConversation: Bool)
+        case unconsumedCheckIn
+        case delayedCheckInAfterFailure
+    }
+
+    private struct StopOnlyBackfillCandidate {
+        let run: AgentWorkflowRun
+        let invocation: AgentWorkflowInvocation
+        let instance: AgentWorkflowInstance
+        let prompt: String
+        let proof: AgentWorkflowTranscriptFile.VerifiedSubmission
+        let kind: StopOnlyBackfillKind
+    }
+
+    private func isTurnOwnedInArchive(_ turn: PluginWorkflowTurn, conversationID: String, archive: AgentWorkflowArchive) -> Bool {
+        archive.runs.contains { run in
+            run.invocations.contains { call in
+                let bound = run.instance(for: call)
+                if bound?.conversationID == conversationID {
+                    if call.nativeTurnID == turn.nativeTurnID && call.nativeTranscriptPath == turn.transcriptPath {
+                        return true
+                    }
+                    if call.resultTurnID == turn.nativeTurnID && call.resultTranscriptPath == turn.transcriptPath {
+                        return true
+                    }
+                }
+                if let receipt = archive.pendingReceipts?[call.id] {
+                    if receipt.conversationID == conversationID && receipt.turn == turn {
+                        return true
+                    }
+                    if receipt.continuations?.contains(where: {
+                        $0.writer.conversationID == conversationID
+                            && $0.submission.nativeTurnID == turn.nativeTurnID
+                            && $0.submission.transcriptPath == turn.transcriptPath
+                    }) == true {
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+    }
+
+    private func findStopOnlyBackfillCandidate(
+        _ event: PluginEvent,
+        native: PluginWorkflowEvent,
+        peer: PluginIngressPeer,
+        archive: AgentWorkflowArchive
+    ) async throws -> StopOnlyBackfillCandidate? {
+        let fallbackWriters = archive.runs.filter { !$0.status.isTerminal }.flatMap { run in
+            run.invocations.compactMap { call -> AgentWorkflowInstance? in
+                guard call.round == run.round else { return nil }
+                let activeStatus = [.writing, .running, .uncertain, .awaitingAcceptance].contains(call.status)
+                let delayedCheckIn = run.status == .paused
+                    && run.automaticRetrySuppressed != true
+                    && call.status == .failed
+                    && call.pendingCheckInPrompt?.isEmpty == false
+                guard activeStatus || delayedCheckIn else { return nil }
+                return run.instance(for: call)
+            }
+        }
+        guard
+            event.pluginID == "antigravity",
+            !native.nativeTurnID.isEmpty,
+            !native.transcriptPath.isEmpty,
+            !event.sessionID.isEmpty,
+            var observed = (archive.instances + fallbackWriters).first(where: {
+                $0.pluginID == "antigravity" && AgentReplyEvidence.owns(event, instance: $0, peer: peer)
+            }),
+            let plugin = await provider(observed.pluginID) else { return nil }
+        observed.conversationID = event.sessionID
+        let turn = PluginWorkflowTurn(nativeTurnID: native.nativeTurnID, transcriptPath: native.transcriptPath)
+        guard !isTurnOwnedInArchive(turn, conversationID: observed.conversationID, archive: archive) else {
+            return nil
+        }
+        let strictlyFollows: (PluginWorkflowTurn, String) async -> Bool = { anchor, prompt in
+            guard anchor.transcriptPath == turn.transcriptPath, anchor.nativeTurnID != turn.nativeTurnID else {
+                return false
+            }
+            guard let orderFile = try? AgentWorkflowTranscriptFile(
+                path: turn.transcriptPath,
+                parser: plugin.workflowTranscript(
+                    conversationID: observed.conversationID,
+                    nativeTurnID: turn.nativeTurnID,
+                    prompt: prompt,
+                    candidate: ""
+                )
+            ) else { return false }
+            return (try? await orderFile.submissionFollows(turn, after: anchor)) == true
+        }
+
+        // 1. Unaccepted original workflow delivery missing its first PreInvocation.
+        for run in archive.runs where !run.status.isTerminal {
+            for call in run.invocations where call.round == run.round
+                && [.writing, .awaitingAcceptance, .uncertain].contains(call.status)
+                && call.nativeTurnID == nil
+                && archive.pendingReceipts?[call.id] == nil
+                && pending[call.id] == nil {
+                guard let writer = run.instance(for: call), writer.matchesProcess(observed) else { continue }
+                let bindsConversation = !writer.matchesBinding(observed) && !writer.matchesConversation(observed)
+                if bindsConversation {
+                    guard (try? AgentWorkflowExecution(validating: run).canBindFirstConversation(observed, invocationID: call.id)) == true else {
+                        continue
+                    }
+                }
+                let expectedPrompt = call.submissionText(pluginID: observed.pluginID)
+                guard !expectedPrompt.isEmpty else { continue }
+                let file: AgentWorkflowTranscriptFile
+                do {
+                    file = try await submissionReader(
+                        turn, instance: observed, prompt: expectedPrompt, provider: plugin, invocationID: call.id
+                    ).file
+                } catch {
+                    try Task.checkCancellation()
+                    continue
+                }
+                guard
+                    let proof = try? await file.verifyDelivery(turn, input: expectedPrompt),
+                    !proof.isRejection,
+                    proof.turn == turn,
+                    proof.nativeStart != nil else { continue }
+                if let submittedAt = proof.submittedAt {
+                    let floorCreatedAt = Date(timeIntervalSince1970: floor(call.createdAt.timeIntervalSince1970))
+                    guard submittedAt >= floorCreatedAt else { continue }
+                }
+                if
+                    let prior = run.invocations.last(where: {
+                        $0.id != call.id
+                            && run.instance(for: $0)?.conversationID == observed.conversationID
+                            && $0.resultTurnID != nil
+                            && $0.resultTranscriptPath == turn.transcriptPath
+                    }),
+                    let priorID = prior.resultTurnID,
+                    let priorPath = prior.resultTranscriptPath {
+                    let priorTurn = PluginWorkflowTurn(nativeTurnID: priorID, transcriptPath: priorPath)
+                    guard await strictlyFollows(priorTurn, expectedPrompt) else { continue }
+                }
+                return StopOnlyBackfillCandidate(
+                    run: run,
+                    invocation: call,
+                    instance: observed,
+                    prompt: expectedPrompt,
+                    proof: proof,
+                    kind: .unacceptedDelivery(bindsConversation: bindsConversation)
+                )
+            }
+        }
+
+        // 2. Unconsumed Host progress check-in missing its first PreInvocation, including
+        //    when Turn 1's delayed failure arrived before the written check-in flushed to disk.
+        for run in archive.runs where !run.status.isTerminal {
+            for call in run.invocations where call.round == run.round
+                && call.nativeTurnID != nil
+                && call.stepTurn?.completionRequested != true
+                && pending[call.id] == nil {
+                let isActiveCheckIn = call.status == .running && call.checkInPending == true
+                let isDelayedAfterFailure = run.status == .paused
+                    && run.automaticRetrySuppressed != true
+                    && call.status == .failed
+                    && call.checkInPending != true
+                    && !run.definition.requiresApproval(call.nodeID)
+                    && run.invocations.last(where: { $0.nodeID == call.nodeID && $0.round == run.round })?.id == call.id
+                guard isActiveCheckIn || isDelayedAfterFailure else { continue }
+                guard
+                    let expectedPrompt = call.pendingCheckInPrompt, !expectedPrompt.isEmpty,
+                    let bound = run.instance(for: call), bound.matchesBinding(observed),
+                    call.resultTurnID != turn.nativeTurnID || call.resultTranscriptPath != turn.transcriptPath else { continue }
+                if isActiveCheckIn {
+                    guard run.acceptsStepContinuation(
+                        for: call,
+                        submittedText: expectedPrompt,
+                        hasUnresolvedBackgroundTurn: archive.hasUnresolvedBackgroundCompletion(for: call)
+                    ) else { continue }
+                }
+                let file: AgentWorkflowTranscriptFile
+                do {
+                    file = try await submissionReader(
+                        turn, instance: observed, prompt: expectedPrompt, provider: plugin, invocationID: call.id
+                    ).file
+                } catch {
+                    try Task.checkCancellation()
+                    continue
+                }
+                guard
+                    let proof = try? await file.verifyDelivery(turn, input: expectedPrompt),
+                    !proof.isRejection,
+                    proof.turn == turn,
+                    let nativeStart = proof.nativeStart else { continue }
+                if isDelayedAfterFailure {
+                    if let latestStoreTurn = await store.latestConversationTurn(for: observed), latestStoreTurn.transcriptPath != turn.transcriptPath {
+                        continue
+                    }
+                    guard (try? await file.hasNewerSubmission(than: turn, requiringReceipt: true)) == false else {
+                        continue
+                    }
+                }
+                if let submittedAt = proof.submittedAt, let checkInAt = call.lastCheckInAt {
+                    let floorCheckInAt = Date(timeIntervalSince1970: floor(checkInAt.timeIntervalSince1970))
+                    guard submittedAt >= floorCheckInAt else { continue }
+                }
+                let anchorTurn = PluginWorkflowTurn(
+                    nativeTurnID: call.nativeTurnID ?? "",
+                    transcriptPath: call.nativeTranscriptPath ?? ""
+                )
+                let selectedTurn = PluginWorkflowTurn(
+                    nativeTurnID: call.resultTurnID ?? "",
+                    transcriptPath: call.resultTranscriptPath ?? ""
+                )
+                if anchorTurn.transcriptPath == turn.transcriptPath {
+                    guard await strictlyFollows(anchorTurn, expectedPrompt) else { continue }
+                }
+                if selectedTurn != anchorTurn, selectedTurn.transcriptPath == turn.transcriptPath {
+                    guard await strictlyFollows(selectedTurn, expectedPrompt) else { continue }
+                }
+                if let savedReceipt = archive.pendingReceipts?[call.id] {
+                    let submission = PluginWorkflowEvent(
+                        kind: .submitted, nativeTurnID: turn.nativeTurnID, transcriptPath: turn.transcriptPath, text: expectedPrompt
+                    )
+                    let entry = AgentWorkflowContinuationReceipt(
+                        writer: observed, submission: submission, submittedAt: nil, nativeStart: nativeStart
+                    )
+                    guard
+                        (try? await continuationBelongs(entry, invocation: call, receipt: savedReceipt, instance: observed, afterSelected: false)) == true,
+                        (try? await continuationBelongs(entry, invocation: call, receipt: savedReceipt, instance: observed, afterSelected: true)) == true else {
+                        continue
+                    }
+                }
+                return StopOnlyBackfillCandidate(
+                    run: run,
+                    invocation: call,
+                    instance: observed,
+                    prompt: expectedPrompt,
+                    proof: proof,
+                    kind: isActiveCheckIn ? .unconsumedCheckIn : .delayedCheckInAfterFailure
+                )
+            }
+        }
+        return nil
+    }
+
+    private func backfillStopOnlySubmission(
+        _ event: PluginEvent,
+        native: PluginWorkflowEvent,
+        peer: PluginIngressPeer,
+        archive: AgentWorkflowArchive
+    ) async throws -> (handled: Bool, context: AgentWorkflowTurnContext?) {
+        guard let matched = try await findStopOnlyBackfillCandidate(event, native: native, peer: peer, archive: archive) else {
+            return (false, nil)
+        }
+        let submission = PluginWorkflowEvent(
+            kind: .submitted,
+            nativeTurnID: native.nativeTurnID,
+            transcriptPath: native.transcriptPath,
+            text: matched.prompt
+        )
+        let completionStartedAt = peer.workflowHookStart(for: matched.instance)
+        switch matched.kind {
+        case let .unacceptedDelivery(bindsConversation):
+            let disposition = try await observeSubmission(submission, instance: matched.instance, hookStartedAt: nil)
+            guard disposition != .superseded, !stopped else { return (true, nil) }
+            let context = AgentWorkflowTurnContext(
+                runID: matched.run.id,
+                invocation: matched.invocation,
+                instance: matched.instance,
+                candidate: submission,
+                hookStartedAt: nil
+            )
+            let verified = try await beginVerification(.init(
+                context: context,
+                bindFirstConversation: bindsConversation,
+                requiresOrderCheck: disposition == .deferred,
+                following: .init(event: native, startedAt: completionStartedAt),
+                retriesTransientInspectionErrors: true
+            ))
+            return (true, verified)
+        case .unconsumedCheckIn:
+            let savedReceipt = AgentWorkflowContinuationReceipt(
+                writer: matched.instance,
+                submission: submission,
+                submittedAt: nil,
+                completion: native,
+                completedAt: completionStartedAt,
+                nativeStart: matched.proof.nativeStart
+            )
+            let syntheticEvent = PluginEvent(
+                pluginID: event.pluginID,
+                sessionID: event.sessionID,
+                tmuxPane: event.tmuxPane,
+                workflow: submission,
+                workflowBridgeVersion: event.workflowBridgeVersion
+            )
+            let continuation = PendingContinuation(
+                event: syntheticEvent,
+                peer: nil,
+                native: submission,
+                requiresOrderCheck: false,
+                following: [.init(event: native, startedAt: completionStartedAt)],
+                saved: savedReceipt
+            )
+            let context = AgentWorkflowTurnContext(
+                runID: matched.run.id,
+                invocation: matched.invocation,
+                instance: matched.instance,
+                candidate: submission,
+                hookStartedAt: nil
+            )
+            let verified = try await beginVerification(.init(
+                context: context,
+                bindFirstConversation: false,
+                isStepContinuation: true,
+                requiresOrderCheck: false,
+                continuations: [continuation],
+                retriesTransientInspectionErrors: true
+            ))
+            return (true, verified)
+        case .delayedCheckInAfterFailure:
+            let context = AgentWorkflowTurnContext(
+                runID: matched.run.id,
+                invocation: matched.invocation,
+                instance: matched.instance,
+                candidate: submission,
+                hookStartedAt: nil
+            )
+            let verified = try await beginDelayedCheckInAdoption(
+                context: context,
+                prompt: matched.prompt,
+                proof: matched.proof,
+                submissionHookStartedAt: nil,
+                following: .init(event: native, startedAt: completionStartedAt)
+            )
+            return (true, verified)
+        }
+    }
+
+    private func beginDelayedCheckInAdoption(
+        context: AgentWorkflowTurnContext,
+        prompt: String,
+        proof: AgentWorkflowTranscriptFile.VerifiedSubmission,
+        submissionHookStartedAt: Date?,
+        following: HookCompletion?
+    ) async throws -> AgentWorkflowTurnContext? {
+        let id = context.invocation.id
+        guard pending[id] == nil else { return nil }
+        let submission = PendingSubmission(
+            context: context,
+            bindFirstConversation: false,
+            following: following,
+            delayedCheckInAdoption: .init(prompt: prompt, proof: proof, submissionHookStartedAt: submissionHookStartedAt)
+        )
+        pending[id] = submission
+        do {
+            return try await verifyDelayedCheckInAdoption(id, generation: submission.generation)
+        } catch {
+            if pending[id]?.generation == submission.generation {
+                pending.removeValue(forKey: id)?.retry?.cancel()
+            }
+            throw error
+        }
+    }
+
+    private func verifyDelayedCheckInAdoption(_ id: UUID, generation: UUID) async throws -> AgentWorkflowTurnContext? {
+        guard
+            let submission = pending[id],
+            submission.generation == generation,
+            !submission.verifying,
+            let adoption = submission.delayedCheckInAdoption else { return nil }
+        pending[id]?.verifying = true
+        pending[id]?.lastBlockingReason = nil
+        defer {
+            if pending[id]?.generation == generation {
+                pending[id]?.verifying = false
+            }
+            resumeVerificationWaiters(for: id)
+        }
+        let candidate = submission.context
+        let archive = try await store.snapshot()
+        guard pending[id]?.generation == generation else { return nil }
+        guard
+            let run = archive.runs.first(where: { $0.id == candidate.runID }),
+            Self.isUnsettled(submission, in: run) else {
+            pending.removeValue(forKey: id)
+            return nil
+        }
+        let turn = PluginWorkflowTurn(
+            nativeTurnID: candidate.candidate.nativeTurnID,
+            transcriptPath: candidate.candidate.transcriptPath
+        )
+        if let latestStoreTurn = await store.latestConversationTurn(for: candidate.instance), latestStoreTurn.transcriptPath != turn.transcriptPath {
+            pending.removeValue(forKey: id)
+            return nil
+        }
+        var transcriptSnapshot: AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot?
+        let plugin = await provider(candidate.instance.pluginID)
+        if let plugin {
+            do {
+                let file = try AgentWorkflowTranscriptFile(
+                    path: turn.transcriptPath,
+                    parser: plugin.workflowTranscript(
+                        conversationID: candidate.instance.conversationID,
+                        nativeTurnID: turn.nativeTurnID,
+                        prompt: adoption.prompt,
+                        candidate: ""
+                    )
+                )
+                guard let hasNewer = try await file.hasNewerSubmission(than: turn, requiringReceipt: true) else {
+                    noteBlockingReason("the native transcript is still updating while verifying the delayed check-in", for: id, generation: generation)
+                    scheduleSubmissionRetry(id)
+                    return nil
+                }
+                guard !hasNewer else {
+                    pending.removeValue(forKey: id)
+                    return nil
+                }
+                guard let snapshot = await file.verifiedSnapshot(at: turn.transcriptPath) else {
+                    noteBlockingReason("the native transcript changed while verifying the delayed check-in", for: id, generation: generation)
+                    scheduleSubmissionRetry(id)
+                    return nil
+                }
+                transcriptSnapshot = snapshot
+            } catch {
+                try Task.checkCancellation()
+                noteBlockingReason(error.localizedDescription, for: id, generation: generation)
+                scheduleSubmissionRetry(id)
+                return nil
+            }
+        }
+        let live: AgentWorkflowInstance
+        do {
+            let current = archive.instances.first { $0.matchesBinding(candidate.instance) }
+            live = try await inspect(current ?? candidate.instance)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            guard pending[id]?.generation == generation, !Task.isCancelled else { return nil }
+            let reason = (error is AgentWorkflowInspectionUnavailable)
+                ? "the Agent process or active session is currently unavailable"
+                : error.localizedDescription
+            noteBlockingReason(reason, for: id, generation: generation)
+            scheduleSubmissionRetry(id)
+            return nil
+        }
+        try Task.checkCancellation()
+        guard pending[id]?.generation == generation else { return nil }
+        guard candidate.instance.matchesBinding(live) else {
+            pending.removeValue(forKey: id)
+            _ = try? await store.update(runID: candidate.runID) {
+                $0.clearPendingCheckInAfterFailure(invocationID: id)
+            }
+            return nil
+        }
+        if let issue = live.capabilityIssue {
+            noteBlockingReason(issue, for: id, generation: generation)
+            scheduleSubmissionRetry(id)
+            return nil
+        }
+        let initialFollowing = pending[id]?.generation == generation ? pending[id]?.following : submission.following
+        let stepTurn = AgentWorkflowStepTurn(
+            id: turn.nativeTurnID,
+            transcriptPath: turn.transcriptPath,
+            prompt: adoption.prompt
+        )
+        let adoptionResult = try await store.adoptDelayedCheckInAfterFailure(
+            runID: candidate.runID,
+            invocationID: id,
+            instance: live,
+            turn: stepTurn,
+            hookStartedAt: adoption.submissionHookStartedAt,
+            verifiedSubmission: adoption.proof,
+            transcriptSnapshot: transcriptSnapshot
+        )
+        let adopted: AgentWorkflowInvocation
+        switch adoptionResult {
+        case let .adopted(invocation):
+            adopted = invocation
+        case .transcriptChanged:
+            if let plugin {
+                let recheckFile = try? AgentWorkflowTranscriptFile(
+                    path: turn.transcriptPath,
+                    parser: plugin.workflowTranscript(
+                        conversationID: candidate.instance.conversationID,
+                        nativeTurnID: turn.nativeTurnID,
+                        prompt: adoption.prompt,
+                        candidate: ""
+                    )
+                )
+                if let hasNewer = try? await recheckFile?.hasNewerSubmission(than: turn, requiringReceipt: true), hasNewer {
+                    if pending[id]?.generation == generation {
+                        pending.removeValue(forKey: id)
+                    }
+                    return nil
+                }
+            }
+            noteBlockingReason("the native transcript changed while inspecting the Agent for delayed check-in adoption", for: id, generation: generation)
+            scheduleSubmissionRetry(id)
+            return nil
+        case .rejected:
+            if pending[id]?.generation == generation {
+                pending.removeValue(forKey: id)
+            }
+            return nil
+        }
+        let following = (pending[id]?.generation == generation ? pending[id]?.following : nil) ?? initialFollowing
+        if pending[id]?.generation == generation {
+            pending.removeValue(forKey: id)
+        }
+        if let following {
+            return try await routeFollowing(.init(
+                runID: candidate.runID,
+                invocation: adopted,
+                instance: live,
+                candidate: following.event,
+                hookStartedAt: following.startedAt
+            ))
+        }
+        return AgentWorkflowTurnContext(
+            runID: candidate.runID,
+            invocation: adopted,
+            instance: live,
+            candidate: candidate.candidate,
+            hookStartedAt: adoption.submissionHookStartedAt,
+            submissionStart: adoption.proof.nativeStart
+        )
+    }
+
+    /// Adopts a delayed `.submitted` hook (e.g. Antigravity `PostInvocation`) for an
+    /// already-written Host progress check-in whose Turn 1 failure arrived before the
+    /// check-in flushed to disk.
+    private func adoptDelayedCheckInSubmissionIfMatched(
+        _ event: PluginEvent,
+        native: PluginWorkflowEvent,
+        instance: AgentWorkflowInstance,
+        peer: PluginIngressPeer,
+        archive: AgentWorkflowArchive
+    ) async throws -> AgentWorkflowTurnContext? {
+        guard
+            !native.nativeTurnID.isEmpty,
+            !native.transcriptPath.isEmpty,
+            !instance.conversationID.isEmpty,
+            let plugin = await provider(instance.pluginID) else { return nil }
+        let turn = PluginWorkflowTurn(nativeTurnID: native.nativeTurnID, transcriptPath: native.transcriptPath)
+        guard !isTurnOwnedInArchive(turn, conversationID: instance.conversationID, archive: archive) else {
+            return nil
+        }
+        let strictlyFollows: (PluginWorkflowTurn, String) async -> Bool = { anchor, prompt in
+            guard anchor.transcriptPath == turn.transcriptPath, anchor.nativeTurnID != turn.nativeTurnID else {
+                return false
+            }
+            guard let orderFile = try? AgentWorkflowTranscriptFile(
+                path: turn.transcriptPath,
+                parser: plugin.workflowTranscript(
+                    conversationID: instance.conversationID,
+                    nativeTurnID: turn.nativeTurnID,
+                    prompt: prompt,
+                    candidate: ""
+                )
+            ) else { return false }
+            return (try? await orderFile.submissionFollows(turn, after: anchor)) == true
+        }
+        for run in archive.runs where !run.status.isTerminal && run.status == .paused && run.automaticRetrySuppressed != true {
+            for call in run.invocations where call.round == run.round
+                && call.status == .failed
+                && call.checkInPending != true
+                && call.nativeTurnID != nil
+                && call.stepTurn?.completionRequested != true
+                && pending[call.id] == nil
+                && !run.definition.requiresApproval(call.nodeID)
+                && run.invocations.last(where: { $0.nodeID == call.nodeID && $0.round == run.round })?.id == call.id {
+                guard
+                    let expectedPrompt = call.pendingCheckInPrompt, !expectedPrompt.isEmpty,
+                    AgentReplyEvidence.submission(native, prompt: expectedPrompt, acceptedTurnID: nil),
+                    let bound = run.instance(for: call), bound.matchesBinding(instance),
+                    call.resultTurnID != turn.nativeTurnID || call.resultTranscriptPath != turn.transcriptPath else { continue }
+                let file: AgentWorkflowTranscriptFile
+                do {
+                    file = try await submissionReader(
+                        turn, instance: instance, prompt: expectedPrompt, provider: plugin, invocationID: call.id
+                    ).file
+                } catch {
+                    try Task.checkCancellation()
+                    continue
+                }
+                if let latestStoreTurn = await store.latestConversationTurn(for: instance), latestStoreTurn.transcriptPath != turn.transcriptPath {
+                    continue
+                }
+                guard
+                    let proof = try? await file.verifyDelivery(turn, input: expectedPrompt),
+                    !proof.isRejection,
+                    proof.turn == turn,
+                    let nativeStart = proof.nativeStart,
+                    (try? await file.hasNewerSubmission(than: turn, requiringReceipt: true)) == false else { continue }
+                if let submittedAt = proof.submittedAt, let checkInAt = call.lastCheckInAt {
+                    let floorCheckInAt = Date(timeIntervalSince1970: floor(checkInAt.timeIntervalSince1970))
+                    guard submittedAt >= floorCheckInAt else { continue }
+                }
+                let anchorTurn = PluginWorkflowTurn(
+                    nativeTurnID: call.nativeTurnID ?? "",
+                    transcriptPath: call.nativeTranscriptPath ?? ""
+                )
+                let selectedTurn = PluginWorkflowTurn(
+                    nativeTurnID: call.resultTurnID ?? "",
+                    transcriptPath: call.resultTranscriptPath ?? ""
+                )
+                if anchorTurn.transcriptPath == turn.transcriptPath {
+                    guard await strictlyFollows(anchorTurn, expectedPrompt) else { continue }
+                }
+                if selectedTurn != anchorTurn, selectedTurn.transcriptPath == turn.transcriptPath {
+                    guard await strictlyFollows(selectedTurn, expectedPrompt) else { continue }
+                }
+                if let savedReceipt = archive.pendingReceipts?[call.id] {
+                    let submission = PluginWorkflowEvent(
+                        kind: .submitted, nativeTurnID: turn.nativeTurnID, transcriptPath: turn.transcriptPath, text: expectedPrompt
+                    )
+                    let entry = AgentWorkflowContinuationReceipt(
+                        writer: instance, submission: submission, submittedAt: peer.workflowHookStart(for: instance), nativeStart: nativeStart
+                    )
+                    guard
+                        (try? await continuationBelongs(entry, invocation: call, receipt: savedReceipt, instance: instance, afterSelected: false)) == true,
+                        (try? await continuationBelongs(entry, invocation: call, receipt: savedReceipt, instance: instance, afterSelected: true)) == true else {
+                        continue
+                    }
+                }
+                let startedAt = peer.workflowHookStart(for: instance)
+                let context = AgentWorkflowTurnContext(
+                    runID: run.id,
+                    invocation: call,
+                    instance: instance,
+                    candidate: native,
+                    hookStartedAt: startedAt
+                )
+                return try await beginDelayedCheckInAdoption(
+                    context: context,
+                    prompt: expectedPrompt,
+                    proof: proof,
+                    submissionHookStartedAt: startedAt,
+                    following: nil
+                )
+            }
+        }
+        return nil
+    }
+
+    private func hasSubsequentManualTurn(
+        for invocation: AgentWorkflowInvocation,
+        instance: AgentWorkflowInstance,
+        failedTurn: PluginWorkflowTurn,
+        archive: AgentWorkflowArchive
+    ) async -> Bool {
+        let latestStoreTurn = await store.latestConversationTurn(for: instance)
+        let storeHasDifferentTurn = latestStoreTurn.map {
+            $0.nativeTurnID != failedTurn.nativeTurnID || $0.transcriptPath != failedTurn.transcriptPath
+        } ?? false
+        let storeTurnIsPriorInvocationTurn = latestStoreTurn.map { latest in
+            (latest.nativeTurnID == invocation.nativeTurnID && latest.transcriptPath == invocation.nativeTranscriptPath)
+                || (latest.nativeTurnID == invocation.resultTurnID && latest.transcriptPath == invocation.resultTranscriptPath)
+        } ?? false
+        if let plugin = await provider(instance.pluginID) {
+            let prompt = invocation.stepTurn?.prompt ?? invocation.submissionText(pluginID: instance.pluginID)
+            let receipt = archive.pendingReceipts?[invocation.id]
+            let nativeStart: AgentWorkflowTranscriptFile.SubmissionBoundary? = if
+                let selected = receipt?.selectedSubmission,
+                selected.submission.nativeTurnID == failedTurn.nativeTurnID,
+                selected.submission.transcriptPath == failedTurn.transcriptPath {
+                selected.nativeStart
+            } else if receipt?.turn == failedTurn {
+                receipt?.originalSubmissionStart
+            } else {
+                nil
+            }
+            let status = await AgentWorkflowTranscriptFile.checkRetryContinuation(
+                failedTurn: failedTurn,
+                failedPrompt: prompt,
+                instance: instance,
+                latestStoreTurn: latestStoreTurn,
+                pendingCheckInPrompt: invocation.checkInPending == true ? invocation.pendingCheckInPrompt : nil,
+                lastCheckInAt: invocation.lastCheckInAt,
+                nativeStart: nativeStart,
+                provider: plugin
+            )
+            switch status {
+            case .manualContinuation:
+                return true
+            case .clear:
+                return false
+            case .unstable:
+                if let latestStoreTurn, storeHasDifferentTurn, !storeTurnIsPriorInvocationTurn {
+                    if
+                        invocation.checkInPending == true,
+                        let checkInPrompt = invocation.pendingCheckInPrompt, !checkInPrompt.isEmpty,
+                        let file = try? AgentWorkflowTranscriptFile(
+                            path: latestStoreTurn.transcriptPath,
+                            parser: plugin.workflowTranscript(
+                                conversationID: instance.conversationID,
+                                nativeTurnID: latestStoreTurn.nativeTurnID,
+                                prompt: checkInPrompt,
+                                candidate: ""
+                            )
+                        ),
+                        let proof = try? await file.verifyDelivery(latestStoreTurn, input: checkInPrompt),
+                        !proof.isRejection {
+                        let timestampValid: Bool = if let submittedAt = proof.submittedAt, let checkInAt = invocation.lastCheckInAt {
+                            submittedAt >= Date(timeIntervalSince1970: floor(checkInAt.timeIntervalSince1970))
+                        } else {
+                            true
+                        }
+                        if timestampValid {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                return false
+            }
+        }
+        return storeHasDifferentTurn && !storeTurnIsPriorInvocationTurn
+    }
+
+    private func promoteUnconsumedCheckInBeforeLateFailure(
+        _ event: PluginEvent,
+        native: PluginWorkflowEvent,
+        run: AgentWorkflowRun,
+        invocation: AgentWorkflowInvocation,
+        instance: AgentWorkflowInstance,
+        archive: AgentWorkflowArchive
+    ) async throws -> (promoted: Bool, context: AgentWorkflowTurnContext?) {
+        guard
+            instance.pluginID == "antigravity",
+            !run.status.isTerminal,
+            invocation.round == run.round,
+            invocation.status == .running,
+            invocation.checkInPending == true,
+            let checkInPrompt = invocation.pendingCheckInPrompt, !checkInPrompt.isEmpty,
+            invocation.stepTurn?.completionRequested != true,
+            archive.pendingFailure(for: invocation) == nil,
+            pending[invocation.id] == nil,
+            run.acceptsStepContinuation(
+                for: invocation,
+                submittedText: checkInPrompt,
+                hasUnresolvedBackgroundTurn: archive.hasUnresolvedBackgroundCompletion(for: invocation)
+            ),
+            let plugin = await provider(instance.pluginID) else {
+            return (false, nil)
+        }
+        let failedTurn = PluginWorkflowTurn(nativeTurnID: native.nativeTurnID, transcriptPath: native.transcriptPath)
+        let prompt = invocation.stepTurn?.prompt ?? invocation.submissionText(pluginID: instance.pluginID)
+        let receipt = archive.pendingReceipts?[invocation.id]
+        let nativeStart: AgentWorkflowTranscriptFile.SubmissionBoundary? = if
+            let selected = receipt?.selectedSubmission,
+            selected.submission.nativeTurnID == failedTurn.nativeTurnID,
+            selected.submission.transcriptPath == failedTurn.transcriptPath {
+            selected.nativeStart
+        } else if receipt?.turn == failedTurn {
+            receipt?.originalSubmissionStart
+        } else {
+            nil
+        }
+        guard
+            let file = try? AgentWorkflowTranscriptFile(
+                path: failedTurn.transcriptPath,
+                parser: plugin.workflowTranscript(
+                    conversationID: instance.conversationID,
+                    nativeTurnID: failedTurn.nativeTurnID,
+                    prompt: prompt,
+                    candidate: ""
+                )
+            ),
+            case let .followedByLaterSubmission(_, latest) = try? await file.submissionOwnership(
+                of: failedTurn, nativeStart: nativeStart
+            ),
+            latest.turn != failedTurn,
+            latest.turn.transcriptPath == failedTurn.transcriptPath,
+            !isTurnOwnedInArchive(latest.turn, conversationID: instance.conversationID, archive: archive) else {
+            return (false, nil)
+        }
+        let checkInReader: AgentWorkflowTranscriptFile
+        do {
+            checkInReader = try await submissionReader(
+                latest.turn, instance: instance, prompt: checkInPrompt, provider: plugin, invocationID: invocation.id
+            ).file
+        } catch {
+            try Task.checkCancellation()
+            return (false, nil)
+        }
+        guard
+            let proof = try? await checkInReader.verifyDelivery(latest.turn, input: checkInPrompt),
+            !proof.isRejection,
+            proof.turn == latest.turn,
+            let checkInStart = proof.nativeStart else {
+            return (false, nil)
+        }
+        if let submittedAt = proof.submittedAt, let checkInAt = invocation.lastCheckInAt {
+            let floorCheckInAt = Date(timeIntervalSince1970: floor(checkInAt.timeIntervalSince1970))
+            guard submittedAt >= floorCheckInAt else { return (false, nil) }
+        }
+        if let orderFile = try? AgentWorkflowTranscriptFile(
+            path: latest.turn.transcriptPath,
+            parser: plugin.workflowTranscript(
+                conversationID: instance.conversationID,
+                nativeTurnID: latest.turn.nativeTurnID,
+                prompt: checkInPrompt,
+                candidate: ""
+            )
+        ) {
+            guard (try? await orderFile.submissionFollows(latest.turn, after: failedTurn)) == true else {
+                return (false, nil)
+            }
+        } else {
+            return (false, nil)
+        }
+        guard
+            let currentProof = try? await verifyCurrentSubmission(
+                latest.turn,
+                prompt: checkInPrompt,
+                instance: instance,
+                hookStartedAt: nil,
+                invocationID: invocation.id
+            ),
+            currentProof.isCurrent else {
+            return (false, nil)
+        }
+        if let latestStoreTurn = await store.latestConversationTurn(for: instance), latestStoreTurn.transcriptPath != latest.turn.transcriptPath {
+            return (false, nil)
+        }
+        let live: AgentWorkflowInstance
+        do {
+            let current = archive.instances.first { $0.matchesBinding(instance) }
+            live = try await inspect(current ?? instance)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return (false, nil)
+        }
+        guard instance.matchesBinding(live), live.capabilityIssue == nil else {
+            return (false, nil)
+        }
+        if let latestStoreTurn = await store.latestConversationTurn(for: live) {
+            let matchesKnown = latestStoreTurn == latest.turn
+                || (latestStoreTurn.nativeTurnID == invocation.nativeTurnID && latestStoreTurn.transcriptPath == invocation.nativeTranscriptPath)
+                || (latestStoreTurn.nativeTurnID == invocation.resultTurnID && latestStoreTurn.transcriptPath == invocation.resultTranscriptPath)
+            guard matchesKnown else { return (false, nil) }
+        }
+        let submission = PluginWorkflowEvent(
+            kind: .submitted,
+            nativeTurnID: latest.turn.nativeTurnID,
+            transcriptPath: latest.turn.transcriptPath,
+            text: checkInPrompt
+        )
+        let order = try await store.observeSubmission(submission, instance: live, verifiedTranscript: currentProof)
+        guard order == .ready else {
+            return (false, nil)
+        }
+        let committed = try await store.observeStepTurn(
+            runID: run.id,
+            invocationID: invocation.id,
+            instance: live,
+            turn: .init(id: latest.turn.nativeTurnID, transcriptPath: latest.turn.transcriptPath, prompt: checkInPrompt),
+            hookStartedAt: nil,
+            verifiedSubmission: currentProof
+        )
+        guard
+            committed,
+            let updatedCall = try await store.snapshot().runs.first(where: { $0.id == run.id })?
+                .invocations.first(where: { $0.id == invocation.id }),
+            updatedCall.status == .running,
+            updatedCall.resultTurnID == latest.turn.nativeTurnID,
+            updatedCall.resultTranscriptPath == latest.turn.transcriptPath else {
+            return (false, nil)
+        }
+        let verified = AgentWorkflowTurnContext(
+            runID: run.id,
+            invocation: updatedCall,
+            instance: live,
+            candidate: submission,
+            hookStartedAt: nil,
+            submissionStart: checkInStart
+        )
+        return (true, verified)
+    }
+
     func receive(_ event: PluginEvent, peer: PluginIngressPeer) async throws -> AgentWorkflowTurnContext? {
         guard !stopped else { return nil }
         if case .awaitingReplies = event.state {
@@ -844,12 +1796,12 @@ actor AgentWorkflowEventRouter {
             }
         }
         guard !stopped, let native = event.workflow else { return nil }
-        if try await bufferPendingCompletion(event, peer: peer) {
-            return nil
-        }
         let archive = try await store.snapshot()
         guard !stopped else { return nil }
         discardSettledSubmissions(using: archive)
+        if native.kind != .submitted, try await bufferInMemoryCompletion(event, native: native, peer: peer, archive: archive) {
+            return nil
+        }
         if native.kind == .submitted, try await handleHistoricalSubmission(event, native: native, peer: peer, archive: archive) {
             return nil
         }
@@ -869,6 +1821,17 @@ actor AgentWorkflowEventRouter {
                     guard bound.matchesBinding(instance) else { continue }
                     let startedAt = peer.workflowHookStart(for: instance)
                     if native.kind == .failed {
+                        let promotion = try await promoteUnconsumedCheckInBeforeLateFailure(
+                            event,
+                            native: native,
+                            run: run,
+                            invocation: invocation,
+                            instance: instance,
+                            archive: archive
+                        )
+                        if promotion.promoted {
+                            return promotion.context
+                        }
                         // Keep the failure durable while inspecting the live writer.
                         try await store.recordCompletionEvidence(.init(
                             runID: run.id, invocation: invocation, instance: instance, candidate: native, hookStartedAt: startedAt
@@ -901,6 +1864,13 @@ actor AgentWorkflowEventRouter {
                     ))
                 }
             }
+            if !hasSavedContinuation(for: event, native: native, in: archive) {
+                let backfilled = try await backfillStopOnlySubmission(event, native: native, peer: peer, archive: archive)
+                if backfilled.handled {
+                    return backfilled.context
+                }
+            }
+            _ = try await quarantineUnmatchedCompletion(event, native: native, peer: peer, archive: archive)
             return nil
         }
         guard var observed = process else { return nil }
@@ -1033,7 +2003,13 @@ actor AgentWorkflowEventRouter {
                 ))
             }
         }
-        return nil
+        return try await adoptDelayedCheckInSubmissionIfMatched(
+            event,
+            native: native,
+            instance: instance,
+            peer: peer,
+            archive: archive
+        )
     }
 
     private func beginVerification(_ submission: PendingSubmission) async throws -> AgentWorkflowTurnContext? {
@@ -1083,6 +2059,9 @@ actor AgentWorkflowEventRouter {
     }
 
     private func verifySubmission(_ id: UUID, generation: UUID) async throws -> AgentWorkflowTurnContext? {
+        if pending[id]?.delayedCheckInAdoption != nil {
+            return try await verifyDelayedCheckInAdoption(id, generation: generation)
+        }
         guard let submission = pending[id], submission.generation == generation, !submission.verifying else { return nil }
         pending[id]?.verifying = true
         pending[id]?.lastBlockingReason = nil
@@ -1131,11 +2110,25 @@ actor AgentWorkflowEventRouter {
                 let current = archive.instances.first {
                     $0.matchesBinding(candidate.instance)
                 }
-                live = try await inspect(submission.isStepContinuation ? current ?? candidate.instance : candidate.instance)
+                do {
+                    live = try await inspect(submission.isStepContinuation ? current ?? candidate.instance : candidate.instance)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch is AgentWorkflowInspectionUnavailable {
+                    throw AgentWorkflowInspectionUnavailable()
+                } catch {
+                    if submission.retriesTransientInspectionErrors {
+                        noteBlockingReason(error.localizedDescription, for: id, generation: generation)
+                        throw AgentWorkflowInspectionUnavailable()
+                    }
+                    throw error
+                }
             }
         } catch is AgentWorkflowInspectionUnavailable {
             guard pending[id]?.generation == generation, !Task.isCancelled else { return nil }
-            noteBlockingReason("the Agent process or active session is currently unavailable", for: id, generation: generation)
+            if pending[id]?.lastBlockingReason == nil {
+                noteBlockingReason("the Agent process or active session is currently unavailable", for: id, generation: generation)
+            }
             if !submission.bindFirstConversation {
                 try await store.update(runID: candidate.runID) {
                     guard Self.isUnsettled(id, in: $0.run) else { return }
@@ -1153,6 +2146,13 @@ actor AgentWorkflowEventRouter {
             throw AgentWorkflowError("The Agent changed before its submission receipt could be verified.")
         }
         if !submission.continuationOnly, let issue = live.capabilityIssue {
+            if submission.retriesTransientInspectionErrors {
+                noteBlockingReason(issue, for: id, generation: generation)
+                if pending[id]?.generation == generation {
+                    scheduleSubmissionRetry(id)
+                }
+                return nil
+            }
             throw AgentWorkflowError(issue)
         }
         if useInitialReceipt, submission.requiresOrderCheck {
@@ -1424,7 +2424,20 @@ actor AgentWorkflowEventRouter {
                 return (false, false)
             }
             if let failure = entry.completion, failure.kind == .failed {
-                try await store.failContinuation(entry, runID: run.id, invocationID: id, reason: failure.text, nativeEnd: nil)
+                let supersededByManual = await hasSubsequentManualTurn(
+                    for: call,
+                    instance: entry.writer,
+                    failedTurn: .init(nativeTurnID: entry.submission.nativeTurnID, transcriptPath: entry.submission.transcriptPath),
+                    archive: archive
+                )
+                try await store.failContinuation(
+                    entry,
+                    runID: run.id,
+                    invocationID: id,
+                    reason: failure.text,
+                    nativeEnd: nil,
+                    suppressAutomaticRetry: supersededByManual
+                )
                 try discardSettledSubmissions(using: await store.snapshot())
                 return (true, false)
             }
@@ -1485,7 +2498,20 @@ actor AgentWorkflowEventRouter {
                 try discardSettledSubmissions(using: await store.snapshot())
                 return (true, false)
             case let .failed(reason):
-                try await store.failContinuation(entry, runID: run.id, invocationID: id, reason: reason, nativeEnd: end)
+                let supersededByManual = await hasSubsequentManualTurn(
+                    for: call,
+                    instance: entry.writer,
+                    failedTurn: turn,
+                    archive: archive
+                )
+                try await store.failContinuation(
+                    entry,
+                    runID: run.id,
+                    invocationID: id,
+                    reason: reason,
+                    nativeEnd: end,
+                    suppressAutomaticRetry: supersededByManual
+                )
                 try discardSettledSubmissions(using: await store.snapshot())
                 return (true, false)
             case let .succeeded(text):
@@ -1796,8 +2822,15 @@ actor AgentWorkflowEventRouter {
             let verified: AgentWorkflowInstance
             do {
                 verified = !submission.continuationOnly && instance.matchesBinding(live) ? live : try await inspect(instance)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch is AgentWorkflowInspectionUnavailable {
                 noteBlockingReason("the Agent process or active session is currently unavailable", for: revision.id, generation: revision.generation)
+                isDeferred = true
+                continue
+            } catch {
+                guard submission.retriesTransientInspectionErrors else { throw error }
+                noteBlockingReason(error.localizedDescription, for: revision.id, generation: revision.generation)
                 isDeferred = true
                 continue
             }
@@ -1806,6 +2839,11 @@ actor AgentWorkflowEventRouter {
                 throw AgentWorkflowError("The Agent changed before its submission receipt could be verified.")
             }
             if let issue = verified.capabilityIssue {
+                if submission.retriesTransientInspectionErrors {
+                    noteBlockingReason(issue, for: revision.id, generation: revision.generation)
+                    isDeferred = true
+                    continue
+                }
                 throw AgentWorkflowError(issue)
             }
             let turn = PluginWorkflowTurn(nativeTurnID: receipt.native.nativeTurnID, transcriptPath: receipt.native.transcriptPath)
@@ -1932,6 +2970,18 @@ actor AgentWorkflowEventRouter {
             }
             guard pending[id]?.generation == generation, !Task.isCancelled else { return }
             pending[id]?.retry = nil
+            if unresolved.delayedCheckInAdoption != nil {
+                pending.removeValue(forKey: id)
+                do {
+                    try await store.update(runID: unresolved.context.runID) {
+                        guard !Task.isCancelled, Self.isUnsettled(unresolved, in: $0.run) else { return }
+                        $0.suppressAutomaticRetry(reason: error.localizedDescription)
+                    }
+                    let detail = unresolved.lastBlockingReason.map { " (\($0))" } ?? ""
+                    onFailure("Could not verify a delayed workflow check-in: \(error.localizedDescription)\(detail)")
+                } catch { onFailure("Could not pause the workflow: \(error.localizedDescription)") }
+                return
+            }
             do {
                 let run = try await store.update(runID: unresolved.context.runID) {
                     guard !Task.isCancelled, Self.isUnsettled(id, in: $0.run) else { return }
@@ -2003,9 +3053,21 @@ actor AgentWorkflowEventRouter {
             return nil
         }
         if context.candidate.kind == .failed {
+            let latestArchive = try await store.snapshot()
+            let failedTurn = PluginWorkflowTurn(
+                nativeTurnID: context.candidate.nativeTurnID,
+                transcriptPath: context.candidate.transcriptPath
+            )
+            let supersededByManualInput = await hasSubsequentManualTurn(
+                for: invocation,
+                instance: context.instance,
+                failedTurn: failedTurn,
+                archive: latestArchive
+            )
             try await runner.failed(
                 runID: context.runID, invocationID: context.invocation.id, instance: context.instance,
-                nativeTurnID: context.candidate.nativeTurnID, reason: context.candidate.text
+                nativeTurnID: context.candidate.nativeTurnID, reason: context.candidate.text,
+                suppressAutomaticRetry: supersededByManualInput
             )
             return nil
         }

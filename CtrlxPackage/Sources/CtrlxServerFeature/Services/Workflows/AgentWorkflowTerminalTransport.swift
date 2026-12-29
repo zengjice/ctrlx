@@ -39,6 +39,7 @@ struct AgentWorkflowModelInput: Sendable {
 final class AgentWorkflowTerminalTransport {
     private struct Prepared {
         let claim: AgentWorkflowInputGate.Claim
+        let automaticInput: AgentWorkflowStore.AutomaticInput?
         let file: URL
         let images: [URL]
         let modelSelection: AgentModelSelection?
@@ -641,11 +642,48 @@ final class AgentWorkflowTerminalTransport {
         return outcome
     }
 
+    @MainActor
+    private final class ExpectedTranscriptSnapshotBox {
+        var value: AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot?
+    }
+
+    @discardableResult
+    private func validateNoManualContinuation(
+        for invocation: AgentWorkflowInvocation,
+        instance: AgentWorkflowInstance,
+        automaticInput: AgentWorkflowStore.AutomaticInput
+    ) async throws -> AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot? {
+        guard let failedTurn = automaticInput.failedTurn else { return nil }
+        let latestStoreTurn = await store.latestConversationTurn(for: instance)
+        let plugin = await provider(instance.pluginID)
+        let prompt = automaticInput.failedPrompt ?? invocation.submissionText(pluginID: instance.pluginID)
+        switch await AgentWorkflowTranscriptFile.checkRetryContinuation(
+            failedTurn: failedTurn,
+            failedPrompt: prompt,
+            instance: instance,
+            latestStoreTurn: latestStoreTurn,
+            provider: plugin
+        ) {
+        case let .clear(snapshot):
+            return snapshot
+        case .unstable:
+            throw AgentWorkflowRetryDeferredError(
+                reason: "\(instance.displayName)'s native transcript is still updating before automatic retry. Nothing was sent."
+            )
+        case .manualContinuation:
+            throw AgentWorkflowAutomaticRetrySuppressedError(
+                reason: "Automatic retry stopped because a newer turn started in \(instance.displayName)'s conversation. Continue manually after checking the Agent."
+            )
+        }
+    }
+
     private func prepare(_ invocation: AgentWorkflowInvocation, instance: AgentWorkflowInstance) async throws {
         guard prepared[invocation.id] == nil else { throw AgentWorkflowError("This input is already prepared.") }
         var claim = gate.claim(paneID: instance.paneID)
-        if let saved = try await store.automaticResumeInputClaim(for: invocation, instance: instance) {
-            claim = saved
+        let automaticInput = try await store.automaticResumeInput(for: invocation, instance: instance)
+        if let automaticInput {
+            claim = automaticInput.claim
+            try await validateNoManualContinuation(for: invocation, instance: instance, automaticInput: automaticInput)
         }
         try gate.validate(claim)
         let modelSelection = try await store.modelSelection(for: invocation)
@@ -695,29 +733,66 @@ final class AgentWorkflowTerminalTransport {
             }
             throw error
         }
-        prepared[invocation.id] = Prepared(claim: claim, file: file, images: imageFiles, modelSelection: modelSelection, modelTarget: modelTarget)
+        prepared[invocation.id] = Prepared(
+            claim: claim,
+            automaticInput: automaticInput,
+            file: file,
+            images: imageFiles,
+            modelSelection: modelSelection,
+            modelTarget: modelTarget
+        )
         try Task.checkCancellation()
         try gate.validate(claim)
     }
 
     private func write(_ invocation: AgentWorkflowInvocation, instance: AgentWorkflowInstance) async throws {
         guard let prepared = prepared[invocation.id] else { throw AgentWorkflowInputNotWritten(reason: "The workflow input was not prepared.") }
+        let expectedSnapshot = ExpectedTranscriptSnapshotBox()
+        let validateManualContinuation: (@Sendable () async throws -> Void)?
+        let beforeLaunch: (@MainActor @Sendable () throws -> Void)?
+        if let automaticInput = prepared.automaticInput {
+            validateManualContinuation = { @MainActor @Sendable [self] in
+                expectedSnapshot.value = try await self.validateNoManualContinuation(
+                    for: invocation,
+                    instance: instance,
+                    automaticInput: automaticInput
+                )
+            }
+            beforeLaunch = {
+                if let snapshot = expectedSnapshot.value, !snapshot.isCurrent {
+                    throw AgentWorkflowTranscriptChangedBeforeLaunch()
+                }
+            }
+        } else {
+            validateManualContinuation = nil
+            beforeLaunch = nil
+        }
         let configure: (@MainActor @Sendable (AgentWorkflowInstance, AgentWorkflowWriteAuthorization) async throws -> Void)?
         if let selection = prepared.modelSelection {
             configure = { live, authorization in
                 try await self.configureModel(live, selection, .init(claim: prepared.claim, authorization: authorization, target: prepared.modelTarget))
+                try await validateManualContinuation?()
             }
         } else {
             configure = nil
         }
-        try await writer.write(instance: instance, file: prepared.file, images: prepared.images, claim: prepared.claim, authorize: {
-            try await self.checkInputOwner(instance.agentID)
-            return try await self.store.authorizeWrite(invocation, numberOfWrites: prepared.images.count + 1)
-        }, configure: configure, imagesReady: { numbers in
-            _ = try await self.store.update(runID: invocation.delivery.runID) {
-                try $0.recordImageInput(invocationID: invocation.id, numbers: numbers, now: Date())
+        do {
+            try await writer.write(instance: instance, file: prepared.file, images: prepared.images, claim: prepared.claim, authorize: {
+                try await self.checkInputOwner(instance.agentID)
+                return try await self.store.authorizeWrite(invocation, numberOfWrites: prepared.images.count + 1)
+            }, validate: validateManualContinuation, configure: configure, beforeLaunch: beforeLaunch, imagesReady: { numbers in
+                _ = try await self.store.update(runID: invocation.delivery.runID) {
+                    try $0.recordImageInput(invocationID: invocation.id, numbers: numbers, now: Date())
+                }
+            })
+        } catch is AgentWorkflowTranscriptChangedBeforeLaunch {
+            if let automaticInput = prepared.automaticInput {
+                _ = try await validateNoManualContinuation(for: invocation, instance: instance, automaticInput: automaticInput)
             }
-        })
+            throw AgentWorkflowRetryDeferredError(
+                reason: "\(instance.displayName)'s native transcript changed before automatic retry. Nothing was sent."
+            )
+        }
     }
 
     private func discard(_ invocationID: UUID) async {

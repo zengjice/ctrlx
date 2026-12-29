@@ -747,7 +747,13 @@ private extension AgentWorkflowArchive {
                 }
             }
             if let failure, let turnID = new.resultTurnID {
-                try confirmed.fail(invocationID: new.id, instance: writer, nativeTurnID: turnID, reason: failure)
+                try confirmed.fail(
+                    invocationID: new.id,
+                    instance: writer,
+                    nativeTurnID: turnID,
+                    reason: failure,
+                    suppressAutomaticRetry: current.automaticRetrySuppressed == true
+                )
                 confirmedFailures.insert(failure)
             }
             if let result {
@@ -922,7 +928,18 @@ extension AgentWorkflowStore {
                 instance: instance, now: now
             )
         case let .failed(reason)?:
-            try execution.fail(invocationID: invocation.id, instance: instance, nativeTurnID: turn.nativeTurnID, reason: reason)
+            let superseded = isConversationSuperseded(
+                for: instance,
+                expectedTurnID: turn.nativeTurnID,
+                expectedPath: turn.transcriptPath
+            )
+            try execution.fail(
+                invocationID: invocation.id,
+                instance: instance,
+                nativeTurnID: turn.nativeTurnID,
+                reason: reason,
+                suppressAutomaticRetry: superseded
+            )
         case let .interrupted(reason)?:
             try execution.interrupt(invocationID: invocation.id, instance: instance, nativeTurnID: turn.nativeTurnID, reason: reason)
         case nil:

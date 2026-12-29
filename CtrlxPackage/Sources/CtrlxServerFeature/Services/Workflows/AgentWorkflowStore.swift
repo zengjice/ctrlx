@@ -794,6 +794,20 @@ actor AgentWorkflowStore {
     struct AutomaticInput: Sendable {
         let instance: AgentWorkflowInstance
         let claim: AgentWorkflowInputGate.Claim
+        let failedTurn: PluginWorkflowTurn?
+        let failedPrompt: String?
+
+        init(
+            instance: AgentWorkflowInstance,
+            claim: AgentWorkflowInputGate.Claim,
+            failedTurn: PluginWorkflowTurn? = nil,
+            failedPrompt: String? = nil
+        ) {
+            self.instance = instance
+            self.claim = claim
+            self.failedTurn = failedTurn
+            self.failedPrompt = failedPrompt
+        }
 
         func validate(_ live: AgentWorkflowInstance) throws {
             guard instance.matchesBinding(live), instance.paneID == live.paneID, claim.paneID == live.paneID else {
@@ -810,6 +824,7 @@ actor AgentWorkflowStore {
     private let onNotificationPending: @Sendable () -> Void
     private let inputGate: AgentWorkflowInputGate?
     private var automaticResumeClaims: [UUID: AgentWorkflowInputGate.Claim] = [:]
+    private var pendingFailureClaims: [UUID: AgentWorkflowInputGate.Claim] = [:]
     private var folderTrustWrites: [UUID: (candidate: AgentWorkflowAutoResume.Candidate, authorization: AgentWorkflowWriteAuthorization)] = [:]
     private var resumeFeedbackWrites: [UUID: (runID: UUID, controlRevision: Int?, authorization: AgentWorkflowWriteAuthorization)] = [:]
     private var provisioningFolderTrustWrites: [UUID: (runID: UUID, roleID: UUID, expectedControlRevision: Int, authorization: AgentWorkflowWriteAuthorization)] = [:]
@@ -981,12 +996,16 @@ actor AgentWorkflowStore {
         return authorization
     }
 
-    func automaticResumeInputClaim(for invocation: AgentWorkflowInvocation, instance: AgentWorkflowInstance) throws -> AgentWorkflowInputGate.Claim? {
+    func automaticResumeInput(for invocation: AgentWorkflowInvocation, instance: AgentWorkflowInstance) throws -> AutomaticInput? {
         guard
             let saved = resumedInputs[invocation.delivery.runID], invocation.round == saved.round,
             let input = saved.inputs[invocation.nodeID] else { return nil }
         try input.validate(instance)
-        return input.claim
+        return input
+    }
+
+    func automaticResumeInputClaim(for invocation: AgentWorkflowInvocation, instance: AgentWorkflowInstance) throws -> AgentWorkflowInputGate.Claim? {
+        try automaticResumeInput(for: invocation, instance: instance)?.claim
     }
 
     private func validateAutomaticInputs(_ inputs: [UUID: AutomaticInput], in run: AgentWorkflowRun, instances: [AgentWorkflowInstance]) throws {
@@ -1131,7 +1150,10 @@ actor AgentWorkflowStore {
         var receipts = updated.pendingReceipts ?? [:]
         receipts[invocationID] = receipt
         updated.pendingReceipts = receipts
-        if receipt.continuations?.contains(where: { $0.completion?.kind == .failed }) == true {
+        if let failedEntry = receipt.continuations?.first(where: { $0.completion?.kind == .failed }) {
+            if pendingFailureClaims[invocationID] == nil, let inputGate {
+                pendingFailureClaims[invocationID] = inputGate.claim(paneID: failedEntry.writer.paneID)
+            }
             revokeWrites(in: run)
         }
         try commit(updated)
@@ -1205,7 +1227,9 @@ actor AgentWorkflowStore {
         runID: UUID,
         invocationID: UUID,
         reason: String,
-        nativeEnd: AgentWorkflowTranscriptFile.VerifiedRecoveryEnd?, interrupted: Bool = false
+        nativeEnd: AgentWorkflowTranscriptFile.VerifiedRecoveryEnd?,
+        interrupted: Bool = false,
+        suppressAutomaticRetry: Bool = false
     ) throws {
         var archive = try load()
         guard
@@ -1218,14 +1242,32 @@ actor AgentWorkflowStore {
         }
         try nativeEnd?.validate()
         var execution = try AgentWorkflowExecution(validating: archive.runs[runIndex])
+        let failedTurn = PluginWorkflowTurn(
+            nativeTurnID: entry.submission.nativeTurnID,
+            transcriptPath: entry.submission.transcriptPath
+        )
+        let latestRecorded = latestConversationTurn(for: entry.writer)
+        let latestIsPriorTurn = latestRecorded.map { latest in
+            (latest.nativeTurnID == invocation.nativeTurnID && latest.transcriptPath == invocation.nativeTranscriptPath)
+                || (latest.nativeTurnID == invocation.resultTurnID && latest.transcriptPath == invocation.resultTranscriptPath)
+        } ?? false
+        let supersededByStore = !latestIsPriorTurn && isConversationSuperseded(
+            for: entry.writer,
+            expectedTurnID: failedTurn.nativeTurnID,
+            expectedPath: failedTurn.transcriptPath
+        )
         try execution.failContinuation(
             invocationID: invocationID,
             instance: entry.writer,
             turn: .init(id: entry.submission.nativeTurnID, transcriptPath: entry.submission.transcriptPath, prompt: entry.submission.text),
             reason: reason,
             interrupted: interrupted,
-            hasUnresolvedBackgroundTurn: archive.hasUnresolvedBackgroundCompletion(for: invocation)
+            hasUnresolvedBackgroundTurn: archive.hasUnresolvedBackgroundCompletion(for: invocation),
+            suppressAutomaticRetry: suppressAutomaticRetry || supersededByStore
         )
+        if !interrupted, latestRecorded == nil || latestIsPriorTurn {
+            recordLatestConversationTurn(failedTurn, for: entry.writer)
+        }
         if interrupted {
             archive.pendingReceipts?[invocationID]?.continuations?.removeAll { $0 == entry }
             if archive.pendingReceipts?[invocationID]?.continuationFailure?.receipt.identifies(entry) == true {
@@ -1294,7 +1336,11 @@ actor AgentWorkflowStore {
         let stopsStep = matchesAccepted && isMultiTurnStep && invocation.stepTurn?.stopped == false && !event.hasPendingWork
         if stopsStep {
             var execution = try AgentWorkflowExecution(validating: run)
-            try execution.stopStepTurn(invocationID: id, turnID: turn.nativeTurnID)
+            try execution.stopStepTurn(
+                invocationID: id,
+                turnID: turn.nativeTurnID,
+                preservingPendingCheckIn: event.kind == .failed
+            )
             updated.runs[runIndex] = execution.run
         }
         updatedReceipt.backgroundTurn = event.hasPendingWork ? turn : nil
@@ -1311,6 +1357,9 @@ actor AgentWorkflowStore {
         updatedReceipt.continuationCompletions = events
         receipts[id] = updatedReceipt
         updated.pendingReceipts = receipts
+        if event.kind == .failed, pendingFailureClaims[id] == nil, let inputGate {
+            pendingFailureClaims[id] = inputGate.claim(paneID: context.instance.paneID)
+        }
         if event.kind == .failed, invocation.round == run.round {
             // A verified failure stops new writes across this round, even
             // while its invocation still awaits native writer inspection.
@@ -1432,7 +1481,7 @@ actor AgentWorkflowStore {
             }
             let hasOtherRunningTurn = runs.contains { run in
                 !run.status.isTerminal && run.invocations.contains {
-                    $0.round == run.round && $0.status == .running
+                    $0.round == run.round && [.running, .failed].contains($0.status)
                         && $0.resultTurnID != nil
                         && ($0.resultTurnID != turn.nativeTurnID || $0.resultTranscriptPath != turn.transcriptPath)
                         && run.instance(for: $0)?.matchesConversation(instance) == true
@@ -1511,6 +1560,18 @@ actor AgentWorkflowStore {
                 pending.authorization.revoke()
                 pending.revoked = true
                 checkInAuthorizations[id] = pending
+            }
+        }
+        if let runs = archive?.runs {
+            for (runID, saved) in resumedInputs {
+                guard let run = runs.first(where: { $0.id == runID }) else { continue }
+                for (nodeID, input) in saved.inputs where input.instance.agentID == instance.agentID
+                    && input.instance.conversationID == instance.conversationID {
+                    guard let failedTurn = input.failedTurn, failedTurn != turn else { continue }
+                    for call in run.invocations where call.round == saved.round && call.nodeID == nodeID && call.status == .writing {
+                        writeAuthorizations.removeValue(forKey: call.id)?.revoke()
+                    }
+                }
             }
         }
     }
@@ -2158,6 +2219,21 @@ actor AgentWorkflowStore {
             (1...(AgentWorkflowWire.maximumAttachments + 1)).contains(numberOfWrites) else {
             throw AgentWorkflowError("The workflow is no longer authorized to submit this input.")
         }
+        if
+            let saved = resumedInputs[run.id], stored.round == saved.round,
+            let input = saved.inputs[stored.nodeID], let failedTurn = input.failedTurn,
+            let latest = latestConversationTurn(for: input.instance), latest != failedTurn {
+            let isPriorTurn = run.invocations.contains { prior in
+                prior.id != stored.id && run.instance(for: prior)?.conversationID == input.instance.conversationID
+                    && ((prior.nativeTurnID == latest.nativeTurnID && prior.nativeTranscriptPath == latest.transcriptPath)
+                        || (prior.resultTurnID == latest.nativeTurnID && prior.resultTranscriptPath == latest.transcriptPath))
+            }
+            if !isPriorTurn || latest.transcriptPath != failedTurn.transcriptPath {
+                throw AgentWorkflowAutomaticRetrySuppressedError(
+                    reason: "Automatic retry stopped because a newer turn started in \(input.instance.displayName)'s conversation. Continue manually after checking the Agent."
+                )
+            }
+        }
         let request = run.approvalRequest(for: stored.nodeID)
         var validateBeforeSubmit: (@Sendable () async throws -> Void)?
         if run.definition.requiresApproval(stored.nodeID) {
@@ -2281,7 +2357,20 @@ actor AgentWorkflowStore {
                     let instance = current.instance(for: call) else {
                     throw AgentWorkflowError("The original input claim is unavailable.")
                 }
-                inputs[call.nodeID] = AutomaticInput(instance: instance, claim: claim)
+                let failedTurn: PluginWorkflowTurn? = if
+                    let turnID = call.resultTurnID, !turnID.isEmpty,
+                    let path = call.resultTranscriptPath, !path.isEmpty {
+                    PluginWorkflowTurn(nativeTurnID: turnID, transcriptPath: path)
+                } else {
+                    nil
+                }
+                let failedPrompt = call.stepTurn?.prompt ?? call.submissionText(pluginID: instance.pluginID)
+                inputs[call.nodeID] = AutomaticInput(
+                    instance: instance,
+                    claim: claim,
+                    failedTurn: failedTurn,
+                    failedPrompt: failedPrompt
+                )
             }
         }
         if !inputs.isEmpty {
@@ -2600,7 +2689,18 @@ actor AgentWorkflowStore {
             guard
                 invocation.resultTurnID == failure.nativeTurnID,
                 execution.run.instance(for: invocation)?.matchesBinding(instance) == true else { return true }
-            try execution.fail(invocationID: invocationID, instance: instance, nativeTurnID: failure.nativeTurnID, reason: failure.text)
+            let superseded = isConversationSuperseded(
+                for: instance,
+                expectedTurnID: failure.nativeTurnID,
+                expectedPath: failure.transcriptPath
+            )
+            try execution.fail(
+                invocationID: invocationID,
+                instance: instance,
+                nativeTurnID: failure.nativeTurnID,
+                reason: failure.text,
+                suppressAutomaticRetry: superseded
+            )
             updated.runs[index] = execution.run
             try commit(updated)
             return true
@@ -2683,6 +2783,79 @@ actor AgentWorkflowStore {
         recordLatestConversationTurn(.init(nativeTurnID: turn.id, transcriptPath: turn.transcriptPath), for: instance)
         try commit(updated)
         return true
+    }
+
+    enum DelayedCheckInAdoptionResult: Sendable {
+        case adopted(AgentWorkflowInvocation)
+        case transcriptChanged
+        case rejected
+    }
+
+    @discardableResult
+    func adoptDelayedCheckInAfterFailure(
+        runID: UUID,
+        invocationID: UUID,
+        instance: AgentWorkflowInstance,
+        turn: AgentWorkflowStepTurn,
+        hookStartedAt: Date? = nil,
+        verifiedSubmission: AgentWorkflowTranscriptFile.VerifiedSubmission,
+        transcriptSnapshot: AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot? = nil
+    ) throws -> DelayedCheckInAdoptionResult {
+        var updated = try load()
+        guard let index = updated.runs.firstIndex(where: { $0.id == runID }) else { return .rejected }
+        var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+        guard let previous = execution.run.invocations.first(where: { $0.id == invocationID }) else { return .rejected }
+        let adoptedTurn = PluginWorkflowTurn(nativeTurnID: turn.id, transcriptPath: turn.transcriptPath)
+        if let latestRecorded = latestConversationTurn(for: instance) {
+            let matchesKnown = latestRecorded == adoptedTurn
+                || (latestRecorded.nativeTurnID == previous.nativeTurnID && latestRecorded.transcriptPath == previous.nativeTranscriptPath)
+                || (latestRecorded.nativeTurnID == previous.resultTurnID && latestRecorded.transcriptPath == previous.resultTranscriptPath)
+            if !matchesKnown {
+                return .rejected
+            }
+        }
+        if let transcriptSnapshot, !transcriptSnapshot.isCurrent {
+            return .transcriptChanged
+        }
+        guard
+            try execution.adoptDelayedCheckInAfterFailure(invocationID: invocationID, instance: instance, turn: turn),
+            let adopted = execution.run.invocations.first(where: { $0.id == invocationID }) else {
+            return .rejected
+        }
+        var receipts = updated.pendingReceipts ?? [:]
+        let initialTurn = PluginWorkflowTurn(
+            nativeTurnID: previous.nativeTurnID ?? turn.id,
+            transcriptPath: previous.nativeTranscriptPath ?? turn.transcriptPath
+        )
+        var receipt = receipts[invocationID] ?? .init(conversationID: instance.conversationID, turn: initialTurn)
+        receipt.completion = nil
+        receipt.completionHookStartedAt = nil
+        receipt.stopBoundary = nil
+        receipt.resumedHookStartedAt = nil
+        receipt.backgroundTurn = nil
+        receipt.continuationFailure = nil
+        receipt.continuations = nil
+        receipt.selectedSubmission = AgentWorkflowContinuationReceipt(
+            writer: instance,
+            submission: .init(kind: .submitted, nativeTurnID: turn.id, transcriptPath: turn.transcriptPath, text: turn.prompt),
+            submittedAt: hookStartedAt,
+            nativeStart: verifiedSubmission.nativeStart
+        )
+        receipts[invocationID] = receipt
+        updated.pendingReceipts = receipts
+        updated.runs[index] = execution.run
+        if let catalog = updated.instances.firstIndex(where: { $0.matchesProcess(instance) }) {
+            updated.instances[catalog].conversationID = instance.conversationID
+        }
+        if var history = submittedTurns[instance.id], history.runID == runID {
+            history.conversationID = instance.conversationID
+            history.latest = adoptedTurn
+            history.paths[turn.id] = turn.transcriptPath
+            submittedTurns[instance.id] = history
+        }
+        recordLatestConversationTurn(adoptedTurn, for: instance)
+        try commit(updated)
+        return .adopted(adopted)
     }
 
     func load() throws -> AgentWorkflowArchive {
@@ -2979,7 +3152,11 @@ actor AgentWorkflowStore {
         }
         guard updated != archive else { return }
         var claims = automaticResumeClaims
+        var pendingClaims = pendingFailureClaims
         var failedIDs: Set<UUID> = []
+        let activeWaitingIDs = Set(updated.runs.filter { !$0.status.isTerminal }.flatMap(\.invocations).filter {
+            [.writing, .awaitingAcceptance, .uncertain, .running].contains($0.status)
+        }.map(\.id))
         for run in updated.runs where !run.status.isTerminal {
             for call in run.invocations where call.status == .failed && call.automaticResumeAttempted != true {
                 failedIDs.insert(call.id)
@@ -2988,7 +3165,7 @@ actor AgentWorkflowStore {
                     previous.invocations.first(where: { $0.id == call.id })?.status != .failed,
                     let instance = run.instance(for: call) else { continue }
                 // Capture before persisting the failure, not at the later recovery poll.
-                claims[call.id] = inputGate.claim(paneID: instance.paneID)
+                claims[call.id] = pendingClaims.removeValue(forKey: call.id) ?? inputGate.claim(paneID: instance.paneID)
             }
         }
         let needsDiskWrite = !hasPersistedArchive || archive.map { !Self.hasSameDurableArchive(updated, $0) } ?? true
@@ -3045,8 +3222,12 @@ actor AgentWorkflowStore {
         archive = updated
         inputGate?.reserveWorkflowAgents(Set(updated.runs.filter { !$0.status.isTerminal }.flatMap(\.instances).map(\.agentID)))
         automaticResumeClaims = claims.filter { failedIDs.contains($0.key) }
+        pendingFailureClaims = pendingClaims.filter { activeWaitingIDs.contains($0.key) }
         resumedInputs = resumedInputs.filter { id, saved in
-            updated.runs.contains { $0.id == id && !$0.status.isTerminal && $0.controlRevision == saved.controlRevision && $0.round == saved.round }
+            updated.runs.contains {
+                $0.id == id && !$0.status.isTerminal && $0.automaticRetrySuppressed != true
+                    && $0.controlRevision == saved.controlRevision && $0.round == saved.round
+            }
         }
         if addedNotification {
             onNotificationPending()

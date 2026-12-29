@@ -113,6 +113,7 @@ final class AgentInputWriter {
         authorize: @escaping @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization,
         validate: (@Sendable () async throws -> Void)? = nil,
         configure: (@MainActor @Sendable (AgentWorkflowInstance, AgentWorkflowWriteAuthorization) async throws -> Void)? = nil,
+        beforeLaunch: (@MainActor @Sendable () throws -> Void)? = nil,
         imagesReady: @escaping @MainActor @Sendable ([Int]) async throws -> Void = { _ in }
     ) async throws {
         var committed = false
@@ -173,11 +174,27 @@ final class AgentInputWriter {
                 try await activeSubmit(live, file, images, { launch in
                     try Task.checkCancellation()
                     try self.gate.perform(claim, checkingWorkflowAgent: checkingWorkflowAgent) {
+                        try beforeLaunch?()
                         try authorization.perform(launch)
                     }
                     committed = true
                 }, imagesReady)
             }
+        } catch let error as AgentWorkflowAutomaticRetrySuppressedError {
+            if !committed {
+                throw error
+            }
+            throw AgentWorkflowError(error.localizedDescription)
+        } catch let error as AgentWorkflowRetryDeferredError {
+            if !committed {
+                throw error
+            }
+            throw AgentWorkflowError(error.localizedDescription)
+        } catch is AgentWorkflowTranscriptChangedBeforeLaunch {
+            if !committed {
+                throw AgentWorkflowTranscriptChangedBeforeLaunch()
+            }
+            throw AgentWorkflowError("The Agent's native transcript changed while preparing input. Check the draft; nothing will be resent.")
         } catch {
             if !committed {
                 throw AgentWorkflowInputNotWritten(reason: error.localizedDescription)

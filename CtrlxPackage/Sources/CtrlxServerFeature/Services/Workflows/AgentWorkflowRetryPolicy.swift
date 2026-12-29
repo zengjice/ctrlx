@@ -96,7 +96,10 @@ enum AgentWorkflowRetryPolicy {
         // agy displays its friendly network warning but reports a raw HTTP
         // transport error to Stop. A bare EOF can also be a local parse error.
         if text.contains(#/\b(?:get|post|put|patch|delete|head) "https?://[^"\s]+": (?:unexpected )?eof$/#) {
-            let rule: AgentWorkflowRetryRule = text.contains("generating and executing: request failed:") ? .antigravityNetwork : .connection
+            let isAntigravityNetworkEOF = text.contains("generating and executing: request failed:")
+                || ((pluginID == nil || pluginID == "antigravity") && text.contains("pre-invocation hook:") && text.contains("request failed:"))
+                || (pluginID == "antigravity" && text.contains("request failed:"))
+            let rule: AgentWorkflowRetryRule = isAntigravityNetworkEOF ? .antigravityNetwork : .connection
             return enabledRules.contains(rule) ? rule : nil
         }
         return AgentWorkflowRetryRule.allCases.first { rule in
