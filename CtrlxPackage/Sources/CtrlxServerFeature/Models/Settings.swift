@@ -126,10 +126,116 @@ public extension AppearanceMode {
 
 /// Represents a paired viewer with all connection details.
 /// How a viewer pairing was created. Legacy records persisted before this field
-/// existed decode with `nil` and are ineligible for network egress authorization.
+/// existed decode with `nil` and require explicit operator confirmation bound to
+/// a live authenticated Mac handshake before enabling network egress.
 public enum PairingOrigin: String, Codable, Sendable, Hashable {
     case standard
     case reviewInvitation
+}
+
+/// Explicit operator confirmation that a legacy pairing (`pairingOrigin == nil`)
+/// belongs to a trusted personal Mac rather than an unrecorded review invitation.
+/// Bound to the viewer's E2EE public key so key rotation invalidates it automatically.
+public struct LegacyPairingConfirmation: Codable, Sendable, Hashable {
+    public let partnerPublicKey: String
+    public let partnerPublicKeyId: String
+    public let confirmedAt: Date
+
+    public init(partnerPublicKey: String, partnerPublicKeyId: String, confirmedAt: Date = Date()) {
+        self.partnerPublicKey = partnerPublicKey
+        self.partnerPublicKeyId = partnerPublicKeyId
+        self.confirmedAt = confirmedAt
+    }
+}
+
+/// Immutable snapshot captured when presenting the legacy-pairing egress confirmation dialog
+/// so a concurrent disconnect, reconnect (new epoch), key rotation, or unpair cannot authorize
+/// a different session or unverified key.
+public struct LegacyPairingConfirmationRequest: Equatable, Sendable {
+    public let viewerID: String
+    public let displayName: String
+    public let pairedAt: Date
+    public let partnerPublicKey: String
+    public let partnerPublicKeyId: String
+    public let connectionEpoch: UUID
+
+    public init(
+        viewerID: String,
+        displayName: String,
+        pairedAt: Date,
+        partnerPublicKey: String,
+        partnerPublicKeyId: String,
+        connectionEpoch: UUID
+    ) {
+        self.viewerID = viewerID
+        self.displayName = displayName
+        self.pairedAt = pairedAt
+        self.partnerPublicKey = partnerPublicKey
+        self.partnerPublicKeyId = partnerPublicKeyId
+        self.connectionEpoch = connectionEpoch
+    }
+
+    public init?(viewer: PairedViewer, liveState: LiveEgressClientState) {
+        guard
+            case let .connected(liveKey, liveKeyID, supportsEgressClient, connectionEpoch) = liveState,
+            supportsEgressClient,
+            viewer.canConfirmLegacyEgressUpgrade(liveState: liveState),
+            liveKey == viewer.partnerPublicKey,
+            liveKeyID == viewer.partnerPublicKeyId
+        else { return nil }
+        self.init(
+            viewerID: viewer.id,
+            displayName: viewer.displayName,
+            pairedAt: viewer.pairedAt,
+            partnerPublicKey: viewer.partnerPublicKey,
+            partnerPublicKeyId: viewer.partnerPublicKeyId,
+            connectionEpoch: connectionEpoch
+        )
+    }
+}
+
+/// Live encrypted handshake state of a paired viewer used to gate initial legacy-pairing confirmation.
+public enum LiveEgressClientState: Equatable, Sendable {
+    case disconnected
+    case connected(
+        partnerPublicKey: String,
+        partnerPublicKeyId: String,
+        supportsEgressClient: Bool,
+        connectionEpoch: UUID
+    )
+}
+
+/// Result of confirming egress for a legacy pairing against a live handshake and key snapshot.
+public enum LegacyEgressUpgradeResult: Equatable, Sendable {
+    case authorized
+    case rejected(LegacyEgressUpgradeRejection)
+}
+
+/// Structured rejection reason when confirming egress for a legacy pairing fails validation.
+public enum LegacyEgressUpgradeRejection: Equatable, Sendable {
+    case pairingNotFound
+    case notEligible
+    case peerNotConnected
+    case peerCapabilityUnavailable
+    case sessionChanged
+    case keyChanged
+
+    public var localizedMessage: String {
+        switch self {
+        case .pairingNotFound:
+            "This viewer is no longer paired."
+        case .notEligible:
+            "This pairing is not eligible for legacy network egress confirmation."
+        case .peerNotConnected:
+            "This Mac disconnected before confirmation completed. Reconnect from the Mac viewer and try again."
+        case .peerCapabilityUnavailable:
+            "The connected device did not authenticate as an updated Mac egress client."
+        case .sessionChanged:
+            "The connection session changed before confirmation completed. Reopen the dialog and try again."
+        case .keyChanged:
+            "This device's encryption key changed while confirming. Reopen the dialog after verifying the new key."
+        }
+    }
 }
 
 /// Public-key-bound authorization allowing a paired Mac Viewer to use this Host
@@ -179,8 +285,13 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
     /// (true only for macOS viewers; false for iOS/iPadOS; nil before first handshake or after key change).
     public var supportsEgressClient: Bool?
 
-    /// Origin of this pairing. Only `.standard` pairings may be authorized for egress.
+    /// Origin of this pairing. `.reviewInvitation` is never eligible for egress;
+    /// `nil` (legacy) requires an explicit key-bound `legacyPairingConfirmation`.
     public let pairingOrigin: PairingOrigin?
+
+    /// Explicit operator confirmation for a legacy pairing (`pairingOrigin == nil`),
+    /// bound to the viewer's E2EE public key. Preserved across egress revoke and cleared on key rotation.
+    public var legacyPairingConfirmation: LegacyPairingConfirmation?
 
     /// Explicit egress authorization bound to this viewer's E2EE public key.
     public var egressAuthorization: ViewerEgressAuthorization?
@@ -192,13 +303,55 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
         customName ?? deviceName
     }
 
-    /// Only newly completed standard Mac pairings (with a verified partner public key
-    /// and authenticated `supportsEgressClient == true`) may be authorized as egress clients.
-    public var isEligibleForEgressAuthorization: Bool {
-        pairingOrigin == .standard
-            && !partnerPublicKey.isEmpty
+    private var hasVerifiedEgressClientKey: Bool {
+        !partnerPublicKey.isEmpty
             && !partnerPublicKeyId.isEmpty
             && supportsEgressClient == true
+    }
+
+    /// True only for a legacy pairing (`pairingOrigin == nil`) whose explicit operator
+    /// confirmation matches the current non-empty partner E2EE public key.
+    public var isLegacyPairingConfirmed: Bool {
+        guard
+            pairingOrigin == nil,
+            !partnerPublicKey.isEmpty,
+            !partnerPublicKeyId.isEmpty,
+            let confirmation = legacyPairingConfirmation
+        else { return false }
+        return confirmation.partnerPublicKey == partnerPublicKey
+            && confirmation.partnerPublicKeyId == partnerPublicKeyId
+    }
+
+    /// True when this viewer may be authorized directly for egress without an additional
+    /// legacy confirmation dialog (either a new `.standard` Mac pairing or a legacy Mac
+    /// pairing already confirmed for its current public key).
+    public var isEligibleForEgressAuthorization: Bool {
+        guard hasVerifiedEgressClientKey else { return false }
+        switch pairingOrigin {
+        case .standard:
+            return true
+        case nil:
+            return isLegacyPairingConfirmed
+        case .reviewInvitation:
+            return false
+        }
+    }
+
+    /// True ONLY when this unconfirmed legacy pairing (`pairingOrigin == nil`, verified
+    /// key, `supportsEgressClient == true`) matches a currently connected, encrypted Mac
+    /// handshake (`liveState`).
+    public func canConfirmLegacyEgressUpgrade(liveState: LiveEgressClientState) -> Bool {
+        guard
+            pairingOrigin == nil,
+            hasVerifiedEgressClientKey,
+            !isLegacyPairingConfirmed
+        else { return false }
+        guard case let .connected(liveKey, liveKeyID, supportsEgressClient, _) = liveState else {
+            return false
+        }
+        return supportsEgressClient
+            && liveKey == partnerPublicKey
+            && liveKeyID == partnerPublicKeyId
     }
 
     /// True only when eligible and authorization matches the current partner public key.
@@ -223,6 +376,7 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
         supportsStableAgentNotifications: Bool? = nil,
         supportsEgressClient: Bool? = nil,
         pairingOrigin: PairingOrigin? = nil,
+        legacyPairingConfirmation: LegacyPairingConfirmation? = nil,
         egressAuthorization: ViewerEgressAuthorization? = nil
     ) {
         self.id = id
@@ -234,6 +388,7 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
         self.supportsStableAgentNotifications = supportsStableAgentNotifications
         self.supportsEgressClient = supportsEgressClient
         self.pairingOrigin = pairingOrigin
+        self.legacyPairingConfirmation = legacyPairingConfirmation
         self.egressAuthorization = egressAuthorization
     }
 }
@@ -1318,7 +1473,8 @@ final public class AppSettings {
     }
 
     /// Updates public-key-bound egress authorization for a paired viewer.
-    /// Returns `false` if the viewer does not exist or is ineligible (legacy / review invitation).
+    /// Returns `false` if the viewer does not exist or is ineligible (unconfirmed legacy / review invitation).
+    /// Revoking (`authorized == false`) clears only `egressAuthorization` and preserves any confirmed legacy origin.
     @discardableResult
     public func setViewerEgressAuthorized(_ authorized: Bool, for viewerID: String) -> Bool {
         guard var viewer = getPairing(id: viewerID) else { return false }
@@ -1333,6 +1489,60 @@ final public class AppSettings {
         }
         updatePairing(viewer)
         return true
+    }
+
+    /// Atomically verifies an immutable legacy-pairing confirmation snapshot against both
+    /// stored pairing state and the viewer's current live authenticated handshake, then
+    /// records both `legacyPairingConfirmation` and `egressAuthorization` bound to that key.
+    @discardableResult
+    public func confirmLegacyPairingAndAuthorizeEgress(
+        _ request: LegacyPairingConfirmationRequest,
+        liveState: LiveEgressClientState
+    ) -> LegacyEgressUpgradeResult {
+        guard var viewer = getPairing(id: request.viewerID) else {
+            return .rejected(.pairingNotFound)
+        }
+        guard viewer.pairingOrigin == nil else {
+            return .rejected(.notEligible)
+        }
+        guard
+            !request.partnerPublicKey.isEmpty,
+            !request.partnerPublicKeyId.isEmpty,
+            !viewer.partnerPublicKey.isEmpty,
+            !viewer.partnerPublicKeyId.isEmpty
+        else {
+            return .rejected(.notEligible)
+        }
+        guard
+            viewer.partnerPublicKey == request.partnerPublicKey,
+            viewer.partnerPublicKeyId == request.partnerPublicKeyId
+        else {
+            return .rejected(.keyChanged)
+        }
+        switch liveState {
+        case .disconnected:
+            return .rejected(.peerNotConnected)
+        case let .connected(liveKey, liveKeyID, supportsEgressClient, liveEpoch):
+            guard liveKey == request.partnerPublicKey, liveKeyID == request.partnerPublicKeyId else {
+                return .rejected(.keyChanged)
+            }
+            guard liveEpoch == request.connectionEpoch else {
+                return .rejected(.sessionChanged)
+            }
+            guard supportsEgressClient, viewer.supportsEgressClient == true else {
+                return .rejected(.peerCapabilityUnavailable)
+            }
+        }
+        viewer.legacyPairingConfirmation = LegacyPairingConfirmation(
+            partnerPublicKey: viewer.partnerPublicKey,
+            partnerPublicKeyId: viewer.partnerPublicKeyId
+        )
+        viewer.egressAuthorization = ViewerEgressAuthorization(
+            partnerPublicKey: viewer.partnerPublicKey,
+            partnerPublicKeyId: viewer.partnerPublicKeyId
+        )
+        updatePairing(viewer)
+        return .authorized
     }
 
     public func localEgressProxyConfig(for hostID: String) -> LocalEgressProxyConfig? {

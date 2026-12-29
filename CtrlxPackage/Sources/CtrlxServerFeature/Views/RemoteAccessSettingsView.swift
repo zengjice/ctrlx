@@ -221,6 +221,9 @@ public struct RemoteAccessSettingsView: View {
                         _ = await coordinator.setViewerEgressAuthorized(enabled, for: viewer.id)
                     }
                 },
+                onConfirmLegacyEgressUpgrade: { request in
+                    await coordinator.confirmLegacyViewerEgressAuthorization(request)
+                },
                 onReconnect: {
                     Task { await coordinator.connectedViewerManager?.reconnect(to: viewer.id) }
                 },
@@ -354,9 +357,20 @@ private struct ViewerRow: View {
     let viewer: PairedViewer
     let connection: ConnectedViewer?
     let onToggleEgressAuthorization: (Bool) -> Void
+    let onConfirmLegacyEgressUpgrade: @MainActor (LegacyPairingConfirmationRequest) async -> LegacyEgressUpgradeResult
     let onReconnect: () -> Void
     let onUnpair: () -> Void
     @State private var showUnpairConfirmation = false
+    @State private var pendingLegacyConfirmation: LegacyPairingConfirmationRequest?
+    @State private var legacyConfirmationError: String?
+
+    private var liveEgressState: LiveEgressClientState {
+        connection?.liveEgressClientState ?? .disconnected
+    }
+
+    private var canConfirmLegacyUpgrade: Bool {
+        viewer.canConfirmLegacyEgressUpgrade(liveState: liveEgressState)
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -372,6 +386,12 @@ private struct ViewerRow: View {
                     .foregroundStyle(.secondary)
 
                 egressCaption
+
+                if let legacyConfirmationError {
+                    Text(legacyConfirmationError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             }
 
             Spacer()
@@ -383,12 +403,20 @@ private struct ViewerRow: View {
             Menu {
                 if viewer.isEgressAuthorized || viewer.egressAuthorization != nil {
                     Button("Revoke Network Egress") {
+                        legacyConfirmationError = nil
                         onToggleEgressAuthorization(false)
                     }
                     Divider()
                 } else if viewer.isEligibleForEgressAuthorization {
                     Button("Allow Network Egress") {
+                        legacyConfirmationError = nil
                         onToggleEgressAuthorization(true)
+                    }
+                    Divider()
+                } else if canConfirmLegacyUpgrade {
+                    Button("Allow Network Egress…") {
+                        legacyConfirmationError = nil
+                        pendingLegacyConfirmation = LegacyPairingConfirmationRequest(viewer: viewer, liveState: liveEgressState)
                     }
                     Divider()
                 }
@@ -403,11 +431,60 @@ private struct ViewerRow: View {
             .fixedSize()
         }
         .padding(.vertical, 4)
+        .onChange(of: viewer.isEgressAuthorized) { _, authorized in
+            if authorized {
+                legacyConfirmationError = nil
+            }
+        }
+        .onChange(of: liveEgressState) { _, updated in
+            guard let pending = pendingLegacyConfirmation else { return }
+            guard
+                case let .connected(liveKey, liveKeyID, supportsEgressClient, liveEpoch) = updated,
+                supportsEgressClient,
+                viewer.canConfirmLegacyEgressUpgrade(liveState: updated),
+                liveKey == pending.partnerPublicKey,
+                liveKeyID == pending.partnerPublicKeyId,
+                liveEpoch == pending.connectionEpoch
+            else {
+                pendingLegacyConfirmation = nil
+                return
+            }
+        }
         .confirmationDialog("Unpair \(viewer.displayName)?", isPresented: $showUnpairConfirmation, titleVisibility: .visible) {
             Button("Unpair \(viewer.displayName)", role: .destructive, action: onUnpair)
             Button("Cancel", role: .cancel) { }
         } message: {
             Text("This disconnects \(viewer.displayName) and removes its pairing. A new pairing code will be needed to connect again.")
+        }
+        .confirmationDialog(
+            "Allow Network Egress for \(pendingLegacyConfirmation?.displayName ?? viewer.displayName)?",
+            isPresented: Binding(
+                get: { pendingLegacyConfirmation != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        pendingLegacyConfirmation = nil
+                    }
+                }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingLegacyConfirmation
+        ) { request in
+            Button("Confirm & Allow Network Egress") {
+                Task {
+                    let result = await onConfirmLegacyEgressUpgrade(request)
+                    switch result {
+                    case .authorized:
+                        legacyConfirmationError = nil
+                    case let .rejected(rejection):
+                        legacyConfirmationError = rejection.localizedMessage
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: { request in
+            Text(
+                "This pairing was created in an earlier version of CtrlX (paired \(request.pairedAt.formatted(date: .abbreviated, time: .omitted)), key ID \(request.partnerPublicKeyId)), so its origin cannot be verified automatically. Confirm that \"\(request.displayName)\" is your own Mac and not an App Review invitation before allowing it to tunnel HTTPS traffic through this Mac. This confirmation stays bound to its current key and resets if the key changes."
+            )
         }
     }
 
@@ -420,14 +497,24 @@ private struct ViewerRow: View {
             Text("Review invitation · Egress unavailable")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-        } else if viewer.pairingOrigin == nil {
-            Text("Legacy pairing · Re-pair with a standard code to enable egress")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         } else if viewer.supportsEgressClient == false {
             Text("This device does not support network egress")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        } else if canConfirmLegacyUpgrade {
+            Text("Legacy pairing · Confirmation required to enable network egress")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if viewer.pairingOrigin == nil, !viewer.isLegacyPairingConfirmed {
+            if viewer.supportsEgressClient == true {
+                Text("Legacy pairing · Connect from this Mac to confirm network egress")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Legacy pairing · Connect from an updated Mac viewer to enable network egress")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         } else if viewer.supportsEgressClient == nil {
             Text("Connect from a Mac viewer to enable network egress")
                 .font(.caption)

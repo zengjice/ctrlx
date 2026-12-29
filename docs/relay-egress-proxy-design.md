@@ -27,7 +27,7 @@
 1. **Host A 目标域名放行策略与上游显式信任**：默认启用 **LLM 预设白名单**（OpenAI / Codex、Google / Antigravity、Anthropic / Claude 及常用 HTTPS 204 测速域名），支持在 Host A 手动追加自定义域名，并提供高级开关 **「允许全部公网域名」**（默认关闭）。当 Host A 通过指定上游代理（如 Host A Surge）转发并希望放开全部域名时，需**显式确认信任该特定上游代理标识**（`scheme://host:port`），更换上游需重新确认，由受信上游负责最终内网拦截。**所有模式下均强制拒绝裸 IP、本地后缀、仅放行 `:443`、防死循环（拒自身 Relay 域名与自身本地出口监听端口）与直连防 SSRF（解析后拦截回环/私网/链路本地及 `198.18.0.0/15` Fake-IP）。**
 2. **Host B 本地代理协议**：**同一固定端口同时支持 HTTP/1.1 `CONNECT` 与 SOCKS5（仅 `CMD=CONNECT` + `ATYP=0x03` 域名）**，通过首字节嗅探分流（`0x05` → SOCKS5，其余 → HTTP `CONNECT`）；两者均强制启用本地用户名/密码鉴权；仅在收到远端成功 `openAck` 后才向本地客户端返回成功响应。
 3. **多远端 Host 端口映射**：**每个启用的远端 Host 绑定独立固定本地端口**（默认从 `17891` 起递增自动分配，支持手改并校验 `1024...65535` 唯一性），直接对应 Surge 多条独立代理节点并原生支持 `fallback` / `url-test` 策略组。
-4. **配对与授权方向（含来源持久化与公钥绑定）**：**沿用现有 Host → Paired Viewer 单向归属模型**——持久化配对来源（`standard` vs `reviewInvitation`），**仅新的普通配对允许授权出口**（历史旧配对 `origin == nil` 保留既有功能，启用出口需重新普通配对，评审邀请永不可授权）；授权显式绑定 `(pairId, partnerPublicKey, partnerPublicKeyId)`，换钥或解除配对时立即自动撤销授权；`peerHello` 仅协商协议能力，握手完成后统一通过 `policyUpdate` 发布单一权威授权状态。
+4. **配对与授权方向（含来源持久化、历史配对二次确认与公钥绑定）**：**沿用现有 Host → Paired Viewer 单向归属模型**——持久化配对来源（`standard` vs `reviewInvitation`），新普通配对在收到对端加密握手声明支持 Mac 出口客户端能力（`supportsEgressClient == true`）后可直接授权，**评审邀请（`reviewInvitation`）永不可授权**；历史旧配对（`pairingOrigin == nil`）默认 Fail-Closed，在当前已认证连接声明支持 Mac 出口客户端能力（`supportsEgressClient == true`）时，历史配对归属由出口机机主在 `Paired Viewers` 通过绑定当前 `(pairId, partnerPublicKey, partnerPublicKeyId, connectionEpoch)` 快照的二次显式确认弹窗显式确认并升级授权（断连、换代、换钥均使未完成确认失效；确认记录独立于 `egressAuthorization` 持久化，不伪造 `pairingOrigin`：撤权后同公钥可免重复弹窗重新启用，换钥或解绑时连同授权与能力一并自动失效）；`peerHello` 仅协商协议能力，握手完成后统一通过 `policyUpdate` 发布单一权威授权状态。
 
 ---
 

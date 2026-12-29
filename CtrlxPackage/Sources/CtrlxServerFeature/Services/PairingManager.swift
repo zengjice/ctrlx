@@ -389,6 +389,7 @@ final public class PairingManager {
             supportsStableAgentNotifications: sameKey ? viewer.supportsStableAgentNotifications : nil,
             supportsEgressClient: sameKey ? viewer.supportsEgressClient : nil,
             pairingOrigin: viewer.pairingOrigin,
+            legacyPairingConfirmation: sameKey ? viewer.legacyPairingConfirmation : nil,
             egressAuthorization: sameKey ? viewer.egressAuthorization : nil
         )
         settings.updatePairing(viewer)
