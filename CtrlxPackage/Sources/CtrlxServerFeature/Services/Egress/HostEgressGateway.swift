@@ -11,10 +11,12 @@ public protocol EgressOutboundStream: Sendable {
     func write(_ data: Data) async throws
     func finishWriting() async
     func close() async
+    func setOnFailure(_ handler: (@Sendable () -> Void)?)
 }
 
 public extension EgressOutboundStream {
     func finishWriting() async { }
+    func setOnFailure(_: (@Sendable () -> Void)?) { }
 }
 
 /// Live `NWConnection`-backed outbound stream (direct pinned IP or via HTTP/SOCKS5 upstream).
@@ -50,7 +52,16 @@ final class NWEgressOutboundStream: EgressOutboundStream, @unchecked Sendable {
         await EgressConnectionIO.sendEOF(on: connection)
     }
 
+    func setOnFailure(_ handler: (@Sendable () -> Void)?) {
+        if let handler {
+            EgressConnectionIO.watchTerminalFailure(on: connection, onFailure: handler)
+        } else {
+            EgressConnectionIO.clearTerminalFailureObserver(on: connection)
+        }
+    }
+
     func close() async {
+        EgressConnectionIO.clearTerminalFailureObserver(on: connection)
         connection.cancel()
     }
 }
@@ -71,7 +82,7 @@ public enum EgressLiveDialer {
             guard let nwPort = NWEndpoint.Port(rawValue: port) else {
                 throw EgressConnectionError.failed("Invalid target port \(port).")
             }
-            let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: .tcp)
+            let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: EgressConnectionIO.makeTCPParameters())
             do {
                 try await EgressConnectionIO.start(conn, queue: queue, timeoutSeconds: EgressLimits.openAckTimeoutSeconds)
                 return NWEgressOutboundStream(connection: conn)
@@ -84,7 +95,7 @@ public enum EgressLiveDialer {
             guard let nwPort = NWEndpoint.Port(rawValue: upstream.port) else {
                 throw EgressConnectionError.failed("Invalid upstream port \(upstream.port).")
             }
-            let conn = NWConnection(host: NWEndpoint.Host(upstream.host), port: nwPort, using: .tcp)
+            let conn = NWConnection(host: NWEndpoint.Host(upstream.host), port: nwPort, using: EgressConnectionIO.makeTCPParameters())
             do {
                 try await EgressConnectionIO.start(conn, queue: queue, timeoutSeconds: EgressLimits.openAckTimeoutSeconds)
                 let request = "CONNECT \(targetHost):\(targetPort) HTTP/1.1\r\nHost: \(targetHost):\(targetPort)\r\nProxy-Connection: Keep-Alive\r\n\r\n"
@@ -116,7 +127,7 @@ public enum EgressLiveDialer {
             guard hostBytes.count <= 255 else {
                 throw EgressConnectionError.protocolViolation("Hostname too long for SOCKS5.")
             }
-            let conn = NWConnection(host: NWEndpoint.Host(upstream.host), port: nwPort, using: .tcp)
+            let conn = NWConnection(host: NWEndpoint.Host(upstream.host), port: nwPort, using: EgressConnectionIO.makeTCPParameters())
             do {
                 try await EgressConnectionIO.start(conn, queue: queue, timeoutSeconds: EgressLimits.openAckTimeoutSeconds)
                 // Greeting: VER=5, NMETHODS=1, METHOD=0x00 (No Auth for local upstream proxy)
@@ -185,13 +196,13 @@ public actor HostEgressGateway {
     private static let defaultControlRetryBackoffsMilliseconds = [20, 50, 100, 200]
     private static let defaultSustainedControlRetryIntervalMilliseconds = 250
 
-    private enum PendingControlKey: Equatable {
+    private enum PendingControlKey: Equatable, Sendable {
         case policyUpdate(Bool)
         case close(UInt32, EgressCloseReason)
         case windowUpdate(UInt32, Int)
     }
 
-    private struct PendingControlDispatch {
+    private struct PendingControlDispatch: Sendable {
         let key: PendingControlKey
         let message: EgressTunnelMessage
         let send: SendClosure
@@ -255,6 +266,7 @@ public actor HostEgressGateway {
         var maxChunkBytes: Int
         var send: SendClosure
         let flow: EgressFlowController
+        let openAckGate = EgressConcurrencyGate(limit: EgressLimits.maxInFlightOpenControls)
         var inboundChannel: EgressInboundChannel<EgressTunnelMessage>
         var consumerTask: Task<Void, Never>?
         var pendingDials: [UInt32: PendingDial] = [:]
@@ -262,6 +274,8 @@ public actor HostEgressGateway {
         var drainingStreams: [UUID: DrainingStream] = [:]
         var pendingCloses: [UInt32: EgressCloseReason] = [:]
         var pendingWindowUpdates: [UInt32: Int] = [:]
+        var lastWindowControlStreamID: UInt32 = 0
+        var lastCloseControlStreamID: UInt32 = 0
         var pendingPolicyUpdate: Bool?
         var controlFlushTask: Task<Void, Never>?
 
@@ -563,10 +577,9 @@ public actor HostEgressGateway {
     ) async {
         let viewerID = session.viewerID
         let epoch = session.epoch
-        let send = session.send
 
         guard session.isAuthorized else {
-            fireSend(send, EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: .unauthorized)), epoch: epoch)
+            fireOpenAck(in: session, EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: .unauthorized)))
             return
         }
 
@@ -582,25 +595,25 @@ public actor HostEgressGateway {
         case let .success(val):
             validatedTarget = val
         case let .failure(reason):
-            fireSend(send, EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: reason)), epoch: epoch)
+            fireOpenAck(in: session, EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: reason)))
             return
         }
 
         guard session.pendingDials[streamID] == nil, session.activeStreams[streamID] == nil else {
-            fireSend(send, EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: .streamLimitExceeded)), epoch: epoch)
+            fireOpenAck(in: session, EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: .streamLimitExceeded)))
             return
         }
 
         let reserved = await session.flow.openStream(streamID, initialPeerWindow: initialWindowBytes, expectedEpoch: epoch)
         guard reserved else {
-            fireSend(send, EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: .streamLimitExceeded)), epoch: epoch)
+            fireOpenAck(in: session, EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: .streamLimitExceeded)))
             return
         }
 
         // Re-check actor reentrancy after awaiting flow reservation.
         guard let liveSession = sessions[viewerID], liveSession.epoch == epoch, liveSession.isAuthorized else {
-            await session.flow.closeStream(streamID)
-            fireSend(send, EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: .unauthorized)), epoch: epoch)
+            await session.flow.closeStream(streamID, expectedEpoch: epoch)
+            fireOpenAck(in: session, EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: .unauthorized)))
             return
         }
 
@@ -777,11 +790,10 @@ public actor HostEgressGateway {
                     ) {
                     session.pendingDials.removeValue(forKey: streamID)
                     pending.task.cancel()
-                    await session.flow.closeStream(streamID)
-                    fireSend(
-                        session.send,
-                        EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: failure)),
-                        epoch: session.epoch
+                    await session.flow.closeStream(streamID, expectedEpoch: session.epoch)
+                    fireOpenAck(
+                        in: session,
+                        EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: failure))
                     )
                 }
             }
@@ -796,11 +808,10 @@ public actor HostEgressGateway {
     ) async {
         guard let session = sessions[viewerID], session.epoch == epoch else { return }
         guard session.pendingDials.removeValue(forKey: streamID) != nil else { return }
-        await session.flow.closeStream(streamID)
-        fireSend(
-            session.send,
-            EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: reason)),
-            epoch: epoch
+        await session.flow.closeStream(streamID, expectedEpoch: epoch)
+        fireOpenAck(
+            in: session,
+            EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: reason))
         )
     }
 
@@ -832,11 +843,10 @@ public actor HostEgressGateway {
                 upstreamEndpoint: pending.upstreamEndpoint
             ) {
             await transport.close()
-            await session.flow.closeStream(streamID)
-            fireSend(
-                session.send,
-                EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: failure)),
-                epoch: epoch
+            await session.flow.closeStream(streamID, expectedEpoch: epoch)
+            fireOpenAck(
+                in: session,
+                EgressTunnelMessage(.openAck(streamID: streamID, accepted: false, initialWindowBytes: 0, rejectReason: failure))
             )
             return
         }
@@ -848,7 +858,7 @@ public actor HostEgressGateway {
         // Install the write path BEFORE sending `openAck` so an eager peer's
         // first `data` frame (e.g. TLS ClientHello) can never arrive before
         // `activeStreams[streamID]` exists.
-        let writeChannel = EgressInboundChannel<Data>(capacity: EgressLimits.maxInboundQueuedMessages)
+        let writeChannel = EgressInboundChannel<Data>(capacity: EgressLimits.maxStreamWriteQueuedMessages)
         let idleFlush = IdleFlushBox()
         let writeTask = Task { [weak self] in
             defer { idleFlush.cancel() }
@@ -895,17 +905,39 @@ public actor HostEgressGateway {
             writeTask: writeTask,
             idleFlush: idleFlush
         )
+        // Observe continuous TCP failures (e.g. OS keepalive timeout while parked in
+        // `waitForReadWindow` with no active I/O) so dead streams release credits (Review #2).
+        transport.setOnFailure { [weak self] in
+            Task {
+                await self?.closeSingleStreamIfCurrent(
+                    viewerID: viewerID,
+                    epoch: epoch,
+                    streamID: streamID,
+                    reason: .reset,
+                    notifyPeer: true
+                )
+            }
+        }
 
         let initialWindow = await flow.limits.defaultStreamWindowBytes
-        let ackSent = await send(
-            EgressTunnelMessage(.openAck(
-                streamID: streamID,
-                accepted: true,
-                initialWindowBytes: initialWindow,
-                rejectReason: nil
-            )),
-            epoch
-        )
+        let openAckGate = session.openAckGate
+        let ackSent = await openAckGate.withPermit { [weak self] in
+            guard
+                let self,
+                await self.isActiveAuthorizedStream(viewerID: viewerID, epoch: epoch, streamID: streamID)
+            else {
+                return false
+            }
+            return await send(
+                EgressTunnelMessage(.openAck(
+                    streamID: streamID,
+                    accepted: true,
+                    initialWindowBytes: initialWindow,
+                    rejectReason: nil
+                )),
+                epoch
+            )
+        } ?? false
         guard
             ackSent,
             let liveSession = sessions[viewerID],
@@ -916,11 +948,12 @@ public actor HostEgressGateway {
             if let liveSession = sessions[viewerID], liveSession.epoch == epoch {
                 await closeSingleStream(session: liveSession, streamID: streamID, reason: .reset, notifyPeer: false)
             } else {
+                transport.setOnFailure(nil)
                 idleFlush.cancel()
                 writeChannel.finish()
                 writeTask.cancel()
                 await transport.close()
-                await flow.closeStream(streamID)
+                await flow.closeStream(streamID, expectedEpoch: epoch)
             }
             return
         }
@@ -1022,6 +1055,7 @@ public actor HostEgressGateway {
         // in the same synchronous actor turn BEFORE awaiting `flow.closeStream`, so a
         // concurrent revocation/disconnect/epoch replacement can never miss this socket (Review #3).
         if let active {
+            active.transport.setOnFailure(nil)
             active.readTask.cancel()
             active.idleFlush.cancel()
             active.writeChannel.finish()
@@ -1052,7 +1086,7 @@ public actor HostEgressGateway {
             }
         }
 
-        await session.flow.closeStream(streamID)
+        await session.flow.closeStream(streamID, expectedEpoch: epoch)
         if let active, !allowGracefulDrain {
             await active.transport.close()
         }
@@ -1113,13 +1147,35 @@ public actor HostEgressGateway {
             var attempt = 0
             while !Task.isCancelled {
                 guard let self else { return }
-                guard let dispatch = await self.nextPendingControlMessage(viewerID: viewerID, epoch: epoch) else {
-                    return
+                let batch = await self.claimPendingControlBatch(
+                    viewerID: viewerID,
+                    epoch: epoch,
+                    maxCount: EgressLimits.maxInFlightControlFlushes
+                )
+                guard !batch.isEmpty else { return }
+                let results: [(PendingControlKey, Bool)] = await withTaskGroup(of: (PendingControlKey, Bool).self) { group in
+                    for dispatch in batch {
+                        group.addTask {
+                            let delivered = await dispatch.send(dispatch.message, epoch)
+                            return (dispatch.key, delivered)
+                        }
+                    }
+                    var collected: [(PendingControlKey, Bool)] = []
+                    collected.reserveCapacity(batch.count)
+                    for await result in group {
+                        collected.append(result)
+                    }
+                    return collected
                 }
-                if await dispatch.send(dispatch.message, epoch) {
+                let allDelivered = results.allSatisfy(\.1)
+                let anyDelivered = results.contains { $0.1 }
+                await self.completeControlBatch(viewerID: viewerID, epoch: epoch, results: results)
+                if allDelivered {
                     attempt = 0
-                    await self.markControlMessageDelivered(viewerID: viewerID, epoch: epoch, key: dispatch.key)
                     continue
+                }
+                if anyDelivered {
+                    attempt = 0
                 }
                 // Relay queue saturated: keep retrying control delivery while this epoch stays
                 // live without tearing down unrelated healthy streams (Review #8).
@@ -1130,55 +1186,106 @@ public actor HostEgressGateway {
         }
     }
 
-    private func nextPendingControlMessage(viewerID: String, epoch: UUID) -> PendingControlDispatch? {
-        guard let session = sessions[viewerID], session.epoch == epoch else { return nil }
+    private func claimPendingControlBatch(
+        viewerID: String,
+        epoch: UUID,
+        maxCount: Int
+    ) -> [PendingControlDispatch] {
+        guard let session = sessions[viewerID], session.epoch == epoch else { return [] }
+        let budget = max(1, maxCount)
+        var batch: [PendingControlDispatch] = []
+        batch.reserveCapacity(budget)
+        var claimedStreams = Set<UInt32>()
+
+        // Policy updates take top priority (at most one in flight at a time).
         if let authorized = session.pendingPolicyUpdate {
-            return PendingControlDispatch(
+            batch.append(PendingControlDispatch(
                 key: .policyUpdate(authorized),
                 message: EgressTunnelMessage(.policyUpdate(authorized: authorized)),
                 send: session.send
-            )
+            ))
         }
-        if let nextClose = session.pendingCloses.min(by: { $0.key < $1.key }) {
-            return PendingControlDispatch(
-                key: .close(nextClose.key, nextClose.value),
-                message: EgressTunnelMessage(.close(streamID: nextClose.key, reason: nextClose.value)),
-                send: session.send
-            )
-        }
-        while let nextWindow = session.pendingWindowUpdates.min(by: { $0.key < $1.key }) {
-            guard session.activeStreams[nextWindow.key] != nil, nextWindow.value > 0 else {
-                session.pendingWindowUpdates.removeValue(forKey: nextWindow.key)
-                continue
+
+        // Prune stale window updates for closed streams before scheduling.
+        for streamID in Array(session.pendingWindowUpdates.keys) {
+            if session.activeStreams[streamID] == nil || session.pendingCloses[streamID] != nil || (session.pendingWindowUpdates[streamID] ?? 0) <= 0 {
+                session.pendingWindowUpdates.removeValue(forKey: streamID)
             }
-            return PendingControlDispatch(
-                key: .windowUpdate(nextWindow.key, nextWindow.value),
-                message: EgressTunnelMessage(.windowUpdate(streamID: nextWindow.key, deltaBytes: nextWindow.value)),
-                send: session.send
-            )
         }
-        session.controlFlushTask = nil
-        return nil
+
+        // Reserve a fair slice for healthy streams' idle window updates during bulk closes,
+        // using round-robin cursors so active low-numbered streams never starve higher IDs (Review #3②).
+        let orderedWindowIDs = EgressControlScheduler.roundRobinStreamIDs(
+            session.pendingWindowUpdates.keys,
+            after: session.lastWindowControlStreamID
+        )
+        let orderedCloseIDs = EgressControlScheduler.roundRobinStreamIDs(
+            session.pendingCloses.keys,
+            after: session.lastCloseControlStreamID
+        )
+        let reservedWindowCount = orderedCloseIDs.isEmpty ? budget : min(orderedWindowIDs.count, max(1, budget / 4))
+
+        for streamID in orderedWindowIDs.prefix(reservedWindowCount) where batch.count < budget {
+            guard let delta = session.pendingWindowUpdates[streamID], delta > 0 else { continue }
+            claimedStreams.insert(streamID)
+            session.lastWindowControlStreamID = streamID
+            batch.append(PendingControlDispatch(
+                key: .windowUpdate(streamID, delta),
+                message: EgressTunnelMessage(.windowUpdate(streamID: streamID, deltaBytes: delta)),
+                send: session.send
+            ))
+        }
+
+        for streamID in orderedCloseIDs where batch.count < budget {
+            guard let reason = session.pendingCloses[streamID], claimedStreams.insert(streamID).inserted else { continue }
+            session.lastCloseControlStreamID = streamID
+            batch.append(PendingControlDispatch(
+                key: .close(streamID, reason),
+                message: EgressTunnelMessage(.close(streamID: streamID, reason: reason)),
+                send: session.send
+            ))
+        }
+
+        for streamID in orderedWindowIDs.dropFirst(reservedWindowCount) where batch.count < budget {
+            guard let delta = session.pendingWindowUpdates[streamID], delta > 0, claimedStreams.insert(streamID).inserted else { continue }
+            session.lastWindowControlStreamID = streamID
+            batch.append(PendingControlDispatch(
+                key: .windowUpdate(streamID, delta),
+                message: EgressTunnelMessage(.windowUpdate(streamID: streamID, deltaBytes: delta)),
+                send: session.send
+            ))
+        }
+
+        if batch.isEmpty {
+            session.controlFlushTask = nil
+        }
+        return batch
     }
 
-    private func markControlMessageDelivered(viewerID: String, epoch: UUID, key: PendingControlKey) {
+    private func completeControlBatch(
+        viewerID: String,
+        epoch: UUID,
+        results: [(PendingControlKey, Bool)]
+    ) {
         guard let session = sessions[viewerID], session.epoch == epoch else { return }
-        switch key {
-        case let .policyUpdate(sentAuthorized):
-            if session.pendingPolicyUpdate == sentAuthorized {
-                session.pendingPolicyUpdate = nil
-            }
-        case let .close(streamID, sentReason):
-            if session.pendingCloses[streamID] == sentReason {
-                session.pendingCloses.removeValue(forKey: streamID)
-            }
-        case let .windowUpdate(streamID, sentDelta):
-            if let remaining = session.pendingWindowUpdates[streamID] {
-                let updated = remaining - sentDelta
-                if updated > 0 {
-                    session.pendingWindowUpdates[streamID] = updated
-                } else {
-                    session.pendingWindowUpdates.removeValue(forKey: streamID)
+        for (key, delivered) in results where delivered {
+            switch key {
+            case let .policyUpdate(sentAuthorized):
+                if session.pendingPolicyUpdate == sentAuthorized {
+                    session.pendingPolicyUpdate = nil
+                }
+            case let .close(streamID, sentReason):
+                if session.pendingCloses[streamID] == sentReason {
+                    session.pendingCloses.removeValue(forKey: streamID)
+                }
+            case let .windowUpdate(streamID, sentDelta):
+                if let remaining = session.pendingWindowUpdates[streamID] {
+                    let updated = remaining - sentDelta
+                    if updated > 0 {
+                        session.pendingWindowUpdates[streamID] = updated
+                    } else {
+                        session.pendingWindowUpdates.removeValue(forKey: streamID)
+                    }
                 }
             }
         }
@@ -1212,6 +1319,7 @@ public actor HostEgressGateway {
             entry.task.cancel()
         }
         for (_, active) in streams {
+            active.transport.setOnFailure(nil)
             active.readTask.cancel()
             active.idleFlush.cancel()
             active.writeChannel.finish()
@@ -1255,6 +1363,8 @@ public actor HostEgressGateway {
         session.controlFlushTask = nil
         session.pendingCloses.removeAll()
         session.pendingWindowUpdates.removeAll()
+        session.lastWindowControlStreamID = 0
+        session.lastCloseControlStreamID = 0
         session.pendingPolicyUpdate = nil
         await teardownStreamsAndDials(
             in: session,
@@ -1263,9 +1373,34 @@ public actor HostEgressGateway {
         )
     }
 
-    private func fireSend(_ send: @escaping SendClosure, _ message: EgressTunnelMessage, epoch: UUID) {
-        Task {
-            _ = await send(message, epoch)
+    private func isActiveAuthorizedStream(viewerID: String, epoch: UUID, streamID: UInt32) -> Bool {
+        guard
+            let live = sessions[viewerID],
+            live.epoch == epoch,
+            live.isAuthorized,
+            live.activeStreams[streamID] != nil
+        else {
+            return false
+        }
+        return true
+    }
+
+    private func isSessionEpochCurrent(viewerID: String, epoch: UUID) -> Bool {
+        sessions[viewerID]?.epoch == epoch
+    }
+
+    private func fireOpenAck(in session: ViewerSession, _ message: EgressTunnelMessage) {
+        let viewerID = session.viewerID
+        let send = session.send
+        let epoch = session.epoch
+        let gate = session.openAckGate
+        Task { [weak self] in
+            _ = await gate.withPermit {
+                guard let self, await self.isSessionEpochCurrent(viewerID: viewerID, epoch: epoch) else {
+                    return false
+                }
+                return await send(message, epoch)
+            }
         }
     }
 }

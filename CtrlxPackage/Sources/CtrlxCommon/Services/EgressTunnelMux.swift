@@ -36,7 +36,7 @@ public struct EgressFlowLimits: Sendable, Equatable {
 ///
 /// Enforces BOTH per-stream credit windows (end-to-end TCP backpressure) AND
 /// unified pair-wide caps (`maxPairInFlightBytes` + `maxPairInFlightMessages`),
-/// preventing 16 × 256 KiB = 4 MiB aggregate overflow and small-packet flooding.
+/// preventing `maxConcurrentStreams × 256 KiB` aggregate overflow and small-packet flooding.
 public actor EgressFlowController {
     public struct Diagnostics: Sendable, Equatable {
         public let epoch: UUID
@@ -76,6 +76,7 @@ public actor EgressFlowController {
     public private(set) var epoch = UUID()
 
     private var streams: [UInt32: StreamState] = [:]
+    private var pendingDrainAdmissions: Set<UInt32> = []
     private var waiters: [PermitWaiter] = []
     private var pairUnackedPeerBytes = 0
     private var pairInFlightMessages = 0
@@ -106,14 +107,51 @@ public actor EgressFlowController {
         epoch == expectedEpoch && streams[streamID] != nil
     }
 
+    public enum OpeningRegistrationResult: Sendable, Equatable {
+        case registered
+        case streamLimitExceeded
+        case waitingForRemoteSlotDrain
+        case epochMismatch
+    }
+
     /// Registers a stream in `.opening` state (Viewer side before `openAck`).
     /// Immediately consumes a concurrency slot so pending opens cannot exceed `maxConcurrentStreams`.
     public func registerOpeningStream(_ streamID: UInt32, expectedEpoch: UUID) -> Bool {
-        guard epoch == expectedEpoch else { return false }
-        guard streams[streamID] == nil, streams.count < limits.maxConcurrentStreams else {
+        tryRegisterOpeningStream(streamID, expectedEpoch: expectedEpoch, pendingRemoteCloses: 0) == .registered
+    }
+
+    /// Atomically enforces BOTH the local concurrent budget (`streams + queued drain waiters <= maxConcurrentStreams`)
+    /// AND remote slot occupancy (`streams + pendingRemoteCloses <= maxConcurrentStreams`) across
+    /// live pending `.close` notifications and a stopped prior listener's detached closes (Review #3①-A & #3①-B).
+    ///
+    /// - Returns `.streamLimitExceeded` immediately when local active + waiting requests already
+    ///   reach `limits.maxConcurrentStreams` (never stalls over-limit traffic during drain).
+    /// - Returns `.waitingForRemoteSlotDrain` (reserving a local admission slot without recording a
+    ///   rejection) when local capacity remains available but remote slots are still draining.
+    public func tryRegisterOpeningStream(
+        _ streamID: UInt32,
+        expectedEpoch: UUID,
+        pendingRemoteCloses: Int
+    ) -> OpeningRegistrationResult {
+        guard epoch == expectedEpoch else { return .epochMismatch }
+        guard streams[streamID] == nil else {
+            pendingDrainAdmissions.remove(streamID)
             rejectedStreams += 1
-            return false
+            return .streamLimitExceeded
         }
+        let alreadyWaiting = pendingDrainAdmissions.contains(streamID)
+        let localBudgetUsed = streams.count + pendingDrainAdmissions.count - (alreadyWaiting ? 1 : 0)
+        guard localBudgetUsed < limits.maxConcurrentStreams else {
+            pendingDrainAdmissions.remove(streamID)
+            rejectedStreams += 1
+            return .streamLimitExceeded
+        }
+        let reserved = max(0, pendingRemoteCloses)
+        if reserved > 0, streams.count + reserved >= limits.maxConcurrentStreams {
+            pendingDrainAdmissions.insert(streamID)
+            return .waitingForRemoteSlotDrain
+        }
+        pendingDrainAdmissions.remove(streamID)
         streams[streamID] = StreamState(
             phase: .opening,
             peerSendCredit: 0,
@@ -122,7 +160,18 @@ public actor EgressFlowController {
             pendingLocalConsumedBytes: 0
         )
         totalStreamsOpened += 1
-        return true
+        return .registered
+    }
+
+    /// Releases a reserved drain-admission slot when a waiting request exits via timeout,
+    /// cancellation, revocation, disconnect, or proxy stop (Review #3①-B).
+    public func cancelPendingDrainAdmission(_ streamID: UInt32, expectedEpoch: UUID) {
+        guard epoch == expectedEpoch else { return }
+        pendingDrainAdmissions.remove(streamID)
+    }
+
+    public var pendingDrainAdmissionCount: Int {
+        pendingDrainAdmissions.count
     }
 
     /// Transitions an `.opening` stream to `.open` once `openAck(accepted: true)` arrives.
@@ -327,7 +376,10 @@ public actor EgressFlowController {
     }
 
     /// Closes one stream, releasing its budgets immediately and waking other streams blocked on the pair budget.
-    public func closeStream(_ streamID: UInt32) {
+    /// Guarded by `expectedEpoch` so a stale task from an older Relay epoch can never close a new epoch's stream
+    /// that reused the same numeric `streamID` (Review #5).
+    public func closeStream(_ streamID: UInt32, expectedEpoch: UUID) {
+        guard epoch == expectedEpoch else { return }
         guard let removed = streams.removeValue(forKey: streamID) else { return }
         pairUnackedPeerBytes = max(0, pairUnackedPeerBytes - removed.unackedPeerBytes)
         pairInFlightMessages = max(0, pairInFlightMessages - removed.inFlightMessages)
@@ -351,6 +403,7 @@ public actor EgressFlowController {
         let activeIDs = Array(streams.keys)
         epoch = newEpoch
         streams.removeAll()
+        pendingDrainAdmissions.removeAll()
         pairUnackedPeerBytes = 0
         pairInFlightMessages = 0
         let pending = waiters
@@ -479,5 +532,96 @@ final public class EgressInboundChannel<Element: Sendable>: Sendable {
 
     public func finish() {
         continuation.finish()
+    }
+}
+
+/// Cancellation-safe bounded concurrency gate for pacing per-pairing control sends
+/// (`.open` / `.openAck`) so 256 concurrent streams cannot saturate `RelayPeerTransport`'s
+/// 224-job normal queue and starve active `.data` streams (Review #1).
+public actor EgressConcurrencyGate {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    private let limit: Int
+    private var inFlight = 0
+    private var waiters: [Waiter] = []
+
+    public init(limit: Int) {
+        self.limit = max(1, limit)
+    }
+
+    public func acquire() async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if inFlight < limit {
+            inFlight += 1
+            return true
+        }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if inFlight < limit {
+                    inFlight += 1
+                    continuation.resume(returning: true)
+                    return
+                }
+                waiters.append(Waiter(id: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+    }
+
+    public func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume(returning: true)
+            return
+        }
+        inFlight = max(0, inFlight - 1)
+    }
+
+    /// Executes `operation` while holding one concurrency slot, returning `nil` if the
+    /// calling task was cancelled before acquiring the slot.
+    public nonisolated func withPermit<T: Sendable>(_ operation: () async -> T) async -> T? {
+        guard await acquire() else { return nil }
+        if Task.isCancelled {
+            await release()
+            return nil
+        }
+        let result = await operation()
+        await release()
+        return result
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waiters.remove(at: index)
+        waiter.continuation.resume(returning: false)
+    }
+}
+
+/// Fair round-robin ordering for per-stream control batches (`.windowUpdate` / `.close`).
+/// Starts strictly after `lastServicedID` and wraps around to the lowest stream IDs so
+/// continuously active low-numbered streams can never starve higher-numbered streams (Review #3②).
+public enum EgressControlScheduler {
+    public static func roundRobinStreamIDs<S: Sequence>(
+        _ streamIDs: S,
+        after lastServicedID: UInt32
+    ) -> [UInt32] where S.Element == UInt32 {
+        let sorted = streamIDs.sorted()
+        guard let splitIndex = sorted.firstIndex(where: { $0 > lastServicedID }), splitIndex > 0 else {
+            return sorted
+        }
+        var rotated: [UInt32] = []
+        rotated.reserveCapacity(sorted.count)
+        rotated.append(contentsOf: sorted[splitIndex...])
+        rotated.append(contentsOf: sorted[..<splitIndex])
+        return rotated
     }
 }
