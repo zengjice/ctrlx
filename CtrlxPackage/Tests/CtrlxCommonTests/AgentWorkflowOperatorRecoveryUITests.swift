@@ -555,6 +555,222 @@
             #expect(acceptedResponses.first?.run?.summary.status == .paused)
         }
 
+        @Test(
+            "AgentWorkflowRunView presents control failures via Workflow control alert and survives 3s polling refresh without clearing",
+            arguments: ["continue-failed", "pause-failed", "pause-review-not-ready"]
+        )
+        func runViewControlFailuresSurfaceInAlertAndSurvivePollingRefresh(scenario: String) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            var fixture = WorkflowContinueFixture()
+            let callID = fixture.run.invocations[0].id
+            let isRunningStart = scenario != "continue-failed"
+            if isRunningStart {
+                fixture.run.status = .running
+                fixture.run.invocations[0].status = .running
+                fixture.run.invocations[0].nativeTurnID = "step-0"
+            }
+
+            let expectedError = switch scenario {
+            case "continue-failed":
+                "The original background task has no verified completion and its saved reply could not be verified."
+            case "pause-failed":
+                "Could not pause workflow right now."
+            default:
+                "Workflow paused. This step's saved background reply is not ready to review yet; wait for the Agent to become idle and refresh."
+            }
+
+            let clock = TestClock()
+            let runReads = LockIsolated(0)
+            let endpoint = AgentWorkflowEndpoint(id: "run-control-alert-\(scenario)", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: fixture.hostID)
+                response.backgroundResultInvocationIDs = []
+                let bgWaiting: Set<UUID> = (scenario == "pause-review-not-ready" && fixture.run.status == .running) ? [callID] : []
+                response.run = .init(fixture.run, currentInstances: [fixture.instance], backgroundWaitingInvocationIDs: bgWaiting)
+                switch request.operation {
+                case .terminal,
+                     .run:
+                    runReads.withValue { $0 += 1 }
+                case .runDefinition:
+                    response.definition = fixture.run.definition
+                case .invocations:
+                    response.invocations = .init(items: fixture.run.invocations.map {
+                        AgentWorkflowInvocationSummary($0, waitingForBackgroundWork: bgWaiting.contains($0.id))
+                    }, nextOffset: nil)
+                case .resume:
+                    throw AgentWorkflowError(expectedError)
+                case .pause:
+                    if scenario == "pause-failed" {
+                        throw AgentWorkflowError(expectedError)
+                    }
+                    fixture.run.status = .paused
+                    fixture.run.revision += 1
+                    response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                    response.backgroundResultInvocationIDs = []
+                default:
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                return response
+            }
+
+            let view = NavigationStack {
+                AgentWorkflowRunView(endpoint: endpoint, hostID: fixture.hostID, runID: fixture.run.id, openAgent: { _ in })
+            }
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 720, height: 860), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: view.environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            window.orderBack(nil)
+            defer { window.close() }
+
+            let buttonID = switch scenario {
+            case "continue-failed": "workflow-run-continue"
+            case "pause-failed": "workflow-pause"
+            default: "workflow-pause-review-background-\(callID)"
+            }
+            var actionButton: NSObject?
+            for _ in 0..<100 {
+                if let found = element(buttonID, in: window) {
+                    actionButton = found
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            _ = try press(#require(actionButton, "Missing \(buttonID)"))
+
+            // Alert sheet must present immediately with the control error text.
+            var presentedAlert = false
+            for _ in 0..<100 {
+                if !window.sheets.isEmpty, containsText(expectedError, in: window.sheets) {
+                    presentedAlert = true
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(presentedAlert, "Expected Workflow control alert with '\(expectedError)'")
+
+            // Advance past at least one 3-second polling refresh and confirm polling ran without clearing the alert.
+            await waitForClockSuspension(clock)
+            let readsBeforePoll = runReads.value
+            await clock.advance(by: .seconds(3))
+            for _ in 0..<100 where runReads.value <= readsBeforePoll {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(runReads.value > readsBeforePoll)
+            #expect(!window.sheets.isEmpty && containsText(expectedError, in: window.sheets))
+
+            // Dismissing via OK clears the alert cleanly.
+            let okButton = try #require(
+                window.sheets.compactMap { element("workflow-control-notice-ok", in: $0) }.first
+                    ?? element("workflow-control-notice-ok", in: window)
+            )
+            _ = press(okButton)
+            for _ in 0..<100 where !window.sheets.isEmpty {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(window.sheets.isEmpty)
+        }
+
+        @Test("AgentWorkflowRunView refresh load error still renders in list and clears once polling recovers")
+        func runViewRefreshLoadErrorStillClearsOnRecovery() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let fixture = WorkflowContinueFixture()
+            let clock = TestClock()
+            let shouldFail = LockIsolated(true)
+            let reads = LockIsolated(0)
+            let loadError = "Temporary Host read timeout"
+            let endpoint = AgentWorkflowEndpoint(id: "run-load-error", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: fixture.hostID)
+                response.backgroundResultInvocationIDs = []
+                switch request.operation {
+                case .run:
+                    reads.withValue { $0 += 1 }
+                    if shouldFail.value {
+                        throw AgentWorkflowError(loadError)
+                    }
+                    response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                case .runDefinition:
+                    response.definition = fixture.run.definition
+                case .invocations:
+                    response.invocations = .init(items: fixture.run.invocations.map(AgentWorkflowInvocationSummary.init), nextOffset: nil)
+                default:
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                return response
+            }
+            let view = NavigationStack {
+                AgentWorkflowRunView(endpoint: endpoint, hostID: fixture.hostID, runID: fixture.run.id, openAgent: { _ in })
+            }
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 720, height: 860), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: view.environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            window.orderBack(nil)
+            defer { window.close() }
+
+            // Initial refresh failure shows load error inline (NOT a Workflow control alert).
+            var sawLoadError = false
+            for _ in 0..<100 {
+                if containsText(loadError, in: [window]) {
+                    sawLoadError = true
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(sawLoadError && window.sheets.isEmpty)
+
+            // Once Host recovers on the next 3s poll, load error clears automatically.
+            await waitForClockSuspension(clock)
+            let beforeRecover = reads.value
+            shouldFail.setValue(false)
+            await clock.advance(by: .seconds(3))
+            for _ in 0..<100 where reads.value <= beforeRecover || containsText(loadError, in: [window]) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(reads.value > beforeRecover)
+            #expect(!containsText(loadError, in: [window]))
+        }
+
+        private func waitForClockSuspension(_ clock: TestClock<Duration>) async {
+            for _ in 0..<50 {
+                do {
+                    try await clock.checkSuspension()
+                    try? await Task.sleep(for: .milliseconds(20))
+                } catch {
+                    return
+                }
+            }
+        }
+
+        private func containsText(_ needle: String, in roots: [Any]) -> Bool {
+            var visited: Set<ObjectIdentifier> = []
+            func search(_ node: Any) -> Bool {
+                guard let object = node as? NSObject else { return false }
+                guard visited.insert(ObjectIdentifier(object)).inserted else { return false }
+                for name in ["accessibilityValue", "accessibilityTitle", "accessibilityLabel"] {
+                    let selector = NSSelectorFromString(name)
+                    if object.responds(to: selector), let text = object.perform(selector)?.takeUnretainedValue() as? String, text.contains(needle) {
+                        return true
+                    }
+                }
+                if let textField = object as? NSTextField, textField.stringValue.contains(needle) {
+                    return true
+                }
+                let children = NSSelectorFromString("accessibilityChildren")
+                if object.responds(to: children), let values = object.perform(children)?.takeUnretainedValue() as? [Any] {
+                    if values.contains(where: search) { return true }
+                }
+                if let view = object as? NSView, view.subviews.contains(where: search) {
+                    return true
+                }
+                if let win = object as? NSWindow {
+                    if let content = win.contentView, search(content) { return true }
+                    if win.sheets.contains(where: search) { return true }
+                }
+                return false
+            }
+            return roots.contains(where: search)
+        }
+
         private func element(_ id: String, in root: Any) -> NSObject? {
             var visited: Set<ObjectIdentifier> = []
             return element(id, in: root, visited: &visited)

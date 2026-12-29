@@ -221,7 +221,8 @@ extension AgentWorkflowResultRecovery {
                 case .verifiable:
                     guard !requiresApproval else { continue }
                     requiresFollowUpOnly = true
-                case .temporarilyUnreviewable,
+                case .liveBackgroundWorkActive,
+                     .temporarilyUnreviewable,
                      .unavailableOrIncomplete,
                      nil:
                     continue
@@ -324,6 +325,8 @@ extension AgentWorkflowResultRecovery {
                     throw AgentWorkflowError("Protected approval actions can only review the saved background reply after the original process exits.")
                 }
                 requiresFollowUpOnly = true
+            case .liveBackgroundWorkActive:
+                throw AgentWorkflowError("The Agent still has active background work in progress. Wait for it to finish before reviewing its latest reply.")
             case .temporarilyUnreviewable,
                  .unavailableOrIncomplete:
                 throw AgentWorkflowError("Review the saved background reply or wait for the original Agent process to become idle or exit first.")

@@ -31,7 +31,13 @@ actor AgentWorkflowService {
     private let hostHomeDirectory: @Sendable () -> String?
     private var refreshing: Task<[AgentRuntimeCatalog.SnapshotEntry], Error>?
     private var monitoring: Task<Void, Never>?
-    private var idleSince: [UUID: Date] = [:]
+    private struct IdleObservation: Equatable {
+        let turnID: String?
+        let receipt: AgentWorkflowPendingReceipt?
+        let since: Date
+    }
+
+    private var idleSince: [UUID: IdleObservation] = [:]
     private var activityTrackers: [UUID: (sample: AgentWorkflowActivitySample, lastProgressAt: Date)] = [:]
     private var incompleteTranscriptSnapshots: [UUID: (sample: AgentWorkflowActivitySample, resultTurnID: String?, since: Date)] = [:]
     private var checkInFailures: [UUID: (count: Int, nextAttemptAt: Date, resultTurnID: String?)] = [:]
@@ -177,24 +183,46 @@ actor AgentWorkflowService {
                         $0.readiness == .ready && (bound.matchesBinding($0)
                             || (invocation.nativeTurnID != nil && bound.matchesConversation($0)))
                     }) else { continue }
+                let expectedReceipt = archive.pendingReceipts?[invocation.id]
+                let expectedBackgroundTurn = archive.unresolvedBackgroundTurn(for: invocation)
+                let hasBackgroundReply = expectedBackgroundTurn != nil
+                if
+                    hasBackgroundReply,
+                    let backgroundRecovery,
+                    await backgroundRecovery.isLiveBackgroundWorkActive(for: invocation, in: run, archive: archive) {
+                    continue
+                }
                 observedIdle.insert(invocation.id)
-                let since = idleSince[invocation.id] ?? timestamp
-                idleSince[invocation.id] = since
+                let previous = idleSince[invocation.id]
+                let since: Date = if let previous, previous.turnID == invocation.resultTurnID, previous.receipt == expectedReceipt {
+                    previous.since
+                } else {
+                    timestamp
+                }
+                idleSince[invocation.id] = IdleObservation(
+                    turnID: invocation.resultTurnID,
+                    receipt: expectedReceipt,
+                    since: since
+                )
                 guard timestamp.timeIntervalSince(since) >= completionGrace else { continue }
                 // Verified idle also bounds an earlier pending-work hint when
                 // the final Stop is missing. It never proves success or failure.
-                let hasBackgroundReply = archive.unresolvedBackgroundTurn(for: invocation) != nil
-                try await store.update(runID: run.id) { execution in
-                    guard
-                        execution.run.status == run.status, execution.run.controlRevision == run.controlRevision,
-                        !execution.run.hasAskedQuestion(for: bound) else { return }
-                    let reason = hasBackgroundReply
-                        ? "\(bound.displayName) already sent a reply while background work remained active, then returned to its input without a verified final Stop. Review the saved background reply or check its terminal; this task will not be resent automatically."
-                        : "\(bound.displayName) returned to its input without a verified final result. Check its terminal; this task will not be resent automatically."
-                    execution.waitForResult(
-                        invocationID: invocation.id, turnID: invocation.resultTurnID,
-                        reason: reason
-                    )
+                let reason = hasBackgroundReply
+                    ? "\(bound.displayName) already sent a reply while background work remained active, then returned to its input without a verified final Stop. Review the saved background reply or check its terminal; this task will not be resent automatically."
+                    : "\(bound.displayName) returned to its input without a verified final result. Check its terminal; this task will not be resent automatically."
+                let paused = try await store.waitForResultIfReceiptUnchanged(
+                    runID: run.id,
+                    expectedStatus: run.status,
+                    expectedControlRevision: run.controlRevision,
+                    invocationID: invocation.id,
+                    turnID: invocation.resultTurnID,
+                    bound: bound,
+                    expectedReceipt: expectedReceipt,
+                    expectedBackgroundTurn: expectedBackgroundTurn,
+                    reason: reason
+                )
+                if !paused {
+                    observedIdle.remove(invocation.id)
                 }
             }
         }
@@ -1136,10 +1164,16 @@ actor AgentWorkflowService {
         if let receipt, let bgTurn = archive.unresolvedBackgroundTurn(for: call) {
             if let backgroundRecovery {
                 let status = await backgroundRecovery.backgroundReplyStatus(for: call, in: current, receipt: receipt, turn: bgTurn, bound: original, archive: archive)
-                guard case .provenSuperseded = status else {
+                switch status {
+                case .provenSuperseded:
+                    allowSupersededBackgroundTurn = true
+                case .liveBackgroundWorkActive:
+                    throw AgentWorkflowError("This step still has active background work in progress. Wait for it to finish or stop the background task before marking it for retry.")
+                case .verifiable,
+                     .temporarilyUnreviewable,
+                     .unavailableOrIncomplete:
                     throw AgentWorkflowError("Review the saved background reply or wait for the original Agent process to become idle or exit before marking this step for retry.")
                 }
-                allowSupersededBackgroundTurn = true
             } else {
                 throw AgentWorkflowError("Review the saved background reply before marking this step for retry.")
             }
@@ -1281,12 +1315,51 @@ actor AgentWorkflowService {
             }
         }
         try Task.checkCancellation()
-        if
-            let call = verified.invocations.first(where: {
-                $0.status == .uncertain && preflight.hasUnresolvedBackgroundCompletion(for: $0)
-            }) {
+        var resumedBackgroundMonitoring: [UUID: AgentWorkflowStore.ResumedBackgroundMonitoring] = [:]
+        let unresolvedBackgroundCalls = verified.invocations.filter {
+            $0.round == verified.round && $0.status == .uncertain && preflight.hasUnresolvedBackgroundCompletion(for: $0)
+        }
+        for call in unresolvedBackgroundCalls {
             let name = verified.instance(for: call)?.displayName ?? "The Agent"
-            throw AgentWorkflowError("\(name): The original background task has no verified completion. Open this run's details to review its saved reply. Nothing was resent.")
+            guard
+                automaticRetry == nil,
+                let backgroundRecovery,
+                call.nativeTurnID != nil,
+                let receipt = preflight.pendingReceipts?[call.id],
+                let turn = preflight.unresolvedBackgroundTurn(for: call),
+                turn.nativeTurnID == call.resultTurnID,
+                turn.transcriptPath == call.resultTranscriptPath,
+                let bound = verified.instance(for: call),
+                receipt.continuationFailure == nil,
+                receipt.continuations?.contains(where: { $0.isRetired != true }) != true,
+                !preflight.hasPendingFinalCompletion(for: call),
+                !preflight.hasActiveApproval(for: call, in: verified) else {
+                throw AgentWorkflowError("\(name): The original background task has no verified completion and its saved reply could not be verified. Check its terminal before continuing; nothing was resent.")
+            }
+            let status = await backgroundRecovery.backgroundReplyStatus(
+                for: call, in: verified, receipt: receipt, turn: turn, bound: bound, archive: preflight
+            )
+            switch status {
+            case .liveBackgroundWorkActive:
+                resumedBackgroundMonitoring[call.id] = try await backgroundRecovery.verifyActiveBackgroundMonitoringBeforeCommit(
+                    for: call, in: verified, receipt: receipt, turn: turn, bound: bound
+                )
+            case .verifiable:
+                throw AgentWorkflowError("\(name): The original background task has no verified completion. Open this run's details to review its saved reply. Nothing was resent.")
+            case .temporarilyUnreviewable:
+                let owner = receipt.resolvedCompletionEvidence(for: turn)?.writer ?? bound
+                let processesExited = backgroundRecovery.originalProcessHasExited(bound) && backgroundRecovery.originalProcessHasExited(owner)
+                if verified.definition.requiresApproval(call.nodeID), !processesExited {
+                    throw AgentWorkflowError("\(name): The original background task has no verified completion. Protected approval actions require the original Agent process to finish or exit before reviewing its saved reply. Nothing was resent.")
+                }
+                if processesExited {
+                    throw AgentWorkflowError("\(name): The original background task has no verified completion. Restore the original conversation in its Agent tab before reviewing its saved reply. Nothing was resent.")
+                }
+                throw AgentWorkflowError("\(name): The original background task has no verified completion and its saved reply is not ready to review yet. Wait for the Agent to become idle or check its terminal. Nothing was resent.")
+            case .unavailableOrIncomplete,
+                 .provenSuperseded:
+                throw AgentWorkflowError("\(name): The original background task has no verified completion and its saved reply could not be verified against the native transcript. Check its terminal before continuing; nothing was resent.")
+            }
         }
         let run = try await store.resume(
             runID: runID,
@@ -1294,7 +1367,9 @@ actor AgentWorkflowService {
             roundLimit: roundLimit,
             now: now(),
             retry: automaticRetry,
-            reboundInterrupted: reboundInterrupted
+            reboundInterrupted: reboundInterrupted,
+            resumedBackgroundMonitoring: resumedBackgroundMonitoring,
+            originalProcessHasExited: backgroundRecovery?.originalProcessHasExited ?? { _ in false }
         )
         guard run.status != .paused else { return run }
         do {

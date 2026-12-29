@@ -8,6 +8,8 @@ struct AgentWorkflowResultRecovery: Sendable {
     let store: AgentWorkflowStore
     let inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
     var inspectReadiness: (@Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance)?
+    var inspectActiveSession: (@Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance)?
+    var activeSessionCommitGuard: (@Sendable (AgentWorkflowInstance) async -> (@Sendable () -> Bool))?
     let provider: @Sendable (String) async -> (any AgentWorkflowProviding)?
     var synchronizeIngress: @Sendable () async throws -> Void = { }
     let readers = AgentWorkflowTranscriptReaders()
@@ -22,6 +24,13 @@ struct AgentWorkflowResultRecovery: Sendable {
             return try await inspectReadiness(instance)
         }
         return try await inspect(instance)
+    }
+
+    func liveActiveSession(_ instance: AgentWorkflowInstance) async throws -> AgentWorkflowInstance {
+        if let inspectActiveSession {
+            return try await inspectActiveSession(instance)
+        }
+        return try await liveReadiness(instance)
     }
 
     static func isIdleForOperatorAction(_ readiness: AgentWorkflowReadiness) -> Bool {
@@ -40,6 +49,9 @@ struct AgentWorkflowResultRecovery: Sendable {
         /// Saved background reply is intact in the native transcript AND currently
         /// reviewable by the operator (`backgroundResult` can succeed right now).
         case verifiable
+        /// Original live process is still bound and native evidence positively
+        /// proves the target turn's background work is still actively running.
+        case liveBackgroundWorkActive
         /// Saved background reply exists and is not proven superseded, but cannot be
         /// reviewed right now (e.g. live process busy/awaiting input, approval node
         /// awaiting process exit, or conversation tab not restored). Blocks retry.
@@ -63,6 +75,72 @@ struct AgentWorkflowResultRecovery: Sendable {
             return false
         }
         return true
+    }
+
+    private func canVerifyActiveBackgroundTurn(
+        invocation: AgentWorkflowInvocation,
+        receipt: AgentWorkflowPendingReceipt,
+        turn: PluginWorkflowTurn,
+        bound: AgentWorkflowInstance,
+        live: AgentWorkflowInstance,
+        plugin: any AgentWorkflowProviding
+    ) async -> AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot? {
+        let prompt = invocation.stepTurn?.prompt ?? invocation.submissionText(pluginID: bound.pluginID)
+        let boundary = invocation.isOriginalDelivery(turn, receipt: receipt, pluginID: bound.pluginID)
+            ? receipt.originalSubmissionStart : receipt.selectedSubmission?.nativeStart
+        let hookStartedAt = receipt.selectedSubmission?.submittedAt ?? receipt.submittedHookStartedAt
+        let anchor = boundary.map {
+            AgentWorkflowTranscriptFile.SubmissionAnchor(
+                turnID: turn.nativeTurnID,
+                boundary: $0,
+                hookStartedAt: hookStartedAt
+            )
+        }
+        do {
+            let reader = try await readers.reader(
+                turn: turn,
+                instance: live,
+                prompt: prompt,
+                provider: plugin,
+                anchor: anchor,
+                forDelivery: true
+            )
+            guard let input = try await reader.verifyDelivery(turn, input: prompt) else { return nil }
+            if let boundary {
+                guard let actual = input.nativeStart, boundary.identifies(actual) else { return nil }
+            }
+            var snapshot = input.snapshot
+            let parser = plugin.workflowTranscript(
+                conversationID: live.conversationID,
+                nativeTurnID: turn.nativeTurnID,
+                prompt: prompt,
+                candidate: ""
+            )
+            if !parser.startMarkers.isEmpty {
+                let ownershipFile = try AgentWorkflowTranscriptFile(path: turn.transcriptPath, parser: parser)
+                guard
+                    case let .intact(hasLaterTurns) = try await ownershipFile.verifyBackgroundTurnOwnership(
+                        of: turn,
+                        hookStartedAt: hookStartedAt,
+                        nativeStart: boundary ?? input.nativeStart
+                    ),
+                    !hasLaterTurns,
+                    let verifiedSnapshot = await ownershipFile.verifiedSnapshot(at: turn.transcriptPath) else { return nil }
+                snapshot = verifiedSnapshot
+            }
+            guard
+                !(await store.isConversationSuperseded(
+                    for: live,
+                    expectedTurnID: turn.nativeTurnID,
+                    expectedPath: turn.transcriptPath
+                )),
+                snapshot.isCurrent else {
+                return nil
+            }
+            return snapshot
+        } catch {
+            return nil
+        }
     }
 
     private func canVerifyBackgroundTranscript(
@@ -205,6 +283,35 @@ struct AgentWorkflowResultRecovery: Sendable {
             switch status {
             case .invalidated:
                 return .unavailableOrIncomplete
+            case .active:
+                if exited {
+                    if
+                        let target = await backgroundReviewTarget(
+                            for: invocation, in: run, receipt: receipt, turn: turn,
+                            bound: bound, owner: owner, exited: true, archive: archive
+                        ),
+                        await canVerifyBackgroundTranscript(
+                            invocation: invocation, receipt: receipt, turn: turn,
+                            bound: bound, live: target, savedText: savedText, plugin: plugin
+                        ) {
+                        return .verifiable
+                    }
+                    return .unavailableOrIncomplete
+                }
+                guard
+                    !originalProcessHasExited(bound),
+                    !originalProcessHasExited(owner),
+                    let candidate = archive.instances.first(where: { $0.matchesBinding(owner) }),
+                    let live = try? await liveActiveSession(candidate),
+                    live.matchesBinding(owner),
+                    live.capabilityIssue == nil,
+                    await canVerifyActiveBackgroundTurn(
+                        invocation: invocation, receipt: receipt, turn: turn,
+                        bound: bound, live: live, plugin: plugin
+                    ) != nil else {
+                    return .unavailableOrIncomplete
+                }
+                return .liveBackgroundWorkActive
             case .unknown:
                 // When original processes have already exited, verify the saved transcript
                 // directly so missing auxiliary summary metadata does not hide an intact reply,
@@ -339,6 +446,122 @@ struct AgentWorkflowResultRecovery: Sendable {
             )
         }
         return statuses
+    }
+
+    func isLiveBackgroundWorkActive(
+        for invocation: AgentWorkflowInvocation,
+        in run: AgentWorkflowRun,
+        archive: AgentWorkflowArchive
+    ) async -> Bool {
+        guard
+            let receipt = archive.pendingReceipts?[invocation.id],
+            let turn = archive.unresolvedBackgroundTurn(for: invocation),
+            turn.nativeTurnID == invocation.resultTurnID,
+            turn.transcriptPath == invocation.resultTranscriptPath,
+            let bound = run.instance(for: invocation) else {
+            return false
+        }
+        return await backgroundReplyStatus(
+            for: invocation, in: run, receipt: receipt, turn: turn, bound: bound, archive: archive
+        ) == .liveBackgroundWorkActive
+    }
+
+    /// Re-synchronizes ingress and re-verifies live identity, receipt, and active
+    /// native background evidence immediately before handing off to `store.resume`.
+    func verifyActiveBackgroundMonitoringBeforeCommit(
+        for invocation: AgentWorkflowInvocation,
+        in run: AgentWorkflowRun,
+        receipt: AgentWorkflowPendingReceipt,
+        turn: PluginWorkflowTurn,
+        bound: AgentWorkflowInstance
+    ) async throws -> AgentWorkflowStore.ResumedBackgroundMonitoring {
+        try await synchronizeIngress()
+        let latestArchive = try await store.snapshot()
+        guard
+            let latestRun = latestArchive.runs.first(where: { $0.id == run.id }),
+            latestRun.revision == run.revision,
+            latestRun.controlRevision == run.controlRevision,
+            latestRun.status == .paused,
+            let latestCall = latestRun.invocations.first(where: { $0.id == invocation.id }),
+            latestCall.status == .uncertain,
+            latestCall.round == latestRun.round,
+            latestCall.resultTurnID == turn.nativeTurnID,
+            latestCall.resultTranscriptPath == turn.transcriptPath,
+            latestArchive.pendingReceipts?[invocation.id] == receipt,
+            !latestArchive.hasPendingFinalCompletion(for: latestCall),
+            latestArchive.unresolvedBackgroundTurn(for: latestCall) == turn,
+            let latestBound = latestRun.instance(for: latestCall),
+            latestBound.matchesBinding(bound),
+            let resolved = receipt.resolvedCompletionEvidence(for: turn),
+            resolved.event.kind == .stopCandidate,
+            resolved.event.hasPendingWork else {
+            throw AgentWorkflowError("The workflow changed. Reload before continuing.")
+        }
+        let owner = resolved.writer ?? latestBound
+        guard
+            !originalProcessHasExited(latestBound),
+            !originalProcessHasExited(owner),
+            let candidate = latestArchive.instances.first(where: { $0.matchesBinding(owner) }) else {
+            throw AgentWorkflowError("The workflow changed. Reload before continuing.")
+        }
+        let live = try await liveActiveSession(candidate)
+        let savedText = resolved.event.text
+        guard
+            live.matchesBinding(owner),
+            live.capabilityIssue == nil,
+            let plugin = await provider(latestBound.pluginID),
+            let native = plugin as? any AgentNativeReplyVerifying,
+            (try? await native.backgroundReplyStatus(
+                conversationID: latestBound.conversationID,
+                nativeTurnID: turn.nativeTurnID,
+                transcriptPath: turn.transcriptPath,
+                savedReplyText: savedText
+            )) == .active,
+            let transcriptSnapshot = await canVerifyActiveBackgroundTurn(
+                invocation: latestCall, receipt: receipt, turn: turn,
+                bound: latestBound, live: live, plugin: plugin
+            ) else {
+            throw AgentWorkflowError("The workflow changed. Reload before continuing.")
+        }
+        let sessionCommitGuard: @Sendable () -> Bool = if let activeSessionCommitGuard {
+            await activeSessionCommitGuard(live)
+        } else {
+            {
+                if live.pluginID == "antigravity" {
+                    @Dependency(AntigravityProcessSessionClient.self) var antigravity
+                    switch antigravity.livePresenceAtLaunch(String(live.processID), live.processRuntimeID, nil) {
+                    case let .verified(liveID, _):
+                        return liveID.caseInsensitiveCompare(live.conversationID) == .orderedSame
+                    case .absent,
+                         .unknown:
+                        return false
+                    case .unavailable:
+                        return true
+                    }
+                }
+                return true
+            }
+        }
+        let expectedConversationID = latestBound.conversationID
+        let expectedTurnID = turn.nativeTurnID
+        let expectedPath = turn.transcriptPath
+        let verifyAtCommit: @Sendable () -> Bool = {
+            guard sessionCommitGuard() else { return false }
+            return native.isActiveBackgroundTurnUnchangedSync(
+                conversationID: expectedConversationID,
+                nativeTurnID: expectedTurnID,
+                transcriptPath: expectedPath,
+                savedReplyText: savedText
+            )
+        }
+        return .init(
+            turn: turn,
+            bound: latestBound,
+            writer: live,
+            expectedReceipt: receipt,
+            transcriptSnapshot: transcriptSnapshot,
+            verifyAtCommit: verifyAtCommit
+        )
     }
 
     func verifiableBackgroundResultInvocationIDs(

@@ -2353,6 +2353,49 @@ actor AgentWorkflowStore {
         return authorization
     }
 
+    func waitForResultIfReceiptUnchanged(
+        runID: UUID,
+        expectedStatus: AgentWorkflowRunStatus,
+        expectedControlRevision: Int?,
+        invocationID: UUID,
+        turnID: String?,
+        bound: AgentWorkflowInstance,
+        expectedReceipt: AgentWorkflowPendingReceipt?,
+        expectedBackgroundTurn: PluginWorkflowTurn?,
+        reason: String
+    ) throws -> Bool {
+        var updated = try load()
+        guard let index = updated.runs.firstIndex(where: { $0.id == runID }) else {
+            return false
+        }
+        let current = updated.runs[index]
+        guard
+            current.status == expectedStatus,
+            current.controlRevision == expectedControlRevision,
+            !current.hasAskedQuestion(for: bound),
+            let call = current.invocations.first(where: { $0.id == invocationID && $0.resultTurnID == turnID }),
+            call.status == .running,
+            updated.pendingReceipts?[invocationID] == expectedReceipt,
+            updated.unresolvedBackgroundTurn(for: call) == expectedBackgroundTurn else {
+            return false
+        }
+        var execution = try AgentWorkflowExecution(validating: current)
+        execution.waitForResult(invocationID: invocationID, turnID: turnID, reason: reason)
+        guard execution.run != current else { return false }
+        updated.runs[index] = execution.run
+        try commit(updated)
+        return true
+    }
+
+    struct ResumedBackgroundMonitoring: Sendable {
+        let turn: PluginWorkflowTurn
+        let bound: AgentWorkflowInstance
+        let writer: AgentWorkflowInstance
+        let expectedReceipt: AgentWorkflowPendingReceipt
+        let transcriptSnapshot: AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot
+        var verifyAtCommit: @Sendable () -> Bool = { true }
+    }
+
     func resume(
         runID: UUID,
         expectedRevision: Int,
@@ -2360,11 +2403,56 @@ actor AgentWorkflowStore {
         now: Date,
         automaticInputs: [UUID: AutomaticInput] = [:],
         retry: AgentWorkflowRetryPolicy.Candidate? = nil,
-        reboundInterrupted: [UUID: AgentWorkflowInstance] = [:]
+        reboundInterrupted: [UUID: AgentWorkflowInstance] = [:],
+        resumedBackgroundMonitoring: [UUID: ResumedBackgroundMonitoring] = [:],
+        originalProcessHasExited: (AgentWorkflowInstance) -> Bool = { _ in false }
     ) throws -> AgentWorkflowRun {
         let archive = try load()
         guard let current = archive.runs.first(where: { $0.id == runID }) else {
             throw AgentWorkflowError("The workflow run does not exist.")
+        }
+        if !resumedBackgroundMonitoring.isEmpty {
+            guard
+                retry == nil,
+                current.revision == expectedRevision,
+                current.status == .paused,
+                current.pendingApproval == nil else {
+                throw AgentWorkflowError("The workflow changed. Reload before continuing.")
+            }
+            for (id, proof) in resumedBackgroundMonitoring {
+                guard
+                    let call = current.invocations.first(where: { $0.id == id }),
+                    call.round == current.round,
+                    call.status == .uncertain,
+                    call.nativeTurnID != nil,
+                    call.resultTurnID == proof.turn.nativeTurnID,
+                    call.resultTranscriptPath == proof.turn.transcriptPath,
+                    let receipt = archive.pendingReceipts?[id],
+                    receipt == proof.expectedReceipt,
+                    !archive.hasPendingFinalCompletion(for: call),
+                    archive.unresolvedBackgroundTurn(for: call) == proof.turn,
+                    receipt.continuationFailure == nil,
+                    receipt.continuations?.contains(where: { $0.isRetired != true }) != true,
+                    !archive.hasActiveApproval(for: call, in: current),
+                    let bound = current.instance(for: call),
+                    bound.matchesBinding(proof.bound),
+                    let resolved = receipt.resolvedCompletionEvidence(for: proof.turn),
+                    resolved.event.kind == .stopCandidate,
+                    resolved.event.hasPendingWork else {
+                    throw AgentWorkflowError("The workflow changed. Reload before continuing.")
+                }
+                let owner = resolved.writer ?? bound
+                guard
+                    proof.writer.matchesBinding(owner),
+                    !originalProcessHasExited(bound),
+                    !originalProcessHasExited(owner),
+                    archive.instances.contains(where: { $0.matchesBinding(proof.writer) && $0.capabilityIssue == nil }),
+                    !isConversationSuperseded(for: proof.writer, expectedTurnID: proof.turn.nativeTurnID, expectedPath: proof.turn.transcriptPath),
+                    proof.transcriptSnapshot.isCurrent,
+                    proof.verifyAtCommit() else {
+                    throw AgentWorkflowError("The workflow changed. Reload before continuing.")
+                }
+            }
         }
         var inputs = automaticInputs
         if let retry {
@@ -2414,7 +2502,8 @@ actor AgentWorkflowStore {
                     instances: archive.instances,
                     roundLimit: roundLimit,
                     now: now,
-                    reboundInterrupted: reboundInterrupted
+                    reboundInterrupted: reboundInterrupted,
+                    resumedBackgroundMonitoringIDs: Set(resumedBackgroundMonitoring.keys)
                 )
             }
         }
