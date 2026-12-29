@@ -38,6 +38,8 @@ public struct RemoteAccessSettingsView: View {
 
             .settingsAnchor(.pairing)
 
+            EgressGatewaySettingsSection()
+
             Section {
                 reviewInvitationContent
             } header: {
@@ -61,6 +63,7 @@ public struct RemoteAccessSettingsView: View {
             Task {
                 await pairingManager.unpair(deviceId: viewer.id)
                 await coordinator.connectedViewerManager?.disconnect(from: viewer.id)
+                await coordinator.hostEgressGateway.resetViewer(viewerID: viewer.id)
             }
         }
     }
@@ -213,6 +216,11 @@ public struct RemoteAccessSettingsView: View {
             ViewerRow(
                 viewer: viewer,
                 connection: coordinator.connectedViewerManager?.connection(for: viewer.id),
+                onToggleEgressAuthorization: { enabled in
+                    Task {
+                        _ = await coordinator.setViewerEgressAuthorized(enabled, for: viewer.id)
+                    }
+                },
                 onReconnect: {
                     Task { await coordinator.connectedViewerManager?.reconnect(to: viewer.id) }
                 },
@@ -220,6 +228,7 @@ public struct RemoteAccessSettingsView: View {
                     Task {
                         await pairingManager.unpair(deviceId: viewer.id)
                         await coordinator.connectedViewerManager?.disconnect(from: viewer.id)
+                        await coordinator.hostEgressGateway.resetViewer(viewerID: viewer.id)
                     }
                 }
             )
@@ -344,6 +353,7 @@ public struct RemoteAccessSettingsView: View {
 private struct ViewerRow: View {
     let viewer: PairedViewer
     let connection: ConnectedViewer?
+    let onToggleEgressAuthorization: (Bool) -> Void
     let onReconnect: () -> Void
     let onUnpair: () -> Void
     @State private var showUnpairConfirmation = false
@@ -360,6 +370,8 @@ private struct ViewerRow: View {
                 Text("Paired \(viewer.pairedAt.formatted(date: .abbreviated, time: .omitted))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                egressCaption
             }
 
             Spacer()
@@ -369,6 +381,17 @@ private struct ViewerRow: View {
                 .foregroundStyle(.secondary)
 
             Menu {
+                if viewer.isEgressAuthorized || viewer.egressAuthorization != nil {
+                    Button("Revoke Network Egress") {
+                        onToggleEgressAuthorization(false)
+                    }
+                    Divider()
+                } else if viewer.isEligibleForEgressAuthorization {
+                    Button("Allow Network Egress") {
+                        onToggleEgressAuthorization(true)
+                    }
+                    Divider()
+                }
                 Button("Reconnect", action: onReconnect)
                     .accessibilityIdentifier("viewer-reconnect")
                 Button("Unpair…", role: .destructive) { showUnpairConfirmation = true }
@@ -385,6 +408,30 @@ private struct ViewerRow: View {
             Button("Cancel", role: .cancel) { }
         } message: {
             Text("This disconnects \(viewer.displayName) and removes its pairing. A new pairing code will be needed to connect again.")
+        }
+    }
+
+    @ViewBuilder private var egressCaption: some View {
+        if viewer.isEgressAuthorized {
+            Label("Network Egress Authorized", symbol: .globe)
+                .font(.caption)
+                .foregroundStyle(.green)
+        } else if viewer.pairingOrigin == .reviewInvitation {
+            Text("Review invitation · Egress unavailable")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if viewer.pairingOrigin == nil {
+            Text("Legacy pairing · Re-pair with a standard code to enable egress")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if viewer.supportsEgressClient == false {
+            Text("This device does not support network egress")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if viewer.supportsEgressClient == nil {
+            Text("Connect from a Mac viewer to enable network egress")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 

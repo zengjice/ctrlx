@@ -57,6 +57,7 @@ struct RelaySettingsView: View {
         .frame(minWidth: 400, minHeight: 300)
         .navigationTitle("Relay")
         .task(id: settings.externalServerURL) {
+            await coordinator.syncRelayServerURLForEgress()
             await licenseManager.loadStoredKey()
             await licenseManager.refreshStatus()
         }

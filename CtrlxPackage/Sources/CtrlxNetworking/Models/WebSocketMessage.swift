@@ -80,6 +80,7 @@ public enum WebSocketMessage: Codable, Sendable {
     /// compatibility without the relay server seeing or touching versions.
     case peerHello(PeerHelloMessage)
     case quickPhraseSync(QuickPhraseSyncMessage)
+    case egressTunnel(EgressTunnelMessage)
 
     /// Server notifies connected v2 peers when an account's rate tier changes
     /// so active transport windows and download policies adapt without reconnecting.
@@ -232,6 +233,7 @@ public extension WebSocketMessage {
         case unpaired
         case peerHello
         case quickPhraseSync
+        case egressTunnel
         case relayTransportConfig
         case ping
         case pong
@@ -302,6 +304,8 @@ public extension WebSocketMessage {
             self = .peerHello(payload)
         case .quickPhraseSync:
             self = try .quickPhraseSync(container.decode(QuickPhraseSyncMessage.self, forKey: .payload))
+        case .egressTunnel:
+            self = try .egressTunnel(container.decode(EgressTunnelMessage.self, forKey: .payload))
         case .relayTransportConfig:
             self = try .relayTransportConfig(container.decode(RelayTransportConfig.self, forKey: .payload))
         case .ping:
@@ -391,6 +395,9 @@ public extension WebSocketMessage {
         case let .quickPhraseSync(payload):
             try container.encode(MessageType.quickPhraseSync, forKey: .type)
             try container.encode(payload, forKey: .payload)
+        case let .egressTunnel(payload):
+            try container.encode(MessageType.egressTunnel, forKey: .type)
+            try container.encode(payload, forKey: .payload)
         case let .relayTransportConfig(payload):
             try container.encode(MessageType.relayTransportConfig, forKey: .type)
             try container.encode(payload, forKey: .payload)
@@ -445,6 +452,7 @@ public extension WebSocketMessage {
         case .unpaired: MessageType.unpaired.rawValue
         case .peerHello: MessageType.peerHello.rawValue
         case .quickPhraseSync: MessageType.quickPhraseSync.rawValue
+        case .egressTunnel: MessageType.egressTunnel.rawValue
         case .relayTransportConfig: MessageType.relayTransportConfig.rawValue
         case .ping: MessageType.ping.rawValue
         case .pong: MessageType.pong.rawValue
@@ -494,6 +502,12 @@ public extension WebSocketMessage {
             )
             return (.command(command.withCommand(.browseFiles(strippedSpec))), data)
 
+        case let .egressTunnel(message):
+            guard let detached = message.detachingData() else {
+                return nil
+            }
+            return (.egressTunnel(detached.message), detached.payload)
+
         default:
             return nil
         }
@@ -530,6 +544,9 @@ public extension WebSocketMessage {
             )
             return .command(command.withCommand(.browseFiles(restoredSpec)))
 
+        case let .egressTunnel(message):
+            return try .egressTunnel(message.attachingData(attachment))
+
         default:
             throw RelayTransportError.invalidFrame
         }
@@ -549,6 +566,7 @@ public extension WebSocketMessage {
              .browserAudio,
              .peerHello,
              .quickPhraseSync,
+             .egressTunnel,
              .agentSessionStatus,
              .agentResponseSubmission,
              .pluginPresentations,

@@ -125,6 +125,27 @@ public extension AppearanceMode {
 // MARK: - Paired Viewer Model
 
 /// Represents a paired viewer with all connection details.
+/// How a viewer pairing was created. Legacy records persisted before this field
+/// existed decode with `nil` and are ineligible for network egress authorization.
+public enum PairingOrigin: String, Codable, Sendable, Hashable {
+    case standard
+    case reviewInvitation
+}
+
+/// Public-key-bound authorization allowing a paired Mac Viewer to use this Host
+/// as an encrypted Relay v2 network egress gateway.
+public struct ViewerEgressAuthorization: Codable, Sendable, Hashable {
+    public let partnerPublicKey: String
+    public let partnerPublicKeyId: String
+    public let authorizedAt: Date
+
+    public init(partnerPublicKey: String, partnerPublicKeyId: String, authorizedAt: Date = Date()) {
+        self.partnerPublicKey = partnerPublicKey
+        self.partnerPublicKeyId = partnerPublicKeyId
+        self.authorizedAt = authorizedAt
+    }
+}
+
 ///
 /// Each viewer paired with the host app has its own unique `pairId`,
 /// cryptographic keys for E2EE, and connection state.
@@ -154,11 +175,40 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
     /// Last authenticated Hello for this pairing's public key. Nil on older records.
     public var supportsStableAgentNotifications: Bool?
 
+    /// Last authenticated Hello egress-client capability for this pairing's public key
+    /// (true only for macOS viewers; false for iOS/iPadOS; nil before first handshake or after key change).
+    public var supportsEgressClient: Bool?
+
+    /// Origin of this pairing. Only `.standard` pairings may be authorized for egress.
+    public let pairingOrigin: PairingOrigin?
+
+    /// Explicit egress authorization bound to this viewer's E2EE public key.
+    public var egressAuthorization: ViewerEgressAuthorization?
+
     // MARK: - Computed Properties
 
     /// Display name for UI (custom name if set, otherwise device name)
     public var displayName: String {
         customName ?? deviceName
+    }
+
+    /// Only newly completed standard Mac pairings (with a verified partner public key
+    /// and authenticated `supportsEgressClient == true`) may be authorized as egress clients.
+    public var isEligibleForEgressAuthorization: Bool {
+        pairingOrigin == .standard
+            && !partnerPublicKey.isEmpty
+            && !partnerPublicKeyId.isEmpty
+            && supportsEgressClient == true
+    }
+
+    /// True only when eligible and authorization matches the current partner public key.
+    public var isEgressAuthorized: Bool {
+        guard
+            isEligibleForEgressAuthorization,
+            let auth = egressAuthorization
+        else { return false }
+        return auth.partnerPublicKey == partnerPublicKey
+            && auth.partnerPublicKeyId == partnerPublicKeyId
     }
 
     // MARK: - Initialization
@@ -170,7 +220,10 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
         partnerPublicKeyId: String,
         pairedAt: Date = Date(),
         customName: String? = nil,
-        supportsStableAgentNotifications: Bool? = nil
+        supportsStableAgentNotifications: Bool? = nil,
+        supportsEgressClient: Bool? = nil,
+        pairingOrigin: PairingOrigin? = nil,
+        egressAuthorization: ViewerEgressAuthorization? = nil
     ) {
         self.id = id
         self.deviceName = deviceName
@@ -179,6 +232,9 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
         self.pairedAt = pairedAt
         self.customName = customName
         self.supportsStableAgentNotifications = supportsStableAgentNotifications
+        self.supportsEgressClient = supportsEgressClient
+        self.pairingOrigin = pairingOrigin
+        self.egressAuthorization = egressAuthorization
     }
 }
 
@@ -602,6 +658,24 @@ final public class AppSettings {
         }
     }
 
+    /// Host A network egress gateway policy (allowlist, upstream mode, explicit trust).
+    public var egressGatewayPolicy = EgressGatewayPolicy() {
+        didSet {
+            if let data = try? JSONEncoder().encode(egressGatewayPolicy) {
+                preferences.setData(data, Keys.egressGatewayPolicy)
+            }
+        }
+    }
+
+    /// Host B per-remote-Host local fixed-port egress proxy configurations, keyed by `pairId`.
+    public private(set) var localEgressProxyConfigs: [String: LocalEgressProxyConfig] = [:] {
+        didSet {
+            if let data = try? JSONEncoder().encode(localEgressProxyConfigs) {
+                preferences.setData(data, Keys.localEgressProxyConfigs)
+            }
+        }
+    }
+
     // MARK: - Sidebar Layout Settings
 
     /// Ordered list of fields to display in sidebar session rows
@@ -827,6 +901,16 @@ final public class AppSettings {
             let decoded = try? JSONDecoder().decode([String].self, from: data) {
             self.trialAlertsFired = decoded
         }
+        if
+            let data = preferences.data(Keys.egressGatewayPolicy),
+            let decoded = try? JSONDecoder().decode(EgressGatewayPolicy.self, from: data) {
+            self.egressGatewayPolicy = decoded
+        }
+        if
+            let data = preferences.data(Keys.localEgressProxyConfigs),
+            let decoded = try? JSONDecoder().decode([String: LocalEgressProxyConfig].self, from: data) {
+            self.localEgressProxyConfigs = decoded
+        }
 
         // Sidebar Layout
         self.sidebarFields = Self.loadSidebarFields(
@@ -942,6 +1026,8 @@ final public class AppSettings {
         case autoConnectToServer
         case deviceId
         case trialAlertsFired
+        case egressGatewayPolicy
+        case localEgressProxyConfigs
         // Sidebar Layout
         case sidebarFields
         case sidebarTerminalFields
@@ -1182,6 +1268,20 @@ final public class AppSettings {
         updatePairing(viewer)
     }
 
+    func recordEgressClientCapability(_ supported: Bool, pairID: String, publicKey: String, keyID: String) {
+        guard
+            var viewer = getPairing(id: pairID),
+            viewer.partnerPublicKey == publicKey, viewer.partnerPublicKeyId == keyID
+        else { return }
+        let shouldRevoke = !supported && viewer.egressAuthorization != nil
+        guard viewer.supportsEgressClient != supported || shouldRevoke else { return }
+        viewer.supportsEgressClient = supported
+        if shouldRevoke {
+            viewer.egressAuthorization = nil
+        }
+        updatePairing(viewer)
+    }
+
     /// Clear all pairings
     public func clearAllPairings() {
         pairedViewers = []
@@ -1201,9 +1301,62 @@ final public class AppSettings {
     /// Remove a paired host by ID
     public func removeHostPairing(id: String) {
         pairedHosts.removeAll { $0.id == id }
+        localEgressProxyConfigs.removeValue(forKey: id)
         remoteSessionOrderByHost.removeValue(forKey: id)
         collapsedSidebarHostIDs.remove(id)
         roomVisitHistory.removeHost(.remote(hostID: id))
+    }
+
+    /// Updates public-key-bound egress authorization for a paired viewer.
+    /// Returns `false` if the viewer does not exist or is ineligible (legacy / review invitation).
+    @discardableResult
+    public func setViewerEgressAuthorized(_ authorized: Bool, for viewerID: String) -> Bool {
+        guard var viewer = getPairing(id: viewerID) else { return false }
+        if authorized {
+            guard viewer.isEligibleForEgressAuthorization else { return false }
+            viewer.egressAuthorization = ViewerEgressAuthorization(
+                partnerPublicKey: viewer.partnerPublicKey,
+                partnerPublicKeyId: viewer.partnerPublicKeyId
+            )
+        } else {
+            viewer.egressAuthorization = nil
+        }
+        updatePairing(viewer)
+        return true
+    }
+
+    public func localEgressProxyConfig(for hostID: String) -> LocalEgressProxyConfig? {
+        localEgressProxyConfigs[hostID]
+    }
+
+    public func setLocalEgressProxyConfig(_ config: LocalEgressProxyConfig, for hostID: String) {
+        localEgressProxyConfigs[hostID] = config
+    }
+
+    public func suggestedLocalEgressPort(for hostID: String) -> UInt16 {
+        if
+            let existing = localEgressProxyConfigs[hostID]?.port,
+            existing >= 1_024,
+            conflictingLocalEgressHostID(forPort: existing, excluding: hostID) == nil {
+            return existing
+        }
+        let used = Set(localEgressProxyConfigs.compactMap { id, config in
+            id == hostID ? nil : config.port
+        })
+        var candidate = Int(EgressLimits.defaultLocalProxyStartPort)
+        while candidate <= Int(UInt16.max) {
+            if !used.contains(UInt16(candidate)) {
+                return UInt16(candidate)
+            }
+            candidate += 1
+        }
+        return EgressLimits.defaultLocalProxyStartPort
+    }
+
+    public func conflictingLocalEgressHostID(forPort port: UInt16, excluding hostID: String) -> String? {
+        localEgressProxyConfigs.first { id, config in
+            id != hostID && config.enabled && config.port == port
+        }?.key
     }
 
     /// Get a paired host by ID

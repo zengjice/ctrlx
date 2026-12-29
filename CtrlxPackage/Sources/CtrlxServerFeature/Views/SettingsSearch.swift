@@ -27,6 +27,8 @@ enum SettingsSection: String {
     case promptEditor
     case connection
     case pairing
+    case egressGateway
+    case localEgressProxy
     case reconnection
     case relay
     case relayAccess
@@ -104,7 +106,9 @@ struct SettingsSearchItem: Identifiable {
         .init(title: "External Editors", tab: .editors, section: .editors, keywords: "add detect remove rename 编辑器"),
         .init(title: "Prompt editor (Ctrl-G)", tab: .editors, section: .promptEditor, keywords: "VISUAL shell override 提示词"),
         .init(title: "Paired Viewers", tab: .remoteAccess, section: .pairing, keywords: "unpair devices iPhone 配对"),
+        .init(title: "Network Egress Gateway", tab: .remoteAccess, section: .egressGateway, keywords: "proxy surge egress gateway allowlist upstream ssrf 代理 网络出口 出口网关 白名单"),
         .init(title: "Paired Hosts", tab: .remoteHosts, section: .pairing, keywords: "pair Mac connect 配对"),
+        .init(title: "Local Egress Proxies", tab: .remoteHosts, section: .localEgressProxy, keywords: "proxy surge socks5 http connect port local egress 代理 端口 本地代理 网络出口"),
         .init(title: "Reconnection", tab: .relay, section: .reconnection, keywords: "auto reconnect delay 重连"),
         .init(title: "Server URL", tab: .relay, section: .relay, keywords: "relay auto-connect 中继"),
         .init(title: "Relay Access Key & Traffic", tab: .relay, section: .relayAccess, keywords: "account quota allowance Remote Hosts Relay Traffic 流量 配额"),

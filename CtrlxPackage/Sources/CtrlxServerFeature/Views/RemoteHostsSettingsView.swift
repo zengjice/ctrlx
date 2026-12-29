@@ -47,6 +47,10 @@ public struct RemoteHostsSettingsView: View {
             }
 
             .settingsAnchor(.pairing)
+
+            if !settings.pairedHosts.isEmpty {
+                LocalEgressProxiesSection()
+            }
         }
         .formStyle(.grouped)
         .frame(minWidth: 400, minHeight: 300)
@@ -224,6 +228,7 @@ public struct RemoteHostsSettingsView: View {
 
         // Remove from settings
         settings.removeHostPairing(id: host.id)
+        await coordinator.localEgressProxyManager.handleHostUnpaired(host.id)
 
         hostToDelete = nil
     }

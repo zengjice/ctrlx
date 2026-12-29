@@ -183,6 +183,12 @@
         /// Viewer connection manager for connecting to remote hosts (viewer mode)
         public internal(set) var viewerConnectionManager: ViewerConnectionManager?
 
+        /// Host A Relay v2 network egress gateway (off MainActor actor).
+        public let hostEgressGateway = HostEgressGateway()
+
+        /// Host B local fixed-port HTTP CONNECT / SOCKS5 proxy manager for Surge.
+        public let localEgressProxyManager = LocalEgressProxyManager()
+
         /// Session store for remote host sessions (viewer mode)
         public internal(set) var remoteRoomStore: RoomStore?
 
@@ -1096,6 +1102,8 @@
             windowManager.stopPeriodicAgentReconciliation()
             await shutdownStage("pane-streams") { await paneStreamManager.disconnectAll() }
             await shutdownStage("tmux-control-clients") { await controlClientManager.disconnectAll() }
+            await shutdownStage("local-egress-proxies") { await localEgressProxyManager.stopAll() }
+            await shutdownStage("host-egress-gateway") { await hostEgressGateway.shutdownAll() }
             await shutdownStage("browser") { await agentBrowser.shutdown() }
 
             // Tear down the in-process plugin runtime: stop accepting ingress
@@ -4720,13 +4728,7 @@
             if let service = e2eeService, pairingManager == nil {
                 let manager = PairingManager(settings: settings, e2eeService: service)
                 pairingManager = manager
-
-                // Set up callback for when new viewers are paired
-                manager.onViewerPaired = { [weak self] viewer in
-                    Task { @MainActor in
-                        await self?.connectToNewlyPairedViewer(viewer)
-                    }
-                }
+                configurePairingManagerCallbacks(manager)
                 manager.resumeReviewInvitation()
             }
         }
@@ -4747,16 +4749,25 @@
 
             let manager = PairingManager(settings: settings, e2eeService: service)
             pairingManager = manager
+            configurePairingManagerCallbacks(manager)
+            manager.resumeReviewInvitation()
 
-            // Set up callback for when new viewers are paired
+            return manager
+        }
+
+        private func configurePairingManagerCallbacks(_ manager: PairingManager) {
             manager.onViewerPaired = { [weak self] viewer in
                 Task { @MainActor in
                     await self?.connectToNewlyPairedViewer(viewer)
                 }
             }
-            manager.resumeReviewInvitation()
-
-            return manager
+            manager.onViewersUnpaired = { [weak self] deviceIDs in
+                guard let self else { return }
+                for deviceID in deviceIDs {
+                    await self.connectedViewerManager?.disconnect(from: deviceID)
+                    await self.hostEgressGateway.resetViewer(viewerID: deviceID)
+                }
+            }
         }
 
         private func setupConnectedViewerManager() async {
@@ -4772,7 +4783,9 @@
                 e2eeService: e2eeService,
                 keyPair: keyPair
             )
+            connectionManager.configureEgressGateway(hostEgressGateway)
             connectedViewerManager = connectionManager
+            await syncHostEgressGatewayPolicy()
 
             ctrlXAppUpdateService.onStateChange = { [weak self] in
                 guard let self, let connectionManager = self.connectedViewerManager else { return }
@@ -5866,6 +5879,7 @@
                     publicKey: publicKey,
                     publicKeyId: publicKeyId
                 )
+                await self?.connectedViewerManager?.refreshEgressAuthorization(for: deviceId)
             }
 
             // Persist viewer device name updates received over the WebSocket so
@@ -5882,6 +5896,7 @@
                 guard let self else { return }
                 self.logger.info("Viewer unpaired remotely", metadata: ["pairId": "\(pairId)"])
                 self.settings.removePairing(id: pairId)
+                await self.hostEgressGateway.resetViewer(viewerID: pairId)
             }
 
             Self.wirePaneRefresh(tmuxService: tmuxService, windowManager: windowManager, agentSimulator: agentSimulator, files: hostFileTabs, browser: agentBrowser, editors: editorSessionManager, updateResources: { [weak self] panes in
@@ -7141,6 +7156,30 @@
                     }
                 }
 
+                localEgressProxyManager.configure(
+                    settings: settings,
+                    viewerConnectionManager: manager
+                ) { [weak self] activePorts in
+                    guard let self else { return }
+                    let relayHosts = EgressDomainValidator.hostFromURLString(self.settings.externalServerURL).map { Set([$0]) } ?? []
+                    Task {
+                        await self.hostEgressGateway.updateRuntimeContext(
+                            selfRelayHosts: relayHosts,
+                            localEgressPorts: activePorts
+                        )
+                    }
+                }
+                manager.onEgressTunnelMessage = { [weak self] hostId, message, epoch in
+                    self?.localEgressProxyManager.handleInboundTunnelMessage(hostID: hostId, message: message, epoch: epoch)
+                }
+                manager.onEgressSessionReset = { [weak self] hostId, newEpoch in
+                    self?.localEgressProxyManager.handleRemoteSessionReset(hostID: hostId, newEpoch: newEpoch)
+                }
+                manager.onEgressAuthorizationChanged = { [weak self] hostId, authorized in
+                    self?.localEgressProxyManager.handleAuthorizationChanged(hostID: hostId, authorized: authorized)
+                }
+                await localEgressProxyManager.reconcileAll()
+
                 logger.info("ViewerConnectionManager set up successfully")
             } catch {
                 logger.error("Failed to set up ViewerConnectionManager: \(error)")
@@ -7155,6 +7194,32 @@
             recoveredWorkspaceDrafts.suspendRemote(hostId, editors: remoteEditorContentStore)
             remoteRoomStore?.clearRooms(for: hostId)
             settings.removeHostPairing(id: hostId)
+            Task { await self.localEgressProxyManager.handleHostUnpaired(hostId) }
+        }
+
+        /// Syncs persisted Host A egress policy, Relay anti-loop host, and active local proxy ports.
+        public func syncHostEgressGatewayPolicy() async {
+            let relayHosts = EgressDomainValidator.hostFromURLString(settings.externalServerURL).map { Set([$0]) } ?? []
+            await hostEgressGateway.updatePolicy(
+                settings.egressGatewayPolicy,
+                selfRelayHosts: relayHosts,
+                localEgressPorts: localEgressProxyManager.activeLocalPorts
+            )
+        }
+
+        /// Updates public-key-bound egress authorization for a paired viewer and pushes live policy state.
+        @discardableResult
+        public func setViewerEgressAuthorized(_ authorized: Bool, for viewerID: String) async -> Bool {
+            let updated = settings.setViewerEgressAuthorized(authorized, for: viewerID)
+            guard updated else { return false }
+            await connectedViewerManager?.refreshEgressAuthorization(for: viewerID)
+            return true
+        }
+
+        /// Propagates updated Relay server hostname into both Host A and Host B anti-loop guards.
+        public func syncRelayServerURLForEgress() async {
+            await localEgressProxyManager.updateRelayServerURL(settings.externalServerURL)
+            await syncHostEgressGatewayPolicy()
         }
 
         public func makeAuxiliaryWorkflowNavigation() -> AgentWorkflowNavigation {

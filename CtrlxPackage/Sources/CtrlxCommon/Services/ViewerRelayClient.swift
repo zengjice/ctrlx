@@ -160,6 +160,8 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsSameAgentContextFork = false
     public private(set) var hostSupportsAgentForkModelCustomization = false
     public private(set) var hostAgentForkModelCustomizationPluginIDs: Set<String> = []
+    public private(set) var hostSupportsEgressGateway = false
+    public private(set) var hostEgressAuthorized = false
 
     /// D07: Evaluates per-plugin Fork model customization support. Older Hosts
     /// advertising only `supportsAgentForkModelCustomization: true` without an
@@ -1355,14 +1357,64 @@ final public class ViewerRelayClient {
         return await send(.requestSessionState)
     }
 
+    /// Called when an egress tunnel frame arrives over an authenticated v2+CXP3 session.
+    /// Must remain non-blocking (enqueue into a bounded channel) so receiveLoop never stalls.
+    public var onEgressTunnelMessage: (@MainActor @Sendable (EgressTunnelMessage, UUID) -> Void)?
+
+    /// Called whenever egress capabilities or session epoch reset (disconnect / reconnect / unpair).
+    public var onEgressSessionReset: (@MainActor @Sendable (UUID) -> Void)?
+
+    /// Called when the host's egress authorization state changes.
+    public var onEgressAuthorizationChanged: (@MainActor @Sendable (Bool) -> Void)?
+
+    /// Whether the active Relay + peer session supports egress tunneling over v2 + CXP3.
+    public var canUseEgressTunnelTransport: Bool {
+        isHostConnected
+            && relaySupportsTransport
+            && peerSupportsTransport
+            && peerSupportsBinaryAttachments
+            && localTransportHelloSent
+            && hostSupportsEgressGateway
+    }
+
+    /// Current host connection epoch for egress stream fencing.
+    public var currentHostConnectionEpoch: UUID {
+        hostConnectionEpoch
+    }
+
+    /// Maximum payload chunk size negotiated for egress frames on this connection.
+    public var egressMaxChunkBytes: Int {
+        negotiatedTransportConfig.chunkBytes >= RelayTransportConfig.maximumChunkBytes
+            ? EgressLimits.expandedChunkBytes
+            : EgressLimits.defaultChunkBytes
+    }
+
+    /// Sends an egress tunnel frame strictly over v2 + CXP3 transport (never downgrades to legacy JSON).
+    @discardableResult
+    public func sendEgressTunnel(
+        _ message: EgressTunnelMessage,
+        expectedHostConnectionEpoch: UUID
+    ) async -> Bool {
+        guard canUseEgressTunnelTransport, matchesHostConnection(expectedHostConnectionEpoch) else {
+            return false
+        }
+        return await sendEncrypted(.egressTunnel(message), expectedHostConnectionEpoch: expectedHostConnectionEpoch)
+    }
+
     /// Send this viewer's peerHello to the host once the E2EE session is up.
     /// Called right after establishing E2EE on `.hostConnected`.
     private func sendPeerHello() async {
         let generation = connectionGeneration.current
+        #if os(macOS)
+            let egressClientCapable: Bool? = true
+        #else
+            let egressClientCapable: Bool? = nil
+        #endif
         let hello = PeerHelloMessage(
             appVersion: VersionCompatibility.currentAppVersion,
             minRequiredPartnerVersion: VersionCompatibility.minRequiredHostVersion,
-            quickPhraseSync: quickPhraseSync?.offer
+            quickPhraseSync: quickPhraseSync?.offer,
+            supportsEgressClient: egressClientCapable
         )
         logger.info(
             "Sending peerHello to host",
@@ -2006,6 +2058,7 @@ final public class ViewerRelayClient {
                 peerSupportsTransport = peerHello.relayTransportVersion == RelayTransportFrame.version
                 peerMaxTransportChunkBytes = peerHello.maxRelayTransportChunkBytes
                 peerSupportsBinaryAttachments = peerHello.supportsBinaryAttachments == true
+                hostSupportsEgressGateway = peerHello.supportsEgressGateway == true
                 quickPhraseSync?.receiveHello(peerHello.quickPhraseSync)
             }
             await applyNegotiatedTransportConfig()
@@ -2015,6 +2068,14 @@ final public class ViewerRelayClient {
         case let .quickPhraseSync(payload):
             guard case .encrypted = message, isHostConnected else { return }
             quickPhraseSync?.receive(payload)
+
+        case let .egressTunnel(egress):
+            guard case .encrypted = message, canUseEgressTunnelTransport else { return }
+            if case let .policyUpdate(authorized) = egress.operation {
+                hostEgressAuthorized = authorized
+                onEgressAuthorizationChanged?(authorized)
+            }
+            onEgressTunnelMessage?(egress, hostConnectionEpoch)
 
         case .hostDisconnected:
             if viewerRegistrationConfirmed {
@@ -2252,6 +2313,19 @@ final public class ViewerRelayClient {
         else {
             logger.error("E2EE session not established, refusing to send sensitive message")
             return false
+        }
+
+        if case .egressTunnel = message {
+            guard
+                relaySupportsTransport,
+                peerSupportsTransport,
+                peerSupportsBinaryAttachments,
+                localTransportHelloSent,
+                hostSupportsEgressGateway
+            else {
+                logger.warning("Refusing egressTunnel frame without negotiated v2 + CXP3 + egress capability")
+                return false
+            }
         }
 
         if relaySupportsTransport, peerSupportsTransport, localTransportHelloSent, message.shouldEncrypt, message.messageType != "peerHello" {
@@ -2604,10 +2678,17 @@ final public class ViewerRelayClient {
             Task { await retiredTransport.reset() }
             peerConnection = nil
             hostConnectionEpoch = UUID()
+            hostSupportsEgressGateway = false
+            if hostEgressAuthorized {
+                hostEgressAuthorized = false
+                onEgressAuthorizationChanged?(false)
+            }
+            onEgressSessionReset?(hostConnectionEpoch)
         }
         peerSupportsTransport = false
         peerMaxTransportChunkBytes = nil
         peerSupportsBinaryAttachments = false
+        hostSupportsEgressGateway = false
         hostFileDownloadChunkBytes = FileBrowserLimits.chunkBytes
         negotiatedTransportConfig = .legacyDefault
         fileRequests.configure(limit: FileBrowserLimits.maximumConcurrentRequests, reservedInteractiveSlots: 1)
