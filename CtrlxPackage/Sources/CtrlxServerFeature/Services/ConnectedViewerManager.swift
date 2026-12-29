@@ -34,6 +34,18 @@ final public class ConnectedViewerManager {
         }
     }
 
+    /// Returns the live authenticated egress-client handshake state for `viewerID`.
+    public func liveEgressClientState(for viewerID: String) -> LiveEgressClientState {
+        connections[viewerID]?.liveEgressClientState ?? .disconnected
+    }
+
+    /// Verifies the live authenticated egress-client handshake state directly against
+    /// `HostTerminalConnection` for `viewerID` before committing a legacy confirmation.
+    public func verifiedLiveEgressClientState(for viewerID: String) async -> LiveEgressClientState {
+        guard let connection = connections[viewerID] else { return .disconnected }
+        return await connection.verifiedLiveEgressClientState()
+    }
+
     /// Pushes an updated egress authorization decision for `viewerID` without reconnecting.
     public func refreshEgressAuthorization(for viewerID: String) async {
         await connections[viewerID]?.refreshEgressAuthorization()

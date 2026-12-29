@@ -124,7 +124,7 @@ struct EgressGatewaySettingsSection: View {
         } header: {
             Text("Network Egress Gateway")
         } footer: {
-            Text("Only newly created standard Mac pairings explicitly authorized in Paired Viewers may tunnel HTTPS traffic through this Mac. Raw IPs, local domains, private/Fake-IP direct targets, and self-Relay loops are always blocked.")
+            Text("Only authorized Mac pairings (new standard pairings, or legacy pairings explicitly confirmed in Paired Viewers while connected) may tunnel HTTPS traffic through this Mac. Review invitations are never eligible, and raw IPs, local domains, private/Fake-IP direct targets, and self-Relay loops are always blocked.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

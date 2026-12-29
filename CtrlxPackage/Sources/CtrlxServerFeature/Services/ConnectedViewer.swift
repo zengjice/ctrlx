@@ -189,6 +189,53 @@ final public class ConnectedViewer: Identifiable {
         egressAuthorizationProvider = authorizationProvider
     }
 
+    /// Current live encrypted handshake status for gating initial legacy-pairing confirmation.
+    public var liveEgressClientState: LiveEgressClientState {
+        guard state.isConnected, isViewerConnected else { return .disconnected }
+        let connectionEpoch: UUID
+        if terminalConnection != nil {
+            guard let terminalMessageEpoch else { return .disconnected }
+            connectionEpoch = terminalMessageEpoch
+        } else {
+            connectionEpoch = fallbackEgressEpoch
+        }
+        return .connected(
+            partnerPublicKey: partnerPublicKey,
+            partnerPublicKeyId: partnerPublicKeyId,
+            supportsEgressClient: peerSupportsEgressClient,
+            connectionEpoch: connectionEpoch
+        )
+    }
+
+    /// Verifies the live encrypted handshake directly against `HostTerminalConnection`
+    /// so a disconnect/unpair/replacement already inside `suspendTerminal()` (e.g. waiting
+    /// on slow terminal stream stop) fails closed immediately before UI delivery catches up.
+    public func verifiedLiveEgressClientState() async -> LiveEgressClientState {
+        guard state.isConnected, isViewerConnected else { return .disconnected }
+        if let terminalConnection {
+            guard let expectedEpoch = terminalMessageEpoch else { return .disconnected }
+            guard await terminalConnection.liveReadyEpoch == expectedEpoch else { return .disconnected }
+            guard
+                state.isConnected,
+                isViewerConnected,
+                self.terminalConnection === terminalConnection,
+                terminalMessageEpoch == expectedEpoch
+            else { return .disconnected }
+            return .connected(
+                partnerPublicKey: partnerPublicKey,
+                partnerPublicKeyId: partnerPublicKeyId,
+                supportsEgressClient: peerSupportsEgressClient,
+                connectionEpoch: expectedEpoch
+            )
+        }
+        return .connected(
+            partnerPublicKey: partnerPublicKey,
+            partnerPublicKeyId: partnerPublicKeyId,
+            supportsEgressClient: peerSupportsEgressClient,
+            connectionEpoch: fallbackEgressEpoch
+        )
+    }
+
     /// Whether the active Relay + peer session supports egress tunneling over v2 + CXP3.
     public var canUseEgressTunnelTransport: Bool {
         isViewerConnected
@@ -1618,6 +1665,7 @@ final public class ConnectedViewer: Identifiable {
     private func establishE2EEWithPartner(publicKey: String, keyId: String) async -> Bool {
         if publicKey != partnerPublicKey || keyId != partnerPublicKeyId {
             supportsStableAgentNotifications = false
+            peerSupportsEgressClient = false
         }
         guard let keyData = Data(base64Encoded: publicKey) else {
             logger.error("Failed to decode partner public key from base64")
@@ -1958,6 +2006,7 @@ final public class ConnectedViewer: Identifiable {
         peerSupportsEgressClient = false
         fallbackEgressChannel = nil
         fallbackEgressEpoch = UUID()
+        terminalMessageEpoch = nil
         if let egressGateway, let oldEpoch = activeEgressGatewayEpoch {
             activeEgressGatewayEpoch = nil
             let viewerID = id

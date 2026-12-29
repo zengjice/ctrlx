@@ -99,6 +99,660 @@ struct EgressProxyIntegrationTests {
         }
     }
 
+    @Test("Legacy pairing secondary confirmation enforces live Mac handshake, immutable key snapshot, revoke memory, key-rotation invalidation, and Codable round-trip")
+    @MainActor
+    func legacyPairingSecondaryConfirmationRulesAndPersistence() throws {
+        // 1. Old persisted PairedViewer JSON (missing pairingOrigin / legacyPairingConfirmation / egressAuthorization)
+        // decodes cleanly and fails closed for egress.
+        let legacyJSON = """
+        {
+            "id": "pair-legacy-json",
+            "deviceName": "Legacy Compute Mac",
+            "partnerPublicKey": "legacy-pub-1",
+            "partnerPublicKeyId": "legacy-kid-1",
+            "pairedAt": 1700000000
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(PairedViewer.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.pairingOrigin == nil)
+        #expect(decodedLegacy.legacyPairingConfirmation == nil)
+        #expect(decodedLegacy.egressAuthorization == nil)
+        #expect(decodedLegacy.isLegacyPairingConfirmed == false)
+        #expect(decodedLegacy.isEligibleForEgressAuthorization == false)
+        #expect(decodedLegacy.isEgressAuthorized == false)
+
+        // 2. Even if an unconfirmed legacy viewer somehow holds a matching `egressAuthorization`,
+        // `isEgressAuthorized` MUST remain false until `legacyPairingConfirmation` matches.
+        let forgedUnconfirmed = PairedViewer(
+            id: "pair-forged",
+            deviceName: "Forged Legacy",
+            partnerPublicKey: "legacy-pub-1",
+            partnerPublicKeyId: "legacy-kid-1",
+            supportsEgressClient: true,
+            pairingOrigin: nil,
+            legacyPairingConfirmation: nil,
+            egressAuthorization: ViewerEgressAuthorization(
+                partnerPublicKey: "legacy-pub-1",
+                partnerPublicKeyId: "legacy-kid-1"
+            )
+        )
+        #expect(forgedUnconfirmed.isEligibleForEgressAuthorization == false)
+        #expect(forgedUnconfirmed.isEgressAuthorized == false)
+
+        // 3. Review invitation is permanently blocked even if manually given matching confirmation & authorization.
+        let forgedReview = PairedViewer(
+            id: "pair-forged-review",
+            deviceName: "Review Mac",
+            partnerPublicKey: "rev-pub",
+            partnerPublicKeyId: "rev-kid",
+            supportsEgressClient: true,
+            pairingOrigin: .reviewInvitation,
+            legacyPairingConfirmation: LegacyPairingConfirmation(
+                partnerPublicKey: "rev-pub",
+                partnerPublicKeyId: "rev-kid"
+            ),
+            egressAuthorization: ViewerEgressAuthorization(
+                partnerPublicKey: "rev-pub",
+                partnerPublicKeyId: "rev-kid"
+            )
+        )
+        #expect(forgedReview.isLegacyPairingConfirmed == false)
+        #expect(forgedReview.isEligibleForEgressAuthorization == false)
+        #expect(forgedReview.isEgressAuthorized == false)
+
+        let preferences = PreferencesService.inMemory()
+        try withDependencies {
+            $0[PreferencesService.self] = preferences
+            $0[SecretsService.self] = .inMemory()
+        } operation: {
+            let settings = AppSettings()
+            let e2ee = E2EEService(keyPair: StoredKeyPair.generateNew())
+            let pairingManager = PairingManager(settings: settings, e2eeService: e2ee)
+
+            settings.addPairing(decodedLegacy)
+            settings.addPairing(PairedViewer(
+                id: "pair-review-live",
+                deviceName: "Review Mac",
+                partnerPublicKey: "rev-pub",
+                partnerPublicKeyId: "rev-kid",
+                supportsEgressClient: true,
+                pairingOrigin: .reviewInvitation
+            ))
+
+            let epoch1 = UUID()
+            let epoch2 = UUID()
+            let initialRequest = LegacyPairingConfirmationRequest(
+                viewerID: decodedLegacy.id,
+                displayName: decodedLegacy.displayName,
+                pairedAt: decodedLegacy.pairedAt,
+                partnerPublicKey: decodedLegacy.partnerPublicKey,
+                partnerPublicKeyId: decodedLegacy.partnerPublicKeyId,
+                connectionEpoch: epoch1
+            )
+            let liveKey1Mac = LiveEgressClientState.connected(
+                partnerPublicKey: "legacy-pub-1",
+                partnerPublicKeyId: "legacy-kid-1",
+                supportsEgressClient: true,
+                connectionEpoch: epoch1
+            )
+
+            // Before authenticated Mac handshake is recorded (`supportsEgressClient == nil`), confirmation fails.
+            #expect(decodedLegacy.canConfirmLegacyEgressUpgrade(liveState: liveKey1Mac) == false)
+            #expect(LegacyPairingConfirmationRequest(viewer: decodedLegacy, liveState: liveKey1Mac) == nil)
+            #expect(settings.confirmLegacyPairingAndAuthorizeEgress(initialRequest, liveState: liveKey1Mac) == .rejected(.peerCapabilityUnavailable))
+            #expect(settings.getPairing(id: "pair-legacy-json")?.legacyPairingConfirmation == nil)
+            #expect(settings.getPairing(id: "pair-legacy-json")?.egressAuthorization == nil)
+
+            // Authenticated iPhone (`supportsEgressClient == false`) cannot confirm.
+            settings.recordEgressClientCapability(false, pairID: "pair-legacy-json", publicKey: "legacy-pub-1", keyID: "legacy-kid-1")
+            let liveIPhone = LiveEgressClientState.connected(
+                partnerPublicKey: "legacy-pub-1",
+                partnerPublicKeyId: "legacy-kid-1",
+                supportsEgressClient: false,
+                connectionEpoch: epoch1
+            )
+            #expect(settings.getPairing(id: "pair-legacy-json")?.canConfirmLegacyEgressUpgrade(liveState: liveIPhone) == false)
+            #expect(settings.confirmLegacyPairingAndAuthorizeEgress(initialRequest, liveState: liveIPhone) == .rejected(.peerCapabilityUnavailable))
+
+            // Authenticated Mac handshake recorded (`supportsEgressClient == true`), BUT currently OFFLINE ->
+            // initial confirmation MUST be refused (Review #1).
+            settings.recordEgressClientCapability(true, pairID: "pair-legacy-json", publicKey: "legacy-pub-1", keyID: "legacy-kid-1")
+            let macLegacy = try #require(settings.getPairing(id: "pair-legacy-json"))
+            #expect(macLegacy.canConfirmLegacyEgressUpgrade(liveState: .disconnected) == false)
+            #expect(LegacyPairingConfirmationRequest(viewer: macLegacy, liveState: .disconnected) == nil)
+            #expect(settings.confirmLegacyPairingAndAuthorizeEgress(initialRequest, liveState: .disconnected) == .rejected(.peerNotConnected))
+            #expect(settings.setViewerEgressAuthorized(true, for: "pair-legacy-json") == false)
+            #expect(settings.getPairing(id: "pair-legacy-json")?.legacyPairingConfirmation == nil)
+            #expect(settings.getPairing(id: "pair-legacy-json")?.egressAuthorization == nil)
+
+            // Review invitation is ALWAYS rejected even with a live Mac handshake.
+            let reviewViewer = try #require(settings.getPairing(id: "pair-review-live"))
+            let reviewLive = LiveEgressClientState.connected(
+                partnerPublicKey: "rev-pub",
+                partnerPublicKeyId: "rev-kid",
+                supportsEgressClient: true,
+                connectionEpoch: epoch1
+            )
+            let reviewReq = LegacyPairingConfirmationRequest(
+                viewerID: reviewViewer.id,
+                displayName: reviewViewer.displayName,
+                pairedAt: reviewViewer.pairedAt,
+                partnerPublicKey: reviewViewer.partnerPublicKey,
+                partnerPublicKeyId: reviewViewer.partnerPublicKeyId,
+                connectionEpoch: epoch1
+            )
+            #expect(reviewViewer.canConfirmLegacyEgressUpgrade(liveState: reviewLive) == false)
+            #expect(LegacyPairingConfirmationRequest(viewer: reviewViewer, liveState: reviewLive) == nil)
+            #expect(settings.confirmLegacyPairingAndAuthorizeEgress(reviewReq, liveState: reviewLive) == .rejected(.notEligible))
+
+            // Snapshot key mismatch (publicKey alone OR publicKeyId alone) is rejected with `.keyChanged`,
+            // and same-key reconnect (new connectionEpoch) is rejected with `.sessionChanged` (Review #2).
+            let liveDifferentKey = LiveEgressClientState.connected(
+                partnerPublicKey: "legacy-pub-other",
+                partnerPublicKeyId: "legacy-kid-1",
+                supportsEgressClient: true,
+                connectionEpoch: epoch1
+            )
+            let liveDifferentKeyID = LiveEgressClientState.connected(
+                partnerPublicKey: "legacy-pub-1",
+                partnerPublicKeyId: "legacy-kid-other",
+                supportsEgressClient: true,
+                connectionEpoch: epoch1
+            )
+            let liveReconnectedSameKey = LiveEgressClientState.connected(
+                partnerPublicKey: "legacy-pub-1",
+                partnerPublicKeyId: "legacy-kid-1",
+                supportsEgressClient: true,
+                connectionEpoch: epoch2
+            )
+            #expect(macLegacy.canConfirmLegacyEgressUpgrade(liveState: liveDifferentKey) == false)
+            #expect(macLegacy.canConfirmLegacyEgressUpgrade(liveState: liveDifferentKeyID) == false)
+            #expect(settings.confirmLegacyPairingAndAuthorizeEgress(initialRequest, liveState: liveDifferentKey) == .rejected(.keyChanged))
+            #expect(settings.confirmLegacyPairingAndAuthorizeEgress(initialRequest, liveState: liveDifferentKeyID) == .rejected(.keyChanged))
+            #expect(settings.confirmLegacyPairingAndAuthorizeEgress(initialRequest, liveState: liveReconnectedSameKey) == .rejected(.sessionChanged))
+            #expect(settings.getPairing(id: "pair-legacy-json")?.legacyPairingConfirmation == nil)
+            #expect(settings.getPairing(id: "pair-legacy-json")?.egressAuthorization == nil)
+
+            // Valid live Mac handshake matching snapshot -> succeeds atomically and preserves `pairingOrigin == nil`.
+            #expect(macLegacy.canConfirmLegacyEgressUpgrade(liveState: liveKey1Mac) == true)
+            let capturedReq = try #require(LegacyPairingConfirmationRequest(viewer: macLegacy, liveState: liveKey1Mac))
+            #expect(settings.confirmLegacyPairingAndAuthorizeEgress(capturedReq, liveState: liveKey1Mac) == .authorized)
+            let confirmed = try #require(settings.getPairing(id: "pair-legacy-json"))
+            #expect(confirmed.pairingOrigin == nil)
+            #expect(confirmed.isLegacyPairingConfirmed == true)
+            #expect(confirmed.isEligibleForEgressAuthorization == true)
+            #expect(confirmed.isEgressAuthorized == true)
+            #expect(confirmed.canConfirmLegacyEgressUpgrade(liveState: liveKey1Mac) == false)
+
+            // Persistence round-trip via a fresh AppSettings instance retains confirmation & authorization.
+            let reloadedSettings = AppSettings()
+            let reloaded = try #require(reloadedSettings.getPairing(id: "pair-legacy-json"))
+            #expect(reloaded.pairingOrigin == nil)
+            #expect(reloaded.isLegacyPairingConfirmed == true)
+            #expect(reloaded.isEligibleForEgressAuthorization == true)
+            #expect(reloaded.isEgressAuthorized == true)
+
+            // Revoke clears egressAuthorization while preserving legacyPairingConfirmation;
+            // re-enabling same key succeeds directly WITHOUT re-confirmation (User Ruling A1).
+            #expect(settings.setViewerEgressAuthorized(false, for: "pair-legacy-json") == true)
+            let afterRevoke = try #require(settings.getPairing(id: "pair-legacy-json"))
+            #expect(afterRevoke.isEgressAuthorized == false)
+            #expect(afterRevoke.egressAuthorization == nil)
+            #expect(afterRevoke.isLegacyPairingConfirmed == true)
+            #expect(afterRevoke.isEligibleForEgressAuthorization == true)
+            #expect(afterRevoke.canConfirmLegacyEgressUpgrade(liveState: liveKey1Mac) == false)
+            #expect(settings.setViewerEgressAuthorized(true, for: "pair-legacy-json") == true)
+            #expect(settings.getPairing(id: "pair-legacy-json")?.isEgressAuthorized == true)
+
+            // Same-key refresh retains confirmation, authorization, and capability.
+            pairingManager.updatePartnerPublicKey(deviceId: "pair-legacy-json", publicKey: "legacy-pub-1", publicKeyId: "legacy-kid-1")
+            let afterSameKey = try #require(settings.getPairing(id: "pair-legacy-json"))
+            #expect(afterSameKey.isLegacyPairingConfirmed == true)
+            #expect(afterSameKey.isEgressAuthorized == true)
+            #expect(afterSameKey.supportsEgressClient == true)
+
+            // Rotating `partnerPublicKeyId` alone invalidates confirmation, authorization, and capability!
+            pairingManager.updatePartnerPublicKey(deviceId: "pair-legacy-json", publicKey: "legacy-pub-1", publicKeyId: "legacy-kid-2")
+            let afterKeyIDRotate = try #require(settings.getPairing(id: "pair-legacy-json"))
+            #expect(afterKeyIDRotate.legacyPairingConfirmation == nil)
+            #expect(afterKeyIDRotate.egressAuthorization == nil)
+            #expect(afterKeyIDRotate.supportsEgressClient == nil)
+            #expect(afterKeyIDRotate.isLegacyPairingConfirmed == false)
+            #expect(afterKeyIDRotate.isEgressAuthorized == false)
+            #expect(settings.setViewerEgressAuthorized(true, for: "pair-legacy-json") == false)
+
+            // Dialog race: even after new key completes a Mac handshake, submitting the OLD snapshot fails with `.keyChanged`!
+            settings.recordEgressClientCapability(true, pairID: "pair-legacy-json", publicKey: "legacy-pub-1", keyID: "legacy-kid-2")
+            let liveKeyID2 = LiveEgressClientState.connected(
+                partnerPublicKey: "legacy-pub-1",
+                partnerPublicKeyId: "legacy-kid-2",
+                supportsEgressClient: true,
+                connectionEpoch: epoch2
+            )
+            #expect(settings.confirmLegacyPairingAndAuthorizeEgress(initialRequest, liveState: liveKeyID2) == .rejected(.keyChanged))
+            #expect(settings.getPairing(id: "pair-legacy-json")?.isLegacyPairingConfirmed == false)
+
+            // Confirm on new keyID, then rotate `partnerPublicKey` alone -> invalidates all three again!
+            let keyID2Viewer = try #require(settings.getPairing(id: "pair-legacy-json"))
+            let reqKeyID2 = try #require(LegacyPairingConfirmationRequest(viewer: keyID2Viewer, liveState: liveKeyID2))
+            #expect(settings.confirmLegacyPairingAndAuthorizeEgress(reqKeyID2, liveState: liveKeyID2) == .authorized)
+            #expect(settings.getPairing(id: "pair-legacy-json")?.isEgressAuthorized == true)
+
+            pairingManager.updatePartnerPublicKey(deviceId: "pair-legacy-json", publicKey: "legacy-pub-2", publicKeyId: "legacy-kid-2")
+            let afterPubRotate = try #require(settings.getPairing(id: "pair-legacy-json"))
+            #expect(afterPubRotate.legacyPairingConfirmation == nil)
+            #expect(afterPubRotate.egressAuthorization == nil)
+            #expect(afterPubRotate.supportsEgressClient == nil)
+            #expect(afterPubRotate.isLegacyPairingConfirmed == false)
+            #expect(afterPubRotate.isEgressAuthorized == false)
+
+            // Dialog race on unpair: submitting a captured snapshot after removal fails with `.pairingNotFound`.
+            let staleUnpairReq = LegacyPairingConfirmationRequest(
+                viewerID: afterPubRotate.id,
+                displayName: afterPubRotate.displayName,
+                pairedAt: afterPubRotate.pairedAt,
+                partnerPublicKey: afterPubRotate.partnerPublicKey,
+                partnerPublicKeyId: afterPubRotate.partnerPublicKeyId,
+                connectionEpoch: epoch2
+            )
+            settings.removePairing(id: "pair-legacy-json")
+            #expect(settings.confirmLegacyPairingAndAuthorizeEgress(staleUnpairReq, liveState: liveKeyID2) == .rejected(.pairingNotFound))
+        }
+    }
+
+    @Test("Legacy pairing real Relay v2 WebSocket upgrade via AppCoordinator pushes live authorization for HTTP & SOCKS5 without reconnecting")
+    @MainActor
+    func legacyPairingLiveWebSocketUpgradeEnablesDualProtocolWithoutReconnect() async throws {
+        VersionOverrideLease.acquire("3.1.61")
+        defer { VersionOverrideLease.release() }
+
+        let inMemorySecrets = SecretsService.inMemory()
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = inMemorySecrets
+            $0[RelayCredentials.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[DeviceNameClient.self] = DeviceNameClient(current: { "Gateway Mac" })
+        } operation: {
+            let testQueue = DispatchQueue(label: "com.gravtice.ctrlx.egress.legacyws")
+            let echoServer = try await LoopbackEchoServer.start()
+            defer { Task { await echoServer.stop() } }
+
+            let relayV2 = try await LoopbackRelayBridge.start(advertiseTransportV2: true)
+            defer { relayV2.stop() }
+
+            let viewerConnectionManager = try await ViewerConnectionManager()
+            let viewerKey = try #require(try inMemorySecrets.loadKeyPair())
+            let hostKey = StoredKeyPair.generateNew()
+            let hostE2EE = E2EEService(keyPair: hostKey)
+
+            let coordinator = AppCoordinator()
+            let settings = coordinator.settings
+            let wsURL = try #require(URL(string: "ws://127.0.0.1:\(relayV2.port)"))
+            settings.externalServerURL = wsURL.absoluteString
+
+            let pairID = "ws-legacy-upgrade-pair"
+            let offlinePairID = "ws-legacy-offline-pair"
+            settings.addPairing(PairedViewer(
+                id: pairID,
+                deviceName: "Legacy Compute Mac",
+                partnerPublicKey: viewerKey.publicKeyData.base64EncodedString(),
+                partnerPublicKeyId: viewerKey.keyId,
+                supportsEgressClient: nil,
+                pairingOrigin: nil
+            ))
+            // Second legacy viewer that previously completed a Mac handshake (`supportsEgressClient == true`)
+            // but is currently offline -> must be rejected by AppCoordinator (Review #1).
+            settings.addPairing(PairedViewer(
+                id: offlinePairID,
+                deviceName: "Offline Legacy Mac",
+                partnerPublicKey: "offline-pub",
+                partnerPublicKeyId: "offline-kid",
+                supportsEgressClient: true,
+                pairingOrigin: nil
+            ))
+
+            let hostPairing = PairedHost(
+                id: pairID,
+                hostName: "Gateway Mac",
+                username: "tester",
+                partnerPublicKey: hostKey.publicKeyData.base64EncodedString(),
+                partnerPublicKeyId: hostKey.keyId
+            )
+            settings.addHostPairing(hostPairing)
+
+            let gateway = HostEgressGateway(
+                policy: EgressGatewayPolicy(upstreamMode: .direct),
+                dnsResolver: { _, _ in .success(["142.250.190.46"]) },
+                dialer: { _ in
+                    try await EgressLiveDialer.dial(.directPinnedIP(ip: "127.0.0.1", port: echoServer.port), queue: testQueue)
+                }
+            )
+            defer { Task { await gateway.shutdownAll() } }
+
+            let tmux = TmuxService(tmuxPath: "/must/not/run")
+            let controls = TmuxControlClientManager(tmuxPath: "/must/not/run")
+            let panes = PaneStreamManager(tmuxService: tmux, controlClientManager: controls)
+            let connectedViewerManager = ConnectedViewerManager(
+                settings: settings,
+                e2eeService: hostE2EE,
+                keyPair: hostKey
+            )
+            let streams = TerminalStreamService(streamSender: connectedViewerManager.terminalConnections, paneStreamManager: panes)
+            connectedViewerManager.configureTerminalRuntime(streams, executor: TmuxCommandExecutor(tmuxService: tmux))
+            connectedViewerManager.configureEgressGateway(gateway)
+            coordinator.connectedViewerManager = connectedViewerManager
+
+            let localProxyManager = LocalEgressProxyManager()
+            localProxyManager.configure(settings: settings, viewerConnectionManager: viewerConnectionManager, onActivePortsChanged: { _ in })
+            viewerConnectionManager.onEgressTunnelMessage = { hostID, message, epoch in
+                localProxyManager.handleInboundTunnelMessage(hostID: hostID, message: message, epoch: epoch)
+            }
+            viewerConnectionManager.onEgressSessionReset = { hostID, newEpoch in
+                localProxyManager.handleRemoteSessionReset(hostID: hostID, newEpoch: newEpoch)
+            }
+            viewerConnectionManager.onEgressAuthorizationChanged = { hostID, authorized in
+                localProxyManager.handleAuthorizationChanged(hostID: hostID, authorized: authorized)
+            }
+
+            let portProbe = LocalEgressProxy(hostID: "probe-legacy-ws", port: 0, password: "p")
+            let localPort = try await portProbe.start()
+            await portProbe.stop()
+            settings.setLocalEgressProxyConfig(LocalEgressProxyConfig(enabled: true, port: localPort), for: pairID)
+            await localProxyManager.reconcileAll()
+            let localPassword = try #require(try await inMemorySecrets.loadSecret(LocalEgressProxyManager.keychainAccount(for: pairID)))
+
+            defer {
+                Task {
+                    await localProxyManager.stopAll()
+                    await connectedViewerManager.disconnectAll()
+                    await viewerConnectionManager.disconnect(from: pairID)
+                }
+            }
+
+            // Connect ONLY the online legacy pairing (leave `offlinePairID` disconnected).
+            let onlineViewerRecord = try #require(settings.getPairing(id: pairID))
+            await connectedViewerManager.connect(to: onlineViewerRecord)
+            await viewerConnectionManager.connect(
+                to: hostPairing,
+                serverURL: wsURL,
+                deviceId: "legacy-viewer-dev",
+                deviceName: "Legacy Compute Mac"
+            )
+            let viewerClient = try #require(viewerConnectionManager.connection(for: pairID)?.relayClient)
+
+            // Wait for live Relay v2 + CXP3 + Mac peerHello handshake (still unauthorized!).
+            for _ in 0..<200 {
+                let hostConn = connectedViewerManager.connection(for: pairID)
+                if
+                    hostConn?.canUseEgressTunnelTransport == true,
+                    viewerClient.canUseEgressTunnelTransport,
+                    settings.getPairing(id: pairID)?.supportsEgressClient == true {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            let hostConn = try #require(connectedViewerManager.connection(for: pairID))
+            #expect(hostConn.canUseEgressTunnelTransport == true)
+            #expect(viewerClient.canUseEgressTunnelTransport == true)
+            #expect(viewerClient.hostEgressAuthorized == false)
+            #expect(settings.getPairing(id: pairID)?.supportsEgressClient == true)
+            #expect(settings.getPairing(id: pairID)?.isEgressAuthorized == false)
+
+            // 1. Before confirmation: direct authorize fails, offline viewer fails, stale key fails,
+            // and BOTH HTTP CONNECT (503) and SOCKS5 (0x04) fail closed!
+            #expect(await coordinator.setViewerEgressAuthorized(true, for: pairID) == false)
+
+            let offlineViewer = try #require(settings.getPairing(id: offlinePairID))
+            let offlineReq = LegacyPairingConfirmationRequest(
+                viewerID: offlineViewer.id,
+                displayName: offlineViewer.displayName,
+                pairedAt: offlineViewer.pairedAt,
+                partnerPublicKey: offlineViewer.partnerPublicKey,
+                partnerPublicKeyId: offlineViewer.partnerPublicKeyId,
+                connectionEpoch: UUID()
+            )
+            #expect(await coordinator.confirmLegacyViewerEgressAuthorization(offlineReq) == .rejected(.peerNotConnected))
+            #expect(settings.getPairing(id: offlinePairID)?.legacyPairingConfirmation == nil)
+            #expect(settings.getPairing(id: offlinePairID)?.egressAuthorization == nil)
+
+            let currentLegacy = try #require(settings.getPairing(id: pairID))
+            let initialSessionSnapshot = try #require(LegacyPairingConfirmationRequest(viewer: currentLegacy, liveState: hostConn.liveEgressClientState))
+            let staleSnapshot = LegacyPairingConfirmationRequest(
+                viewerID: currentLegacy.id,
+                displayName: currentLegacy.displayName,
+                pairedAt: currentLegacy.pairedAt,
+                partnerPublicKey: currentLegacy.partnerPublicKey,
+                partnerPublicKeyId: "stale-key-id",
+                connectionEpoch: initialSessionSnapshot.connectionEpoch
+            )
+            #expect(await coordinator.confirmLegacyViewerEgressAuthorization(staleSnapshot) == .rejected(.keyChanged))
+            #expect(settings.getPairing(id: pairID)?.isEgressAuthorized == false)
+
+            let preHTTP = try await rawHTTPConnect(port: localPort, target: "api.openai.com:443", auth: "ctrlx:\(localPassword)", queue: testQueue)
+            #expect(preHTTP.statusLine.contains("503"))
+            let preSOCKS = try await rawSOCKS5Connect(port: localPort, host: "chatgpt.com", targetPort: 443, username: "ctrlx", password: localPassword, queue: testQueue)
+            preSOCKS.connection.cancel()
+            #expect(preSOCKS.replyCode == 0x04)
+
+            // 1b. Review #2: Disconnect and reconnect with the SAME public key -> submitting the old
+            // dialog snapshot MUST be rejected with `.sessionChanged` and persist nothing!
+            await viewerConnectionManager.disconnect(from: pairID)
+            for _ in 0..<150 where hostConn.liveEgressClientState != .disconnected {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(hostConn.liveEgressClientState == .disconnected)
+            #expect(await coordinator.confirmLegacyViewerEgressAuthorization(initialSessionSnapshot) == .rejected(.peerNotConnected))
+
+            await viewerConnectionManager.connect(
+                to: hostPairing,
+                serverURL: wsURL,
+                deviceId: "legacy-viewer-dev",
+                deviceName: "Legacy Compute Mac"
+            )
+            let reconnectedClient = try #require(viewerConnectionManager.connection(for: pairID)?.relayClient)
+            for _ in 0..<200 {
+                if
+                    hostConn.canUseEgressTunnelTransport,
+                    reconnectedClient.canUseEgressTunnelTransport,
+                    case let .connected(_, _, true, newEpoch) = hostConn.liveEgressClientState,
+                    newEpoch != initialSessionSnapshot.connectionEpoch {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+            guard case let .connected(_, _, true, reconnectedHostEpoch) = hostConn.liveEgressClientState else {
+                Issue.record("Expected live connected state after same-key reconnect")
+                return
+            }
+            #expect(reconnectedHostEpoch != initialSessionSnapshot.connectionEpoch)
+            #expect(await coordinator.confirmLegacyViewerEgressAuthorization(initialSessionSnapshot) == .rejected(.sessionChanged))
+            #expect(settings.getPairing(id: pairID)?.legacyPairingConfirmation == nil)
+            #expect(settings.getPairing(id: pairID)?.egressAuthorization == nil)
+
+            // 2. Confirm legacy pairing with the current session snapshot via production AppCoordinator:
+            // live `.policyUpdate(authorized: true)` enables HTTP CONNECT & SOCKS5 without reconnecting!
+            let epochBeforeConfirm = reconnectedClient.currentHostConnectionEpoch
+            let refreshedLegacy = try #require(settings.getPairing(id: pairID))
+            let validSnapshot = try #require(LegacyPairingConfirmationRequest(viewer: refreshedLegacy, liveState: hostConn.liveEgressClientState))
+            #expect(await coordinator.confirmLegacyViewerEgressAuthorization(validSnapshot) == .authorized)
+            #expect(settings.getPairing(id: pairID)?.pairingOrigin == nil)
+            #expect(settings.getPairing(id: pairID)?.isLegacyPairingConfirmed == true)
+            #expect(settings.getPairing(id: pairID)?.isEgressAuthorized == true)
+
+            for _ in 0..<150 {
+                let diag = await localProxyManager.proxyDiagnostics(for: pairID)
+                if reconnectedClient.hostEgressAuthorized, diag?.isAuthorized == true {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(reconnectedClient.currentHostConnectionEpoch == epochBeforeConfirm)
+            #expect(reconnectedClient.hostEgressAuthorized == true)
+            #expect(await localProxyManager.proxyDiagnostics(for: pairID)?.isAuthorized == true)
+
+            let httpPayload = Data("legacy-upgrade-http-payload".utf8)
+            #expect(try await httpConnectEcho(port: localPort, target: "api.openai.com:443", auth: "ctrlx:\(localPassword)", payload: httpPayload, queue: testQueue) == httpPayload)
+            let socksPayload = Data("legacy-upgrade-socks5-payload".utf8)
+            #expect(try await socks5Echo(port: localPort, host: "chatgpt.com", targetPort: 443, username: "ctrlx", password: localPassword, payload: socksPayload, queue: testQueue) == socksPayload)
+
+            // 3. Revoke live -> immediately fails closed while keeping confirmation; re-enable without re-confirmation works!
+            #expect(await coordinator.setViewerEgressAuthorized(false, for: pairID) == true)
+            for _ in 0..<150 {
+                let diag = await localProxyManager.proxyDiagnostics(for: pairID)
+                if !reconnectedClient.hostEgressAuthorized, diag?.isAuthorized == false {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            let revokedHTTP = try await rawHTTPConnect(port: localPort, target: "api.openai.com:443", auth: "ctrlx:\(localPassword)", queue: testQueue)
+            #expect(revokedHTTP.statusLine.contains("503"))
+            #expect(settings.getPairing(id: pairID)?.isLegacyPairingConfirmed == true)
+
+            #expect(await coordinator.setViewerEgressAuthorized(true, for: pairID) == true)
+            for _ in 0..<150 {
+                let diag = await localProxyManager.proxyDiagnostics(for: pairID)
+                if reconnectedClient.hostEgressAuthorized, diag?.isAuthorized == true {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(reconnectedClient.currentHostConnectionEpoch == epochBeforeConfirm)
+            let reenabledPayload = Data("legacy-reenabled-no-reconfirm".utf8)
+            #expect(try await httpConnectEcho(port: localPort, target: "api.openai.com:443", auth: "ctrlx:\(localPassword)", payload: reenabledPayload, queue: testQueue) == reenabledPayload)
+        }
+    }
+
+    @Test("Review #1: Initial legacy confirmation is rejected immediately during 300 ms slow terminal disconnect cleanup before ConnectedViewer receives disconnect")
+    @MainActor
+    func legacyPairingConfirmationRejectedDuringSlowTerminalDisconnectCleanup() async throws {
+        VersionOverrideLease.acquire("3.1.61")
+        defer { VersionOverrideLease.release() }
+
+        let inMemorySecrets = SecretsService.inMemory()
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = inMemorySecrets
+            $0[RelayCredentials.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[DeviceNameClient.self] = DeviceNameClient(current: { "Gateway Mac" })
+        } operation: {
+            let relay = try await LoopbackRelayBridge.start(advertiseTransportV2: true)
+            defer { relay.stop() }
+
+            let viewerConnectionManager = try await ViewerConnectionManager()
+            let viewerKey = try #require(try inMemorySecrets.loadKeyPair())
+            let hostKey = StoredKeyPair.generateNew()
+            let hostE2EE = E2EEService(keyPair: hostKey)
+
+            let coordinator = AppCoordinator()
+            let settings = coordinator.settings
+            let wsURL = try #require(URL(string: "ws://127.0.0.1:\(relay.port)"))
+            settings.externalServerURL = wsURL.absoluteString
+
+            let pairID = "ws-legacy-slow-disconnect"
+            settings.addPairing(PairedViewer(
+                id: pairID,
+                deviceName: "Legacy Slow Disconnect Mac",
+                partnerPublicKey: viewerKey.publicKeyData.base64EncodedString(),
+                partnerPublicKeyId: viewerKey.keyId,
+                supportsEgressClient: nil,
+                pairingOrigin: nil
+            ))
+            let hostPairing = PairedHost(
+                id: pairID,
+                hostName: "Gateway Mac",
+                username: "tester",
+                partnerPublicKey: hostKey.publicKeyData.base64EncodedString(),
+                partnerPublicKeyId: hostKey.keyId
+            )
+            settings.addHostPairing(hostPairing)
+
+            let gateway = HostEgressGateway(
+                policy: EgressGatewayPolicy(upstreamMode: .direct),
+                dnsResolver: { _, _ in .success(["142.250.190.46"]) }
+            )
+            defer { Task { await gateway.shutdownAll() } }
+
+            // Stall terminal stream stop for 300 ms so `HostTerminalConnection.suspendTerminal()`
+            // resets the egress gateway and rotates epoch well BEFORE `.viewerDisconnected` is
+            // forwarded to `ConnectedViewer` on MainActor.
+            let slowStopSender = SlowStopTerminalStreamSender(streamEndDelay: .milliseconds(300))
+            let streams = await Task { @TerminalIOActor in
+                let paneContext = StreamContext(paneId: "%98", viewerId: pairID)
+                paneContext.finishBootstrap(for: pairID)
+                return TerminalStreamService(streamSender: slowStopSender, activeStreams: ["%98": paneContext])
+            }.value
+            let tmux = TmuxService(tmuxPath: "/must/not/run")
+
+            let connectedViewerManager = ConnectedViewerManager(
+                settings: settings,
+                e2eeService: hostE2EE,
+                keyPair: hostKey
+            )
+            connectedViewerManager.configureTerminalRuntime(streams, executor: TmuxCommandExecutor(tmuxService: tmux))
+            connectedViewerManager.configureEgressGateway(gateway)
+            coordinator.connectedViewerManager = connectedViewerManager
+
+            defer {
+                Task {
+                    await connectedViewerManager.disconnectAll()
+                    await viewerConnectionManager.disconnect(from: pairID)
+                }
+            }
+
+            let viewerRecord = try #require(settings.getPairing(id: pairID))
+            await connectedViewerManager.connect(to: viewerRecord)
+            await viewerConnectionManager.connect(
+                to: hostPairing,
+                serverURL: wsURL,
+                deviceId: "legacy-slow-viewer",
+                deviceName: "Legacy Slow Disconnect Mac"
+            )
+
+            for _ in 0..<200 {
+                let hostConn = connectedViewerManager.connection(for: pairID)
+                let diag = await gateway.diagnostics(for: pairID)
+                if
+                    hostConn?.canUseEgressTunnelTransport == true,
+                    settings.getPairing(id: pairID)?.supportsEgressClient == true,
+                    diag != nil {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+            let hostConn = try #require(connectedViewerManager.connection(for: pairID))
+            let liveViewer = try #require(settings.getPairing(id: pairID))
+            #expect(await gateway.diagnostics(for: pairID) != nil)
+            let dialogSnapshot = try #require(LegacyPairingConfirmationRequest(viewer: liveViewer, liveState: hostConn.liveEgressClientState))
+
+            // Trigger disconnect and wait for `HostTerminalConnection.suspendTerminal()` to reset
+            // the gateway WHILE the 300 ms terminal stop is still blocking `.viewerDisconnected` UI delivery!
+            await viewerConnectionManager.disconnect(from: pairID)
+            for _ in 0..<150 where await gateway.diagnostics(for: pairID) != nil {
+                try? await Task.sleep(for: .milliseconds(2))
+            }
+            #expect(await gateway.diagnostics(for: pairID) == nil)
+            #expect(slowStopSender.didFinishStop == false)
+            #expect(hostConn.isViewerConnected == true)
+
+            // Confirming during this slow-cleanup window MUST be rejected immediately with zero persisted state!
+            let result = await coordinator.confirmLegacyViewerEgressAuthorization(dialogSnapshot)
+            #expect(result == .rejected(.peerNotConnected))
+            #expect(settings.getPairing(id: pairID)?.legacyPairingConfirmation == nil)
+            #expect(settings.getPairing(id: pairID)?.egressAuthorization == nil)
+            #expect(settings.getPairing(id: pairID)?.isLegacyPairingConfirmed == false)
+            #expect(settings.getPairing(id: pairID)?.isEgressAuthorized == false)
+
+            // Confirm the 300 ms terminal cleanup completes afterwards and marks ConnectedViewer disconnected.
+            for _ in 0..<100 where !slowStopSender.didFinishStop || hostConn.liveEgressClientState != .disconnected {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(slowStopSender.didFinishStop == true)
+            #expect(hostConn.liveEgressClientState == .disconnected)
+        }
+    }
+
     @Test("Explicit upstream proxy URL parser rejects embedded credentials, queries, fragments, and non-root paths")
     func upstreamProxyURLParserRejectsCredentials() {
         #expect(EgressUpstreamEndpoint.parse("http://127.0.0.1:6152") == EgressUpstreamEndpoint(scheme: .http, host: "127.0.0.1", port: 6_152))

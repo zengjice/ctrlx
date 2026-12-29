@@ -7210,6 +7210,19 @@
             return true
         }
 
+        /// Confirms a legacy pairing against an immutable dialog snapshot and the verified live
+        /// authenticated Mac handshake epoch, then atomically enables egress and pushes live policy state.
+        @discardableResult
+        public func confirmLegacyViewerEgressAuthorization(
+            _ request: LegacyPairingConfirmationRequest
+        ) async -> LegacyEgressUpgradeResult {
+            let liveState = await connectedViewerManager?.verifiedLiveEgressClientState(for: request.viewerID) ?? .disconnected
+            let result = settings.confirmLegacyPairingAndAuthorizeEgress(request, liveState: liveState)
+            guard result == .authorized else { return result }
+            await connectedViewerManager?.refreshEgressAuthorization(for: request.viewerID)
+            return .authorized
+        }
+
         /// Propagates updated Relay server hostname into both Host A and Host B anti-loop guards.
         public func syncRelayServerURLForEgress() async {
             await localEgressProxyManager.updateRelayServerURL(settings.externalServerURL)

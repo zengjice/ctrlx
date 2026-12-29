@@ -116,6 +116,13 @@ actor HostTerminalConnection {
         epoch
     }
 
+    /// Current epoch only while active and ready (neither closed nor in `suspendTerminal()`).
+    /// Immediately returns `nil` when disconnect, unpair, replacement, or close starts,
+    /// even while slow terminal stream cleanup is still running.
+    var liveReadyEpoch: UUID? {
+        (active && ready) ? epoch : nil
+    }
+
     func receive() async {
         await transport.setQueueIdentifier("host:\(viewerID)")
         await transport.setOnFailure { [weak self] in await self?.transportFailed() }
