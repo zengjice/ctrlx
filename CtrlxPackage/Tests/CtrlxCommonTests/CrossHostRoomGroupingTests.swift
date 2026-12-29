@@ -611,4 +611,145 @@ struct CrossHostRoomGroupingTests {
         let refreshedMatch = CrossHostRoomGrouping.search(refreshedLayout.allEntries, query: "terminal-a").first
         #expect(RoomActivityRelativeTime.label(for: refreshedMatch?.effectiveRecencyTimestamp, relativeTo: afterOneHour) == "1h ago")
     }
+
+    @Test("RecentRoomsRetention defines all 8 presets, 30m default, and 7d alignment with visit history")
+    func recentRoomsRetentionPresetsAndDefaults() {
+        #expect(RecentRoomsRetention.defaultValue == .minutes30)
+        #expect(CrossHostRoomGrouping.recentWindow == 30 * 60)
+        #expect(RecentRoomsRetention.defaultValue.window == CrossHostRoomGrouping.recentWindow)
+        #expect(RecentRoomsRetention.days7.window == RoomVisitHistory.retentionInterval)
+
+        let expected: [(RecentRoomsRetention, String, String, TimeInterval?)] = [
+            (.off, "off", "Off", nil),
+            (.minutes15, "15m", "15 minutes", 15 * 60),
+            (.minutes30, "30m", "30 minutes", 30 * 60),
+            (.hours1, "1h", "1 hour", 60 * 60),
+            (.hours2, "2h", "2 hours", 2 * 60 * 60),
+            (.hours6, "6h", "6 hours", 6 * 60 * 60),
+            (.hours24, "24h", "24 hours", 24 * 60 * 60),
+            (.days7, "7d", "7 days", 7 * 24 * 60 * 60),
+        ]
+        #expect(RecentRoomsRetention.allCases.count == expected.count)
+        for (preset, raw, label, seconds) in expected {
+            #expect(preset.rawValue == raw)
+            #expect(preset.id == raw)
+            #expect(preset.displayName == label)
+            #expect(preset.window == seconds)
+            #expect(RecentRoomsRetention(rawValue: raw) == preset)
+        }
+        #expect(RecentRoomsRetention(rawValue: "unknown") == nil)
+    }
+
+    @Test("Configurable recentWindow enforces exact boundaries, Off/zero suppression, re-enable recovery, and Cmd+K completeness")
+    func configurableRecentWindowBoundariesOffAndReenable() {
+        var visits = RoomVisitHistory()
+        let tNow = baseTime
+        visits.record(host: .local, sessionName: "just-now", at: tNow)
+        visits.record(host: .local, sessionName: "at-15m", at: tNow.addingTimeInterval(-15 * 60))
+        visits.record(host: .local, sessionName: "at-15m-plus-1s", at: tNow.addingTimeInterval(-(15 * 60 + 1)))
+        visits.record(host: .remote(hostID: "h1"), sessionName: "at-90m", at: tNow.addingTimeInterval(-90 * 60))
+        visits.record(host: .remote(hostID: "h1"), sessionName: "at-6d", at: tNow.addingTimeInterval(-6 * 24 * 60 * 60))
+        visits.record(host: .remote(hostID: "h1"), sessionName: "at-7d-plus-1s", at: tNow.addingTimeInterval(-(7 * 24 * 60 * 60 + 1)))
+
+        let inputs: [CrossHostRoomInput<String>] = [
+            makeInput(
+                host: .local, hostName: "This Mac", hostOrder: 0,
+                session: "pinned-room", isPinned: true, displayedState: .idle,
+                localLastVisitedAt: tNow.addingTimeInterval(-10 * 24 * 60 * 60)
+            ),
+            makeInput(
+                host: .local, hostName: "This Mac", hostOrder: 0,
+                session: "working-room", displayedState: .working
+            ),
+            makeInput(
+                host: .local, hostName: "This Mac", hostOrder: 0,
+                session: "Orbie", isOrbie: true, displayedState: .idle,
+                localLastVisitedAt: tNow
+            ),
+            makeInput(
+                host: .local, hostName: "This Mac", hostOrder: 0,
+                session: "just-now", localLastVisitedAt: visits.lastVisited(host: .local, sessionName: "just-now")
+            ),
+            makeInput(
+                host: .local, hostName: "This Mac", hostOrder: 0,
+                session: "at-15m", localLastVisitedAt: visits.lastVisited(host: .local, sessionName: "at-15m")
+            ),
+            makeInput(
+                host: .local, hostName: "This Mac", hostOrder: 0,
+                session: "at-15m-plus-1s", localLastVisitedAt: visits.lastVisited(host: .local, sessionName: "at-15m-plus-1s")
+            ),
+            makeInput(
+                host: .remote(hostID: "h1"), hostName: "Studio", hostOrder: 1,
+                session: "at-90m", localLastVisitedAt: visits.lastVisited(host: .remote(hostID: "h1"), sessionName: "at-90m")
+            ),
+            makeInput(
+                host: .remote(hostID: "h1"), hostName: "Studio", hostOrder: 1,
+                session: "at-6d", localLastVisitedAt: visits.lastVisited(host: .remote(hostID: "h1"), sessionName: "at-6d")
+            ),
+            makeInput(
+                host: .remote(hostID: "h1"), hostName: "Studio", hostOrder: 1,
+                session: "at-7d-plus-1s", localLastVisitedAt: visits.lastVisited(host: .remote(hostID: "h1"), sessionName: "at-7d-plus-1s")
+            ),
+        ]
+
+        // 15 minutes: includes exact <= 15m boundary, excludes 15m+1s.
+        let layout15m = CrossHostRoomGrouping.layout(inputs, now: tNow, recentWindow: RecentRoomsRetention.minutes15.window)
+        #expect(layout15m.recentRooms.map(\.key.sessionName) == ["just-now", "at-15m"])
+        #expect(layout15m.allEntries.count == inputs.count)
+
+        // Default 30 minutes: includes 15m+1s, excludes 90m.
+        let layout30m = CrossHostRoomGrouping.layout(inputs, now: tNow)
+        #expect(layout30m.recentRooms.map(\.key.sessionName) == ["just-now", "at-15m", "at-15m-plus-1s"])
+
+        // 2 hours: admits 90m room, still excludes 6d room.
+        let layout2h = CrossHostRoomGrouping.layout(inputs, now: tNow, recentWindow: RecentRoomsRetention.hours2.window)
+        #expect(layout2h.recentRooms.map(\.key.sessionName) == ["just-now", "at-15m", "at-15m-plus-1s", "at-90m"])
+
+        // 7 days: admits 6d room, excludes 7d+1s (and still respects recentLimit = 5, Orbie/Pinned/Active rules).
+        let layout7d = CrossHostRoomGrouping.layout(inputs, now: tNow, recentWindow: RecentRoomsRetention.days7.window)
+        #expect(layout7d.recentRooms.map(\.key.sessionName) == ["just-now", "at-15m", "at-15m-plus-1s", "at-90m", "at-6d"])
+        #expect(layout7d.pinnedRooms.map(\.key.sessionName) == ["pinned-room"])
+        #expect(layout7d.activeRooms.map(\.key.sessionName) == ["working-room"])
+        #expect(!layout7d.recentRooms.contains { $0.key.sessionName == "Orbie" })
+
+        // Off (`nil`), `0`, and negative windows disable Recent even for `elapsed == 0`,
+        // while keeping Pinned/Active intact and keeping all rooms present in Cmd+K `allEntries`.
+        for disabledWindow: TimeInterval? in [RecentRoomsRetention.off.window, 0, -60] {
+            let offLayout = CrossHostRoomGrouping.layout(inputs, now: tNow, recentWindow: disabledWindow)
+            #expect(offLayout.recentRooms.isEmpty)
+            #expect(offLayout.pinnedRooms.map(\.key.sessionName) == ["pinned-room"])
+            #expect(offLayout.activeRooms.map(\.key.sessionName) == ["working-room"])
+            #expect(offLayout.allEntries.count == inputs.count)
+            #expect(offLayout.allEntries.first(where: { $0.key.sessionName == "just-now" })?.tier == .quiet)
+        }
+
+        // With only quiet rooms, `Off` makes `hasTopRooms` false (enabling "All rooms are quiet" on iOS).
+        let quietOnlyInputs = inputs.filter { !$0.isPinned && $0.displayedState == .idle && !$0.isOrbie }
+        let quietOff = CrossHostRoomGrouping.layout(quietOnlyInputs, now: tNow, recentWindow: RecentRoomsRetention.off.window)
+        #expect(!quietOff.hasTopRooms)
+        #expect(quietOff.allEntries.count == quietOnlyInputs.count)
+
+        // Re-enabling after Off immediately recovers eligible rooms from preserved visit history.
+        let reenabled = CrossHostRoomGrouping.layout(quietOnlyInputs, now: tNow, recentWindow: RecentRoomsRetention.hours2.window)
+        #expect(reenabled.hasTopRooms)
+        #expect(reenabled.recentRooms.map(\.key.sessionName) == ["just-now", "at-15m", "at-15m-plus-1s", "at-90m"])
+
+        // Quiet-period clock refresh: after 2h of quiet, changing from 30m to 1h with fresh `now`
+        // must evaluate against current time rather than a 2h-old stale clock.
+        let staleClock = tNow.addingTimeInterval(-60 * 60)
+        let quietInputs = [
+            makeInput(
+                host: .local, hostName: "This Mac",
+                session: "aged-90m",
+                lastUserInteractionAt: tNow.addingTimeInterval(-90 * 60)
+            ),
+            makeInput(
+                host: .local, hostName: "This Mac",
+                session: "aged-45m",
+                lastUserInteractionAt: tNow.addingTimeInterval(-45 * 60)
+            ),
+        ]
+        #expect(CrossHostRoomGrouping.layout(quietInputs, now: staleClock, recentWindow: RecentRoomsRetention.hours1.window).recentRooms.map(\.key.sessionName) == ["aged-45m", "aged-90m"])
+        #expect(CrossHostRoomGrouping.layout(quietInputs, now: tNow, recentWindow: RecentRoomsRetention.hours1.window).recentRooms.map(\.key.sessionName) == ["aged-45m"])
+    }
 }

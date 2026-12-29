@@ -69,17 +69,17 @@ flowchart LR
 | **Release**（默认） | Release Manager, Verifier | `Confirm scope`（explicit, finish）-.-> `Prepare candidate`（auto）；两者同连 `Verify candidate`（Verifier, auto, textAndAttachments） | 无循环 |
 | **Release**（`--publish`） | Release Manager, Verifier | `Confirm scope`（explicit, finish）-.-> `[Prepare candidate → Verify candidate]`（最多 10 轮）==▶ `Approve publication`（默认 `requiresArtifacts: true`，可通过 `--no-artifacts` 或编辑器关闭）→ `Publish once` → `Verify publication` | `Verify candidate` 阻塞时回流 `Prepare candidate`；通过时 `exit-loop` 进入审批 |
 
-### 2.3 场景化 `Review` 门禁与通用争议裁决闭环（Template v6，保持 ≤80 词预算）
+### 2.3 场景化 `Review` 门禁与通用争议裁决闭环（Template v7，保持 ≤80 词预算）
 
 `Review → Judge findings (explicit) → Repair` 是一套不依赖外部 Skill、且与具体领域解耦的通用评审闭环（当前用于 5 个开发类场景，后续设计评审、技术调研、内容审稿与数据分析等非研发场景可直接复用同一闭环并替换 `reviewFocus`）：
 
-- **聚焦本工作流与可触发边界/旁路排查**：`Review` 与 `Code Review` 限定审查本工作流改动，核对可触发的边界/并发/状态切换/失败缺陷及共享逻辑同级/旁路路径（跳过不可达假想边界），按编号报 P1–P3 实质问题，无 P1/P2 阻塞即 `exit-loop`；复审保留原编号，**不对作者/Developer 已 `Reject` 的项在无新证据时重复阻塞**，并遵循用户裁决。
+- **聚焦本工作流与可触发边界/旁路排查**：`Review` 与 `Code Review` 限定审查本工作流改动，阻塞前先核实上下文，核对可触发的边界/并发/状态切换/失败缺陷及共享逻辑同级/旁路路径（跳过不可达假想边界），按编号报 P1–P3 实质问题，无 P1/P2 阻塞即 `exit-loop`；复审保留原编号，**不对作者/Developer 已 `Reject` 的项在无新证据时重复阻塞**，并遵循用户裁决。
 - **场景级工程约束强化（Template v6）**：
   - **Performance**（`Optimize and measure`）：优先追求算法、消除冗余 I/O 与重复计算等数量级收益，再做微调；受底层物理/协议上限约束时以实测数据说明瓶颈。
   - **Refactor**（`Refactor and compare`）：减法优先——先删死代码、合并重复路径、去除多余抽象，不以牺牲可读性或错误处理换行数，保持同输入与旧数据行为等价。
   - **Feature**（`Define acceptance` / `Review design`）：先质疑局部实现惯性，核查是否存在更简单、从根因消除问题的范围内替代方案（禁止借机扩大需求范围），再审查交互、兼容性、失败处理与可测性。
-- **问题与方案分离 + 争议交由用户裁决**：`Judge findings` 使用 `completion: .explicit`，将问题成立与建议方案分开评估，为涉及共享变更的 `Accept` 项写明验收与需保留的正常路径；若同一编号连续 2 轮维持 `Reject` 或 `Needs context`（或涉及工作区外产品决策），**不调用 `complete-step`**，停步触发 `"Waiting for reply"` 提醒交由用户裁决，裁决后再完成交接。
-- **根因最小修订与完整回传**：`Repair` 按最小根因修订并核验受影响处与正常对照路径，按编号一并回传修改结果及本轮所有 `Reject` / `Needs context` / 用户裁决的简明理由，确保下轮复审不丢失分诊上下文。
+- **问题与方案分离 + 最小验证剪枝 + 争议交由用户裁决**：`Judge findings` 保持独立 `.explicit` 只读门禁，将问题成立与建议方案分开评估，为 `Accept` 项明确本轮最小验证范围（仅涉改 target/用例及可复用的前轮证据）与共享变更的保留路径；若同一编号连续 2 轮维持 `Reject` 或 `Needs context`（或涉及工作区外产品决策），**不调用 `complete-step`**，停步触发 `"Waiting for reply"` 提醒交由用户裁决，裁决后再完成交接。
+- **根因最小修订与增量验证（Template v7）**：`Repair` 按最小根因修订并收口同族路径，仅运行本轮触及目标/路径的定向检查加一条共享逻辑保留路径，未改动测试套件、平台构建与只读边界脚本直接沿用前轮证据；按编号回传修改结果、检查与沿用证据，以及本轮所有 `Reject` / `Needs context` / 用户裁决的简明理由。`Commit` 节点确认 diff 未变后，在提交前执行一次不改文件的只读卫生/边界检查，全部通过才本地提交并完成步骤；任一检查失败则保留现场、拒绝提交、不调用 `complete-step` 并停步汇报。
 
 每个开发场景的 `Review` 节点还携带各自的一句话验收聚焦点：
 
@@ -117,9 +117,9 @@ flowchart LR
 5. **非本地文件发布选项**：`AgentWorkflowScenario.definition(hostID:commit:publish:requiresArtifacts:)`、CLI `--no-artifacts`、`orbie.workflows.template` 参数 `requiresArtifacts`、预览页与编辑器 `.approval` 节点开关均支持关闭本地文件校验，同时保留强制人工审批门与单次发布语义。
 6. **结构化审批视图**：`AgentWorkflowApprovalView` 自动解析上游清单并分组展示 Target、Commit、Artifacts（路径与 SHA-256）、Evidence、Risk、Rollback，原始提案折叠保留以供核对。
 
-### 3.4 `Commit` 差异变动阻断
+### 3.4 `Commit` 差异变动与最终检查阻断
 
-- `commit == true` 时，`Commit` 节点设为 `.explicit`。仅当确认 diff 与已评审版本一致并完成本地提交后才调用 `complete-step`；若 diff 发生变化，Agent 拒绝提交并直接停止，触发 3.1 的停步等待提醒，不再误标为 `Completed`。
+- `commit == true` 时，`Commit` 节点设为 `.explicit`。仅当确认 diff 与已评审版本一致、且最终不改文件的只读卫生/边界检查全部通过并完成本地提交后，才调用 `complete-step`；若 diff 发生变化或任一最终只读检查失败，Agent 均须保留现场、拒绝提交并直接停止汇报，触发 3.1 的停步等待提醒，不再误标为 `Completed`。
 
 ---
 

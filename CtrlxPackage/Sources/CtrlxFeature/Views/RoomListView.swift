@@ -93,7 +93,11 @@
                     ))
                 }
             }
-            return CrossHostRoomGrouping.layout(inputs, now: effectiveClockNow)
+            return CrossHostRoomGrouping.layout(
+                inputs,
+                now: effectiveClockNow,
+                recentWindow: settings.recentRoomsRetention.window
+            )
         }
 
         private var isSearching: Bool {
@@ -199,6 +203,9 @@
                 if mode == .activityFirst {
                     clockNow = Date()
                 }
+            }
+            .onChange(of: settings.recentRoomsRetention) {
+                clockNow = Date()
             }
             .onChange(of: navigationPath.count) {
                 attemptedNavigationRecovery = true

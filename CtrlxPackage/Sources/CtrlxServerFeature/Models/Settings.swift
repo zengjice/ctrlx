@@ -886,6 +886,11 @@ final public class AppSettings {
         didSet { preferences.setBool(isRecentRoomsSectionCollapsed, Keys.isRecentRoomsSectionCollapsed) }
     }
 
+    /// How long inactive rooms stay in the sidebar Recent section on this Mac.
+    public var recentRoomsRetention: RecentRoomsRetention = .defaultValue {
+        didSet { preferences.setString(recentRoomsRetention.rawValue, Keys.recentRoomsRetention) }
+    }
+
     /// Device-local visit timestamps used alongside Host activity for the Recent section.
     public private(set) var roomVisitHistory = RoomVisitHistory() {
         didSet { preferences.setData(roomVisitHistory.encoded(), Keys.roomVisitHistory) }
@@ -1095,6 +1100,9 @@ final public class AppSettings {
         self.sidebarGroupingMode = preferences.string(Keys.sidebarGroupingMode).flatMap(RoomGroupingMode.init(rawValue:))
         self.collapsedSidebarHostIDs = Set(Self.loadCodable(from: preferences, key: .collapsedSidebarHostIDs))
         self.isRecentRoomsSectionCollapsed = preferences.optionalBool(Keys.isRecentRoomsSectionCollapsed) ?? false
+        self.recentRoomsRetention = RecentRoomsRetention(
+            rawValue: preferences.string(Keys.recentRoomsRetention) ?? ""
+        ) ?? .defaultValue
         self.roomVisitHistory = RoomVisitHistory.decoded(from: preferences.data(Keys.roomVisitHistory))
 
         // External Editors
@@ -1200,6 +1208,7 @@ final public class AppSettings {
         case sidebarGroupingMode
         case collapsedSidebarHostIDs
         case isRecentRoomsSectionCollapsed
+        case recentRoomsRetention
         case roomVisitHistory
         /// External Editors
         case editors

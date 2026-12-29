@@ -1058,6 +1058,10 @@ public struct MainView: View {
         .onChange(of: settings.isRecentRoomsSectionCollapsed) {
             sidebarCycleSession = nil
         }
+        .onChange(of: settings.recentRoomsRetention) {
+            sidebarCycleSession = nil
+            sidebarClockNow = Date()
+        }
         .sheet(isPresented: $showingNewLocalRoom) {
             VStack(spacing: 0) {
                 localNewRoomPopover
@@ -1916,7 +1920,11 @@ public struct MainView: View {
                 }
             }
         }
-        return CrossHostRoomGrouping.layout(inputs, now: now ?? sidebarClockNow)
+        return CrossHostRoomGrouping.layout(
+            inputs,
+            now: now ?? sidebarClockNow,
+            recentWindow: settings.recentRoomsRetention.window
+        )
     }
 
     private var windowList: some View {
