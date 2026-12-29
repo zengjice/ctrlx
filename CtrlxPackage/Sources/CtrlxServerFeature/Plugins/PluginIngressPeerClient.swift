@@ -24,7 +24,8 @@
             guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout.size(ofValue: info))) == MemoryLayout.size(ofValue: info) else { return nil }
             return .init(
                 processID: pid, parentProcessID: Int32(info.pbi_ppid), userID: info.pbi_uid,
-                startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec
+                startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec,
+                processGroupID: Int32(info.pbi_pgid)
             )
         }
     }

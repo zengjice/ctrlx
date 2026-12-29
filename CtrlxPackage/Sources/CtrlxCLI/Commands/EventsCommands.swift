@@ -438,7 +438,8 @@ func verifyCleanStreamTermination(_ termination: SocketClient.StreamTermination,
     switch termination {
     case .ended("completed"),
          .stoppedByHandshake,
-         .stoppedByEvent:
+         .stoppedByEvent,
+         .cancelled:
         return
     case let .ended(reason):
         FileHandle.standardError.write(Data("\(label) ended abnormally: \(reason ?? "unknown")\n".utf8))

@@ -8,21 +8,37 @@
     @DependencyClient
     struct InstallerQuitRequestClient: Sendable {
         var rejectionReason: @MainActor @Sendable () -> String? = { nil }
+        var isInstallerQuitRequest: @MainActor @Sendable () -> Bool = { false }
     }
 
     extension InstallerQuitRequestClient: DependencyKey {
-        static let liveValue = Self(rejectionReason: {
-            @Dependency(\.date.now) var now
-            let event = NSAppleEventManager.shared().currentAppleEvent
-            let sender = event?.attributeDescriptor(forKeyword: keySenderPIDAttr)?.int32Value
-            return rejectionReason(event: event, now: now, senderPID: sender) { pid in
-                kill(pid, 0) == 0 || errno == EPERM
+        static let liveValue = Self(
+            rejectionReason: {
+                @Dependency(\.date.now) var now
+                let event = NSAppleEventManager.shared().currentAppleEvent
+                let sender = event?.attributeDescriptor(forKeyword: keySenderPIDAttr)?.int32Value
+                return rejectionReason(event: event, now: now, senderPID: sender) { pid in
+                    kill(pid, 0) == 0 || errno == EPERM
+                }
+            },
+            isInstallerQuitRequest: {
+                isInstallerQuitEvent(NSAppleEventManager.shared().currentAppleEvent)
             }
-        })
-        static let testValue = Self(rejectionReason: { nil })
+        )
+        static let testValue = Self(rejectionReason: { nil }, isInstallerQuitRequest: { false })
 
         /// Installer scripts send this optional parameter as epoch seconds.
         static let deadlineKeyword: AEKeyword = 0x6378646C // cxdl
+
+        @MainActor
+        static func isInstallerQuitEvent(_ event: NSAppleEventDescriptor?) -> Bool {
+            guard
+                let event,
+                event.eventClass == kCoreEventClass,
+                event.eventID == kAEQuitApplication,
+                event.paramDescriptor(forKeyword: deadlineKeyword) != nil else { return false }
+            return true
+        }
 
         @MainActor
         static func rejectionReason(event: NSAppleEventDescriptor?, now: Date, senderPID: Int32?, isProcessRunning: (Int32) -> Bool) -> String? {

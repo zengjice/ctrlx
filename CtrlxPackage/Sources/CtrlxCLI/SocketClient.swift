@@ -124,14 +124,18 @@ enum SocketClient {
         case stoppedByHandshake
         case stoppedByEvent
         case ended(reason: String?)
+        case cancelled
         case unexpectedEOF
     }
 
+    private struct StreamCancelledError: Error {}
+
     /// Sends a streaming JSON-RPC request (`events.subscribe`, `terminal.stream`,
-    /// `plugin.logs.stream`), invokes `onHandshake` with the initial response (returning
-    /// `false` terminates immediately without waiting for further frames), and
-    /// then delivers NDJSON `JSONRPCStreamEvent` frames to `onEvent` until `onEvent`
-    /// returns `false`, `stream.end` arrives, EOF occurs, or `totalTimeoutSeconds` elapses.
+    /// `plugin.logs.stream`, `build.wait`, `build.logs.stream`), invokes `onHandshake`
+    /// with the initial response (returning `false` terminates immediately without
+    /// waiting for further frames), and then delivers NDJSON `JSONRPCStreamEvent` frames
+    /// to `onEvent` until `onEvent` returns `false`, `stream.end` arrives, EOF occurs,
+    /// `shouldCancel` returns `true`, or `totalTimeoutSeconds` elapses.
     @discardableResult
     static func stream(
         _ request: JSONRPCRequest,
@@ -139,6 +143,7 @@ enum SocketClient {
         handshakeTimeoutSeconds: TimeInterval = 15,
         totalTimeoutSeconds: TimeInterval? = nil,
         idleTimeoutSeconds: TimeInterval? = nil,
+        shouldCancel: (() -> Bool)? = nil,
         onHandshake: (JSONRPCResponse) throws -> Bool,
         onEvent: (JSONRPCStreamEvent) throws -> Bool
     ) throws -> StreamTermination {
@@ -201,24 +206,29 @@ enum SocketClient {
         var buffer = [UInt8](repeating: 0, count: 16_384)
         let maxFrameBytes = 16 * 1_024 * 1_024
 
-        func readLine(deadline: ContinuousClock.Instant?) throws -> Data? {
+        func readLine(deadline: ContinuousClock.Instant?) throws -> (data: Data, terminatedByNewline: Bool)? {
             while true {
+                if shouldCancel?() == true {
+                    throw StreamCancelledError()
+                }
                 if let nl = pending.firstIndex(of: 10) {
                     let line = Data(pending.prefix(upTo: nl))
                     pending.removeSubrange(...nl)
-                    return line
+                    return (line, true)
                 }
                 if pending.count > maxFrameBytes {
                     throw CLIError.responseTooLarge
                 }
                 if let deadline {
-                    try waitForSocket(fd, events: Int16(POLLIN), deadline: deadline)
+                    try waitForSocket(fd, events: Int16(POLLIN), deadline: deadline, shouldCancel: shouldCancel)
                 } else {
                     var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                    let rc = poll(&pfd, 1, 500)
+                    let pollMs: Int32 = shouldCancel == nil ? 500 : 200
+                    let rc = poll(&pfd, 1, pollMs)
                     if rc < 0 {
                         let failure = errno
                         if failure == EINTR {
+                            if shouldCancel?() == true { throw StreamCancelledError() }
                             continue
                         }
                         throw CLIError.readFailed(code: failure)
@@ -231,59 +241,97 @@ enum SocketClient {
                 if count < 0 {
                     let failure = errno
                     if failure == EINTR || failure == EAGAIN {
+                        if shouldCancel?() == true { throw StreamCancelledError() }
                         continue
                     }
                     throw CLIError.readFailed(code: failure)
                 }
                 if count == 0 {
-                    return pending.isEmpty ? nil : pending
+                    if pending.isEmpty {
+                        return nil
+                    }
+                    let trailing = pending
+                    pending.removeAll(keepingCapacity: false)
+                    return (trailing, false)
                 }
                 pending.append(contentsOf: buffer.prefix(count))
             }
         }
 
-        guard let handshakeLine = try readLine(deadline: handshakeDeadline), !handshakeLine.isEmpty else {
-            throw CLIError.emptyResponse
-        }
-        let handshake = try decoder.decode(JSONRPCResponse.self, from: handshakeLine)
-        let shouldContinue = try onHandshake(handshake)
-        guard shouldContinue, handshake.ok, handshake.stream == true else { return .stoppedByHandshake }
+        do {
+            guard let handshakeFrame = try readLine(deadline: handshakeDeadline), !handshakeFrame.data.isEmpty else {
+                throw CLIError.emptyResponse
+            }
+            let handshake = try decoder.decode(JSONRPCResponse.self, from: handshakeFrame.data)
+            let shouldContinue = try onHandshake(handshake)
+            guard shouldContinue, handshake.ok, handshake.stream == true else { return .stoppedByHandshake }
 
-        while true {
-            let idleDeadline = idleTimeoutSeconds.map { ContinuousClock.now.advanced(by: .seconds($0)) }
-            let frameDeadline: ContinuousClock.Instant? = switch (totalDeadline, idleDeadline) {
-            case let (t?, i?): min(t, i)
-            case let (t?, nil): t
-            case let (nil, i?): i
-            case (nil, nil): nil
+            while true {
+                let idleDeadline = idleTimeoutSeconds.map { ContinuousClock.now.advanced(by: .seconds($0)) }
+                let frameDeadline: ContinuousClock.Instant? = switch (totalDeadline, idleDeadline) {
+                case let (t?, i?): min(t, i)
+                case let (t?, nil): t
+                case let (nil, i?): i
+                case (nil, nil): nil
+                }
+                guard let frame = try readLine(deadline: frameDeadline) else {
+                    return .unexpectedEOF
+                }
+                if frame.data.isEmpty {
+                    if !frame.terminatedByNewline {
+                        return .unexpectedEOF
+                    }
+                    continue
+                }
+                let event: JSONRPCStreamEvent
+                do {
+                    event = try decoder.decode(JSONRPCStreamEvent.self, from: frame.data)
+                } catch where !frame.terminatedByNewline {
+                    // Stream closed mid-JSON frame without a newline delimiter (e.g. slow-consumer
+                    // write timeout); surface as `.unexpectedEOF` so callers run drop recovery (P2-8).
+                    return .unexpectedEOF
+                }
+                let keepGoing = try onEvent(event)
+                if event.event == "stream.end" {
+                    return .ended(reason: event.reason)
+                }
+                if !keepGoing {
+                    return .stoppedByEvent
+                }
             }
-            guard let line = try readLine(deadline: frameDeadline) else {
-                return .unexpectedEOF
-            }
-            if line.isEmpty {
-                continue
-            }
-            let event = try decoder.decode(JSONRPCStreamEvent.self, from: line)
-            let keepGoing = try onEvent(event)
-            if event.event == "stream.end" {
-                return .ended(reason: event.reason)
-            }
-            if !keepGoing {
-                return .stoppedByEvent
-            }
+        } catch is StreamCancelledError {
+            return .cancelled
         }
     }
 
-    private static func waitForSocket(_ fd: Int32, events: Int16, deadline: ContinuousClock.Instant) throws {
+    private static func waitForSocket(
+        _ fd: Int32,
+        events: Int16,
+        deadline: ContinuousClock.Instant,
+        shouldCancel: (() -> Bool)? = nil
+    ) throws {
         while true {
+            if shouldCancel?() == true {
+                throw StreamCancelledError()
+            }
             let remaining = ContinuousClock.now.duration(to: deadline)
             guard remaining > .zero else { throw CLIError.responseTimeout }
             let components = remaining.components
-            let milliseconds = ceil(Double(components.seconds) * 1_000 + Double(components.attoseconds) / 1E15)
+            var milliseconds = ceil(Double(components.seconds) * 1_000 + Double(components.attoseconds) / 1E15)
+            if shouldCancel != nil {
+                milliseconds = min(milliseconds, 200)
+            }
             var descriptor = pollfd(fd: fd, events: events, revents: 0)
             let result = poll(&descriptor, 1, Int32(min(milliseconds, Double(Int32.max))))
             if result < 0, errno == EINTR {
+                if shouldCancel?() == true { throw StreamCancelledError() }
                 continue
+            }
+            if result == 0 {
+                if shouldCancel != nil {
+                    continue
+                }
+                throw CLIError.responseTimeout
             }
             guard result > 0 else { throw CLIError.responseTimeout }
             return

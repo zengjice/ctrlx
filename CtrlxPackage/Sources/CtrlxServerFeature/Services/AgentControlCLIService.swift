@@ -761,7 +761,12 @@
                             )) {
                             agentPaneShellPIDs.formUnion(cachedLiveness)
                         }
-                        return ManagedAgentProcessSnapshot(agents: agents, agentPaneShellPIDs: agentPaneShellPIDs)
+                        return ManagedAgentProcessSnapshot(
+                            agents: agents,
+                            agentPaneShellPIDs: agentPaneShellPIDs,
+                            managedBuildProcesses: self.swiftBuildQueue.activeBuildProcessesSnapshot(),
+                            managedBuildRegistryError: self.swiftBuildQueue.persistedBuildProcessRecoveryError()
+                        )
                     }
                 }
             )

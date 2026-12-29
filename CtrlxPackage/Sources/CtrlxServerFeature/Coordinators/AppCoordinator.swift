@@ -189,6 +189,12 @@
         /// Host B local fixed-port HTTP CONNECT / SOCKS5 proxy manager for Surge.
         public let localEgressProxyManager = LocalEgressProxyManager()
 
+        /// Observable snapshot of the local Host Swift build queue for Settings UI.
+        public let swiftBuildQueueMonitor: SwiftBuildQueueMonitor
+
+        /// Local Host actor managing queued Swift compilations and bounded parallelism.
+        public let swiftBuildQueue: SwiftBuildQueueService
+
         /// Session store for remote host sessions (viewer mode)
         public internal(set) var remoteRoomStore: RoomStore?
 
@@ -804,6 +810,22 @@
             self.settings = settings
             self.agentBrowser = agentBrowser
             self.licenseManager = LicenseManager(settings: settings)
+            let initialBuildConfig = SwiftBuildQueueConfiguration(
+                maxConcurrentJobs: settings.swiftBuildQueueMaxParallel,
+                configuredCompilerJobs: settings.swiftBuildQueueCompilerJobs
+            )
+            let buildQueueMonitor = SwiftBuildQueueMonitor(configuration: initialBuildConfig)
+            self.swiftBuildQueueMonitor = buildQueueMonitor
+            let buildQueueStateRoot = CtrlxPaths(stateRootOverride: Self.parseCtrlxStateRoot()).stateRoot
+            self.swiftBuildQueue = SwiftBuildQueueService(
+                stateRoot: buildQueueStateRoot,
+                maxConcurrentJobs: settings.swiftBuildQueueMaxParallel,
+                configuredCompilerJobs: settings.swiftBuildQueueCompilerJobs,
+                autoActivateOwnership: false,
+                onSnapshotChanged: { [weak buildQueueMonitor] snapshot in
+                    buildQueueMonitor?.apply(snapshot)
+                }
+            )
 
             #if canImport(AppKit) && DEBUG
                 // Expose live settings to the E2E test server so a scenario can
@@ -903,6 +925,22 @@
             // Disable macOS automatic window restoration to prevent duplicate windows on launch
             preferences.setBool(false, "NSQuitAlwaysKeepsWindows")
             AppKitDiagnostics.shared.bind(to: settings)
+            settings.onSwiftBuildQueueConfigurationChanged = { [weak self] in
+                self?.syncSwiftBuildQueueConfiguration()
+            }
+        }
+
+        /// Pushes updated Settings queue configuration into the live build queue actor.
+        public func syncSwiftBuildQueueConfiguration() {
+            let maxParallel = settings.swiftBuildQueueMaxParallel
+            let compilerJobs = settings.swiftBuildQueueCompilerJobs
+            let queue = swiftBuildQueue
+            Task {
+                _ = await queue.updateConfiguration(
+                    maxConcurrentJobs: maxParallel,
+                    configuredCompilerJobs: compilerJobs
+                )
+            }
         }
 
         // MARK: - Public API
@@ -1077,6 +1115,7 @@
         /// doesn't reparent them to launchd. See `AppShutdownDelegate` for
         /// how this is invoked.
         public func shutdown() async {
+            swiftBuildQueue.beginShutdownAdmissionStop()
             stopSleepPrevention()
             stopAgentTabAutoTitle()
             orbiePanel.stop()
@@ -1095,6 +1134,7 @@
             await shutdownStage("agent-cli-installations") { await agentCLIInstallations?.stop() }
             await shutdownStage("agent-plugin-installations") { await agentPluginInstallations?.stop() }
             agentPluginCheckTask = nil
+            await shutdownStage("swift-build-queue") { await swiftBuildQueue.shutdown() }
             await shutdownStage("api-socket") { await apiSocketServer.stop() }
             // Simulator commands must not consume the quit deadline before independent cleanup runs.
             async let simulatorShutdown: Void = shutdownStage("simulator") { await agentSimulator.shutdown() }
@@ -4651,6 +4691,20 @@
                     guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
                     return await HostOpsCLIService.handle(request, peer: peer, coordinator: self)
                 }
+                if SwiftBuildQueueCLIService.methods.contains(request.method) {
+                    guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
+                    let authorizer = await MainActor.run { self.makeCLICallerAuthorizer() }
+                    let queue = self.swiftBuildQueue
+                    return await SwiftBuildQueueCLIService.handle(
+                        request,
+                        peer: peer,
+                        service: queue,
+                        authorizer: authorizer,
+                        persistConfiguration: { [weak self] updated in
+                            self?.settings.applySwiftBuildQueueConfiguration(updated)
+                        }
+                    )
+                }
                 if AgentCLIService.methods.contains(request.method) {
                     guard let service = await self?.agentCLI else { return .internalError(id: request.id, "Agent commands are starting.") }
                     return await service.handle(request, peer: peer)
@@ -4683,6 +4737,20 @@
                     }
                     return
                 }
+                if SwiftBuildQueueCLIService.streamMethods.contains(request.method) {
+                    if CLIRemoteHostBridge.remoteHostID(in: request) != nil {
+                        _ = await writer.sendHandshake(.invalidParams(id: request.id, "Swift build queue streams are local-Host only."))
+                        await writer.finish(id: request.id, reason: "invalid_params")
+                        return
+                    }
+                    await SwiftBuildQueueCLIService.handleStream(
+                        request,
+                        peer: peer,
+                        writer: writer,
+                        service: self.swiftBuildQueue
+                    )
+                    return
+                }
                 await APISubscriptionHub.handle(request, peer: peer, writer: writer, coordinator: self)
             }
 
@@ -4694,9 +4762,14 @@
                 index + 1 < CommandLine.arguments.count {
                 socketPath = CommandLine.arguments[index + 1]
             }
+            // Activate Host ownership & reload any persisted surviving build PGIDs
+            // BEFORE accepting socket requests so no surviving child can slip past
+            // startup; release ownership if the socket fails to bind (P1-1, P2-6).
+            await swiftBuildQueue.activateAsHostOwner()
             do {
                 try await apiSocketServer.start(socketPath)
             } catch {
+                await swiftBuildQueue.releaseHostOwnership()
                 logger.error("Failed to start API socket server: \(error)")
                 return
             }

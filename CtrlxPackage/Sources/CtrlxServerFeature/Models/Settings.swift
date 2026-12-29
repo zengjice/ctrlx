@@ -621,6 +621,54 @@ final public class AppSettings {
         }
     }
 
+    /// Maximum number of concurrent queued Swift compilation jobs (1...host CPU cores).
+    public var swiftBuildQueueMaxParallel: Int = Defaults.swiftBuildQueueMaxParallel {
+        didSet {
+            let clamped = Self.clampSwiftBuildQueueMaxParallel(swiftBuildQueueMaxParallel)
+            if swiftBuildQueueMaxParallel != clamped {
+                swiftBuildQueueMaxParallel = clamped
+                return
+            }
+            preferences.setInt(clamped, Keys.swiftBuildQueueMaxParallel)
+            if !isSyncingSwiftBuildQueueFromService {
+                onSwiftBuildQueueConfigurationChanged?()
+            }
+        }
+    }
+
+    /// Configured per-build compiler jobs (`0` = Auto = `max(1, cores / maxParallel)`, or `1...cores`).
+    public var swiftBuildQueueCompilerJobs: Int = Defaults.swiftBuildQueueCompilerJobs {
+        didSet {
+            let clamped = Self.clampSwiftBuildQueueCompilerJobs(swiftBuildQueueCompilerJobs)
+            if swiftBuildQueueCompilerJobs != clamped {
+                swiftBuildQueueCompilerJobs = clamped
+                return
+            }
+            preferences.setInt(clamped, Keys.swiftBuildQueueCompilerJobs)
+            if !isSyncingSwiftBuildQueueFromService {
+                onSwiftBuildQueueConfigurationChanged?()
+            }
+        }
+    }
+
+    @ObservationIgnored var onSwiftBuildQueueConfigurationChanged: (@MainActor () -> Void)?
+    @ObservationIgnored private var isSyncingSwiftBuildQueueFromService = false
+
+    func applySwiftBuildQueueConfiguration(_ configuration: SwiftBuildQueueConfiguration) {
+        isSyncingSwiftBuildQueueFromService = true
+        defer { isSyncingSwiftBuildQueueFromService = false }
+        swiftBuildQueueMaxParallel = configuration.maxConcurrentJobs
+        swiftBuildQueueCompilerJobs = configuration.configuredCompilerJobs
+    }
+
+    public static func clampSwiftBuildQueueMaxParallel(_ value: Int, hostProcessorCount: Int = SwiftBuildCommandPlanner.defaultHostProcessorCount()) -> Int {
+        min(max(1, value), max(1, hostProcessorCount))
+    }
+
+    public static func clampSwiftBuildQueueCompilerJobs(_ value: Int, hostProcessorCount: Int = SwiftBuildCommandPlanner.defaultHostProcessorCount()) -> Int {
+        min(max(0, value), max(1, hostProcessorCount))
+    }
+
     /// Host-owned defaults for newly detected Agent sessions; live pane overrides stay independent.
     var yoloModeDefaultPluginIDs: Set<String> = [] {
         didSet {
@@ -1121,6 +1169,12 @@ final public class AppSettings {
         self.askToHandleIPAFiles = preferences.optionalBool(Keys.askToHandleIPAFiles) ?? true
         self.hasShownFullDiskAccessPrompt = preferences.optionalBool(Keys.hasShownFullDiskAccessPrompt) ?? false
         self.operatorCLIEnabled = preferences.optionalBool(Keys.operatorCLIEnabled) ?? Defaults.operatorCLIEnabled
+        self.swiftBuildQueueMaxParallel = Self.clampSwiftBuildQueueMaxParallel(
+            preferences.optionalInt(Keys.swiftBuildQueueMaxParallel) ?? Defaults.swiftBuildQueueMaxParallel
+        )
+        self.swiftBuildQueueCompilerJobs = Self.clampSwiftBuildQueueCompilerJobs(
+            preferences.optionalInt(Keys.swiftBuildQueueCompilerJobs) ?? Defaults.swiftBuildQueueCompilerJobs
+        )
         self.quickPhrasePairingsLoaded = true
         updateQuickPhraseSyncPairings()
     }
@@ -1221,6 +1275,8 @@ final public class AppSettings {
         case askToHandleIPAFiles
         case hasShownFullDiskAccessPrompt
         case operatorCLIEnabled
+        case swiftBuildQueueMaxParallel
+        case swiftBuildQueueCompilerJobs
     }
 
     // MARK: - Defaults
@@ -1260,6 +1316,8 @@ final public class AppSettings {
         static let launchAtLogin = false
         static let hasAskedAboutLaunchAtLogin = false
         static let operatorCLIEnabled = true
+        static let swiftBuildQueueMaxParallel = 1
+        static let swiftBuildQueueCompilerJobs = 0
     }
 
     // MARK: - Computed Properties

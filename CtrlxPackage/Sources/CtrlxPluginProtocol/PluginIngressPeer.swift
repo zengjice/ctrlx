@@ -18,13 +18,22 @@ public struct PluginIngressPeer: Equatable, Sendable {
         public let userID: UInt32
         public let startSeconds: UInt64
         public let startMicroseconds: UInt64
+        public let processGroupID: Int32
 
-        public init(processID: Int32, parentProcessID: Int32, userID: UInt32, startSeconds: UInt64, startMicroseconds: UInt64) {
+        public init(
+            processID: Int32,
+            parentProcessID: Int32,
+            userID: UInt32,
+            startSeconds: UInt64,
+            startMicroseconds: UInt64,
+            processGroupID: Int32 = 0
+        ) {
             self.processID = processID
             self.parentProcessID = parentProcessID
             self.userID = userID
             self.startSeconds = startSeconds
             self.startMicroseconds = startMicroseconds
+            self.processGroupID = processGroupID
         }
 
         public var runtimeID: String {
