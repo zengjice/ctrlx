@@ -5423,6 +5423,7 @@ public struct MainView: View {
 
     private var detailPaneWithOverlays: some View {
         ObservationScope { detailContent }
+            .macAgentReplyReadWindowGate()
             .overlay(alignment: .top) {
                 QuickForkProgressOverlay(progress: $quickForkProgress)
             }

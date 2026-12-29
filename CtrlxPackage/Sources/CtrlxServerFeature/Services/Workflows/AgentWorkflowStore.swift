@@ -2164,12 +2164,30 @@ actor AgentWorkflowStore {
     /// `expectedControlRevision` (treating an unset initial `controlRevision` as `0`).
     /// Safely ignores deleted, terminal, already-paused, or superseded runs.
     @discardableResult
-    func pauseIfRunning(runID: UUID, expectedControlRevision: Int, reason: String) throws -> Bool {
+    func pauseIfRunning(
+        runID: UUID,
+        expectedControlRevision: Int,
+        requiringPendingInvocationID: UUID? = nil,
+        reason: String
+    ) throws -> Bool {
         var updated = try load()
         guard
             let index = updated.runs.firstIndex(where: { $0.id == runID }),
             updated.runs[index].status == .running,
-            (updated.runs[index].controlRevision ?? 0) == expectedControlRevision else {
+            (updated.runs[index].controlRevision ?? 0) == expectedControlRevision,
+            requiringPendingInvocationID.map({ id in
+                guard
+                    let invocation = updated.runs[index].invocations.first(where: { $0.id == id }),
+                    invocation.status == .pending else {
+                    return false
+                }
+                if
+                    let bound = updated.runs[index].instance(for: invocation),
+                    updated.runs[index].instances.first(where: { $0.agentID == bound.agentID })?.readiness == .busy {
+                    return false
+                }
+                return true
+            }) ?? true else {
             return false
         }
         var execution = try AgentWorkflowExecution(validating: updated.runs[index])

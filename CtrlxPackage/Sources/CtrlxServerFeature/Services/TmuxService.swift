@@ -14,6 +14,7 @@ import os.lock
 enum TmuxError: Error, LocalizedError {
     case tmuxNotFound
     case invalidPane(target: String)
+    case sessionNotFound(name: String)
     case invalidSessionName(reason: String)
     case sessionAlreadyExists(name: String)
     case invalidWindowOrder(reason: String)
@@ -24,7 +25,15 @@ enum TmuxError: Error, LocalizedError {
         case .tmuxNotFound:
             return "tmux is not installed or not in PATH"
         case let .invalidPane(target):
+            if target.first == "%", target.count > 1, UInt64(target.dropFirst()) != nil {
+                return "Pane '\(target)' not found"
+            }
+            if target.first == "@", target.count > 1, UInt64(target.dropFirst()) != nil {
+                return "Window '\(target)' not found"
+            }
             return "Session '\(target)' not found"
+        case let .sessionNotFound(name):
+            return "Session '\(name)' not found"
         case let .invalidSessionName(reason):
             return "Invalid session name: \(reason)"
         case let .sessionAlreadyExists(name):
@@ -40,7 +49,8 @@ enum TmuxError: Error, LocalizedError {
     /// or changed identity mid-query (distinct from tmux being unavailable or failing).
     var indicatesMissingOrChangedPane: Bool {
         switch self {
-        case .invalidPane:
+        case .invalidPane,
+             .sessionNotFound:
             return true
         case let .commandFailed(message):
             let lower = message.lowercased()
@@ -4047,7 +4057,7 @@ final public class TmuxService {
 
         let existingNames = await getExistingSessionNames()
         guard existingNames.contains(currentName) else {
-            throw TmuxError.invalidPane(target: currentName)
+            throw TmuxError.sessionNotFound(name: currentName)
         }
         guard !existingNames.contains(newName) else {
             throw TmuxError.sessionAlreadyExists(name: newName)

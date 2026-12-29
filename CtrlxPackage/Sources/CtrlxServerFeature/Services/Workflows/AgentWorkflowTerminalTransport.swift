@@ -87,7 +87,17 @@ final class AgentWorkflowTerminalTransport {
         self.store = store
         self.checkInputOwner = checkInputOwner
         self.gate = gate
-        self.writer = AgentInputWriter(gate: gate, inspect: inspect, submit: submit)
+        self.writer = AgentInputWriter(
+            gate: gate,
+            inspect: { instance in
+                do {
+                    return try await inspect(instance)
+                } catch let error as AgentWorkflowInspectionUnavailable {
+                    throw AgentWorkflowRetryDeferredError(reason: error.localizedDescription)
+                }
+            },
+            submit: submit
+        )
         self.files = AgentInputFiles(directory: temporaryDirectory)
         self.inspect = inspect
         self.inspectForFollowUp = inspectForFollowUp ?? inspect
@@ -104,6 +114,7 @@ final class AgentWorkflowTerminalTransport {
             inspect: { try await self.inspect($0) },
             prepare: { try await self.prepare($0, instance: $1) },
             write: { try await self.write($0, instance: $1) },
+            writeWithDeadlineCheck: { try await self.write($0, instance: $1, beforeSubmit: $2) },
             discard: { await self.discard($0) }
         )
     }
@@ -647,6 +658,11 @@ final class AgentWorkflowTerminalTransport {
         var value: AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot?
     }
 
+    @MainActor
+    private final class LaunchDeadlineCheckBox {
+        var hasChecked = false
+    }
+
     @discardableResult
     private func validateNoManualContinuation(
         for invocation: AgentWorkflowInvocation,
@@ -683,13 +699,24 @@ final class AgentWorkflowTerminalTransport {
         let automaticInput = try await store.automaticResumeInput(for: invocation, instance: instance)
         if let automaticInput {
             claim = automaticInput.claim
-            try await validateNoManualContinuation(for: invocation, instance: instance, automaticInput: automaticInput)
+            do {
+                try await validateNoManualContinuation(for: invocation, instance: instance, automaticInput: automaticInput)
+            } catch let error as AgentWorkflowRetryDeferredError {
+                try gate.validate(claim)
+                throw error
+            }
         }
         try gate.validate(claim)
         let modelSelection = try await store.modelSelection(for: invocation)
         var modelTarget: PreparedModelTarget?
         if modelSelection != nil {
-            let snapshot = try await loadModels(instance)
+            let snapshot: AgentModelSnapshot
+            do {
+                snapshot = try await loadModels(instance)
+            } catch let error as AgentWorkflowInspectionUnavailable {
+                try gate.validate(claim)
+                throw AgentWorkflowRetryDeferredError(reason: error.localizedDescription)
+            }
             guard snapshot.runtimeID == instance.processRuntimeID else {
                 throw AgentWorkflowError("The Agent restarted before configuring its model.")
             }
@@ -745,11 +772,15 @@ final class AgentWorkflowTerminalTransport {
         try gate.validate(claim)
     }
 
-    private func write(_ invocation: AgentWorkflowInvocation, instance: AgentWorkflowInstance) async throws {
+    private func write(
+        _ invocation: AgentWorkflowInvocation,
+        instance: AgentWorkflowInstance,
+        beforeSubmit: AgentWorkflowTransport.DeadlineCheck? = nil
+    ) async throws {
         guard let prepared = prepared[invocation.id] else { throw AgentWorkflowInputNotWritten(reason: "The workflow input was not prepared.") }
         let expectedSnapshot = ExpectedTranscriptSnapshotBox()
+        let launchDeadlineCheck = LaunchDeadlineCheckBox()
         let validateManualContinuation: (@Sendable () async throws -> Void)?
-        let beforeLaunch: (@MainActor @Sendable () throws -> Void)?
         if let automaticInput = prepared.automaticInput {
             validateManualContinuation = { @MainActor @Sendable [self] in
                 expectedSnapshot.value = try await self.validateNoManualContinuation(
@@ -758,26 +789,42 @@ final class AgentWorkflowTerminalTransport {
                     automaticInput: automaticInput
                 )
             }
+        } else {
+            validateManualContinuation = nil
+        }
+        let beforeLaunch: (@MainActor @Sendable () throws -> Void)?
+        if prepared.automaticInput != nil || beforeSubmit != nil {
             beforeLaunch = {
+                if !launchDeadlineCheck.hasChecked {
+                    try beforeSubmit?()
+                    launchDeadlineCheck.hasChecked = true
+                }
                 if let snapshot = expectedSnapshot.value, !snapshot.isCurrent {
                     throw AgentWorkflowTranscriptChangedBeforeLaunch()
                 }
             }
         } else {
-            validateManualContinuation = nil
             beforeLaunch = nil
         }
         let configure: (@MainActor @Sendable (AgentWorkflowInstance, AgentWorkflowWriteAuthorization) async throws -> Void)?
         if let selection = prepared.modelSelection {
             configure = { live, authorization in
-                try await self.configureModel(live, selection, .init(claim: prepared.claim, authorization: authorization, target: prepared.modelTarget))
+                try beforeSubmit?()
+                authorization.setBeforeFirstConfigurationWrite(beforeSubmit)
+                do {
+                    try await self.configureModel(live, selection, .init(claim: prepared.claim, authorization: authorization, target: prepared.modelTarget))
+                } catch let error as AgentWorkflowInspectionUnavailable {
+                    throw AgentWorkflowRetryDeferredError(reason: error.localizedDescription)
+                }
                 try await validateManualContinuation?()
+                try beforeSubmit?()
             }
         } else {
             configure = nil
         }
         do {
             try await writer.write(instance: instance, file: prepared.file, images: prepared.images, claim: prepared.claim, authorize: {
+                try beforeSubmit?()
                 try await self.checkInputOwner(instance.agentID)
                 return try await self.store.authorizeWrite(invocation, numberOfWrites: prepared.images.count + 1)
             }, validate: validateManualContinuation, configure: configure, beforeLaunch: beforeLaunch, imagesReady: { numbers in
@@ -785,7 +832,19 @@ final class AgentWorkflowTerminalTransport {
                     try $0.recordImageInput(invocationID: invocation.id, numbers: numbers, now: Date())
                 }
             })
+        } catch let error as AgentWorkflowRetryDeferredError {
+            do {
+                try gate.validate(prepared.claim)
+            } catch {
+                throw AgentWorkflowInputNotWritten(reason: error.localizedDescription)
+            }
+            throw error
         } catch is AgentWorkflowTranscriptChangedBeforeLaunch {
+            do {
+                try gate.validate(prepared.claim)
+            } catch {
+                throw AgentWorkflowInputNotWritten(reason: error.localizedDescription)
+            }
             if let automaticInput = prepared.automaticInput {
                 _ = try await validateNoManualContinuation(for: invocation, instance: instance, automaticInput: automaticInput)
             }

@@ -24,6 +24,38 @@ public extension View {
     }
 }
 
+/// Platform-specific visibility/presence gate for `AgentReplyReadModifier`.
+/// Defaults to `.always` so iOS and standalone SwiftUI tests keep existing behavior,
+/// while macOS windows inject key-window, minimization, occlusion, and console-presence checks.
+public struct AgentReplyReadGate: Sendable {
+    public var isWindowActive: Bool
+    public var isUserPresent: @MainActor @Sendable () -> Bool
+    public var presenceRecoveryEvents: (@Sendable () -> AsyncStream<Void>)?
+
+    public init(
+        isWindowActive: Bool = true,
+        isUserPresent: @escaping @MainActor @Sendable () -> Bool = { true },
+        presenceRecoveryEvents: (@Sendable () -> AsyncStream<Void>)? = nil
+    ) {
+        self.isWindowActive = isWindowActive
+        self.isUserPresent = isUserPresent
+        self.presenceRecoveryEvents = presenceRecoveryEvents
+    }
+
+    public static let always = Self()
+}
+
+private struct AgentReplyReadGateKey: EnvironmentKey {
+    static let defaultValue = AgentReplyReadGate.always
+}
+
+public extension EnvironmentValues {
+    var agentReplyReadGate: AgentReplyReadGate {
+        get { self[AgentReplyReadGateKey.self] }
+        set { self[AgentReplyReadGateKey.self] = newValue }
+    }
+}
+
 private struct AgentReplyReadModifier: ViewModifier {
     let instance: AgentWorkflowInstance?
     let pane: PaneState?
@@ -32,6 +64,7 @@ private struct AgentReplyReadModifier: ViewModifier {
     let isConnected: Bool
     let perform: (MarkHandled) -> Void
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.agentReplyReadGate) private var readGate
     @State private var isVisible = false
     @State private var hasVisibleArea = false
 
@@ -42,6 +75,19 @@ private struct AgentReplyReadModifier: ViewModifier {
             message.source?.matches(.init(instance)) == true, let completion = message.completionTurn else { return nil }
         let request = MarkHandled(expectedInstance: instance, expectedCompletion: completion)
         return request.matches(pane) ? request : nil
+    }
+
+    /// Keying the recovery task on the active `MarkHandled` identity ensures a
+    /// completion replaced directly by a newer completion (A -> B) restarts the
+    /// task with fresh value captures instead of submitting stale receipt A.
+    private var presenceRecoveryTarget: MarkHandled? {
+        guard
+            isVisible,
+            hasVisibleArea,
+            scenePhase == .active,
+            readGate.isWindowActive,
+            readGate.presenceRecoveryEvents != nil else { return nil }
+        return completion
     }
 
     func body(content: Content) -> some View {
@@ -57,13 +103,31 @@ private struct AgentReplyReadModifier: ViewModifier {
                 isVisible = true
                 readIfActive()
             }
+            .task(id: presenceRecoveryTarget) {
+                guard presenceRecoveryTarget != nil, let stream = readGate.presenceRecoveryEvents else { return }
+                if readIfActive() {
+                    return
+                }
+                for await _ in stream() {
+                    guard !Task.isCancelled else { return }
+                    if readIfActive() {
+                        return
+                    }
+                }
+            }
             .onDisappear { isVisible = false }
             .onChange(of: completion) { readIfActive() }
             .onChange(of: scenePhase) { readIfActive() }
+            .onChange(of: readGate.isWindowActive) { readIfActive() }
     }
 
-    private func readIfActive() {
-        guard isVisible, hasVisibleArea, scenePhase == .active, let completion else { return }
+    @discardableResult
+    private func readIfActive() -> Bool {
+        guard
+            isVisible, hasVisibleArea, scenePhase == .active,
+            readGate.isWindowActive, readGate.isUserPresent(),
+            let completion else { return false }
         perform(completion)
+        return true
     }
 }

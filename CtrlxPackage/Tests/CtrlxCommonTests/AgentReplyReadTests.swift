@@ -1,3 +1,4 @@
+import ConcurrencyExtras
 import CtrlxNetworking
 import Foundation
 import Testing
@@ -112,7 +113,10 @@ struct AgentReplyReadTests {
             var failure = false
             var oldSource = false
             var visible = true
+            var windowActive = true
+            var userPresent = true
             var reads = 0
+            var acknowledgedTurns: [String] = []
             var replyTurn = AgentReplyReadTests.completion()
 
             init() {
@@ -208,8 +212,194 @@ struct AgentReplyReadTests {
             #expect(state.reads == 1 && state.pane.agentSession?.state == .idle)
         }
 
+        @Test("Read gate blocks chat auto-read when window is unfocused or user is away, and recovers without focus change", arguments: ["window-inactive", "user-away"])
+        func readGateBlocksAutoReadUntilFocusedAndPresent(scenario: String) async throws {
+            _ = NSApplication.shared
+            let state = Reading()
+            let continuations = LockIsolated<[UUID: AsyncStream<Void>.Continuation]>([:])
+            let activeSubscriptions = LockIsolated(0)
+            if scenario == "window-inactive" {
+                state.windowActive = false
+            } else {
+                state.userPresent = false
+            }
+            let view = NSHostingView(rootView: ReadView(
+                state: state,
+                presenceRecoveryEvents: {
+                    let id = UUID()
+                    return AsyncStream { continuation in
+                        continuations.withValue { $0[id] = continuation }
+                        activeSubscriptions.withValue { $0 += 1 }
+                        continuation.onTermination = { _ in
+                            continuations.withValue { _ = $0.removeValue(forKey: id) }
+                            activeSubscriptions.withValue { $0 -= 1 }
+                        }
+                    }
+                }
+            ))
+            view.sizingOptions = []
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = view
+            window.orderBack(nil)
+            defer {
+                continuations.withValue { map in
+                    for c in map.values {
+                        c.finish()
+                    }
+                    map.removeAll()
+                }
+                window.contentView = nil
+                window.close()
+            }
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(state.reads == 0)
+            #expect(state.pane.agentSession?.state == .doneWorking(summary: "Finished"))
+
+            if scenario == "window-inactive" {
+                #expect(activeSubscriptions.value == 0)
+                state.windowActive = true
+            } else {
+                // Keep windowActive unchanged (true); only user activity recovers.
+                let subscribeDeadline = ContinuousClock.now + .seconds(2)
+                while activeSubscriptions.value == 0, ContinuousClock.now < subscribeDeadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(activeSubscriptions.value == 1)
+                #expect(state.windowActive)
+                state.userPresent = true
+                for continuation in continuations.value.values {
+                    continuation.yield(())
+                }
+            }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while state.reads == 0, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(state.reads == 1 && state.pane.agentSession?.state == .idle)
+            let teardownDeadline = ContinuousClock.now + .seconds(2)
+            while activeSubscriptions.value > 0, ContinuousClock.now < teardownDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(activeSubscriptions.value == 0)
+        }
+
+        @Test("Read gate does not subscribe or clear blocking forms on presence recovery")
+        func readGatePreservesBlockingFormsOnPresenceRecovery() async throws {
+            _ = NSApplication.shared
+            let state = Reading()
+            let approval = AgentState.awaitingPermission(.init(title: "Bash", description: "ls"), requestID: "p1")
+            state.pane.agentSession?.state = approval
+            state.userPresent = false
+            let subscribed = LockIsolated(false)
+            let view = NSHostingView(rootView: ReadView(
+                state: state,
+                presenceRecoveryEvents: {
+                    subscribed.setValue(true)
+                    return AsyncStream { $0.finish() }
+                }
+            ))
+            view.sizingOptions = []
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = view
+            window.orderBack(nil)
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(!subscribed.value)
+            #expect(state.reads == 0)
+            #expect(state.pane.agentSession?.state == approval)
+        }
+
+        @Test("Read gate acknowledges replacement completion B when user recovers without focus change")
+        func readGateAcknowledgesReplacementCompletionWithoutFocusChange() async throws {
+            _ = NSApplication.shared
+            let state = Reading()
+            state.userPresent = false
+            let continuations = LockIsolated<[UUID: AsyncStream<Void>.Continuation]>([:])
+            let activeSubscriptions = LockIsolated(0)
+            let view = NSHostingView(rootView: ReadView(
+                state: state,
+                presenceRecoveryEvents: {
+                    let id = UUID()
+                    return AsyncStream { continuation in
+                        continuations.withValue { $0[id] = continuation }
+                        activeSubscriptions.withValue { $0 += 1 }
+                        continuation.onTermination = { _ in
+                            continuations.withValue { _ = $0.removeValue(forKey: id) }
+                            activeSubscriptions.withValue { $0 -= 1 }
+                        }
+                    }
+                }
+            ))
+            view.sizingOptions = []
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = view
+            window.orderBack(nil)
+            defer {
+                continuations.withValue { map in
+                    for c in map.values {
+                        c.finish()
+                    }
+                    map.removeAll()
+                }
+                window.contentView = nil
+                window.close()
+            }
+
+            let initialSubscribeDeadline = ContinuousClock.now + .seconds(2)
+            while activeSubscriptions.value == 0, ContinuousClock.now < initialSubscribeDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(activeSubscriptions.value == 1)
+            #expect(state.reads == 0)
+            let initialSubscriptionIDs = Set(continuations.value.keys)
+
+            // Replace completion A directly with completion B in one update while still away and focused.
+            let turnB = AgentReplyReadTests.completion("turn-b")
+            state.pane.agentSession?.completionTurn = turnB
+            state.replyTurn = turnB
+
+            // Wait until SwiftUI restarts the recovery task for completion B.
+            let rekeyDeadline = ContinuousClock.now + .seconds(2)
+            while ContinuousClock.now < rekeyDeadline {
+                let currentIDs = Set(continuations.value.keys)
+                if activeSubscriptions.value == 1, !currentIDs.isEmpty, currentIDs.isDisjoint(with: initialSubscriptionIDs) {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(activeSubscriptions.value == 1)
+            #expect(state.reads == 0)
+            #expect(state.windowActive)
+
+            // Recover user presence without changing focus; only B should be acknowledged once.
+            state.userPresent = true
+            for continuation in continuations.value.values {
+                continuation.yield(())
+            }
+            let ackDeadline = ContinuousClock.now + .seconds(2)
+            while state.reads == 0, ContinuousClock.now < ackDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(state.reads == 1)
+            #expect(state.acknowledgedTurns == ["turn-b"])
+            #expect(state.pane.agentSession?.state == .idle)
+
+            let teardownDeadline = ContinuousClock.now + .seconds(2)
+            while activeSubscriptions.value > 0, ContinuousClock.now < teardownDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(activeSubscriptions.value == 0)
+        }
+
         private struct ReadView: View {
             let state: Reading
+            var presenceRecoveryEvents: (@Sendable () -> AsyncStream<Void>)?
             var body: some View {
                 Group {
                     if state.visible {
@@ -223,9 +413,18 @@ struct AgentReplyReadTests {
                             guard command.matches(state.pane) else { return }
                             state.pane.agentSession?.markHandled()
                             state.reads += 1
+                            if let turnID = command.expectedCompletion?.nativeTurnID {
+                                state.acknowledgedTurns.append(turnID)
+                            }
                         }
                     }
-                }.environment(\.scenePhase, state.phase)
+                }
+                .environment(\.scenePhase, state.phase)
+                .environment(\.agentReplyReadGate, AgentReplyReadGate(
+                    isWindowActive: state.windowActive,
+                    isUserPresent: { state.userPresent },
+                    presenceRecoveryEvents: presenceRecoveryEvents
+                ))
             }
         }
     }

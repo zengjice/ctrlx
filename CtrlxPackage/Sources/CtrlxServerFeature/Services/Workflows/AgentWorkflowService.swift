@@ -9,6 +9,7 @@ actor AgentWorkflowService {
     private let checkInputOwner: @Sendable (AgentID) async throws -> Void
     private let schedule: @Sendable (UUID) async -> Void
     private let onRunEnded: @Sendable (UUID) async -> Void
+    private let onBusyPending: @Sendable ([UUID]) async -> Void
     private let synchronizeEvents: @Sendable (UUID) async throws -> Void
     private let resumeStep: @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance) async throws -> Void
     private let performCheckIn: @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance, AgentWorkflowTerminalTransport.CheckInRequest) async throws -> AgentWorkflowTerminalTransport.CheckInOutcome
@@ -44,6 +45,7 @@ actor AgentWorkflowService {
         scan: @escaping @Sendable ([AgentWorkflowInstance]) async throws -> [AgentWorkflowObservation],
         schedule: @escaping @Sendable (UUID) async -> Void,
         onRunEnded: @escaping @Sendable (UUID) async -> Void = { _ in },
+        onBusyPending: @escaping @Sendable ([UUID]) async -> Void = { _ in },
         checkInputOwner: @escaping @Sendable (AgentID) async throws -> Void = { _ in },
         synchronizeEvents: @escaping @Sendable (UUID) async throws -> Void = { _ in },
         resumeStep: @escaping @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance) async throws -> Void = { _, _ in throw AgentWorkflowError("Workflow continuation input is unavailable.") },
@@ -80,6 +82,7 @@ actor AgentWorkflowService {
         self.scan = scan
         self.schedule = schedule
         self.onRunEnded = onRunEnded
+        self.onBusyPending = onBusyPending
         self.synchronizeEvents = synchronizeEvents
         self.checkInputOwner = checkInputOwner
         self.resumeStep = resumeStep
@@ -148,13 +151,18 @@ actor AgentWorkflowService {
         let runs = archive.runs.filter { $0.status == .running || $0.status == .finishing }
         var observedIdle: Set<UUID> = []
         for run in runs {
-            if
-                run.status == .running,
-                run.invocations.contains(where: { invocation in
-                    guard invocation.status == .pending, let bound = run.instance(for: invocation) else { return false }
-                    return run.instances.contains { $0.agentID == bound.agentID && $0.readiness != .unavailable && $0.readiness != .busy }
-                }) {
-                await schedule(run.id)
+            if run.status == .running {
+                let busyPendingIDs = Self.busyPendingInvocationIDs(in: [run])
+                if !busyPendingIDs.isEmpty {
+                    await onBusyPending(busyPendingIDs)
+                }
+                if
+                    run.invocations.contains(where: { invocation in
+                        guard invocation.status == .pending, let bound = run.instance(for: invocation) else { return false }
+                        return run.instances.contains { $0.agentID == bound.agentID && $0.readiness != .unavailable && $0.readiness != .busy }
+                    }) {
+                    await schedule(run.id)
+                }
             }
             for invocation in run.invocations where invocation.status == .running {
                 if
@@ -723,19 +731,36 @@ actor AgentWorkflowService {
         }
     }
 
+    private static func busyPendingInvocationIDs(in runs: [AgentWorkflowRun]) -> [UUID] {
+        var ids: [UUID] = []
+        for run in runs where run.status == .running {
+            for invocation in run.invocations where invocation.status == .pending {
+                guard let bound = run.instance(for: invocation) else { continue }
+                if run.instances.contains(where: { $0.agentID == bound.agentID && $0.readiness == .busy }) {
+                    ids.append(invocation.id)
+                }
+            }
+        }
+        return ids
+    }
+
     /// Returns reconciled instances paired atomically with the startup splash
     /// skeleton flag captured by the same scan, avoiding cache-interleaving races.
     func refreshInstancesCatalogEntries() async throws -> [AgentRuntimeCatalog.SnapshotEntry] {
         if let refreshing {
             return try await refreshing.value
         }
-        let task = Task { [store, scan] in
+        let task = Task { [store, scan, onBusyPending] in
             func scanAndReconcile() async throws -> [AgentRuntimeCatalog.SnapshotEntry] {
                 try Task.checkCancellation()
                 let previous = try await store.snapshot().instances
                 let observations = try await scan(previous)
                 try Task.checkCancellation()
                 let reconciled = try await store.reconcile(observations)
+                let busyPendingIDs = Self.busyPendingInvocationIDs(in: try await store.snapshot().runs)
+                if !busyPendingIDs.isEmpty {
+                    await onBusyPending(busyPendingIDs)
+                }
                 return reconciled.map { instance in
                     let isSplash = instance.readiness == .ready && observations.contains {
                         $0.matchesProcess(instance) && $0.readiness == .ready && $0.isStartupSplashSkeleton

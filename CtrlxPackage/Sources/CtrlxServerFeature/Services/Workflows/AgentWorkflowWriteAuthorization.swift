@@ -8,6 +8,8 @@ final class AgentWorkflowWriteAuthorization: Sendable {
     private struct State {
         var remaining: Int
         var configuring = false
+        var configurationLaunched = false
+        var beforeFirstConfigurationWrite: (@Sendable () throws -> Void)?
         var dispatched = false
     }
 
@@ -45,6 +47,15 @@ final class AgentWorkflowWriteAuthorization: Sendable {
                 throw AgentWorkflowError("The workflow is no longer authorized to configure this step.")
             }
             value.configuring = true
+            value.configurationLaunched = false
+            value.beforeFirstConfigurationWrite = nil
+        }
+    }
+
+    func setBeforeFirstConfigurationWrite(_ check: (@Sendable () throws -> Void)?) {
+        state.withLock { value in
+            guard value.configuring else { return }
+            value.beforeFirstConfigurationWrite = check
         }
     }
 
@@ -53,12 +64,19 @@ final class AgentWorkflowWriteAuthorization: Sendable {
             guard value.configuring, value.remaining > 0, expiresAt > Date() else {
                 throw AgentWorkflowError("The workflow is no longer authorized to configure this step.")
             }
+            if !value.configurationLaunched {
+                try value.beforeFirstConfigurationWrite?()
+            }
             try launch()
+            value.configurationLaunched = true
         }
     }
 
     func endConfiguration() {
-        state.withLock { $0.configuring = false }
+        state.withLock {
+            $0.configuring = false
+            $0.beforeFirstConfigurationWrite = nil
+        }
     }
 
     var isStaging: Bool {
@@ -81,6 +99,7 @@ final class AgentWorkflowWriteAuthorization: Sendable {
             let dispatched = value.dispatched
             value.remaining = 0
             value.configuring = false
+            value.beforeFirstConfigurationWrite = nil
             return dispatched
         }
     }
