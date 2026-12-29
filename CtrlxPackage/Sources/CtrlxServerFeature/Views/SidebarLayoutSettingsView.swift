@@ -97,6 +97,26 @@ struct SidebarLayoutSettingsView: View {
                             }
 
                             VStack(alignment: .leading, spacing: 8) {
+                                Text("Recent Rooms")
+                                    .font(.headline)
+
+                                Picker("Recent Rooms", selection: $settings.recentRoomsRetention) {
+                                    ForEach(RecentRoomsRetention.allCases) { retention in
+                                        Text(retention.displayName).tag(retention)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .labelsHidden()
+                                .accessibilityLabel("Recent Rooms Retention")
+                                .accessibilityIdentifier("settings-recent-rooms-retention")
+                                Text("How long inactive rooms stay in the Recent section in Activity First mode on this Mac. Choose Off to hide the section.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .settingsAnchor(.sidebarRecentRooms)
+
+                            VStack(alignment: .leading, spacing: 8) {
                                 Text("Sort Order")
                                     .font(.headline)
 
@@ -112,10 +132,10 @@ struct SidebarLayoutSettingsView: View {
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
+                            .settingsAnchor(.sidebarSort)
                         }
                     }
                     .padding()
-                    .settingsAnchor(.sidebarSort)
                 }
             }
         }

@@ -80,6 +80,7 @@
             case expandedHostIDs
             case collapsedByHostIDs
             case isRecentRoomsSectionCollapsed
+            case recentRoomsRetention
             case roomVisitHistory
         }
 
@@ -216,6 +217,11 @@
             didSet { preferences.setBool(isRecentRoomsSectionCollapsed, Keys.isRecentRoomsSectionCollapsed) }
         }
 
+        /// How long inactive rooms stay in the Recent section on this device.
+        public var recentRoomsRetention: RecentRoomsRetention = .defaultValue {
+            didSet { preferences.setString(recentRoomsRetention.rawValue, Keys.recentRoomsRetention) }
+        }
+
         /// Device-local visit timestamps used for anti-jitter in the Recent section.
         public private(set) var roomVisitHistory = RoomVisitHistory() {
             didSet { preferences.setData(roomVisitHistory.encoded(), Keys.roomVisitHistory) }
@@ -298,6 +304,9 @@
             self.expandedHostIDs = loadStringSet(for: Keys.expandedHostIDs)
             self.collapsedByHostIDs = loadStringSet(for: Keys.collapsedByHostIDs)
             self.isRecentRoomsSectionCollapsed = preferences.optionalBool(Keys.isRecentRoomsSectionCollapsed) ?? false
+            self.recentRoomsRetention = RecentRoomsRetention(
+                rawValue: preferences.string(Keys.recentRoomsRetention) ?? ""
+            ) ?? .defaultValue
             self.roomVisitHistory = RoomVisitHistory.decoded(from: preferences.data(Keys.roomVisitHistory))
 
             // didSet doesn't fire during init, so refresh the App Group mirror

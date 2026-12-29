@@ -1,6 +1,7 @@
 #if os(iOS)
     import CtrlxCommon
     import Dependencies
+    import Foundation
     import SwiftUI
     import Testing
     import UIKit
@@ -162,6 +163,42 @@
                 @Dependency(PreferencesService.self) var preferences
                 preferences.setString("removed-theme", IOSSettings.Keys.terminalTheme)
                 #expect(IOSSettings().terminalTheme == .defaultDark)
+            }
+        }
+
+        @Test("Recent rooms retention defaults to 30m, persists all 8 presets, falls back on invalid values, and Off preserves visit history and collapse state")
+        func recentRoomsRetentionPersistenceAndFallback() {
+            withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+            } operation: {
+                @Dependency(PreferencesService.self) var preferences
+                let settings = IOSSettings()
+                #expect(settings.recentRoomsRetention == .minutes30)
+
+                let now = Date(timeIntervalSince1970: 1_760_000_000)
+                let visitAt = now.addingTimeInterval(-45 * 60)
+                settings.recordRoomVisit(hostID: "host-1", sessionName: "api", at: visitAt)
+                settings.isRecentRoomsSectionCollapsed = true
+
+                for preset in RecentRoomsRetention.allCases {
+                    settings.recentRoomsRetention = preset
+                    #expect(IOSSettings().recentRoomsRetention == preset)
+                }
+
+                settings.recentRoomsRetention = .off
+                let afterOff = IOSSettings()
+                #expect(afterOff.recentRoomsRetention == .off)
+                #expect(afterOff.isRecentRoomsSectionCollapsed)
+                #expect(afterOff.lastVisitedRoom(hostID: "host-1", sessionName: "api") == visitAt)
+
+                afterOff.recentRoomsRetention = .hours1
+                let reenabled = IOSSettings()
+                #expect(reenabled.recentRoomsRetention == .hours1)
+                #expect(reenabled.isRecentRoomsSectionCollapsed)
+                #expect(reenabled.lastVisitedRoom(hostID: "host-1", sessionName: "api") == visitAt)
+
+                preferences.setString("invalid-retention", IOSSettings.Keys.recentRoomsRetention)
+                #expect(IOSSettings().recentRoomsRetention == .minutes30)
             }
         }
 

@@ -7,6 +7,51 @@ public enum RoomGroupingMode: String, Codable, Sendable, CaseIterable {
     case byHost = "by_host"
 }
 
+/// How long an inactive room remains in the collapsible Recent section.
+public enum RecentRoomsRetention: String, Codable, CaseIterable, Identifiable, Sendable {
+    case off
+    case minutes15 = "15m"
+    case minutes30 = "30m"
+    case hours1 = "1h"
+    case hours2 = "2h"
+    case hours6 = "6h"
+    case hours24 = "24h"
+    case days7 = "7d"
+
+    public static let defaultValue: Self = .minutes30
+
+    public var id: String {
+        rawValue
+    }
+
+    public var displayName: String {
+        switch self {
+        case .off: "Off"
+        case .minutes15: "15 minutes"
+        case .minutes30: "30 minutes"
+        case .hours1: "1 hour"
+        case .hours2: "2 hours"
+        case .hours6: "6 hours"
+        case .hours24: "24 hours"
+        case .days7: "7 days"
+        }
+    }
+
+    /// Retention window in seconds, or `nil` when the Recent section is disabled.
+    public var window: TimeInterval? {
+        switch self {
+        case .off: nil
+        case .minutes15: 15 * 60
+        case .minutes30: 30 * 60
+        case .hours1: 60 * 60
+        case .hours2: 2 * 60 * 60
+        case .hours6: 6 * 60 * 60
+        case .hours24: 24 * 60 * 60
+        case .days7: 7 * 24 * 60 * 60
+        }
+    }
+}
+
 /// Cross-Host activity priority tier used by iOS Rooms, macOS Sidebar, and Cmd+K Switcher.
 public enum RoomActivityTier: Int, Comparable, Sendable, Equatable {
     case needsAttention = 0
@@ -177,12 +222,16 @@ public struct CrossHostRoomsLayout<Payload> {
 }
 
 public enum CrossHostRoomGrouping {
-    /// Rooms with activity or local visit within 30 minutes stay in the Recent section.
-    public static let recentWindow: TimeInterval = 30 * 60
+    /// Default retention window (30 minutes) for the collapsible Recent section.
+    public static let recentWindow: TimeInterval = RecentRoomsRetention.defaultValue.window ?? 30 * 60
     /// Maximum rooms shown in the collapsible Recent section.
     public static let recentLimit = 5
 
-    public static func classify<Payload>(_ input: CrossHostRoomInput<Payload>, now: Date) -> RoomActivityTier {
+    public static func classify<Payload>(
+        _ input: CrossHostRoomInput<Payload>,
+        now: Date,
+        recentWindow: TimeInterval? = CrossHostRoomGrouping.recentWindow
+    ) -> RoomActivityTier {
         guard input.isHostOnline else { return .quiet }
         if input.displayedState == .waiting || input.hasPendingQuestions || input.hasWorkflowAttention {
             return .needsAttention
@@ -197,7 +246,12 @@ public enum CrossHostRoomGrouping {
         if input.isPinned {
             return .pinned
         }
-        if let recency = input.effectiveRecencyTimestamp, now.timeIntervalSince(recency) <= recentWindow {
+        if
+            let recentWindow,
+            recentWindow > 0,
+            let recency = input.effectiveRecencyTimestamp,
+            now.timeIntervalSince(recency) <= recentWindow
+        {
             return .recent
         }
         return .quiet
@@ -206,6 +260,7 @@ public enum CrossHostRoomGrouping {
     public static func layout<Payload>(
         _ inputs: [CrossHostRoomInput<Payload>],
         now: Date = Date(),
+        recentWindow: TimeInterval? = CrossHostRoomGrouping.recentWindow,
         recentLimit: Int = CrossHostRoomGrouping.recentLimit
     ) -> CrossHostRoomsLayout<Payload> {
         let entries = inputs.map { input in
@@ -217,7 +272,7 @@ public enum CrossHostRoomGrouping {
                 isHostOnline: input.isHostOnline,
                 isOrbie: input.isOrbie,
                 isPinned: input.isPinned,
-                tier: classify(input, now: now),
+                tier: classify(input, now: now, recentWindow: recentWindow),
                 effectiveRecencyTimestamp: input.effectiveRecencyTimestamp,
                 searchableTexts: input.searchableTexts,
                 payload: input.payload

@@ -16,6 +16,10 @@ public struct SettingsView: View {
 
     public init() { }
 
+    init(initialSearchRequest: SettingsSearchRequest?) {
+        _searchRequest = State(initialValue: initialSearchRequest)
+    }
+
     public var body: some View {
         @Bindable var settings = settings
 

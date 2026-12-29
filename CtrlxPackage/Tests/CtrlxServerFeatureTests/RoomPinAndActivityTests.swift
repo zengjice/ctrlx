@@ -496,6 +496,93 @@ struct RoomPinAndActivityTests {
     }
 
     @MainActor
+    @Test("AppSettings recentRoomsRetention defaults to 30m, persists all 8 presets, falls back on invalid values, and Off preserves history and collapse preference")
+    func recentRoomsRetentionPersistenceFallbackAndOffPreservation() {
+        let preferences = PreferencesService.inMemory()
+        withDependencies {
+            $0[PreferencesService.self] = preferences
+        } operation: {
+            let settings = AppSettings()
+            #expect(settings.recentRoomsRetention == .minutes30)
+
+            let now = Date(timeIntervalSince1970: 1_760_000_000)
+            let visitAt = now.addingTimeInterval(-45 * 60)
+            settings.recordRoomVisit(host: .local, sessionName: "work", at: visitAt)
+            settings.isRecentRoomsSectionCollapsed = true
+
+            for preset in RecentRoomsRetention.allCases {
+                settings.recentRoomsRetention = preset
+                let reloaded = AppSettings()
+                #expect(reloaded.recentRoomsRetention == preset)
+            }
+
+            // Turning Off preserves visit history and collapsed preference; re-enabling restores the room.
+            settings.recentRoomsRetention = .off
+            let afterOff = AppSettings()
+            #expect(afterOff.recentRoomsRetention == .off)
+            #expect(afterOff.isRecentRoomsSectionCollapsed)
+            #expect(afterOff.lastVisitedRoom(host: .local, sessionName: "work") == visitAt)
+
+            let input = CrossHostRoomInput(
+                key: CrossHostRoomKey(host: .local, sessionName: "work"),
+                hostDisplayName: "This Mac",
+                hostOrderIndex: 0,
+                isHostOnline: true,
+                isOrbie: false,
+                isPinned: false,
+                displayedState: .idle,
+                hasPendingQuestions: false,
+                hasProgress: false,
+                hasActiveWorkflow: false,
+                hasWorkflowAttention: false,
+                lastAgentActivityAt: nil,
+                lastUserInteractionAt: nil,
+                localLastVisitedAt: afterOff.lastVisitedRoom(host: .local, sessionName: "work"),
+                searchableTexts: ["work"],
+                payload: SidebarRoomSelection.local(sessionName: "work")
+            )
+            let offLayout = CrossHostRoomGrouping.layout([input], now: now, recentWindow: afterOff.recentRoomsRetention.window)
+            #expect(offLayout.recentRooms.isEmpty)
+            #expect(offLayout.allEntries.count == 1)
+            let offOrder = SidebarRoomCycling.visibleOrder(
+                groupingMode: .activityFirst,
+                pinnedRooms: [],
+                activeRooms: [],
+                recentRooms: offLayout.recentRooms.map(\.payload),
+                isRecentCollapsed: false,
+                localRooms: ["work"],
+                isLocalExpanded: false,
+                remoteHosts: []
+            )
+            #expect(offOrder.isEmpty)
+
+            afterOff.recentRoomsRetention = .hours1
+            let reenabled = AppSettings()
+            #expect(reenabled.recentRoomsRetention == .hours1)
+            #expect(reenabled.isRecentRoomsSectionCollapsed)
+            #expect(reenabled.lastVisitedRoom(host: .local, sessionName: "work") == visitAt)
+
+            let onLayout = CrossHostRoomGrouping.layout([input], now: now, recentWindow: reenabled.recentRoomsRetention.window)
+            #expect(onLayout.recentRooms.map(\.key.sessionName) == ["work"])
+            let onOrder = SidebarRoomCycling.visibleOrder(
+                groupingMode: .activityFirst,
+                pinnedRooms: [],
+                activeRooms: [],
+                recentRooms: onLayout.recentRooms.map(\.payload),
+                isRecentCollapsed: false,
+                localRooms: ["work"],
+                isLocalExpanded: false,
+                remoteHosts: []
+            )
+            #expect(onOrder.map(\.selection) == [.local(sessionName: "work")])
+
+            // Unknown or corrupted persisted string falls back cleanly to default 30m.
+            preferences.setString("corrupted-retention", AppSettings.Keys.recentRoomsRetention.rawValue)
+            #expect(AppSettings().recentRoomsRetention == .minutes30)
+        }
+    }
+
+    @MainActor
     @Test("Overlapping single-viewer snapshot build does not lose immediate or throttled activity wakeup broadcasts")
     func singleViewerSnapshotOverlapStillBroadcastsLatestActivityRevision() async throws {
         final class SnapshotGate: @unchecked Sendable {

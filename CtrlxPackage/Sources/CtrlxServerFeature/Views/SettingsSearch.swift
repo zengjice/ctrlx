@@ -21,6 +21,7 @@ enum SettingsSection: String {
     case browserRules
     case cache
     case sidebarFields
+    case sidebarRecentRooms
     case sidebarSort
     case fileOpening
     case editors
@@ -101,6 +102,7 @@ struct SettingsSearchItem: Identifiable {
         .init(title: "When clicking web links in terminal", tab: .browser, section: .browserDefault, keywords: "default behavior 浏览器 链接"),
         .init(title: "Per-Domain Rules", tab: .browser, section: .browserRules, keywords: "domain override 域名"),
         .init(title: "Available & Visible Fields", tab: .sidebarLayout, section: .sidebarFields, keywords: "sidebar layout agent terminal 侧边栏 字段"),
+        .init(title: "Recent Rooms", tab: .sidebarLayout, section: .sidebarRecentRooms, keywords: "recent rooms retention duration window time off sidebar activity first 最近 最近房间 最近分区 保留 保留时间 时长 侧边栏"),
         .init(title: "Sort Order", tab: .sidebarLayout, section: .sidebarSort, keywords: "manual automatic 排序"),
         .init(title: "File Opening", tab: .editors, section: .fileOpening, keywords: "clicked links split tab hidden dotfiles 隐藏 文件 分栏"),
         .init(title: "External Editors", tab: .editors, section: .editors, keywords: "add detect remove rename 编辑器"),
