@@ -4493,7 +4493,7 @@ struct EgressProxyIntegrationTests {
                             do {
                                 var buf = Data()
                                 let header = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn, buffer: &buf, maxBytes: 8_192)
-                                let firstLine = String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+                                let firstLine = String(bytes: header, encoding: .utf8)?.components(separatedBy: "\r\n").first ?? ""
                                 guard firstLine.contains("200") else {
                                     conn.cancel()
                                     return "status(\(i)): \(firstLine)"
@@ -6230,7 +6230,7 @@ struct EgressProxyIntegrationTests {
                 let req = "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\nProxy-Authorization: Basic \(encoded)\r\n\r\n"
                 try await EgressConnectionIO.sendAll(Data(req.utf8), on: conn)
                 let header = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn, buffer: &leftover, maxBytes: 8_192)
-                let firstLine = String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+                let firstLine = String(bytes: header, encoding: .utf8)?.components(separatedBy: "\r\n").first ?? ""
                 #expect(firstLine.contains("200"))
 
             case .socks5:
@@ -6400,7 +6400,7 @@ struct EgressProxyIntegrationTests {
                 #expect(reply[1] == 0x00)
             } else {
                 let header = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn, buffer: &leftover, maxBytes: 8_192)
-                let firstLine = String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+                let firstLine = String(bytes: header, encoding: .utf8)?.components(separatedBy: "\r\n").first ?? ""
                 #expect(firstLine.contains("200"))
             }
 
@@ -6597,7 +6597,7 @@ struct EgressProxyIntegrationTests {
                 #expect(reply1[1] == 0x04)
             } else {
                 let header1 = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn1, buffer: &leftover1, maxBytes: 8_192)
-                let firstLine1 = String(decoding: header1, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+                let firstLine1 = String(bytes: header1, encoding: .utf8)?.components(separatedBy: "\r\n").first ?? ""
                 #expect(firstLine1.contains("503"))
             }
             conn1.cancel()
@@ -6611,7 +6611,7 @@ struct EgressProxyIntegrationTests {
                 #expect(reply2[1] == 0x00)
             } else {
                 let header2 = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn2, buffer: &leftover2, maxBytes: 8_192)
-                let firstLine2 = String(decoding: header2, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+                let firstLine2 = String(bytes: header2, encoding: .utf8)?.components(separatedBy: "\r\n").first ?? ""
                 #expect(firstLine2.contains("200"))
             }
 
@@ -6767,7 +6767,7 @@ struct EgressProxyIntegrationTests {
         // Step 5: Slow client 2 drains HTTP 200 + all 3 MiB + clean TCP FIN with intact SHA-256!
         var leftover2 = Data()
         let header2 = try await EgressConnectionIO.readHTTPHeaderBlock(from: conn2, buffer: &leftover2, maxBytes: 8_192)
-        let firstLine2 = String(decoding: header2, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+        let firstLine2 = String(bytes: header2, encoding: .utf8)?.components(separatedBy: "\r\n").first ?? ""
         #expect(firstLine2.contains("200"))
 
         var received2 = leftover2
