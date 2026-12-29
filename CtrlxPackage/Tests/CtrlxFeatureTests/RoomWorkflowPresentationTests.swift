@@ -221,4 +221,46 @@ struct RoomWorkflowPresentationTests {
         #expect(displayed.map(\.name) == ["ctrlx Bugfix", "ctrlx Bugfix", "ctrlx performance"])
         #expect(displayed.map(\.runID) == expectedAlphaIDs + [runBeta.id])
     }
+
+    @Test("Same-name workflows sort deterministically by executing Agent name with current room prefix stripped")
+    func sameNameWorkflowsSortByExecutingAgentName() {
+        let devZ = makeInstance(paneNum: 1, name: "ctrlx · ux dev")
+        let devA = makeInstance(paneNum: 2, name: "ctrlx · alpha dev")
+        let nodeZ = AgentWorkflowNode(name: "Repair", agentInstanceID: devZ.id)
+        let nodeA = AgentWorkflowNode(name: "Review", agentInstanceID: devA.id)
+
+        var runZ = AgentWorkflowRun(
+            definition: .init(name: "general feature", hostID: hostID, nodes: [nodeZ], edges: [], entryNodeID: nodeZ.id),
+            instances: [devZ], createdAt: Date(), authorizationExpiresAt: .distantFuture
+        )
+        var callZ = AgentWorkflowInvocation(
+            id: UUID(), nodeID: nodeZ.id, round: 1,
+            delivery: .init(runID: runZ.id, round: 1, invocationID: UUID(), toAgentID: devZ.id, sources: [], input: .init()),
+            createdAt: Date()
+        )
+        callZ.instance = devZ
+        callZ.status = .running
+        runZ.invocations = [callZ]
+
+        var runA = AgentWorkflowRun(
+            definition: .init(name: "general feature", hostID: hostID, nodes: [nodeA], edges: [], entryNodeID: nodeA.id),
+            instances: [devA], createdAt: Date(), authorizationExpiresAt: .distantFuture
+        )
+        runA.round = 2
+        var callA = AgentWorkflowInvocation(
+            id: UUID(), nodeID: nodeA.id, round: 2,
+            delivery: .init(runID: runA.id, round: 2, invocationID: UUID(), toAgentID: devA.id, sources: [], input: .init()),
+            createdAt: Date()
+        )
+        callA.instance = devA
+        callA.status = .running
+        runA.invocations = [callA]
+
+        let panes = [
+            makePane(devZ, workflow: AgentWorkflowPaneStatus(run: runZ, hostID: hostID, paneID: devZ.workspacePane.paneID)),
+            makePane(devA, workflow: AgentWorkflowPaneStatus(run: runA, hostID: hostID, paneID: devA.workspacePane.paneID)),
+        ]
+        let displayed = RoomWorkflowPresentation.displayedStatuses(for: panes, roomName: "ctrlx")
+        #expect(displayed.map(\.activeAgentNames) == [["ctrlx · alpha dev"], ["ctrlx · ux dev"]])
+    }
 }

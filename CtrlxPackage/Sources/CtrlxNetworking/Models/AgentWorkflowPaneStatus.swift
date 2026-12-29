@@ -8,6 +8,10 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
     public let status: AgentWorkflowRunStatus
     public let round: Int
     public let nodeName: String?
+    /// Executing Agent display names for currently active invocations in this round.
+    /// `nil` indicates a legacy Host payload (fall back to `name`); `[]` indicates an
+    /// updated Host with no currently executing Agent.
+    public let activeAgentNames: [String]?
     public let issue: String?
     public let verifying: Bool
     public let needsAttention: Bool
@@ -63,6 +67,16 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
         let calls = active.isEmpty ? Array(current.suffix(1)) : active
         let names = calls.compactMap { call in run.definition.nodes.first { $0.id == call.nodeID }?.name }
         self.nodeName = names.isEmpty ? nil : names.joined(separator: ", ")
+        var seenAgents: Set<String> = []
+        var executingAgents: [String] = []
+        for call in active {
+            guard
+                let raw = Self.liveDisplayInstance(for: call, in: run)?.displayName.trimmingCharacters(in: .whitespacesAndNewlines),
+                !raw.isEmpty,
+                seenAgents.insert(raw).inserted else { continue }
+            executingAgents.append(raw)
+        }
+        self.activeAgentNames = executingAgents
         self.verifying = active.contains { [.awaitingAcceptance, .uncertain].contains($0.status) }
     }
 
@@ -91,6 +105,22 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
 
     public var detail: String {
         ([name, "Round \(round)"] + (nodeName.map { [$0] } ?? [])).joined(separator: " · ")
+    }
+
+    private static func liveDisplayInstance(
+        for invocation: AgentWorkflowInvocation,
+        in run: AgentWorkflowRun
+    ) -> AgentWorkflowInstance? {
+        if let bound = invocation.instance {
+            if
+                let live = run.instances.first(where: { candidate in
+                    bound.conversationID.isEmpty ? candidate.matchesProcess(bound) : candidate.matchesBinding(bound)
+                }) {
+                return live
+            }
+            return bound
+        }
+        return run.instances.first { $0.id == invocation.delivery.toAgentID }
     }
 
     public static func presentations(

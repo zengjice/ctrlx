@@ -91,6 +91,7 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsRoomNoteCompletion: Bool?
     public let supportsRoomNoteStatus: Bool?
     public let supportsRoomNoteDates: Bool?
+    public let supportsRoomNotePinning: Bool?
     public let supportsRoomNoteSync: Bool?
     public let supportsRoomNoteCatalog: Bool?
     /// nil on older Hosts; published once per repository, rather than per pane.
@@ -232,6 +233,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsRoomNoteCompletion
         case supportsRoomNoteStatus
         case supportsRoomNoteDates
+        case supportsRoomNotePinning
         case supportsRoomNoteSync
         case supportsRoomNoteCatalog
         case worktreeRepositories
@@ -383,6 +385,7 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsRoomNoteCompletion: Bool? = nil,
         supportsRoomNoteStatus: Bool? = nil,
         supportsRoomNoteDates: Bool? = nil,
+        supportsRoomNotePinning: Bool? = nil,
         supportsRoomNoteSync: Bool? = nil,
         supportsRoomNoteCatalog: Bool? = nil,
         supportsRemotePaneCapture: Bool? = nil,
@@ -421,6 +424,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsRoomNoteCompletion = supportsRoomNoteCompletion
         self.supportsRoomNoteStatus = supportsRoomNoteStatus
         self.supportsRoomNoteDates = supportsRoomNoteDates
+        self.supportsRoomNotePinning = supportsRoomNotePinning
         self.supportsRoomNoteSync = supportsRoomNoteSync
         self.supportsRoomNoteCatalog = supportsRoomNoteCatalog
         self.agentTabMoves = agentTabMoves
@@ -735,6 +739,7 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsRoomNoteCompletion: supportsRoomNoteCompletion,
             supportsRoomNoteStatus: supportsRoomNoteStatus,
             supportsRoomNoteDates: supportsRoomNoteDates,
+            supportsRoomNotePinning: supportsRoomNotePinning,
             supportsRoomNoteSync: supportsRoomNoteSync,
             supportsRoomNoteCatalog: supportsRoomNoteCatalog,
             supportsRemotePaneCapture: supportsRemotePaneCapture,

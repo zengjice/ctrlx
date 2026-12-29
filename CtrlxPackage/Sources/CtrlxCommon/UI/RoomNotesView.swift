@@ -22,6 +22,7 @@ public struct RoomNotesView: View {
 
     let access: RoomNotesAccess
     let title: String
+    let autoEnterNewWhenEmpty: Bool
     let terminalSender: RoomNoteTerminalSender?
     let registerClose: (@escaping (Bool) async -> Bool) -> Void
     let registerPresentation: (@escaping @MainActor (PresentationAction) async -> PresentationOutcome) -> Void
@@ -102,6 +103,7 @@ public struct RoomNotesView: View {
     @State private var pendingID = UUID()
     @State private var editing: Bool
     @State private var showingDone = false
+    @State private var returnToActiveOnExit = false
     @State private var noteID: UUID?
     @State private var draft = RoomNoteContent()
     @State private var editorID = UUID()
@@ -124,6 +126,7 @@ public struct RoomNotesView: View {
         access: RoomNotesAccess,
         title: String,
         newNote: Bool,
+        autoEnterNewWhenEmpty: Bool = true,
         terminalSender: RoomNoteTerminalSender? = nil,
         registerClose: @escaping (@escaping (Bool) async -> Bool) -> Void = { _ in },
         registerPresentation: @escaping (@escaping @MainActor (PresentationAction) async -> PresentationOutcome) -> Void = { _ in },
@@ -131,26 +134,28 @@ public struct RoomNotesView: View {
     ) {
         self.access = access
         self.title = title
+        self.autoEnterNewWhenEmpty = autoEnterNewWhenEmpty
         self.terminalSender = terminalSender
         self.registerClose = registerClose
         self.registerPresentation = registerPresentation
         self.close = close
         if let cached = access.cachedCatalog(), let currentRevision = access.revision(), cached.revision == currentRevision {
-            let hasActive = cached.notes.contains { !$0.isCompleted }
+            let shouldAutoNew = autoEnterNewWhenEmpty && !cached.notes.contains { !$0.isCompleted }
+            let startEditing = newNote || shouldAutoNew
             _notes = State(initialValue: cached.notes)
             _snapshotRevision = State(initialValue: cached.revision)
             _refreshBaseRevision = State(initialValue: cached.revision)
             _didLoad = State(initialValue: true)
             _loading = State(initialValue: false)
-            _editing = State(initialValue: newNote || !hasActive)
-            _hasShownList = State(initialValue: !(newNote || !hasActive))
+            _editing = State(initialValue: startEditing)
+            _hasShownList = State(initialValue: !startEditing)
             _didApplyInitialEmptyAutoNew = State(initialValue: true)
         } else {
             _didLoad = State(initialValue: false)
             _loading = State(initialValue: !newNote)
             _editing = State(initialValue: newNote)
             _hasShownList = State(initialValue: false)
-            _didApplyInitialEmptyAutoNew = State(initialValue: newNote)
+            _didApplyInitialEmptyAutoNew = State(initialValue: newNote || !autoEnterNewWhenEmpty)
         }
     }
 
@@ -649,8 +654,17 @@ public struct RoomNotesView: View {
         let note = notes.first(where: { $0.id == noteID })
         return VStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
-                RoundedRectangle(cornerRadius: 2).fill(noteColor.opacity(0.65))
-                    .frame(width: 32, height: 4).padding(.horizontal, 14).padding(.top, 12)
+                HStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 2).fill(noteColor.opacity(0.65))
+                        .frame(width: 32, height: 4)
+                    Spacer()
+                    if note?.isCompleted != true {
+                        editorPinButton(note: note)
+                    }
+                }
+                .padding(.leading, 14)
+                .padding(.trailing, 6)
+                .padding(.top, 6)
                 AgentNoteTextEditor(
                     content: $draft,
                     selectAll: noteID != nil,
@@ -703,6 +717,32 @@ public struct RoomNotesView: View {
             editorActionBar(note: note)
         }
         .padding(.horizontal, 16).padding(.bottom, 16)
+    }
+
+    private func editorPinButton(note: RoomNoteSummary?) -> some View {
+        let isPinned = note?.isPinned == true
+        let unavailable = noteID != nil && note == nil
+        let supported = access.supportsPinning()
+        let disabled = unavailable || !supported || !hasContent || note?.isCompleted == true || importingImages || choosingImages || busy || sendingToTerminal
+        let helpText = !supported
+            ? "Update the Host Mac to pin Room notes."
+            : isPinned ? "Unpin Note" : "Pin Note"
+        return Button {
+            Task { await togglePin(note) }
+        } label: {
+            (isPinned ? Symbols.pinFill : Symbols.pin).image
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(isPinned ? Color.orange : .secondary)
+                .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .disabled(disabled)
+        .help(helpText)
+        .accessibilityLabel(isPinned ? "Unpin Note" : "Pin Note")
+        .accessibilityValue(isPinned ? "Pinned" : "Not pinned")
+        .accessibilityHint(helpText)
+        .accessibilityIdentifier("agent-note-editor-pin")
     }
 
     private func editorActionBar(note: RoomNoteSummary?) -> some View {
@@ -1007,6 +1047,7 @@ public struct RoomNotesView: View {
                     isEnabled: !editing && contentRequest == nil && !busy && !sendingToTerminal,
                     canChangeStatus: canChangeStatus,
                     supportsStatus: access.supportsStatus(),
+                    supportsPinning: access.supportsPinning(),
                     hasTerminalSender: terminalSender != nil,
                     terminalAvailable: terminalSender?.isAvailable ?? false,
                     terminalCanSendImages: terminalSender?.canSendImages() ?? false,
@@ -1023,6 +1064,7 @@ public struct RoomNotesView: View {
                     onSendToTerminal: { sendCardToTerminal($0) },
                     onAdvance: { note in Task { await advanceStatus(note) } },
                     onRevert: { note in Task { await revertStatus(note) } },
+                    onTogglePin: { note in Task { await togglePin(note) } },
                     onDelete: { activeAlert = .delete($0) }
                 )
             )
@@ -1050,6 +1092,11 @@ public struct RoomNotesView: View {
             .accessibilityValue(noteAccessibilityValue(note, selected: isSelected))
             .accessibilityIdentifier("agent-note-open-\(note.id)")
             .accessibilityActions {
+                if !note.isCompleted, access.supportsPinning() {
+                    Button(note.isPinned ? "Unpin Note" : "Pin Note") {
+                        Task { await togglePin(note) }
+                    }
+                }
                 if let previous {
                     Button(previous.revertActionTitle) {
                         Task { await revertStatus(note) }
@@ -1060,6 +1107,31 @@ public struct RoomNotesView: View {
                         sendCardToTerminal(note)
                     }
                     .disabled(!terminalSender.isAvailable || (note.imageID != nil && !terminalSender.canSendImages()))
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if !note.isCompleted {
+                    let pinSupported = access.supportsPinning()
+                    let pinTitle = note.isPinned ? "Unpin Note" : "Pin Note"
+                    Button {
+                        Task { await togglePin(note) }
+                    } label: {
+                        (note.isPinned ? Symbols.pinFill : Symbols.pin).image
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(note.isPinned ? Color.orange : .secondary)
+                            .frame(
+                                width: RoomNoteCompactCardMetrics.pinButtonSize,
+                                height: RoomNoteCompactCardMetrics.pinButtonSize
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!pinSupported || busy || sendingToTerminal)
+                    .help(pinSupported ? pinTitle : "Update the Host Mac to pin Room notes.")
+                    .accessibilityLabel(pinTitle)
+                    .accessibilityValue(note.isPinned ? "Pinned" : "Not pinned")
+                    .accessibilityIdentifier("agent-note-pin-\(note.id)")
+                    .padding(RoomNoteCompactCardMetrics.pinTopPadding)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
@@ -1083,6 +1155,12 @@ public struct RoomNotesView: View {
                     .disabled(!terminalSender.isAvailable || (note.imageID != nil && !terminalSender.canSendImages()))
                 }
                 Divider()
+                if !note.isCompleted {
+                    Button { Task { await togglePin(note) } } label: {
+                        Label(note.isPinned ? "Unpin Note" : "Pin Note", symbol: note.isPinned ? .pinSlash : .pin)
+                    }
+                    .disabled(!access.supportsPinning())
+                }
                 Button(nextStatus(for: note).actionTitle) { Task { await advanceStatus(note) } }
                     .disabled(!canChangeStatus)
                 if let previous {
@@ -1121,6 +1199,9 @@ public struct RoomNotesView: View {
     #if !os(macOS)
         private func noteAccessibilityValue(_ note: RoomNoteSummary, selected: Bool) -> String {
             var value = note.status.title
+            if note.isPinned {
+                value += ", Pinned"
+            }
             if let date = note.reminderDate {
                 value += ", Reminder date: \(date.description)"
             }
@@ -1471,6 +1552,10 @@ public struct RoomNotesView: View {
     private func discardUnsavedDraft() {
         guard canDiscardUnsavedDraft, !busy, !sendingToTerminal, !importingImages, !choosingImages else { return }
         if noteID != nil {
+            if let note = notes.first(where: { $0.id == noteID }) {
+                applyListFilterOnEditorExit(for: note)
+            }
+            returnToActiveOnExit = false
             draft = originalContent ?? RoomNoteContent()
             draftReminderDate = originalReminderDate
             error = nil
@@ -1483,6 +1568,7 @@ public struct RoomNotesView: View {
             }
             return
         }
+        returnToActiveOnExit = false
         didApplyInitialEmptyAutoNew = true
         draft = RoomNoteContent()
         draftReminderDate = nil
@@ -1508,6 +1594,7 @@ public struct RoomNotesView: View {
             activeAlert = nil
             didApplyInitialEmptyAutoNew = true
             guard await saveDraft() else { return false }
+            returnToActiveOnExit = false
             noteID = nil
             originalContent = nil
             originalReminderDate = nil
@@ -1530,14 +1617,27 @@ public struct RoomNotesView: View {
             }
             guard await saveDraft() else { return false }
             if editing, let note = notes.first(where: { $0.id == noteID }) {
-                showingDone = note.isCompleted
-                selectedIndex = visibleNotes.firstIndex(where: { $0.id == note.id }) ?? 0
+                applyListFilterOnEditorExit(for: note)
             } else if editing, !hasContent {
                 reconcileListFilterAfterCancelledNewNote()
             }
+            returnToActiveOnExit = false
             editing = false
             listFocused = true
             return true
+        }
+    }
+
+    private func applyListFilterOnEditorExit(for note: RoomNoteSummary) {
+        let targetShowingDone = showingDone && !returnToActiveOnExit && note.isCompleted
+        if showingDone != targetShowingDone {
+            showingDone = targetShowingDone
+            selectedIndex = 0
+        }
+        if let index = visibleNotes.firstIndex(where: { $0.id == note.id }) {
+            selectedIndex = index
+        } else {
+            selectedIndex = min(selectedIndex, max(0, visibleNotes.count - 1))
         }
     }
 
@@ -1564,6 +1664,7 @@ public struct RoomNotesView: View {
 
     private func openContent(_ note: RoomNote) {
         didApplyInitialEmptyAutoNew = true
+        returnToActiveOnExit = false
         originalContent = note.content
         originalReminderDate = note.reminderDate
         draftReminderDate = note.reminderDate
@@ -1579,6 +1680,7 @@ public struct RoomNotesView: View {
                 try await updateNotes(.delete(id: note.id))
                 if noteID == note.id {
                     didApplyInitialEmptyAutoNew = true
+                    returnToActiveOnExit = false
                     noteID = nil
                     originalContent = nil
                     originalReminderDate = nil
@@ -1649,6 +1751,37 @@ public struct RoomNotesView: View {
                 try await updateNotes(operation)
                 if editing {
                     // Keep the user in the editor with updated status and draft preserved.
+                    returnToActiveOnExit = targetStatus == .done
+                    noteID = note.id
+                    originalReminderDate = notes.first(where: { $0.id == note.id })?.reminderDate
+                    draftReminderDate = originalReminderDate
+                } else if presented {
+                    listFocused = true
+                }
+                error = nil
+                return true
+            } catch {
+                self.error = error.localizedDescription
+                return false
+            }
+        }
+    }
+
+    private func togglePin(_ selectedNote: RoomNoteSummary?) async {
+        guard presented, !importingImages, !choosingImages, contentRequest == nil else { return }
+        await runMutation {
+            if editing {
+                guard await saveDraft() else { return false }
+            }
+            let targetID = selectedNote?.id ?? noteID
+            guard let targetID, let note = notes.first(where: { $0.id == targetID }) else { return true }
+            guard !note.isCompleted, access.supportsPinning() else { return true }
+            if let selectedNote, note.isPinned != selectedNote.isPinned {
+                return true
+            }
+            do {
+                try await updateNotes(.setPinned(id: note.id, pinned: !note.isPinned))
+                if editing {
                     noteID = note.id
                     originalReminderDate = notes.first(where: { $0.id == note.id })?.reminderDate
                     draftReminderDate = originalReminderDate
@@ -1804,7 +1937,10 @@ struct RoomNoteCardStatusOverlay: View {
                     .font(.system(size: 22, weight: .medium))
                     .foregroundStyle(.secondary)
                     .background(.background.opacity(0.85), in: Circle())
-                    .frame(width: 44, height: 44)
+                    .frame(
+                        width: RoomNoteCompactCardMetrics.statusButtonSize,
+                        height: RoomNoteCompactCardMetrics.statusButtonSize
+                    )
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1815,7 +1951,23 @@ struct RoomNoteCardStatusOverlay: View {
             .accessibilityHint(nextActionTitle)
             .accessibilityIdentifier("agent-note-done-\(noteID)")
         }
-        .padding(4)
+        .padding(RoomNoteCompactCardMetrics.statusBottomPadding)
+    }
+}
+
+enum RoomNoteCompactCardMetrics {
+    static let minimumHeight: CGFloat = 100
+    static let pinButtonSize: CGFloat = 44
+    static let pinTopPadding: CGFloat = 2
+    static let statusButtonSize: CGFloat = 44
+    static let statusBottomPadding: CGFloat = 4
+
+    static var pinVerticalRange: ClosedRange<CGFloat> {
+        pinTopPadding...(pinTopPadding + pinButtonSize)
+    }
+
+    static func statusVerticalRange(cardHeight: CGFloat = minimumHeight) -> ClosedRange<CGFloat> {
+        (cardHeight - statusBottomPadding - statusButtonSize)...(cardHeight - statusBottomPadding)
     }
 }
 
@@ -1859,6 +2011,9 @@ struct AgentNoteCard: View {
                         .background(Color.primary.opacity(0.06), in: Capsule())
                         .lineLimit(1)
                 }
+                if !note.isCompleted {
+                    Color.clear.frame(width: 30, height: 1)
+                }
             }
             if note.imageID != nil {
                 let previewHeight: CGFloat = compactList ? 120 : 96
@@ -1893,7 +2048,7 @@ struct AgentNoteCard: View {
             }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, minHeight: compactList ? 92 : 168, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: compactList ? RoomNoteCompactCardMetrics.minimumHeight : 168, alignment: .topLeading)
         .background(AgentNotePaper(color: color, highlighted: due))
         .clipShape(RoundedRectangle(cornerRadius: 13))
         .overlay(

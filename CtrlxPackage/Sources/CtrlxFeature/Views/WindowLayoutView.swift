@@ -1026,6 +1026,7 @@
                         access: presentation.access,
                         title: presentation.title,
                         newNote: presentation.newNote,
+                        autoEnterNewWhenEmpty: presentation.autoEnterNewWhenEmpty,
                         terminalSender: presentation.terminalSender,
                         close: { fallbackNotesPresentation = nil }
                     )

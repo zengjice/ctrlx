@@ -127,6 +127,7 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsRoomNoteCompletion = false
     public private(set) var hostSupportsRoomNoteStatus = false
     public private(set) var hostSupportsRoomNoteDates = false
+    public private(set) var hostSupportsRoomNotePinning = false
     public private(set) var hostSupportsRoomNoteSync = false
     public private(set) var hostSupportsRoomNoteCatalog = false
     let roomNotesCache = RoomNotesMemoryCache()
@@ -506,6 +507,7 @@ final public class ViewerRelayClient {
             hostSupportsRoomNoteCompletion = false
             hostSupportsRoomNoteStatus = false
             hostSupportsRoomNoteDates = false
+            hostSupportsRoomNotePinning = false
             hostSupportsRoomNoteSync = false
             hostSupportsRoomNoteCatalog = false
             roomNotesCache.reset()
@@ -822,8 +824,15 @@ final public class ViewerRelayClient {
                 guard hostSupportsRoomNoteStatus else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use pending acceptance for Room notes.")) }
             case .setReminderDate:
                 guard hostSupportsRoomNoteDates else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to set Room note reminder dates.")) }
-            case let .importLegacy(notes) where notes.contains(where: { $0.reminderDate != nil }):
-                guard hostSupportsRoomNoteDates else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to import notes with reminder dates.")) }
+            case .setPinned:
+                guard hostSupportsRoomNotePinning else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to pin Room notes.")) }
+            case let .importLegacy(notes):
+                if notes.contains(where: { $0.reminderDate != nil }) {
+                    guard hostSupportsRoomNoteDates else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to import notes with reminder dates.")) }
+                }
+                if notes.contains(where: { $0.pinnedAt != nil }) {
+                    guard hostSupportsRoomNotePinning else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to import pinned Room notes.")) }
+                }
             default: break
             }
         case .resourceTab where !hostSupportsIndependentResources:
@@ -1848,6 +1857,7 @@ final public class ViewerRelayClient {
             hostSupportsRoomNoteCompletion = sessionState.supportsRoomNoteCompletion == true
             hostSupportsRoomNoteStatus = sessionState.supportsRoomNoteStatus == true
             hostSupportsRoomNoteDates = sessionState.supportsRoomNoteDates == true
+            hostSupportsRoomNotePinning = sessionState.supportsRoomNotePinning == true
             hostSupportsRoomNoteSync = sessionState.supportsRoomNoteSync == true
             hostSupportsRoomNoteCatalog = sessionState.supportsRoomNoteCatalog == true
             hostSupportsArchivedAgents = sessionState.supportsArchivedAgents == true
@@ -2665,6 +2675,7 @@ final public class ViewerRelayClient {
             hostSupportsRoomNoteCompletion = false
             hostSupportsRoomNoteStatus = false
             hostSupportsRoomNoteDates = false
+            hostSupportsRoomNotePinning = false
             hostSupportsRoomNoteSync = false
             hostSupportsRoomNoteCatalog = false
             roomNotesCache.reset()
