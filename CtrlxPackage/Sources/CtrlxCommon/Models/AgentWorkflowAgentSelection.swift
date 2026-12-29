@@ -1433,7 +1433,8 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
         searchQuery: String = "",
         availableOnly: Bool = true,
         sameDirectoryOnly: Bool = false,
-        selectedPluginID: String? = nil
+        selectedPluginID: String? = nil,
+        hostNamesByHostID: [UUID: String] = [:]
     ) -> Self {
         let uniqueInstances = AgentWorkflowRoomGroup.deduplicated(instances)
         let otherAgentIDs = Set(
@@ -1547,9 +1548,11 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
             let statusTerm = occupancy.occupyingRun(for: instance) != nil
                 ? "In use"
                 : (instance.readiness == .ready && !occupancy.isKnown ? "Status unverified" : instance.readiness.shortTitle)
+            let hostName = hostNamesByHostID[instance.hostID] ?? ""
             return [
                 instance.displayName,
                 roomName,
+                hostName,
                 instance.workingDirectory,
                 instance.paneID,
                 instance.pluginID,

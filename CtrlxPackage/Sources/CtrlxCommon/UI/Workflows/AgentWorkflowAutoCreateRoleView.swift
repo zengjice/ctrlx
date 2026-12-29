@@ -8,10 +8,13 @@ struct AgentWorkflowAutoCreateRoleView: View {
     let role: AgentWorkflowParticipant
     let initial: AgentWorkflowAgentLaunchSpec?
     var workflowWorkingDirectory: String?
+    var availableHosts: [(id: UUID, name: String)] = []
+    var launchCatalogsByHostID: [UUID: AgentWorkflowLaunchCatalog] = [:]
     var allowsRemoval = true
     let onSave: (AgentWorkflowAgentLaunchSpec?) -> Void
     @Environment(\.dismiss) private var dismiss
 
+    @State private var targetHostID: UUID?
     @State private var pluginID: String
     @State private var providerID: String?
     @State private var modelID: String
@@ -47,6 +50,8 @@ struct AgentWorkflowAutoCreateRoleView: View {
         role: AgentWorkflowParticipant,
         initial: AgentWorkflowAgentLaunchSpec?,
         workflowWorkingDirectory: String? = nil,
+        availableHosts: [(id: UUID, name: String)] = [],
+        launchCatalogsByHostID: [UUID: AgentWorkflowLaunchCatalog] = [:],
         allowsRemoval: Bool = true,
         onSave: @escaping (AgentWorkflowAgentLaunchSpec?) -> Void
     ) {
@@ -55,8 +60,11 @@ struct AgentWorkflowAutoCreateRoleView: View {
         self.role = role
         self.initial = initial
         self.workflowWorkingDirectory = workflowWorkingDirectory
+        self.availableHosts = availableHosts
+        self.launchCatalogsByHostID = launchCatalogsByHostID
         self.allowsRemoval = allowsRemoval
         self.onSave = onSave
+        self._targetHostID = State(initialValue: initial?.hostID)
         self._pluginID = State(initialValue: initial?.pluginID ?? "")
         self._providerID = State(initialValue: initial?.providerID)
         self._modelID = State(initialValue: initial?.modelSelection?.model ?? "")
@@ -102,7 +110,8 @@ struct AgentWorkflowAutoCreateRoleView: View {
             destination: destination,
             session: destination == .existingRoom ? session : nil,
             workingDirectory: trimmedDir.isEmpty ? nil : trimmedDir,
-            roomName: destination == .newRoom && !trimmedRoom.isEmpty ? trimmedRoom : nil
+            roomName: destination == .newRoom && !trimmedRoom.isEmpty ? trimmedRoom : nil,
+            hostID: targetHostID
         )
     }
 
@@ -211,6 +220,18 @@ struct AgentWorkflowAutoCreateRoleView: View {
                 }
 
                 Section("Destination") {
+                    if availableHosts.count > 1 || targetHostID != nil {
+                        Picker("Target Host", selection: $targetHostID) {
+                            Text("Coordinator Host (default)").tag(UUID?.none)
+                            ForEach(availableHosts, id: \.id) { host in
+                                Text(host.name).tag(Optional(host.id))
+                            }
+                            if let targetHostID, !availableHosts.contains(where: { $0.id == targetHostID }) {
+                                Text("Saved Host").tag(Optional(targetHostID))
+                            }
+                        }
+                        .accessibilityIdentifier("workflow-autocreate-host")
+                    }
                     Picker("Room", selection: $destination) {
                         ForEach(AgentWorkflowAgentLaunchSpec.Destination.allCases, id: \.self) { option in
                             Text(option.title).tag(option)
@@ -311,11 +332,21 @@ struct AgentWorkflowAutoCreateRoleView: View {
         #if os(macOS)
         .frame(minWidth: 460, idealWidth: 520, minHeight: 460, idealHeight: 560)
         #endif
-        .task { await loadInitialCatalog() }
-        .task(id: "\(pluginID)|\(providerID ?? "")|\(modelReloadToken)") {
+        .task(id: targetHostID ?? hostID) { await loadInitialCatalog() }
+        .onChange(of: targetHostID) { oldValue, newValue in
+            guard oldValue != newValue else { return }
+            session = nil
+        }
+        .task(id: "\(targetHostID?.uuidString ?? hostID.uuidString)|\(pluginID)|\(providerID ?? "")|\(modelReloadToken)") {
             guard !pluginID.isEmpty else {
                 models = []
                 modelsUnavailableReason = nil
+                return
+            }
+            let effectiveHost = targetHostID ?? hostID
+            if effectiveHost != hostID {
+                models = []
+                modelsUnavailableReason = "Model options for remote Hosts are validated on launch; leave default or enter a model on the Coordinator."
                 return
             }
             await loadModels(refresh: modelReloadToken > 0)
@@ -346,6 +377,18 @@ struct AgentWorkflowAutoCreateRoleView: View {
     }
 
     private func loadInitialCatalog() async {
+        let effectiveHostID = targetHostID ?? hostID
+        if effectiveHostID != hostID, let remoteCatalog = launchCatalogsByHostID[effectiveHostID] {
+            catalog = remoteCatalog
+            if pluginID.isEmpty, let preferred = remoteCatalog.engines.first(where: { $0.unavailableReason == nil }) ?? remoteCatalog.engines.first {
+                pluginID = preferred.id
+                providerID = preferred.defaultProviderID
+            }
+            if destination == .existingRoom, session == nil, let first = remoteCatalog.sessions.first {
+                session = AgentWorkflowSessionReference(first.identity)
+            }
+            return
+        }
         guard !loadingCatalog else { return }
         loadingCatalog = true
         error = nil

@@ -137,6 +137,10 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsArchivedAgents = false
     public private(set) var archivedAgentsRevision: UUID?
     public let archivedAgentsCache = ArchivedAgentsMemoryCache()
+    public private(set) var hostSupportsWorkspaceProjects = false
+    public private(set) var hostWorkspaceProjectsRevision: Int?
+    public private(set) var hostProjectWorkflowVersion: Int?
+    public var onProjectsChanged: (@MainActor @Sendable (Int) -> Void)?
 
     public private(set) var hostSupportsIndependentResources = false
     public private(set) var hostSupportsResourceAuthorization = false
@@ -512,6 +516,9 @@ final public class ViewerRelayClient {
             hostSupportsArchivedAgents = false
             archivedAgentsRevision = nil
             archivedAgentsCache.reset()
+            hostSupportsWorkspaceProjects = false
+            hostWorkspaceProjectsRevision = nil
+            hostProjectWorkflowVersion = nil
             hostSupportsIndependentResources = false
             hostSupportsResourceAuthorization = false
         }
@@ -795,6 +802,8 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host to use shared Room notes."))
         case .manageArchivedAgents where !hostSupportsArchivedAgents:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use Archived Agent Tabs."))
+        case .manageWorkspaceProjects where !hostSupportsWorkspaceProjects:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to manage self-hosted Projects."))
         case let .killTmuxWindow(spec) where (spec.skipArchive == true || spec.archiveNote != nil) && !hostSupportsArchivedAgents:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing tabs."))
         case let .killTmuxSession(spec) where (spec.skipArchive == true || spec.archiveNote != nil) && !hostSupportsArchivedAgents:
@@ -846,6 +855,8 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to manage Agent workflows."))
         case let .manageAgentWorkflows(spec) where spec.operation.requiresAcknowledgeCompletedCapability && !hostSupportsAcknowledgeCompletedWorkflows:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to mark all completed workflows read."))
+        case let .manageAgentWorkflows(spec) where spec.operation.requiresProjectWorkflowCapability && hostProjectWorkflowVersion != AgentWorkflowWire.projectWorkflowVersion:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use cross-Host Project workflows."))
         case .trustAgentHooks where !hostSupportsAgentHookTrust:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to approve hooks from CtrlX."))
         case .setAgentModelShortcuts where !hostSupportsSharedAgentModelShortcuts:
@@ -1222,6 +1233,8 @@ final public class ViewerRelayClient {
         case let .manageOrbieChat(spec):
             return (try? await sendCommand(spec, paneId: paneId).get())?.success == true
         case let .manageAgentWorkflows(spec):
+            return (try? await sendCommand(spec, paneId: "").get())?.success == true
+        case let .manageWorkspaceProjects(spec):
             return (try? await sendCommand(spec, paneId: "").get())?.success == true
         case let .trustAgentHooks(spec):
             return (try? await sendCommand(spec, paneId: paneId).get())?.success == true
@@ -1852,6 +1865,13 @@ final public class ViewerRelayClient {
             hostSupportsRoomNoteCatalog = sessionState.supportsRoomNoteCatalog == true
             hostSupportsArchivedAgents = sessionState.supportsArchivedAgents == true
             archivedAgentsRevision = sessionState.archivedAgentsRevision
+            hostSupportsWorkspaceProjects = sessionState.supportsWorkspaceProjects == true
+            let previousProjectsRevision = hostWorkspaceProjectsRevision
+            hostWorkspaceProjectsRevision = sessionState.workspaceProjectsRevision
+            if let nextRevision = sessionState.workspaceProjectsRevision, nextRevision != previousProjectsRevision {
+                onProjectsChanged?(nextRevision)
+            }
+            hostProjectWorkflowVersion = sessionState.projectWorkflowProtocolVersion
             hostSupportsIndependentResources = sessionState.independentResources != nil
             hostSupportsResourceAuthorization = sessionState.supportsResourceAuthorization == true
             hostSupportsRepositoryFileLinks = sessionState.supportsRepositoryFileLinks == true
@@ -2147,6 +2167,10 @@ final public class ViewerRelayClient {
             guard relaySupportsTransport, connectionGeneration.isCurrent(generation), webSocketTask === task else { return }
             relayTransportConfig = config
             await applyNegotiatedTransportConfig()
+
+        case let .projectsChanged(change):
+            guard connectionGeneration.isCurrent(generation), webSocketTask === task else { return }
+            onProjectsChanged?(change.revision)
 
         case let .pushTokenRegistered(response):
             if response.success {
@@ -2671,6 +2695,9 @@ final public class ViewerRelayClient {
             hostSupportsArchivedAgents = false
             archivedAgentsRevision = nil
             archivedAgentsCache.reset()
+            hostSupportsWorkspaceProjects = false
+            hostWorkspaceProjectsRevision = nil
+            hostProjectWorkflowVersion = nil
             sharedReads.reset()
             readCache.reset()
             let retiredTransport = peerTransport

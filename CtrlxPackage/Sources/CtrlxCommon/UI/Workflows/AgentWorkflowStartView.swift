@@ -59,6 +59,7 @@ struct AgentWorkflowStartView: View {
     @State private var creationSheetID = UUID()
     @State private var lateImportGuard = LateImportGuard()
     @State private var instances: [AgentWorkflowInstance] = []
+    @State private var projectCatalog: AgentWorkflowProjectCatalog?
     @State private var hasLoadedInstances = false
     @State private var launchCatalog: AgentWorkflowLaunchCatalog?
     @State private var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
@@ -235,7 +236,8 @@ struct AgentWorkflowStartView: View {
             definition: definition,
             instances: instances,
             sessionDirectories: sessionDirectories,
-            homeDirectory: endpoint.hostHomeDirectory
+            homeDirectory: endpoint.hostHomeDirectory,
+            homeDirectoriesByHostID: projectCatalog?.homeDirectoriesByHostID ?? [:]
         )
     }
 
@@ -403,6 +405,8 @@ struct AgentWorkflowStartView: View {
                         role: role,
                         initial: definition.launchSpec(for: role.id),
                         workflowWorkingDirectory: definition.workingDirectory,
+                        availableHosts: (projectCatalog?.hosts ?? []).map { ($0.hostID, $0.hostName) },
+                        launchCatalogsByHostID: projectCatalog?.launchCatalogsByHostID ?? [:],
                         allowsRemoval: false
                     ) { spec in
                         updateRoleAssignment(for: role.id) { $0.setLaunchSpec(spec, for: role.id) }
@@ -425,6 +429,7 @@ struct AgentWorkflowStartView: View {
                         savedDefinition: savedDefinition,
                         historyAnchorAgentID: effectiveHistoryAnchorAgentID(for: role.id),
                         recentRuns: recentWorkflowRuns,
+                        hostNamesByHostID: projectCatalog?.hostNamesByHostID ?? [:],
                         isPopover: false,
                         refreshing: refreshingAgents,
                         error: agentError,
@@ -739,6 +744,24 @@ struct AgentWorkflowStartView: View {
                 let currentDirectoryCheck = directoryCheck
                 if !definition.agents.isEmpty {
                     Section {
+                        if let catalog = projectCatalog {
+                            let hostIssues = catalog.hosts.filter { !$0.isConnected || !$0.isAuthorized || $0.issue != nil }
+                            if !hostIssues.isEmpty {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(hostIssues) { host in
+                                        let detail = host.issue ?? (
+                                            !host.isConnected
+                                                ? "\(host.hostName) is offline."
+                                                : "Enable Project Workflow Delegation on \(host.hostName) in Settings → Remote Access."
+                                        )
+                                        Label(detail, symbol: .exclamationmarkTriangle)
+                                            .font(.caption)
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                                .accessibilityIdentifier("workflow-start-project-host-issues")
+                            }
+                        }
                         roomQuickFillBar(definition: definition)
                         if let legacyBlock = legacyHostDirectoryVerificationBlockMessage {
                             VStack(alignment: .leading, spacing: 6) {
@@ -816,6 +839,7 @@ struct AgentWorkflowStartView: View {
                             savedDefinition: savedDefinition,
                             historyAnchorAgentID: { effectiveHistoryAnchorAgentID(for: $0) },
                             recentRuns: recentWorkflowRuns,
+                            hostNamesByHostID: projectCatalog?.hostNamesByHostID ?? [:],
                             compact: true,
                             unassignedRoleIDs: unassignedRoleIDs,
                             sameDirectorySuggestions: sameDirectorySuggestions,
@@ -1683,6 +1707,7 @@ struct AgentWorkflowStartView: View {
             try Task.checkCancellation()
 
             var preloadedInstances: [AgentWorkflowInstance]?
+            var preloadedProjectCatalog: AgentWorkflowProjectCatalog?
             var preloadedInstancesError: String?
             var preloadedOccupancy: AgentWorkflowOccupancy?
             var preloadedRecentRuns: [AgentWorkflowRecentRun]?
@@ -1698,9 +1723,9 @@ struct AgentWorkflowStartView: View {
                 && preFetchDraft != nil
             if shouldPreloadInstancesForPrebind {
                 didAttemptPreloadInstances = true
-                async let instancesResult: Result<[AgentWorkflowInstance], Error> = {
+                async let instancesResult: Result<([AgentWorkflowInstance], AgentWorkflowProjectCatalog?), Error> = {
                     do {
-                        return .success(try await endpoint.instances(hostID: hostID))
+                        return .success(try await fetchCatalogInstances(for: value))
                     } catch {
                         return .failure(error)
                     }
@@ -1715,8 +1740,9 @@ struct AgentWorkflowStartView: View {
                 let (loadedInstances, loadedRuns) = await (instancesResult, runsResult)
                 try Task.checkCancellation()
                 switch loadedInstances {
-                case let .success(values):
-                    preloadedInstances = values
+                case let .success(loaded):
+                    preloadedInstances = loaded.0
+                    preloadedProjectCatalog = loaded.1
                 case let .failure(error):
                     if error is CancellationError { throw CancellationError() }
                     preloadedInstancesError = error.localizedDescription
@@ -1776,9 +1802,10 @@ struct AgentWorkflowStartView: View {
             } else if shouldPreloadInstancesForLegacyDraft {
                 didAttemptPreloadInstances = true
                 do {
-                    let values = try await endpoint.instances(hostID: hostID)
+                    let loaded = try await fetchCatalogInstances(for: value)
                     try Task.checkCancellation()
-                    preloadedInstances = values
+                    preloadedInstances = loaded.0
+                    preloadedProjectCatalog = loaded.1
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -1819,6 +1846,8 @@ struct AgentWorkflowStartView: View {
             isRestoringState = true
             if let preloadedInstances {
                 instances = preloadedInstances
+                projectCatalog = preloadedProjectCatalog
+                mergeProjectSessionDirectories(from: preloadedProjectCatalog)
                 hasLoadedInstances = true
                 agentError = nil
             } else if let preloadedInstancesError {
@@ -1954,14 +1983,30 @@ struct AgentWorkflowStartView: View {
         }
     }
 
+    private func fetchCatalogInstances(
+        for targetDefinition: AgentWorkflowDefinition?
+    ) async throws -> ([AgentWorkflowInstance], AgentWorkflowProjectCatalog?) {
+        if let projectID = targetDefinition?.projectID {
+            let response = try await endpoint.request(.projectCatalog(projectID: projectID), hostID: hostID)
+            let catalog = response.projectCatalog
+            return (catalog?.instances ?? response.instances?.items ?? [], catalog)
+        }
+        return (try await endpoint.instances(hostID: hostID), nil)
+    }
+
     @discardableResult
     private func refreshInstances(clearingDirectoryRejection: Bool = true) async -> Bool {
         guard !refreshingAgents else { return false }
         refreshingAgents = true
         defer { refreshingAgents = false }
+        let requestedProjectID = (definition ?? savedDefinition)?.projectID
         do {
-            let values = try await endpoint.instances(hostID: hostID)
+            let loaded = try await fetchCatalogInstances(for: definition ?? savedDefinition)
             try Task.checkCancellation()
+            guard (definition ?? savedDefinition)?.projectID == requestedProjectID else { return false }
+            let values = loaded.0
+            projectCatalog = loaded.1
+            mergeProjectSessionDirectories(from: loaded.1)
             instances = values
             hasLoadedInstances = true
             if let saved = savedDefinition, saved.usesRoles != true {
@@ -2071,6 +2116,16 @@ struct AgentWorkflowStartView: View {
                     map[ref] = session.directory
                 }
             }
+            if let catalog = projectCatalog {
+                for remoteCatalog in catalog.launchCatalogsByHostID.values {
+                    for session in remoteCatalog.sessions {
+                        let ref = AgentWorkflowSessionReference(session.identity)
+                        if map[ref] == nil {
+                            map[ref] = session.directory
+                        }
+                    }
+                }
+            }
             if !map.isEmpty {
                 sessionDirectories = map
             }
@@ -2097,6 +2152,16 @@ struct AgentWorkflowStartView: View {
                     map[ref] = session.directory
                 }
             }
+            if let catalog = projectCatalog {
+                for remoteCatalog in catalog.launchCatalogsByHostID.values {
+                    for session in remoteCatalog.sessions {
+                        let ref = AgentWorkflowSessionReference(session.identity)
+                        if map[ref] == nil {
+                            map[ref] = session.directory
+                        }
+                    }
+                }
+            }
             sessionDirectories = map
             hasLoadedSessionDirectories = true
             sessionDirectoriesError = nil
@@ -2114,6 +2179,24 @@ struct AgentWorkflowStartView: View {
                 sessionDirectoriesError = error.localizedDescription
             }
             return false
+        }
+    }
+
+    private func mergeProjectSessionDirectories(from catalog: AgentWorkflowProjectCatalog?) {
+        guard let catalog else { return }
+        var merged = sessionDirectories
+        var changed = false
+        for remoteCatalog in catalog.launchCatalogsByHostID.values {
+            for session in remoteCatalog.sessions {
+                let ref = AgentWorkflowSessionReference(session.identity)
+                if merged[ref] == nil {
+                    merged[ref] = session.directory
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            sessionDirectories = merged
         }
     }
 

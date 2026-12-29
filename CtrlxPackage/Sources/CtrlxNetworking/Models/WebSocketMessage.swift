@@ -86,6 +86,10 @@ public enum WebSocketMessage: Codable, Sendable {
     /// so active transport windows and download policies adapt without reconnecting.
     case relayTransportConfig(RelayTransportConfig)
 
+    /// Server notifies connected peers belonging to the same Relay account when
+    /// Project metadata or membership changes (zero workspace/business payload).
+    case projectsChanged(WorkspaceProjectsChangeNotification)
+
     /// Ping to keep connection alive
     case ping
 
@@ -235,6 +239,7 @@ public extension WebSocketMessage {
         case quickPhraseSync
         case egressTunnel
         case relayTransportConfig
+        case projectsChanged
         case ping
         case pong
         case error
@@ -308,6 +313,8 @@ public extension WebSocketMessage {
             self = try .egressTunnel(container.decode(EgressTunnelMessage.self, forKey: .payload))
         case .relayTransportConfig:
             self = try .relayTransportConfig(container.decode(RelayTransportConfig.self, forKey: .payload))
+        case .projectsChanged:
+            self = try .projectsChanged(container.decode(WorkspaceProjectsChangeNotification.self, forKey: .payload))
         case .ping:
             self = .ping
         case .pong:
@@ -401,6 +408,9 @@ public extension WebSocketMessage {
         case let .relayTransportConfig(payload):
             try container.encode(MessageType.relayTransportConfig, forKey: .type)
             try container.encode(payload, forKey: .payload)
+        case let .projectsChanged(payload):
+            try container.encode(MessageType.projectsChanged, forKey: .type)
+            try container.encode(payload, forKey: .payload)
         case .ping:
             try container.encode(MessageType.ping, forKey: .type)
         case .pong:
@@ -454,6 +464,7 @@ public extension WebSocketMessage {
         case .quickPhraseSync: MessageType.quickPhraseSync.rawValue
         case .egressTunnel: MessageType.egressTunnel.rawValue
         case .relayTransportConfig: MessageType.relayTransportConfig.rawValue
+        case .projectsChanged: MessageType.projectsChanged.rawValue
         case .ping: MessageType.ping.rawValue
         case .pong: MessageType.pong.rawValue
         case .error: MessageType.error.rawValue

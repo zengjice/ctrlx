@@ -41,12 +41,27 @@
         /// Host-owned desktop app update status and installer.
         let ctrlXAppUpdateService = CtrlXAppUpdateService()
 
+        /// Unified Workspace Projects client store (Relay account or self-hosted Primary Host).
+        /// Cache directory is configured from `ctrlxPaths.stateRoot` in `setupWorkspaceProjects()`
+        /// so isolated E2E instances and unit tests never touch the live user's cache on `init`.
+        public let workspaceProjectStore = WorkspaceProjectStore()
+
+        /// Local Primary Host durable Workspace Projects store (`<stateRoot>/projects.json`).
+        @ObservationIgnored var hostWorkspaceProjects: HostWorkspaceProjectStore?
+
         public enum MainSidebarTab: String, Equatable, Hashable, Sendable {
             case rooms
+            case projects
             case workflows
         }
 
+        public enum ActiveWorkspaceMode: Equatable, Hashable, Sendable {
+            case room
+            case project(UUID)
+        }
+
         public var mainSidebarTab: MainSidebarTab = .rooms
+        public var activeWorkspaceMode: ActiveWorkspaceMode = .room
         /// Incremented when an action requires the main window's sidebar to be expanded
         /// (e.g. `⌘⇧W`, notifications, `Open Run`, or `Show Rooms` while collapsed).
         public var revealMainSidebarRequest = 0
@@ -340,6 +355,8 @@
         @ObservationIgnored var agentChatIndex: AgentChatIndex?
         @ObservationIgnored var agentWorkflowNotifications: AgentWorkflowNotificationDelivery?
         @ObservationIgnored var agentWorkflowStore: AgentWorkflowStore?
+        @ObservationIgnored var agentWorkflowDelegatedStore: AgentWorkflowDelegatedStore?
+        @ObservationIgnored var agentWorkflowDelegatedRuntime: AgentWorkflowDelegatedRuntime?
         @ObservationIgnored var agentWorkflowPresentationTask: Task<Void, Never>?
 
         var agentWorkflowService: AgentWorkflowService?
@@ -1009,6 +1026,7 @@
             setupAgentTabAutoTitle()
             await setupAPIServer()
             await setupWorkspaceRecovery()
+            await setupWorkspaceProjects()
             await setupConnectedViewerManager()
             reconcilePendingArchivesAfterStartup()
             workspaceAgentDiscoveryComplete = true
@@ -4766,6 +4784,7 @@
                 for deviceID in deviceIDs {
                     await self.connectedViewerManager?.disconnect(from: deviceID)
                     await self.hostEgressGateway.resetViewer(viewerID: deviceID)
+                    try? await self.agentWorkflowDelegatedStore?.revokeCoordinator(pairID: deviceID)
                 }
             }
         }
@@ -5047,9 +5066,28 @@
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case let .manageAgentWorkflows(spec) = command.command {
-                    guard let self, let senderKeyID = connectionManager?.connection(for: viewerId)?.e2eeService.keyId else { return .failure(for: command.id, error: "Host unavailable.") }
+                    guard let self, let conn = connectionManager?.connection(for: viewerId) else { return .failure(for: command.id, error: "Host unavailable.") }
+                    let senderKeyID = conn.e2eeService.keyId
+                    let caller = conn.livePartnerIdentity.map {
+                        DelegatedWorkflowCaller(pairID: viewerId, publicKey: $0.publicKey, keyID: $0.keyID)
+                    }
                     do {
-                        return try await CommandResponseMessage(commandId: command.id, success: true, agentWorkflow: handleAgentWorkflowRequest(spec, operatorName: "Viewer \(senderKeyID.prefix(8))"))
+                        return try await CommandResponseMessage(
+                            commandId: command.id,
+                            success: true,
+                            agentWorkflow: handleAgentWorkflowRequest(
+                                spec,
+                                operatorName: "Viewer \(senderKeyID.prefix(8))",
+                                delegatedCaller: caller
+                            )
+                        )
+                    } catch { return .failure(for: command.id, error: error.localizedDescription) }
+                }
+                if case let .manageWorkspaceProjects(spec) = command.command {
+                    guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
+                    do {
+                        let response = try await self.handleManageWorkspaceProjects(spec)
+                        return CommandResponseMessage(commandId: command.id, success: true, workspaceProjects: response)
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case let .trustAgentHooks(spec) = command.command {
@@ -5868,7 +5906,10 @@
                     supportsAcknowledgeCompletedWorkflows: true,
                     supportsWorkflowDirectoryGuard: true,
                     supportsArchivedAgents: true,
-                    archivedAgentsRevision: await self?.archivedAgents.revision
+                    archivedAgentsRevision: await self?.archivedAgents.revision,
+                    supportsWorkspaceProjects: true,
+                    workspaceProjectsRevision: await self?.hostWorkspaceProjectsRevision(),
+                    projectWorkflowProtocolVersion: AgentWorkflowWire.projectWorkflowVersion
                 ).fittingUnreadCompletedWorkflows(unreadCompletedWorkflows, watermark: unreadCompletedWorkflowWatermark)
             }
 
@@ -5896,7 +5937,12 @@
                 guard let self else { return }
                 self.logger.info("Viewer unpaired remotely", metadata: ["pairId": "\(pairId)"])
                 self.settings.removePairing(id: pairId)
+                try? await self.agentWorkflowDelegatedStore?.revokeCoordinator(pairID: pairId)
                 await self.hostEgressGateway.resetViewer(viewerID: pairId)
+            }
+
+            connectionManager.onProjectsChanged = { [weak self] revision in
+                self?.workspaceProjectStore.handleRevisionHint(revision, fromPairID: nil)
             }
 
             Self.wirePaneRefresh(tmuxService: tmuxService, windowManager: windowManager, agentSimulator: agentSimulator, files: hostFileTabs, browser: agentBrowser, editors: editorSessionManager, updateResources: { [weak self] panes in
@@ -7075,6 +7121,25 @@
                         self.viewerWorkspaceRecovery.update(state, windows: self.detachedWindows)
                     }
                     store?.handleStateUpdate(state)
+                    if let self {
+                        let hostName = self.settings.getHostPairing(id: state.pairId)?.displayName ?? state.pairId
+                        self.workspaceProjectStore.handleRemoteHostSessionState(
+                            pairID: state.pairId,
+                            hostID: state.workspaceIdentity?.hostID,
+                            hostName: hostName,
+                            supportsWorkspaceProjects: state.supportsWorkspaceProjects == true,
+                            revision: state.workspaceProjectsRevision
+                        )
+                        let needsScopeProbe = self.workspaceProjectStore.needsRemoteScopeProbe(pairID: state.pairId)
+                        if
+                            needsScopeProbe
+                                || !self.workspaceProjectStore.isAuthoritativeOnline
+                                || (self.settings.primaryProjectHostPairID == state.pairId && self.workspaceProjectStore.source != .primaryRemoteHost(pairID: state.pairId, hostID: state.workspaceIdentity?.hostID ?? UUID(), hostName: hostName)) {
+                            Task { [weak self] in
+                                await self?.refreshWorkspaceProjectSource()
+                            }
+                        }
+                    }
                     guard let remoteEditorContentStore else { return }
                     let activeIds = Set(state.paneStates.values.compactMap { pane in
                         pane.editorSession.map { RemoteEditorContentStore.Key(hostID: state.pairId, sessionID: $0.sessionId) }
@@ -7132,6 +7197,7 @@
                     if let self {
                         self.viewerWorkspaceRecovery.suspend(hostId, windows: self.detachedWindows)
                         self.recoveredWorkspaceDrafts.suspendRemote(hostId, editors: self.remoteEditorContentStore)
+                        self.workspaceProjectStore.handleRemoteHostDisconnected(pairID: hostId)
                     }
                     store?.clearRooms(for: hostId)
                 }
@@ -7143,6 +7209,7 @@
                     if let self {
                         self.viewerWorkspaceRecovery.suspend(hostId, windows: self.detachedWindows)
                         self.recoveredWorkspaceDrafts.suspendRemote(hostId, editors: self.remoteEditorContentStore)
+                        self.workspaceProjectStore.handleRemoteHostDisconnected(pairID: hostId)
                     }
                     store?.clearRooms(for: hostId)
                 }
@@ -7178,6 +7245,9 @@
                 manager.onEgressAuthorizationChanged = { [weak self] hostId, authorized in
                     self?.localEgressProxyManager.handleAuthorizationChanged(hostID: hostId, authorized: authorized)
                 }
+                manager.onProjectsChanged = { [weak self] pairID, revision in
+                    self?.workspaceProjectStore.handleRevisionHint(revision, fromPairID: pairID)
+                }
                 await localEgressProxyManager.reconcileAll()
 
                 logger.info("ViewerConnectionManager set up successfully")
@@ -7192,8 +7262,19 @@
             reconcileRemovedWorkflowHosts(availableRoutes: remainingRoutes, fallbackRoute: "local")
             viewerWorkspaceRecovery.suspend(hostId, windows: detachedWindows)
             recoveredWorkspaceDrafts.suspendRemote(hostId, editors: remoteEditorContentStore)
+            workspaceProjectStore.handleRemoteHostDisconnected(pairID: hostId)
+            workspaceProjectStore.clearProbedRemotePairID(hostId)
+            let clearedPrimary = settings.primaryProjectHostPairID == hostId
+            if clearedPrimary {
+                settings.primaryProjectHostPairID = nil
+            }
             remoteRoomStore?.clearRooms(for: hostId)
             settings.removeHostPairing(id: hostId)
+            if workspaceProjectStore.source != .unconfigured || clearedPrimary {
+                Task { [weak self] in
+                    await self?.refreshWorkspaceProjectSource()
+                }
+            }
             Task { await self.localEgressProxyManager.handleHostUnpaired(hostId) }
         }
 
@@ -7319,6 +7400,8 @@
                 deviceId: settings.deviceId,
                 deviceName: deviceNameClient.current()
             )
+            // #12: Recompute the active Relay account Host scope immediately when a new Host is paired.
+            await refreshWorkspaceProjectSource()
         }
 
         private func autoConnectIfConfigured() async {

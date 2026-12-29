@@ -34,9 +34,20 @@ struct RelaySettingsView: View {
                 reconnectHost: { id in
                     await coordinator.viewerConnectionManager?.connection(for: id)?.enableReconnectAndRetry()
                 },
-                onMeteredChange: { meteredRelay = $0 }
+                onMeteredChange: { meteredRelay = $0 },
+                onWillChangeAccountCredential: {
+                    coordinator.workspaceProjectStore.beginRelayCredentialChange()
+                },
+                onDidChangeAccountCredential: { validatedAccountID, savedServer in
+                    coordinator.workspaceProjectStore.finishRelayCredentialChange(
+                        validatedAccountID: validatedAccountID,
+                        serverURL: savedServer
+                    )
+                    await coordinator.refreshWorkspaceProjectSource()
+                }
             ) {
                 await coordinator.connectedViewerManager?.enableReconnectAndRetryAll()
+                await coordinator.refreshWorkspaceProjectSource()
             }
             .settingsAnchor(.relayAccess)
 

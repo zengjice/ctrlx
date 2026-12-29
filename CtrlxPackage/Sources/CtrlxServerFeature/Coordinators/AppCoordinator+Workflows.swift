@@ -19,6 +19,7 @@ extension AppCoordinator {
             id: "local", name: "This Mac", connected: { true },
             supported: { true },
             supportsDirectoryGuard: { true },
+            supportsProjectWorkflows: { true },
             hostHomeDirectory: { FileManager.default.homeDirectoryForCurrentUser.path }
         ) { [weak self] request in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -26,11 +27,19 @@ extension AppCoordinator {
         }
     }
 
-    func handleAgentWorkflowRequest(_ request: ManageAgentWorkflows, operatorName: String = "Host") async throws -> AgentWorkflowResponse {
+    func handleAgentWorkflowRequest(
+        _ request: ManageAgentWorkflows,
+        operatorName: String = "Host",
+        delegatedCaller: DelegatedWorkflowCaller? = nil
+    ) async throws -> AgentWorkflowResponse {
         guard let agentWorkflowService else {
             throw AgentWorkflowError(agentWorkflowStartupError ?? "Workflows are still starting on this Mac. Try again shortly.")
         }
-        let response = try await agentWorkflowService.handle(request, operatorName: operatorName)
+        let response = try await agentWorkflowService.handle(
+            request,
+            operatorName: operatorName,
+            delegatedCaller: delegatedCaller
+        )
         if case .acknowledgeCompletedNotifications = request.operation {
             await refreshWorkflowPresentation()
         }
@@ -187,6 +196,14 @@ extension AppCoordinator {
             try await store.migrateRoles(using: original.instancesForNames)
             try await store.recoverAttachmentStorage()
             agentWorkflowStore = store
+            let delegatedStore = AgentWorkflowDelegatedStore(
+                fileURL: paths.stateRoot.appendingPathComponent("Workflows/delegated.json"),
+                hostID: hostID,
+                inputGate: gate
+            )
+            _ = try? await delegatedStore.snapshot()
+            agentWorkflowDelegatedStore = delegatedStore
+            let remotePeerClient = makeRemoteWorkflowPeerClient()
             let notifications = AgentWorkflowNotificationDelivery(store: store, destinations: { [weak self] in
                 await self?.workflowNotificationDestinations() ?? []
             }, send: { [weak self] event, destination in
@@ -194,7 +211,7 @@ extension AppCoordinator {
                 try await submitWorkflowNotification(event, destination: destination)
             })
             agentWorkflowNotifications = notifications
-            agentWorkflowAgentService = AgentWorkflowAgentService(store: store, inspect: { [weak self] instance in
+            agentWorkflowAgentService = AgentWorkflowAgentService(store: store, delegatedStore: delegatedStore, inspect: { [weak self] instance in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 return try await inspectWorkflowInstance(instance, verifyNativeWriter: true, requireActiveSession: true)
             }, synchronizeEvents: { [weak self] invocationID in
@@ -268,12 +285,56 @@ extension AppCoordinator {
                 },
                 onFailure: { workflowLogger.error("\($0)") }
             )
+            let composedTransport = RemoteAgentWorkflowTransport.compose(
+                localHostID: hostID,
+                store: store,
+                local: delivery.transport,
+                remote: remotePeerClient
+            )
             let runner = AgentWorkflowRunner(
                 store: store,
-                transport: delivery.transport,
+                transport: composedTransport,
                 provisionRole: { [weak self] run, roleID, spec, record, verifyBeforeLaunch, onPaneCreated in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-                    return try await provisionWorkflowRole(
+                    if let targetHostID = spec.hostID, targetHostID != hostID, let projectID = run.definition.projectID {
+                        try await verifyBeforeLaunch()
+                        let roleName = run.definition.agents.first(where: { $0.id == roleID })?.name ?? "Agent"
+                        let resolvedDir = run.pinnedAutoCreateDirectories?[roleID]
+                            ?? run.definition.normalizedWorkingDirectoryInput
+                        let followedSession: AgentWorkflowSessionReference? = if spec.destination == .followBoundRole {
+                            switch run.definition.followDestinationSource(for: roleID, in: run.instances) {
+                            case let .boundInstance(bound) where bound.hostID == targetHostID:
+                                AgentWorkflowSessionReference(bound.workspacePane)
+                            case let .existingRoom(sessionRef, _):
+                                sessionRef
+                            default:
+                                nil
+                            }
+                        } else {
+                            nil
+                        }
+                        let result = try await remotePeerClient.provisionRole(
+                            targetHostID,
+                            RemoteWorkflowProvisionRequest(
+                                projectID: projectID,
+                                runID: run.id,
+                                roleID: roleID,
+                                roleName: roleName,
+                                spec: spec,
+                                record: record,
+                                authorizationExpiresAt: run.authorizationExpiresAt,
+                                resolvedWorkingDirectory: resolvedDir,
+                                followedSession: followedSession
+                            )
+                        )
+                        try await onPaneCreated(
+                            result.instance.paneID,
+                            result.instance.workspacePane.serverID,
+                            result.instance.workingDirectory
+                        )
+                        return result
+                    }
+                    let localResult = try await provisionWorkflowRole(
                         run: run,
                         roleID: roleID,
                         spec: spec,
@@ -281,10 +342,130 @@ extension AppCoordinator {
                         verifyBeforeLaunch: verifyBeforeLaunch,
                         onPaneCreated: onPaneCreated
                     )
+                    if let projectID = run.definition.projectID {
+                        // #6b: Require Project membership bind before Runner binds the role for execution.
+                        try await bindAutoCreatedAgentToProject(
+                            projectID: projectID,
+                            instance: localResult.instance
+                        )
+                    }
+                    return localResult
+                },
+                verifyRemoteCandidate: { targetHostID, projectID, directory, manifestText in
+                    try await remotePeerClient.verifyCandidate(targetHostID, projectID, directory, manifestText)
                 },
                 onFailure: { workflowLogger.error("\($0)") }
             )
             agentWorkflowRunner = runner
+            let delegatedRuntime = AgentWorkflowDelegatedRuntime(
+                delegatedStore: delegatedStore,
+                gate: gate,
+                temporaryDirectory: paths.stateRoot.appendingPathComponent("Workflows/delegated-input"),
+                isAuthorized: { [weak self] caller, projectID in
+                    await MainActor.run {
+                        self?.settings.isViewerProjectWorkflowAuthorized(
+                            pairID: caller.pairID,
+                            projectID: projectID,
+                            livePublicKey: caller.publicKey,
+                            liveKeyID: caller.keyID
+                        ) ?? false
+                    }
+                },
+                projectMembers: { [weak self] projectID in
+                    guard let self else {
+                        throw AgentWorkflowError("The Host is shutting down.")
+                    }
+                    let project = try await MainActor.run {
+                        self.workspaceProjectStore
+                    }.verifyFreshMembership(projectID: projectID, requiredAgents: [])
+                    return Set(project.members.map(\.agentID))
+                },
+                bindProvisionedMember: { [weak self] projectID, instance in
+                    guard let self else {
+                        throw AgentWorkflowError("The Host is shutting down.")
+                    }
+                    try await self.bindAutoCreatedAgentToProject(projectID: projectID, instance: instance)
+                },
+                localOccupiedAgents: {
+                    let archive = try await store.snapshot()
+                    var occupied: Set<AgentID> = []
+                    for run in archive.runs where !run.status.isTerminal {
+                        occupied.formUnion(run.instances.map(\.agentID))
+                    }
+                    return occupied
+                },
+                checkInputOwner: { [weak self] id in try await self?.checkAgentMessageOccupancy(id) },
+                refreshCatalog: { [weak self] in
+                    guard let service = await self?.agentWorkflowService else {
+                        throw AgentWorkflowError("The Host's workflow service is unavailable.")
+                    }
+                    return try await service.refreshInstancesCatalog()
+                },
+                launchCatalog: { [weak self] in
+                    guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                    return try await workflowLaunchCatalog(pluginID: nil, providerID: nil, refresh: false)
+                },
+                inspectInput: { [weak self] instance in
+                    guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                    return try await inspectWorkflowInput(instance)
+                },
+                inspectForFollowUp: { [weak self] instance in
+                    guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                    let live = try await inspectWorkflowInstance(instance)
+                    return try await inspectWorkflowReadiness(live, chatFollowUp: true)
+                },
+                loadModels: { [weak self] instance in
+                    guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                    _ = try await inspectWorkflowInstance(instance)
+                    return try await handleAgentModels(.init(workspacePane: instance.workspacePane), paneID: instance.paneID)
+                },
+                configureModel: { [weak self] instance, selection, input in
+                    guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                    _ = try await inspectWorkflowInstance(instance)
+                    guard let target = input.target else {
+                        throw AgentWorkflowError("The prepared Agent conversation target is missing. Nothing was sent.")
+                    }
+                    _ = try await handleAgentModels(
+                        .init(
+                            workspacePane: instance.workspacePane,
+                            runtimeID: target.runtimeID,
+                            selection: selection,
+                            expectedSelection: target.expectedSelection,
+                            expectedConversationID: target.conversationID
+                        ),
+                        paneID: instance.paneID,
+                        workflowInput: input,
+                        expectedConversationID: target.conversationID
+                    )
+                },
+                submit: { [weak self] instance, file, images, beforeWrite, imagesReady in
+                    guard
+                        let self,
+                        let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else {
+                        throw AgentWorkflowError("The workflow Agent plugin is unavailable.")
+                    }
+                    try await tmuxService.submitWorkflowInput(instance, file: file, images: images, composer: provider.workflowComposer, imagesReady: imagesReady) { launch in
+                        @Dependency(AgentSessionIdentityClient.self) var identities
+                        guard identities.runtimeID(String(instance.processID)) == instance.processRuntimeID else {
+                            throw AgentWorkflowError("The Agent process exited before submission. Nothing was sent.")
+                        }
+                        try beforeWrite(launch)
+                    }
+                },
+                provisionRole: { [weak self] provision, trustAuth, verifyBeforeLaunch in
+                    guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                    return try await provisionDelegatedWorkflowRole(
+                        provision,
+                        localHostID: hostID,
+                        folderTrustAuthorization: trustAuth,
+                        verifyBeforeLaunch: verifyBeforeLaunch
+                    )
+                },
+                provider: { [weak self] pluginID in
+                    await self?.pluginRegistry?.core(pluginID) as? any AgentWorkflowProviding
+                }
+            )
+            agentWorkflowDelegatedRuntime = delegatedRuntime
             let recoveryTranscripts = CodexProcessSessionReader()
             let recovery = AgentWorkflowResultRecovery(store: store, inspect: { [weak self] instance in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -366,6 +547,14 @@ extension AppCoordinator {
             }, livePaneSnapshot: { [weak self] in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 return try await workflowLivePaneSnapshot()
+            }, delegatedStore: delegatedStore, delegatedRuntime: delegatedRuntime, remotePeerClient: remotePeerClient, verifyProjectMembership: { [weak self] projectID, members in
+                guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                try await verifyProjectWorkflowMembership(projectID: projectID, members: members)
+            }, projectCatalogProvider: { [weak self] projectID in
+                guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                return try await buildProjectWorkflowCatalog(projectID: projectID, localHostID: hostID, peerClient: remotePeerClient)
+            }, hostDisplayNames: { [weak self] in
+                await MainActor.run { self?.projectWorkflowHostDisplayNames() ?? [:] }
             }, automaticResume: automaticResume, retryConfiguration: { [settings = self.settings] in
                 await MainActor.run { settings.workflowRetryConfiguration }
             }, stallConfiguration: { [settings = self.settings] in
@@ -476,6 +665,8 @@ extension AppCoordinator {
         agentWorkflowService = nil
         agentWorkflowAgentService = nil
         agentWorkflowStore = nil
+        agentWorkflowDelegatedStore = nil
+        agentWorkflowDelegatedRuntime = nil
         agentWorkflowNotifications = nil
         tmuxService.workflowInputGate = nil
         controlClientManager.workflowInputGate = nil
@@ -493,6 +684,9 @@ extension AppCoordinator {
             try await agentMessages?.receive(event, peer: peer)
             if unconfirmedSubmission {
                 try await agentWorkflowEvents?.receiveUnconfirmedSubmission(event, peer: peer)
+                return
+            }
+            if await agentWorkflowDelegatedRuntime?.receivePluginEvent(event, peer: peer) == true {
                 return
             }
             if event.workflow?.kind != .submitted, try await agentWorkflowEvents?.bufferPendingCompletion(event, peer: peer) == true {

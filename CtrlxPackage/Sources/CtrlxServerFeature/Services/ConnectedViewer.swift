@@ -79,6 +79,14 @@ final public class ConnectedViewer: Identifiable {
     /// Current connection state
     public private(set) var state: ConnectionState = .disconnected
 
+    public var onProjectsChanged: (@MainActor @Sendable (Int) -> Void)?
+
+    /// Live verified partner E2EE key identity for the current connection.
+    public var livePartnerIdentity: (publicKey: String, keyID: String)? {
+        guard !partnerPublicKey.isEmpty, !partnerPublicKeyId.isEmpty else { return nil }
+        return (partnerPublicKey, partnerPublicKeyId)
+    }
+
     /// Whether a viewer device is currently connected via WebSocket
     public private(set) var isViewerConnected = false
 
@@ -1562,6 +1570,10 @@ final public class ConnectedViewer: Identifiable {
             guard relaySupportsTransport, connectionGeneration.isCurrent(generation) else { return }
             relayTransportConfig = config
             await applyNegotiatedTransportConfig()
+
+        case let .projectsChanged(change):
+            guard connectionGeneration.isCurrent(generation) else { return }
+            onProjectsChanged?(change.revision)
 
         case let .error(errorMessage):
             if let failure = errorMessage.relayAccess {

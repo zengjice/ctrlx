@@ -29,8 +29,10 @@ struct AgentWorkflowEditor: View {
     private let readAttachments: (() async throws -> [UUID: AgentWorkflowAttachment])?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(WorkspaceProjectStore.self) private var projectStore: WorkspaceProjectStore?
     @State private var draft: AgentWorkflowDefinition
     @State private var instances: [AgentWorkflowInstance] = []
+    @State private var projectCatalog: AgentWorkflowProjectCatalog?
     @State private var launchCatalog: AgentWorkflowLaunchCatalog?
     @State private var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     @State private var legacyRoleIDs: Set<UUID>
@@ -39,6 +41,7 @@ struct AgentWorkflowEditor: View {
     @State private var error: String?
     @State private var saving = false
     @State private var refreshing = false
+    @State private var refreshGeneration: UInt64 = 0
     @State private var creation: AgentWorkflowAgentCreation?
     @State private var showingCreation = false
     @State private var loadingCreation = false
@@ -107,6 +110,26 @@ struct AgentWorkflowEditor: View {
                             .font(.caption)
                             .foregroundStyle(.orange)
                             .accessibilityIdentifier("workflow-name-required-hint")
+                    }
+                    if endpoint.supportsProjectWorkflows, (projectStore?.projects.isEmpty == false) || draft.projectID != nil {
+                        Picker("Project", selection: $draft.projectID) {
+                            Text("Single Host (None)").tag(UUID?.none)
+                            ForEach(projectStore?.projects ?? []) { project in
+                                Text(project.name).tag(Optional(project.id))
+                            }
+                            if let selectedProjectID = draft.projectID, projectStore?.project(id: selectedProjectID) == nil {
+                                Text("Saved Project").tag(Optional(selectedProjectID))
+                            }
+                        }
+                        .accessibilityIdentifier("workflow-project-picker")
+                        if draft.projectID != nil {
+                            Text("Project workflows can assign roles to Agents from different Hosts in this Project.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if let catalog = projectCatalog {
+                                projectHostIssuesView(catalog)
+                            }
+                        }
                     }
                     DisclosureGroup(isExpanded: expansion($showingInitialTask)) {
                         if let hint = scenario?.taskHint ?? draft.template?.taskHint, !hint.isEmpty {
@@ -213,6 +236,7 @@ struct AgentWorkflowEditor: View {
                             checkingOccupancy: refreshingOccupancy,
                             directoryCheck: check,
                             sessionDirectories: sessionDirectories,
+                            hostNamesByHostID: projectCatalog?.hostNamesByHostID ?? [:],
                             editable: true,
                             chooseAgent: { choosingRoleAgent = $0 },
                             configureAutoCreate: { role in
@@ -633,7 +657,9 @@ struct AgentWorkflowEditor: View {
                 hostID: draft.hostID,
                 role: role,
                 initial: draft.launchSpec(for: role.id),
-                workflowWorkingDirectory: trimmedDraft.workingDirectory
+                workflowWorkingDirectory: trimmedDraft.workingDirectory,
+                availableHosts: (projectCatalog?.hosts ?? []).map { ($0.hostID, $0.hostName) },
+                launchCatalogsByHostID: projectCatalog?.launchCatalogsByHostID ?? [:]
             ) { spec in
                 guard !importing else { return }
                 if creatingRoleID == role.id {
@@ -653,6 +679,7 @@ struct AgentWorkflowEditor: View {
                 sessions: launchCatalog?.sessions ?? [],
                 sessionDirectories: sessionDirectories,
                 homeDirectory: endpoint.hostHomeDirectory,
+                hostNamesByHostID: projectCatalog?.hostNamesByHostID ?? [:],
                 isPopover: false,
                 refreshing: refreshing,
                 error: agentError,
@@ -686,9 +713,26 @@ struct AgentWorkflowEditor: View {
             guard needsSessionDirectories else { return }
             await refreshSessionDirectories()
         }
-        .task {
-            if !loadedInstances {
-                await refreshInstances(useCached: true)
+        .task(id: draft.projectID) {
+            let shouldUseCache = !loadedInstances && draft.projectID == nil
+            if !loadedInstances || draft.projectID != nil || projectCatalog != nil {
+                await refreshInstances(useCached: shouldUseCache)
+            }
+        }
+        .onChange(of: draft.projectID) { oldValue, newValue in
+            guard oldValue != newValue else { return }
+            projectCatalog = nil
+            // #14: Clear role bindings targeting Agents from the previous Project (or remote Hosts
+            // when returning to single-Host mode) so stale bindings can never carry across Projects.
+            if oldValue != nil {
+                draft.agentTargets = nil
+                if newValue == nil, var specs = draft.agentLaunchSpecs {
+                    for (roleID, var spec) in specs where spec.hostID != nil && spec.hostID != draft.hostID {
+                        spec.hostID = nil
+                        specs[roleID] = spec
+                    }
+                    draft.agentLaunchSpecs = specs
+                }
             }
         }
         .task { await refreshAttachments() }
@@ -722,8 +766,29 @@ struct AgentWorkflowEditor: View {
             definition: trimmedDraft,
             instances: instances,
             sessionDirectories: sessionDirectories,
-            homeDirectory: endpoint.hostHomeDirectory
+            homeDirectory: endpoint.hostHomeDirectory,
+            homeDirectoriesByHostID: projectCatalog?.homeDirectoriesByHostID ?? [:]
         )
+    }
+
+    @ViewBuilder
+    private func projectHostIssuesView(_ catalog: AgentWorkflowProjectCatalog) -> some View {
+        let issues = catalog.hosts.filter { !$0.isConnected || !$0.isAuthorized || $0.issue != nil }
+        if !issues.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(issues) { host in
+                    let detail = host.issue ?? (
+                        !host.isConnected
+                            ? "\(host.hostName) is offline."
+                            : "Enable Project Workflow Delegation on \(host.hostName) in Settings → Remote Access."
+                    )
+                    Label(detail, symbol: .exclamationmarkTriangle)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+            .accessibilityIdentifier("workflow-editor-project-host-issues")
+        }
     }
 
     private var needsSessionDirectories: Bool {
@@ -918,16 +983,34 @@ struct AgentWorkflowEditor: View {
     }
 
     private func refreshInstances(useCached: Bool = false) async {
-        guard !refreshing else { return }
+        // #14: Never drop a newer Project switch behind an in-flight refresh; fence by generation + projectID.
+        let requestedProjectID = draft.projectID
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
         refreshing = true
-        defer { refreshing = false }
+        defer {
+            if refreshGeneration == generation {
+                refreshing = false
+            }
+        }
         do {
-            let values = if let readInstances {
-                try await readInstances(useCached)
+            let values: [AgentWorkflowInstance]
+            let fetchedCatalog: AgentWorkflowProjectCatalog?
+            if let readInstances, requestedProjectID == nil {
+                fetchedCatalog = nil
+                values = try await readInstances(useCached)
+            } else if let projectID = requestedProjectID {
+                let response = try await endpoint.request(.projectCatalog(projectID: projectID), hostID: draft.hostID)
+                try Task.checkCancellation()
+                fetchedCatalog = response.projectCatalog
+                values = response.projectCatalog?.instances ?? response.instances?.items ?? []
             } else {
-                try await endpoint.instances(hostID: draft.hostID)
+                fetchedCatalog = nil
+                values = try await endpoint.instances(hostID: draft.hostID)
             }
             try Task.checkCancellation()
+            guard refreshGeneration == generation, draft.projectID == requestedProjectID else { return }
+            projectCatalog = fetchedCatalog
             instances = values
             loadedInstances = true
             // Legacy instance IDs may need the directory that was still loading when editing began.
@@ -951,7 +1034,7 @@ struct AgentWorkflowEditor: View {
             }
             agentError = nil
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, refreshGeneration == generation, draft.projectID == requestedProjectID else { return }
             agentError = error.localizedDescription
         }
     }

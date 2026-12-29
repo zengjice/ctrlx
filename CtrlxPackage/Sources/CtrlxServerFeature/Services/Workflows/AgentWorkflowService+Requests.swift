@@ -4,7 +4,11 @@ import Foundation
 extension AgentWorkflowService {
     /// Called only by local operator UI or an authenticated paired Viewer. Agent
     /// sockets expose the separately authorized finish operation, not this API.
-    func handle(_ request: ManageAgentWorkflows, operatorName: String = "Host") async throws -> AgentWorkflowResponse {
+    func handle(
+        _ request: ManageAgentWorkflows,
+        operatorName: String = "Host",
+        delegatedCaller: DelegatedWorkflowCaller? = nil
+    ) async throws -> AgentWorkflowResponse {
         guard request.version == AgentWorkflowWire.version else {
             throw AgentWorkflowError("Update CtrlX to use this workflow protocol version.")
         }
@@ -19,7 +23,36 @@ extension AgentWorkflowService {
         }
         var response = AgentWorkflowResponse(hostID: archive.hostID)
         response.supportsNotificationRead = true
+        let supportsProjectWorkflows = request.projectWorkflowVersion == AgentWorkflowWire.projectWorkflowVersion
         switch request.operation {
+        case let .projectCatalog(projectID):
+            try Self.requireProjectWorkflowVersion(request)
+            guard let projectCatalogProvider else {
+                throw AgentWorkflowError("Project workflow catalog is unavailable on this Host.")
+            }
+            let catalog = try await projectCatalogProvider(projectID)
+            let remoteGroups = Dictionary(grouping: catalog.instances.filter { $0.hostID != archive.hostID }, by: \.hostID)
+            // Reconcile every connected authorized remote Host (including 0-instance Hosts)
+            // scoped strictly to `projectID` so other Projects on the same Host are never wiped (#9).
+            let connectedRemoteHostIDs = Set(
+                catalog.hosts
+                    .filter { $0.hostID != archive.hostID && $0.isConnected && $0.isAuthorized }
+                    .map(\.hostID)
+            ).union(remoteGroups.keys)
+            for remoteHostID in connectedRemoteHostIDs {
+                _ = try? await store.reconcileRemote(
+                    hostID: remoteHostID,
+                    projectID: projectID,
+                    instances: remoteGroups[remoteHostID] ?? []
+                )
+            }
+            response.projectCatalog = catalog
+        case let .remoteWorkflow(remoteRequest):
+            try Self.requireProjectWorkflowVersion(request)
+            guard let delegatedRuntime else {
+                throw AgentWorkflowError("Cross-Host Project workflow delegation is unavailable on this Host.")
+            }
+            response.remoteWorkflow = try await delegatedRuntime.handle(remoteRequest, caller: delegatedCaller)
         case let .models(instanceID, refresh):
             guard let instance = archive.instances.first(where: { $0.id == instanceID }) else {
                 throw AgentWorkflowError("This Agent is no longer available. Refresh the Agent list.")
@@ -29,7 +62,8 @@ extension AgentWorkflowService {
             response.launchCatalog = try await launchCatalog(pluginID, providerID, refresh)
         case let .terminal(pane):
             let matches = archive.runs.reversed().filter { run in
-                run.instances.contains { $0.workspacePane.isSamePane(as: pane) }
+                guard supportsProjectWorkflows || run.definition.projectID == nil else { return false }
+                return run.instances.contains { $0.workspacePane.isSamePane(as: pane) }
             }
             if let run = matches.first(where: { !$0.status.isTerminal }) ?? matches.first {
                 response.run = await runState(run, in: archive)
@@ -38,23 +72,42 @@ extension AgentWorkflowService {
             let instances = offset == 0 ? try await refreshInstancesCatalog() : archive.instances
             response.instances = try Self.page(instances, offset: offset)
         case let .definitions(offset):
-            let total = archive.definitions.count
+            let visibleDefinitions = supportsProjectWorkflows
+                ? archive.definitions
+                : archive.definitions.filter { $0.projectID == nil }
+            let total = visibleDefinitions.count
             guard (0...total).contains(offset) else { throw AgentWorkflowError("The workflow list changed. Reload it.") }
-            let slice = archive.definitions
+            let slice = visibleDefinitions
                 .dropFirst(offset)
                 .prefix(AgentWorkflowWire.maximumPageItems)
-                .map { AgentWorkflowDefinitionSummary($0.resolvingAgents(in: archive.instances), includingAgents: true) }
+                .map { definition in
+                    let pool = definition.projectID != nil ? archive.allInstances : archive.instances
+                    return AgentWorkflowDefinitionSummary(definition.resolvingAgents(in: pool), includingAgents: true)
+                }
             response.definitions = try Self.pageSlice(slice, totalCount: total, offset: offset)
         case let .definition(id):
             guard let definition = archive.definitions.first(where: { $0.id == id }) else {
                 throw AgentWorkflowError("This workflow configuration no longer exists.")
             }
+            if definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             response.definition = definition
         case let .save(definition, expectedRevision, clearWorkingDirectory):
+            let existing = archive.definitions.first(where: { $0.id == definition.id })
+            if definition.projectID != nil || existing?.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             response.definition = try await save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory)
         case let .deleteDefinition(id, expectedRevision):
+            if archive.definitions.first(where: { $0.id == id })?.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             try await deleteDefinition(id: id, expectedRevision: expectedRevision)
         case let .start(definitionID, expectedRevision, requestID, authorizationExpiresAt, initialInput, roleBindings, roleLaunchSpecs, notifyOnAgentCompletion, additionalAttachmentIDs, allowDirectoryMismatch, confirmedDirectoryFingerprint):
+            if archive.definitions.first(where: { $0.id == definitionID })?.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             let run: AgentWorkflowRun
             do {
                 run = try await start(
@@ -75,16 +128,15 @@ extension AgentWorkflowService {
                 break
             }
             let current = try await snapshot()
-            response.run = AgentWorkflowRunState(
-                run,
-                currentInstances: current.instances,
-                backgroundWaitingInvocationIDs: current.backgroundWaitingInvocationIDs(in: run)
-            )
+            response.run = await runState(run, in: current)
         case let .runs(offset):
-            let total = archive.runs.count
+            let visibleRuns = supportsProjectWorkflows
+                ? archive.runs
+                : archive.runs.filter { $0.definition.projectID == nil }
+            let total = visibleRuns.count
             guard (0...total).contains(offset) else { throw AgentWorkflowError("The workflow list changed. Reload it.") }
             let configuration = await retryConfiguration()
-            let slice = archive.runs.reversed()
+            let slice = visibleRuns.reversed()
                 .dropFirst(offset)
                 .prefix(AgentWorkflowWire.maximumPageItems)
                 .map {
@@ -97,17 +149,34 @@ extension AgentWorkflowService {
                 }
             response.runs = try Self.pageSlice(slice, totalCount: total, offset: offset)
         case let .run(id):
-            response.run = try await runState(Self.run(id, in: archive), in: archive)
+            let run = try Self.run(id, in: archive)
+            if run.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
+            response.run = await runState(run, in: archive)
         case let .acknowledgeNotification(runID, eventID):
+            if try Self.run(runID, in: archive).definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             try await acknowledgeNotification(runID: runID, eventID: eventID)
             let current = try await snapshot()
             response.run = try await runState(Self.run(runID, in: current), in: current)
         case let .acknowledgeCompletedNotifications(upToSequence):
-            response.acknowledgedNotificationCount = try await acknowledgeCompletedNotifications(upToSequence: upToSequence)
+            response.acknowledgedNotificationCount = try await acknowledgeCompletedNotifications(
+                upToSequence: upToSequence,
+                includeProjectWorkflows: supportsProjectWorkflows
+            )
         case let .runDefinition(id):
-            response.definition = try Self.run(id, in: archive).definition
+            let run = try Self.run(id, in: archive)
+            if run.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
+            response.definition = run.definition
         case let .invocations(runID, offset):
             let run = try Self.run(runID, in: archive)
+            if run.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             let total = run.invocations.count
             guard (0...total).contains(offset) else { throw AgentWorkflowError("The workflow list changed. Reload it.") }
             let backgroundWaiting = archive.backgroundWaitingInvocationIDs(in: run)
@@ -118,6 +187,9 @@ extension AgentWorkflowService {
             response.invocations = try Self.pageSlice(slice, totalCount: total, offset: offset)
         case let .text(runID, invocationID, part, offset):
             let run = try Self.run(runID, in: archive)
+            if run.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             guard let invocation = run.invocations.first(where: { $0.id == invocationID }) else {
                 throw AgentWorkflowError("This workflow invocation no longer exists.")
             }
@@ -130,24 +202,42 @@ extension AgentWorkflowService {
             }
             response.text = try Self.textPage(text, offset: offset)
         case let .decideApproval(runID, invocationID, revision, approve):
+            if archive.runs.first(where: { $0.id == runID })?.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             let run = try await decideApproval(runID: runID, invocationID: invocationID, expectedRevision: revision, approve: approve, operatorName: operatorName)
             response.run = try await runState(run, in: snapshot())
         case let .pause(id, revision):
+            if archive.runs.first(where: { $0.id == id })?.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             let run = try await pause(runID: id, expectedRevision: revision)
             response.run = try await runState(run, in: snapshot())
         case let .remindStep(runID, invocationID, revision):
+            if archive.runs.first(where: { $0.id == runID })?.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             let run = try await remindStep(runID: runID, invocationID: invocationID, expectedRevision: revision)
             response.run = try await runState(run, in: snapshot())
         case let .checkInStep(runID, invocationID, revision):
+            if archive.runs.first(where: { $0.id == runID })?.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             let run = try await checkInStep(runID: runID, invocationID: invocationID, expectedRevision: revision)
             response.run = try await runState(run, in: snapshot())
         case let .backgroundResult(runID, invocationID, offset):
+            if archive.runs.first(where: { $0.id == runID })?.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             guard let backgroundRecovery else { throw AgentWorkflowError("Background reply review is unavailable on this Host.") }
             _ = try await refreshInstancesCatalog()
             let proof = try await backgroundRecovery.backgroundResult(runID: runID, invocationID: invocationID)
             response.backgroundResult = proof.descriptor
             response.text = try Self.textPage(proof.text, offset: offset)
         case let .acceptBackgroundResult(runID, invocationID, revision, sha256, expectedTurnID, confirmedLiveProcess, confirmedLaterConversation, confirmedUnrequestedCompletion):
+            if archive.runs.first(where: { $0.id == runID })?.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             guard let backgroundRecovery else { throw AgentWorkflowError("Background reply review is unavailable on this Host.") }
             _ = try await refreshInstancesCatalog()
             let run = try await backgroundRecovery.acceptBackgroundResult(
@@ -162,15 +252,24 @@ extension AgentWorkflowService {
             )
             response.run = try await runState(run, in: snapshot())
         case let .retryUncertainStep(runID, invocationID, revision):
+            if archive.runs.first(where: { $0.id == runID })?.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             let run = try await retryUncertainStep(runID: runID, invocationID: invocationID, expectedRevision: revision)
             response.run = try await runState(run, in: snapshot())
         case let .latestReply(runID, invocationID, offset):
+            if archive.runs.first(where: { $0.id == runID })?.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             guard let backgroundRecovery else { throw AgentWorkflowError("Latest reply review is unavailable on this Host.") }
             _ = try await refreshInstancesCatalog()
             let proof = try await backgroundRecovery.latestReply(runID: runID, invocationID: invocationID)
             response.latestReply = proof.descriptor
             response.text = try Self.textPage(proof.reply.text, offset: offset)
         case let .acceptLatestReply(runID, invocationID, revision, turnID, sha256, confirmedUnrequestedCompletion):
+            if archive.runs.first(where: { $0.id == runID })?.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             guard let backgroundRecovery else { throw AgentWorkflowError("Latest reply review is unavailable on this Host.") }
             _ = try await refreshInstancesCatalog()
             let run = try await backgroundRecovery.acceptLatestReply(
@@ -183,15 +282,27 @@ extension AgentWorkflowService {
             )
             response.run = try await runState(run, in: snapshot())
         case let .resume(id, revision, roundLimit):
+            if archive.runs.first(where: { $0.id == id })?.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             let run = try await resume(runID: id, expectedRevision: revision, roundLimit: roundLimit)
             response.run = try await runState(run, in: snapshot())
         case let .renewAndResume(id, revision, roundLimit, expiresAt):
+            if archive.runs.first(where: { $0.id == id })?.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             let run = try await resume(runID: id, expectedRevision: revision, roundLimit: roundLimit, authorizationExpiresAt: expiresAt)
             response.run = try await runState(run, in: snapshot())
         case let .end(id, revision):
+            if archive.runs.first(where: { $0.id == id })?.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             let run = try await end(runID: id, expectedRevision: revision)
             response.run = try await runState(run, in: snapshot())
         case let .deleteRun(id, revision):
+            if archive.runs.first(where: { $0.id == id })?.definition.projectID != nil {
+                try Self.requireProjectWorkflowVersion(request)
+            }
             try await deleteRun(id: id, expectedRevision: revision)
         case let .attachments(ids):
             response.attachments = try await attachments(ids)
@@ -252,14 +363,24 @@ extension AgentWorkflowService {
         return response
     }
 
+    private static func requireProjectWorkflowVersion(_ request: ManageAgentWorkflows) throws {
+        guard request.projectWorkflowVersion == AgentWorkflowWire.projectWorkflowVersion else {
+            throw AgentWorkflowError("Update CtrlX to create, edit, delete, or run cross-Host Project workflows.")
+        }
+    }
+
     private func runState(_ run: AgentWorkflowRun, in archive: AgentWorkflowArchive) async -> AgentWorkflowRunState {
         let retry = run.status == .paused ? await retryStatus(for: run, in: archive, configuration: retryConfiguration()) : nil
-        return .init(
+        let isProjectRun = run.definition.projectID != nil
+        let hostNames = isProjectRun ? await hostDisplayNames() : [:]
+        var state = AgentWorkflowRunState(
             run,
-            currentInstances: archive.instances,
+            currentInstances: isProjectRun ? archive.allInstances : archive.instances,
             automaticRetry: retry,
             backgroundWaitingInvocationIDs: archive.backgroundWaitingInvocationIDs(in: run)
         )
+        state.hostNamesByHostID = hostNames.isEmpty ? nil : hostNames
+        return state
     }
 
     private static func run(_ id: UUID, in archive: AgentWorkflowArchive) throws -> AgentWorkflowRun {

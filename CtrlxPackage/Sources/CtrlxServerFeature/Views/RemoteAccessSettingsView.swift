@@ -216,6 +216,7 @@ public struct RemoteAccessSettingsView: View {
             ViewerRow(
                 viewer: viewer,
                 connection: coordinator.connectedViewerManager?.connection(for: viewer.id),
+                projects: coordinator.workspaceProjectStore.projects,
                 onToggleEgressAuthorization: { enabled in
                     Task {
                         _ = await coordinator.setViewerEgressAuthorized(enabled, for: viewer.id)
@@ -223,6 +224,19 @@ public struct RemoteAccessSettingsView: View {
                 },
                 onConfirmLegacyEgressUpgrade: { request in
                     await coordinator.confirmLegacyViewerEgressAuthorization(request)
+                },
+                onUpdateProjectWorkflowAuthorization: { allowsAll, projectIDs in
+                    Task {
+                        if allowsAll || !projectIDs.isEmpty {
+                            _ = await coordinator.setViewerProjectWorkflowAuthorization(
+                                allowsAllProjects: allowsAll,
+                                allowedProjectIDs: projectIDs,
+                                for: viewer.id
+                            )
+                        } else {
+                            _ = await coordinator.revokeViewerProjectWorkflowAuthorization(for: viewer.id)
+                        }
+                    }
                 },
                 onReconnect: {
                     Task { await coordinator.connectedViewerManager?.reconnect(to: viewer.id) }
@@ -356,8 +370,10 @@ public struct RemoteAccessSettingsView: View {
 private struct ViewerRow: View {
     let viewer: PairedViewer
     let connection: ConnectedViewer?
+    let projects: [WorkspaceProject]
     let onToggleEgressAuthorization: (Bool) -> Void
     let onConfirmLegacyEgressUpgrade: @MainActor (LegacyPairingConfirmationRequest) async -> LegacyEgressUpgradeResult
+    let onUpdateProjectWorkflowAuthorization: (Bool, Set<UUID>) -> Void
     let onReconnect: () -> Void
     let onUnpair: () -> Void
     @State private var showUnpairConfirmation = false
@@ -386,6 +402,8 @@ private struct ViewerRow: View {
                     .foregroundStyle(.secondary)
 
                 egressCaption
+
+                projectWorkflowCaption
 
                 if let legacyConfirmationError {
                     Text(legacyConfirmationError)
@@ -417,6 +435,53 @@ private struct ViewerRow: View {
                     Button("Allow Network Egress…") {
                         legacyConfirmationError = nil
                         pendingLegacyConfirmation = LegacyPairingConfirmationRequest(viewer: viewer, liveState: liveEgressState)
+                    }
+                    Divider()
+                }
+                if viewer.isEligibleForProjectWorkflowAuthorization {
+                    Menu("Project Workflow Delegation") {
+                        let auth = viewer.projectWorkflowAuthorization
+                        let isAll = viewer.isProjectWorkflowAuthorizedForAnyProject && auth?.allowsAllProjects == true
+                        Button {
+                            onUpdateProjectWorkflowAuthorization(true, [])
+                        } label: {
+                            if isAll {
+                                Label("Allow All Projects", symbol: .checkmark)
+                            } else {
+                                Text("Allow All Projects")
+                            }
+                        }
+                        if !projects.isEmpty {
+                            Divider()
+                            ForEach(projects) { project in
+                                let allowed = !isAll
+                                    && viewer.isProjectWorkflowAuthorizedForAnyProject
+                                    && auth?.allowedProjectIDs.contains(project.id) == true
+                                Button {
+                                    var next = (viewer.isProjectWorkflowAuthorizedForAnyProject && auth?.allowsAllProjects == false)
+                                        ? (auth?.allowedProjectIDs ?? [])
+                                        : Set<UUID>()
+                                    if next.contains(project.id) {
+                                        next.remove(project.id)
+                                    } else {
+                                        next.insert(project.id)
+                                    }
+                                    onUpdateProjectWorkflowAuthorization(false, next)
+                                } label: {
+                                    if allowed {
+                                        Label(project.name, symbol: .checkmark)
+                                    } else {
+                                        Text(project.name)
+                                    }
+                                }
+                            }
+                        }
+                        if viewer.projectWorkflowAuthorization != nil {
+                            Divider()
+                            Button("Revoke Delegation", role: .destructive) {
+                                onUpdateProjectWorkflowAuthorization(false, [])
+                            }
+                        }
                     }
                     Divider()
                 }
@@ -519,6 +584,26 @@ private struct ViewerRow: View {
             Text("Connect from a Mac viewer to enable network egress")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var projectWorkflowCaption: some View {
+        if viewer.isProjectWorkflowAuthorizedForAnyProject, let auth = viewer.projectWorkflowAuthorization {
+            if auth.allowsAllProjects {
+                Label("Project Workflows Authorized (All Projects)", symbol: .shield)
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            } else {
+                let names = auth.allowedProjectIDs.compactMap { id in
+                    projects.first(where: { $0.id == id })?.name
+                }.sorted()
+                let summary = names.isEmpty
+                    ? "\(auth.allowedProjectIDs.count) project(s)"
+                    : names.joined(separator: ", ")
+                Label("Project Workflows Authorized (\(summary))", symbol: .shield)
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
         }
     }
 

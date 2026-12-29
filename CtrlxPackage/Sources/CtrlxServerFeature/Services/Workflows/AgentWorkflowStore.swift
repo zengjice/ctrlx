@@ -292,7 +292,18 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     let hostID: UUID
     var definitions: [AgentWorkflowDefinition] = []
     var instances: [AgentWorkflowInstance] = []
+    /// Remote Participant Host instances cached for cross-Host Project workflows.
+    /// Kept separate from local `instances` so single-Host `.catalog` never leaks
+    /// remote Agents and local `reconcile` never wipes remote readiness.
+    var remoteInstancesByHost: [UUID: [AgentWorkflowInstance]]?
     var runs: [AgentWorkflowRun] = []
+
+    var allInstances: [AgentWorkflowInstance] {
+        guard let remote = remoteInstancesByHost, !remote.isEmpty else {
+            return instances
+        }
+        return instances + remote.values.flatMap { $0 }
+    }
     var attachments: [AgentWorkflowAttachment]?
     var bridgeEvidence: [AgentWorkflowBridgeEvidence]?
     var retainedRunIDs: [UUID]?
@@ -310,6 +321,9 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     var startAllowDirectoryMismatch: [UUID: Bool]?
     /// Confirmed directory fingerprint supplied by UI at start time for idempotent retries.
     var startConfirmedDirectoryFingerprints: [UUID: String]?
+    /// Durable remote reservation releases awaiting Participant Host confirmation (`runID -> [hostID]`),
+    /// surviving `deleteRun` and Coordinator restarts so remote Agents are never leaked (#8b).
+    var pendingRemoteReleases: [UUID: [UUID]]?
     var pendingReceipts: [UUID: AgentWorkflowPendingReceipt]?
     var earlyCompletions: [UUID: [AgentWorkflowContinuationCompletion]]?
     var notifications: [UUID: AgentWorkflowNotification]?
@@ -817,7 +831,7 @@ actor AgentWorkflowStore {
     }
 
     let fileURL: URL
-    private let hostID: UUID
+    let hostID: UUID
     let notificationHostName: String?
     private let migrateRolesOnLoad: Bool
     private let onCompleted: @Sendable (AgentWorkflowRun) -> Void
@@ -1756,15 +1770,20 @@ actor AgentWorkflowStore {
         for index in updated.runs.indices where !updated.runs[index].status.isTerminal && updated.runs[index].status != .paused {
             var execution = try AgentWorkflowExecution(validating: updated.runs[index])
             do {
+                let effectiveInstances = execution.run.definition.projectID != nil ? updated.allInstances : updated.instances
                 if let saved = resumedInputs[execution.run.id] {
-                    try validateAutomaticInputs(saved.inputs, in: execution.run, instances: updated.instances)
+                    try validateAutomaticInputs(saved.inputs, in: execution.run, instances: effectiveInstances)
                 }
-                try execution.refreshBindings(instances: updated.instances)
+                try execution.refreshBindings(
+                    instances: effectiveInstances,
+                    scopedHostIDs: execution.run.definition.projectID != nil ? [hostID] : nil
+                )
                 for call in execution.run.invocations where call.round == execution.run.round && call.status == .running {
                     guard
                         let background = updated.pendingReceipts?[call.id]?.backgroundTurn,
                         background.nativeTurnID == call.resultTurnID, background.transcriptPath == call.resultTranscriptPath,
                         let writer = execution.run.instance(for: call),
+                        writer.hostID == hostID,
                         !updated.instances.contains(where: writer.matchesBinding) else { continue }
                     execution.waitForResult(
                         invocationID: call.id, turnID: call.resultTurnID,
@@ -1782,6 +1801,91 @@ actor AgentWorkflowStore {
         return updated.instances
     }
 
+    /// Tracks which remote `AgentID`s were last observed for each `(hostID, projectID)`
+    /// partition so reconciling Project `P` on Host B never wipes Project `Q`'s instances (#9).
+    private var remoteProjectAgentIDs: [UUID: [UUID: Set<AgentID>]] = [:]
+
+    /// Reconciles fresh catalog instances received from a remote Participant Host
+    /// for cross-Host Project workflows without affecting local Host instances or
+    /// instances belonging to other remote Hosts (or other Projects on the same Host).
+    @discardableResult
+    func reconcileRemote(
+        hostID remoteHostID: UUID,
+        projectID: UUID? = nil,
+        instances remoteInstances: [AgentWorkflowInstance],
+        scopedAgentIDs: Set<AgentID>? = nil
+    ) throws -> [AgentWorkflowInstance] {
+        guard remoteHostID != hostID else {
+            throw AgentWorkflowError("Cannot reconcile local Host instances through remote reconciliation.")
+        }
+        let previous = try load()
+        var updated = previous
+        var seenAgentIDs: Set<AgentID> = []
+        var validated: [AgentWorkflowInstance] = []
+        for instance in remoteInstances {
+            guard instance.hostID == remoteHostID else { continue }
+            guard seenAgentIDs.insert(instance.agentID).inserted else { continue }
+            validated.append(instance)
+        }
+        var remoteMap = updated.remoteInstancesByHost ?? [:]
+        if let scopedAgentIDs {
+            // #1/#9: Run-scoped refresh updates only the Agents belonging to that Run without
+            // disturbing other Runs or Project catalogs on the same remote Host.
+            let existing = remoteMap[remoteHostID] ?? []
+            let preserved = existing.filter {
+                !scopedAgentIDs.contains($0.agentID) && !seenAgentIDs.contains($0.agentID)
+            }
+            remoteMap[remoteHostID] = preserved + validated
+        } else if let projectID {
+            let activeRunAgentIDs = Set(
+                updated.runs
+                    .filter { !$0.status.isTerminal && $0.definition.projectID == projectID }
+                    .flatMap { $0.instances.filter { $0.hostID == remoteHostID }.map(\.agentID) }
+            )
+            // Keep snapshotted Agents of already-started Runs intact when a Project-wide catalog
+            // refresh runs after a member moved out of `projectID` (#1/#9).
+            let knownForProject = (remoteProjectAgentIDs[remoteHostID]?[projectID] ?? [])
+                .subtracting(activeRunAgentIDs)
+            let existing = remoteMap[remoteHostID] ?? []
+            let preservedOtherProjects = existing.filter {
+                !knownForProject.contains($0.agentID) && !seenAgentIDs.contains($0.agentID)
+            }
+            remoteMap[remoteHostID] = preservedOtherProjects + validated
+            remoteProjectAgentIDs[remoteHostID, default: [:]][projectID] = seenAgentIDs
+        } else {
+            remoteMap[remoteHostID] = validated
+        }
+        updated.remoteInstancesByHost = remoteMap
+
+        let affectedAgentIDs = scopedAgentIDs?.union(seenAgentIDs)
+        for index in updated.runs.indices where
+            updated.runs[index].definition.projectID != nil
+            && (projectID == nil || updated.runs[index].definition.projectID == projectID)
+            && !updated.runs[index].status.isTerminal
+            && updated.runs[index].status != .paused {
+            if let affectedAgentIDs {
+                let runRemoteIDs = Set(updated.runs[index].instances.filter { $0.hostID == remoteHostID }.map(\.agentID))
+                guard !runRemoteIDs.isDisjoint(with: affectedAgentIDs) else { continue }
+            }
+            var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+            do {
+                try execution.refreshBindings(
+                    instances: updated.allInstances,
+                    scopedHostIDs: [remoteHostID]
+                )
+            } catch let error as AgentWorkflowError {
+                execution.pause(reason: error.localizedDescription)
+            }
+            if execution.run != updated.runs[index] {
+                updated.runs[index] = execution.run
+            }
+        }
+        if updated != previous {
+            try commit(updated)
+        }
+        return validated
+    }
+
     private static func hasSameDurableArchive(_ lhs: AgentWorkflowArchive, _ rhs: AgentWorkflowArchive) -> Bool {
         var normalizedLHS = lhs
         var normalizedRHS = rhs
@@ -1795,6 +1899,26 @@ actor AgentWorkflowStore {
         for index in normalizedRHS.instances.indices {
             normalizedRHS.instances[index].readiness = .unavailable
             normalizedRHS.instances[index].inputIssue = nil
+        }
+        if var remote = normalizedLHS.remoteInstancesByHost {
+            for (key, var list) in remote {
+                for idx in list.indices {
+                    list[idx].readiness = .unavailable
+                    list[idx].inputIssue = nil
+                }
+                remote[key] = list
+            }
+            normalizedLHS.remoteInstancesByHost = remote
+        }
+        if var remote = normalizedRHS.remoteInstancesByHost {
+            for (key, var list) in remote {
+                for idx in list.indices {
+                    list[idx].readiness = .unavailable
+                    list[idx].inputIssue = nil
+                }
+                remote[key] = list
+            }
+            normalizedRHS.remoteInstancesByHost = remote
         }
         return normalizedLHS == normalizedRHS
     }
@@ -1815,8 +1939,9 @@ actor AgentWorkflowStore {
         try validateAttachments(normalizedDefinition.attachmentIDs, in: updated)
         let previousAttachments = updated.definitions.first { $0.id == normalizedDefinition.id }?.attachmentIDs ?? []
         var saved = normalizedDefinition
-        saved.rememberTargets(from: updated.instances)
-        saved.migrateToRoles(from: updated.instancesForNames)
+        let referenceInstances = saved.projectID != nil ? updated.allInstances : updated.instances
+        saved.rememberTargets(from: referenceInstances)
+        saved.migrateToRoles(from: saved.projectID != nil ? referenceInstances : updated.instancesForNames)
         if let index = updated.definitions.firstIndex(where: { $0.id == normalizedDefinition.id }) {
             guard expectedRevision == updated.definitions[index].revision else {
                 throw AgentWorkflowError("Another Viewer changed this workflow. Reload before saving.")
@@ -1896,6 +2021,7 @@ actor AgentWorkflowStore {
         sessionDirectories: [AgentWorkflowSessionReference: String] = [:],
         livePaneDirectories: [AgentWorkflowLivePaneSnapshot.PaneKey: String]? = nil,
         hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:],
         allowDirectoryMismatch: Bool? = nil,
         confirmedDirectoryFingerprint: String? = nil,
         forbiddenAutoCreateDirectory: String? = nil
@@ -1943,7 +2069,8 @@ actor AgentWorkflowStore {
         }
         try AgentWorkflowWire.validate(definition)
         try validateAttachments(definition.attachmentIDs, in: updated)
-        definition = definition.resolvingAgents(in: updated.instances)
+        let catalogInstances = definition.projectID != nil ? updated.allInstances : updated.instances
+        definition = definition.resolvingAgents(in: catalogInstances)
         let instanceIDs = definition.agentInstanceIDs
         let boundRoleIDs = Set(instanceIDs.filter { definition.agentLaunchSpecs?[$0] == nil })
         let conflicts = updated.runs.compactMap { run -> AgentWorkflowStartRejection.Conflict? in
@@ -1957,11 +2084,11 @@ actor AgentWorkflowStore {
             throw AgentWorkflowStartRejection("These Agents already belong to an unfinished workflow.", conflicts: conflicts)
         }
         var instances = definition.agents.compactMap { participant in
-            boundRoleIDs.contains(participant.id) ? definition.instance(for: participant.id, in: updated.instances) : nil
+            boundRoleIDs.contains(participant.id) ? definition.instance(for: participant.id, in: catalogInstances) : nil
         }
-        var instancesForDirectoryCheck = updated.instances
+        var instancesForDirectoryCheck = catalogInstances
         if let livePaneDirectories {
-            for index in instances.indices {
+            for index in instances.indices where instances[index].hostID == hostID {
                 let key = AgentWorkflowLivePaneSnapshot.PaneKey(instances[index])
                 guard let liveDirectory = livePaneDirectories[key] else {
                     throw AgentWorkflowStartRejection("The Agent pane changed before starting. Refresh Agents and try again.")
@@ -1992,17 +2119,21 @@ actor AgentWorkflowStore {
             definition: definition,
             instances: instancesForDirectoryCheck,
             sessionDirectories: sessionDirectories,
-            homeDirectory: hostHomeDirectory
+            homeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID
         )
         var pinnedAutoCreateDirectories: [UUID: String] = [:]
         for role in definition.agents where instanceIDs.contains(role.id) && definition.agentLaunchSpecs?[role.id] != nil {
+            let specHostID = definition.agentLaunchSpecs?[role.id]?.hostID ?? hostID
+            let roleHome = homeDirectoriesByHostID[specHostID] ?? (specHostID == hostID ? hostHomeDirectory : nil)
             guard
                 let rawDir = definition.resolvedWorkingDirectory(for: role.id, in: instancesForDirectoryCheck, sessionDirectories: sessionDirectories),
-                case let normalized = AgentWorkflowDirectoryPath.normalize(rawDir, homeDirectory: hostHomeDirectory),
+                case let normalized = AgentWorkflowDirectoryPath.normalize(rawDir, homeDirectory: roleHome),
                 !normalized.isEmpty else {
                 throw AgentWorkflowStartRejection("\(role.name): Could not determine the starting working directory for this auto-created role. Verify the target Room or directory and try again.")
             }
             if
+                specHostID == hostID,
                 let forbiddenAutoCreateDirectory,
                 OrbieDirectoryGuard.isOrbieRoleDirectory(
                     normalized,
@@ -2067,7 +2198,19 @@ actor AgentWorkflowStore {
             }
             updated.startConfirmedDirectoryFingerprints?[requestID] = normalizedFingerprint
         }
+        let localClaimAgentIDs = Set(instances.filter { $0.hostID == hostID }.map(\.agentID))
+        let claimID = UUID()
+        guard inputGate?.tryClaimLocalWorkflowAgents(localClaimAgentIDs, claimID: claimID) ?? true else {
+            throw AgentWorkflowStartRejection("One or more local Agents are currently reserved by an active cross-Host Project workflow.")
+        }
+        defer { inputGate?.releaseLocalWorkflowClaim(claimID: claimID) }
+
         updated.runs.append(execution.run)
+        // #8a/#8b: Clear any stale rollback release queued by an earlier failed start attempt
+        // for the exact same `requestID` so later release drains cannot cancel this active Run.
+        if var pending = updated.pendingRemoteReleases, pending.removeValue(forKey: requestID) != nil {
+            updated.pendingRemoteReleases = pending.isEmpty ? nil : pending
+        }
         if retain {
             updated.retainedRunIDs = (updated.retainedRunIDs ?? []) + [requestID]
         }
@@ -2091,6 +2234,17 @@ actor AgentWorkflowStore {
         }
         guard !reservedByOther else {
             throw AgentWorkflowError("\(instance.displayName) is already reserved by another unfinished workflow.")
+        }
+        let claimID = UUID()
+        if instance.hostID == hostID {
+            guard inputGate?.tryClaimLocalWorkflowAgents([instance.agentID], claimID: claimID) ?? true else {
+                throw AgentWorkflowError("\(instance.displayName) is currently reserved by an active cross-Host Project workflow.")
+            }
+        }
+        defer {
+            if instance.hostID == hostID {
+                inputGate?.releaseLocalWorkflowClaim(claimID: claimID)
+            }
         }
         var execution = try AgentWorkflowExecution(validating: updated.runs[index])
         try execution.bindProvisionedRole(roleID: roleID, instance: instance, launchedModelSelection: launchedModelSelection)
@@ -2121,6 +2275,17 @@ actor AgentWorkflowStore {
         }
         guard !reservedByOther else {
             throw AgentWorkflowError("\(instance.displayName) is already reserved by another unfinished workflow.")
+        }
+        let claimID = UUID()
+        if instance.hostID == hostID {
+            guard inputGate?.tryClaimLocalWorkflowAgents([instance.agentID], claimID: claimID) ?? true else {
+                throw AgentWorkflowError("\(instance.displayName) is currently reserved by an active cross-Host Project workflow.")
+            }
+        }
+        defer {
+            if instance.hostID == hostID {
+                inputGate?.releaseLocalWorkflowClaim(claimID: claimID)
+            }
         }
         var execution = try AgentWorkflowExecution(validating: updated.runs[index])
         try execution.bindProvisionedRole(roleID: roleID, instance: instance, launchedModelSelection: launchedModelSelection)
@@ -2411,7 +2576,7 @@ actor AgentWorkflowStore {
                 execution.pause(reason: failure.text)
             } else {
                 try execution.resume(
-                    instances: archive.instances,
+                    instances: execution.run.definition.projectID != nil ? archive.allInstances : archive.instances,
                     roundLimit: roundLimit,
                     now: now,
                     reboundInterrupted: reboundInterrupted
@@ -2615,6 +2780,29 @@ actor AgentWorkflowStore {
         }
         guard updated.runs[index].status.isTerminal else { throw AgentWorkflowError("End the workflow before deleting its history.") }
         let removed = updated.runs.remove(at: index)
+        // #8b: Durably persist any remote Participant Hosts before removing the Run record so
+        // restarting the Coordinator while offline still retries `releaseReservation` on reconnect.
+        var remoteHosts = Set(removed.instances.map(\.hostID).filter { $0 != hostID })
+        if let provisionedRoles = removed.provisionedRoles {
+            for provisioned in provisionedRoles.values {
+                if let remoteHostID = provisioned.hostID, remoteHostID != hostID {
+                    remoteHosts.insert(remoteHostID)
+                }
+            }
+        }
+        if let launchSpecs = removed.definition.agentLaunchSpecs {
+            for spec in launchSpecs.values {
+                if let remoteHostID = spec.hostID, remoteHostID != hostID {
+                    remoteHosts.insert(remoteHostID)
+                }
+            }
+        }
+        if !remoteHosts.isEmpty {
+            var pending = updated.pendingRemoteReleases ?? [:]
+            let merged = Set(pending[id] ?? []).union(remoteHosts)
+            pending[id] = merged.sorted { $0.uuidString < $1.uuidString }
+            updated.pendingRemoteReleases = pending
+        }
         updated.startSelections?[id] = nil
         updated.startLaunchSpecs?[id] = nil
         updated.startAppendedAttachmentIDs?[id] = nil
@@ -2622,6 +2810,39 @@ actor AgentWorkflowStore {
         updated.startConfirmedDirectoryFingerprints?[id] = nil
         try commit(updated)
         cleanUnreferencedAttachments(removed.attachmentIDs)
+    }
+
+    func enqueuePendingRemoteReleases(runID: UUID, hostIDs: Set<UUID>) throws {
+        let filtered = hostIDs.filter { $0 != hostID }
+        guard !filtered.isEmpty else { return }
+        var updated = try load()
+        var pending = updated.pendingRemoteReleases ?? [:]
+        let existing = Set(pending[runID] ?? [])
+        let merged = existing.union(filtered)
+        guard merged != existing else { return }
+        pending[runID] = merged.sorted { $0.uuidString < $1.uuidString }
+        updated.pendingRemoteReleases = pending
+        try commit(updated)
+    }
+
+    func clearPendingRemoteRelease(runID: UUID, hostID remoteHostID: UUID) throws {
+        var updated = try load()
+        guard var pending = updated.pendingRemoteReleases, var hosts = pending[runID] else { return }
+        let before = hosts.count
+        hosts.removeAll { $0 == remoteHostID }
+        guard hosts.count != before else { return }
+        if hosts.isEmpty {
+            pending.removeValue(forKey: runID)
+        } else {
+            pending[runID] = hosts
+        }
+        updated.pendingRemoteReleases = pending.isEmpty ? nil : pending
+        try commit(updated)
+    }
+
+    func pendingRemoteReleases() throws -> [UUID: Set<UUID>] {
+        guard let pending = try load().pendingRemoteReleases else { return [:] }
+        return pending.mapValues { Set($0) }
     }
 
     func allowsInitialConversationBinding(for instance: AgentWorkflowInstance) throws -> Bool {
@@ -2913,6 +3134,19 @@ actor AgentWorkflowStore {
             guard loaded.instances[index].hostID == hostID else { throw AgentWorkflowError("A saved Agent belongs to another Host.") }
             loaded.instances[index].readiness = .unavailable
             loaded.instances[index].inputIssue = nil
+        }
+        if var remote = loaded.remoteInstancesByHost {
+            for (remoteHostID, var list) in remote {
+                for idx in list.indices {
+                    guard list[idx].hostID == remoteHostID else {
+                        throw AgentWorkflowError("A saved remote Agent belongs to a mismatched Host.")
+                    }
+                    list[idx].readiness = .unavailable
+                    list[idx].inputIssue = nil
+                }
+                remote[remoteHostID] = list
+            }
+            loaded.remoteInstancesByHost = remote
         }
         for index in loaded.runs.indices {
             guard loaded.runs[index].definition.hostID == hostID else { throw AgentWorkflowError("A saved run belongs to another Host.") }

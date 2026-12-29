@@ -20,6 +20,7 @@
         let restoresSelection: Bool
         let onMoveAgentTab: ((MoveAgentTab) -> Void)?
         let onOpenRoom: ((RoomNavigation) -> Void)?
+        let onAgentForked: ((String, WorkspacePaneIdentity?) -> Void)?
         @Binding private var initialPaneSelection: InitialPaneSelection
 
         @Environment(RoomStore.self) private var roomStore
@@ -229,7 +230,8 @@
             restoresSelection: Bool = false,
             initialPaneSelection: Binding<InitialPaneSelection> = .constant(.init(paneID: nil)),
             onMoveAgentTab: ((MoveAgentTab) -> Void)? = nil,
-            onOpenRoom: ((RoomNavigation) -> Void)? = nil
+            onOpenRoom: ((RoomNavigation) -> Void)? = nil,
+            onAgentForked: ((String, WorkspacePaneIdentity?) -> Void)? = nil
         ) {
             self.sessionName = sessionName
             self.hostId = hostId
@@ -244,6 +246,7 @@
             self.restoresSelection = restoresSelection
             self.onMoveAgentTab = onMoveAgentTab
             self.onOpenRoom = onOpenRoom
+            self.onAgentForked = onAgentForked
             self._initialPaneSelection = initialPaneSelection
             self._isKeyboardActive = State(initialValue: settings.showTerminalKeyboardOnEntry)
         }
@@ -1114,7 +1117,8 @@
                                 onMoveAgentTab != nil, relayClient.isHostConnected, window.panes.count == 1,
                                 let pane = window.panes.first else { return nil }
                             return relayClient.workspaceInputState.agentTabMoveOptions(for: pane)
-                        }
+                        },
+                        resolvedHostUUID: roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID
                     )
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
@@ -2632,6 +2636,7 @@
                 reconcileWindowSelection(candidates: windowSelectionCandidates)
             }
             await connectionManager.requestSessionState(for: hostId)
+            onAgentForked?(paneId, request.source.workspaceIdentity)
         }
 
         private func createWindow(_ request: CreateTmuxWindow, binding: ViewerWorkspaceInputBinding) async throws {

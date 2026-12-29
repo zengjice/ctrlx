@@ -6,6 +6,7 @@ import Foundation
 /// socket peer's verified process ancestry and the run's frozen node grant.
 actor AgentWorkflowAgentService {
     private let store: AgentWorkflowStore
+    private let delegatedStore: AgentWorkflowDelegatedStore?
     private let inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
     private let synchronizeEvents: @Sendable (UUID) async throws -> Void
     private let refreshInstances: @Sendable () async throws -> Void
@@ -15,6 +16,7 @@ actor AgentWorkflowAgentService {
 
     init(
         store: AgentWorkflowStore,
+        delegatedStore: AgentWorkflowDelegatedStore? = nil,
         inspect: @escaping @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance,
         synchronizeEvents: @escaping @Sendable (UUID) async throws -> Void,
         refreshInstances: @escaping @Sendable () async throws -> Void = { },
@@ -22,6 +24,7 @@ actor AgentWorkflowAgentService {
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.store = store
+        self.delegatedStore = delegatedStore
         self.inspect = inspect
         self.synchronizeEvents = synchronizeEvents
         self.refreshInstances = refreshInstances
@@ -64,6 +67,17 @@ actor AgentWorkflowAgentService {
                     peer: peer,
                     allowingPendingSyncCandidate: !exitsLoop
                 ) else {
+                if let delegatedResponse = try await handleDelegatedCommand(
+                    request: request,
+                    invocationID: invocationID,
+                    completesStep: completesStep,
+                    exitsLoop: exitsLoop,
+                    reason: reason,
+                    peer: peer,
+                    catalogInstances: archive.instances
+                ) {
+                    return delegatedResponse
+                }
                 return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
             }
             let completesAutomatically = completesStep
@@ -460,6 +474,14 @@ actor AgentWorkflowAgentService {
         do {
             let archive = try await commandArchive(peer: peer)
             guard let owned = ownedInvocation(id, in: archive, peer: peer) else {
+                if let delegatedStatus = try await delegatedStatusResponse(
+                    requestID: request.id,
+                    invocationID: id,
+                    peer: peer,
+                    catalogInstances: archive.instances
+                ) {
+                    return delegatedStatus
+                }
                 return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
             }
             guard
@@ -534,25 +556,58 @@ actor AgentWorkflowAgentService {
         guard let peer else { return denied(request.id, "Cannot verify the workflow command's caller.") }
         do {
             let archive = try await commandArchive(peer: peer)
-            guard let owned = ownedInvocation(invocationID, in: archive, peer: peer) else {
+            let files: [AgentWorkflowAttachmentFile]
+            if let owned = ownedInvocation(invocationID, in: archive, peer: peer) {
+                guard
+                    let live = try await inspectOwnedInstance(owned.instance),
+                    live.matchesBinding(owned.instance) else {
+                    return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+                }
+                let invocation = owned.invocation
+                let instance = owned.instance
+                let fetched = try await store.invocationAttachments(invocation, instance: live, status: .running, now: now())
+                try await attachmentReader.validate(fetched)
+                guard
+                    let current = try await inspectOwnedInstance(instance),
+                    current.matchesBinding(instance) else {
+                    return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+                }
+                let authorized = try await store.invocationAttachments(invocation, instance: current, status: .running, now: now())
+                guard authorized == fetched else { throw AgentWorkflowError("The authorized attachments changed.") }
+                files = fetched
+            } else if
+                let delegatedStore,
+                let delegatedOwned = try await delegatedStore.ownedInvocation(
+                    invocationID: invocationID,
+                    peer: peer,
+                    catalogInstances: archive.instances
+                ) {
+                guard
+                    let live = try await inspectOwnedInstance(delegatedOwned.instance),
+                    live.matchesProcess(delegatedOwned.instance) || live.matchesBinding(delegatedOwned.instance) else {
+                    return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+                }
+                let fetched = try await delegatedStore.delegatedAttachmentFiles(
+                    invocationID: invocationID,
+                    instance: live,
+                    now: now()
+                )
+                try await attachmentReader.validate(fetched)
+                guard
+                    let current = try await inspectOwnedInstance(delegatedOwned.instance),
+                    current.matchesProcess(delegatedOwned.instance) || current.matchesBinding(delegatedOwned.instance) else {
+                    return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+                }
+                let authorized = try await delegatedStore.delegatedAttachmentFiles(
+                    invocationID: invocationID,
+                    instance: current,
+                    now: now()
+                )
+                guard authorized == fetched else { throw AgentWorkflowError("The authorized attachments changed.") }
+                files = fetched
+            } else {
                 return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
             }
-            guard
-                let live = try await inspectOwnedInstance(owned.instance),
-                live.matchesBinding(owned.instance) else {
-                return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
-            }
-            let invocation = owned.invocation
-            let instance = owned.instance
-            let files = try await store.invocationAttachments(invocation, instance: live, status: .running, now: now())
-            try await attachmentReader.validate(files)
-            guard
-                let current = try await inspectOwnedInstance(instance),
-                current.matchesBinding(instance) else {
-                return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
-            }
-            let authorized = try await store.invocationAttachments(invocation, instance: current, status: .running, now: now())
-            guard authorized == files else { throw AgentWorkflowError("The authorized attachments changed.") }
             return JSONRPCResponse(id: request.id, result: [
                 "invocationId": .string(invocationID.uuidString),
                 "attachments": .array(files.map { file in
@@ -579,5 +634,99 @@ actor AgentWorkflowAgentService {
         } catch {
             return .internalError(id: request.id, "Could not verify the workflow attachments: \(error.localizedDescription)")
         }
+    }
+
+    // MARK: - Participant-Host Delegated Command Verification
+
+    private func handleDelegatedCommand(
+        request: JSONRPCRequest,
+        invocationID: UUID,
+        completesStep: Bool,
+        exitsLoop: Bool,
+        reason: String,
+        peer: PluginIngressPeer,
+        catalogInstances: [AgentWorkflowInstance]
+    ) async throws -> JSONRPCResponse? {
+        guard let delegatedStore else { return nil }
+        guard let owned = try await delegatedStore.ownedInvocation(
+            invocationID: invocationID,
+            peer: peer,
+            catalogInstances: catalogInstances
+        ) else {
+            return nil
+        }
+        guard
+            let live = try await inspectOwnedInstance(owned.instance),
+            live.matchesProcess(owned.instance) || live.matchesBinding(owned.instance) else {
+            return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
+        }
+        if completesStep && owned.invocation.nodeCompletion == .replyEnded,
+           try await delegatedStore.isInvocationLive(invocationID) {
+            return JSONRPCResponse(id: request.id, result: [
+                "runId": .string(owned.invocation.runID.uuidString),
+                "invocationId": .string(invocationID.uuidString),
+                "status": .string("running"),
+                "message": .string("This step completes automatically when the reply ends; no explicit completion request is needed. The Host still verifies the final reply before handoff."),
+            ])
+        }
+        let updated = try await delegatedStore.requestCompletionOrFinish(
+            invocationID: invocationID,
+            instance: live,
+            completesStep: completesStep,
+            exitsLoop: exitsLoop,
+            reason: reason
+        )
+        return JSONRPCResponse(id: request.id, result: [
+            "runId": .string(updated.runID.uuidString),
+            "invocationId": .string(invocationID.uuidString),
+            "status": .string(updated.status.rawValue),
+            "message": .string(completesStep
+                ? "Step completion saved. Provide this turn's final result; downstream handoff waits for verification and an unpaused workflow."
+                : exitsLoop
+                ? "Loop exit saved. Provide this turn's final result; the after-loop step waits for verification and an unpaused workflow."
+                : "Finish request saved. The workflow will complete after the Host verifies this turn's final result."),
+        ])
+    }
+
+    private func delegatedStatusResponse(
+        requestID: String,
+        invocationID: UUID,
+        peer: PluginIngressPeer,
+        catalogInstances: [AgentWorkflowInstance]
+    ) async throws -> JSONRPCResponse? {
+        guard let delegatedStore else { return nil }
+        guard let owned = try await delegatedStore.ownedInvocation(
+            invocationID: invocationID,
+            peer: peer,
+            catalogInstances: catalogInstances
+        ) else {
+            return nil
+        }
+        guard
+            let live = try await inspectOwnedInstance(owned.instance),
+            live.matchesProcess(owned.instance) || live.matchesBinding(owned.instance) else {
+            return denied(requestID, Self.invocationNotFoundOrUnownedMessage)
+        }
+        let invocation = owned.invocation
+        return .init(id: requestID, result: [
+            "runId": .string(invocation.runID.uuidString),
+            "invocationId": .string(invocationID.uuidString),
+            "nodeId": .string(invocation.nodeID.uuidString),
+            "round": .int(invocation.round),
+            "runStatus": .string(
+                invocation.status.isTerminal ? "completed" : (invocation.status == .uncertain ? "paused" : "running")
+            ),
+            "status": .string(invocation.status.rawValue),
+            "nativeAccepted": .bool(invocation.nativeTurnID != nil),
+            "completionRequested": .bool(invocation.stepTurn?.completionRequested == true),
+            "finishRequested": .bool(invocation.finishRequest != nil),
+            "loopExitRequested": .bool(invocation.loopExitRequest != nil),
+            "automaticResumeAttempted": .bool(false),
+            "backgroundReplyReceived": .bool(false),
+            "backgroundTurnId": .null,
+            "waitingForBackgroundWork": .bool(false),
+            "statusHint": .null,
+            "issue": invocation.issue.map(JSONValue.string) ?? .null,
+        ])
     }
 }

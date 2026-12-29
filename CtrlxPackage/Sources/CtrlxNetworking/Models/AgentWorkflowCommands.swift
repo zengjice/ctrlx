@@ -2,6 +2,7 @@ import Foundation
 
 public enum AgentWorkflowWire {
     public static let version = 16
+    public static let projectWorkflowVersion = 1
     public static let maximumEncodedBytes = 256 * 1_024
     public static let imageEncodedBytes = 576 * 1_024
     public static let maximumDefinitionBytes = 128 * 1_024
@@ -100,6 +101,8 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case uploadAttachment(AgentWorkflowAttachmentUpload)
         case discardAttachments([UUID])
         case linkConversion(sourceID: UUID, outputs: [AgentWorkflowConversionOutput])
+        case projectCatalog(projectID: UUID)
+        case remoteWorkflow(RemoteWorkflowRequest)
 
         public var isMutation: Bool {
             switch self {
@@ -122,6 +125,8 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                  .uploadAttachment,
                  .discardAttachments,
                  .linkConversion: true
+            case let .remoteWorkflow(remote):
+                remote.isMutation
             default: false
             }
         }
@@ -131,6 +136,18 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                 return true
             }
             return false
+        }
+
+        public var requiresProjectWorkflowCapability: Bool {
+            switch self {
+            case .projectCatalog,
+                 .remoteWorkflow:
+                true
+            case let .save(definition, _, _):
+                definition.projectID != nil
+            default:
+                false
+            }
         }
 
         /// Fixed-shape read requests containing only fixed-size scalars (`UUID`,
@@ -148,7 +165,10 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                  .text,
                  .backgroundResult,
                  .latestReply,
-                 .attachmentChunk: true
+                 .attachmentChunk,
+                 .projectCatalog: true
+            case let .remoteWorkflow(remote):
+                remote.isFixedSizeRead
             default: false
             }
         }
@@ -156,11 +176,18 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
 
     public let version: Int
     public let expectedHostID: UUID?
+    public let projectWorkflowVersion: Int?
     public let operation: Operation
 
-    public init(_ operation: Operation, expectedHostID: UUID? = nil, version: Int = AgentWorkflowWire.version) {
+    public init(
+        _ operation: Operation,
+        expectedHostID: UUID? = nil,
+        version: Int = AgentWorkflowWire.version,
+        projectWorkflowVersion: Int? = nil
+    ) {
         self.version = version
         self.expectedHostID = expectedHostID
+        self.projectWorkflowVersion = projectWorkflowVersion
         self.operation = operation
     }
 
@@ -195,6 +222,8 @@ public struct AgentWorkflowDefinitionSummary: Codable, Equatable, Identifiable, 
     public let scenarioID: String?
     /// Stable role bindings supplied by Host list requests; older Hosts omit them.
     public let agentIDs: [AgentID]?
+    /// Optional Workspace Project binding for cross-Host Project workflows.
+    public let projectID: UUID?
 
     public init(_ definition: AgentWorkflowDefinition) {
         self.init(definition, includingAgents: false)
@@ -208,6 +237,7 @@ public struct AgentWorkflowDefinitionSummary: Codable, Equatable, Identifiable, 
         self.tags = definition.tags
         self.scenarioID = definition.template?.scenarioID
         self.agentIDs = includingAgents ? definition.agents.filter { definition.agentInstanceIDs.contains($0.id) }.compactMap { definition.agentTargets?[$0.id]?.agentID } : nil
+        self.projectID = definition.projectID
     }
 }
 
@@ -245,6 +275,8 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     public let initialTaskPreview: String?
     public let createdAt: Date
     public let authorizationExpiresAt: Date
+    /// Optional Workspace Project binding when this run spans multiple Hosts in a Project.
+    public let projectID: UUID?
 
     public init(_ run: AgentWorkflowRun) {
         self.init(run, includingAgents: false)
@@ -290,6 +322,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.initialTaskPreview = includingInitialTask ? NotificationContent.truncatedContext(run.definition.initialInput.text, maximumUTF8Bytes: 4 * 1_024) : nil
         self.createdAt = run.createdAt
         self.authorizationExpiresAt = run.authorizationExpiresAt
+        self.projectID = run.definition.projectID
     }
 }
 
@@ -362,6 +395,9 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
     public let hasExitedLoop: Bool?
     public var notification: AgentWorkflowNotification?
     public let approvals: [UUID: AgentWorkflowApproval]?
+    /// Display names of participating Hosts for cross-Host Project workflows (so Viewers paired
+    /// only to the Coordinator Host can still render clear Host badges for Participant Hosts).
+    public var hostNamesByHostID: [UUID: String]?
 
     public init(
         _ run: AgentWorkflowRun,
@@ -551,9 +587,325 @@ public struct AgentWorkflowResponse: Codable, Equatable, Sendable {
     public var uploadedOffset: Int?
     public var modelSnapshot: AgentModelSnapshot?
     public var launchCatalog: AgentWorkflowLaunchCatalog?
+    public var projectCatalog: AgentWorkflowProjectCatalog?
+    public var remoteWorkflow: RemoteWorkflowResponse?
 
     public init(hostID: UUID) {
         self.hostID = hostID
+    }
+}
+
+// MARK: - Cross-Host Project Workflow Protocol (projectWorkflowVersion = 1)
+
+/// Aggregated cross-Host catalog returned by a Coordinator Host for a Workspace Project,
+/// allowing even a mobile Viewer paired only with the Coordinator Host to inspect eligible
+/// Project Agents across authorized Participant Hosts.
+public struct AgentWorkflowProjectCatalog: Codable, Equatable, Sendable {
+    public struct HostStatus: Codable, Equatable, Identifiable, Sendable {
+        public let hostID: UUID
+        public let hostName: String
+        public let homeDirectory: String?
+        public let isConnected: Bool
+        public let isAuthorized: Bool
+        public let issue: String?
+        public let launchCatalog: AgentWorkflowLaunchCatalog?
+
+        public var id: UUID {
+            hostID
+        }
+
+        public init(
+            hostID: UUID,
+            hostName: String,
+            homeDirectory: String? = nil,
+            isConnected: Bool,
+            isAuthorized: Bool,
+            issue: String? = nil,
+            launchCatalog: AgentWorkflowLaunchCatalog? = nil
+        ) {
+            self.hostID = hostID
+            self.hostName = hostName
+            self.homeDirectory = homeDirectory
+            self.isConnected = isConnected
+            self.isAuthorized = isAuthorized
+            self.issue = issue
+            self.launchCatalog = launchCatalog
+        }
+    }
+
+    public let projectID: UUID
+    public let instances: [AgentWorkflowInstance]
+    public let hosts: [HostStatus]
+
+    public init(
+        projectID: UUID,
+        instances: [AgentWorkflowInstance],
+        hosts: [HostStatus]
+    ) {
+        self.projectID = projectID
+        self.instances = instances
+        self.hosts = hosts
+    }
+
+    public var hostNamesByHostID: [UUID: String] {
+        Dictionary(uniqueKeysWithValues: hosts.map { ($0.hostID, $0.hostName) })
+    }
+
+    public var homeDirectoriesByHostID: [UUID: String] {
+        var result: [UUID: String] = [:]
+        for host in hosts {
+            if let home = host.homeDirectory, !home.isEmpty {
+                result[host.hostID] = home
+            }
+        }
+        return result
+    }
+    public var launchCatalogsByHostID: [UUID: AgentWorkflowLaunchCatalog] {
+        var result: [UUID: AgentWorkflowLaunchCatalog] = [:]
+        for host in hosts {
+            if let catalog = host.launchCatalog {
+                result[host.hostID] = catalog
+            }
+        }
+        return result
+    }
+}
+
+public struct RemoteWorkflowAttachmentChunkRequest: Codable, Equatable, Sendable {
+    public let projectID: UUID
+    public let runID: UUID
+    public let invocationID: UUID
+    public let attachment: AgentWorkflowAttachment
+    public let offset: Int
+    public let data: Data
+    public let isLast: Bool
+
+    public init(
+        projectID: UUID,
+        runID: UUID,
+        invocationID: UUID,
+        attachment: AgentWorkflowAttachment,
+        offset: Int,
+        data: Data,
+        isLast: Bool
+    ) {
+        self.projectID = projectID
+        self.runID = runID
+        self.invocationID = invocationID
+        self.attachment = attachment
+        self.offset = offset
+        self.data = data
+        self.isLast = isLast
+    }
+}
+
+public struct RemoteWorkflowDispatchRequest: Codable, Equatable, Sendable {
+    public let projectID: UUID
+    public let runID: UUID
+    public let invocation: AgentWorkflowInvocation
+    public let instance: AgentWorkflowInstance
+    public let nodeName: String
+    public let nodeCompletion: AgentWorkflowNode.Completion
+    public let allowsFinish: Bool
+    public let allowsLoopExit: Bool
+    public let modelSelection: AgentModelSelection?
+    public let authorizationExpiresAt: Date
+    public let stagedAttachmentIDs: [UUID]?
+
+    public init(
+        projectID: UUID,
+        runID: UUID,
+        invocation: AgentWorkflowInvocation,
+        instance: AgentWorkflowInstance,
+        nodeName: String,
+        nodeCompletion: AgentWorkflowNode.Completion,
+        allowsFinish: Bool,
+        allowsLoopExit: Bool,
+        modelSelection: AgentModelSelection?,
+        authorizationExpiresAt: Date,
+        stagedAttachmentIDs: [UUID]? = nil
+    ) {
+        self.projectID = projectID
+        self.runID = runID
+        self.invocation = invocation
+        self.instance = instance
+        self.nodeName = nodeName
+        self.nodeCompletion = nodeCompletion
+        self.allowsFinish = allowsFinish
+        self.allowsLoopExit = allowsLoopExit
+        self.modelSelection = modelSelection
+        self.authorizationExpiresAt = authorizationExpiresAt
+        self.stagedAttachmentIDs = stagedAttachmentIDs
+    }
+}
+
+public enum RemoteWorkflowControlAction: Codable, Equatable, Sendable {
+    case remindStep(prompt: String)
+    case checkIn(prompt: String)
+    case cancel
+}
+
+public struct RemoteWorkflowProvisionRequest: Codable, Equatable, Sendable {
+    public let projectID: UUID
+    public let runID: UUID
+    public let roleID: UUID
+    public let roleName: String
+    public let spec: AgentWorkflowAgentLaunchSpec
+    public let record: AgentWorkflowProvisionedRole
+    public let authorizationExpiresAt: Date?
+    public let resolvedWorkingDirectory: String?
+    public let followedSession: AgentWorkflowSessionReference?
+
+    public init(
+        projectID: UUID,
+        runID: UUID,
+        roleID: UUID,
+        roleName: String,
+        spec: AgentWorkflowAgentLaunchSpec,
+        record: AgentWorkflowProvisionedRole,
+        authorizationExpiresAt: Date? = nil,
+        resolvedWorkingDirectory: String? = nil,
+        followedSession: AgentWorkflowSessionReference? = nil
+    ) {
+        self.projectID = projectID
+        self.runID = runID
+        self.roleID = roleID
+        self.roleName = roleName
+        self.spec = spec
+        self.record = record
+        self.authorizationExpiresAt = authorizationExpiresAt
+        self.resolvedWorkingDirectory = resolvedWorkingDirectory
+        self.followedSession = followedSession
+    }
+}
+
+public enum RemoteWorkflowRequest: Codable, Equatable, Sendable {
+    case catalog(projectID: UUID, runID: UUID? = nil)
+    case reserve(projectID: UUID, runID: UUID, agentIDs: [AgentID], authorizationExpiresAt: Date)
+    case releaseReservation(runID: UUID)
+    case stageAttachmentChunk(RemoteWorkflowAttachmentChunkRequest)
+    case dispatchInvocation(RemoteWorkflowDispatchRequest)
+    case invocationStatus(runID: UUID, invocationID: UUID)
+    case invocationResultText(runID: UUID, invocationID: UUID, offset: Int)
+    case controlInvocation(projectID: UUID, runID: UUID, invocationID: UUID, action: RemoteWorkflowControlAction)
+    case provisionRole(RemoteWorkflowProvisionRequest)
+    case verifyCandidate(projectID: UUID, directory: String, manifestText: String)
+
+    public var isMutation: Bool {
+        switch self {
+        case .catalog,
+             .invocationStatus,
+             .invocationResultText,
+             .verifyCandidate:
+            false
+        case .reserve,
+             .releaseReservation,
+             .stageAttachmentChunk,
+             .dispatchInvocation,
+             .controlInvocation,
+             .provisionRole:
+            true
+        }
+    }
+
+    public var isFixedSizeRead: Bool {
+        switch self {
+        case .catalog,
+             .invocationStatus,
+             .invocationResultText:
+            true
+        default:
+            false
+        }
+    }
+}
+
+public struct RemoteWorkflowInvocationSnapshot: Codable, Equatable, Sendable {
+    public let runID: UUID
+    public let invocationID: UUID
+    public let status: AgentWorkflowInvocationStatus
+    public let instance: AgentWorkflowInstance
+    public let nativeTurnID: String?
+    public let transcriptPath: String?
+    public let stepTurn: AgentWorkflowStepTurn?
+    public let finishRequest: AgentWorkflowFinishRequest?
+    public let loopExitRequest: AgentWorkflowFinishRequest?
+    public let hasAskedQuestion: Bool
+    public let issue: String?
+    public let resultCompletedAt: Date?
+    public let resultTotalBytes: Int?
+    public let inputNotWritten: Bool
+    public let retryDeferred: Bool
+
+    public init(
+        runID: UUID,
+        invocationID: UUID,
+        status: AgentWorkflowInvocationStatus,
+        instance: AgentWorkflowInstance,
+        nativeTurnID: String? = nil,
+        transcriptPath: String? = nil,
+        stepTurn: AgentWorkflowStepTurn? = nil,
+        finishRequest: AgentWorkflowFinishRequest? = nil,
+        loopExitRequest: AgentWorkflowFinishRequest? = nil,
+        hasAskedQuestion: Bool = false,
+        issue: String? = nil,
+        resultCompletedAt: Date? = nil,
+        resultTotalBytes: Int? = nil,
+        inputNotWritten: Bool = false,
+        retryDeferred: Bool = false
+    ) {
+        self.runID = runID
+        self.invocationID = invocationID
+        self.status = status
+        self.instance = instance
+        self.nativeTurnID = nativeTurnID
+        self.transcriptPath = transcriptPath
+        self.stepTurn = stepTurn
+        self.finishRequest = finishRequest
+        self.loopExitRequest = loopExitRequest
+        self.hasAskedQuestion = hasAskedQuestion
+        self.issue = issue
+        self.resultCompletedAt = resultCompletedAt
+        self.resultTotalBytes = resultTotalBytes
+        self.inputNotWritten = inputNotWritten
+        self.retryDeferred = retryDeferred
+    }
+}
+
+public struct RemoteWorkflowResponse: Codable, Equatable, Sendable {
+    public var instances: [AgentWorkflowInstance]?
+    public var homeDirectory: String?
+    public var launchCatalog: AgentWorkflowLaunchCatalog?
+    public var reserved: Bool?
+    public var invocation: RemoteWorkflowInvocationSnapshot?
+    public var resultText: AgentWorkflowTextPage?
+    public var provisionedInstance: AgentWorkflowInstance?
+    public var launchedModelSelection: AgentModelSelection?
+    public var verifiedCandidate: Bool?
+    public var stagedAttachmentComplete: Bool?
+
+    public init(
+        instances: [AgentWorkflowInstance]? = nil,
+        homeDirectory: String? = nil,
+        launchCatalog: AgentWorkflowLaunchCatalog? = nil,
+        reserved: Bool? = nil,
+        invocation: RemoteWorkflowInvocationSnapshot? = nil,
+        resultText: AgentWorkflowTextPage? = nil,
+        provisionedInstance: AgentWorkflowInstance? = nil,
+        launchedModelSelection: AgentModelSelection? = nil,
+        verifiedCandidate: Bool? = nil,
+        stagedAttachmentComplete: Bool? = nil
+    ) {
+        self.instances = instances
+        self.homeDirectory = homeDirectory
+        self.launchCatalog = launchCatalog
+        self.reserved = reserved
+        self.invocation = invocation
+        self.resultText = resultText
+        self.provisionedInstance = provisionedInstance
+        self.launchedModelSelection = launchedModelSelection
+        self.verifiedCandidate = verifiedCandidate
+        self.stagedAttachmentComplete = stagedAttachmentComplete
     }
 }
 

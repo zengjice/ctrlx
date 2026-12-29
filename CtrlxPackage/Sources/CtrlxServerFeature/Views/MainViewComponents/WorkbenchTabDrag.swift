@@ -17,6 +17,9 @@ struct WorkbenchTabDrag: Codable, Sendable {
     let sessionName: String
     let tab: TabDragPayload
     var group: [TabDragPayload]? = nil
+    /// Exact durable Agent identity carried by Project workbench tab drags so multi-pane
+    /// tmux windows never accidentally resolve a sibling active pane on drop (#17).
+    var agentID: AgentID?
 }
 
 struct WorkbenchTabHover: Equatable {

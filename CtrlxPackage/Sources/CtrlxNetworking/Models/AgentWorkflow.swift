@@ -253,6 +253,9 @@ public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
     public var workingDirectory: String?
     /// Optional custom room name when `destination == .newRoom` (defaults to workflow name).
     public var roomName: String?
+    /// Optional target Host UUID when auto-creating a role inside a cross-Host Project workflow.
+    /// When `nil`, provisions on the Coordinator Host.
+    public var hostID: UUID?
 
     public init(
         pluginID: String,
@@ -261,7 +264,8 @@ public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
         destination: Destination = .followBoundRole,
         session: AgentWorkflowSessionReference? = nil,
         workingDirectory: String? = nil,
-        roomName: String? = nil
+        roomName: String? = nil,
+        hostID: UUID? = nil
     ) {
         self.pluginID = pluginID
         self.providerID = providerID
@@ -270,6 +274,7 @@ public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
         self.session = session
         self.workingDirectory = workingDirectory
         self.roomName = roomName
+        self.hostID = hostID
     }
 
     public var summaryText: String {
@@ -351,6 +356,9 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
     /// Absent or false sends only the workflow's completion notification.
     public var notifyOnAgentCompletion: Bool?
     public var template: AgentWorkflowTemplateSource?
+    /// Optional Workspace Project binding. When set, participating Agents may span multiple
+    /// paired Hosts provided every participant belongs to this Project.
+    public var projectID: UUID?
 
     public init(
         id: UUID = UUID(),
@@ -364,7 +372,8 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         loop: AgentWorkflowLoop? = nil,
         creationSession: AgentWorkflowSessionReference? = nil,
         participants: [AgentWorkflowParticipant]? = nil,
-        workingDirectory: String? = nil
+        workingDirectory: String? = nil,
+        projectID: UUID? = nil
     ) {
         self.id = id
         self.revision = revision
@@ -378,6 +387,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         self.creationSession = creationSession
         self.participants = participants
         self.workingDirectory = workingDirectory
+        self.projectID = projectID
     }
 
     public var normalizedWorkingDirectoryInput: String? {
@@ -523,7 +533,9 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         }
         let validRoleIDs = Set(agents.map(\.id))
         if let normalizedBindings {
-            guard Set(normalizedBindings.keys).isSubset(of: validRoleIDs), normalizedBindings.values.allSatisfy({ $0.hostID == hostID }) else {
+            guard
+                Set(normalizedBindings.keys).isSubset(of: validRoleIDs),
+                projectID != nil || normalizedBindings.values.allSatisfy({ $0.hostID == hostID }) else {
                 throw AgentWorkflowError("Choose Agents on this Host for the workflow's roles.")
             }
         }
@@ -532,6 +544,9 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
                 throw AgentWorkflowError("Choose valid roles in this workflow for auto-created Agent overrides.")
             }
             for spec in normalizedSpecs.values {
+                if projectID == nil, let specHostID = spec.hostID, specHostID != hostID {
+                    throw AgentWorkflowError("Auto-created Agents must run on this Host unless the workflow belongs to a Project.")
+                }
                 try spec.validate(fallbackWorkingDirectory: workingDirectory)
             }
         }
@@ -575,14 +590,16 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         in instances: [AgentWorkflowInstance]
     ) -> FollowDestinationSource? {
         let usedRoleIDs = agentInstanceIDs
+        let targetHostID = agentLaunchSpecs?[roleID]?.hostID ?? hostID
         let candidates = agents.filter { $0.id != roleID && usedRoleIDs.contains($0.id) }
         for candidate in candidates {
-            if let bound = instance(for: candidate.id, in: instances) {
+            if let bound = instance(for: candidate.id, in: instances), projectID == nil || bound.hostID == targetHostID {
                 return .boundInstance(bound)
             }
         }
         for candidate in candidates {
             guard let otherSpec = agentLaunchSpecs?[candidate.id] else { continue }
+            guard projectID == nil || (otherSpec.hostID ?? hostID) == targetHostID else { continue }
             let rawDir = otherSpec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
             let nonEmptyDir = (rawDir?.isEmpty == false) ? rawDir : nil
             switch otherSpec.destination {
@@ -700,9 +717,13 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
     public func validate() throws {
         let targets = (agentTargets ?? [:]).filter { id, _ in agents.contains { $0.id == id } }
         guard
-            targets.values.allSatisfy({ $0.hostID == hostID }),
+            projectID != nil || targets.values.allSatisfy({ $0.hostID == hostID }),
             Set(targets.values.map(\.agentID)).count == targets.count else {
-            throw AgentWorkflowError("Choose distinct Agent tabs on this Host.")
+            throw AgentWorkflowError(
+                projectID != nil
+                    ? "Choose distinct Agent tabs across your Project."
+                    : "Choose distinct Agent tabs on this Host."
+            )
         }
         if let workingDirectory {
             guard
@@ -720,6 +741,9 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
             for (roleID, spec) in launchSpecs {
                 guard targets[roleID] == nil else {
                     throw AgentWorkflowError("A role cannot both bind an existing Agent and auto-create a new Agent.")
+                }
+                if projectID == nil, let specHostID = spec.hostID, specHostID != hostID {
+                    throw AgentWorkflowError("Auto-created Agents must run on this Host unless the workflow belongs to a Project.")
                 }
                 try spec.validate(fallbackWorkingDirectory: workingDirectory)
             }

@@ -37,6 +37,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
     private let supported: @MainActor @Sendable () -> Bool
     private let ready: @MainActor @Sendable () -> Bool
     private let supportsDirectoryGuardCheck: @MainActor @Sendable () -> Bool
+    private let supportsProjectWorkflowsCheck: @MainActor @Sendable () -> Bool
     private let hostHomeDirectoryProvider: @MainActor @Sendable () -> String?
     private let perform: @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
 
@@ -56,6 +57,10 @@ public struct AgentWorkflowEndpoint: Identifiable {
         supportsDirectoryGuardCheck()
     }
 
+    public var supportsProjectWorkflows: Bool {
+        supportsProjectWorkflowsCheck()
+    }
+
     public var hostHomeDirectory: String? {
         hostHomeDirectoryProvider()
     }
@@ -66,6 +71,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
         supported: @escaping @MainActor @Sendable () -> Bool,
         ready: @escaping @MainActor @Sendable () -> Bool = { true },
         supportsDirectoryGuard: @escaping @MainActor @Sendable () -> Bool = { true },
+        supportsProjectWorkflows: @escaping @MainActor @Sendable () -> Bool = { true },
         hostHomeDirectory: @escaping @MainActor @Sendable () -> String? = { nil },
         perform: @escaping @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
     ) {
@@ -75,6 +81,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
         self.supported = supported
         self.ready = ready
         self.supportsDirectoryGuardCheck = supportsDirectoryGuard
+        self.supportsProjectWorkflowsCheck = supportsProjectWorkflows
         self.hostHomeDirectoryProvider = hostHomeDirectory
         self.perform = perform
     }
@@ -99,7 +106,14 @@ public struct AgentWorkflowEndpoint: Identifiable {
             allowDirectoryMismatch == true || confirmedDirectoryFingerprint != nil {
             throw AgentWorkflowError("Update CtrlX on the Host Mac to confirm cross-directory workflow starts.")
         }
-        let command = ManageAgentWorkflows(operation, expectedHostID: hostID)
+        if operation.requiresProjectWorkflowCapability, !supportsProjectWorkflows {
+            throw AgentWorkflowError("Update CtrlX on the Host Mac to use cross-Host Project workflows.")
+        }
+        let command = ManageAgentWorkflows(
+            operation,
+            expectedHostID: hostID,
+            projectWorkflowVersion: supportsProjectWorkflows ? AgentWorkflowWire.projectWorkflowVersion : nil
+        )
         if !operation.isFixedSizeRead {
             guard try JSONEncoder().encode(command).count <= command.maximumEncodedBytes else {
                 throw AgentWorkflowError("The workflow request is too large.")
@@ -147,6 +161,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
             supported: { connection?.relayClient.hostAgentWorkflowVersion == AgentWorkflowWire.version },
             ready: { connection?.relayClient.hasReceivedSessionState == true },
             supportsDirectoryGuard: { connection?.relayClient.hostSupportsWorkflowDirectoryGuard == true },
+            supportsProjectWorkflows: { connection?.relayClient.hostProjectWorkflowVersion == AgentWorkflowWire.projectWorkflowVersion },
             hostHomeDirectory: { connection?.relayClient.hostHomeDirectory }
         ) { command in
             guard let connection else { throw ViewerRelayClientError.notConnected }

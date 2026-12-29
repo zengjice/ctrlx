@@ -52,11 +52,27 @@
             Task {
                 defer { opening = false }
                 do {
-                    let current = try await endpoint.currentInstance(instance)
+                    let targetHostRoute: String
+                    if let matched = settings.pairedHosts.first(where: { workspaces.catalogs[$0.id]?.scope.hostID == instance.hostID }) {
+                        targetHostRoute = matched.id
+                    } else if workspaces.catalogs[host]?.scope.hostID == instance.hostID {
+                        targetHostRoute = host
+                    } else {
+                        throw AgentWorkflowError("This Agent runs on another Host that is not paired with this device. Pair directly with that Host to open its terminal, or view its outputs in this workflow run.")
+                    }
+
+                    let current: AgentWorkflowInstance = if targetHostRoute == host {
+                        try await endpoint.currentInstance(instance)
+                    } else if let targetEndpoint = endpoints().first(where: { $0.id == targetHostRoute }), targetEndpoint.isReady {
+                        (try? await targetEndpoint.currentInstance(instance)) ?? instance
+                    } else {
+                        instance
+                    }
+
                     guard
-                        let destination = RoomNavigation.workflow(instance: current, hostID: host, catalog: workspaces.catalogs[host]),
-                        roomStore.windows(for: host).contains(where: { $0.panes.contains(where: { $0.paneId == current.paneID }) }),
-                        workspaces.workspace(hostID: host, sessionName: destination.sessionName) != nil else {
+                        let destination = RoomNavigation.workflow(instance: current, hostID: targetHostRoute, catalog: workspaces.catalogs[targetHostRoute]),
+                        roomStore.windows(for: targetHostRoute).contains(where: { $0.panes.contains(where: { $0.paneId == current.paneID }) }),
+                        workspaces.workspace(hostID: targetHostRoute, sessionName: destination.sessionName) != nil else {
                         throw AgentWorkflowError("Waiting for the Host’s current terminal layout. Try again.")
                     }
                     openSession(destination)

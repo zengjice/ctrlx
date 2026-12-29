@@ -101,7 +101,7 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
     ) -> [WorkspacePaneIdentity: Self] {
         var statuses: [WorkspacePaneIdentity: Self] = [:]
         for run in runs.sorted(by: { $0.createdAt > $1.createdAt }) {
-            for instance in run.instances {
+            for instance in run.instances where instance.hostID == hostID {
                 guard !statuses.keys.contains(where: { $0.isSamePane(as: instance.workspacePane) }) else { continue }
                 statuses[instance.workspacePane] = .init(
                     run: run,

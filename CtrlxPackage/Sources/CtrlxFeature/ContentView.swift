@@ -1,6 +1,7 @@
 #if os(iOS)
     import CtrlxCommon
     import CtrlxNetworking
+    import Dependencies
     import SwiftUI
     import UIKit
     import UserNotifications
@@ -15,6 +16,7 @@
         @State private var settings = IOSSettings()
         @State private var connectionManager: ViewerConnectionManager?
         @State private var roomStore = RoomStore()
+        @State private var projectStore = WorkspaceProjectStore(cacheDirectory: WorkspaceProjectStore.defaultCacheDirectory)
         @State private var dashboardStore = DashboardStore()
         @State private var fileWorkspaces = IOSFileBrowserWorkspaceStore()
         @State private var agentModelSwitches = AgentModelSwitches()
@@ -68,6 +70,7 @@
             rootContent
                 .environment(settings)
                 .environment(roomStore)
+                .environment(projectStore)
                 .environment(dashboardStore)
                 .environment(fileWorkspaces)
                 .environment(\.roomNotesSheetPresenter, roomNotesSheetPresenter)
@@ -131,6 +134,10 @@
                         }
                     }
                 }
+                .task(id: projectSourceRefreshKey) {
+                    guard scenePhase == .active, settings.isPaired else { return }
+                    await refreshProjectStoreSource()
+                }
                 .onChange(of: connectionManager?.managedHostIDs ?? []) {
                     fileWorkspaces.retainHosts(Set(settings.pairedHosts.map(\.id)))
                 }
@@ -175,6 +182,54 @@
                 let connection = connectionManager?.connection(for: host.id)
                 return (host.id, connection?.isHostConnected == true && connection?.relayClient.hostSupportsDashboard == true)
             })
+        }
+
+        private var projectSourceRefreshKey: String {
+            let hostParts = settings.pairedHosts.map { host in
+                let conn = connectionManager?.connection(for: host.id)
+                let hostID = roomStore.workspaceCatalogsByHost[host.id]?.scope.hostID.uuidString ?? ""
+                return "\(host.id):\(conn?.isHostConnected == true ? 1 : 0):\(conn?.relayClient.hostSupportsWorkspaceProjects == true ? 1 : 0):\(hostID)"
+            }.joined(separator: ",")
+            return "\(scenePhase == .active ? 1 : 0)|\(settings.externalServerURL)|\(settings.primaryProjectHostPairID ?? "")|\(hostParts)"
+        }
+
+        private func refreshProjectStoreSource() async {
+            await Self.refreshProjectStoreSource(
+                settings: settings,
+                connectionManager: connectionManager,
+                roomStore: roomStore,
+                projectStore: projectStore
+            )
+        }
+
+        private static func refreshProjectStoreSource(
+            settings: IOSSettings,
+            connectionManager: ViewerConnectionManager?,
+            roomStore: RoomStore,
+            projectStore: WorkspaceProjectStore
+        ) async {
+            @Dependency(RelayAccessClient.self) var accessClient
+            let probes = settings.pairedHosts.map {
+                WorkspaceProjectSourceResolver.CredentialProbe(pairID: $0.id, role: "viewer")
+            }
+            let candidates = settings.pairedHosts.map { host in
+                let connection = connectionManager?.connection(for: host.id)
+                return WorkspaceProjectSourceResolver.RemoteHostCandidate(
+                    pairID: host.id,
+                    hostID: roomStore.workspaceCatalogsByHost[host.id]?.scope.hostID,
+                    hostName: host.displayName,
+                    isConnected: connection?.isHostConnected == true,
+                    supportsWorkspaceProjects: connection?.relayClient.hostSupportsWorkspaceProjects == true
+                )
+            }
+            _ = await projectStore.resolveAndConfigure(
+                serverURL: settings.externalServerURL,
+                credentialProbes: probes,
+                preferredPrimaryPairID: settings.primaryProjectHostPairID,
+                remoteHosts: candidates,
+                localHostID: nil,
+                accessClient: accessClient
+            )
         }
 
         private func handleScenePhaseChange(_ phase: ScenePhase) {
@@ -230,13 +285,35 @@
                 }
             #endif
 
-            connectionManager.onSessionState = { [weak connectionManager, roomStore, fileWorkspaces] state in
+            connectionManager.onSessionState = { [weak connectionManager, roomStore, fileWorkspaces, projectStore, settings] state in
                 guard let client = connectionManager?.connection(for: state.pairId)?.relayClient else { return }
                 fileWorkspaces.update(state, client: client)
                 roomStore.handleStateUpdate(state)
+                let hostName = settings.getPairing(id: state.pairId)?.displayName ?? state.pairId
+                projectStore.handleRemoteHostSessionState(
+                    pairID: state.pairId,
+                    hostID: state.workspaceIdentity?.hostID,
+                    hostName: hostName,
+                    supportsWorkspaceProjects: state.supportsWorkspaceProjects == true,
+                    revision: state.workspaceProjectsRevision
+                )
+                if projectStore.needsRemoteScopeProbe(pairID: state.pairId) {
+                    Task { [weak connectionManager, roomStore, projectStore, settings] in
+                        await Self.refreshProjectStoreSource(
+                            settings: settings,
+                            connectionManager: connectionManager,
+                            roomStore: roomStore,
+                            projectStore: projectStore
+                        )
+                    }
+                }
                 if UIApplication.shared.applicationState == .active {
                     foregroundBadgeHosts.insert(state.pairId)
                 }
+            }
+
+            connectionManager.onProjectsChanged = { [projectStore] pairID, revision in
+                projectStore.handleRevisionHint(revision, fromPairID: pairID)
             }
 
             connectionManager.onPartnerKeyReceived = { [settings] hostId, publicKey, keyId in
@@ -254,20 +331,26 @@
                 }
             }
 
-            connectionManager.onHostDisconnected = { [roomStore, fileWorkspaces] hostId in
+            connectionManager.onHostDisconnected = { [roomStore, fileWorkspaces, projectStore] hostId in
                 fileWorkspaces.suspendHost(hostId)
                 roomStore.clearRooms(for: hostId)
+                projectStore.handleRemoteHostDisconnected(pairID: hostId)
             }
 
-            connectionManager.onTransportInterrupted = { [roomStore, fileWorkspaces] hostId in
+            connectionManager.onTransportInterrupted = { [roomStore, fileWorkspaces, projectStore] hostId in
                 fileWorkspaces.suspendHost(hostId)
                 roomStore.clearRooms(for: hostId)
+                projectStore.handleRemoteHostDisconnected(pairID: hostId)
             }
 
             connectionManager.onUnpaired = {
-                [settings, roomStore, fileWorkspaces] hostId in
+                [settings, roomStore, fileWorkspaces, projectStore] hostId in
                 fileWorkspaces.removeHost(hostId)
                 roomStore.clearRooms(for: hostId)
+                projectStore.handleRemoteHostDisconnected(pairID: hostId)
+                if settings.primaryProjectHostPairID == hostId {
+                    settings.primaryProjectHostPairID = nil
+                }
                 settings.removePairing(id: hostId)
             }
         }
@@ -298,6 +381,22 @@
             do {
                 let manager = try await ViewerConnectionManager()
                 manager.configureQuickPhraseSync(store: settings.quickPhrases)
+                projectStore.configureTransports(
+                    localHost: nil,
+                    remoteHostProvider: { [weak manager] pairID in
+                        guard let manager else { return nil }
+                        return WorkspaceProjectHostTransport.remote(pairID: pairID, manager: manager)
+                    }
+                )
+                projectStore.configureSourceResolver { [weak manager, weak projectStore, weak settings, weak roomStore] in
+                    guard let projectStore, let settings, let roomStore else { return }
+                    await Self.refreshProjectStoreSource(
+                        settings: settings,
+                        connectionManager: manager,
+                        roomStore: roomStore,
+                        projectStore: projectStore
+                    )
+                }
                 connectionManager = manager
                 if let token = pushService.tokenString {
                     await manager.sendPushTokenToAll(token)
@@ -354,6 +453,7 @@
 
         @State private var roomsNavigationPath = NavigationPath()
         @State private var selectedTab: IOSRootTab = .rooms
+        @State private var projectsNavigationPath = NavigationPath()
         @State private var notificationNavigationIssue: String?
         @State private var showingSettings = false
         @State private var showingDashboard = false
@@ -409,6 +509,7 @@
             IOSRootTabShell(
                 selectedTab: $selectedTab,
                 roomsNavigationPath: $roomsNavigationPath,
+                projectsNavigationPath: $projectsNavigationPath,
                 workflowNavigation: workflowNavigation,
                 workflowBadgeCount: workflowSummary.badgeCount,
                 onOpenSettings: {
