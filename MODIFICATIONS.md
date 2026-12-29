@@ -7,6 +7,15 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.64 — Legacy pairing confirmation and Workflow recovery
+
+- Let Mac hosts explicitly confirm eligible legacy pairings for network egress
+  without pairing again.
+- Retry transient tmux errors during Workflow delivery while respecting manual
+  takeover.
+- Keep alerts for unread replies when the Mac is locked, idle, or the relevant
+  window is hidden, and mark replies read when the user returns to the pane.
+
 ## 3.1.63 — Mac network egress and faster access to everyday tools
 
 - Add opt-in network egress between paired Macs through Relay v2, with a local
