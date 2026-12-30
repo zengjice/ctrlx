@@ -98,6 +98,7 @@ struct MainSidebarColumn<RoomsContent: View, ProjectsContent: View, WorkflowsCon
             .clipped()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(minWidth: 200)
     }
 }
 
