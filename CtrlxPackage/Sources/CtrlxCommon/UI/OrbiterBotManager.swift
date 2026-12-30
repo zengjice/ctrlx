@@ -27,6 +27,7 @@ public struct OrbiterBotManager: View {
     private let draftHost: String?
     private let currentConversationID: String?
     private let directorySource: RoomDirectorySource?
+    private let onEditingChange: (@MainActor (Bool) -> Void)?
     private let select: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var directory: OrbiterDirectory?
@@ -53,6 +54,7 @@ public struct OrbiterBotManager: View {
         draftHost: String? = nil,
         currentConversationID: String? = nil,
         directorySource: RoomDirectorySource? = nil,
+        onEditingChange: (@MainActor (Bool) -> Void)? = nil,
         select: @escaping (String) -> Void
     ) {
         self.route = route
@@ -62,6 +64,7 @@ public struct OrbiterBotManager: View {
         self.draftHost = draftHost
         self.currentConversationID = currentConversationID
         self.directorySource = directorySource
+        self.onEditingChange = onEditingChange
         self.select = select
     }
 
@@ -81,13 +84,17 @@ public struct OrbiterBotManager: View {
                     Text(issue).foregroundStyle(.red).textSelection(.enabled)
                 }
                 if let directory {
-                    if let bot = Binding($selected) {
+                    if let current = selected {
+                        let bot = Binding(
+                            get: { selected ?? current },
+                            set: { if selected != nil { selected = $0 } }
+                        )
                         let supportsManagement = (directory.managementVersion ?? 0) >= 1
-                        let hasUnsaved = savedBot != nil && savedBot != bot.wrappedValue
-                        if directory.lifecycleVersion == 1, let current = selected, current.revision > 0 {
+                        let hasUnsaved = savedBot != nil && savedBot != current
+                        if directory.lifecycleVersion == 1, current.revision > 0 {
                             lifecycle(current, hasUnsavedChanges: hasUnsaved)
                         }
-                        if let current = selected, current.revision > 0, let baseline, !baseline.isEmpty {
+                        if current.revision > 0, let baseline, !baseline.isEmpty {
                             baselineSection(baseline, canClear: supportsManagement && current.effectiveState != .deleted && baselineMessageID != nil)
                         }
                         BotEditor(
@@ -96,14 +103,14 @@ public struct OrbiterBotManager: View {
                             availableEngines: directory.availableEngines ?? [],
                             directorySource: directorySource,
                             isCreatingDirectory: $isCreatingDirectory,
-                            nextRun: savedSchedule == bot.wrappedValue.schedule ? nextRun : nil,
+                            nextRun: savedSchedule == current.schedule ? nextRun : nil,
                             report: $report,
-                            canRunNow: supportsManagement && bot.wrappedValue.revision > 0 && bot.wrappedValue.kind != .vocabulary && bot.wrappedValue.effectiveState == .active,
+                            canRunNow: supportsManagement && current.revision > 0 && current.kind != .vocabulary && current.effectiveState == .active,
                             hasUnsavedChanges: hasUnsaved,
-                            hasLocalDraft: hasLocalDraft(for: bot.wrappedValue.conversationID),
+                            hasLocalDraft: hasLocalDraft(for: current.conversationID),
                             runNow: runNow
                         )
-                        .id(bot.wrappedValue.id)
+                        .id(current.id)
                     } else {
                         entries(directory)
                     }
@@ -158,6 +165,12 @@ public struct OrbiterBotManager: View {
             Button("Clear Baseline", role: .destructive) { clearBaseline() }
         }
         .interactiveDismissDisabled(working || isCreatingDirectory)
+        .onChange(of: selected != nil, initial: true) { _, editing in
+            onEditingChange?(editing)
+        }
+        .onDisappear {
+            onEditingChange?(false)
+        }
         .task { await load() }
         #if os(macOS)
             .frame(minWidth: 460, idealWidth: 490, minHeight: 400, idealHeight: 520)
