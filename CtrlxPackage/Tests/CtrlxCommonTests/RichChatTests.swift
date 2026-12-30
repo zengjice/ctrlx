@@ -524,12 +524,19 @@
             #expect(loaded == ["latest.jpg"])
             #expect(try await bool(web, "document.images[1].src==='data:image/jpeg;base64,\(jpeg.base64EncodedString())'"))
             _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-80}));window.scrollTo(0,0)")
-            try await wait(web, "document.images[0].naturalWidth===16 && document.querySelector('iframe')?.getBoundingClientRect().height===720")
+            try await wait(web, "document.images[0].naturalWidth===16 && document.querySelector('.widget')?.getBoundingClientRect().height===480 && document.querySelector('iframe')?.getBoundingClientRect().height===720")
             #expect(loaded.sorted() == ["early.html", "early.jpg", "latest.jpg"])
+            let initialCardHeight = try #require(try await web.evaluateJavaScript("Math.round(document.querySelector('.html-card').getBoundingClientRect().height)") as? Int)
             _ = try await web.evaluateJavaScript("window.scrollTo(0, document.documentElement.scrollHeight)")
-            try await wait(web, "!document.querySelector('iframe') && document.querySelector('.widget')?.getBoundingClientRect().height===720")
+            try await wait(web, "!document.querySelector('iframe') && document.querySelector('.widget')?.getBoundingClientRect().height===480")
+            let pausedCardHeight = try #require(try await web.evaluateJavaScript("Math.round(document.querySelector('.html-card').getBoundingClientRect().height)") as? Int)
+            #expect(abs(pausedCardHeight - initialCardHeight) <= 1)
+            #expect(try await bool(web, "document.querySelector('.html-card > .card-error').textContent==='' && document.querySelector('.html-card .widget .card-error').textContent.includes('paused while offscreen')"))
             _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-80}));window.scrollTo(0,0)")
-            try await wait(web, "document.querySelector('iframe')?.getBoundingClientRect().height===720")
+            try await wait(web, "document.querySelector('.widget')?.getBoundingClientRect().height===480 && document.querySelector('iframe')?.getBoundingClientRect().height===720")
+            let resumedCardHeight = try #require(try await web.evaluateJavaScript("Math.round(document.querySelector('.html-card').getBoundingClientRect().height)") as? Int)
+            #expect(abs(resumedCardHeight - initialCardHeight) <= 1)
+            #expect(try await bool(web, "!document.querySelector('.html-card .widget .card-error') && document.querySelector('.html-card > .card-error').textContent===''"))
             #expect(loaded.count == 3)
         }
 
@@ -715,7 +722,7 @@
             }
             try await wait(web, "document.querySelector('iframe')?.title==='Interactive HTML preview' && !document.querySelector('.widget').style.height")
             let height = try await web.evaluateJavaScript("document.querySelector('.widget').getBoundingClientRect().height") as? Int
-            #expect(height == 720)
+            #expect(height == 480)
         }
 
         @Test(arguments: [24, 25])
@@ -761,15 +768,48 @@
             }
             try await wait(web, "document.querySelector('iframe')?.title==='Interactive HTML preview' && document.querySelector('iframe').getBoundingClientRect().height===\(min(height + 48, limit))")
             let frame = try #require(observer.frame)
-            let metrics = try await web.callAsyncJavaScript("""
-            const overflow=getComputedStyle(document.documentElement).overflowY;
-            if (innerHeight===\(limit)) window.scrollTo(0,document.documentElement.scrollHeight);
-            return {viewport:innerHeight,bottom:document.getElementById('bottom').getBoundingClientRect().bottom,overflow,scrolled:scrollY>0};
+            let inlineMetrics = try await web.callAsyncJavaScript("""
+            const cs = getComputedStyle(document.documentElement);
+            return {viewport:innerHeight,bottom:document.getElementById('bottom').getBoundingClientRect().bottom,overflowX:cs.overflowX,overflowY:cs.overflowY,scrollbarWidth:cs.scrollbarWidth,scrollY:window.scrollY};
             """, arguments: [:], in: frame, contentWorld: .page) as? [String: Any]
-            #expect(metrics?["viewport"] as? Int == min(height + 48, limit))
-            #expect(try #require(metrics?["bottom"] as? Double) <= Double(try #require(metrics?["viewport"] as? Int)))
-            #expect(metrics?["overflow"] as? String == (height + 48 > limit ? "auto" : "hidden"))
-            #expect(metrics?["scrolled"] as? Bool == (height + 48 > limit))
+            #expect(inlineMetrics?["viewport"] as? Int == min(height + 48, limit))
+            #expect(inlineMetrics?["overflowX"] as? String == "clip")
+            #expect(inlineMetrics?["overflowY"] as? String == "clip")
+            #expect(inlineMetrics?["scrollbarWidth"] as? String == "none")
+            #expect(inlineMetrics?["scrollY"] as? Double == 0)
+            #expect(try await bool(web, "document.querySelector('.widget').inert===true"))
+            if height + 48 <= limit {
+                #expect(try #require(inlineMetrics?["bottom"] as? Double) <= Double(try #require(inlineMetrics?["viewport"] as? Int)))
+            } else {
+                _ = try await web.evaluateJavaScript("document.querySelector('.open-webpage').click();true")
+                try await wait(web, "!!document.querySelector('dialog.resource-modal')")
+                var expandedOverflow: String?
+                for _ in 0..<40 {
+                    expandedOverflow = try await web.callAsyncJavaScript("return getComputedStyle(document.documentElement).overflowY;", arguments: [:], in: frame, contentWorld: .page) as? String
+                    if expandedOverflow == "auto" {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                #expect(expandedOverflow == "auto")
+                let expandedMetrics = try await web.callAsyncJavaScript("""
+                window.scrollTo(0,document.documentElement.scrollHeight);
+                return {viewport:innerHeight,bottom:document.getElementById('bottom').getBoundingClientRect().bottom,scrolled:scrollY>0};
+                """, arguments: [:], in: frame, contentWorld: .page) as? [String: Any]
+                #expect(expandedMetrics?["scrolled"] as? Bool == true)
+                #expect(try #require(expandedMetrics?["bottom"] as? Double) <= Double(try #require(expandedMetrics?["viewport"] as? Int)) + 1)
+                _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+                try await wait(web, "!document.querySelector('dialog.resource-modal')")
+                var collapsedOverflow: String?
+                for _ in 0..<40 {
+                    collapsedOverflow = try await web.callAsyncJavaScript("return getComputedStyle(document.documentElement).overflowY;", arguments: [:], in: frame, contentWorld: .page) as? String
+                    if collapsedOverflow == "clip" {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                #expect(collapsedOverflow == "clip")
+            }
         }
 
         @Test
@@ -821,7 +861,10 @@
             defer { renderer.stop()
                 window.close()
             }
-            try await wait(web, "document.querySelector('iframe')?.getBoundingClientRect().height>=212")
+            try await wait(web, "document.querySelector('iframe')?.title==='Interactive HTML preview' && document.querySelector('iframe').getBoundingClientRect().height>=212")
+            for _ in 0..<40 where observer.frame == nil {
+                try await Task.sleep(for: .milliseconds(25))
+            }
             let frame = try #require(observer.frame)
             let value = try await web.callAsyncJavaScript("return document.querySelector('body > #total')?.textContent;", arguments: [:], in: frame, contentWorld: .page)
             #expect(value as? String == "42")
@@ -1624,10 +1667,16 @@
             _ = try await web.evaluateJavaScript("document.querySelector('.actions button').click()")
             try await Task.sleep(for: .milliseconds(100))
             #expect(actions == ["copy"])
-            _ = try await web.evaluateJavaScript("document.querySelector('[data-expand]').click()")
-            #expect(try await bool(web, "Math.abs(document.querySelector('.card.expanded').getBoundingClientRect().height-(innerHeight-20))<2"))
+            _ = try await web.evaluateJavaScript("document.querySelector('.html-card [data-expand]').click()")
+            try await wait(web, "!!document.querySelector('dialog.resource-modal')")
+            #expect(try await bool(web, "Math.abs(document.querySelector('dialog.resource-modal').getBoundingClientRect().height-innerHeight)<2 && !document.querySelector('.widget').inert"))
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(renderer.isResourceExpanded)
             _ = try await web.evaluateJavaScript("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))")
-            #expect(try await bool(web, "document.querySelectorAll('.card.expanded').length===0"))
+            try await wait(web, "document.querySelectorAll('dialog.resource-modal').length===0")
+            #expect(try await bool(web, "document.querySelector('.widget').inert"))
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(!renderer.isResourceExpanded)
             _ = try await web.evaluateJavaScript("const run=[...document.querySelectorAll('.card-header button')].find(button=>button.textContent==='Run again');run.click();run.click();")
             let deadline = ContinuousClock.now + .seconds(5)
             var restartedCount: String?
@@ -2179,6 +2228,11 @@
             #expect(try await bool(web, "document.documentElement.scrollWidth<=innerWidth+1"))
             #expect(try await bool(web, "getComputedStyle(document.querySelector('.table-records')).display==='block'") == (width <= 600))
             if width > 600 {
+                #expect(try await bool(web, "getComputedStyle(document.querySelector('.wide-table .table-original')).overflowX==='hidden' && getComputedStyle(document.querySelector('.wide-table .table-open')).display==='flex'"))
+                _ = try await web.evaluateJavaScript("window.savedTable=document.querySelector('table');document.querySelector('.table-open').click();true")
+                #expect(try await bool(web, "document.querySelector('.resource-modal table')===savedTable && getComputedStyle(document.querySelector('.resource-modal .table-original')).overflowX==='auto'"))
+                _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click()")
+                #expect(try await bool(web, "!document.querySelector('.resource-modal') && document.querySelector('table')===savedTable"))
                 return
             }
             try await saveEvidence(web, name: "mobile-inline-\(Int(width))-\(dark ? "dark" : "light").png")
@@ -2229,8 +2283,8 @@
             #expect(try await bool(web, "document.querySelector('.widget').inert && Math.abs(scrollY-savedY)<2 && !document.querySelector('.resource-placeholder')"))
             #expect(!renderer.isResourceExpanded)
             window.setContentSize(.init(width: 900, height: 650))
-            try await wait(web, "!document.querySelector('.widget').inert")
-            #expect(try await bool(web, "document.querySelector('.widget').getBoundingClientRect().height>240 && getComputedStyle(document.querySelector('.open-webpage')).display==='none'"))
+            try await wait(web, "document.querySelector('.widget').getBoundingClientRect().height>240")
+            #expect(try await bool(web, "document.querySelector('.widget').inert && document.querySelector('.widget').getBoundingClientRect().height<=480 && !document.querySelector('.open-webpage').hidden && getComputedStyle(document.querySelector('.open-webpage')).display==='flex'"))
             renderer.update(messages: [.init(id: id, text: "Webpage", answer: "Replaced")], title: "Agent", dark: dark)
             try await wait(web, "document.querySelector('.answer-bubble')?.innerText.trim()==='Replaced'")
             #expect(try await bool(web, "!document.querySelector('dialog:modal') && !document.documentElement.classList.contains('resource-open')"))
@@ -2270,7 +2324,7 @@
             #expect(try await bool(web, "codeDetails.open===\(initiallyOpen) && codeDetails.querySelector('pre').checkVisibility()===\(initiallyOpen) && Math.abs(scrollY-savedCodeY)<2 && !document.querySelector('.resource-placeholder')"))
             window.setContentSize(.init(width: 900, height: 650))
             try await wait(web, "innerWidth>600")
-            #expect(try await bool(web, "getComputedStyle(document.querySelector('.code-resource [data-expand]')).display==='none' && codeDetails.open===\(initiallyOpen)"))
+            #expect(try await bool(web, "getComputedStyle(document.querySelector('.code-resource [data-expand]')).display!=='none' && codeDetails.open===\(initiallyOpen)"))
         }
 
         @Test
@@ -2683,6 +2737,915 @@
                 try await Task.sleep(for: .milliseconds(25))
             }
             #expect(triggered.first?.0 == id && triggered.first?.1 == "workflow-run:\(runID)")
+        }
+
+        @Test(arguments: [
+            (width: 900, plain: true, mobile: false),
+            (width: 480, plain: false, mobile: false),
+            (width: 900, plain: true, mobile: true),
+            (width: 390, plain: true, mobile: true),
+        ])
+        func inlineRichComponentsDisableInlineScrollbarsAndAllowModalScroll(config: (width: Int, plain: Bool, mobile: Bool)) async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.plainReplies = config.plain
+            renderer.mobileResources = config.mobile
+            var openedLinks: [String] = []
+            renderer.onReference = { _, path in openedLinks.append(path) }
+            let png = try smallPNG()
+            let imageRelease = AsyncStream<Void>.makeStream()
+            renderer.imageLoader = { _, _ in
+                for await _ in imageRelease.stream {
+                    break
+                }
+                return png
+            }
+            renderer.htmlLoader = { _, path in
+                if path == "tall.html" {
+                    return Data("""
+                    <!doctype html>
+                    <html><head><style>
+                    body { margin:0; width:900px; height:1100px; }
+                    .inner-scroll { height:120px; overflow:auto; }
+                    </style></head>
+                    <body>
+                    <button id="counter" onclick="this.textContent=String(++window.count)">0</button>
+                    <button id="grow" onclick="document.body.style.height='1300px'">Grow</button>
+                    <div class="inner-scroll"><div style="height:400px">Inner scrollable pane</div></div>
+                    <script>window.count=0;window.identity=Math.random();</script>
+                    </body></html>
+                    """.utf8)
+                }
+                return Data("""
+                <!doctype html>
+                <html><head><style>body { margin:0; width:900px; height:160px; }</style></head>
+                <body><div id="short-box" style="height:160px">Short wide preview</div></body></html>
+                """.utf8)
+            }
+            renderer.markdownLoader = { _, _ in
+                let paragraphs = (1...14).map { "Markdown preview section \($0) with enough body text to exceed the inline preview clamp." }.joined(separator: "\n\n")
+                let longCode = String(repeating: "markdown_long_identifier_", count: 14)
+                return Data("""
+                # Full Report
+
+                \(paragraphs)
+
+                | Metric | Alpha | Beta | Gamma | Delta | Epsilon |
+                | --- | --- | --- | --- | --- | --- |
+                | Latency | 12ms | 18ms | 24ms | 31ms | 45ms |
+
+                ```swift
+                let veryLongMarkdownLine = "\(longCode)"
+                ```
+
+                ```mermaid
+                flowchart LR
+                    A[Draft] --> B[Verified]
+                ```
+
+                ![Delayed chart](images/delayed.png)
+
+                [Related spec](spec.md)
+                """.utf8)
+            }
+            let longCode = String(repeating: "unbroken_code_segment_", count: 16)
+            let answer = """
+            Inline rich stream test.
+
+            <repo:tall.html>
+
+            <repo:short.html>
+
+            <repo:docs/report.md>
+
+            | Name | Value |
+            | --- | --- |
+            | Short | Small table wraps cleanly |
+
+            | Train | Departs | Arrives | Fare | Platform | Notes |
+            | --- | --- | --- | --- | --- | --- |
+            | Coastal | 16:10 | 17:05 | ¥58 | Track 12 | [Spec](repo:docs/train.md) |
+            | Evening | 17:10 | 18:02 | ¥50 | Track 4 | Express service |
+
+            ```swift
+            let inlineWrappedLine = "\(longCode)"
+            ```
+
+            ```mermaid
+            flowchart LR
+                Start --> Finish
+            ```
+            """
+            let id = UUID()
+            renderer.update(messages: [.init(id: id, text: "Render all rich components", answer: answer)], title: config.plain ? "Agent" : "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), observer = MultiFrameObserver()
+            web.configuration.userContentController.add(observer, name: "chatTest")
+            web.configuration.userContentController.addUserScript(WKUserScript(source: """
+            if (window.parent !== window) {
+              window.addEventListener('load', () => {
+                const id = document.getElementById('short-box') ? 'short' : (document.getElementById('counter') ? 'tall' : 'other');
+                window.webkit.messageHandlers.chatTest.postMessage(id);
+              });
+            }
+            """, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
+            let window = mount(web)
+            window.setContentSize(.init(width: Double(config.width), height: 2_600))
+            defer {
+                imageRelease.continuation.finish()
+                renderer.stop()
+                window.close()
+            }
+
+            // Load all lazy cards in view first, then resize to normal viewport height for hit-testing & modal checks.
+            try await wait(web, "document.querySelectorAll('.html-card iframe[title=\"Interactive HTML preview\"]').length===2 && document.querySelector('.markdown-card .markdown-preview-content')!==null && document.querySelector('.card:not(.html-card):not(.markdown-card) .diagram img')?.naturalWidth>0")
+            try await wait(web, "document.querySelectorAll('.html-card')[0].querySelector('.preview-frame')?.classList.contains('is-clipped')===true")
+            try await wait(web, "document.querySelector('.markdown-card .preview-frame')?.classList.contains('is-clipped')===true")
+
+            // AC1 & AC2: Zero inline scrollbars, bounded heights, no horizontal page overflow.
+            let expectedMaxPreviewHeight: Double = (config.mobile && config.width <= 600) ? 240 : 480
+            let inlineChecks = try #require(try await web.evaluateJavaScript("""
+            (() => {
+              const scrollValues = new Set(['auto', 'scroll']);
+              const selectors = ['.html-card .widget', '.markdown-card .markdown-preview', '.markdown-table-scroll', '.mobile-table .table-original', '.markdown-body table', '.markdown-body pre', '.diagram', '.markdown-diagram'];
+              const scrollableInline = [];
+              for (const sel of selectors) {
+                for (const el of document.querySelectorAll(sel)) {
+                  if (el.closest('.resource-modal')) continue;
+                  const cs = getComputedStyle(el);
+                  if (scrollValues.has(cs.overflowX) || scrollValues.has(cs.overflowY)) {
+                    scrollableInline.push(sel + ':' + cs.overflowX + '/' + cs.overflowY);
+                  }
+                }
+              }
+              const htmlCards = [...document.querySelectorAll('.html-card')];
+              const tallWidget = htmlCards[0].querySelector('.widget');
+              const tallFrame = htmlCards[0].querySelector('iframe');
+              const shortWidget = htmlCards[1].querySelector('.widget');
+              const shortFrameEl = htmlCards[1].querySelector('.preview-frame');
+              const mdPreview = document.querySelector('.markdown-card .markdown-preview');
+              const codePre = document.querySelector('.code-resource pre');
+              const codeInner = codePre.querySelector('code');
+              return {
+                scrollableInline,
+                pageOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+                tallWidgetHeight: tallWidget.getBoundingClientRect().height,
+                tallIframeHeight: tallFrame.getBoundingClientRect().height,
+                tallInert: tallWidget.inert,
+                shortWidgetHeight: shortWidget.getBoundingClientRect().height,
+                shortClipped: shortFrameEl.classList.contains('is-clipped'),
+                shortInert: shortWidget.inert,
+                mdPreviewHeight: mdPreview.getBoundingClientRect().height,
+                mdInert: mdPreview.inert,
+                preWhiteSpace: getComputedStyle(codePre).whiteSpace,
+                codeWhiteSpace: getComputedStyle(codeInner).whiteSpace,
+                codeOverflows: codePre.scrollWidth > codePre.clientWidth + 2,
+                hasCodeExpand: getComputedStyle(document.querySelector('.code-resource [data-expand]')).display !== 'none',
+                tableOpenCount: [...document.querySelectorAll('.table-open')].filter(b => getComputedStyle(b).display !== 'none').length,
+              };
+            })()
+            """) as? [String: Any])
+            #expect((inlineChecks["scrollableInline"] as? [String])?.isEmpty == true, Comment(rawValue: "Unexpected inline scroll containers: \(String(describing: inlineChecks["scrollableInline"]))"))
+            #expect(inlineChecks["pageOverflow"] as? Bool == false)
+            #expect(try #require(inlineChecks["tallWidgetHeight"] as? Double) <= expectedMaxPreviewHeight + 1)
+            #expect(try #require(inlineChecks["tallIframeHeight"] as? Double) <= 720.5)
+            #expect(inlineChecks["tallInert"] as? Bool == true)
+            #expect(try #require(inlineChecks["shortWidgetHeight"] as? Double) <= 200)
+            #expect(inlineChecks["shortClipped"] as? Bool == false)
+            #expect(inlineChecks["shortInert"] as? Bool == true)
+            #expect(try #require(inlineChecks["mdPreviewHeight"] as? Double) <= expectedMaxPreviewHeight + 1)
+            #expect(inlineChecks["mdInert"] as? Bool == true)
+            #expect(inlineChecks["preWhiteSpace"] as? String == "pre-wrap")
+            #expect(inlineChecks["codeWhiteSpace"] as? String == "pre-wrap")
+            #expect(inlineChecks["codeOverflows"] as? Bool == false)
+            #expect(inlineChecks["hasCodeExpand"] as? Bool == true)
+            #expect(inlineChecks["tableOpenCount"] as? Int == 2)
+
+            // F01: Inside BOTH tall+wide and short+wide HTML iframes, root overflow is hidden inline.
+            for _ in 0..<40 where observer.frames["tall"] == nil || observer.frames["short"] == nil {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let tallFrameInfo = try #require(observer.frames["tall"])
+            let shortFrameInfo = try #require(observer.frames["short"])
+            let tallInlineOverflow = try #require(try await web.callAsyncJavaScript("return {x:getComputedStyle(document.documentElement).overflowX,y:getComputedStyle(document.documentElement).overflowY};", arguments: [:], in: tallFrameInfo, contentWorld: .page) as? [String: Any])
+            let shortInlineOverflow = try #require(try await web.callAsyncJavaScript("return {x:getComputedStyle(document.documentElement).overflowX,y:getComputedStyle(document.documentElement).overflowY};", arguments: [:], in: shortFrameInfo, contentWorld: .page) as? [String: Any])
+            #expect(tallInlineOverflow["x"] as? String == "clip" && tallInlineOverflow["y"] as? String == "clip")
+            #expect(shortInlineOverflow["x"] as? String == "clip" && shortInlineOverflow["y"] as? String == "clip")
+
+            // F05: Hit-testing over HTML & Markdown previews hits the overlay button (not iframe/preview),
+            // while header expand buttons remain unobstructed. Resize to normal reading viewport first.
+            window.setContentSize(.init(width: Double(config.width), height: 700))
+            try await wait(web, "innerHeight===700")
+            _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-120}));document.querySelectorAll('.html-card')[0].scrollIntoView({block:'center'});true")
+            try await wait(web, "document.querySelectorAll('.html-card')[0].querySelector('iframe[title=\"Interactive HTML preview\"]')!==null")
+            let hitTests = try #require(try await web.evaluateJavaScript("""
+            (() => {
+              const hit = el => {
+                el.scrollIntoView({block:'center'});
+                const r = el.getBoundingClientRect();
+                return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              };
+              const htmlCard = document.querySelectorAll('.html-card')[0];
+              const htmlPreviewHit = hit(htmlCard.querySelector('.preview-frame'));
+              const htmlExpand = htmlCard.querySelector('[data-expand]');
+              const htmlExpandHit = hit(htmlExpand);
+              const mdCard = document.querySelector('.markdown-card');
+              const mdPreviewHit = hit(mdCard.querySelector('.preview-frame'));
+              return {
+                htmlHitsOverlay: !!htmlPreviewHit?.closest('.open-webpage'),
+                htmlExpandClickable: htmlExpandHit === htmlExpand || htmlExpand.contains(htmlExpandHit),
+                mdHitsOverlay: !!mdPreviewHit?.closest('.open-document'),
+              };
+            })()
+            """) as? [String: Any])
+            #expect(hitTests["htmlHitsOverlay"] as? Bool == true)
+            #expect(hitTests["htmlExpandClickable"] as? Bool == true)
+            #expect(hitTests["mdHitsOverlay"] as? Bool == true)
+
+            // F04: Switching HTML to Source hides overlay cleanly; dynamic resize of short HTML updates is-clipped.
+            _ = try await web.evaluateJavaScript("(()=>{const c=document.querySelectorAll('.html-card')[0];c.scrollIntoView({block:'center'});c.querySelector('.card-header summary').click();[...c.querySelectorAll('.card-header button')].find(b=>b.textContent==='Source').click();})()")
+            #expect(try await bool(web, "document.querySelectorAll('.html-card')[0].querySelector('.open-webpage').hidden===true && !document.querySelectorAll('.html-card')[0].querySelector('.preview-frame').classList.contains('is-clipped')"))
+            _ = try await web.evaluateJavaScript("(()=>{const c=document.querySelectorAll('.html-card')[0];c.querySelector('.card-header summary').click();[...c.querySelectorAll('.card-header button')].find(b=>b.textContent==='Preview').click();})()")
+            try await wait(web, "document.querySelectorAll('.html-card')[0].querySelector('.open-webpage').hidden===false && document.querySelectorAll('.html-card')[0].querySelector('.preview-frame').classList.contains('is-clipped')===true")
+
+            _ = try await web.evaluateJavaScript("document.querySelectorAll('.html-card')[1].scrollIntoView({block:'center'});true")
+            try await wait(web, "document.querySelectorAll('.html-card')[1].querySelector('iframe[title=\"Interactive HTML preview\"]')!==null")
+            let liveShortFrame = try #require(observer.frames["short"])
+            _ = try await web.callAsyncJavaScript("document.getElementById('short-box').style.height='600px';document.body.style.height='600px';", arguments: [:], in: liveShortFrame, contentWorld: .page)
+            try await wait(web, "document.querySelectorAll('.html-card')[1].querySelector('.preview-frame').classList.contains('is-clipped')===true")
+
+            // AC3 & F01: Expand tall HTML card -> preserves iframe & runtime state, re-enables root scroll & interaction.
+            _ = try await web.evaluateJavaScript("document.querySelectorAll('.html-card')[0].scrollIntoView({block:'center'});true")
+            try await wait(web, "document.querySelectorAll('.html-card')[0].querySelector('iframe[title=\"Interactive HTML preview\"]')!==null")
+            let liveTallFrame = try #require(observer.frames["tall"])
+            _ = try await web.callAsyncJavaScript("document.getElementById('counter').click();window.savedIdentity=window.identity;", arguments: [:], in: liveTallFrame, contentWorld: .page)
+            _ = try await web.evaluateJavaScript("window.savedTallFrame=document.querySelectorAll('.html-card')[0].querySelector('iframe');document.querySelectorAll('.html-card')[0].querySelector('.open-webpage').click();true")
+            try await wait(web, "!!document.querySelector('dialog.resource-modal') && !document.querySelectorAll('.html-card')[0].querySelector('.widget').inert")
+            #expect(try await bool(web, "document.querySelector('dialog.resource-modal iframe')===window.savedTallFrame"))
+            try await Task.sleep(for: .milliseconds(80))
+            let expandedTallState = try #require(try await web.callAsyncJavaScript("""
+            document.getElementById('counter').click();
+            window.scrollTo(120, 200);
+            return {
+              count: window.count,
+              sameIdentity: window.identity === window.savedIdentity,
+              overflowX: getComputedStyle(document.documentElement).overflowX,
+              overflowY: getComputedStyle(document.documentElement).overflowY,
+              scrollX: window.scrollX,
+              scrollY: window.scrollY
+            };
+            """, arguments: [:], in: liveTallFrame, contentWorld: .page) as? [String: Any])
+            #expect(expandedTallState["count"] as? Int == 2)
+            #expect(expandedTallState["sameIdentity"] as? Bool == true)
+            #expect(expandedTallState["overflowX"] as? String == "auto" && expandedTallState["overflowY"] as? String == "auto")
+            #expect(try #require(expandedTallState["scrollY"] as? Double) > 0)
+            if config.width < 880 {
+                #expect(try #require(expandedTallState["scrollX"] as? Double) > 0)
+            }
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal') && document.querySelectorAll('.html-card')[0].querySelector('.widget').inert===true")
+            try await Task.sleep(for: .milliseconds(80))
+            let collapsedAgainOverflow = try #require(try await web.callAsyncJavaScript("return {x:getComputedStyle(document.documentElement).overflowX,y:getComputedStyle(document.documentElement).overflowY};", arguments: [:], in: liveTallFrame, contentWorld: .page) as? [String: Any])
+            #expect(collapsedAgainOverflow["x"] as? String == "clip" && collapsedAgainOverflow["y"] as? String == "clip")
+
+            // Release delayed Markdown image and verify F03: expanded Markdown modal has independent scroll strips
+            // for wide tables and code blocks without horizontally overflowing the modal or Done header.
+            imageRelease.continuation.yield(())
+            try await wait(web, "document.querySelector('.markdown-card img[alt=\"Delayed chart\"]')?.naturalWidth===16")
+            _ = try await web.evaluateJavaScript("document.querySelector('.markdown-card .open-document').click();true")
+            try await wait(web, "document.querySelector('dialog.resource-modal .markdown-preview')?.inert===false")
+            let mdModalChecks = try #require(try await web.evaluateJavaScript("""
+            (() => {
+              const modal = document.querySelector('dialog.resource-modal');
+              const tableScroll = modal.querySelector('.markdown-table-scroll');
+              const codePre = modal.querySelector('.markdown-preview pre');
+              modal.scrollTop = 120;
+              codePre.scrollLeft = 80;
+              tableScroll.scrollLeft = 40;
+              return {
+                modalOverflowX: modal.scrollWidth > modal.clientWidth + 1,
+                modalScrolledY: modal.scrollTop > 0,
+                tableOverflowStyle: getComputedStyle(tableScroll).overflowX,
+                codeWhiteSpace: getComputedStyle(codePre).whiteSpace,
+                codeOverflowStyle: getComputedStyle(codePre).overflowX,
+                codeScrolledX: codePre.scrollLeft > 0,
+                doneInView: modal.querySelector('.resource-header button').getBoundingClientRect().right <= innerWidth + 1,
+              };
+            })()
+            """) as? [String: Any])
+            #expect(mdModalChecks["modalOverflowX"] as? Bool == false)
+            #expect(mdModalChecks["modalScrolledY"] as? Bool == true)
+            #expect(mdModalChecks["tableOverflowStyle"] as? String == "auto")
+            #expect(mdModalChecks["codeWhiteSpace"] as? String == "pre")
+            #expect(mdModalChecks["codeOverflowStyle"] as? String == "auto")
+            #expect(mdModalChecks["codeScrolledX"] as? Bool == true)
+            #expect(mdModalChecks["doneInView"] as? Bool == true)
+            _ = try await web.evaluateJavaScript("document.querySelector('.markdown-card .markdown-preview a').click();true")
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(openedLinks.contains("docs/spec.md"))
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+
+            // Wide-screen inline table link stays clickable directly; expanding table restores horizontal scroll + sticky first column.
+            if !(config.mobile && config.width <= 600) {
+                _ = try await web.evaluateJavaScript("document.querySelector('.wide-table .table-original a.repo').click();true")
+                try await Task.sleep(for: .milliseconds(80))
+                #expect(openedLinks.contains("docs/train.md"))
+            }
+            _ = try await web.evaluateJavaScript("document.querySelector('.wide-table .table-open').click();true")
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .table-original')")
+            let tableModalChecks = try #require(try await web.evaluateJavaScript("""
+            (() => {
+              const container = document.querySelector('dialog.resource-modal .table-original');
+              const firstCell = container.querySelector('th:first-child');
+              return {
+                overflowX: getComputedStyle(container).overflowX,
+                stickyFirst: getComputedStyle(firstCell).position === 'sticky',
+                cellWrap: getComputedStyle(firstCell).whiteSpace,
+              };
+            })()
+            """) as? [String: Any])
+            #expect(tableModalChecks["overflowX"] as? String == "auto")
+            #expect(tableModalChecks["stickyFirst"] as? Bool == true)
+            #expect(tableModalChecks["cellWrap"] as? String == "nowrap")
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+
+            // F08: Desktop regular wide table must not build hidden mobile .table-records DOM;
+            // mobile narrow/wide retains .table-records for compact accordion view.
+            let tableRecordsCount = try #require(try await web.evaluateJavaScript("document.querySelectorAll('.table-records').length") as? Int)
+            #expect(tableRecordsCount == (config.mobile ? 1 : 0))
+
+            // Expanding code block restores white-space: pre horizontal scroll and exact Copy source.
+            _ = try await web.evaluateJavaScript("document.querySelector('.code-resource [data-expand]').click();true")
+            try await wait(web, "!!document.querySelector('dialog.resource-modal.code-resource')")
+            let codeModalChecks = try #require(try await web.evaluateJavaScript("""
+            (() => {
+              const pre = document.querySelector('dialog.resource-modal.code-resource pre');
+              const code = pre.querySelector('code');
+              pre.scrollLeft = 60;
+              return {
+                preWhiteSpace: getComputedStyle(pre).whiteSpace,
+                codeWhiteSpace: getComputedStyle(code).whiteSpace,
+                overflowX: getComputedStyle(pre).overflowX,
+                scrolledX: pre.scrollLeft > 0,
+              };
+            })()
+            """) as? [String: Any])
+            #expect(codeModalChecks["preWhiteSpace"] as? String == "pre")
+            #expect(codeModalChecks["codeWhiteSpace"] as? String == "pre")
+            #expect(codeModalChecks["overflowX"] as? String == "auto")
+            #expect(codeModalChecks["scrolledX"] as? Bool == true)
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+        }
+
+        @Test
+        func htmlPauseFailureAndBudgetKeepErrorAndRetryAccessible() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            let answer = (1...5).map { "```html\n<div style='height:600px'>Widget \($0)</div>\n```" }.joined(separator: "\n\n")
+            renderer.update(messages: [.init(id: UUID(), text: "Five HTML cards", answer: answer)], title: "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: 720, height: 1_800))
+            defer {
+                renderer.stop()
+                window.close()
+            }
+            try await wait(web, "window.orbieChat.activeWidgets()===4 && document.querySelectorAll('.html-card')[4].querySelector('.card-error').textContent.includes('Four interactive previews')")
+            // Budget-exceeded 5th card hides overlay and keeps its error message unobstructed.
+            let fifthAccessible = try await bool(web, """
+            (() => {
+              const card = document.querySelectorAll('.html-card')[4];
+              const err = card.querySelector('.card-error');
+              err.scrollIntoView({block:'center'});
+              const r = err.getBoundingClientRect();
+              const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return card.querySelector('.open-webpage').hidden === true && (hit === err || err.contains(hit));
+            })()
+            """)
+            #expect(fifthAccessible)
+            // Pausing card 0 hides its overlay, shows paused error unobstructed, and allows Run again recovery.
+            _ = try await web.evaluateJavaScript("(()=>{const c=document.querySelectorAll('.html-card')[0];c.querySelector('.card-header summary').click();[...c.querySelectorAll('.card-header button')].find(b=>b.textContent==='Pause').click();})()")
+            try await wait(web, "window.orbieChat.activeWidgets()===3 && document.querySelectorAll('.html-card')[0].querySelector('.open-webpage').hidden===true")
+            let pausedErrorHit = try await bool(web, """
+            (() => {
+              const err = document.querySelectorAll('.html-card')[0].querySelector('.card-error');
+              err.scrollIntoView({block:'center'});
+              const r = err.getBoundingClientRect();
+              const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return err.textContent.includes('Preview paused') && (hit === err || err.contains(hit));
+            })()
+            """)
+            #expect(pausedErrorHit)
+            _ = try await web.evaluateJavaScript("(()=>{const c=document.querySelectorAll('.html-card')[0];c.querySelector('.card-header summary').click();[...c.querySelectorAll('.card-header button')].find(b=>b.textContent==='Run again').click();})()")
+            try await wait(web, "window.orbieChat.activeWidgets()===4 && document.querySelectorAll('.html-card')[0].querySelector('.open-webpage').hidden===false")
+        }
+
+        @Test
+        func modalOpenClosePreservesFollowHistoryAnchorsLayeredEscapeAndResize() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.plainReplies = true
+            let id1 = UUID(), id2 = UUID(), id3 = UUID()
+            let filler = String(repeating: "Conversation paragraph to ensure vertical scroll range.\n\n", count: 16)
+            let tableAnswer = filler + """
+            | Col1 | Col2 | Col3 | Col4 |
+            | --- | --- | --- | --- |
+            | A1 | B1 | C1 | D1 |
+            | A2 | B2 | C2 | D2 |
+            """
+            let mdAnswer = filler + "<repo:notes.md>"
+            renderer.markdownLoader = { _, _ in
+                Data(("# Notes\n\n![Chart](chart.png)\n\n" + String(repeating: "Body line.\n\n", count: 20)).utf8)
+            }
+            renderer.imageLoader = { _, _ in try smallPNG() }
+            let htmlAnswer = filler + "```html\n<div style='height:900px'>Tall HTML<script>window.modalIdentity=Math.random()</script></div>\n```"
+
+            let keyA = "conv:A"
+            let keyB = "conv:B"
+            renderer.update(
+                messages: [
+                    .init(id: id1, text: "First", answer: tableAnswer),
+                    .init(id: id2, text: "Second", answer: mdAnswer),
+                    .init(id: id3, text: "Third", answer: htmlAnswer),
+                ],
+                title: "Agent",
+                dark: false,
+                scrollKey: keyA,
+                defaultFollow: true
+            )
+            renderer.start()
+            let web = try #require(renderer.webView), observer = FrameObserver()
+            web.configuration.userContentController.add(observer, name: "chatTest")
+            web.configuration.userContentController.addUserScript(WKUserScript(source: "if(window.parent!==window)window.webkit.messageHandlers.chatTest.postMessage('frame');", injectionTime: .atDocumentEnd, forMainFrameOnly: false))
+            let window = mount(web)
+            window.setContentSize(.init(width: 720, height: 650))
+            defer {
+                renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelectorAll('article').length===3 && document.querySelector('iframe')?.title==='Interactive HTML preview' && scrollY+innerHeight>=document.documentElement.scrollHeight-4")
+
+            // F02 (1): Opening table modal while follow===true, firing wheel/keydown inside modal, and receiving a new reply
+            // must preserve follow===true on close.
+            _ = try await web.evaluateJavaScript("document.querySelector('.table-open').click();true")
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .table-original')")
+            _ = try await web.evaluateJavaScript("""
+            window.dispatchEvent(new WheelEvent('wheel', {deltaY: -120}));
+            window.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowUp', bubbles: true}));
+            true
+            """)
+            let id4 = UUID()
+            renderer.update(
+                messages: [
+                    .init(id: id1, text: "First", answer: tableAnswer),
+                    .init(id: id2, text: "Second", answer: mdAnswer),
+                    .init(id: id3, text: "Third", answer: htmlAnswer),
+                    .init(id: id4, text: "Fourth", answer: "Fresh bottom reply while modal was open."),
+                ],
+                title: "Agent",
+                dark: false,
+                scrollKey: keyA,
+                defaultFollow: true
+            )
+            try await wait(web, "document.querySelectorAll('article').length===4")
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal') && document.getElementById('latest').hidden && scrollY+innerHeight>=document.documentElement.scrollHeight-4")
+
+            // F05 (0): Real AppKit scrollWheel dispatched over an inline tall HTML card scrolls the main stream
+            // while keeping the iframe's own scrollY at 0.
+            _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-120}));document.querySelector('.html-card').scrollIntoView({block:'center'});true")
+            try await Task.sleep(for: .milliseconds(80))
+            let beforeWheelY = try #require(try await web.evaluateJavaScript("window.scrollY") as? Double)
+            let cardCenter = try #require(try await web.evaluateJavaScript("(()=>{const r=document.querySelector('.html-card .preview-frame').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})()") as? [String: Any])
+            let cx = try #require(cardCenter["x"] as? Double)
+            let cy = try #require(cardCenter["y"] as? Double)
+            if let cgWheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 140, wheel2: 0, wheel3: 0) {
+                let cocoaPoint = window.convertPoint(toScreen: NSPoint(x: cx, y: web.bounds.height - cy))
+                let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+                cgWheel.location = CGPoint(x: cocoaPoint.x, y: primaryHeight - cocoaPoint.y)
+                if let event = NSEvent(cgEvent: cgWheel) {
+                    web.scrollWheel(with: event)
+                }
+            }
+            try await wait(web, "window.scrollY < \(beforeWheelY) - 20")
+            let htmlFrameForWheel = try #require(observer.frame)
+            let iframeWheelY = try await web.callAsyncJavaScript("return window.scrollY;", arguments: [:], in: htmlFrameForWheel, contentWorld: .page) as? Double
+            #expect((iframeWheelY ?? -1) == 0)
+
+            // F05 (1): Layered Escape inside Markdown modal: 1st Escape closes menu, 2nd closes zoomed image, 3rd closes modal.
+            _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-120}));document.querySelector('.markdown-card').scrollIntoView({block:'center'});true")
+            try await wait(web, "document.querySelector('.markdown-card img')?.naturalWidth===16")
+            _ = try await web.evaluateJavaScript("document.querySelector('.markdown-card .open-document').click();true")
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .markdown-preview')")
+            _ = try await web.evaluateJavaScript("document.querySelector('dialog.resource-modal .markdown-preview img').click();document.querySelector('dialog.resource-modal .card-header summary').click();true")
+            try await wait(web, "document.querySelector('dialog.resource-modal .chat-menu').open && document.querySelector('dialog.resource-modal img.expanded-image')!==null")
+            _ = try await web.evaluateJavaScript("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));true")
+            #expect(try await bool(web, "!document.querySelector('dialog.resource-modal .chat-menu').open && document.querySelector('dialog.resource-modal img.expanded-image')!==null && !!document.querySelector('dialog.resource-modal')"))
+            _ = try await web.evaluateJavaScript("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));true")
+            #expect(try await bool(web, "document.querySelector('dialog.resource-modal img.expanded-image')===null && !!document.querySelector('dialog.resource-modal')"))
+            _ = try await web.evaluateJavaScript("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+
+            // F05 (2): Resizing across 600px while HTML modal is open keeps the modal open & preserves iframe runtime.
+            observer.frame = nil
+            _ = try await web.evaluateJavaScript("document.querySelector('.html-card').scrollIntoView({block:'center'});true")
+            try await wait(web, "document.querySelector('.html-card iframe[title=\"Interactive HTML preview\"]')!==null")
+            for _ in 0..<40 where observer.frame == nil {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            let htmlFrame = try #require(observer.frame)
+            _ = try await web.callAsyncJavaScript("window.savedModalIdentity=window.modalIdentity;", arguments: [:], in: htmlFrame, contentWorld: .page)
+            _ = try await web.evaluateJavaScript("window.savedModalFrame=document.querySelector('.html-card iframe');document.querySelector('.html-card .open-webpage').click();true")
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .html-card')")
+            window.setContentSize(.init(width: 390, height: 650))
+            try await wait(web, "innerWidth<=600")
+            window.setContentSize(.init(width: 900, height: 650))
+            try await wait(web, "innerWidth>600")
+            #expect(try await bool(web, "!!document.querySelector('dialog.resource-modal .html-card') && document.querySelector('dialog.resource-modal iframe')===window.savedModalFrame"))
+            let sameModalIdentity = try await web.callAsyncJavaScript("return window.modalIdentity===window.savedModalIdentity;", arguments: [:], in: htmlFrame, contentWorld: .page) as? Bool
+            #expect(sameModalIdentity == true)
+
+            // F02 (2): Prepending earlier history followed by a SECOND ordinary update while modal is open
+            // must preserve the original pre-prepend anchor on close.
+            let id0 = UUID()
+            _ = try await web.evaluateJavaScript("window.beforePrependTop=document.querySelectorAll('article')[0].getBoundingClientRect().top;true")
+            renderer.update(
+                messages: [
+                    .init(id: id0, text: "Earlier prepended", answer: String(repeating: "Prepended earlier history paragraph.\n\n", count: 25)),
+                    .init(id: id1, text: "First", answer: tableAnswer),
+                    .init(id: id2, text: "Second", answer: mdAnswer),
+                    .init(id: id3, text: "Third", answer: htmlAnswer),
+                    .init(id: id4, text: "Fourth", answer: "Fresh bottom reply while modal was open."),
+                ],
+                title: "Agent",
+                dark: false,
+                scrollKey: keyA,
+                defaultFollow: true
+            )
+            try await wait(web, "document.querySelectorAll('article').length===5")
+            renderer.update(
+                messages: [
+                    .init(id: id0, text: "Earlier prepended", answer: String(repeating: "Prepended earlier history paragraph.\n\n", count: 25)),
+                    .init(id: id1, text: "First", answer: tableAnswer),
+                    .init(id: id2, text: "Second", answer: mdAnswer),
+                    .init(id: id3, text: "Third", answer: htmlAnswer),
+                    .init(id: id4, text: "Fourth", answer: "Fresh bottom reply while modal was open.", activity: ["Second update while modal open"]),
+                ],
+                title: "Agent",
+                dark: false,
+                scrollKey: keyA,
+                defaultFollow: true
+            )
+            try await wait(web, "document.querySelectorAll('article')[4].textContent.includes('Second update while modal open')")
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(try await bool(web, "Math.abs(document.querySelectorAll('article')[1].getBoundingClientRect().top-window.beforePrependTop)<4 && !document.getElementById('latest').hidden"))
+
+            // F02 (2b): Async content growth above the viewport (without prepend) plus another update while modal is open
+            // must also keep the visible article anchored on close.
+            _ = try await web.evaluateJavaScript("window.dispatchEvent(new WheelEvent('wheel',{deltaY:-120}));document.querySelectorAll('article')[2].scrollIntoView({block:'start'});true")
+            try await Task.sleep(for: .milliseconds(80))
+            _ = try await web.evaluateJavaScript("window.beforeGrowthTop=document.querySelectorAll('article')[2].getBoundingClientRect().top;document.querySelector('.table-open').click();true")
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .table-original')")
+            let grownAnswer = String(repeating: "Prepended earlier history paragraph.\n\n", count: 45)
+            renderer.update(
+                messages: [
+                    .init(id: id0, text: "Earlier prepended", answer: grownAnswer),
+                    .init(id: id1, text: "First", answer: tableAnswer),
+                    .init(id: id2, text: "Second", answer: mdAnswer),
+                    .init(id: id3, text: "Third", answer: htmlAnswer),
+                    .init(id: id4, text: "Fourth", answer: "Fresh bottom reply while modal was open.", activity: ["Second update while modal open"]),
+                ],
+                title: "Agent",
+                dark: false,
+                scrollKey: keyA,
+                defaultFollow: true
+            )
+            try await Task.sleep(for: .milliseconds(100))
+            renderer.update(
+                messages: [
+                    .init(id: id0, text: "Earlier prepended", answer: grownAnswer),
+                    .init(id: id1, text: "First", answer: tableAnswer),
+                    .init(id: id2, text: "Second", answer: mdAnswer),
+                    .init(id: id3, text: "Third", answer: htmlAnswer),
+                    .init(id: id4, text: "Fourth", answer: "Fresh bottom reply while modal was open.", activity: ["Third update after growth"]),
+                ],
+                title: "Agent",
+                dark: false,
+                scrollKey: keyA,
+                defaultFollow: true
+            )
+            try await wait(web, "document.querySelectorAll('article')[4].textContent.includes('Third update after growth')")
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(try await bool(web, "Math.abs(document.querySelectorAll('article')[2].getBoundingClientRect().top-window.beforeGrowthTop)<4"))
+
+            // F02 (3): Switching conversation (scrollKey change + restore) while modal is open must NOT overwrite the new session's scroll position.
+            _ = try await web.evaluateJavaScript("document.querySelector('.table-open').click();true")
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .table-original')")
+            let convBMessages = (1...6).map { RichChatMessage(id: UUID(), text: "ConvB \($0)", answer: String(repeating: "Conversation B content line.\n\n", count: 14)) }
+            renderer.update(
+                messages: convBMessages,
+                title: "Agent B",
+                dark: false,
+                scrollKey: keyB,
+                initialScrollPosition: ChatScrollPosition(follow: false, anchorMessageID: nil, anchorOffsetTop: 0, scrollY: 320),
+                defaultFollow: false
+            )
+            try await wait(web, "document.body.textContent.includes('ConvB 1') && !document.querySelector('dialog.resource-modal')")
+            try await Task.sleep(for: .milliseconds(120))
+            let convBScrollY = try #require(try await web.evaluateJavaScript("window.scrollY") as? Double)
+            #expect(abs(convBScrollY - 320) < 6)
+            #expect(try await bool(web, "!document.getElementById('latest').hidden"))
+        }
+
+        @Test
+        func reviewRound1FixesFocusStickyTableAndWideMermaidScroll() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.plainReplies = true
+            let longFirstCol = String(repeating: "very_long_file_path_segment_", count: 6)
+            let wideMermaid = """
+            flowchart LR
+              N1[Alpha Service Gateway] --> N2[Beta Router Layer] --> N3[Gamma Auth Validator] --> N4[Delta Session Store] --> N5[Epsilon Stream Relay] --> N6[Zeta Persistence Engine] --> N7[Eta Telemetry Sink] --> N8[Theta Delivery Endpoint]
+            """
+            renderer.htmlLoader = { _, _ in
+                Data("<div style='height:700px'>HTML focus test</div>".utf8)
+            }
+            renderer.markdownLoader = { _, _ in
+                Data("""
+                # Wide Diagram Document
+
+                ```mermaid
+                \(wideMermaid)
+                ```
+
+                Trailing document paragraph.
+                """.utf8)
+            }
+            let answer = """
+            <repo:focus.html>
+
+            <repo:diagram-doc.md>
+
+            | Path | Status |
+            | --- | --- |
+            | \(longFirstCol) | RightColumnReadable |
+
+            | Key | Col2 | Col3 | Col4 | Col5 |
+            | --- | --- | --- | --- | --- |
+            | Short | ValueA | ValueB | ValueC | ValueD |
+
+            ```mermaid
+            \(wideMermaid)
+            ```
+            """
+            renderer.update(messages: [.init(id: UUID(), text: "Verify F05, F06, F07, F08", answer: answer)], title: "Agent", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: 480, height: 2_400))
+            defer {
+                renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('.html-card iframe[title=\"Interactive HTML preview\"]')!==null && document.querySelector('.markdown-card .markdown-diagram img')?.naturalWidth>400 && document.querySelector('.card:not(.html-card):not(.markdown-card) .diagram img')?.naturalWidth>400")
+            window.setContentSize(.init(width: 480, height: 700))
+            try await wait(web, "innerWidth===480 && innerHeight===700")
+
+            // F08: Desktop regular 5-column table builds zero hidden .table-records nodes.
+            #expect(try await bool(web, "document.querySelectorAll('.table-records').length===0"))
+
+            // F05: Keyboard focus on HTML .open-webpage and Markdown .open-document restores after closing modal.
+            _ = try await web.evaluateJavaScript("""
+            (() => {
+              const btn = document.querySelector('.html-card .open-webpage');
+              btn.scrollIntoView({block:'center'});
+              btn.focus();
+              window.htmlOrigin = btn;
+              btn.click();
+            })()
+            """)
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .html-card')")
+            _ = try await web.evaluateJavaScript("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+            #expect(try await bool(web, "document.activeElement===window.htmlOrigin && !window.htmlOrigin.hidden"))
+
+            // F05 sibling: switching to Source inside HTML modal hides overlay, so close falls back to [data-expand].
+            _ = try await web.evaluateJavaScript("""
+            (() => {
+              const btn = document.querySelector('.html-card .open-webpage');
+              btn.focus();
+              btn.click();
+            })()
+            """)
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .html-card')")
+            _ = try await web.evaluateJavaScript("(()=>{const c=document.querySelector('dialog.resource-modal .html-card');c.querySelector('.card-header summary').click();[...c.querySelectorAll('.card-header button')].find(b=>b.textContent==='Source').click();})()")
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+            #expect(try await bool(web, "document.activeElement===document.querySelector('.html-card [data-expand]')"))
+
+            // F05 Markdown overlay focus restoration via Done button.
+            _ = try await web.evaluateJavaScript("""
+            (() => {
+              const btn = document.querySelector('.markdown-card .open-document');
+              btn.scrollIntoView({block:'center'});
+              btn.focus();
+              window.mdOrigin = btn;
+              btn.click();
+            })()
+            """)
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .markdown-card')")
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+            #expect(try await bool(web, "document.activeElement===window.mdOrigin && !window.mdOrigin.hidden"))
+
+            // F06: Overlong first column disables sticky positioning in 480px modal so the trailing column is actually visible and hit-testable.
+            _ = try await web.evaluateJavaScript("document.querySelectorAll('.table-open')[0].click();true")
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .table-original')")
+            let longFirstColResult = try #require(try await web.evaluateJavaScript("""
+            (() => {
+              const container = document.querySelector('dialog.resource-modal .table-original');
+              container.scrollLeft = container.scrollWidth - container.clientWidth;
+              const firstCell = container.querySelector('tbody td:first-child');
+              const lastCell = container.querySelector('tbody td:last-child');
+              const rect = lastCell.getBoundingClientRect();
+              const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+              return {
+                noStickyClass: container.classList.contains('no-sticky-first'),
+                firstPosition: getComputedStyle(firstCell).position,
+                scrolledRight: container.scrollLeft > 100,
+                lastCellVisible: rect.left >= 0 && rect.right <= innerWidth + 1,
+                lastCellHit: hit === lastCell || lastCell.contains(hit),
+              };
+            })()
+            """) as? [String: Any])
+            #expect(longFirstColResult["noStickyClass"] as? Bool == true)
+            #expect(longFirstColResult["firstPosition"] as? String != "sticky")
+            #expect(longFirstColResult["scrolledRight"] as? Bool == true)
+            #expect(longFirstColResult["lastCellVisible"] as? Bool == true)
+            #expect(longFirstColResult["lastCellHit"] as? Bool == true)
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+
+            // F06 preserved path: short first column table keeps position: sticky.
+            _ = try await web.evaluateJavaScript("document.querySelectorAll('.table-open')[1].click();true")
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .table-original')")
+            #expect(try await bool(web, "!document.querySelector('dialog.resource-modal .table-original').classList.contains('no-sticky-first') && getComputedStyle(document.querySelector('dialog.resource-modal .table-original th:first-child')).position==='sticky'"))
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+
+            // F07: Wide standalone Mermaid diagram renders at full readable width & scrolls horizontally when expanded.
+            _ = try await web.evaluateJavaScript("document.querySelector('.card:not(.html-card):not(.markdown-card) [data-expand]').click();true")
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .diagram')")
+            let standaloneDiagram = try #require(try await web.evaluateJavaScript("""
+            (() => {
+              const modal = document.querySelector('dialog.resource-modal');
+              const box = modal.querySelector('.diagram');
+              const img = box.querySelector('img');
+              box.scrollLeft = 220;
+              return {
+                modalOverflowX: modal.scrollWidth > modal.clientWidth + 1,
+                scrollW: box.scrollWidth,
+                clientW: box.clientWidth,
+                imgW: img.getBoundingClientRect().width,
+                scrolledX: box.scrollLeft,
+              };
+            })()
+            """) as? [String: Any])
+            #expect(standaloneDiagram["modalOverflowX"] as? Bool == false)
+            #expect(try #require(standaloneDiagram["scrollW"] as? Double) > (try #require(standaloneDiagram["clientW"] as? Double)) + 50)
+            #expect(try #require(standaloneDiagram["imgW"] as? Double) > (try #require(standaloneDiagram["clientW"] as? Double)) + 50)
+            #expect(try #require(standaloneDiagram["scrolledX"] as? Double) >= 150)
+            // F07 preserved path: clicking diagram image still activates .expanded-image lightbox fitted to viewport.
+            _ = try await web.evaluateJavaScript("document.querySelector('dialog.resource-modal .diagram img').click();true")
+            #expect(try await bool(web, "document.querySelector('dialog.resource-modal .diagram img').classList.contains('expanded-image') && document.querySelector('dialog.resource-modal .diagram img').getBoundingClientRect().width<=innerWidth"))
+            _ = try await web.evaluateJavaScript("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));true")
+            _ = try await web.evaluateJavaScript("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+
+            // F07 sibling: Wide Mermaid diagram inside expanded Markdown preview also scrolls horizontally without overflowing modal.
+            _ = try await web.evaluateJavaScript("document.querySelector('.markdown-card .open-document').click();true")
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .markdown-diagram')")
+            let mdDiagram = try #require(try await web.evaluateJavaScript("""
+            (() => {
+              const modal = document.querySelector('dialog.resource-modal');
+              const box = modal.querySelector('.markdown-diagram');
+              const img = box.querySelector('img');
+              box.scrollLeft = 220;
+              return {
+                modalOverflowX: modal.scrollWidth > modal.clientWidth + 1,
+                scrollW: box.scrollWidth,
+                clientW: box.clientWidth,
+                imgW: img.getBoundingClientRect().width,
+                scrolledX: box.scrollLeft,
+              };
+            })()
+            """) as? [String: Any])
+            #expect(mdDiagram["modalOverflowX"] as? Bool == false)
+            #expect(try #require(mdDiagram["scrollW"] as? Double) > (try #require(mdDiagram["clientW"] as? Double)) + 50)
+            #expect(try #require(mdDiagram["imgW"] as? Double) > (try #require(mdDiagram["clientW"] as? Double)) + 50)
+            #expect(try #require(mdDiagram["scrolledX"] as? Double) >= 150)
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+        }
+
+        @Test
+        func restoredHistoryPositionKeepsKeyboardFocusAfterEnterOpenAndClose() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            renderer.plainReplies = true
+            let msg1 = UUID(), msg2 = UUID(), msg3 = UUID()
+            renderer.htmlLoader = { _, _ in
+                Data("<div style='height:700px'>Restored HTML preview</div>".utf8)
+            }
+            renderer.markdownLoader = { _, _ in
+                Data(("# Restored Markdown\n\n" + String(repeating: "Markdown body paragraph.\n\n", count: 14)).utf8)
+            }
+            let filler = String(repeating: "Earlier history paragraph to give scrollable height.\n\n", count: 18)
+            let messages: [RichChatMessage] = [
+                .init(id: msg1, text: "Earlier", answer: filler),
+                .init(id: msg2, text: "Restored target", answer: "<repo:restored.html>\n\n<repo:restored.md>"),
+                .init(id: msg3, text: "Later", answer: filler),
+            ]
+            renderer.update(
+                messages: messages,
+                title: "Agent",
+                dark: false,
+                scrollKey: "conv:restored",
+                initialScrollPosition: ChatScrollPosition(follow: false, anchorMessageID: msg2, anchorOffsetTop: 0, scrollY: 400),
+                defaultFollow: false
+            )
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            window.setContentSize(.init(width: 680, height: 700))
+            defer {
+                renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('.html-card iframe[title=\"Interactive HTML preview\"]')!==null && document.querySelector('.markdown-card .open-document')!==null && Math.abs(document.querySelectorAll('article')[1].getBoundingClientRect().top)<8")
+            #expect(try await bool(web, "!document.getElementById('latest').hidden"))
+
+            // Without scrolling (so pendingRestore remains active), focus HTML overlay, activate with Enter, and close with Escape.
+            _ = try await web.evaluateJavaScript("""
+            (() => {
+              const btn = document.querySelector('.html-card .open-webpage');
+              btn.focus({preventScroll:true});
+              window.restoredHtmlOrigin = btn;
+              btn.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}));
+              btn.click();
+            })()
+            """)
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .html-card')")
+            _ = try await web.evaluateJavaScript("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+            #expect(try await bool(web, "document.activeElement===window.restoredHtmlOrigin && !window.restoredHtmlOrigin.hidden && Math.abs(document.querySelectorAll('article')[1].getBoundingClientRect().top)<8 && !document.getElementById('latest').hidden"))
+
+            // Same under active pendingRestore for Markdown overlay, closing via Done button.
+            _ = try await web.evaluateJavaScript("""
+            (() => {
+              const btn = document.querySelector('.markdown-card .open-document');
+              btn.focus({preventScroll:true});
+              window.restoredMdOrigin = btn;
+              btn.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}));
+              btn.click();
+            })()
+            """)
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .markdown-card')")
+            _ = try await web.evaluateJavaScript("document.querySelector('.resource-modal .resource-header button').click();true")
+            try await wait(web, "!document.querySelector('dialog.resource-modal')")
+            #expect(try await bool(web, "document.activeElement===window.restoredMdOrigin && !window.restoredMdOrigin.hidden && Math.abs(document.querySelectorAll('article')[1].getBoundingClientRect().top)<8 && !document.getElementById('latest').hidden"))
+
+            // Cross-session switch while modal is open still blocks stale focus restoration and honors new session scroll restore.
+            _ = try await web.evaluateJavaScript("window.restoredHtmlOrigin.focus({preventScroll:true});window.restoredHtmlOrigin.click();true")
+            try await wait(web, "!!document.querySelector('dialog.resource-modal .html-card')")
+            let otherMessages = (1...5).map { RichChatMessage(id: UUID(), text: "Other \($0)", answer: filler) }
+            renderer.update(
+                messages: otherMessages,
+                title: "Agent Other",
+                dark: false,
+                scrollKey: "conv:other",
+                initialScrollPosition: ChatScrollPosition(follow: false, anchorMessageID: nil, anchorOffsetTop: 0, scrollY: 220),
+                defaultFollow: false
+            )
+            try await wait(web, "document.body.textContent.includes('Other 1') && !document.querySelector('dialog.resource-modal')")
+            try await Task.sleep(for: .milliseconds(100))
+            let otherScrollY = try #require(try await web.evaluateJavaScript("window.scrollY") as? Double)
+            #expect(abs(otherScrollY - 220) < 6)
+            #expect(try await bool(web, "document.activeElement!==window.restoredHtmlOrigin && !document.getElementById('latest').hidden"))
+        }
+
+        final private class MultiFrameObserver: NSObject, WKScriptMessageHandler {
+            var frames: [String: WKFrameInfo] = [:]
+            func userContentController(_: WKUserContentController, didReceive message: WKScriptMessage) {
+                if !message.frameInfo.isMainFrame, let id = message.body as? String {
+                    frames[id] = message.frameInfo
+                }
+            }
         }
 
         private func smallPNG() throws -> Data {

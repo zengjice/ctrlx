@@ -9,7 +9,7 @@
   let imageRequestsScheduled = false;
   let dark = false, follow = true, serial = 0, lastHeight = -1, lastAutoScrollY = null, currentPreviewToken = '';
   let historyAnchor = null, layoutViewport = innerHeight, touchY = null;
-  let pendingRestore = null, recordsScroll = false, reportScrollTimer = null, lastReportedScroll = null, activeScrollKey = null;
+  let pendingRestore = null, recordsScroll = false, reportScrollTimer = null, lastReportedScroll = null, activeScrollKey = null, scrollStateEpoch = 0;
   const narrow = matchMedia('(max-width:600px)');
   const mobileChat = () => document.documentElement.classList.contains('mobile-chat');
   const compactChat = () => mobileChat() && narrow.matches;
@@ -73,6 +73,9 @@
     el.append(icon(kind), node('span', 'sr-only', label));
     return el;
   }
+  function syncArticleExpanded(row) {
+    row.element.classList.toggle('expanding', !!row.element.querySelector('.resource-modal, img.expanded-image'));
+  }
   // Keep the iframe in its original DOM parent. Moving it into a sheet reloads it.
   function resourceShell(content, row, title, cleanup = row.cleanup) {
     const shell = node('dialog', 'resource-shell');
@@ -81,35 +84,51 @@
     shell.setAttribute('aria-label', title);
     const header = node('header', 'resource-header');
     const label = node('strong', '', title);
-    const done = button('Done', close);
+    const done = button('Done', () => close());
     header.append(label, done);
     shell.append(header, content);
     let placeholder, saved, origin;
-    function close() {
+    function close(disposing = false) {
       if (!saved) return;
       const state = saved;
       saved = null;
       activeResource = null;
+      touchY = null;
       shell.classList.remove('resource-modal');
       shell.setAttribute('role', 'group');
       shell.close();
       shell.open = true;
       placeholder.remove();
       document.documentElement.classList.remove('resource-open');
+      syncArticleExpanded(row);
       send({kind:'resource', expanded:false});
-      follow = state.follow;
-      historyAnchor = state.anchor;
-      window.scrollTo(0, state.y);
-      lastAutoScrollY = window.scrollY;
-      origin?.focus({preventScroll:true});
+      const sameSession = activeScrollKey === state.scrollKey;
+      const shouldRestoreScroll = sameSession && !pendingRestore && scrollStateEpoch === state.epoch;
+      if (shouldRestoreScroll) {
+        follow = state.follow;
+        historyAnchor = state.anchor;
+        window.scrollTo(0, state.y);
+        lastAutoScrollY = window.scrollY;
+      }
       shell.dispatchEvent(new Event('resource-toggle'));
       layout();
+      if (!disposing && sameSession && shell.isConnected) {
+        const focusTarget = (origin && origin.isConnected && !origin.hidden && origin.getClientRects().length)
+          ? origin
+          : shell.querySelector('[data-expand]');
+        focusTarget?.focus({preventScroll:true});
+      }
     }
     function open() {
       if (saved) { close(); return; }
-      activeResource?.close();
+      activeResource?.close(true);
       origin = document.activeElement;
-      saved = {follow, anchor:historyAnchor, y:window.scrollY};
+      touchY = null;
+      if (!follow && !historyAnchor?.element.isConnected && root.children.length > 0) {
+        const captured = captureAnchor();
+        if (captured) historyAnchor = { element: captured.element, top: captured.top };
+      }
+      saved = {follow, anchor:historyAnchor, y:window.scrollY, epoch:scrollStateEpoch, scrollKey:activeScrollKey};
       placeholder = node('div', 'resource-placeholder');
       placeholder.style.height = shell.getBoundingClientRect().height + 'px';
       shell.before(placeholder);
@@ -118,17 +137,32 @@
       shell.setAttribute('role', 'dialog');
       activeResource = {close};
       document.documentElement.classList.add('resource-open');
+      syncArticleExpanded(row);
       shell.showModal();
       send({kind:'resource', expanded:true});
       shell.dispatchEvent(new Event('resource-toggle'));
     }
-    shell.addEventListener('cancel', event => { event.preventDefault(); close(); });
-    cleanup.push(close);
+    shell.addEventListener('cancel', event => {
+      event.preventDefault();
+      const opened = shell.querySelector('.chat-menu[open]');
+      if (opened) {
+        opened.open = false;
+        opened.querySelector('summary')?.focus();
+        return;
+      }
+      const expandedImage = shell.querySelector('img.expanded-image');
+      if (expandedImage) {
+        expandedImage.click();
+        return;
+      }
+      close();
+    });
+    cleanup.push(() => close(true));
     return {shell, open, close, get expanded() { return !!saved; }};
   }
-  narrow.addEventListener('change', () => { activeResource?.close(); layout(); });
-  function mobileTable(table, row) {
-    if (!mobileChat() || table.parentElement?.closest('table')) return;
+  narrow.addEventListener('change', () => { layout(); });
+  function chatTable(table, row) {
+    if (table.parentElement?.closest('table')) return;
     const card = node('section', 'mobile-table');
     table.before(card);
     const source = node('div', 'table-original');
@@ -136,10 +170,11 @@
     const heading = [...(table.tHead?.rows[0]?.cells || [])];
     const records = [...table.tBodies].flatMap(body => [...body.rows]);
     const columns = heading.length;
-    const regular = columns > 3 && [...table.rows].every(tr =>
+    const regular = mobileChat() && columns > 3 && [...table.rows].every(tr =>
       tr.cells.length === columns && [...tr.cells].every(cell => cell.colSpan === 1 && cell.rowSpan === 1));
-    const list = node('div', 'table-records');
+    let list = null;
     if (regular) {
+      list = node('div', 'table-records');
       const labels = node('div', 'table-summary table-labels');
       heading.slice(0,3).forEach(cell => labels.append(node('span', '', cell.textContent)));
       list.append(labels);
@@ -160,13 +195,30 @@
     card.classList.toggle('wide-table', columns > 3 || columns === 0);
     card.classList.toggle('small-table', columns > 0 && columns <= 3);
     const modal = resourceShell(source, row, 'Table');
+    const syncStickyColumn = () => {
+      if (!modal.expanded) {
+        source.classList.remove('no-sticky-first');
+        return;
+      }
+      const containerWidth = source.clientWidth;
+      const firstCell = [...table.rows].map(tr => tr.cells[0]).find(cell => cell && cell.colSpan === 1) || table.rows[0]?.cells[0];
+      if (!containerWidth || !firstCell) {
+        source.classList.remove('no-sticky-first');
+        return;
+      }
+      source.classList.toggle('no-sticky-first', firstCell.getBoundingClientRect().width > containerWidth * 0.4);
+    };
+    modal.shell.addEventListener('resource-toggle', syncStickyColumn);
+    const tableResizeObserver = new ResizeObserver(syncStickyColumn);
+    tableResizeObserver.observe(source);
+    row.cleanup.push(() => tableResizeObserver.disconnect());
     const open = button('Open complete table', () => {
-      stopFollowing();
       modal.open();
     });
     open.className = 'table-open';
     open.append(node('span', 'table-count', columns ? records.length + ' rows · ' + columns + ' columns' : 'Original layout'), icon('expand'));
-    card.append(list, modal.shell, open);
+    if (list) card.append(list);
+    card.append(modal.shell, open);
   }
   function mobileBubbles(fragment) {
     if (!mobileChat()) return;
@@ -244,13 +296,24 @@
     const opened = document.querySelector('.chat-menu[open]');
     if (opened) {
       opened.open = false;
-      opened.querySelector('summary').focus();
+      opened.querySelector('summary')?.focus();
       event.preventDefault();
-    } else {
-      const expanded = document.querySelector('.card.expanded [data-expand]') || document.querySelector('img.expanded-image');
-      if (expanded) { expanded.click(); event.preventDefault(); }
+      event.stopPropagation();
+      return;
     }
-  });
+    const expandedImage = document.querySelector('img.expanded-image');
+    if (expandedImage) {
+      expandedImage.click();
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (activeResource) {
+      activeResource.close();
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
   latest.replaceChildren(icon('down'));
   latest.title = 'Back to latest';
   latest.setAttribute('aria-label', 'Back to latest');
@@ -268,14 +331,13 @@
       return;
     }
     image.classList.toggle('expanded-image');
-    const syncExpanded = () => row.element.classList.toggle('expanding', !!row.element.querySelector('.card.expanded, img.expanded-image'));
-    syncExpanded();
+    syncArticleExpanded(row);
     if (image.classList.contains('expanded-image') && !image.dataset.expandCleanup) {
       image.dataset.expandCleanup = '1';
       cleanup.push(() => {
         image.classList.remove('expanded-image');
         delete image.dataset.expandCleanup;
-        syncExpanded();
+        syncArticleExpanded(row);
       });
     }
   }
@@ -405,11 +467,16 @@
     if (changed) scheduleScrollReport();
   }
   window.addEventListener('wheel', event => {
+    if (activeResource) return;
     cancelPendingRestore();
     if (event.deltaY < 0) stopFollowing();
   }, { passive: true });
-  window.addEventListener('touchstart', event => { touchY = event.touches[0]?.clientY ?? null; }, { passive: true });
+  window.addEventListener('touchstart', event => {
+    if (activeResource) return;
+    touchY = event.touches[0]?.clientY ?? null;
+  }, { passive: true });
   window.addEventListener('touchmove', event => {
+    if (activeResource) return;
     const y = event.touches[0]?.clientY ?? null;
     if (y !== null && touchY !== null) {
       if (Math.abs(y - touchY) > 4) cancelPendingRestore();
@@ -418,6 +485,7 @@
     touchY = y;
   }, { passive: true });
   window.addEventListener('keydown', event => {
+    if (activeResource) return;
     if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key) || event.key === ' ') {
       cancelPendingRestore();
     }
@@ -912,6 +980,26 @@
     flushPlain(true, skillIndex > 0);
     row.user.replaceChildren(...content);
   }
+  function normalizeMermaidSVG(svg) {
+    const viewBox = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+    if (viewBox.length === 4 && Number.isFinite(viewBox[2]) && Number.isFinite(viewBox[3]) && viewBox[2] > 0 && viewBox[3] > 0) {
+      const widthAttr = (svg.getAttribute('width') || '').trim();
+      const heightAttr = (svg.getAttribute('height') || '').trim();
+      if (!widthAttr || widthAttr.endsWith('%')) svg.setAttribute('width', String(Math.ceil(viewBox[2])));
+      if (!heightAttr || heightAttr.endsWith('%')) svg.setAttribute('height', String(Math.ceil(viewBox[3])));
+      svg.style.removeProperty('max-width');
+    }
+    return svg;
+  }
+  function makeOpenOverlay(labelText, extraClass, onOpen) {
+    const open = button('', onOpen);
+    open.className = extraClass ? 'open-webpage ' + extraClass : 'open-webpage';
+    open.setAttribute('aria-label', labelText);
+    const pill = node('span', 'open-webpage-label', labelText);
+    pill.append(icon('expand'));
+    open.append(pill);
+    return open;
+  }
   function codeBlock(source, language, row, preview = false) {
     const card = node("section", "card"), header = node("div", "card-header");
     const codeIndex = row.codes.push(source);
@@ -924,42 +1012,34 @@
     };
     card.append(header);
     if (preview) return { card, header, pre, copy, highlight };
-    if (mobileChat()) {
-      const modal = resourceShell(card, row, language || 'Code');
-      const expand = iconButton('Open original code', 'expand', modal.open);
-      expand.classList.add('mobile-only');
-      expand.dataset.expand = 'true';
-      header.append(expand);
-      // The original source stays selectable and unwrapped inside the sheet.
-      modal.shell.classList.add('code-resource');
-      if (source.split("\n").length > 14) {
-        const details = node('details', 'long-code');
-        let inlineOpen = false;
-        modal.shell.addEventListener('resource-toggle', () => {
-          if (modal.expanded) {
-            inlineOpen = details.open;
-            details.open = true;
-          } else details.open = inlineOpen;
-        });
-        details.append(node('summary', '', 'Show code'), pre);
-        card.append(details);
-      } else card.append(pre);
-      highlight();
-      return {card:modal.shell, header, pre, copy};
-    }
-    highlight();
+    const modal = resourceShell(card, row, language || 'Code');
+    const expand = iconButton('Open original code', 'expand', modal.open);
+    expand.dataset.expand = 'true';
+    header.append(expand);
+    // The original source stays selectable and unwrapped inside the modal.
+    modal.shell.classList.add('code-resource');
     if (source.split("\n").length > 14) {
-      const details = node("details", "long-code");
-      details.append(node("summary", "", "Show code"), pre);
+      const details = node('details', 'long-code');
+      let inlineOpen = false;
+      modal.shell.addEventListener('resource-toggle', () => {
+        if (modal.expanded) {
+          inlineOpen = details.open;
+          details.open = true;
+        } else details.open = inlineOpen;
+      });
+      details.append(node('summary', '', 'Show code'), pre);
       card.append(details);
     } else card.append(pre);
-    return { card, header, pre, copy };
+    highlight();
+    return { card: modal.shell, header, pre, copy };
   }
   function previewCard(source, language, row, kind, isDocument = false, renderSource = source) {
     const diagramIndex = kind === 'mermaid' ? row.diagramCount++ : 0;
     const { card, header, pre, copy, highlight } = codeBlock(source, language, row, true);
     const maxHeight = 720;
-    const modal = mobileChat() ? resourceShell(card, row, kind === 'html' ? 'Webpage' : 'Diagram') : null;
+    const inlineInitialHeight = 480;
+    const frameScrollCSS = ':root{overflow:var(--orbie-frame-overflow,clip)!important;scrollbar-width:var(--orbie-frame-scrollbar,none)!important}';
+    const modal = resourceShell(card, row, kind === 'html' ? 'Webpage' : 'Diagram');
     if (kind === 'html') card.classList.add('html-card');
     const options = menu("Preview options");
     options.items.append(copy);
@@ -968,11 +1048,46 @@
     card.append(pre);
     const preview = node("div", kind === "html" ? "widget" : "diagram");
     const status = node("div", "card-error");
+    let frame = null, open = null;
+    let widget, started = false, userPaused = false, runVersion = 0;
+    let lastMeasuredSize = { width: 0, height: 0 }, lastVisibleHeight = 0;
+    const updateClipped = () => {
+      if (!frame || !open) return;
+      const active = !modal.expanded && !preview.hidden && !!widget;
+      open.hidden = !active;
+      if (!active) {
+        frame.classList.remove('is-clipped');
+        return;
+      }
+      const clientH = preview.clientHeight;
+      const clientW = preview.clientWidth;
+      if (clientH > 0) lastVisibleHeight = Math.round(clientH);
+      const contentH = Math.max(preview.scrollHeight, lastMeasuredSize.height || 0);
+      const contentW = Math.max(preview.scrollWidth, lastMeasuredSize.width || 0);
+      const clipped = clientH > 0 && (contentH > clientH + 2 || (clientW > 0 && contentW > clientW + 2));
+      frame.classList.toggle('is-clipped', clipped);
+    };
+    const syncFrameState = () => {
+      if (kind !== 'html') return;
+      const expanded = modal.expanded;
+      preview.inert = !expanded;
+      preview.querySelector('iframe')?.setAttribute('tabindex', expanded ? '0' : '-1');
+      widget?.setContext({
+        styles: {
+          variables: {
+            '--orbie-frame-overflow': expanded ? 'auto' : 'clip',
+            '--orbie-frame-scrollbar': expanded ? 'auto' : 'none'
+          }
+        }
+      });
+      updateClipped();
+    };
     const show = button("Preview", () => {
       preview.hidden = false;
       pre.hidden = true;
       show.setAttribute("aria-pressed", "true");
       raw.setAttribute("aria-pressed", "false");
+      updateClipped();
       layout();
     });
     const raw = button("Source", () => {
@@ -980,59 +1095,63 @@
       pre.hidden = false;
       show.setAttribute("aria-pressed", "false");
       raw.setAttribute("aria-pressed", "true");
+      updateClipped();
       layout();
     });
     raw.addEventListener('click', highlight, { once: true });
     options.items.append(show, raw);
-    const expand = iconButton("Expand", "expand", () => {
-      if (compactChat()) { modal.open(); return; }
-      card.classList.toggle("expanded");
-      row.element.classList.toggle('expanding', card.classList.contains('expanded'));
-      const label = card.classList.contains("expanded") ? "Close expanded preview" : "Expand";
-      expand.title = label;
-      expand.setAttribute("aria-label", label);
-    });
+    const expand = iconButton("Expand", "expand", () => modal.open());
     expand.dataset.expand = 'true';
     header.append(expand, options.details);
-    card.append(preview, status);
-    if (modal && kind === 'html') {
-      const open = button('Open webpage', () => modal.open());
-      open.className = 'open-webpage mobile-only';
-      open.append(icon('expand'));
-      card.append(open);
-      const sync = () => {
-        const inert = compactChat() && !modal.expanded;
-        preview.inert = inert;
-        preview.querySelector('iframe')?.setAttribute('tabindex', inert ? '-1' : '0');
-      };
-      modal.shell.addEventListener('resource-toggle', sync);
-      narrow.addEventListener('change', sync);
-      row.cleanup.push(() => narrow.removeEventListener('change', sync));
-      sync();
-      // The transparent button owns touches over the noninteractive first screen.
+    if (kind === 'html') {
+      frame = node('div', 'preview-frame');
+      open = makeOpenOverlay('Open webpage', '', () => modal.open());
+      frame.append(preview, open);
+      card.append(frame, status);
+      modal.shell.addEventListener('resource-toggle', syncFrameState);
+      const resizeObserver = new ResizeObserver(updateClipped);
+      resizeObserver.observe(preview);
+      row.cleanup.push(() => resizeObserver.disconnect());
+      syncFrameState();
+    } else {
+      card.append(preview, status);
     }
     pre.hidden = true;
     show.setAttribute("aria-pressed", "true");
-    let widget, started = false, userPaused = false, runVersion = 0;
     const stop = () => {
       ++runVersion;
       widget?.dispose();
       widget = void 0;
       started = false;
+      lastMeasuredSize = { width: 0, height: 0 };
+      updateClipped();
+    };
+    const handleMeasuredSize = (version, size) => {
+      if (version !== runVersion || !widget?.iframe || !size) return;
+      if (Number.isFinite(size.width)) lastMeasuredSize.width = size.width;
+      if (Number.isFinite(size.height)) {
+        lastMeasuredSize.height = size.height;
+        widget.iframe.style.height = Math.min(maxHeight, Math.max(60, size.height)) + 'px';
+        preview.style.removeProperty('--initial-frame-height');
+        preview.style.height = '';
+      }
+      updateClipped();
     };
     const run = () => {
       if (started || userPaused || !card.isConnected) return;
       if (kind === "html" && window.orbieChat.activeWidgets() >= 4) {
         status.textContent = "Four interactive previews are already running. Close another preview, then choose Run.";
+        updateClipped();
         return;
       }
       started = true;
       const version = ++runVersion;
       status.textContent = "";
       if (kind === "html") {
-        // Measure viewport-relative layouts (e.g. 100vh) at reading size,
+        // Measure viewport-relative layouts (e.g. 100vh) at inline preview size,
         // keeping the loading placeholder stable until the document is ready.
-        preview.style.setProperty('--initial-frame-height', maxHeight + 'px');
+        preview.replaceChildren();
+        preview.style.setProperty('--initial-frame-height', inlineInitialHeight + 'px');
         preview.style.height ||= '60px';
         widget = OrbieWidgets.createWidget({
           container: preview,
@@ -1042,33 +1161,31 @@
           animate: false,
           minHeight: 60,
           maxHeight,
+          css: frameScrollCSS,
           tokens: OrbieWidgets.defaultThemeTokens(dark ? "dark" : "light"),
           readyTimeoutMs: 1e4,
           onOpenLink: () => {
           },
           onError: (error) => {
-            if(version === runVersion) status.textContent = error.message;
+            if (version === runVersion) status.textContent = error.message;
           }
         });
         // WebKit throttles transparent frames before their first size report. Local frames already have their theme.
         const slot = preview.querySelector('[data-generative-frame]');
         if (slot) slot.style.opacity = '1';
-        widget.on('end', ({size}) => {
-          if(version === runVersion && widget?.iframe && Number.isFinite(size.height)) {
-            widget.iframe.style.height = Math.min(maxHeight, Math.max(60, size.height)) + 'px';
-            preview.style.removeProperty('--initial-frame-height');
-            preview.style.height = '';
-          }
-        });
+        widget.on('end', ({size}) => handleMeasuredSize(version, size));
+        widget.on('resize', size => handleMeasuredSize(version, size));
         row.widgets.set(card, widget);
+        syncFrameState();
         widget.ready.then(() => {
-          if(version === runVersion && widget?.iframe) {
+          if (version === runVersion && widget?.iframe) {
             widget.iframe.title = 'Interactive HTML preview';
-            if (modal) modal.shell.dispatchEvent(new Event('resource-toggle'));
+            syncFrameState();
           }
         }).catch((error) => {
-          if(version !== runVersion) return;
+          if (version !== runVersion) return;
           status.textContent = String(error);
+          preview.style.removeProperty('--initial-frame-height');
           preview.style.height = '';
           stop();
           row.widgets.delete(card);
@@ -1087,7 +1204,7 @@
           if (result && card.isConnected && version === runVersion) {
             const image=node('img', '', '');
             image.alt='Diagram';
-            image.src=svgImageURL(sanitizeSVG(result.svg));
+            image.src=svgImageURL(normalizeMermaidSVG(sanitizeSVG(result.svg)));
             image.onclick=()=>toggleImage(image, row);
             preview.replaceChildren(image);
           }
@@ -1107,6 +1224,7 @@
     }));
     if (kind === "html") options.items.append(button("Pause", () => {
       userPaused = true;
+      preview.style.removeProperty('--initial-frame-height');
       preview.style.height = '';
       stop();
       row.widgets.delete(card);
@@ -1118,13 +1236,14 @@
     const observer = new IntersectionObserver((entries) => {
       visible = entries.some((e) => e.isIntersecting);
       if (visible) run();
-      else if (kind === "html" && started) {
-        // Keep scroll position stable when a tall frame is released above the viewport.
-        if (widget?.iframe) preview.style.height = widget.iframe.style.height;
+      else if (kind === "html" && started && !modal.expanded) {
+        // Keep scroll position stable using the bounded visible inline preview height.
+        const preservedHeight = Math.round(preview.getBoundingClientRect().height) || lastVisibleHeight;
+        if (preservedHeight > 0) preview.style.height = preservedHeight + 'px';
         stop();
         row.widgets.delete(card);
-        preview.replaceChildren();
-        status.textContent = "Preview paused while offscreen.";
+        preview.replaceChildren(node('div', 'card-error', 'Preview paused while offscreen.'));
+        status.textContent = '';
       }
     }, { rootMargin: "300px" });
     observer.observe(card);
@@ -1132,7 +1251,7 @@
       observer.disconnect();
       stop();
     });
-    return modal?.shell || card;
+    return modal.shell;
   }
   function filePreviewKind(reference) {
     if (!reference) return null;
@@ -1161,19 +1280,34 @@
       titleEl.textContent = filename;
       titleEl.title = path;
     }
-    const modal = mobileChat() ? resourceShell(card, row, filename) : null;
+    const modal = resourceShell(card, row, filename);
     const options = menu("Preview options");
     options.items.append(copy);
     copy.className = "";
     copy.replaceChildren(document.createTextNode("Copy"));
     card.append(pre);
+    const frame = node("div", "preview-frame");
     const preview = node("div", "markdown-preview");
+    const previewContent = node("div", "markdown-preview-content");
+    preview.append(previewContent);
     const status = node("div", "card-error");
+    const open = makeOpenOverlay('Open document', 'open-document', () => modal.open());
+    const updateClipped = () => {
+      const active = !modal.expanded && !preview.hidden;
+      open.hidden = !active;
+      if (!active) {
+        frame.classList.remove('is-clipped');
+        return;
+      }
+      const clipped = preview.clientHeight > 0 && preview.scrollHeight > preview.clientHeight + 2;
+      frame.classList.toggle('is-clipped', clipped);
+    };
     const show = button("Preview", () => {
       preview.hidden = false;
       pre.hidden = true;
       show.setAttribute("aria-pressed", "true");
       raw.setAttribute("aria-pressed", "false");
+      updateClipped();
       layout();
     });
     const raw = button("Source", () => {
@@ -1181,35 +1315,26 @@
       pre.hidden = false;
       show.setAttribute("aria-pressed", "false");
       raw.setAttribute("aria-pressed", "true");
+      updateClipped();
       layout();
     });
     raw.addEventListener('click', highlight, { once: true });
     options.items.append(show, raw);
-    const expand = iconButton("Expand", "expand", () => {
-      if (compactChat()) { modal.open(); return; }
-      card.classList.toggle("expanded");
-      row.element.classList.toggle('expanding', card.classList.contains('expanded'));
-      const label = card.classList.contains("expanded") ? "Close expanded preview" : "Expand";
-      expand.title = label;
-      expand.setAttribute("aria-label", label);
-    });
+    const expand = iconButton("Expand", "expand", () => modal.open());
     expand.dataset.expand = 'true';
     header.append(expand, options.details);
-    card.append(preview, status);
-    if (modal) {
-      const open = button('Open document', () => modal.open());
-      open.className = 'open-webpage open-document mobile-only';
-      open.append(icon('expand'));
-      card.append(open);
-      const sync = () => {
-        const inert = compactChat() && !modal.expanded;
-        preview.inert = inert;
-      };
-      modal.shell.addEventListener('resource-toggle', sync);
-      narrow.addEventListener('change', sync);
-      row.cleanup.push(() => narrow.removeEventListener('change', sync));
-      sync();
-    }
+    frame.append(preview, open);
+    card.append(frame, status);
+    const sync = () => {
+      preview.inert = !modal.expanded;
+      updateClipped();
+    };
+    modal.shell.addEventListener('resource-toggle', sync);
+    const resizeObserver = new ResizeObserver(updateClipped);
+    resizeObserver.observe(preview);
+    resizeObserver.observe(previewContent);
+    row.cleanup.push(() => resizeObserver.disconnect());
+    sync();
     pre.hidden = true;
     show.setAttribute("aria-pressed", "true");
 
@@ -1322,7 +1447,14 @@
         } catch {}
       }
     }
-    preview.append(fragment);
+    for (const table of [...fragment.querySelectorAll("table")]) {
+      if (table.parentElement?.closest("table")) continue;
+      const wrapper = node("div", "markdown-table-scroll");
+      table.before(wrapper);
+      wrapper.append(table);
+    }
+    previewContent.append(fragment);
+    updateClipped();
 
     const renderVersion = row.renderVersion;
     const renderDiagrams = () => {
@@ -1337,13 +1469,15 @@
           if (!result || !slot.figure.isConnected || row.renderVersion !== renderVersion || slot.renderVersion !== version) return;
           const image = node("img", "", "");
           image.alt = "Diagram";
-          image.src = svgImageURL(sanitizeSVG(result.svg));
+          image.src = svgImageURL(normalizeMermaidSVG(sanitizeSVG(result.svg)));
           image.onclick = () => toggleImage(image, row);
           slot.figure.replaceChildren(image);
+          updateClipped();
         }).catch(() => {
           if (!slot.figure.isConnected || row.renderVersion !== renderVersion || slot.renderVersion !== version) return;
           const notice = node("small", "issue", "This diagram could not be rendered. Its source is shown below.");
           slot.figure.replaceChildren(notice, slot.fallback.cloneNode(true));
+          updateClipped();
         });
       }
     };
@@ -1387,9 +1521,10 @@
             if (images.delete(key)) requestImages();
           });
         }
+        updateClipped();
       });
     }
-    return modal?.shell || card;
+    return modal.shell;
   }
   function answerSegments(answer, starts) {
     const parts = [];
@@ -1587,7 +1722,7 @@
       plans.push(path.then(result => result && { ...result, image: img, payload, automatic: !!reference }));
       img.onclick = () => toggleImage(img, row);
     }
-    for (const table of fragment.querySelectorAll('table')) mobileTable(table, row);
+    for (const table of fragment.querySelectorAll('table')) chatTable(table, row);
     mobileBubbles(fragment);
     row.body.append(fragment);
     // A single reply can span many screens. Only admit nearby files to the
@@ -1667,10 +1802,16 @@
       const isTransition = scrollOptions?.mode === 'restore' || scrollOptions?.mode === 'reset';
       if (scrollOptions) {
         recordsScroll = true;
-        if (scrollOptions.key !== undefined) activeScrollKey = scrollOptions.key;
-        if (isTransition && reportScrollTimer) {
-          clearTimeout(reportScrollTimer);
-          reportScrollTimer = null;
+        if (scrollOptions.key !== undefined && scrollOptions.key !== activeScrollKey) {
+          activeScrollKey = scrollOptions.key;
+          scrollStateEpoch++;
+        }
+        if (isTransition) {
+          scrollStateEpoch++;
+          if (reportScrollTimer) {
+            clearTimeout(reportScrollTimer);
+            reportScrollTimer = null;
+          }
         }
         if (scrollOptions.mode === 'restore') {
           lastReportedScroll = null;
@@ -1694,9 +1835,12 @@
       }
       const firstID = root.firstElementChild?.dataset.messageId;
       const prepends = !isTransition && firstID && messages.findIndex(message => message.id === firstID) > 0;
+      if (prepends) scrollStateEpoch++;
       if (!isTransition && !pendingRestore && (prepends || (!follow && root.children.length > 0))) {
-        const captured = captureAnchor();
-        if (captured) historyAnchor = { element: captured.element, top: captured.top };
+        if (!activeResource || !historyAnchor?.element.isConnected) {
+          const captured = captureAnchor();
+          if (captured) historyAnchor = { element: captured.element, top: captured.top };
+        }
       }
       const oldFollow = prepends ? false : follow;
       const themeChanged = dark !== isDark;
@@ -1915,7 +2059,7 @@
         card.setAttribute('aria-label', path.split('/').pop());
         card.querySelector('.resource-header strong').textContent = path.split('/').pop();
       }
-      if (prepared.warnings.length) card.append(node('div', 'card-error', 'Some HTML resources could not be loaded:\n' + prepared.warnings.join('\n')));
+      if (prepared.warnings.length) (card.querySelector('.card') || card).append(node('div', 'card-error', 'Some HTML resources could not be loaded:\n' + prepared.warnings.join('\n')));
       entry.placeholder.replaceWith(card);
     },
     markdown(key, source, error) {
@@ -2022,11 +2166,5 @@
       entry.placeholder.classList.remove('is-loading');
     }
   };
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
-      const expanded=document.querySelectorAll('.card.expanded [data-expand], img.expanded-image');
-      if(expanded.length){event.preventDefault();event.stopPropagation();expanded.forEach(element=>element.click());}
-    }
-  });
   send({ kind: "ready" });
 })();
