@@ -53,13 +53,58 @@ extension AgentWorkflowService {
                 throw AgentWorkflowError("Cross-Host Project workflow delegation is unavailable on this Host.")
             }
             response.remoteWorkflow = try await delegatedRuntime.handle(remoteRequest, caller: delegatedCaller)
+        case let .remoteLaunchModelCatalog(projectID, targetHostID, pluginID, providerID, refresh, workingDirectory):
+            try Self.requireProjectWorkflowVersion(request)
+            guard targetHostID != archive.hostID else {
+                throw AgentWorkflowError("Use the local launch catalog for Coordinator Host models.")
+            }
+            let trimmedPlugin = pluginID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPlugin.isEmpty else {
+                throw AgentWorkflowError("Choose an Agent engine before loading remote models.")
+            }
+            guard let remotePeerClient else {
+                throw AgentWorkflowError("Cross-Host remote model lookup is unavailable on this Host.")
+            }
+            response.launchCatalog = try await remotePeerClient.launchModelCatalog(
+                targetHostID,
+                projectID,
+                trimmedPlugin,
+                providerID,
+                refresh,
+                workingDirectory
+            )
+        case let .remoteInstanceModels(projectID, targetHostID, instanceID, refresh, expectedConversationID):
+            try Self.requireProjectWorkflowVersion(request)
+            guard targetHostID != archive.hostID else {
+                throw AgentWorkflowError("Use the local model catalog for Coordinator Host Agents.")
+            }
+            guard
+                let instance = archive.remoteInstancesByHost?[targetHostID]?.first(where: { $0.id == instanceID }),
+                instance.hostID == targetHostID else {
+                throw AgentWorkflowError("This remote Agent is no longer available. Refresh the Agent list.")
+            }
+            if let expected = expectedConversationID?.trimmingCharacters(in: .whitespacesAndNewlines), !expected.isEmpty {
+                guard instance.conversationID == expected else {
+                    throw AgentWorkflowError("The Agent changed conversations. Refresh the Agent list before choosing a model.")
+                }
+            }
+            if let verifyProjectMembership {
+                try await verifyProjectMembership(
+                    projectID,
+                    [WorkspaceProjectMember(hostID: instance.hostID, paneID: instance.workspacePane.paneID)]
+                )
+            }
+            guard let remotePeerClient else {
+                throw AgentWorkflowError("Cross-Host remote model lookup is unavailable on this Host.")
+            }
+            response.modelSnapshot = try await remotePeerClient.instanceModels(targetHostID, projectID, instance, refresh)
         case let .models(instanceID, refresh):
             guard let instance = archive.instances.first(where: { $0.id == instanceID }) else {
                 throw AgentWorkflowError("This Agent is no longer available. Refresh the Agent list.")
             }
             response.modelSnapshot = try await models(instance, refresh)
-        case let .launchCatalog(pluginID, providerID, refresh):
-            response.launchCatalog = try await launchCatalog(pluginID, providerID, refresh)
+        case let .launchCatalog(pluginID, providerID, refresh, workingDirectory):
+            response.launchCatalog = try await launchCatalog(pluginID, providerID, refresh, workingDirectory)
         case let .terminal(pane):
             let matches = archive.runs.reversed().filter { run in
                 guard supportsProjectWorkflows || run.definition.projectID == nil else { return false }

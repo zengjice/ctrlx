@@ -120,24 +120,100 @@
                     guard response.verifiedCandidate == true else {
                         throw AgentWorkflowError("Participant Host rejected the candidate release manifest.")
                     }
+                },
+                launchModelCatalog: { [weak self] hostID, projectID, pluginID, providerID, refresh, workingDirectory in
+                    guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                    let response: RemoteWorkflowResponse
+                    do {
+                        response = try await sendRemoteWorkflowRequest(
+                            .launchModelCatalog(
+                                projectID: projectID,
+                                pluginID: pluginID,
+                                providerID: providerID,
+                                refresh: refresh,
+                                workingDirectory: workingDirectory
+                            ),
+                            to: hostID
+                        )
+                    } catch {
+                        if Self.isUnsupportedRemoteModelRequestError(error) {
+                            let name = await hostDisplayName(for: hostID)
+                            throw AgentWorkflowError("Update CtrlX on \(name) to load remote models and effort options.")
+                        }
+                        throw error
+                    }
+                    guard let catalog = response.launchCatalog else {
+                        let name = await hostDisplayName(for: hostID)
+                        throw AgentWorkflowError("\(name) did not return a launch model catalog.")
+                    }
+                    return catalog
+                },
+                instanceModels: { [weak self] hostID, projectID, instance, refresh in
+                    guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                    let response: RemoteWorkflowResponse
+                    do {
+                        response = try await sendRemoteWorkflowRequest(
+                            .instanceModels(projectID: projectID, instance: instance, refresh: refresh),
+                            to: hostID
+                        )
+                    } catch {
+                        if Self.isUnsupportedRemoteModelRequestError(error) {
+                            let name = await hostDisplayName(for: hostID)
+                            throw AgentWorkflowError("Update CtrlX on \(name) to load remote models and effort options.")
+                        }
+                        throw error
+                    }
+                    guard let snapshot = response.modelSnapshot else {
+                        let name = await hostDisplayName(for: hostID)
+                        throw AgentWorkflowError("\(name) did not return a model snapshot for this Agent.")
+                    }
+                    return snapshot
                 }
             )
+        }
+
+        nonisolated private static func isUnsupportedRemoteModelRequestError(_ error: Error) -> Bool {
+            let message = error.localizedDescription.lowercased()
+            return message.contains("could not be read because it isn't in the correct format")
+                || message.contains("data corrupted")
+                || message.contains("keynotfound")
+                || message.contains("unknown")
+                || message.contains("unsupported")
+        }
+
+        nonisolated static func validateRemoteWorkflowPeerCapabilities(
+            request: RemoteWorkflowRequest,
+            isConnected: Bool,
+            hostProjectWorkflowVersion: Int?,
+            hostSupportsRemoteModels: Bool,
+            hostName: String
+        ) throws {
+            guard isConnected else {
+                throw AgentWorkflowError("\(hostName) is offline or not paired with this Coordinator Host.")
+            }
+            guard hostProjectWorkflowVersion == AgentWorkflowWire.projectWorkflowVersion else {
+                throw AgentWorkflowError("Update CtrlX on \(hostName) to participate in cross-Host Project workflows.")
+            }
+            if request.requiresRemoteModelsCapability, !hostSupportsRemoteModels {
+                throw AgentWorkflowError("Update CtrlX on \(hostName) to load remote models and effort options.")
+            }
         }
 
         private func sendRemoteWorkflowRequest(
             _ request: RemoteWorkflowRequest,
             to targetHostID: UUID
         ) async throws -> RemoteWorkflowResponse {
-            guard
-                let pairID = pairID(forRemoteHostID: targetHostID),
-                let connection = viewerConnectionManager?.connection(for: pairID),
-                connection.isHostConnected else {
-                let name = hostDisplayName(for: targetHostID)
+            let name = hostDisplayName(for: targetHostID)
+            let connection = pairID(forRemoteHostID: targetHostID).flatMap { viewerConnectionManager?.connection(for: $0) }
+            try Self.validateRemoteWorkflowPeerCapabilities(
+                request: request,
+                isConnected: connection?.isHostConnected == true,
+                hostProjectWorkflowVersion: connection?.relayClient.hostProjectWorkflowVersion,
+                hostSupportsRemoteModels: connection?.relayClient.hostSupportsRemoteWorkflowModels == true,
+                hostName: name
+            )
+            guard let connection else {
                 throw AgentWorkflowError("\(name) is offline or not paired with this Coordinator Host.")
-            }
-            guard connection.relayClient.hostProjectWorkflowVersion == AgentWorkflowWire.projectWorkflowVersion else {
-                let name = hostDisplayName(for: targetHostID)
-                throw AgentWorkflowError("Update CtrlX on \(name) to participate in cross-Host Project workflows.")
             }
             let spec = ManageAgentWorkflows(
                 .remoteWorkflow(request),
@@ -232,7 +308,8 @@
                         homeDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
                         isConnected: true,
                         isAuthorized: true,
-                        launchCatalog: localLaunch
+                        launchCatalog: localLaunch,
+                        supportsRemoteModels: true
                     )
                 )
             }
@@ -261,7 +338,8 @@
                             hostName: hostName,
                             isConnected: false,
                             isAuthorized: false,
-                            issue: "\(hostName) is offline or not paired with this Coordinator Host."
+                            issue: "\(hostName) is offline or not paired with this Coordinator Host.",
+                            supportsRemoteModels: false
                         )
                     )
                     continue
@@ -277,7 +355,8 @@
                             homeDirectory: remote.homeDirectory,
                             isConnected: true,
                             isAuthorized: true,
-                            launchCatalog: remote.launchCatalog
+                            launchCatalog: remote.launchCatalog,
+                            supportsRemoteModels: connection.relayClient.hostSupportsRemoteWorkflowModels && (remote.supportsRemoteModels == true)
                         )
                     )
                 } catch {
@@ -287,7 +366,8 @@
                             hostName: hostName,
                             isConnected: true,
                             isAuthorized: false,
-                            issue: error.localizedDescription
+                            issue: error.localizedDescription,
+                            supportsRemoteModels: false
                         )
                     )
                 }

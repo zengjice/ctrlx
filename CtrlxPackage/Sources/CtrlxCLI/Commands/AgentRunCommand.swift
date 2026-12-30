@@ -29,7 +29,12 @@ struct AgentRunCommand: AsyncParsableCommand {
         let extraArgs = passthrough
         let registry = AccountRegistry()
         let cwd = FileManager.default.currentDirectoryPath
-        let pluginSettings = Self.loadPluginSettingsJSON(pluginID: plugin.pluginID)
+        let pluginSettings: [String: Any]?
+        do {
+            pluginSettings = try Self.loadPluginSettingsJSONThrowing(pluginID: plugin.pluginID)
+        } catch let error as VaultError {
+            try emitCLIError(code: error.errorCode, message: error.localizedDescription, json: options.json)
+        }
         let cliExecutable = Self.configuredCLICommand(plugin: plugin, pluginSettings: pluginSettings)
         let agyStandalone16 = plugin == .antigravity
             ? Self.detectAntigravityStandalone16Mode(executable: cliExecutable, environment: ProcessInfo.processInfo.environment)
@@ -88,17 +93,17 @@ struct AgentRunCommand: AsyncParsableCommand {
         let environment: [String: String]
     }
 
-    /// Plans an official subscription launch matching Host plugin semantics (`R58`, `D01`, `D03`):
-    /// - When explicitly selected (`-a` / `--provider`), matched via `--here`,
-    ///   or configured in `accounts.json` default: switches home dir, scrubs
-    ///   API keys, tags `CTRLX_AGENT_PROVIDER_ID`, and for Codex pins
-    ///   `-c model_provider="openai"` unless overridden in passthrough args.
-    ///   For Antigravity managed accounts, verifies binary isolation first,
-    ///   prepends `--gemini_dir <path>` + `--no-server`, sets
-    ///   `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, and rejects conflicting passthrough
-    ///   directory/provider overrides.
-    /// - When untouched (never selected/bound/configured): preserves native CLI
-    ///   configuration without overriding `model_provider`.
+    /// Plans an official subscription launch matching Host plugin semantics:
+    /// - All CtrlX official-login launches (explicit `-a`/`--provider`, `--here`,
+    ///   configured `accounts.json` default, or final Official default fallback)
+    ///   apply subscription environment isolation, scrub conflicting API keys,
+    ///   tag `CTRLX_AGENT_PROVIDER_ID`, pin Codex `-c model_provider="openai"`
+    ///   unless overridden, and pin Antigravity `--settings {"modelProvider":""}`.
+    /// - Exception (Codex): on the final Official default fallback (no explicit
+    ///   selector, no `--here`, no global default), when the user explicitly
+    ///   passes `-c model_provider=...`, preserve that override, scrub
+    ///   conflicting official env vars, and leave `CTRLX_AGENT_PROVIDER_ID` unset
+    ///   so subsequent recovery keeps the explicit `model_provider` override.
     static func planSubscriptionLaunch(
         plugin: ManagedAccountPlugin,
         resolved: ResolvedSubscriptionLaunch,
@@ -111,10 +116,19 @@ struct AgentRunCommand: AsyncParsableCommand {
         var env = inheritedEnv
         var args = extraArgs
 
-        if resolved.isExplicitOrConfigured {
+        if plugin == .codex,
+           !resolved.isExplicitOrConfigured,
+           CodexPassthroughArguments.hasConfigOverride("model_provider", in: extraArgs) {
+            plugin.applySubscriptionEnvironment(
+                to: &env,
+                configDirectoryPath: resolved.configDirectory.path,
+                usesDefaultDirectory: resolved.usesDefaultDirectory
+            )
+            env.removeValue(forKey: "CTRLX_AGENT_PROVIDER_ID")
+        } else {
             var preparedAntigravityArgs: [String] = []
             if plugin == .antigravity {
-                // R07/R08: Validate & merge passthrough args BEFORE probing binary
+                // Validate & merge passthrough args BEFORE probing binary
                 // isolation so bad flags fail fast with zero subprocess spawns.
                 preparedAntigravityArgs = try prepareAntigravityArguments(
                     passthroughArgs: extraArgs,
@@ -147,15 +161,6 @@ struct AgentRunCommand: AsyncParsableCommand {
                     ? []
                     : plugin.managedDirectoryPrefixArguments(configDirectoryPath: resolved.configDirectory.path)
                 args = dirPrefix + preparedAntigravityArgs
-            }
-        } else {
-            // R04: Implicit unconfigured launches must never inherit stale
-            // managed-account isolation markers from a parent CtrlX pane, while
-            // preserving native API keys and ADC credentials.
-            env.removeValue(forKey: "CTRLX_AGENT_PROVIDER_ID")
-            if plugin == .antigravity {
-                env.removeValue(forKey: "ANTIGRAVITY_GEMINI_DIR")
-                env.removeValue(forKey: ManagedAccountPlugin.antigravityForceFileTokenStorageKey)
             }
         }
 
@@ -224,6 +229,9 @@ struct AgentRunCommand: AsyncParsableCommand {
                providers.contains(where: { ($0["id"] as? String) == settingsDefault }) {
                 return .customProvider(settingsDefault)
             }
+            throw VaultError.notFound(
+                "Configured default \(plugin.displayName) Provider '\(settingsDefault)' was not found in plugin settings."
+            )
         }
         if plugin == .antigravity, !resolvedSub.isExplicitOrConfigured {
             let legacy = (pluginSettings?["native_authentication"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -952,10 +960,230 @@ struct AgentRunCommand: AsyncParsableCommand {
     }
 
     static func loadPluginSettingsJSON(pluginID: String, settingsURL: URL? = nil) -> [String: Any]? {
+        try? loadPluginSettingsJSONThrowing(pluginID: pluginID, settingsURL: settingsURL)
+    }
+
+    static func loadPluginSettingsJSONThrowing(pluginID: String, settingsURL: URL? = nil) throws -> [String: Any]? {
         let url = settingsURL ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".ctrlx/state/plugins/\(pluginID)/settings.json")
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            return nil
+        } catch {
+            throw VaultError.processFailure("Could not read \(pluginID) plugin settings at \(url.path): \(error.localizedDescription)")
+        }
+        guard !data.isEmpty else {
+            throw VaultError.processFailure("Could not parse \(pluginID) plugin settings at \(url.path): file is empty.")
+        }
+        let object: Any
+        do {
+            object = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            throw VaultError.processFailure("Could not parse \(pluginID) plugin settings at \(url.path): \(error.localizedDescription)")
+        }
+        guard let dict = object as? [String: Any] else {
+            throw VaultError.processFailure("Invalid \(pluginID) plugin settings at \(url.path): expected JSON object.")
+        }
+        try validatePluginSettingsSchema(pluginID: pluginID, data: data, dict: dict, url: url)
+        return dict
+    }
+
+    private enum StrictLogLevel: String, Decodable {
+        case debug, info, warn, error
+    }
+
+    private enum StrictCodexReasoningEffort: String, Decodable {
+        case none, minimal, low, medium, high, xhigh, max, ultra
+    }
+
+    private enum StrictClaudeAuthKind: String, Decodable {
+        case apiKey = "api_key"
+        case authToken = "auth_token"
+    }
+
+    private enum StrictClaudeReasoningEffort: String, Decodable {
+        case low, medium, high, xhigh, max
+    }
+
+    private struct StrictModelShortcuts: Decodable {
+        let models: [String]
+        let efforts: [String]
+    }
+
+    private struct StrictCodexProviderProfile: Decodable {
+        let id: String
+        let name: String
+        let baseURL: String
+        let model: String
+        let models: [String]?
+        let environmentKey: String
+        let reasoningEffort: StrictCodexReasoningEffort?
+        let storageMode: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case id, name, model, models
+            case baseURL = "base_url"
+            case environmentKey = "environment_key"
+            case reasoningEffort = "reasoning_effort"
+            case storageMode = "storage_mode"
+        }
+    }
+
+    private struct StrictCodexSettingsSchema: Decodable {
+        let commandPath: String?
+        let autoRun: Bool?
+        let logLevel: StrictLogLevel?
+        let closePaneOnSessionEnd: Bool?
+        let additionalConfigFolders: [String]?
+        let exportTelemetry: Bool?
+        let providers: [StrictCodexProviderProfile]?
+        let defaultProviderID: String?
+        let modelShortcutDefaults: [String: StrictModelShortcuts]?
+
+        private enum CodingKeys: String, CodingKey {
+            case providers
+            case commandPath = "command_path"
+            case autoRun = "auto_run"
+            case logLevel = "log_level"
+            case closePaneOnSessionEnd = "close_pane_on_session_end"
+            case additionalConfigFolders = "additional_config_folders"
+            case exportTelemetry = "export_telemetry"
+            case defaultProviderID = "default_provider_id"
+            case modelShortcutDefaults = "model_shortcut_defaults"
+        }
+    }
+
+    private struct StrictClaudeProviderProfile: Decodable {
+        let id: String
+        let name: String
+        let baseURL: String
+        let model: String
+        let models: [String]?
+        let authKind: StrictClaudeAuthKind
+        let environmentKey: String
+        let reasoningEffort: StrictClaudeReasoningEffort?
+        let contextWindowTokens: Int?
+        let storageMode: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case id, name, model, models
+            case baseURL = "base_url"
+            case authKind = "auth_kind"
+            case environmentKey = "environment_key"
+            case reasoningEffort = "reasoning_effort"
+            case contextWindowTokens = "context_window_tokens"
+            case storageMode = "storage_mode"
+        }
+    }
+
+    private struct StrictClaudeSettingsSchema: Decodable {
+        let commandPath: String?
+        let autoRun: Bool?
+        let logLevel: StrictLogLevel?
+        let additionalConfigFolders: [String]?
+        let closePaneOnSessionEnd: Bool?
+        let detectFalseStops: Bool?
+        let providers: [StrictClaudeProviderProfile]?
+        let defaultProviderID: String?
+        let modelShortcutDefaults: [String: StrictModelShortcuts]?
+
+        private enum CodingKeys: String, CodingKey {
+            case providers
+            case commandPath = "command_path"
+            case autoRun = "auto_run"
+            case logLevel = "log_level"
+            case additionalConfigFolders = "additional_config_folders"
+            case closePaneOnSessionEnd = "close_pane_on_session_end"
+            case detectFalseStops = "detect_false_stops"
+            case defaultProviderID = "default_provider_id"
+            case modelShortcutDefaults = "model_shortcut_defaults"
+        }
+    }
+
+    private struct StrictAntigravityProviderProfile: Decodable {
+        let id: String
+        let name: String
+        let baseURL: String
+        let model: String?
+        let models: [String]?
+        let environmentKey: String?
+        let reasoningEffort: String?
+        let storageMode: String?
+        let customModelsEnabled: Bool?
+
+        private enum CodingKeys: String, CodingKey {
+            case id, name, model, models
+            case baseURL = "base_url"
+            case environmentKey = "environment_key"
+            case reasoningEffort = "reasoning_effort"
+            case storageMode = "storage_mode"
+            case customModelsEnabled = "custom_models_enabled"
+        }
+    }
+
+    private struct StrictAntigravitySettingsSchema: Decodable {
+        let commandPath: String?
+        let autoRun: Bool?
+        let logLevel: StrictLogLevel?
+        let additionalConfigFolders: [String]?
+        let nativeMode: String?
+        let nativeAgent: String?
+        let nativeAuthentication: String?
+        let closePaneOnSessionEnd: Bool?
+        let providers: [StrictAntigravityProviderProfile]?
+        let defaultProviderID: String?
+        let modelShortcutDefaults: [String: StrictModelShortcuts]?
+
+        private enum CodingKeys: String, CodingKey {
+            case providers
+            case commandPath = "command_path"
+            case autoRun = "auto_run"
+            case logLevel = "log_level"
+            case additionalConfigFolders = "additional_config_folders"
+            case nativeMode = "native_mode"
+            case nativeAgent = "native_agent"
+            case nativeAuthentication = "native_authentication"
+            case closePaneOnSessionEnd = "close_pane_on_session_end"
+            case defaultProviderID = "default_provider_id"
+            case modelShortcutDefaults = "model_shortcut_defaults"
+        }
+    }
+
+    /// Mirrors Host `CodexSettings.decodeStrict` / `ClaudeCodeSettings.decodeStrict` /
+    /// `AntigravitySettings.decodeStrict` so malformed provider entries (e.g.
+    /// `{"providers":[{"id":123}]}`) fail closed consistently on offline CLI too.
+    private static func validatePluginSettingsSchema(
+        pluginID: String,
+        data: Data,
+        dict: [String: Any],
+        url: URL
+    ) throws {
+        do {
+            switch pluginID {
+            case ManagedAccountPlugin.codex.pluginID:
+                _ = try JSONDecoder().decode(StrictCodexSettingsSchema.self, from: data)
+            case ManagedAccountPlugin.claudeCode.pluginID:
+                _ = try JSONDecoder().decode(StrictClaudeSettingsSchema.self, from: data)
+            case ManagedAccountPlugin.antigravity.pluginID:
+                if let rawProviders = dict["providers"], !(rawProviders is [[String: Any]]) {
+                    throw VaultError.processFailure("Invalid \(pluginID) plugin settings at \(url.path): 'providers' must be an array.")
+                }
+                _ = try JSONDecoder().decode(StrictAntigravitySettingsSchema.self, from: data)
+            default:
+                if let rawProviders = dict["providers"], !(rawProviders is NSNull), !(rawProviders is [[String: Any]]) {
+                    throw VaultError.processFailure("Invalid \(pluginID) plugin settings at \(url.path): 'providers' must be an array.")
+                }
+                if let rawDefault = dict["default_provider_id"], !(rawDefault is NSNull), !(rawDefault is String) {
+                    throw VaultError.processFailure("Invalid \(pluginID) plugin settings at \(url.path): 'default_provider_id' must be a string.")
+                }
+            }
+        } catch let error as VaultError {
+            throw error
+        } catch {
+            throw VaultError.processFailure("Invalid \(pluginID) plugin settings at \(url.path): \(error.localizedDescription)")
+        }
     }
 
     private func execReplacingProcess(command: String, arguments: [String], environment: [String: String]) throws -> Never {

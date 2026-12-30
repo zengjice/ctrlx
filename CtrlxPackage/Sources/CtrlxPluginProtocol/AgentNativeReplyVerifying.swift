@@ -17,12 +17,16 @@ public struct AgentNativeLatestReply: Equatable, Sendable {
     }
 }
 
-/// Native status of a saved interim background reply after the original process exited.
+/// Native status of a saved interim background reply.
 public enum AgentNativeBackgroundReplyStatus: Equatable, Sendable {
-    /// Native metadata or transcript is unavailable, incomplete, or still active (fail-closed).
+    /// Native metadata or transcript is unavailable, incomplete, or unverifiable (fail-closed).
     case unknown
     /// Native transcript positively proved the turn identity was reused or invalidated (fail-closed, no fallback).
     case invalidated
+    /// Native state positively confirms the target turn still has active background
+    /// work or execution in progress (uncorrupted transcript, no later explicit turn,
+    /// and no terminal error).
+    case active
     /// The saved interim reply still matches the turn's latest completed response.
     case intact
     /// Positive native evidence proves later records superseded or interrupted the interim reply.
@@ -35,6 +39,7 @@ public protocol AgentNativeReplyVerifying: AgentWorkflowProviding {
     func recoverNativeReply(conversationID: String, nativeTurnID: String, transcriptPath: String) async throws -> AgentWorkflowTranscriptOutcome?
     func latestCompletedReply(conversationID: String, afterNativeTurnID: String, transcriptPath: String) async throws -> AgentNativeLatestReply?
     func backgroundReplyStatus(conversationID: String, nativeTurnID: String, transcriptPath: String, savedReplyText: String) async throws -> AgentNativeBackgroundReplyStatus
+    nonisolated func isActiveBackgroundTurnUnchangedSync(conversationID: String, nativeTurnID: String, transcriptPath: String, savedReplyText: String) -> Bool
 }
 
 public extension AgentNativeReplyVerifying {
@@ -44,6 +49,10 @@ public extension AgentNativeReplyVerifying {
 
     func backgroundReplyStatus(conversationID _: String, nativeTurnID _: String, transcriptPath _: String, savedReplyText _: String) async throws -> AgentNativeBackgroundReplyStatus {
         .unknown
+    }
+
+    nonisolated func isActiveBackgroundTurnUnchangedSync(conversationID _: String, nativeTurnID _: String, transcriptPath _: String, savedReplyText _: String) -> Bool {
+        true
     }
 }
 

@@ -317,9 +317,14 @@ extension AppCoordinator {
         guard let orbiters else { throw AgentWorkflowError("Orbiters could not start.") }
         let management = OrbieManagementService(orbiters: orbiters, interaction: messages, workflows: { [weak self] in self?.agentWorkflowService }, engines: { [weak self] query in
             await self?.orbieEnginesPayload(query) ?? .array([])
-        }, validateLaunchModel: { [weak self] pluginID, providerID, selection in
+        }, validateLaunchModel: { [weak self] pluginID, providerID, workingDirectory, selection in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-            return try await validateOrbieLaunchModel(pluginID: pluginID, providerID: providerID, selection: selection)
+            return try await validateOrbieLaunchModel(
+                pluginID: pluginID,
+                providerID: providerID,
+                workingDirectory: workingDirectory,
+                selection: selection
+            )
         }, open: { [weak self] id in
             guard let self else { throw CancellationError() }
             let pane = try await resolveOrbiterPane(id)

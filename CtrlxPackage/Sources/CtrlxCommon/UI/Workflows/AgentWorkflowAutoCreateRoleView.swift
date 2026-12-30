@@ -8,8 +8,12 @@ struct AgentWorkflowAutoCreateRoleView: View {
     let role: AgentWorkflowParticipant
     let initial: AgentWorkflowAgentLaunchSpec?
     var workflowWorkingDirectory: String?
+    var projectID: UUID?
     var availableHosts: [(id: UUID, name: String)] = []
     var launchCatalogsByHostID: [UUID: AgentWorkflowLaunchCatalog] = [:]
+    var hostStatusesByID: [UUID: AgentWorkflowProjectCatalog.HostStatus] = [:]
+    var followedWorkingDirectory: String?
+    var followedWorkingDirectoryForHost: ((UUID) -> String?)?
     var allowsRemoval = true
     let onSave: (AgentWorkflowAgentLaunchSpec?) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -29,6 +33,9 @@ struct AgentWorkflowAutoCreateRoleView: View {
     @State private var loadingCatalog = false
     @State private var loadingModels = false
     @State private var modelReloadToken = 0
+    @State private var catalogRequestGeneration = 0
+    @State private var loadedModelScopeKey: String?
+    @State private var modelRequestGeneration = 0
     @State private var error: String?
 
     static func showsProviderPicker(
@@ -44,14 +51,83 @@ struct AgentWorkflowAutoCreateRoleView: View {
         return true
     }
 
+    static func effectiveModelWorkingDirectory(
+        roleWorkingDirectory: String,
+        workflowWorkingDirectory: String?,
+        destination: AgentWorkflowAgentLaunchSpec.Destination,
+        selectedSession: AgentWorkflowSessionReference?,
+        sessions: [AgentWorkflowLaunchCatalog.Session],
+        followedWorkingDirectory: String? = nil
+    ) -> String? {
+        let trimmedRole = roleWorkingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedRole.isEmpty {
+            return trimmedRole
+        }
+        if let trimmedWorkflow = workflowWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedWorkflow.isEmpty {
+            return trimmedWorkflow
+        }
+        switch destination {
+        case .existingRoom:
+            if let selectedSession,
+               let matched = sessions.first(where: { AgentWorkflowSessionReference($0.identity) == selectedSession }) {
+                let trimmedSessionDir = matched.directory.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedSessionDir.isEmpty {
+                    return trimmedSessionDir
+                }
+            }
+        case .followBoundRole:
+            if let trimmedFollowed = followedWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmedFollowed.isEmpty {
+                return trimmedFollowed
+            }
+        case .newRoom:
+            break
+        }
+        return nil
+    }
+
+    static func modelLoadScopeKey(
+        projectID: UUID? = nil,
+        hostID: UUID? = nil,
+        pluginID: String,
+        providerID: String?,
+        effectiveDirectory: String?
+    ) -> String {
+        let directoryKey = (providerID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? ""
+            : (effectiveDirectory ?? "")
+        let prefix: String = if projectID != nil || hostID != nil {
+            "\(projectID?.uuidString ?? "")|\(hostID?.uuidString ?? "")|"
+        } else {
+            ""
+        }
+        return "\(prefix)\(pluginID)|\(providerID ?? "")|\(directoryKey)"
+    }
+
+    static func modelLoadTaskID(
+        projectID: UUID? = nil,
+        hostID: UUID? = nil,
+        pluginID: String,
+        providerID: String?,
+        effectiveDirectory: String?,
+        reloadToken: Int
+    ) -> String {
+        "\(modelLoadScopeKey(projectID: projectID, hostID: hostID, pluginID: pluginID, providerID: providerID, effectiveDirectory: effectiveDirectory))|\(reloadToken)"
+    }
+
     init(
         endpoint: AgentWorkflowEndpoint,
         hostID: UUID,
         role: AgentWorkflowParticipant,
         initial: AgentWorkflowAgentLaunchSpec?,
         workflowWorkingDirectory: String? = nil,
+        projectID: UUID? = nil,
         availableHosts: [(id: UUID, name: String)] = [],
         launchCatalogsByHostID: [UUID: AgentWorkflowLaunchCatalog] = [:],
+        hostStatusesByID: [UUID: AgentWorkflowProjectCatalog.HostStatus] = [:],
+        followedWorkingDirectory: String? = nil,
+        followedWorkingDirectoryForHost: ((UUID) -> String?)? = nil,
         allowsRemoval: Bool = true,
         onSave: @escaping (AgentWorkflowAgentLaunchSpec?) -> Void
     ) {
@@ -60,8 +136,12 @@ struct AgentWorkflowAutoCreateRoleView: View {
         self.role = role
         self.initial = initial
         self.workflowWorkingDirectory = workflowWorkingDirectory
+        self.projectID = projectID
         self.availableHosts = availableHosts
         self.launchCatalogsByHostID = launchCatalogsByHostID
+        self.hostStatusesByID = hostStatusesByID
+        self.followedWorkingDirectory = followedWorkingDirectory
+        self.followedWorkingDirectoryForHost = followedWorkingDirectoryForHost
         self.allowsRemoval = allowsRemoval
         self.onSave = onSave
         self._targetHostID = State(initialValue: initial?.hostID)
@@ -120,6 +200,55 @@ struct AgentWorkflowAutoCreateRoleView: View {
             return nil
         }
         return trimmed
+    }
+
+    private var effectiveTargetHostID: UUID {
+        targetHostID ?? hostID
+    }
+
+    private var activeFollowedWorkingDirectory: String? {
+        if let followedWorkingDirectoryForHost {
+            return followedWorkingDirectoryForHost(effectiveTargetHostID)
+        }
+        return effectiveTargetHostID == hostID ? followedWorkingDirectory : nil
+    }
+
+    private var effectiveModelWorkingDirectory: String? {
+        Self.effectiveModelWorkingDirectory(
+            roleWorkingDirectory: workingDirectory,
+            workflowWorkingDirectory: workflowWorkingDirectory,
+            destination: destination,
+            selectedSession: session,
+            sessions: sessions,
+            followedWorkingDirectory: activeFollowedWorkingDirectory
+        )
+    }
+
+    private var effectiveTargetHostStatusKey: String {
+        guard let status = hostStatusesByID[effectiveTargetHostID] else { return "" }
+        return "\(status.isConnected)|\(status.isAuthorized)|\(status.supportsRemoteModels == true)"
+    }
+
+    private func remoteHostUnavailableMessage(for targetHost: UUID, requiringModelSupport: Bool) -> String {
+        if let status = hostStatusesByID[targetHost] {
+            if !status.isConnected {
+                return status.issue ?? "\(status.hostName) is offline."
+            }
+            if !status.isAuthorized {
+                return status.issue ?? "Enable Project Workflow Delegation on \(status.hostName) in Settings → Remote Access."
+            }
+            if requiringModelSupport, status.supportsRemoteModels != true {
+                return "Update CtrlX on \(status.hostName) to load remote models and effort options."
+            }
+            if let issue = status.issue, !issue.isEmpty {
+                return issue
+            }
+            return "\(status.hostName)'s launch catalog is unavailable. Refresh the Project catalog and try again."
+        }
+        let hostName = availableHosts.first(where: { $0.id == targetHost })?.name ?? "This remote Host"
+        return requiringModelSupport
+            ? "Could not verify remote model support on \(hostName). Refresh the Project catalog and try again."
+            : "\(hostName)'s launch catalog is unavailable. Refresh the Project catalog and try again."
     }
 
     private var validationError: String? {
@@ -189,11 +318,14 @@ struct AgentWorkflowAutoCreateRoleView: View {
                                 }
                             }
                             .accessibilityIdentifier("workflow-autocreate-model")
-                            if let selectedModel, !selectedModel.efforts.isEmpty {
+                            if let selectedModel, !selectedModel.efforts.isEmpty || (effort?.isEmpty == false) {
                                 Picker("Effort", selection: $effort) {
                                     Text("Use engine default").tag(String?.none)
                                     ForEach(selectedModel.efforts, id: \.self) { level in
                                         Text(level).tag(Optional(level))
+                                    }
+                                    if let effort, !effort.isEmpty, !selectedModel.efforts.contains(effort) {
+                                        Text("Configured · \(effort)").tag(Optional(effort))
                                     }
                                 }
                                 .accessibilityIdentifier("workflow-autocreate-effort")
@@ -332,28 +464,32 @@ struct AgentWorkflowAutoCreateRoleView: View {
         #if os(macOS)
         .frame(minWidth: 460, idealWidth: 520, minHeight: 460, idealHeight: 560)
         #endif
-        .task(id: targetHostID ?? hostID) { await loadInitialCatalog() }
+        .task(id: effectiveTargetHostID) { await loadInitialCatalog() }
         .onChange(of: targetHostID) { oldValue, newValue in
-            guard oldValue != newValue else { return }
+            guard (oldValue ?? hostID) != (newValue ?? hostID) else { return }
+            catalogRequestGeneration += 1
+            modelRequestGeneration += 1
+            catalog = nil
+            providerID = nil
             session = nil
+            loadedModelScopeKey = nil
+            models = []
+            modelsUnavailableReason = nil
+            error = nil
         }
-        .task(id: "\(targetHostID?.uuidString ?? hostID.uuidString)|\(pluginID)|\(providerID ?? "")|\(modelReloadToken)") {
+        .task(id: "\(Self.modelLoadTaskID(projectID: projectID, hostID: effectiveTargetHostID, pluginID: pluginID, providerID: providerID, effectiveDirectory: effectiveModelWorkingDirectory, reloadToken: modelReloadToken))|\(effectiveTargetHostStatusKey)") {
             guard !pluginID.isEmpty else {
+                modelRequestGeneration += 1
                 models = []
+                loadedModelScopeKey = nil
                 modelsUnavailableReason = nil
-                return
-            }
-            let effectiveHost = targetHostID ?? hostID
-            if effectiveHost != hostID {
-                models = []
-                modelsUnavailableReason = "Model options for remote Hosts are validated on launch; leave default or enter a model on the Coordinator."
                 return
             }
             await loadModels(refresh: modelReloadToken > 0)
         }
         .onChange(of: pluginID) { oldValue, newValue in
             guard !oldValue.isEmpty, oldValue != newValue else { return }
-            providerID = selectedEngine?.defaultProviderID
+            providerID = nil
             modelID = ""
             effort = nil
         }
@@ -377,30 +513,48 @@ struct AgentWorkflowAutoCreateRoleView: View {
     }
 
     private func loadInitialCatalog() async {
-        let effectiveHostID = targetHostID ?? hostID
-        if effectiveHostID != hostID, let remoteCatalog = launchCatalogsByHostID[effectiveHostID] {
-            catalog = remoteCatalog
-            if pluginID.isEmpty, let preferred = remoteCatalog.engines.first(where: { $0.unavailableReason == nil }) ?? remoteCatalog.engines.first {
-                pluginID = preferred.id
-                providerID = preferred.defaultProviderID
-            }
-            if destination == .existingRoom, session == nil, let first = remoteCatalog.sessions.first {
-                session = AgentWorkflowSessionReference(first.identity)
+        let effectiveHostID = effectiveTargetHostID
+        catalogRequestGeneration += 1
+        let generation = catalogRequestGeneration
+        if effectiveHostID != hostID {
+            loadingCatalog = false
+            if let remoteCatalog = launchCatalogsByHostID[effectiveHostID] {
+                catalog = remoteCatalog
+                error = nil
+                if pluginID.isEmpty, let preferred = remoteCatalog.engines.first(where: { $0.unavailableReason == nil }) ?? remoteCatalog.engines.first {
+                    pluginID = preferred.id
+                    providerID = nil
+                }
+                if destination == .existingRoom, session == nil, let first = remoteCatalog.sessions.first {
+                    session = AgentWorkflowSessionReference(first.identity)
+                }
+            } else {
+                // Never fall back to Coordinator Host A's engines or rooms when remote Host B's catalog is missing.
+                catalog = nil
+                models = []
+                loadedModelScopeKey = nil
+                let message = remoteHostUnavailableMessage(for: effectiveHostID, requiringModelSupport: false)
+                modelsUnavailableReason = message
+                error = message
             }
             return
         }
-        guard !loadingCatalog else { return }
         loadingCatalog = true
         error = nil
-        defer { loadingCatalog = false }
+        defer {
+            if generation == catalogRequestGeneration {
+                loadingCatalog = false
+            }
+        }
         do {
             let response = try await endpoint.request(.launchCatalog(pluginID: nil, providerID: nil, refresh: false), hostID: hostID)
             try Task.checkCancellation()
+            guard generation == catalogRequestGeneration, effectiveTargetHostID == hostID else { return }
             if let loaded = response.launchCatalog {
                 catalog = loaded
                 if pluginID.isEmpty, let preferred = loaded.engines.first(where: { $0.unavailableReason == nil }) ?? loaded.engines.first {
                     pluginID = preferred.id
-                    providerID = preferred.defaultProviderID
+                    providerID = nil
                 }
                 if destination == .existingRoom, session == nil, let first = loaded.sessions.first {
                     session = AgentWorkflowSessionReference(first.identity)
@@ -409,31 +563,155 @@ struct AgentWorkflowAutoCreateRoleView: View {
         } catch is CancellationError {
             return
         } catch {
+            guard generation == catalogRequestGeneration else { return }
             self.error = error.localizedDescription
         }
     }
 
     private func loadModels(refresh: Bool) async {
+        let effectiveHostID = effectiveTargetHostID
+        let scopeKey = Self.modelLoadScopeKey(
+            projectID: projectID,
+            hostID: effectiveHostID,
+            pluginID: pluginID,
+            providerID: providerID,
+            effectiveDirectory: effectiveModelWorkingDirectory
+        )
+        modelRequestGeneration += 1
+        let generation = modelRequestGeneration
+        if loadedModelScopeKey != scopeKey {
+            loadedModelScopeKey = scopeKey
+            // Invalidate stale candidates from the previous Host/directory/provider
+            // while preserving any saved `modelID` / `effort` draft.
+            models = []
+        }
+        if effectiveHostID != hostID {
+            guard launchCatalogsByHostID[effectiveHostID] != nil else {
+                loadingModels = false
+                models = []
+                modelsUnavailableReason = remoteHostUnavailableMessage(for: effectiveHostID, requiringModelSupport: false)
+                return
+            }
+            guard let projectID else {
+                loadingModels = false
+                models = []
+                modelsUnavailableReason = "Choose a Project before loading models from a remote Host."
+                return
+            }
+            guard
+                let status = hostStatusesByID[effectiveHostID],
+                status.isConnected,
+                status.isAuthorized,
+                status.supportsRemoteModels == true else {
+                loadingModels = false
+                models = []
+                modelsUnavailableReason = remoteHostUnavailableMessage(for: effectiveHostID, requiringModelSupport: true)
+                return
+            }
+            loadingModels = true
+            modelsUnavailableReason = nil
+            defer {
+                if generation == modelRequestGeneration {
+                    loadingModels = false
+                }
+            }
+            do {
+                let response = try await endpoint.request(
+                    .remoteLaunchModelCatalog(
+                        projectID: projectID,
+                        targetHostID: effectiveHostID,
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        refresh: refresh,
+                        workingDirectory: effectiveModelWorkingDirectory
+                    ),
+                    hostID: hostID
+                )
+                try Task.checkCancellation()
+                guard generation == modelRequestGeneration, effectiveTargetHostID == effectiveHostID else { return }
+                guard let loaded = response.launchCatalog else {
+                    models = []
+                    modelsUnavailableReason = remoteHostUnavailableMessage(for: effectiveHostID, requiringModelSupport: true)
+                    return
+                }
+                if !loaded.engines.isEmpty || !loaded.sessions.isEmpty {
+                    catalog = AgentWorkflowLaunchCatalog(
+                        engines: loaded.engines.isEmpty ? (catalog?.engines ?? []) : loaded.engines,
+                        sessions: loaded.sessions.isEmpty ? (catalog?.sessions ?? []) : loaded.sessions,
+                        models: loaded.models,
+                        modelsUnavailableReason: loaded.modelsUnavailableReason
+                    )
+                }
+                let postCatalogScopeKey = Self.modelLoadScopeKey(
+                    projectID: projectID,
+                    hostID: effectiveTargetHostID,
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    effectiveDirectory: effectiveModelWorkingDirectory
+                )
+                guard postCatalogScopeKey == scopeKey else {
+                    models = []
+                    modelsUnavailableReason = nil
+                    return
+                }
+                models = loaded.models ?? []
+                modelsUnavailableReason = loaded.modelsUnavailableReason
+            } catch is CancellationError {
+                return
+            } catch {
+                guard generation == modelRequestGeneration else { return }
+                models = []
+                modelsUnavailableReason = error.localizedDescription
+            }
+            return
+        }
         loadingModels = true
         modelsUnavailableReason = nil
-        defer { loadingModels = false }
+        defer {
+            if generation == modelRequestGeneration {
+                loadingModels = false
+            }
+        }
         do {
             let response = try await endpoint.request(
-                .launchCatalog(pluginID: pluginID, providerID: providerID, refresh: refresh),
+                .launchCatalog(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    refresh: refresh,
+                    workingDirectory: effectiveModelWorkingDirectory
+                ),
                 hostID: hostID
             )
             try Task.checkCancellation()
+            guard generation == modelRequestGeneration, effectiveTargetHostID == hostID else { return }
             if let loaded = response.launchCatalog {
                 catalog = loaded
+                let postCatalogScopeKey = Self.modelLoadScopeKey(
+                    projectID: projectID,
+                    hostID: effectiveTargetHostID,
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    effectiveDirectory: effectiveModelWorkingDirectory
+                )
+                guard postCatalogScopeKey == scopeKey else {
+                    // Merging `sessions` changed the effective directory (e.g.
+                    // an existing Room's path just arrived); discard this
+                    // provisional model list so `.task(id:)` loads the bound one.
+                    models = []
+                    modelsUnavailableReason = nil
+                    return
+                }
                 models = loaded.models ?? []
                 modelsUnavailableReason = loaded.modelsUnavailableReason
-                if !modelID.isEmpty, let resolved = selectedModel, let current = effort, !resolved.efforts.contains(current) {
-                    effort = resolved.defaultEffort
-                }
+            } else {
+                models = []
+                modelsUnavailableReason = "The Host did not return a launch model catalog."
             }
         } catch is CancellationError {
             return
         } catch {
+            guard generation == modelRequestGeneration else { return }
+            models = []
             modelsUnavailableReason = error.localizedDescription
         }
     }

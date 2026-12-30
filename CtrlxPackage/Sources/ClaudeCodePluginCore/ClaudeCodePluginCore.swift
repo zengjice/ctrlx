@@ -26,6 +26,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
 
     private var host: (any PluginHost)?
     var settings = ClaudeCodeSettings()
+    private var settingsLoadError: String?
 
     private let scanner = ClaudeCodeScanner()
     private let accountReporter = ClaudeAccountReporter()
@@ -75,6 +76,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
     /// Returns static model options for a configured custom API Provider so
     /// Settings → Model Shortcuts never invokes `CtrlXVault` or triggers Touch ID.
     public func customProviderModelOptions(providerID: String) -> [AgentModelOption]? {
+        guard settingsLoadError == nil else { return nil }
         guard let profile = settings.providers.first(where: { $0.id == providerID }) else { return nil }
         let efforts = ClaudeReasoningEffort.allCases.map(\.rawValue)
         let defaultEffort = profile.reasoningEffort?.rawValue
@@ -94,7 +96,13 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
     public func initialize(_ env: PluginEnv, host: any PluginHost) async throws {
         self.host = host
         // `env.settings` is the authoritative initial settings value (spec §11).
-        settings = ClaudeCodeSettings.decode(from: env.settings)
+        do {
+            settings = try ClaudeCodeSettings.decodeStrict(from: env.settings)
+            settingsLoadError = nil
+        } catch {
+            settings = ClaudeCodeSettings()
+            settingsLoadError = "Could not load Claude Code settings: \(error.localizedDescription)"
+        }
         marketplaceSource = env.marketplaceSource
         command = settings.commandPath
         await refreshProjects()
@@ -326,13 +334,13 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
         #endif
     }
 
-    private func resolvedLaunchProviderID(requested: String?, projectPath: String) -> String? {
+    private func resolvedLaunchProviderID(requested: String?, projectPath: String) throws -> String? {
         if let requested {
             return requested
         }
         #if os(macOS)
             let cwd = projectPath.isEmpty ? nil : projectPath
-            let resolved = try? accountRegistry.resolveLaunchTarget(Self.pluginID, nil, cwd)
+            let resolved = try accountRegistry.resolveLaunchTarget(Self.pluginID, nil, cwd)
             // Longest-prefix project binding wins over any global default
             // (including a custom API Provider default).
             if let resolved, resolved.matchedProjectBinding {
@@ -349,12 +357,12 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
         if let defaultID = settings.defaultProviderID {
             #if os(macOS)
                 if case .managed = ManagedSubscriptionProviderID.parse(defaultID, pluginID: Self.pluginID) {
-                    return nil
+                    return ClaudeCodeSettings.builtInProviderID
                 }
             #endif
             return defaultID
         }
-        return nil
+        return ClaudeCodeSettings.builtInProviderID
     }
 
     public func commandForLaunch(projectPath: String, providerID: String?) async throws -> LaunchCommand? {
@@ -366,8 +374,11 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
         providerID: String?,
         overridingArguments: [String]?
     ) async throws -> LaunchCommand? {
+        if let settingsLoadError {
+            throw AgentProviderError(settingsLoadError)
+        }
         guard settings.autoRun else { return nil }
-        let effectiveProviderID = resolvedLaunchProviderID(requested: providerID, projectPath: projectPath)
+        let effectiveProviderID = try resolvedLaunchProviderID(requested: providerID, projectPath: projectPath)
         let provider = try await providerConfiguration(effectiveProviderID, preservesConfigDir: false)
         let args: [String] = if let overridingArguments, !overridingArguments.isEmpty {
             provider.arguments + overridingArguments
@@ -1234,9 +1245,15 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
     // MARK: - Settings
 
     public func applySettings(_ raw: Data) async -> SettingsResult {
-        let decoded = ClaudeCodeSettings.decode(from: raw)
+        let decoded: ClaudeCodeSettings
+        do {
+            decoded = try ClaudeCodeSettings.decodeStrict(from: raw)
+        } catch {
+            return .error(field: "settings", message: "Invalid Claude Code settings: \(error.localizedDescription)")
+        }
         let foldersChanged = decoded.additionalConfigFolders != settings.additionalConfigFolders
         settings = decoded
+        settingsLoadError = nil
         command = decoded.commandPath
         forkDefaultModelCache.removeAll()
         #if os(macOS)
@@ -1246,6 +1263,18 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
             }
         #endif
         return .applied
+    }
+
+    /// Applies an external on-disk `settings.json` reload. Unlike GUI saves
+    /// (which roll back disk on rejection), a corrupt or unreadable file on
+    /// disk marks the plugin fail-closed for new launches until valid settings
+    /// are loaded again.
+    public func reloadSettingsFromDisk(_ raw: Data) async -> SettingsResult {
+        let result = await applySettings(raw)
+        if case let .error(_, message) = result {
+            settingsLoadError = message
+        }
+        return result
     }
 
     // MARK: - Private helpers

@@ -196,9 +196,16 @@ struct AgentWorkflowStartView: View {
     }
 
     private var roomGroups: [AgentWorkflowRoomGroup] {
-        AgentWorkflowRoomGroup.buildGroups(
+        let sessions: [AgentWorkflowLaunchCatalog.Session] = if definition?.projectID != nil, let projectCatalog {
+            (launchCatalog?.sessions ?? []) + projectCatalog.hosts
+                .filter { $0.hostID != hostID && $0.isConnected && $0.isAuthorized }
+                .flatMap { $0.launchCatalog?.sessions ?? [] }
+        } else {
+            launchCatalog?.sessions ?? []
+        }
+        return AgentWorkflowRoomGroup.buildGroups(
             instances: instances,
-            sessions: launchCatalog?.sessions ?? [],
+            sessions: sessions,
             occupancy: occupancy,
             homeDirectory: endpoint.hostHomeDirectory,
             preferredRoomID: selectedRoomID,
@@ -405,8 +412,28 @@ struct AgentWorkflowStartView: View {
                         role: role,
                         initial: definition.launchSpec(for: role.id),
                         workflowWorkingDirectory: definition.workingDirectory,
+                        projectID: definition.projectID,
                         availableHosts: (projectCatalog?.hosts ?? []).map { ($0.hostID, $0.hostName) },
                         launchCatalogsByHostID: projectCatalog?.launchCatalogsByHostID ?? [:],
+                        hostStatusesByID: projectCatalog?.hostStatusesByHostID ?? [:],
+                        followedWorkingDirectory: AgentWorkflowModelSettings.followedWorkingDirectory(
+                            for: role.id,
+                            in: definition,
+                            instances: instances,
+                            sessionDirectories: sessionDirectories,
+                            targetHostID: definition.launchSpec(for: role.id)?.hostID ?? hostID,
+                            launchCatalogsByHostID: projectCatalog?.launchCatalogsByHostID ?? [:]
+                        ),
+                        followedWorkingDirectoryForHost: { targetHostID in
+                            AgentWorkflowModelSettings.followedWorkingDirectory(
+                                for: role.id,
+                                in: definition,
+                                instances: instances,
+                                sessionDirectories: sessionDirectories,
+                                targetHostID: targetHostID,
+                                launchCatalogsByHostID: projectCatalog?.launchCatalogsByHostID ?? [:]
+                            )
+                        },
                         allowsRemoval: false
                     ) { spec in
                         updateRoleAssignment(for: role.id) { $0.setLaunchSpec(spec, for: role.id) }
@@ -1074,15 +1101,30 @@ struct AgentWorkflowStartView: View {
                     }
                     if !roomGroups.isEmpty {
                         Divider()
+                        let showHosts = showsHostNamesInRoomMenu
                         ForEach(roomGroups) { group in
                             Button {
                                 applyRoomQuickFill(group)
                             } label: {
-                                let dirText = AgentWorkflowRoomGroup.shortenedDisplayPath(group.directory, homeDirectory: endpoint.hostHomeDirectory)
-                                let suffix = occupancy.isKnown
-                                    ? " (\(group.readyFreeCount) ready)"
-                                    : ""
-                                let label = dirText.map { "\(group.name) · \($0)\(suffix)" } ?? "\(group.name)\(suffix)"
+                                let title = Self.roomSelectionTitle(
+                                    for: group,
+                                    includeHostName: showHosts,
+                                    coordinatorHostID: hostID,
+                                    coordinatorHostName: endpoint.name,
+                                    projectCatalog: projectCatalog
+                                )
+                                let roomHome = Self.homeDirectory(
+                                    for: group,
+                                    coordinatorHostID: hostID,
+                                    coordinatorHomeDirectory: endpoint.hostHomeDirectory,
+                                    projectCatalog: projectCatalog
+                                )
+                                let label = Self.roomMenuLabel(
+                                    for: group,
+                                    title: title,
+                                    homeDirectory: roomHome,
+                                    occupancyIsKnown: occupancy.isKnown
+                                )
                                 if selectedRoomID == group.id {
                                     Label(label, symbol: .checkmark)
                                 } else {
@@ -1093,7 +1135,7 @@ struct AgentWorkflowStartView: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Text(selectedRoomGroup?.name ?? "All Rooms")
+                        Text(selectedRoomGroup.map { roomSelectionTitle(for: $0) } ?? "All Rooms")
                             .font(.caption.weight(.medium))
                         Symbols.chevronDown.image
                             .font(.caption2)
@@ -1140,7 +1182,9 @@ struct AgentWorkflowStartView: View {
                         .accessibilityIdentifier("workflow-start-room-fill-notice")
                     Spacer(minLength: 4)
                     if !unfilledRoleIDs.isEmpty, let room = selectedRoomGroup {
-                        let canAutoCreateAny = launchCatalog == nil || canAutoCreateRemaining(in: room, definition: definition)
+                        let roomHostID = targetHostID(for: room)
+                        let catalogPending = roomHostID != hostID ? (projectCatalog == nil) : (launchCatalog == nil)
+                        let canAutoCreateAny = catalogPending || canAutoCreateRemaining(in: room, definition: definition)
                         if canAutoCreateAny {
                             Button("Auto-create remaining") {
                                 Task { await autoCreateRemainingRoles(in: room) }
@@ -1162,8 +1206,151 @@ struct AgentWorkflowStartView: View {
         }
     }
 
+    static func targetHostID(
+        for room: AgentWorkflowRoomGroup,
+        coordinatorHostID: UUID,
+        projectCatalog: AgentWorkflowProjectCatalog?
+    ) -> UUID {
+        if let instanceHostID = room.instances.first?.hostID {
+            return instanceHostID
+        }
+        if let ref = room.sessionReference, let projectCatalog {
+            for (remoteHostID, remoteCatalog) in projectCatalog.launchCatalogsByHostID
+                where remoteCatalog.sessions.contains(where: { AgentWorkflowSessionReference($0.identity) == ref }) {
+                return remoteHostID
+            }
+        }
+        return coordinatorHostID
+    }
+
+    static func enginesForAutoCreate(
+        roomHostID: UUID,
+        coordinatorHostID: UUID,
+        localLaunchCatalog: AgentWorkflowLaunchCatalog?,
+        projectCatalog: AgentWorkflowProjectCatalog?
+    ) -> [AgentWorkflowLaunchCatalog.Engine]? {
+        if roomHostID != coordinatorHostID {
+            guard
+                let status = projectCatalog?.hostStatus(for: roomHostID),
+                status.isConnected,
+                status.isAuthorized else {
+                return nil
+            }
+            return status.launchCatalog?.engines
+        }
+        return localLaunchCatalog?.engines
+    }
+
+    static func showsHostNamesInRoomMenu(
+        rooms: [AgentWorkflowRoomGroup],
+        coordinatorHostID: UUID,
+        projectCatalog: AgentWorkflowProjectCatalog?
+    ) -> Bool {
+        if let projectCatalog, projectCatalog.hosts.count > 1 {
+            return true
+        }
+        return rooms.contains {
+            targetHostID(for: $0, coordinatorHostID: coordinatorHostID, projectCatalog: projectCatalog) != coordinatorHostID
+        }
+    }
+
+    static func homeDirectory(
+        for room: AgentWorkflowRoomGroup,
+        coordinatorHostID: UUID,
+        coordinatorHomeDirectory: String?,
+        projectCatalog: AgentWorkflowProjectCatalog?
+    ) -> String? {
+        let roomHostID = targetHostID(
+            for: room,
+            coordinatorHostID: coordinatorHostID,
+            projectCatalog: projectCatalog
+        )
+        if let hostHome = projectCatalog?.homeDirectoriesByHostID[roomHostID], !hostHome.isEmpty {
+            return hostHome
+        }
+        return roomHostID == coordinatorHostID ? coordinatorHomeDirectory : nil
+    }
+
+    static func roomSelectionTitle(
+        for room: AgentWorkflowRoomGroup,
+        includeHostName: Bool,
+        coordinatorHostID: UUID,
+        coordinatorHostName: String,
+        projectCatalog: AgentWorkflowProjectCatalog?
+    ) -> String {
+        guard includeHostName else { return room.name }
+        let roomHostID = targetHostID(
+            for: room,
+            coordinatorHostID: coordinatorHostID,
+            projectCatalog: projectCatalog
+        )
+        let resolvedHostName: String?
+        if let name = projectCatalog?.hostNamesByHostID[roomHostID]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty {
+            resolvedHostName = name
+        } else if roomHostID == coordinatorHostID {
+            let trimmed = coordinatorHostName.trimmingCharacters(in: .whitespacesAndNewlines)
+            resolvedHostName = trimmed.isEmpty ? nil : trimmed
+        } else {
+            resolvedHostName = nil
+        }
+        return resolvedHostName.map { "\($0) · \(room.name)" } ?? room.name
+    }
+
+    static func roomMenuLabel(
+        for room: AgentWorkflowRoomGroup,
+        title: String,
+        homeDirectory: String?,
+        occupancyIsKnown: Bool
+    ) -> String {
+        let dirText = AgentWorkflowRoomGroup.shortenedDisplayPath(room.directory, homeDirectory: homeDirectory)
+        let suffix = occupancyIsKnown ? " (\(room.readyFreeCount) ready)" : ""
+        return dirText.map { "\(title) · \($0)\(suffix)" } ?? "\(title)\(suffix)"
+    }
+
+    private var showsHostNamesInRoomMenu: Bool {
+        Self.showsHostNamesInRoomMenu(
+            rooms: roomGroups,
+            coordinatorHostID: hostID,
+            projectCatalog: projectCatalog
+        )
+    }
+
+    private func roomSelectionTitle(for room: AgentWorkflowRoomGroup) -> String {
+        Self.roomSelectionTitle(
+            for: room,
+            includeHostName: showsHostNamesInRoomMenu,
+            coordinatorHostID: hostID,
+            coordinatorHostName: endpoint.name,
+            projectCatalog: projectCatalog
+        )
+    }
+
+    private func roomHomeDirectory(for room: AgentWorkflowRoomGroup) -> String? {
+        Self.homeDirectory(
+            for: room,
+            coordinatorHostID: hostID,
+            coordinatorHomeDirectory: endpoint.hostHomeDirectory,
+            projectCatalog: projectCatalog
+        )
+    }
+
+    private func targetHostID(for room: AgentWorkflowRoomGroup) -> UUID {
+        Self.targetHostID(for: room, coordinatorHostID: hostID, projectCatalog: projectCatalog)
+    }
+
+    private func enginesForAutoCreate(for room: AgentWorkflowRoomGroup) -> [AgentWorkflowLaunchCatalog.Engine]? {
+        Self.enginesForAutoCreate(
+            roomHostID: targetHostID(for: room),
+            coordinatorHostID: hostID,
+            localLaunchCatalog: launchCatalog,
+            projectCatalog: projectCatalog
+        )
+    }
+
     private func canAutoCreateRemaining(in room: AgentWorkflowRoomGroup, definition: AgentWorkflowDefinition) -> Bool {
-        guard let engines = launchCatalog?.engines, !engines.isEmpty else { return false }
+        let roomHostID = targetHostID(for: room)
+        guard let engines = enginesForAutoCreate(for: room), !engines.isEmpty else { return false }
         let baseline = savedDefinition ?? definition
         return unfilledRoleIDs.contains { roleID in
             AgentWorkflowRoleMatcher.autoCreateSpec(
@@ -1171,7 +1358,9 @@ struct AgentWorkflowStartView: View {
                 originalDefinition: baseline,
                 instances: instances,
                 room: room,
-                engines: engines
+                engines: engines,
+                targetHostID: roomHostID == hostID ? nil : roomHostID,
+                coordinatorHostID: hostID
             ) != nil
         }
     }
@@ -1184,7 +1373,7 @@ struct AgentWorkflowStartView: View {
             room: room,
             instances: instances,
             occupancy: occupancy,
-            homeDirectory: endpoint.hostHomeDirectory
+            homeDirectory: roomHomeDirectory(for: room)
         ) {
         case .occupancyUnknown:
             roomFillNotice = "Agent availability is still being verified. Choose Agents manually or retry."
@@ -1206,11 +1395,14 @@ struct AgentWorkflowStartView: View {
             startRejection = nil
             rejectedDirectoryFallback = nil
             confirmedDirectoryFingerprint = nil
+            let roomDisplayName = roomSelectionTitle(for: room)
             if plan.isComplete {
-                roomFillNotice = "Matched \(plan.appliedBindingsCount)/\(plan.totalActiveRoleCount) roles in \(room.name)."
+                roomFillNotice = "Matched \(plan.appliedBindingsCount)/\(plan.totalActiveRoleCount) roles in \(roomDisplayName)."
             } else {
-                roomFillNotice = "Matched \(plan.appliedBindingsCount)/\(plan.totalActiveRoleCount) roles in \(room.name). \(plan.unfilledRoleIDs.count) role(s) still need an Agent."
-                if launchCatalog != nil, !canAutoCreateRemaining(in: room, definition: updated) {
+                roomFillNotice = "Matched \(plan.appliedBindingsCount)/\(plan.totalActiveRoleCount) roles in \(roomDisplayName). \(plan.unfilledRoleIDs.count) role(s) still need an Agent."
+                let roomHostID = targetHostID(for: room)
+                let catalogKnown = roomHostID != hostID ? (projectCatalog != nil) : (launchCatalog != nil)
+                if catalogKnown, !canAutoCreateRemaining(in: room, definition: updated) {
                     roomFillUnavailableEngineNotice = "No available engine for automatic creation — choose an Agent manually or Reset."
                 }
             }
@@ -1222,7 +1414,15 @@ struct AgentWorkflowStartView: View {
         let ticket = AgentWorkflowRoleMatcher.AutoCreateTicket(roomID: room.id, generation: roleEditGeneration)
         autoCreatingRemaining = true
         defer { autoCreatingRemaining = false }
-        if launchCatalog == nil {
+        let initialRoomHostID = targetHostID(for: room)
+        if initialRoomHostID != hostID {
+            if projectCatalog == nil, let projectID = definition?.projectID {
+                if let response = try? await endpoint.request(.projectCatalog(projectID: projectID), hostID: hostID),
+                   let fetched = response.projectCatalog {
+                    projectCatalog = fetched
+                }
+            }
+        } else if launchCatalog == nil {
             _ = await refreshOptionalLaunchCatalog()
         }
         guard
@@ -1230,7 +1430,7 @@ struct AgentWorkflowStartView: View {
             roleEditGeneration == ticket.generation,
             selectedRoomID == ticket.roomID,
             pendingStart == nil else { return }
-        guard var updated = definition, let engines = launchCatalog?.engines, !engines.isEmpty else {
+        guard var updated = definition else {
             roomFillUnavailableEngineNotice = "No available engine for automatic creation — choose an Agent manually or Reset."
             return
         }
@@ -1247,6 +1447,11 @@ struct AgentWorkflowStartView: View {
         if selectedRoomID == ticket.roomID, latestRoom.id != ticket.roomID {
             selectedRoomID = latestRoom.id
         }
+        let latestRoomHostID = targetHostID(for: latestRoom)
+        guard let engines = enginesForAutoCreate(for: latestRoom), !engines.isEmpty else {
+            roomFillUnavailableEngineNotice = "No available engine for automatic creation — choose an Agent manually or Reset."
+            return
+        }
         let resolvedTicket = AgentWorkflowRoleMatcher.AutoCreateTicket(
             roomID: latestRoom.id,
             generation: ticket.generation
@@ -1261,6 +1466,8 @@ struct AgentWorkflowStartView: View {
             originalDefinition: baseline,
             instances: instances,
             engines: engines,
+            targetHostID: latestRoomHostID == hostID ? nil : latestRoomHostID,
+            coordinatorHostID: hostID,
             to: &updated
         )
         guard outcome.applied else { return }

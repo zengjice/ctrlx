@@ -707,16 +707,12 @@ public struct AccountRegistry: Sendable {
                 }
                 .max { $0.key.count < $1.key.count }
             if let bestMatch {
-                if let resolved = try? makeResult(for: bestMatch.value, matchedProjectBinding: true, isExplicitOrConfigured: true) {
-                    return resolved
-                }
+                return try makeResult(for: bestMatch.value, matchedProjectBinding: true, isExplicitOrConfigured: true)
             }
         }
 
         if let defaultID = store.defaultAccountID[pluginID], !defaultID.isEmpty {
-            if let resolved = try? makeResult(for: defaultID, isExplicitOrConfigured: true) {
-                return resolved
-            }
+            return try makeResult(for: defaultID, isExplicitOrConfigured: true)
         }
 
         return try makeResult(for: Self.defaultSlotID, isExplicitOrConfigured: false)

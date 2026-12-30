@@ -1,6 +1,9 @@
+import CodexPluginCore
 import ConcurrencyExtras
 import CryptoKit
 import CSQLite
+import CtrlxCommon
+import CtrlxEncryption
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
@@ -2888,6 +2891,1139 @@ struct AgentWorkflowOperatorRecoveryTests {
                     _ = try await service.resume(runID: f.run.id, expectedRevision: f.run.revision)
                 }
                 #expect(scheduled.value == 0)
+            }
+        }
+    }
+
+    private func writeNativeStepsDB(
+        root: URL,
+        conversationID: String,
+        steps: [(Int, Int, Int)]
+    ) throws {
+        let nativeDBPath = root.appendingPathComponent("conversations/\(conversationID).db")
+        try FileManager.default.createDirectory(at: nativeDBPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var nativeDB: OpaquePointer?
+        try #require(sqlite3_open(nativeDBPath.path, &nativeDB) == SQLITE_OK)
+        defer { sqlite3_close(nativeDB) }
+        try #require(sqlite3_exec(nativeDB, "DROP TABLE IF EXISTS steps; CREATE TABLE steps(idx,step_type,status);", nil, nil, nil) == SQLITE_OK)
+        for (idx, stepType, status) in steps {
+            try #require(sqlite3_exec(nativeDB, "INSERT INTO steps VALUES(\(idx),\(stepType),\(status));", nil, nil, nil) == SQLITE_OK)
+        }
+    }
+
+    @Test(
+        "Real Host restart reload lets Continue resume passive monitoring for ordinary, approval, and empty-body background-waiting steps with zero sends and preserves check-in rules",
+        arguments: ["ordinary", "approval", "empty-body"]
+    )
+    func hostRestartResumesActiveBackgroundMonitoringForOrdinaryAndApprovalSteps(mode: String) async throws {
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+        } operation: {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-bg-resume-\(mode)-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let hostID = UUID()
+            let conversationID = UUID().uuidString.lowercased()
+            let logs = root.appendingPathComponent("brain/\(conversationID)/.system_generated/logs")
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            let transcript = logs.appendingPathComponent("transcript_full.jsonl")
+            let dbURL = root.appendingPathComponent("conversation_summaries.db")
+            let ledgerURL = root.appendingPathComponent("ledger.json")
+            let initialStore = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostID)
+
+            let devInstance = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "antigravity", processID: 75_890, processRuntimeID: "501:75890:100:1",
+                workspacePane: .init(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%87", conversationID: conversationID, displayName: "ctrlx · ux dev",
+                workingDirectory: root.path, capabilities: .init(maximumInputBytes: 256 * 1_024), readiness: .ready
+            )
+            _ = try await initialStore.reconcile([.init(devInstance)])
+            let dev = try #require(await initialStore.snapshot().instances.first)
+
+            let definition: AgentWorkflowDefinition
+            let targetNodeID: UUID
+            if mode == "approval" {
+                let prep = AgentWorkflowNode(name: "Prep", content: .init(text: "Ready"))
+                let pub = AgentWorkflowNode(name: "Publish", agentInstanceID: dev.id, input: .init(text: "Run release"))
+                var draft = AgentWorkflowDefinition(name: "Approval BG", hostID: hostID, nodes: [prep, pub], edges: [.init(source: prep.id, target: pub.id)], entryNodeID: prep.id)
+                try draft.insertApproval(before: pub.id)
+                definition = draft
+                targetNodeID = pub.id
+            } else {
+                let impl = AgentWorkflowNode(name: "Implement and verify", agentInstanceID: dev.id, input: .init(text: "Implement fix"))
+                let rev = AgentWorkflowNode(name: "Review", content: .init(text: "Downstream"))
+                definition = AgentWorkflowDefinition(name: "Feature BG", hostID: hostID, nodes: [impl, rev], edges: [.init(source: impl.id, target: rev.id)], entryNodeID: impl.id)
+                targetNodeID = impl.id
+            }
+
+            let savedDef = try await initialStore.saveDefinition(definition, expectedRevision: nil)
+            var run = try await initialStore.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            if mode == "approval" {
+                let prepID = try #require(definition.nodes.first(where: { $0.kind == .content })?.id)
+                let gateID = try #require(definition.nodes.first(where: { $0.kind == .approval })?.id)
+                run = try await initialStore.update(runID: run.id) { execution in
+                    _ = try execution.prepareInvocation(nodeID: prepID, now: now)
+                    let gate = try execution.prepareInvocation(nodeID: gateID, now: now)
+                    try execution.decideApproval(id: gate.id, approve: true, live: dev, now: now)
+                }
+            }
+            run = try await initialStore.update(runID: run.id) { execution in
+                let call = try execution.prepareInvocation(nodeID: targetNodeID, now: now)
+                try execution.beginWriting(invocationID: call.id, instance: dev, now: now)
+                try execution.didWrite(invocationID: call.id)
+                try execution.accept(invocationID: call.id, instance: dev, nativeTurnID: "step-0", transcriptPath: transcript.path)
+            }
+            let initialCall = try #require(run.invocations.last { $0.nodeID == targetNodeID })
+            let savedReply = mode == "empty-body" ? "" : "Running background test suite (task-1)."
+            let prompt = initialCall.submissionText(pluginID: "antigravity")
+            let rows: [[String: Any]] = mode == "empty-body"
+                ? [
+                    ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt)\n</USER_REQUEST>"],
+                    ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "task-1"],
+                ]
+                : [
+                    ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt)\n</USER_REQUEST>"],
+                    ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "task-1"],
+                    ["step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": savedReply, "tool_calls": []],
+                ]
+            let bytes = try rows.reduce(into: Data()) { buf, row in
+                try buf.append(JSONSerialization.data(withJSONObject: row))
+                buf.append(10)
+            }
+            try bytes.write(to: transcript)
+            var sumDB: OpaquePointer?
+            try #require(sqlite3_open(dbURL.path, &sumDB) == SQLITE_OK)
+            defer { sqlite3_close(sumDB) }
+            try #require(sqlite3_exec(
+                sumDB,
+                "CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time); INSERT INTO conversation_summaries VALUES('\(conversationID)','CASCADE_RUN_STATUS_IDLE',1,\(rows.count),'rev-1');",
+                nil, nil, nil
+            ) == SQLITE_OK)
+            let nativeSteps: [(Int, Int, Int)] = mode == "empty-body"
+                ? [(0, 14, 3), (1, 132, 2)]
+                : [(0, 14, 3), (1, 132, 2), (2, 15, 3)]
+            try writeNativeStepsDB(root: root, conversationID: conversationID, steps: nativeSteps)
+
+            let stop = PluginWorkflowEvent(kind: .stopCandidate, nativeTurnID: "step-0", transcriptPath: transcript.path, text: savedReply, hasPendingWork: true)
+            _ = try await initialStore.recordCompletionEvidence(.init(runID: run.id, invocation: initialCall, instance: dev, candidate: stop))
+
+            // Real Host restart reload through a fresh AgentWorkflowStore.
+            let restartedStore = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostID)
+            let liveObs = AgentWorkflowObservation(dev)
+            _ = try await restartedStore.reconcile([liveObs])
+            let restoredRun = try #require(await restartedStore.snapshot().runs.first { $0.id == run.id })
+            let restoredCall = try #require(restoredRun.invocations.first { $0.id == initialCall.id })
+            #expect(restoredRun.status == .paused)
+            #expect(restoredCall.status == .uncertain)
+
+            let recovery = AgentWorkflowResultRecovery(
+                store: restartedStore,
+                inspect: { $0 },
+                inspectReadiness: { $0 },
+                provider: { _ in AntigravityPluginCore(sidecar: EchoPluginCore()) },
+                originalProcessHasExited: { _ in false }
+            )
+            let sends = LockIsolated(0)
+            let checkIns = LockIsolated(0)
+            let service = AgentWorkflowService(
+                store: restartedStore,
+                scan: { _ in [liveObs] },
+                schedule: { _ in sends.withValue { $0 += 1 } },
+                resumeStep: { _, _ in sends.withValue { $0 += 1 } },
+                performCheckIn: { _, _, _ in
+                    checkIns.withValue { $0 += 1 }
+                    return .sent
+                },
+                recoverResults: { try await recovery.recover($0) },
+                backgroundRecovery: recovery,
+                now: { now }
+            )
+
+            // While background work is actively running, no premature review/retry buttons are advertised.
+            let beforeContinue = try await service.handle(.init(.run(run.id), expectedHostID: hostID))
+            #expect(beforeContinue.backgroundResultInvocationIDs == [])
+            #expect(beforeContinue.recoverableUncertainInvocationIDs == nil)
+            #expect(beforeContinue.latestReplyInvocationIDs == nil)
+
+            // Continue safely restores passive monitoring (.uncertain -> .running) with ZERO terminal writes.
+            let continued = try await service.handle(.init(.resume(run.id, expectedRevision: restoredRun.revision, roundLimit: nil), expectedHostID: hostID))
+            let resumedState = try #require(continued.run)
+            #expect(resumedState.summary.status == .running)
+            #expect(resumedState.summary.waitingForBackgroundWork == true)
+            let resumedInvocation = try #require(resumedState.nodes.first { $0.id == targetNodeID }?.invocation)
+            #expect(resumedInvocation.status == .running)
+            #expect(resumedInvocation.waitingForBackgroundWork == true)
+            #expect(resumedInvocation.issue == nil)
+            // schedule(run.id) is called by resume, but no new invocation is ready so zero deliveries/writes occur.
+            let storedAfter = try #require(await restartedStore.snapshot().runs.first { $0.id == run.id })
+            #expect(storedAfter.invocations.map(\.id) == restoredRun.invocations.map(\.id))
+            #expect(try await restartedStore.snapshot().pendingReceipts?[initialCall.id]?.backgroundTurn?.nativeTurnID == "step-0")
+            #expect(storedAfter.canCheckProgress(for: try #require(storedAfter.invocations.first { $0.id == initialCall.id })) == (mode != "approval"))
+            #expect(checkIns.value == 0)
+            let snapshotAfter = try await restartedStore.snapshot()
+            #expect(await recovery.isLiveBackgroundWorkActive(
+                for: try #require(storedAfter.invocations.first { $0.id == initialCall.id }),
+                in: storedAfter,
+                archive: snapshotAfter
+            ))
+
+            // Approval nodes still reject manual check-in; ordinary nodes keep manual check-in eligible.
+            if mode == "approval" {
+                await #expect(throws: AgentWorkflowError.self) {
+                    _ = try await service.handle(.init(.checkInStep(runID: run.id, invocationID: initialCall.id, expectedRevision: storedAfter.revision), expectedHostID: hostID))
+                }
+            }
+        }
+    }
+
+    @Test(
+        "Resumed active background work does not accumulate 60s idle timeout while running, settles cleanly on final Stop (before or during timeout check), and starts a full 60s idle grace if Stop is missing",
+        arguments: ["final-stop", "final-stop-before-timeout-scan", "final-stop-during-timeout-check", "missing-stop"]
+    )
+    func activeBackgroundIdleGuardAndPostCompletionPaths(outcome: String) async throws {
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+        } operation: {
+            let f = try await makeAGYFixture(backgroundReply: "Waiting on background task")
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let prompt = f.call.submissionText(pluginID: "antigravity")
+            let rows: [[String: Any]] = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "task-1"],
+                ["step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Waiting on background task", "tool_calls": []],
+            ]
+            try writeAGYState(f, rows: rows, notFullyIdle: 1)
+            try writeNativeStepsDB(root: f.root, conversationID: f.conversationID, steps: [(0, 14, 3), (1, 132, 2), (2, 15, 3)])
+
+            let clockNow = LockIsolated(now)
+            let liveObs = AgentWorkflowObservation(f.instance)
+            let injectStopOnNextActiveCheck = LockIsolated(false)
+            let injectedFinalStop = LockIsolated(false)
+            let storeRef = f.store
+            let runID = f.run.id
+            let callID = f.call.id
+            let instanceRef = f.instance
+            let transcriptPath = f.transcript.path
+            let recovery = AgentWorkflowResultRecovery(
+                store: f.store,
+                inspect: { $0 },
+                inspectReadiness: { $0 },
+                inspectActiveSession: { candidate in
+                    if injectStopOnNextActiveCheck.value {
+                        injectStopOnNextActiveCheck.setValue(false)
+                        let currentCall = try #require(await storeRef.snapshot().runs.first { $0.id == runID }?.invocations.first { $0.id == callID })
+                        let finalStop = PluginWorkflowEvent(
+                            kind: .stopCandidate,
+                            nativeTurnID: "step-0",
+                            transcriptPath: transcriptPath,
+                            text: "Final stop during timeout check",
+                            hasPendingWork: false
+                        )
+                        _ = try await storeRef.recordCompletionEvidence(.init(
+                            runID: runID, invocation: currentCall, instance: instanceRef, candidate: finalStop, hookStartedAt: clockNow.value
+                        ))
+                        injectedFinalStop.setValue(true)
+                        throw AgentWorkflowInspectionUnavailable()
+                    }
+                    return candidate
+                },
+                provider: { _ in AntigravityPluginCore(sidecar: EchoPluginCore()) },
+                originalProcessHasExited: { _ in false }
+            )
+            let service = AgentWorkflowService(
+                store: f.store,
+                scan: { _ in [liveObs] },
+                schedule: { _ in },
+                recoverResults: { try await recovery.recover($0) },
+                backgroundRecovery: recovery,
+                now: { clockNow.value },
+                stallConfiguration: { .init(isEnabled: false) }
+            )
+
+            // 1. Continue resumes passive monitoring (.running).
+            let resumed = try await service.resume(runID: f.run.id, expectedRevision: f.run.revision)
+            #expect(resumed.status == .running)
+            #expect(resumed.invocations.first { $0.id == f.call.id }?.status == .running)
+
+            // 2. Active background work stays .running well past 60s completionGrace (even with readiness == .ready).
+            for offset: TimeInterval in [0, 30, 75, 150] {
+                clockNow.setValue(now.addingTimeInterval(offset))
+                try await service.checkActiveRuns(completionGrace: 60)
+                let current = try #require(await f.store.snapshot().runs.first { $0.id == f.run.id })
+                #expect(current.status == .running)
+                #expect(current.invocations.first { $0.id == f.call.id }?.status == .running)
+            }
+
+            // 3. Background task finishes (not_fully_idle -> 0, step 1 -> DONE).
+            let finishBase = now.addingTimeInterval(200)
+            clockNow.setValue(finishBase)
+
+            if outcome == "final-stop" {
+                try writeNativeStepsDB(root: f.root, conversationID: f.conversationID, steps: [(0, 14, 3), (1, 132, 3), (2, 15, 3)])
+                let finalRows = rows + [
+                    ["step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "All tests passed", "tool_calls": []],
+                ]
+                try writeAGYState(f, rows: finalRows, notFullyIdle: 0)
+                let finalStop = PluginWorkflowEvent(
+                    kind: .stopCandidate,
+                    nativeTurnID: "step-0",
+                    transcriptPath: f.transcript.path,
+                    text: "All tests passed",
+                    hasPendingWork: false
+                )
+                let currentCall = try #require(await f.store.snapshot().runs.first { $0.id == f.run.id }?.invocations.first { $0.id == f.call.id })
+                let evidence = try await f.store.recordCompletionEvidence(.init(
+                    runID: f.run.id, invocation: currentCall, instance: f.instance, candidate: finalStop, hookStartedAt: finishBase
+                ))
+                guard case .recorded = evidence else {
+                    Issue.record("Expected final Stop to be recorded after monitoring resumed")
+                    return
+                }
+                #expect(try await f.store.snapshot().pendingReceipts?[f.call.id]?.backgroundTurn == nil)
+                try await f.store.recordVerifiedAnswer(
+                    runID: f.run.id,
+                    result: .init(invocationID: f.call.id, nativeTurnID: "step-0", text: "All tests passed", completedAt: finishBase),
+                    instance: f.instance,
+                    nativeEnd: nil,
+                    now: finishBase
+                )
+                let settled = try #require(await f.store.snapshot().runs.first { $0.id == f.run.id })
+                #expect(settled.invocations.first { $0.id == f.call.id }?.status == .succeeded)
+                #expect(settled.invocations.first { $0.id == f.call.id }?.result?.text == "All tests passed")
+            } else if outcome == "final-stop-before-timeout-scan" {
+                // Start the 60s idle grace while native reports idle without a final Stop, advance to 59s.
+                try writeNativeStepsDB(root: f.root, conversationID: f.conversationID, steps: [(0, 14, 3), (1, 132, 3), (2, 15, 3)])
+                try writeAGYState(f, rows: rows, notFullyIdle: 0)
+                try await service.checkActiveRuns(completionGrace: 60)
+                clockNow.setValue(finishBase.addingTimeInterval(59))
+                try await service.checkActiveRuns(completionGrace: 60)
+                #expect(try await f.store.snapshot().runs.first { $0.id == f.run.id }?.status == .running)
+
+                // Final Stop lands BEFORE the next timeout scan takes its snapshot (answer verification still pending).
+                let stopTime = finishBase.addingTimeInterval(59.5)
+                let currentCall = try #require(await f.store.snapshot().runs.first { $0.id == f.run.id }?.invocations.first { $0.id == f.call.id })
+                _ = try await f.store.recordCompletionEvidence(.init(
+                    runID: f.run.id,
+                    invocation: currentCall,
+                    instance: f.instance,
+                    candidate: .init(
+                        kind: .stopCandidate,
+                        nativeTurnID: "step-0",
+                        transcriptPath: f.transcript.path,
+                        text: "Final stop before timeout scan",
+                        hasPendingWork: false
+                    ),
+                    hookStartedAt: stopTime
+                ))
+
+                // Scanning past the old 60s mark must reset idle grace on the new receipt and keep the run .running.
+                clockNow.setValue(finishBase.addingTimeInterval(61))
+                try await service.checkActiveRuns(completionGrace: 60)
+                let stillRunning = try #require(await f.store.snapshot().runs.first { $0.id == f.run.id })
+                #expect(stillRunning.status == .running)
+                #expect(stillRunning.invocations.first { $0.id == f.call.id }?.status == .running)
+
+                // Fresh grace still protects verification up to 59s after the reset.
+                clockNow.setValue(finishBase.addingTimeInterval(120))
+                try await service.checkActiveRuns(completionGrace: 60)
+                #expect(try await f.store.snapshot().runs.first { $0.id == f.run.id }?.status == .running)
+
+                // Verified answer settles cleanly and unblocks downstream handoff.
+                try await f.store.recordVerifiedAnswer(
+                    runID: f.run.id,
+                    result: .init(invocationID: f.call.id, nativeTurnID: "step-0", text: "Final stop before timeout scan", completedAt: clockNow.value),
+                    instance: f.instance,
+                    nativeEnd: nil,
+                    now: clockNow.value
+                )
+                let settled = try #require(await f.store.snapshot().runs.first { $0.id == f.run.id })
+                #expect(settled.status == .running)
+                #expect(settled.invocations.first { $0.id == f.call.id }?.status == .succeeded)
+                #expect(settled.invocations.first { $0.id == f.call.id }?.result?.text == "Final stop before timeout scan")
+                #expect(try AgentWorkflowExecution(validating: settled).readyNodeIDs == [f.downstreamNodeID])
+            } else if outcome == "final-stop-during-timeout-check" {
+                // Start the 60s idle grace while native reports idle without a final Stop.
+                try writeNativeStepsDB(root: f.root, conversationID: f.conversationID, steps: [(0, 14, 3), (1, 132, 3), (2, 15, 3)])
+                try writeAGYState(f, rows: rows, notFullyIdle: 0)
+                try await service.checkActiveRuns(completionGrace: 60)
+                #expect(try await f.store.snapshot().runs.first { $0.id == f.run.id }?.status == .running)
+
+                // At the 60s timeout check, inject the final Stop into pendingReceipts during async isLiveBackgroundWorkActive
+                // (without bumping controlRevision) and confirm checkActiveRuns does NOT falsely pause the run.
+                try writeNativeStepsDB(root: f.root, conversationID: f.conversationID, steps: [(0, 14, 3), (1, 132, 2), (2, 15, 3)])
+                try writeAGYState(f, rows: rows, notFullyIdle: 1)
+                injectStopOnNextActiveCheck.setValue(true)
+                clockNow.setValue(finishBase.addingTimeInterval(61))
+                try await service.checkActiveRuns(completionGrace: 60)
+
+                #expect(injectedFinalStop.value)
+                let stillRunning = try #require(await f.store.snapshot().runs.first { $0.id == f.run.id })
+                #expect(stillRunning.status == .running)
+                #expect(stillRunning.invocations.first { $0.id == f.call.id }?.status == .running)
+
+                // Subsequent verified answer settles cleanly and advances without getting stuck paused.
+                try await f.store.recordVerifiedAnswer(
+                    runID: f.run.id,
+                    result: .init(invocationID: f.call.id, nativeTurnID: "step-0", text: "Final stop during timeout check", completedAt: clockNow.value),
+                    instance: f.instance,
+                    nativeEnd: nil,
+                    now: clockNow.value
+                )
+                let settled = try #require(await f.store.snapshot().runs.first { $0.id == f.run.id })
+                #expect(settled.status == .running)
+                #expect(settled.invocations.first { $0.id == f.call.id }?.status == .succeeded)
+                #expect(settled.invocations.first { $0.id == f.call.id }?.result?.text == "Final stop during timeout check")
+                #expect(try AgentWorkflowExecution(validating: settled).readyNodeIDs == [f.downstreamNodeID])
+            } else {
+                // Missing Stop: idleSince must start FRESH from 0 and require a full 60s after becoming idle.
+                try writeNativeStepsDB(root: f.root, conversationID: f.conversationID, steps: [(0, 14, 3), (1, 132, 3), (2, 15, 3)])
+                try writeAGYState(f, rows: rows, notFullyIdle: 0)
+                try await service.checkActiveRuns(completionGrace: 60)
+                #expect(try await f.store.snapshot().runs.first { $0.id == f.run.id }?.status == .running)
+
+                clockNow.setValue(finishBase.addingTimeInterval(50))
+                try await service.checkActiveRuns(completionGrace: 60)
+                #expect(try await f.store.snapshot().runs.first { $0.id == f.run.id }?.status == .running)
+
+                clockNow.setValue(finishBase.addingTimeInterval(61))
+                try await service.checkActiveRuns(completionGrace: 60)
+                let paused = try #require(await f.store.snapshot().runs.first { $0.id == f.run.id })
+                #expect(paused.status == .paused)
+                #expect(paused.invocations.first { $0.id == f.call.id }?.status == .uncertain)
+                let page = try await service.handle(.init(.run(f.run.id), expectedHostID: f.hostID))
+                #expect(page.backgroundResultInvocationIDs == [f.call.id])
+            }
+        }
+    }
+
+    @Test(
+        "Active-background Continue fails closed on fake-busy errors, later input, truncation, identity drift, concurrent Stop before commit, and emits truthful non-misleading errors",
+        arguments: [
+            "fake-busy-omitted-error",
+            "fake-busy-inline-error",
+            "fake-busy-no-active-step",
+            "later-manual-input",
+            "truncated-transcript",
+            "identity-changed",
+            "concurrent-stop-before-commit",
+            "approval-idle-alive",
+            "exited-missing-tab",
+            "verifiable-still-points-to-details",
+        ]
+    )
+    func activeBackgroundResumeFailClosedGuardsAndTruthfulErrors(scenario: String) async throws {
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+        } operation: {
+            let requiresApproval = scenario == "approval-idle-alive"
+            let f = try await makeAGYFixture(requiresApproval: requiresApproval, backgroundReply: "Interim progress")
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let prompt = f.call.submissionText(pluginID: "antigravity")
+            var rows: [[String: Any]] = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "task-1"],
+                ["step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Interim progress", "tool_calls": []],
+            ]
+            var notFullyIdle = 1
+            var stepCount: Int? = 3
+            var truncate = false
+            var steps: [(Int, Int, Int)] = [(0, 14, 3), (1, 132, 2), (2, 15, 3)]
+            var exited = false
+
+            switch scenario {
+            case "fake-busy-omitted-error":
+                stepCount = 4
+                steps = [(0, 14, 3), (1, 132, 3), (2, 15, 3), (3, 17, 3)]
+            case "fake-busy-inline-error":
+                rows.append(["step_index": 3, "type": "ERROR", "source": "MODEL", "status": "DONE", "content": "EOF"])
+                stepCount = 4
+                steps = [(0, 14, 3), (1, 132, 3), (2, 15, 3), (3, 17, 3)]
+            case "fake-busy-no-active-step":
+                steps = [(0, 14, 3), (1, 132, 3), (2, 15, 3)]
+            case "later-manual-input":
+                rows.append(["step_index": 3, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nManual follow-up\n</USER_REQUEST>"])
+                stepCount = 4
+                steps = [(0, 14, 3), (1, 132, 2), (2, 15, 3), (3, 14, 3)]
+            case "truncated-transcript":
+                truncate = true
+            case "approval-idle-alive",
+                 "verifiable-still-points-to-details":
+                notFullyIdle = 0
+                steps = [(0, 14, 3), (1, 132, 3), (2, 15, 3)]
+            case "exited-missing-tab":
+                notFullyIdle = 0
+                steps = [(0, 14, 3), (1, 132, 3), (2, 15, 3)]
+                exited = true
+                _ = try await f.store.reconcile([])
+            default:
+                break
+            }
+
+            try writeAGYState(f, rows: rows, notFullyIdle: notFullyIdle, stepCount: stepCount, truncated: truncate)
+            try writeNativeStepsDB(root: f.root, conversationID: f.conversationID, steps: steps)
+
+            let liveObs = AgentWorkflowObservation(f.instance)
+            let inspectCalls = LockIsolated(0)
+            let storeRef = f.store
+            let runID = f.run.id
+            let callRef = f.call
+            let instanceRef = f.instance
+            let transcriptPath = f.transcript.path
+            let stopTime = now.addingTimeInterval(10)
+
+            let processExited = exited
+            let recovery = AgentWorkflowResultRecovery(
+                store: f.store,
+                inspect: { $0 },
+                inspectReadiness: { candidate in
+                    let n = inspectCalls.withValue { value -> Int in
+                        value += 1
+                        return value
+                    }
+                    if scenario == "identity-changed", n == 3 {
+                        return AgentWorkflowInstance(
+                            id: candidate.id,
+                            hostID: candidate.hostID,
+                            pluginID: candidate.pluginID,
+                            processID: candidate.processID,
+                            processRuntimeID: "restarted-runtime",
+                            workspacePane: candidate.workspacePane,
+                            paneID: candidate.paneID,
+                            conversationID: candidate.conversationID,
+                            displayName: candidate.displayName,
+                            workingDirectory: candidate.workingDirectory,
+                            capabilities: candidate.capabilities,
+                            readiness: candidate.readiness
+                        )
+                    }
+                    if scenario == "concurrent-stop-before-commit", n == 3 {
+                        // Record final Stop in pendingReceipts WITHOUT changing run.revision
+                        // after pre-commit verification has loaded latestArchive, right before store.resume!
+                        let finalStop = PluginWorkflowEvent(
+                            kind: .stopCandidate,
+                            nativeTurnID: "step-0",
+                            transcriptPath: transcriptPath,
+                            text: "Final answer arrived concurrently",
+                            hasPendingWork: false
+                        )
+                        _ = try await storeRef.recordCompletionEvidence(.init(
+                            runID: runID, invocation: callRef, instance: instanceRef, candidate: finalStop, hookStartedAt: stopTime
+                        ))
+                    }
+                    return candidate
+                },
+                provider: { _ in AntigravityPluginCore(sidecar: EchoPluginCore()) },
+                originalProcessHasExited: { _ in processExited }
+            )
+            let sends = LockIsolated(0)
+            let service = AgentWorkflowService(
+                store: f.store,
+                scan: { _ in processExited ? [] : [liveObs] },
+                schedule: { _ in sends.withValue { $0 += 1 } },
+                resumeStep: { _, _ in sends.withValue { $0 += 1 } },
+                recoverResults: { try await recovery.recover($0) },
+                backgroundRecovery: recovery,
+                now: { now }
+            )
+
+            let rev = try #require(await f.store.snapshot().runs.first { $0.id == f.run.id }?.revision)
+            var thrownMessage: String?
+            do {
+                _ = try await service.resume(runID: f.run.id, expectedRevision: rev)
+                Issue.record("Scenario \(scenario) must fail closed on Continue")
+            } catch {
+                thrownMessage = error.localizedDescription
+            }
+
+            let message = try #require(thrownMessage)
+            #expect(sends.value == 0)
+            let afterRun = try #require(await f.store.snapshot().runs.first { $0.id == f.run.id })
+            #expect(afterRun.status == .paused)
+            #expect(afterRun.invocations.first { $0.id == f.call.id }?.status == .uncertain)
+
+            switch scenario {
+            case "verifiable-still-points-to-details":
+                #expect(message.contains("Open this run's details to review its saved reply"))
+            case "approval-idle-alive":
+                #expect(!message.contains("Open this run's details to review its saved reply"))
+                #expect(message.contains("Protected approval actions"))
+            case "exited-missing-tab":
+                #expect(!message.contains("Open this run's details to review its saved reply"))
+                #expect(message.contains("Restore the original conversation"))
+            case "concurrent-stop-before-commit":
+                #expect(message.contains("workflow changed"))
+                // Concurrent final Stop must be preserved intact in pendingReceipts!
+                let savedCompletion = try await f.store.snapshot().pendingReceipts?[f.call.id]?.completion
+                #expect(savedCompletion?.hasPendingWork == false)
+                #expect(savedCompletion?.text == "Final answer arrived concurrently")
+            case "identity-changed":
+                #expect(message.contains("workflow changed"))
+            default:
+                #expect(!message.contains("Open this run's details to review its saved reply"))
+            }
+        }
+    }
+
+    @Test("Mixed parallel steps reject Continue atomically without partially resuming active background branch, and Codex .busy alone never resumes without native active proof")
+    func mixedParallelAtomicRejectionAndCodexBusyPreservation() async throws {
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+        } operation: {
+            // 1. Mixed parallel round: Branch A has active AGY background work, Branch B is an unverified .uncertain step.
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-mixed-parallel-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let hostID = UUID()
+            let convA = UUID().uuidString.lowercased()
+            let convB = UUID().uuidString.lowercased()
+            let logsA = root.appendingPathComponent("brain/\(convA)/.system_generated/logs")
+            try FileManager.default.createDirectory(at: logsA, withIntermediateDirectories: true)
+            let transcriptA = logsA.appendingPathComponent("transcript_full.jsonl")
+            let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
+
+            let agentA = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "antigravity", processID: 101, processRuntimeID: "rt-101",
+                workspacePane: .init(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%1", conversationID: convA, displayName: "AGY A",
+                workingDirectory: root.path, capabilities: .init(maximumInputBytes: 256 * 1_024), readiness: .ready
+            )
+            let agentB = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 102, processRuntimeID: "rt-102",
+                workspacePane: .init(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%2", conversationID: convB, displayName: "Codex B",
+                workingDirectory: root.path, capabilities: .init(maximumInputBytes: 256 * 1_024), readiness: .ready
+            )
+            _ = try await store.reconcile([.init(agentA), .init(agentB)])
+            let instances = try await store.snapshot().instances
+            let devA = try #require(instances.first { $0.paneID == "%1" })
+            let devB = try #require(instances.first { $0.paneID == "%2" })
+
+            let startNode = AgentWorkflowNode(name: "Start", content: .init(text: "Kickoff"))
+            let nodeA = AgentWorkflowNode(name: "Branch A", agentInstanceID: devA.id, input: .init(text: "Run A"))
+            let nodeB = AgentWorkflowNode(name: "Branch B", agentInstanceID: devB.id, input: .init(text: "Run B"))
+            let def = AgentWorkflowDefinition(
+                name: "Parallel",
+                hostID: hostID,
+                nodes: [startNode, nodeA, nodeB],
+                edges: [.init(source: startNode.id, target: nodeA.id), .init(source: startNode.id, target: nodeB.id)],
+                entryNodeID: startNode.id
+            )
+            let savedDef = try await store.saveDefinition(def, expectedRevision: nil)
+            var run = try await store.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            run = try await store.update(runID: run.id) { execution in
+                _ = try execution.prepareInvocation(nodeID: startNode.id, now: now)
+                let callA = try execution.prepareInvocation(nodeID: nodeA.id, now: now)
+                try execution.beginWriting(invocationID: callA.id, instance: devA, now: now)
+                try execution.didWrite(invocationID: callA.id)
+                try execution.accept(invocationID: callA.id, instance: devA, nativeTurnID: "step-0", transcriptPath: transcriptA.path)
+                let callB = try execution.prepareInvocation(nodeID: nodeB.id, now: now)
+                try execution.beginWriting(invocationID: callB.id, instance: devB, now: now)
+                try execution.didWrite(invocationID: callB.id)
+                try execution.accept(invocationID: callB.id, instance: devB, nativeTurnID: "turn-b", transcriptPath: root.appendingPathComponent("codex-b.jsonl").path)
+            }
+            let callA = try #require(run.invocations.first { $0.nodeID == nodeA.id })
+            let callB = try #require(run.invocations.first { $0.nodeID == nodeB.id })
+            let promptA = callA.submissionText(pluginID: "antigravity")
+            let rowsA: [[String: Any]] = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(promptA)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "task-a"],
+                ["step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Branch A bg", "tool_calls": []],
+            ]
+            try rowsA.reduce(into: Data()) { buf, row in
+                try buf.append(JSONSerialization.data(withJSONObject: row))
+                buf.append(10)
+            }.write(to: transcriptA)
+            var sumDB: OpaquePointer?
+            try #require(sqlite3_open(root.appendingPathComponent("conversation_summaries.db").path, &sumDB) == SQLITE_OK)
+            defer { sqlite3_close(sumDB) }
+            try #require(sqlite3_exec(
+                sumDB,
+                "CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time); INSERT INTO conversation_summaries VALUES('\(convA)','CASCADE_RUN_STATUS_IDLE',1,3,'r1');",
+                nil, nil, nil
+            ) == SQLITE_OK)
+            try writeNativeStepsDB(root: root, conversationID: convA, steps: [(0, 14, 3), (1, 132, 2), (2, 15, 3)])
+            _ = try await store.recordCompletionEvidence(.init(
+                runID: run.id, invocation: callA, instance: devA,
+                candidate: .init(kind: .stopCandidate, nativeTurnID: "step-0", transcriptPath: transcriptA.path, text: "Branch A bg", hasPendingWork: true)
+            ))
+
+            // Also test Codex B with an intact background reply + readiness == .busy (must NOT resume blindly on .busy!).
+            let codexPath = root.appendingPathComponent("codex-b.jsonl")
+            let promptB = callB.submissionText(pluginID: "codex")
+            let codexRows: [[String: Any]] = [
+                ["type": "session_meta", "payload": ["id": convB]],
+                ["type": "event_msg", "payload": ["type": "task_started", "turn_id": "turn-b"]],
+                ["type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": promptB]]]],
+                ["type": "event_msg", "payload": ["type": "task_complete", "turn_id": "turn-b", "last_agent_message": "Codex B interim"]],
+            ]
+            try codexRows.reduce(into: Data()) { buf, row in
+                try buf.append(JSONSerialization.data(withJSONObject: row))
+                buf.append(10)
+            }.write(to: codexPath)
+            _ = try await store.recordCompletionEvidence(.init(
+                runID: run.id, invocation: callB, instance: devB,
+                candidate: .init(kind: .stopCandidate, nativeTurnID: "turn-b", transcriptPath: codexPath.path, text: "Codex B interim", hasPendingWork: true)
+            ))
+
+            // Simulate Host restart reload marking both branches .uncertain, with Codex B reporting .busy.
+            let restarted = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
+            var busyB = AgentWorkflowObservation(devB)
+            busyB.readiness = .busy
+            let busyBObs = busyB
+            _ = try await restarted.reconcile([.init(devA), busyBObs])
+            let restored = try #require(await restarted.snapshot().runs.first { $0.id == run.id })
+            let recovery = AgentWorkflowResultRecovery(
+                store: restarted,
+                inspect: { $0 },
+                inspectReadiness: { $0 },
+                provider: { pluginID -> (any AgentWorkflowProviding)? in
+                    if pluginID == "codex" {
+                        return CodexPluginCore()
+                    }
+                    return AntigravityPluginCore(sidecar: EchoPluginCore())
+                },
+                originalProcessHasExited: { _ in false }
+            )
+            let sends = LockIsolated(0)
+            let service = AgentWorkflowService(
+                store: restarted,
+                scan: { _ in [.init(devA), busyBObs] },
+                schedule: { _ in sends.withValue { $0 += 1 } },
+                recoverResults: { try await recovery.recover($0) },
+                backgroundRecovery: recovery,
+                now: { now }
+            )
+
+            // Branch A is active AGY, Branch B is Codex .busy -> Continue must reject atomically with truthful error!
+            var errorText: String?
+            do {
+                _ = try await service.resume(runID: run.id, expectedRevision: restored.revision)
+                Issue.record("Mixed parallel Continue must reject when Codex branch is only .busy without native active proof")
+            } catch {
+                errorText = error.localizedDescription
+            }
+            let message = try #require(errorText)
+            #expect(!message.contains("Open this run's details to review its saved reply"))
+            #expect(sends.value == 0)
+            let after = try #require(await restarted.snapshot().runs.first { $0.id == run.id })
+            #expect(after.status == .paused && after.revision == restored.revision)
+            #expect(after.invocations.first { $0.id == callA.id }?.status == .uncertain)
+            #expect(after.invocations.first { $0.id == callB.id }?.status == .uncertain)
+
+            // Also verify direct Execution-level atomic rejection when Branch B has NO background receipt (plain .uncertain).
+            let plainRun = try await restarted.update(runID: run.id) { execution in
+                execution.waitForResult(invocationID: callB.id, turnID: "turn-b", reason: "Unverified B")
+            }
+            #expect(throws: AgentWorkflowError.self) {
+                var exec = try AgentWorkflowExecution(validating: plainRun)
+                try exec.resume(instances: [devA, devB], now: now, resumedBackgroundMonitoringIDs: [callA.id])
+            }
+            let stillBothUncertain = try #require(await restarted.snapshot().runs.first { $0.id == run.id })
+            #expect(stillBothUncertain.invocations.first { $0.id == callA.id }?.status == .uncertain)
+            #expect(stillBothUncertain.invocations.first { $0.id == callB.id }?.status == .uncertain)
+        }
+    }
+
+    @Test(
+        "R1: Active background monitoring recovery and idle guard enforce Antigravity live presence via real inspectWorkflowInstance(requireActiveSession: true)",
+        arguments: ["switchedToB", "absent", "unknown", "activeA"]
+    )
+    @MainActor
+    func activeBackgroundRecoveryEnforcesRealAntigravityLivePresence(scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-r1-live-presence-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let sessionID = UUID()
+        let windowID = UUID()
+        let paneUUID = UUID()
+        let workspacePane = WorkspacePaneIdentity(serverID: "1:100", sessionID: sessionID, windowID: windowID, paneID: paneUUID)
+        let conversationA = UUID().uuidString.lowercased()
+        let conversationB = UUID().uuidString.lowercased()
+        let sep = String(PaneInfo.fieldSeparator)
+        let paneMetaRow = ["%1", "100", "agy", "0", "1:100", root.path].joined(separator: sep)
+        let targetRow = [
+            "%1", "Work", "0", "0", "agy", root.path, "120", "24", "1", "Antigravity", "", "Antigravity",
+            "1", "", "", "", "@1", "1:100", sessionID.uuidString, windowID.uuidString, paneUUID.uuidString,
+            "$1", "", "",
+        ].joined(separator: sep)
+        let targetPane = PaneState(
+            paneId: "%1", sessionName: "Work", tmuxWindowId: "@1",
+            currentPath: root.path, windowName: "Antigravity",
+            agentSession: .init(paneId: "%1", pluginID: "antigravity", state: .idle, processRuntimeID: "501:10:100:0"),
+            claudeSessionID: conversationA,
+            workspaceIdentity: workspacePane
+        )
+        let savedSource = try #require(AgentForkSource(pane: targetPane))
+        let savedIdentity = AgentSessionIdentity(source: savedSource, processID: "10", runtimeID: "501:10:100:0")
+
+        let logsA = root.appendingPathComponent("brain/\(conversationA)/.system_generated/logs")
+        try FileManager.default.createDirectory(at: logsA, withIntermediateDirectories: true)
+        let transcriptA = logsA.appendingPathComponent("transcript_full.jsonl")
+
+        let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
+        let obsA = AgentWorkflowObservation(
+            pluginID: "antigravity", processID: 10, processRuntimeID: "501:10:100:0",
+            workspacePane: workspacePane, paneID: "%1", conversationID: conversationA,
+            displayName: "Work · Antigravity", workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 10_000), readiness: .ready
+        )
+        let instanceA = try #require(await store.reconcile([obsA]).first)
+        let node = AgentWorkflowNode(name: "Implement", agentInstanceID: instanceA.id, input: .init(text: "Run task"))
+        let def = try await store.saveDefinition(
+            .init(name: "AGY Live Presence", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id),
+            expectedRevision: nil
+        )
+        var run = try await store.start(
+            definitionID: def.id, expectedRevision: def.revision,
+            requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+        )
+        run = try await store.update(runID: run.id) { execution in
+            let call = try execution.prepareInvocation(nodeID: node.id, now: now)
+            try execution.beginWriting(invocationID: call.id, instance: instanceA, now: now)
+            try execution.didWrite(invocationID: call.id)
+            try execution.accept(invocationID: call.id, instance: instanceA, nativeTurnID: "step-0", transcriptPath: transcriptA.path)
+        }
+        let call = try #require(run.invocations.first)
+        let prompt = call.submissionText(pluginID: "antigravity")
+        let savedReply = "Running background tests for A"
+        let rows: [[String: Any]] = [
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt)\n</USER_REQUEST>"],
+            ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "task-1"],
+            ["step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": savedReply, "tool_calls": []],
+        ]
+        try rows.reduce(into: Data()) { buf, row in
+            try buf.append(JSONSerialization.data(withJSONObject: row))
+            buf.append(10)
+        }.write(to: transcriptA)
+        var sumDB: OpaquePointer?
+        try #require(sqlite3_open(root.appendingPathComponent("conversation_summaries.db").path, &sumDB) == SQLITE_OK)
+        defer { sqlite3_close(sumDB) }
+        try #require(sqlite3_exec(
+            sumDB,
+            "CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time); INSERT INTO conversation_summaries VALUES('\(conversationA)','CASCADE_RUN_STATUS_IDLE',1,3,'rev-1');",
+            nil, nil, nil
+        ) == SQLITE_OK)
+        try writeNativeStepsDB(root: root, conversationID: conversationA, steps: [(0, 14, 3), (1, 132, 2), (2, 15, 3)])
+        _ = try await store.recordCompletionEvidence(.init(
+            runID: run.id, invocation: call, instance: instanceA,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: "step-0", transcriptPath: transcriptA.path, text: savedReply, hasPendingWork: true)
+        ))
+        run = try await store.update(runID: run.id) { execution in
+            execution.waitForResult(invocationID: call.id, turnID: "step-0", reason: "Host restarted while background work remained active.")
+        }
+
+        let livePresence: AntigravityLivePresenceState = switch scenario {
+        case "switchedToB": .verified(conversationB, configurationRoot: root.path)
+        case "absent": .absent(configurationRoot: root.path)
+        case "unknown": .unknown
+        default: .verified(conversationA, configurationRoot: root.path)
+        }
+
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[AgentSessionIdentityClient.self] = .previewValue
+            $0[AgentSessionIdentityClient.self].load = { paneID in paneID == "%1" ? savedIdentity : nil }
+            $0[AgentSessionIdentityClient.self].runtimeID = { pid in pid == "10" ? "501:10:100:0" : nil }
+            $0[AntigravityProcessSessionClient.self].livePresence = { _, _ in livePresence }
+            $0[AntigravityProcessSessionClient.self].livePresenceAtLaunch = { _, _, configurationRoot in
+                #expect(configurationRoot == root.path)
+                return livePresence
+            }
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                .init(executable: "/opt/homebrew/bin/agy", arguments: [], version: "agy 1.6.0")
+            }
+            $0[ProcessRunner.self].run = { executable, arguments, _, _ in
+                if executable == "/bin/ps" {
+                    let ps = "PID PPID COMM\n100 1 zsh\n10 100 /opt/homebrew/bin/agy\n"
+                    return ProcessResult(exitCode: 0, stdout: Data(ps.utf8), stderr: Data())
+                }
+                if arguments.contains("list-panes") {
+                    let output = arguments.contains(where: { $0.contains("pane_pid") }) ? paneMetaRow : targetRow
+                    return ProcessResult(exitCode: 0, stdout: Data((output + "\n").utf8), stderr: Data())
+                }
+                if arguments.contains("display-message") {
+                    return ProcessResult(exitCode: 0, stdout: Data((targetRow + "\n").utf8), stderr: Data())
+                }
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            let registry = PluginRegistry()
+            let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+            registry.installCoreForTesting("antigravity", core: agyCore)
+            coordinator.pluginRegistry = registry
+            coordinator.windowManager.setPaneStatesForPreview([targetPane])
+            let catalog = AgentRuntimeCatalog(hostID: hostID) { _ in [] }
+            try await catalog.seedBridges([
+                .init(
+                    pluginID: "antigravity", conversationID: conversationA, paneID: "%1",
+                    processID: 10, processRuntimeID: "501:10:100:0", version: PluginWorkflowHook.bridgeVersion
+                ),
+            ])
+            coordinator.agentRuntimeCatalog = catalog
+
+            // Use exact production AppCoordinator+Workflows wiring for inspectActiveSession and activeSessionCommitGuard.
+            let recovery = AgentWorkflowResultRecovery(
+                store: store,
+                inspect: { try await coordinator.inspectWorkflowInstance($0, verifyNativeWriter: true) },
+                inspectReadiness: { try await coordinator.inspectWorkflowInstance($0, verifyNativeWriter: true) },
+                inspectActiveSession: { try await coordinator.inspectWorkflowInstance($0, verifyNativeWriter: true, requireActiveSession: true) },
+                activeSessionCommitGuard: { await coordinator.activeSessionCommitGuard(for: $0) },
+                provider: { _ in agyCore },
+                originalProcessHasExited: { _ in false }
+            )
+            let sends = LockIsolated(0)
+            let service = AgentWorkflowService(
+                store: store,
+                scan: { _ in [obsA] },
+                schedule: { _ in sends.withValue { $0 += 1 } },
+                resumeStep: { _, _ in sends.withValue { $0 += 1 } },
+                recoverResults: { try await recovery.recover($0) },
+                backgroundRecovery: recovery,
+                now: { now }
+            )
+
+            let archive = try await store.snapshot()
+            let pausedCall = try #require(run.invocations.first)
+            let active = await recovery.isLiveBackgroundWorkActive(for: pausedCall, in: run, archive: archive)
+            if scenario == "activeA" {
+                #expect(active == true)
+                let resumed = try await service.resume(runID: run.id, expectedRevision: run.revision)
+                #expect(resumed.status == .running)
+                #expect(resumed.invocations.first?.status == .running)
+            } else {
+                #expect(active == false)
+                await #expect(throws: AgentWorkflowError.self) {
+                    _ = try await service.resume(runID: run.id, expectedRevision: run.revision)
+                }
+                let after = try #require(await store.snapshot().runs.first { $0.id == run.id })
+                #expect(after.status == .paused)
+                #expect(after.invocations.first?.status == .uncertain)
+                #expect(sends.value == 0)
+            }
+        }
+    }
+
+    @Test(
+        "R1/R2: Parallel active background resume rejects atomically at commit boundary on branch A disk USER_EXPLICIT, live presence switch, or SQLite-only unflushed input/omitted error while branch B verifies",
+        arguments: [
+            "manual-input-on-A",
+            "presence-switched-on-A",
+            "unflushed-user-input-on-A",
+            "omitted-error-on-A",
+            "unchanged-both-resume",
+        ]
+    )
+    func parallelActiveBackgroundResumeChecksTranscriptSnapshotAtCommitBoundary(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r2-parallel-\(mode)-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let convA = UUID().uuidString.lowercased()
+        let convB = UUID().uuidString.lowercased()
+        let presenceA = LockIsolated<AntigravityLivePresenceState>(.verified(convA, configurationRoot: root.path))
+        let presenceB = LockIsolated<AntigravityLivePresenceState>(.verified(convB, configurationRoot: root.path))
+
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+            $0[AntigravityProcessSessionClient.self].livePresenceAtLaunch = { pid, _, _ in
+                if pid == "201" { return presenceA.value }
+                if pid == "202" { return presenceB.value }
+                return .unavailable
+            }
+        } operation: {
+            let hostID = UUID()
+            let logsA = root.appendingPathComponent("brain/\(convA)/.system_generated/logs")
+            let logsB = root.appendingPathComponent("brain/\(convB)/.system_generated/logs")
+            try FileManager.default.createDirectory(at: logsA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: logsB, withIntermediateDirectories: true)
+            let transcriptA = logsA.appendingPathComponent("transcript_full.jsonl")
+            let transcriptB = logsB.appendingPathComponent("transcript_full.jsonl")
+            let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
+
+            let agentA = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "antigravity", processID: 201, processRuntimeID: "rt-201",
+                workspacePane: .init(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%1", conversationID: convA, displayName: "AGY A",
+                workingDirectory: root.path, capabilities: .init(maximumInputBytes: 256 * 1_024), readiness: .ready
+            )
+            let agentB = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "antigravity", processID: 202, processRuntimeID: "rt-202",
+                workspacePane: .init(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%2", conversationID: convB, displayName: "AGY B",
+                workingDirectory: root.path, capabilities: .init(maximumInputBytes: 256 * 1_024), readiness: .ready
+            )
+            _ = try await store.reconcile([.init(agentA), .init(agentB)])
+            let instances = try await store.snapshot().instances
+            let devA = try #require(instances.first { $0.paneID == "%1" })
+            let devB = try #require(instances.first { $0.paneID == "%2" })
+
+            let startNode = AgentWorkflowNode(name: "Start", content: .init(text: "Kickoff"))
+            let nodeA = AgentWorkflowNode(name: "Branch A", agentInstanceID: devA.id, input: .init(text: "Run A"))
+            let nodeB = AgentWorkflowNode(name: "Branch B", agentInstanceID: devB.id, input: .init(text: "Run B"))
+            let def = AgentWorkflowDefinition(
+                name: "Parallel AGY",
+                hostID: hostID,
+                nodes: [startNode, nodeA, nodeB],
+                edges: [.init(source: startNode.id, target: nodeA.id), .init(source: startNode.id, target: nodeB.id)],
+                entryNodeID: startNode.id
+            )
+            let savedDef = try await store.saveDefinition(def, expectedRevision: nil)
+            var run = try await store.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            run = try await store.update(runID: run.id) { execution in
+                _ = try execution.prepareInvocation(nodeID: startNode.id, now: now)
+                let callA = try execution.prepareInvocation(nodeID: nodeA.id, now: now)
+                try execution.beginWriting(invocationID: callA.id, instance: devA, now: now)
+                try execution.didWrite(invocationID: callA.id)
+                try execution.accept(invocationID: callA.id, instance: devA, nativeTurnID: "step-0", transcriptPath: transcriptA.path)
+                let callB = try execution.prepareInvocation(nodeID: nodeB.id, now: now)
+                try execution.beginWriting(invocationID: callB.id, instance: devB, now: now)
+                try execution.didWrite(invocationID: callB.id)
+                try execution.accept(invocationID: callB.id, instance: devB, nativeTurnID: "step-0", transcriptPath: transcriptB.path)
+            }
+            let callA = try #require(run.invocations.first { $0.nodeID == nodeA.id })
+            let callB = try #require(run.invocations.first { $0.nodeID == nodeB.id })
+            let promptA = callA.submissionText(pluginID: "antigravity")
+            let promptB = callB.submissionText(pluginID: "antigravity")
+
+            let rowsA: [[String: Any]] = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(promptA)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "task-a"],
+                ["step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Branch A bg", "tool_calls": []],
+            ]
+            let rowsB: [[String: Any]] = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(promptB)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "task-b"],
+                ["step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Branch B bg", "tool_calls": []],
+            ]
+            try rowsA.reduce(into: Data()) { buf, row in
+                try buf.append(JSONSerialization.data(withJSONObject: row))
+                buf.append(10)
+            }.write(to: transcriptA)
+            try rowsB.reduce(into: Data()) { buf, row in
+                try buf.append(JSONSerialization.data(withJSONObject: row))
+                buf.append(10)
+            }.write(to: transcriptB)
+
+            let summaryDBPath = root.appendingPathComponent("conversation_summaries.db").path
+            var sumDB: OpaquePointer?
+            try #require(sqlite3_open(summaryDBPath, &sumDB) == SQLITE_OK)
+            try #require(sqlite3_exec(
+                sumDB,
+                """
+                CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time);
+                INSERT INTO conversation_summaries VALUES('\(convA)','CASCADE_RUN_STATUS_IDLE',1,3,'rA1');
+                INSERT INTO conversation_summaries VALUES('\(convB)','CASCADE_RUN_STATUS_IDLE',1,3,'rB1');
+                """,
+                nil, nil, nil
+            ) == SQLITE_OK)
+            sqlite3_close(sumDB)
+            try writeNativeStepsDB(root: root, conversationID: convA, steps: [(0, 14, 3), (1, 132, 2), (2, 15, 3)])
+            try writeNativeStepsDB(root: root, conversationID: convB, steps: [(0, 14, 3), (1, 132, 2), (2, 15, 3)])
+
+            _ = try await store.recordCompletionEvidence(.init(
+                runID: run.id, invocation: callA, instance: devA,
+                candidate: .init(kind: .stopCandidate, nativeTurnID: "step-0", transcriptPath: transcriptA.path, text: "Branch A bg", hasPendingWork: true)
+            ))
+            _ = try await store.recordCompletionEvidence(.init(
+                runID: run.id, invocation: callB, instance: devB,
+                candidate: .init(kind: .stopCandidate, nativeTurnID: "step-0", transcriptPath: transcriptB.path, text: "Branch B bg", hasPendingWork: true)
+            ))
+
+            // Reload through a fresh store to simulate Host restart marking both branches .uncertain.
+            let restarted = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
+            _ = try await restarted.reconcile([.init(devA), .init(devB)])
+            let restored = try #require(await restarted.snapshot().runs.first { $0.id == run.id })
+            #expect(restored.status == .paused)
+
+            let branchBInspectCount = LockIsolated(0)
+            let mutatedA = LockIsolated(false)
+            let recovery = AgentWorkflowResultRecovery(
+                store: restarted,
+                inspect: { $0 },
+                inspectReadiness: { $0 },
+                inspectActiveSession: { candidate in
+                    if mode != "unchanged-both-resume", candidate.paneID == "%2" {
+                        let count = branchBInspectCount.withValue { value -> Int in
+                            value += 1
+                            return value
+                        }
+                        // Call 1: recover(); Call 2: service.resume status check; Call 3: B's verifyActiveBackgroundMonitoringBeforeCommit
+                        // (at this point A has ALREADY finished verifyActiveBackgroundMonitoringBeforeCommit!).
+                        if count == 3 {
+                            switch mode {
+                            case "manual-input-on-A":
+                                let handle = try FileHandle(forWritingTo: transcriptA)
+                                defer { try? handle.close() }
+                                try handle.seekToEnd()
+                                let manualLine = #"{"step_index":3,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\nContinue manually on A\n</USER_REQUEST>"}"# + "\n"
+                                try handle.write(contentsOf: Data(manualLine.utf8))
+                            case "presence-switched-on-A":
+                                // Same PID switched to a new conversation via /new; JSONL, SQLite, and Host cache remain untouched.
+                                presenceA.setValue(.verified(UUID().uuidString.lowercased(), configurationRoot: root.path))
+                            case "unflushed-user-input-on-A":
+                                // SQLite-only unflushed USER_INPUT (step_type=14, status=2); JSONL stays completely untouched.
+                                var db: OpaquePointer?
+                                try #require(sqlite3_open(summaryDBPath, &db) == SQLITE_OK)
+                                defer { sqlite3_close(db) }
+                                try #require(sqlite3_exec(
+                                    db,
+                                    "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING', step_count=4, last_modified_time='rA2' WHERE conversation_id='\(convA)';",
+                                    nil, nil, nil
+                                ) == SQLITE_OK)
+                                try writeNativeStepsDB(root: root, conversationID: convA, steps: [(0, 14, 3), (1, 132, 2), (2, 15, 3), (3, 14, 2)])
+                            case "omitted-error-on-A":
+                                // SQLite-only omitted terminal ERROR (step_type=17, status=3); JSONL stays completely untouched.
+                                var db: OpaquePointer?
+                                try #require(sqlite3_open(summaryDBPath, &db) == SQLITE_OK)
+                                defer { sqlite3_close(db) }
+                                try #require(sqlite3_exec(
+                                    db,
+                                    "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=1, step_count=4, last_modified_time='rA2' WHERE conversation_id='\(convA)';",
+                                    nil, nil, nil
+                                ) == SQLITE_OK)
+                                try writeNativeStepsDB(root: root, conversationID: convA, steps: [(0, 14, 3), (1, 132, 2), (2, 15, 3), (3, 17, 3)])
+                            default:
+                                break
+                            }
+                            mutatedA.setValue(true)
+                        }
+                    }
+                    return candidate
+                },
+                provider: { _ in AntigravityPluginCore(sidecar: EchoPluginCore()) },
+                originalProcessHasExited: { _ in false }
+            )
+            let sends = LockIsolated(0)
+            let service = AgentWorkflowService(
+                store: restarted,
+                scan: { _ in [.init(devA), .init(devB)] },
+                schedule: { _ in sends.withValue { $0 += 1 } },
+                resumeStep: { _, _ in sends.withValue { $0 += 1 } },
+                recoverResults: { try await recovery.recover($0) },
+                backgroundRecovery: recovery,
+                now: { now }
+            )
+
+            if mode != "unchanged-both-resume" {
+                do {
+                    _ = try await service.resume(runID: run.id, expectedRevision: restored.revision)
+                    Issue.record("Parallel resume must fail closed at commit boundary for \(mode)")
+                } catch {
+                    #expect(error.localizedDescription.contains("workflow changed"))
+                }
+                #expect(mutatedA.value)
+                #expect(sends.value == 0)
+                let after = try #require(await restarted.snapshot().runs.first { $0.id == run.id })
+                #expect(after.status == .paused && after.revision == restored.revision)
+                #expect(after.invocations.first { $0.id == callA.id }?.status == .uncertain)
+                #expect(after.invocations.first { $0.id == callB.id }?.status == .uncertain)
+            } else {
+                let resumed = try await service.resume(runID: run.id, expectedRevision: restored.revision)
+                #expect(resumed.status == .running)
+                #expect(resumed.invocations.first { $0.id == callA.id }?.status == .running)
+                #expect(resumed.invocations.first { $0.id == callB.id }?.status == .running)
             }
         }
     }

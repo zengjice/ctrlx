@@ -38,6 +38,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
     private let ready: @MainActor @Sendable () -> Bool
     private let supportsDirectoryGuardCheck: @MainActor @Sendable () -> Bool
     private let supportsProjectWorkflowsCheck: @MainActor @Sendable () -> Bool
+    private let supportsRemoteModelsCheck: @MainActor @Sendable () -> Bool
     private let hostHomeDirectoryProvider: @MainActor @Sendable () -> String?
     private let perform: @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
 
@@ -61,6 +62,10 @@ public struct AgentWorkflowEndpoint: Identifiable {
         supportsProjectWorkflowsCheck()
     }
 
+    public var supportsRemoteModels: Bool {
+        supportsRemoteModelsCheck()
+    }
+
     public var hostHomeDirectory: String? {
         hostHomeDirectoryProvider()
     }
@@ -72,6 +77,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
         ready: @escaping @MainActor @Sendable () -> Bool = { true },
         supportsDirectoryGuard: @escaping @MainActor @Sendable () -> Bool = { true },
         supportsProjectWorkflows: @escaping @MainActor @Sendable () -> Bool = { true },
+        supportsRemoteModels: @escaping @MainActor @Sendable () -> Bool = { true },
         hostHomeDirectory: @escaping @MainActor @Sendable () -> String? = { nil },
         perform: @escaping @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
     ) {
@@ -82,6 +88,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
         self.ready = ready
         self.supportsDirectoryGuardCheck = supportsDirectoryGuard
         self.supportsProjectWorkflowsCheck = supportsProjectWorkflows
+        self.supportsRemoteModelsCheck = supportsRemoteModels
         self.hostHomeDirectoryProvider = hostHomeDirectory
         self.perform = perform
     }
@@ -108,6 +115,9 @@ public struct AgentWorkflowEndpoint: Identifiable {
         }
         if operation.requiresProjectWorkflowCapability, !supportsProjectWorkflows {
             throw AgentWorkflowError("Update CtrlX on the Host Mac to use cross-Host Project workflows.")
+        }
+        if operation.requiresRemoteWorkflowModelsCapability, !supportsRemoteModels {
+            throw AgentWorkflowError("Update CtrlX on \(name) to load remote models and effort options.")
         }
         let command = ManageAgentWorkflows(
             operation,
@@ -162,6 +172,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
             ready: { connection?.relayClient.hasReceivedSessionState == true },
             supportsDirectoryGuard: { connection?.relayClient.hostSupportsWorkflowDirectoryGuard == true },
             supportsProjectWorkflows: { connection?.relayClient.hostProjectWorkflowVersion == AgentWorkflowWire.projectWorkflowVersion },
+            supportsRemoteModels: { connection?.relayClient.hostSupportsRemoteWorkflowModels == true },
             hostHomeDirectory: { connection?.relayClient.hostHomeDirectory }
         ) { command in
             guard let connection else { throw ViewerRelayClientError.notConnected }

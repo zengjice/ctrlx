@@ -1576,13 +1576,24 @@ struct AgentWorkflowExecution: Sendable {
         instances: [AgentWorkflowInstance],
         roundLimit: Int? = nil,
         now: Date,
-        reboundInterrupted: [UUID: AgentWorkflowInstance] = [:]
+        reboundInterrupted: [UUID: AgentWorkflowInstance] = [:],
+        resumedBackgroundMonitoringIDs: Set<UUID> = []
     ) throws {
         try run.checkApprovalBeforeResume()
         guard run.status == .paused, now < run.authorizationExpiresAt else {
             throw AgentWorkflowError("Only a paused workflow with valid authorization can continue.")
         }
-        guard !run.invocations.contains(where: { $0.status == .uncertain }) else {
+        for id in resumedBackgroundMonitoringIDs {
+            guard
+                let call = run.invocations.first(where: { $0.id == id }),
+                call.round == run.round,
+                call.status == .uncertain,
+                call.nativeTurnID != nil,
+                run.definition.nodes.first(where: { $0.id == call.nodeID })?.kind == .agent else {
+                throw AgentWorkflowError("The workflow changed. Reload before continuing.")
+            }
+        }
+        guard !run.invocations.contains(where: { $0.status == .uncertain && !resumedBackgroundMonitoringIDs.contains($0.id) }) else {
             throw AgentWorkflowError("Verify uncertain tasks before continuing. They will not be resent.")
         }
         let limit = roundLimit ?? run.roundLimit
@@ -1622,6 +1633,10 @@ struct AgentWorkflowExecution: Sendable {
                 run.invocations[index].instance = current
                 run.invocations[index].delivery.toAgentID = current.id
             }
+        }
+        for index in run.invocations.indices where resumedBackgroundMonitoringIDs.contains(run.invocations[index].id) {
+            run.invocations[index].status = .running
+            run.invocations[index].issue = nil
         }
         run.status = run.finishRequest == nil ? .running : .finishing
         run.automaticRetrySuppressed = nil

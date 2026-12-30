@@ -27,9 +27,14 @@ actor AgentWorkflowDelegatedRuntime {
     typealias BindProvisionedMemberProvider = @Sendable (_ projectID: UUID, _ instance: AgentWorkflowInstance) async throws -> Void
     typealias LocalOccupancyProvider = @Sendable () async throws -> Set<AgentID>
     typealias CatalogProvider = @Sendable () async throws -> [AgentWorkflowInstance]
-    typealias LaunchCatalogProvider = @Sendable () async throws -> AgentWorkflowLaunchCatalog
+    typealias LaunchCatalogProvider = @Sendable (
+        _ pluginID: String?,
+        _ providerID: String?,
+        _ workingDirectory: String?,
+        _ refresh: Bool
+    ) async throws -> AgentWorkflowLaunchCatalog
     typealias InspectProvider = @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
-    typealias LoadModelsProvider = @Sendable (AgentWorkflowInstance) async throws -> AgentModelSnapshot
+    typealias LoadModelsProvider = @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot
     typealias ConfigureModelProvider = @Sendable (
         AgentWorkflowInstance,
         AgentModelSelection,
@@ -84,10 +89,10 @@ actor AgentWorkflowDelegatedRuntime {
         localOccupiedAgents: @escaping LocalOccupancyProvider,
         checkInputOwner: @escaping @Sendable (AgentID) async throws -> Void = { _ in },
         refreshCatalog: @escaping CatalogProvider,
-        launchCatalog: @escaping LaunchCatalogProvider = { AgentWorkflowLaunchCatalog(engines: [], sessions: []) },
+        launchCatalog: @escaping LaunchCatalogProvider = { _, _, _, _ in AgentWorkflowLaunchCatalog(engines: [], sessions: []) },
         inspectInput: @escaping InspectProvider,
         inspectForFollowUp: InspectProvider? = nil,
-        loadModels: @escaping LoadModelsProvider = { _ in
+        loadModels: @escaping LoadModelsProvider = { _, _ in
             throw AgentWorkflowError("Step model configuration is unavailable on this Participant Host.")
         },
         configureModel: @escaping ConfigureModelProvider = { _, _, _ in
@@ -147,18 +152,24 @@ actor AgentWorkflowDelegatedRuntime {
                 let instances = reserved.isEmpty
                     ? []
                     : try await refreshCatalog().filter { reserved.contains($0.agentID) }
+                try await requireAuthorization(caller: caller, projectID: projectID)
                 return RemoteWorkflowResponse(
                     instances: instances,
-                    homeDirectory: homeDirectory()
+                    homeDirectory: homeDirectory(),
+                    supportsRemoteModels: true
                 )
             }
             let allowedMembers = try await projectMembers(projectID)
             let instances = try await refreshCatalog().filter { allowedMembers.contains($0.agentID) }
-            let launch = try? await launchCatalog()
+            let launch = try? await launchCatalog(nil, nil, nil, false)
+            let currentAllowedMembers = try await projectMembers(projectID)
+            let authorizedInstances = instances.filter { currentAllowedMembers.contains($0.agentID) }
+            try await requireAuthorization(caller: caller, projectID: projectID)
             return RemoteWorkflowResponse(
-                instances: instances,
+                instances: authorizedInstances,
                 homeDirectory: homeDirectory(),
-                launchCatalog: launch
+                launchCatalog: launch,
+                supportsRemoteModels: true
             )
 
         case let .reserve(projectID, runID, agentIDs, authorizationExpiresAt):
@@ -331,6 +342,59 @@ actor AgentWorkflowDelegatedRuntime {
             let candidate = try AgentWorkflowCandidate.parse(from: manifestText)
             try await candidate.verify(in: directory)
             return RemoteWorkflowResponse(verifiedCandidate: true)
+
+        case let .launchModelCatalog(projectID, pluginID, providerID, refresh, workingDirectory):
+            try await requireAuthorization(caller: caller, projectID: projectID)
+            _ = try await projectMembers(projectID)
+            let trimmedPlugin = pluginID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPlugin.isEmpty else {
+                throw AgentWorkflowError("Choose an Agent engine before loading remote models.")
+            }
+            let catalog = try await launchCatalog(trimmedPlugin, providerID, workingDirectory, refresh)
+            _ = try await projectMembers(projectID)
+            try await requireAuthorization(caller: caller, projectID: projectID)
+            return RemoteWorkflowResponse(launchCatalog: catalog, supportsRemoteModels: true)
+
+        case let .instanceModels(projectID, instance, refresh):
+            try await requireAuthorization(caller: caller, projectID: projectID)
+            guard instance.hostID == delegatedStore.hostID else {
+                throw AgentWorkflowError("The requested Agent does not belong to this Participant Host.")
+            }
+            let allowedMembers = try await projectMembers(projectID)
+            guard allowedMembers.contains(instance.agentID) else {
+                throw AgentWorkflowError("This Agent no longer belongs to the authorized Project.")
+            }
+            let liveInstances = try await refreshCatalog()
+            guard let live = liveInstances.first(where: { $0.agentID == instance.agentID && $0.pluginID == instance.pluginID }) else {
+                throw AgentWorkflowError("This Agent is no longer available on this Participant Host. Refresh the Agent list.")
+            }
+            guard
+                live.matchesProcess(instance),
+                instance.conversationID.isEmpty || live.conversationID == instance.conversationID else {
+                throw AgentWorkflowError("The Agent restarted or changed conversations. Refresh the Agent list before choosing a model.")
+            }
+            let snapshot = try await loadModels(live, refresh)
+            guard snapshot.runtimeID == instance.processRuntimeID else {
+                throw AgentWorkflowError("The Agent restarted. Refresh the Agent list before choosing a model.")
+            }
+            if !instance.conversationID.isEmpty, let snapshotConversation = snapshot.conversationID {
+                guard snapshotConversation == instance.conversationID else {
+                    throw AgentWorkflowError("The Agent changed conversations. Refresh the Agent list before choosing a model.")
+                }
+            }
+            let postLiveInstances = try await refreshCatalog()
+            guard
+                let postLive = postLiveInstances.first(where: { $0.agentID == instance.agentID && $0.pluginID == instance.pluginID }),
+                postLive.matchesProcess(instance),
+                instance.conversationID.isEmpty || postLive.conversationID == instance.conversationID else {
+                throw AgentWorkflowError("The Agent restarted or changed conversations. Refresh the Agent list before choosing a model.")
+            }
+            let postAllowedMembers = try await projectMembers(projectID)
+            guard postAllowedMembers.contains(instance.agentID) else {
+                throw AgentWorkflowError("This Agent no longer belongs to the authorized Project.")
+            }
+            try await requireAuthorization(caller: caller, projectID: projectID)
+            return RemoteWorkflowResponse(modelSnapshot: snapshot, supportsRemoteModels: true)
         }
     }
 
@@ -535,7 +599,7 @@ actor AgentWorkflowDelegatedRuntime {
             if let modelSelection = request.modelSelection {
                 _ = modelSelection
                 do {
-                    let snapshot = try await loadModels(delegated.instance)
+                    let snapshot = try await loadModels(delegated.instance, false)
                     guard snapshot.runtimeID == delegated.instance.processRuntimeID else {
                         throw AgentWorkflowError("The Agent restarted before configuring its model.")
                     }

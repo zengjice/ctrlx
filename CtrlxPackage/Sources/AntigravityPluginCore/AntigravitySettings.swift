@@ -331,4 +331,16 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
         guard !data.isEmpty else { return AntigravitySettings() }
         return (try? JSONDecoder().decode(AntigravitySettings.self, from: data)) ?? AntigravitySettings()
     }
+
+    public static func decodeStrict(from data: Data) throws -> AntigravitySettings {
+        guard !data.isEmpty else { return AntigravitySettings() }
+        let object = try JSONSerialization.jsonObject(with: data)
+        guard let dict = object as? [String: Any] else {
+            throw AgentProviderError("Antigravity settings must be a valid JSON object.")
+        }
+        if let rawProviders = dict["providers"], !(rawProviders is [[String: Any]]) {
+            throw AgentProviderError("Antigravity providers must be an array.")
+        }
+        return try JSONDecoder().decode(AntigravitySettings.self, from: data)
+    }
 }

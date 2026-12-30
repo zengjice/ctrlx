@@ -507,7 +507,7 @@ struct AgentWorkflowAutoCreateTests {
             store: store,
             scan: { _ in [devObs] },
             schedule: { _ in },
-            launchCatalog: { _, _, _ in expectedCatalog },
+            launchCatalog: { _, _, _, _ in expectedCatalog },
             validateAutoCreateRoles: { _, _ in [revRole: .init(maximumInputBytes: 100_000)] },
             now: { now }
         )

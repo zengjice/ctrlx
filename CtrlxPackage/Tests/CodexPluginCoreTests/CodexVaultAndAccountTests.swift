@@ -2938,6 +2938,265 @@ import Testing
                 #expect(calls.value == callsBeforeRelative + 2)
             }
         }
+
+        @Test("AC-2 / D2: Unconfigured Codex Auto falls back to Official default, honors explicit -c model_provider override without official marker, and fails closed on corrupt registry or removed custom default")
+        func unconfiguredCodexOfficialFallbackPassthroughExceptionAndFailClosed() async throws {
+            let root = URL(fileURLWithPath: "/tmp/cx-ac2-codex-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            let boundDir = root.appendingPathComponent("bound", isDirectory: true)
+            try FileManager.default.createDirectory(at: boundDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let c1 = try registry.allocateAccount(pluginID: "codex", alias: "Work")
+            try registry.registerAccount(c1)
+            try registry.bindProject(pluginID: "codex", directory: boundDir.path, identifier: c1.id)
+
+            try await withDependencies {
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+            } operation: {
+                let core = CodexPluginCore()
+                try await core.initialize(
+                    PluginEnv(
+                        pluginRoot: root,
+                        stateDir: root,
+                        appVersion: "1.0.0",
+                        settings: try JSONEncoder().encode(CodexSettings(commandPath: "codex", exportTelemetry: false)),
+                        marketplaceSource: root
+                    ),
+                    host: DummyPluginHost()
+                )
+
+                // 1. Unconfigured Auto in unbound dir -> Official default ("openai") with full scrub & pin.
+                let official = try #require(try await core.commandForLaunch(projectPath: root.path, providerID: nil))
+                #expect(official.args.prefix(2).elementsEqual(["-c", #"model_provider="openai""#]))
+                #expect(official.env[AgentProviderEnvironment.markerKey] == CodexSettings.builtInProviderID)
+                #expect(official.unsetEnvironment.contains("OPENAI_API_KEY"))
+                #expect(official.unsetEnvironment.contains("OPENAI_BASE_URL"))
+                #expect(official.unsetEnvironment.contains("CODEX_API_KEY"))
+                #expect(official.unsetEnvironment.contains("CODEX_HOME"))
+
+                // 2. Decision 2: Unconfigured Auto with explicit `-c model_provider="custom"` passthrough
+                //    preserves user override, scrubs conflicting official env vars, and leaves marker unset.
+                let explicitOverride = try #require(try await core.commandForLaunch(
+                    projectPath: root.path,
+                    providerID: nil,
+                    overridingArguments: ["-c", #"model_provider="custom""#, "--search"]
+                ))
+                #expect(explicitOverride.args == ["-c", #"model_provider="custom""#, "--search"])
+                #expect(!explicitOverride.args.contains(#"model_provider="openai""#))
+                #expect(explicitOverride.env[AgentProviderEnvironment.markerKey] == nil)
+                #expect(explicitOverride.unsetEnvironment.contains(AgentProviderEnvironment.markerKey))
+                #expect(explicitOverride.unsetEnvironment.contains("OPENAI_API_KEY"))
+                #expect(explicitOverride.unsetEnvironment.contains("OPENAI_BASE_URL"))
+                #expect(explicitOverride.unsetEnvironment.contains("CODEX_API_KEY"))
+                #expect(explicitOverride.unsetEnvironment.contains("CODEX_HOME"))
+
+                // 3. Preserved path: `--here` project binding still wins over Official default.
+                let bound = try #require(try await core.commandForLaunch(projectPath: boundDir.path, providerID: nil))
+                #expect(bound.env[AgentProviderEnvironment.markerKey] == c1.providerID)
+                #expect(bound.env["CODEX_HOME"] == c1.path)
+
+                // 4. Fail-closed: Deleted custom defaultProviderID MUST throw, never silently switch to Official.
+                _ = await core.applySettings(try JSONEncoder().encode(CodexSettings(
+                    commandPath: "codex",
+                    exportTelemetry: false,
+                    defaultProviderID: "removed-custom"
+                )))
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await core.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+
+                // 5. Fail-closed: Corrupt accounts.json MUST throw, never silently switch to Official.
+                _ = await core.applySettings(try JSONEncoder().encode(CodexSettings(commandPath: "codex", exportTelemetry: false)))
+                try Data("{ not valid json".utf8).write(to: registry.accountsFileURL, options: .atomic)
+                await #expect(throws: Error.self) {
+                    _ = try await core.commandForLaunch(projectPath: boundDir.path, providerID: nil)
+                }
+            }
+        }
+
+        @Test("R01: Corrupt or 0-byte Codex settings fail closed on launch while absent settings uses Official default")
+        func r01CorruptAndEmptySettingsFailClosedWhileMissingSettingsUsesOfficialDefault() async throws {
+            let root = URL(fileURLWithPath: "/tmp/cx-r01-codex-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            try await withDependencies {
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+            } operation: {
+                // 1. Corrupt `providers: {}` must NOT silently fall back to Official "openai".
+                let corruptCore = CodexPluginCore()
+                try await corruptCore.initialize(
+                    PluginEnv(
+                        pluginRoot: root,
+                        stateDir: root,
+                        appVersion: "1.0.0",
+                        settings: Data(#"{"default_provider_id":"team","providers":{}}"#.utf8),
+                        marketplaceSource: root
+                    ),
+                    host: DummyPluginHost()
+                )
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await corruptCore.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+
+                // 2. Non-empty whitespace sentinel (representing existing 0-byte settings.json) fails closed.
+                let zeroByteCore = CodexPluginCore()
+                try await zeroByteCore.initialize(
+                    PluginEnv(
+                        pluginRoot: root,
+                        stateDir: root,
+                        appVersion: "1.0.0",
+                        settings: Data(" ".utf8),
+                        marketplaceSource: root
+                    ),
+                    host: DummyPluginHost()
+                )
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await zeroByteCore.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+
+                // 3. Invalid `applySettings` returns `.error` and keeps fail-closed state; valid `applySettings` recovers.
+                let badApply = await corruptCore.applySettings(Data(#"{"default_provider_id":"team","providers":{}}"#.utf8))
+                if case .error = badApply {
+                    // Expected
+                } else {
+                    Issue.record("Expected applySettings to reject malformed providers object")
+                }
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await corruptCore.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+                let goodApply = await corruptCore.applySettings(try JSONEncoder().encode(CodexSettings(commandPath: "codex", exportTelemetry: false)))
+                if case .applied = goodApply {
+                    // Expected
+                } else {
+                    Issue.record("Expected valid applySettings to succeed")
+                }
+                let recovered = try #require(try await corruptCore.commandForLaunch(projectPath: root.path, providerID: nil))
+                #expect(recovered.env[AgentProviderEnvironment.markerKey] == CodexSettings.builtInProviderID)
+
+                // 4. Fresh install (`Data()`, representing absent settings.json ENOENT) launches Official default cleanly.
+                let freshCore = CodexPluginCore()
+                try await freshCore.initialize(
+                    PluginEnv(
+                        pluginRoot: root,
+                        stateDir: root,
+                        appVersion: "1.0.0",
+                        settings: Data(),
+                        marketplaceSource: root
+                    ),
+                    host: DummyPluginHost()
+                )
+                let freshLaunch = try #require(try await freshCore.commandForLaunch(projectPath: root.path, providerID: nil))
+                #expect(freshLaunch.args.prefix(2).elementsEqual(["-c", #"model_provider="openai""#]))
+                #expect(freshLaunch.env[AgentProviderEnvironment.markerKey] == CodexSettings.builtInProviderID)
+
+                // 5. R01 (Round 2): Valid boot -> GUI `applySettings` rejection preserves valid state,
+                //    while external `reloadSettingsFromDisk` corruption blocks launch until valid reload.
+                let badGUISave = await freshCore.applySettings(Data(#"{"default_provider_id":"team","providers":{}}"#.utf8))
+                if case .error = badGUISave {
+                    // Expected
+                } else {
+                    Issue.record("Expected GUI applySettings to reject malformed settings")
+                }
+                let stillWorksAfterGUIRollback = try #require(try await freshCore.commandForLaunch(projectPath: root.path, providerID: nil))
+                #expect(stillWorksAfterGUIRollback.env[AgentProviderEnvironment.markerKey] == CodexSettings.builtInProviderID)
+
+                let badExternalReload = await freshCore.reloadSettingsFromDisk(Data(#"{"default_provider_id":"team","providers":{}}"#.utf8))
+                if case .error = badExternalReload {
+                    // Expected
+                } else {
+                    Issue.record("Expected external reloadSettingsFromDisk to reject malformed settings")
+                }
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await freshCore.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+
+                let recoveredExternalReload = await freshCore.reloadSettingsFromDisk(Data("{}".utf8))
+                if case .applied = recoveredExternalReload {
+                    // Expected
+                } else {
+                    Issue.record("Expected valid external reload to recover launch")
+                }
+                let recoveredAgain = try #require(try await freshCore.commandForLaunch(projectPath: root.path, providerID: nil))
+                #expect(recoveredAgain.env[AgentProviderEnvironment.markerKey] == CodexSettings.builtInProviderID)
+            }
+        }
+
+        @Test("R01 (Round 3): Codex external reload provider-sync error blocks launch until valid reload while GUI save failure preserves valid state")
+        func r01Round3CodexExternalReloadProviderSyncErrorBlocksLaunchAndPreservesGUIRollback() async throws {
+            let root = URL(fileURLWithPath: "/tmp/cx-r01-r3-codex-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let badProviderSettings = try JSONEncoder().encode(CodexSettings(
+                commandPath: "codex",
+                exportTelemetry: false,
+                providers: [
+                    .init(
+                        id: "bad-url",
+                        name: "Bad URL",
+                        baseURL: "ftp://invalid.example",
+                        model: "gpt-5.4",
+                        environmentKey: "OPENAI_API_KEY"
+                    ),
+                ],
+                defaultProviderID: "bad-url"
+            ))
+
+            try await withDependencies {
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[CodexProviderConfigurationClient.self].synchronize = { _, _, profiles in
+                    if profiles.contains(where: { $0.baseURL.hasPrefix("ftp://") }) {
+                        throw AgentProviderError("Unsupported Codex provider URL scheme.")
+                    }
+                }
+            } operation: {
+                let core = CodexPluginCore()
+                try await core.initialize(
+                    PluginEnv(
+                        pluginRoot: root,
+                        stateDir: root,
+                        appVersion: "1.0.0",
+                        settings: Data(),
+                        marketplaceSource: root
+                    ),
+                    host: DummyPluginHost()
+                )
+                #expect(try await core.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "openai")
+
+                // Preserved path: GUI `applySettings` returns `.error(field: "providers", ...)` without breaking active settings.
+                let guiRejected = await core.applySettings(badProviderSettings)
+                if case let .error(field, _) = guiRejected {
+                    #expect(field == "providers")
+                } else {
+                    Issue.record("Expected providers error from applySettings")
+                }
+                #expect(try await core.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "openai")
+
+                // External disk reload with the same provider-sync failure MUST fail closed.
+                let reloadRejected = await core.reloadSettingsFromDisk(badProviderSettings)
+                if case let .error(field, _) = reloadRejected {
+                    #expect(field == "providers")
+                } else {
+                    Issue.record("Expected providers error from reloadSettingsFromDisk")
+                }
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await core.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+
+                // Valid reload recovers launch cleanly.
+                let recoveredReload = await core.reloadSettingsFromDisk(Data("{}".utf8))
+                if case .applied = recoveredReload {
+                    // Expected
+                } else {
+                    Issue.record("Expected valid reload to recover Codex launch")
+                }
+                #expect(try await core.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "openai")
+            }
+        }
     }
 
     private actor DummyPluginHost: PluginHost {

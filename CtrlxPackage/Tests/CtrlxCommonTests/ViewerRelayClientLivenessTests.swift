@@ -136,13 +136,72 @@ struct ViewerRelayClientLivenessTests {
             paneStates: [:],
             homeDirectory: "/Users/remote-host",
             agentWorkflowVersion: AgentWorkflowWire.version,
-            supportsWorkflowDirectoryGuard: true
+            supportsWorkflowDirectoryGuard: true,
+            projectWorkflowProtocolVersion: AgentWorkflowWire.projectWorkflowVersion,
+            supportsRemoteWorkflowModels: true
         )))
-        try #require(await waitUntil { client.hostSupportsWorkflowDirectoryGuard && client.hostHomeDirectory == "/Users/remote-host" })
+        try #require(await waitUntil {
+            client.hostSupportsWorkflowDirectoryGuard
+                && client.hostHomeDirectory == "/Users/remote-host"
+                && client.hostSupportsRemoteWorkflowModels
+        })
 
+        // Disconnect resets remote-model capability; reconnecting to an older v1 Host omitting
+        // `supportsRemoteWorkflowModels` must fail closed before sending any remote model RPC (#5).
         try await upgrades.send(.hostDisconnected)
         try #require(await waitUntil { !client.isHostConnected })
         #expect(!client.hostSupportsWorkflowDirectoryGuard)
+        #expect(!client.hostSupportsRemoteWorkflowModels)
+
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "")))
+        try #require(await waitUntil { client.isHostConnected })
+        try await upgrades.send(.sessionState(.init(
+            pairId: "workflow-pair",
+            paneStates: [:],
+            agentWorkflowVersion: AgentWorkflowWire.version,
+            projectWorkflowProtocolVersion: AgentWorkflowWire.projectWorkflowVersion
+        )))
+        try #require(await waitUntil { client.hasReceivedSessionState && client.hostProjectWorkflowVersion == AgentWorkflowWire.projectWorkflowVersion })
+        #expect(!client.hostSupportsRemoteWorkflowModels)
+
+        let oldLaunchResult = await client.sendCommand(
+            ManageAgentWorkflows(
+                .remoteLaunchModelCatalog(
+                    projectID: UUID(),
+                    targetHostID: UUID(),
+                    pluginID: "codex",
+                    providerID: nil,
+                    refresh: false,
+                    workingDirectory: "/work/shared"
+                ),
+                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+            ),
+            paneId: ""
+        )
+        if case let .failure(error) = oldLaunchResult {
+            #expect(error.localizedDescription.contains("Update the Host Mac"))
+        } else {
+            Issue.record("Expected downgraded v1 Host without supportsRemoteWorkflowModels to reject remoteLaunchModelCatalog before sending")
+        }
+
+        let oldDelegatedResult = await client.sendCommand(
+            ManageAgentWorkflows(
+                .remoteWorkflow(.launchModelCatalog(
+                    projectID: UUID(),
+                    pluginID: "codex",
+                    providerID: nil,
+                    refresh: false,
+                    workingDirectory: "/work/shared"
+                )),
+                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+            ),
+            paneId: ""
+        )
+        if case let .failure(error) = oldDelegatedResult {
+            #expect(error.localizedDescription.contains("Update the Host Mac"))
+        } else {
+            Issue.record("Expected downgraded v1 Host without supportsRemoteWorkflowModels to reject delegated launchModelCatalog before sending")
+        }
         #expect(client.hostHomeDirectory == nil)
     }
 

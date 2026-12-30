@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import CSQLite
 import CtrlxCommon
 import CtrlxEncryption
 import CtrlxNetworking
@@ -7,6 +8,7 @@ import CtrlxPluginProtocol
 import Dependencies
 import Foundation
 import Testing
+@testable import AntigravityPluginCore
 @testable import CtrlxServerFeature
 
 struct CrossHostProjectWorkflowTests {
@@ -1141,7 +1143,7 @@ struct CrossHostProjectWorkflowTests {
             refreshCatalog: { [instBP, instBQ] },
             inspectInput: { $0 },
             inspectForFollowUp: { $0 },
-            loadModels: { inst in
+            loadModels: { inst, _ in
                 AgentModelSnapshot(
                     runtimeID: inst.processRuntimeID,
                     models: [],
@@ -4767,7 +4769,995 @@ struct CrossHostProjectWorkflowTests {
         #expect(localRun.status == .running)
     }
 
+    @Test("Cross-Host remote model queries return Host B models for shared directory, enforce auth/membership/restart/version, and never fall back to Host A")
+    func crossHostRemoteModelQueriesEnforceDelegationMembershipCapabilityAndRestartSafety() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-xw-remote-models-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let projectP = UUID()
+        let hostA = UUID()
+        let hostB = UUID()
+        let hostOld = UUID()
+        let sharedDir = "/work/shared"
+
+        let (_, rtB1) = makePeer(pid: 941)
+        let paneBUUID = UUID()
+        let obsB1 = makeObservation(pid: 941, runtimeID: rtB1, paneID: "%1", paneUUID: paneBUUID, displayName: "Agent B", workingDirectory: sharedDir)
+        let storeB = AgentWorkflowStore(fileURL: root.appendingPathComponent("b.json"), hostID: hostB)
+        let instB1 = try await storeB.reconcile([obsB1])[0]
+
+        let liveObsB = LockIsolated(obsB1)
+        let allowed = AllowedProjectsBox(allowed: [projectP])
+        let membership = MembershipBox(members: [.init(hostID: hostB, paneID: paneBUUID)])
+        let gateB = AgentWorkflowInputGate(now: { now })
+        let delegatedB = AgentWorkflowDelegatedStore(fileURL: root.appendingPathComponent("db.json"), hostID: hostB, inputGate: gateB, now: { now })
+        let callerA = DelegatedWorkflowCaller(pairID: "pair-A", publicKey: "key-A", keyID: "kid-A")
+
+        let hostALaunchCalls = LockIsolated(0)
+        let hostAModelCalls = LockIsolated(0)
+        let hostBLaunchObservedDirs = LockIsolated<[String?]>([])
+        let hostBModels = [AgentModelOption(id: "gpt-b-account", name: "Host B Model", efforts: ["medium", "xhigh"], defaultEffort: "xhigh")]
+        let hostAModels = [AgentModelOption(id: "gpt-a-account", name: "Host A Model", efforts: ["low"], defaultEffort: "low")]
+
+        let runtimeB = AgentWorkflowDelegatedRuntime(
+            delegatedStore: delegatedB,
+            gate: gateB,
+            temporaryDirectory: root.appendingPathComponent("btmp"),
+            isAuthorized: { _, pid in await allowed.contains(pid) },
+            projectMembers: { pid in
+                guard pid == projectP else { return [] }
+                return await membership.allMembers()
+            },
+            localOccupiedAgents: { [] },
+            refreshCatalog: { try await storeB.reconcile([liveObsB.value]) },
+            launchCatalog: { pluginID, providerID, workingDirectory, _ in
+                if pluginID != nil {
+                    hostBLaunchObservedDirs.withValue { $0.append(workingDirectory) }
+                }
+                return AgentWorkflowLaunchCatalog(
+                    engines: [.init(id: "codex", name: "Codex", providers: [.init(id: "acct-b", name: "Account B")], defaultProviderID: nil, supportsLaunchModelSelection: true)],
+                    sessions: [],
+                    models: pluginID == nil ? nil : hostBModels,
+                    modelsUnavailableReason: providerID == "broken" ? "Provider broken on B" : nil
+                )
+            },
+            inspectInput: { $0 },
+            loadModels: { instance, _ in
+                AgentModelSnapshot(
+                    runtimeID: instance.processRuntimeID,
+                    models: hostBModels,
+                    selection: .init(model: "gpt-b-account", effort: "xhigh"),
+                    unavailableReason: nil
+                )
+            },
+            submit: { _, _, _, beforeWrite, _ in try beforeWrite { } },
+            now: { now }
+        )
+
+        let peerClient = RemoteWorkflowPeerClient(
+            catalog: { hostID, pid, runID in
+                if hostID == hostOld {
+                    // Simulate older Participant Host omitting `supportsRemoteModels`.
+                    return RemoteWorkflowResponse(instances: [], homeDirectory: "/Users/old", launchCatalog: .init(engines: [], sessions: []))
+                }
+                return try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA)
+            },
+            reserve: { _, pid, runID, agentIDs, exp in
+                _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
+            },
+            releaseReservation: { _, runID in
+                _ = try await runtimeB.handle(.releaseReservation(runID: runID), caller: callerA)
+            },
+            dispatchInvocation: { _, req in try #require(try await runtimeB.handle(.dispatchInvocation(req), caller: callerA).invocation) },
+            invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
+            invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
+            verifyCandidate: { _, _, _, _ in },
+            launchModelCatalog: { hostID, pid, pluginID, providerID, refresh, workingDirectory in
+                if hostID == hostOld {
+                    throw AgentWorkflowError("Update CtrlX on Old Mac to load remote models and effort options.")
+                }
+                let resp = try await runtimeB.handle(
+                    .launchModelCatalog(projectID: pid, pluginID: pluginID, providerID: providerID, refresh: refresh, workingDirectory: workingDirectory),
+                    caller: callerA
+                )
+                return try #require(resp.launchCatalog)
+            },
+            instanceModels: { hostID, pid, instance, refresh in
+                if hostID == hostOld {
+                    throw AgentWorkflowError("Update CtrlX on Old Mac to load remote models and effort options.")
+                }
+                let resp = try await runtimeB.handle(
+                    .instanceModels(projectID: pid, instance: instance, refresh: refresh),
+                    caller: callerA
+                )
+                return try #require(resp.modelSnapshot)
+            }
+        )
+
+        let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA)
+        let (_, rtA) = makePeer(pid: 940)
+        let obsA = makeObservation(pid: 940, runtimeID: rtA, paneID: "%1", displayName: "Agent A", workingDirectory: sharedDir)
+        let instA = try await storeA.reconcile([obsA])[0]
+
+        let serviceA = AgentWorkflowService(
+            store: storeA,
+            scan: { _ in [obsA] },
+            schedule: { _ in },
+            models: { inst, _ in
+                hostAModelCalls.withValue { $0 += 1 }
+                return AgentModelSnapshot(runtimeID: inst.processRuntimeID, models: hostAModels, selection: .init(model: "gpt-a-account", effort: "low"), unavailableReason: nil)
+            },
+            launchCatalog: { _, _, _, _ in
+                hostALaunchCalls.withValue { $0 += 1 }
+                return AgentWorkflowLaunchCatalog(engines: [], sessions: [], models: hostAModels)
+            },
+            remotePeerClient: peerClient,
+            verifyProjectMembership: { pid, required in
+                guard pid == projectP else { throw AgentWorkflowError("Project not found") }
+                for member in required {
+                    guard await membership.contains(member) else {
+                        throw AgentWorkflowError("Agent no longer belongs to this Project.")
+                    }
+                }
+            },
+            projectCatalogProvider: { pid in
+                let respB = try await peerClient.catalog(hostB, pid, nil)
+                let respOld = try await peerClient.catalog(hostOld, pid, nil)
+                return AgentWorkflowProjectCatalog(
+                    projectID: pid,
+                    instances: [instA] + (respB.instances ?? []),
+                    hosts: [
+                        .init(hostID: hostA, hostName: "Mac A", isConnected: true, isAuthorized: true, supportsRemoteModels: true),
+                        .init(hostID: hostB, hostName: "Mac B", isConnected: true, isAuthorized: true, launchCatalog: respB.launchCatalog, supportsRemoteModels: respB.supportsRemoteModels ?? false),
+                        .init(hostID: hostOld, hostName: "Old Mac", isConnected: true, isAuthorized: true, launchCatalog: respOld.launchCatalog, supportsRemoteModels: respOld.supportsRemoteModels ?? false),
+                    ]
+                )
+            },
+            now: { now }
+        )
+
+        // 1. Mobile Viewer paired ONLY with Coordinator A fetches projectCatalog -> sees capability on B and `false` on Old Mac.
+        let catResp = try await serviceA.handle(
+            ManageAgentWorkflows(.projectCatalog(projectID: projectP), expectedHostID: hostA, projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion)
+        )
+        #expect(catResp.projectCatalog?.hostStatus(for: hostB)?.supportsRemoteModels == true)
+        #expect(catResp.projectCatalog?.hostStatus(for: hostOld)?.supportsRemoteModels == false)
+
+        // 2. Remote launch model query for `/work/shared` returns Host B's models & efforts (NOT Host A's).
+        let remoteLaunchResp = try await serviceA.handle(
+            ManageAgentWorkflows(
+                .remoteLaunchModelCatalog(
+                    projectID: projectP,
+                    targetHostID: hostB,
+                    pluginID: "codex",
+                    providerID: nil,
+                    refresh: true,
+                    workingDirectory: sharedDir
+                ),
+                expectedHostID: hostA,
+                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+            )
+        )
+        #expect(remoteLaunchResp.launchCatalog?.models == hostBModels)
+        #expect(hostBLaunchObservedDirs.value == [sharedDir])
+        #expect(hostALaunchCalls.value == 0)
+
+        // 3. Remote bound Agent model query returns Host B's live model snapshot (NOT Host A's).
+        let remoteInstResp = try await serviceA.handle(
+            ManageAgentWorkflows(
+                .remoteInstanceModels(projectID: projectP, targetHostID: hostB, instanceID: instB1.id, refresh: true),
+                expectedHostID: hostA,
+                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+            )
+        )
+        #expect(remoteInstResp.modelSnapshot?.models == hostBModels)
+        #expect(remoteInstResp.modelSnapshot?.selection == .init(model: "gpt-b-account", effort: "xhigh"))
+        #expect(hostAModelCalls.value == 0)
+
+        // 4. Legacy v16 client (projectWorkflowVersion == nil) is blocked from remote model queries while local Host A queries still work.
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await serviceA.handle(
+                ManageAgentWorkflows(
+                    .remoteLaunchModelCatalog(projectID: projectP, targetHostID: hostB, pluginID: "codex", providerID: nil, refresh: false, workingDirectory: sharedDir),
+                    expectedHostID: hostA,
+                    projectWorkflowVersion: nil
+                )
+            )
+        }
+        let localModelsResp = try await serviceA.handle(
+            ManageAgentWorkflows(.models(instanceID: instA.id, refresh: false), expectedHostID: hostA, projectWorkflowVersion: nil)
+        )
+        #expect(localModelsResp.modelSnapshot?.models == hostAModels)
+        let hostAModelsAfterLocal = hostAModelCalls.value
+
+        // 5. Old Participant Host fails closed with explicit update error and ZERO fallback to Host A.
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await serviceA.handle(
+                ManageAgentWorkflows(
+                    .remoteLaunchModelCatalog(projectID: projectP, targetHostID: hostOld, pluginID: "codex", providerID: nil, refresh: false, workingDirectory: sharedDir),
+                    expectedHostID: hostA,
+                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                )
+            )
+        }
+        #expect(hostALaunchCalls.value == 0)
+
+        // 6. Agent restart on Host B (new processRuntimeID) fails closed on `.remoteInstanceModels`.
+        let (_, rtB2) = makePeer(pid: 942, startSeconds: 1_700_000_500)
+        liveObsB.setValue(makeObservation(pid: 942, runtimeID: rtB2, paneID: "%1", paneUUID: paneBUUID, displayName: "Agent B", workingDirectory: sharedDir))
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await serviceA.handle(
+                ManageAgentWorkflows(
+                    .remoteInstanceModels(projectID: projectP, targetHostID: hostB, instanceID: instB1.id, refresh: false),
+                    expectedHostID: hostA,
+                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                )
+            )
+        }
+        #expect(hostAModelCalls.value == hostAModelsAfterLocal)
+        liveObsB.setValue(obsB1)
+
+        // 7. Removing Agent B from Project P blocks `.remoteInstanceModels`.
+        await membership.remove(.init(hostID: hostB, paneID: paneBUUID))
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await serviceA.handle(
+                ManageAgentWorkflows(
+                    .remoteInstanceModels(projectID: projectP, targetHostID: hostB, instanceID: instB1.id, refresh: false),
+                    expectedHostID: hostA,
+                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                )
+            )
+        }
+        #expect(hostAModelCalls.value == hostAModelsAfterLocal)
+
+        // 8. Revoking delegation on Host B blocks BOTH `.remoteLaunchModelCatalog` and `.remoteInstanceModels` with zero fallback to Host A.
+        await allowed.revokeAll()
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await serviceA.handle(
+                ManageAgentWorkflows(
+                    .remoteLaunchModelCatalog(projectID: projectP, targetHostID: hostB, pluginID: "codex", providerID: nil, refresh: false, workingDirectory: sharedDir),
+                    expectedHostID: hostA,
+                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                )
+            )
+        }
+        #expect(hostALaunchCalls.value == 0)
+    }
+
+    @Test("Parallel local background-work recovery and remote delegated step preserve local-Host boundary without duplicate remote submission")
+    func parallelLocalBackgroundRecoveryAndRemoteStepPreserveBoundaries() async throws {
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+        } operation: {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-xw-bg-parallel-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let projectP = UUID()
+            let hostA = UUID()
+            let hostB = UUID()
+            let (_, rtA) = makePeer(pid: 945)
+            let (_, rtB) = makePeer(pid: 946)
+            let paneAUUID = UUID()
+            let paneBUUID = UUID()
+            let convA = UUID().uuidString.lowercased()
+            let logsA = root.appendingPathComponent("brain/\(convA)/.system_generated/logs")
+            try FileManager.default.createDirectory(at: logsA, withIntermediateDirectories: true)
+            let transcriptA = logsA.appendingPathComponent("transcript_full.jsonl")
+
+            let obsA = AgentWorkflowObservation(
+                pluginID: "antigravity",
+                processID: 945,
+                processRuntimeID: rtA,
+                workspacePane: .init(serverID: "srv-a", sessionID: UUID(), windowID: UUID(), paneID: paneAUUID),
+                paneID: "%1",
+                conversationID: convA,
+                displayName: "Local AGY A",
+                workingDirectory: root.path,
+                capabilities: .init(maximumInputBytes: 256 * 1_024),
+                readiness: .ready
+            )
+            let obsB = makeObservation(pid: 946, runtimeID: rtB, paneID: "%2", paneUUID: paneBUUID, displayName: "Remote B", workingDirectory: "/work/b")
+
+            let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA)
+            let instA = try await storeA.reconcile([obsA])[0]
+            let storeB = AgentWorkflowStore(fileURL: root.appendingPathComponent("b.json"), hostID: hostB)
+            let instB = try await storeB.reconcile([obsB])[0]
+            _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
+
+            let remoteDispatches = LockIsolated(0)
+            let peerClient = RemoteWorkflowPeerClient(
+                catalog: { _, _, _ in RemoteWorkflowResponse(instances: [instB], homeDirectory: "/Users/bob", supportsRemoteModels: true) },
+                reserve: { _, _, _, _, _ in },
+                releaseReservation: { _, _ in },
+                dispatchInvocation: { _, req in
+                    remoteDispatches.withValue { $0 += 1 }
+                    return RemoteWorkflowInvocationSnapshot(
+                        runID: req.runID,
+                        invocationID: req.invocation.id,
+                        status: .running,
+                        instance: instB,
+                        nativeTurnID: "turn-b-1",
+                        transcriptPath: "/tmp/b.jsonl"
+                    )
+                },
+                invocationStatus: { _, runID, invID in
+                    RemoteWorkflowInvocationSnapshot(
+                        runID: runID,
+                        invocationID: invID,
+                        status: .running,
+                        instance: instB,
+                        nativeTurnID: "turn-b-1",
+                        transcriptPath: "/tmp/b.jsonl"
+                    )
+                },
+                invocationResultText: { _, _, _, _ in AgentWorkflowTextPage(text: "", nextOffset: nil, totalBytes: 0) },
+                controlInvocation: { _, _, runID, invID, _ in
+                    RemoteWorkflowInvocationSnapshot(runID: runID, invocationID: invID, status: .running, instance: instB)
+                },
+                provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
+                verifyCandidate: { _, _, _, _ in }
+            )
+
+            let inspectedRemoteForBg = LockIsolated(false)
+            let recovery = AgentWorkflowResultRecovery(
+                store: storeA,
+                inspect: { inst in
+                    if inst.hostID != hostA { inspectedRemoteForBg.setValue(true) }
+                    return inst
+                },
+                inspectReadiness: { inst in
+                    if inst.hostID != hostA { inspectedRemoteForBg.setValue(true) }
+                    return inst
+                },
+                inspectActiveSession: { inst in
+                    if inst.hostID != hostA { inspectedRemoteForBg.setValue(true) }
+                    return inst
+                },
+                activeSessionCommitGuard: { _ in { true } },
+                provider: { pluginID -> (any AgentWorkflowProviding)? in
+                    pluginID == "antigravity" ? AntigravityPluginCore(sidecar: EchoPluginCore()) : nil
+                },
+                originalProcessHasExited: { _ in false }
+            )
+
+            let serviceA = AgentWorkflowService(
+                store: storeA,
+                scan: { _ in [obsA] },
+                schedule: { _ in },
+                recoverResults: { try await recovery.recover($0) },
+                backgroundRecovery: recovery,
+                remotePeerClient: peerClient,
+                verifyProjectMembership: { _, _ in },
+                now: { now }
+            )
+
+            // Parallel Project P workflow: Start -> [Local AGY Step A, Remote Codex Step B] -> Join.
+            let roleA = UUID()
+            let roleB = UUID()
+            let startNode = AgentWorkflowNode(name: "Start", content: .init(text: "Kickoff"))
+            let stepA = AgentWorkflowNode(name: "Local BG", agentInstanceID: roleA, input: .init(text: "Run local background check"))
+            let stepB = AgentWorkflowNode(name: "Remote Work", agentInstanceID: roleB, input: .init(text: "Remote task"))
+            let join = AgentWorkflowNode(name: "Join", agentInstanceID: roleA, input: .init(text: "Summarize"))
+            var def = AgentWorkflowDefinition(
+                name: "Parallel BG + Remote",
+                hostID: hostA,
+                nodes: [startNode, stepA, stepB, join],
+                edges: [
+                    .init(source: startNode.id, target: stepA.id),
+                    .init(source: startNode.id, target: stepB.id),
+                    .init(source: stepA.id, target: join.id),
+                    .init(source: stepB.id, target: join.id),
+                ],
+                entryNodeID: startNode.id,
+                participants: [.init(agentInstanceID: roleA, name: "A"), .init(agentInstanceID: roleB, name: "B")],
+                projectID: projectP
+            )
+            def.usesRoles = true
+            def.agentTargets = [roleA: instA.target, roleB: instB.target]
+            let saved = try await serviceA.save(def, expectedRevision: nil)
+            let started = try await serviceA.start(
+                definitionID: saved.id,
+                expectedRevision: saved.revision,
+                requestID: UUID(),
+                authorizationExpiresAt: now.addingTimeInterval(3_600)
+            )
+
+            // Prepare both parallel invocations: Local Step A accepted + active background work, Remote Step B `.running` on Host B.
+            var run = try await storeA.update(runID: started.id) { execution in
+                _ = try execution.prepareInvocation(nodeID: startNode.id, now: now)
+                let callA = try execution.prepareInvocation(nodeID: stepA.id, now: now)
+                try execution.beginWriting(invocationID: callA.id, instance: instA, now: now)
+                try execution.didWrite(invocationID: callA.id)
+                try execution.accept(invocationID: callA.id, instance: instA, nativeTurnID: "step-0", transcriptPath: transcriptA.path)
+                let callB = try execution.prepareInvocation(nodeID: stepB.id, now: now)
+                try execution.beginWriting(invocationID: callB.id, instance: instB, now: now)
+                try execution.didWrite(invocationID: callB.id)
+                try execution.accept(invocationID: callB.id, instance: instB, nativeTurnID: "turn-b-1", transcriptPath: "/tmp/b.jsonl")
+            }
+            let callA = try #require(run.invocations.first { $0.nodeID == stepA.id })
+            let callB = try #require(run.invocations.first { $0.nodeID == stepB.id })
+
+            // Write real AGY transcript + summary DB + native steps DB proving Local Step A has active background work.
+            let promptA = callA.submissionText(pluginID: "antigravity")
+            let rowsA: [[String: Any]] = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(promptA)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "bg-task-1"],
+                ["step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Local bg running", "tool_calls": []],
+            ]
+            try rowsA.reduce(into: Data()) { buf, row in
+                try buf.append(JSONSerialization.data(withJSONObject: row))
+                buf.append(10)
+            }.write(to: transcriptA)
+            var sumDB: OpaquePointer?
+            try #require(sqlite3_open(root.appendingPathComponent("conversation_summaries.db").path, &sumDB) == SQLITE_OK)
+            defer { sqlite3_close(sumDB) }
+            try #require(sqlite3_exec(
+                sumDB,
+                "CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time); INSERT INTO conversation_summaries VALUES('\(convA)','CASCADE_RUN_STATUS_IDLE',1,3,'rev-1');",
+                nil, nil, nil
+            ) == SQLITE_OK)
+            let nativeDBPath = root.appendingPathComponent("conversations/\(convA).db")
+            try FileManager.default.createDirectory(at: nativeDBPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var nativeDB: OpaquePointer?
+            try #require(sqlite3_open(nativeDBPath.path, &nativeDB) == SQLITE_OK)
+            defer { sqlite3_close(nativeDB) }
+            try #require(sqlite3_exec(
+                nativeDB,
+                "CREATE TABLE steps(idx,step_type,status); INSERT INTO steps VALUES(0,14,3); INSERT INTO steps VALUES(1,132,2); INSERT INTO steps VALUES(2,15,3);",
+                nil, nil, nil
+            ) == SQLITE_OK)
+
+            _ = try await storeA.recordCompletionEvidence(.init(
+                runID: run.id,
+                invocation: callA,
+                instance: instA,
+                candidate: .init(kind: .stopCandidate, nativeTurnID: "step-0", transcriptPath: transcriptA.path, text: "Local bg running", hasPendingWork: true)
+            ))
+
+            // Pause Local Step A as `.uncertain` while Remote Step B remains `.running` on Host B.
+            run = try await storeA.update(runID: run.id) { execution in
+                execution.waitForResult(invocationID: callA.id, turnID: "step-0", reason: "Host restarted. Verify the native turn before continuing; do not resend.")
+            }
+            #expect(run.status == .paused)
+            #expect(run.invocations.first(where: { $0.id == callA.id })?.status == .uncertain)
+            #expect(run.invocations.first(where: { $0.id == callB.id })?.status == .running)
+
+            // Part A: `serviceA.resume` resumes passive background monitoring on Local Step A (.uncertain -> .running),
+            // leaves Remote Step B `.running` untouched, NEVER inspects Host B via local backgroundRecovery, and causes 0 remote dispatches!
+            let resumed = try await serviceA.resume(runID: run.id, expectedRevision: run.revision)
+            #expect(resumed.status == .running)
+            #expect(resumed.invocations.first(where: { $0.id == callA.id })?.status == .running)
+            #expect(resumed.invocations.first(where: { $0.id == callB.id })?.status == .running)
+            #expect(!inspectedRemoteForBg.value)
+            #expect(remoteDispatches.value == 0)
+
+            // Part B: If Remote Step B becomes `.uncertain` with a pending receipt, local `backgroundRecovery` and `store.resume`
+            // strictly refuse to apply local background-monitoring recovery to a remote Host B invocation.
+            _ = try await storeA.recordCompletionEvidence(.init(
+                runID: run.id,
+                invocation: callB,
+                instance: instB,
+                candidate: .init(kind: .stopCandidate, nativeTurnID: "turn-b-1", transcriptPath: "/tmp/b.jsonl", text: "Remote bg", hasPendingWork: true)
+            ))
+            let pausedRemote = try await storeA.update(runID: run.id) { execution in
+                execution.waitForResult(invocationID: callB.id, turnID: "turn-b-1", reason: "Remote Host B step became uncertain.")
+            }
+            #expect(pausedRemote.status == .paused)
+            #expect(pausedRemote.invocations.first(where: { $0.id == callB.id })?.status == .uncertain)
+            await #expect(throws: AgentWorkflowError.self) {
+                _ = try await serviceA.resume(runID: pausedRemote.id, expectedRevision: pausedRemote.revision)
+            }
+            let afterBlocked = try #require(try await storeA.snapshot().runs.first { $0.id == pausedRemote.id })
+            #expect(afterBlocked.status == .paused)
+            #expect(afterBlocked.invocations.first(where: { $0.id == callB.id })?.status == .uncertain)
+            #expect(!inspectedRemoteForBg.value)
+            #expect(remoteDispatches.value == 0)
+        }
+    }
+
+    @Test("Round 1 Review (#1/#3/#5): In-flight revocation/member removal fails closed across catalog & model queries, same-process conversation switch is rejected pre- and mid-query, and production capability gate sends zero model RPCs to old/downgraded Host B")
+    func round1ReviewFixesInFlightRevocationConversationSwitchAndProductionCapabilityGate() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-xw-r1-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let projectP = UUID()
+        let hostA = UUID()
+        let hostB = UUID()
+        let paneBUUID = UUID()
+        let (_, rtB) = makePeer(pid: 960)
+        let obsConvX = AgentWorkflowObservation(
+            pluginID: "codex",
+            processID: 960,
+            processRuntimeID: rtB,
+            workspacePane: .init(serverID: "srv-b", sessionID: UUID(), windowID: UUID(), paneID: paneBUUID),
+            paneID: "%1",
+            conversationID: "conv-X",
+            displayName: "Agent B",
+            workingDirectory: "/work/shared",
+            capabilities: .init(maximumInputBytes: 256 * 1_024),
+            readiness: .ready
+        )
+        let obsConvY = AgentWorkflowObservation(
+            pluginID: "codex",
+            processID: 960,
+            processRuntimeID: rtB,
+            workspacePane: obsConvX.workspacePane,
+            paneID: "%1",
+            conversationID: "conv-Y",
+            displayName: "Agent B",
+            workingDirectory: "/work/shared",
+            capabilities: .init(maximumInputBytes: 256 * 1_024),
+            readiness: .ready
+        )
+
+        let storeB = AgentWorkflowStore(fileURL: root.appendingPathComponent("b.json"), hostID: hostB)
+        let gateB = AgentWorkflowInputGate(now: { now })
+        let delegatedB = AgentWorkflowDelegatedStore(fileURL: root.appendingPathComponent("db.json"), hostID: hostB, inputGate: gateB, now: { now })
+        let instX = try await storeB.reconcile([obsConvX])[0]
+        let callerA = DelegatedWorkflowCaller(pairID: "pair-A", publicKey: "key-A", keyID: "kid-A")
+
+        let allowed = AllowedProjectsBox(allowed: [projectP])
+        let membership = MembershipBox(members: [.init(hostID: hostB, paneID: paneBUUID)])
+        let liveObsB = LockIsolated(obsConvX)
+        let launchGate = SuspensionGate()
+        let instanceModelGate = SuspensionGate()
+        let catalogGate = SuspensionGate()
+        let hostBInstanceCalls = LockIsolated(0)
+
+        let runtimeB = AgentWorkflowDelegatedRuntime(
+            delegatedStore: delegatedB,
+            gate: gateB,
+            temporaryDirectory: root.appendingPathComponent("btmp"),
+            isAuthorized: { _, pid in await allowed.contains(pid) },
+            projectMembers: { pid in pid == projectP ? await membership.allMembers() : [] },
+            localOccupiedAgents: { [] },
+            refreshCatalog: {
+                await catalogGate.pauseIfArmed()
+                return try await storeB.reconcile([liveObsB.value])
+            },
+            launchCatalog: { pluginID, _, _, _ in
+                if pluginID != nil {
+                    await launchGate.pauseIfArmed()
+                }
+                return AgentWorkflowLaunchCatalog(
+                    engines: [.init(id: "codex", name: "Codex", supportsLaunchModelSelection: true)],
+                    sessions: [],
+                    models: pluginID == nil ? nil : [.init(id: "model-b", name: "Model B", efforts: ["high"], defaultEffort: "high")]
+                )
+            },
+            inspectInput: { $0 },
+            loadModels: { instance, _ in
+                hostBInstanceCalls.withValue { $0 += 1 }
+                await instanceModelGate.pauseIfArmed()
+                // Intentionally omit `conversationID` here to prove Host B's post-load live check catches mid-query switch!
+                return AgentModelSnapshot(
+                    runtimeID: instance.processRuntimeID,
+                    models: [.init(id: "model-b", name: "Model B", efforts: ["high"], defaultEffort: "high")],
+                    selection: .init(model: "model-b", effort: "high"),
+                    unavailableReason: nil,
+                    conversationID: nil
+                )
+            },
+            submit: { _, _, _, beforeWrite, _ in try beforeWrite { } },
+            now: { now }
+        )
+
+        // --- #1a: In-flight delegation revocation during `.launchModelCatalog` fails closed ---
+        await launchGate.arm()
+        let launchTask = Task {
+            try await runtimeB.handle(
+                .launchModelCatalog(projectID: projectP, pluginID: "codex", providerID: nil, refresh: true, workingDirectory: "/work/shared"),
+                caller: callerA
+            )
+        }
+        try await waitUntil { await launchGate.isSuspended() }
+        await allowed.revokeAll()
+        await launchGate.resume()
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await launchTask.value
+        }
+
+        // --- #1b: In-flight revocation during `.instanceModels` fails closed ---
+        await allowed.setAllowed([projectP])
+        await instanceModelGate.arm()
+        let instRevokeTask = Task {
+            try await runtimeB.handle(.instanceModels(projectID: projectP, instance: instX, refresh: true), caller: callerA)
+        }
+        try await waitUntil { await instanceModelGate.isSuspended() }
+        await allowed.revokeAll()
+        await instanceModelGate.resume()
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await instRevokeTask.value
+        }
+
+        // --- #1c: In-flight Project member removal during `.instanceModels` fails closed ---
+        await allowed.setAllowed([projectP])
+        await instanceModelGate.arm()
+        let instRemoveTask = Task {
+            try await runtimeB.handle(.instanceModels(projectID: projectP, instance: instX, refresh: true), caller: callerA)
+        }
+        try await waitUntil { await instanceModelGate.isSuspended() }
+        await membership.remove(.init(hostID: hostB, paneID: paneBUUID))
+        await instanceModelGate.resume()
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await instRemoveTask.value
+        }
+
+        // --- #1d (Sibling): In-flight revocation during `.catalog` fails closed ---
+        await membership.add(.init(hostID: hostB, paneID: paneBUUID))
+        await catalogGate.arm()
+        let catalogTask = Task {
+            try await runtimeB.handle(.catalog(projectID: projectP, runID: nil), caller: callerA)
+        }
+        try await waitUntil { await catalogGate.isSuspended() }
+        await allowed.revokeAll()
+        await catalogGate.resume()
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await catalogTask.value
+        }
+
+        // --- #3a: Same-process mid-query conversation switch (conv-X -> conv-Y) on Host B fails closed even if snapshot omits conversationID ---
+        await allowed.setAllowed([projectP])
+        liveObsB.setValue(obsConvX)
+        await instanceModelGate.arm()
+        let midSwitchTask = Task {
+            try await runtimeB.handle(.instanceModels(projectID: projectP, instance: instX, refresh: true), caller: callerA)
+        }
+        try await waitUntil { await instanceModelGate.isSuspended() }
+        liveObsB.setValue(obsConvY)
+        await instanceModelGate.resume()
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await midSwitchTask.value
+        }
+
+        // --- #3b: Same-process conversation switch cached on Coordinator A (same instance.id!) is rejected before hitting Host B ---
+        let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA)
+        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instX])
+        let instY = try await storeB.reconcile([obsConvY])[0]
+        #expect(instY.id == instX.id)
+        #expect(instY.processRuntimeID == instX.processRuntimeID)
+        #expect(instY.conversationID == "conv-Y")
+        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instY])
+
+        let remoteModelRPCs = LockIsolated(0)
+        let hostBSupportsRemoteModels = LockIsolated(true)
+        let gatedPeerClient = RemoteWorkflowPeerClient(
+            catalog: { _, pid, runID in
+                try AppCoordinator.validateRemoteWorkflowPeerCapabilities(
+                    request: .catalog(projectID: pid, runID: runID),
+                    isConnected: true,
+                    hostProjectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion,
+                    hostSupportsRemoteModels: hostBSupportsRemoteModels.value,
+                    hostName: "Mac B"
+                )
+                return try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA)
+            },
+            reserve: { _, _, _, _, _ in },
+            releaseReservation: { _, _ in },
+            dispatchInvocation: { _, _ in throw AgentWorkflowError("Unused") },
+            invocationStatus: { _, _, _ in throw AgentWorkflowError("Unused") },
+            invocationResultText: { _, _, _, _ in throw AgentWorkflowError("Unused") },
+            controlInvocation: { _, _, _, _, _ in throw AgentWorkflowError("Unused") },
+            provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
+            verifyCandidate: { _, _, _, _ in },
+            launchModelCatalog: { _, pid, pluginID, providerID, refresh, dir in
+                let req = RemoteWorkflowRequest.launchModelCatalog(
+                    projectID: pid,
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    refresh: refresh,
+                    workingDirectory: dir
+                )
+                try AppCoordinator.validateRemoteWorkflowPeerCapabilities(
+                    request: req,
+                    isConnected: true,
+                    hostProjectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion,
+                    hostSupportsRemoteModels: hostBSupportsRemoteModels.value,
+                    hostName: "Mac B"
+                )
+                remoteModelRPCs.withValue { $0 += 1 }
+                return try #require(try await runtimeB.handle(req, caller: callerA).launchCatalog)
+            },
+            instanceModels: { _, pid, inst, refresh in
+                let req = RemoteWorkflowRequest.instanceModels(projectID: pid, instance: inst, refresh: refresh)
+                try AppCoordinator.validateRemoteWorkflowPeerCapabilities(
+                    request: req,
+                    isConnected: true,
+                    hostProjectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion,
+                    hostSupportsRemoteModels: hostBSupportsRemoteModels.value,
+                    hostName: "Mac B"
+                )
+                remoteModelRPCs.withValue { $0 += 1 }
+                return try #require(try await runtimeB.handle(req, caller: callerA).modelSnapshot)
+            }
+        )
+        let serviceA = AgentWorkflowService(
+            store: storeA,
+            scan: { _ in [] },
+            schedule: { _ in },
+            remotePeerClient: gatedPeerClient,
+            verifyProjectMembership: { _, _ in },
+            now: { now }
+        )
+
+        let callsBeforeCoordConvReject = hostBInstanceCalls.value
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await serviceA.handle(
+                ManageAgentWorkflows(
+                    .remoteInstanceModels(
+                        projectID: projectP,
+                        targetHostID: hostB,
+                        instanceID: instX.id,
+                        refresh: true,
+                        expectedConversationID: "conv-X"
+                    ),
+                    expectedHostID: hostA,
+                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                )
+            )
+        }
+        #expect(hostBInstanceCalls.value == callsBeforeCoordConvReject)
+        #expect(remoteModelRPCs.value == 0)
+
+        // Preserved path: matching current conversation `conv-Y` succeeds cleanly when Host B supports remote models.
+        let matchingConvResp = try await serviceA.handle(
+            ManageAgentWorkflows(
+                .remoteInstanceModels(
+                    projectID: projectP,
+                    targetHostID: hostB,
+                    instanceID: instY.id,
+                    refresh: true,
+                    expectedConversationID: "conv-Y"
+                ),
+                expectedHostID: hostA,
+                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+            )
+        )
+        #expect(matchingConvResp.modelSnapshot?.models.map(\.id) == ["model-b"])
+        #expect(remoteModelRPCs.value == 1)
+
+        // --- #5: Old v1 Host B / reconnect downgrade (`hostSupportsRemoteModels == false`) sends ZERO model RPCs,
+        // while preserving existing v1 non-model `.catalog` compatibility ---
+        hostBSupportsRemoteModels.setValue(false)
+        let rpcsBeforeDowngrade = remoteModelRPCs.value
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await serviceA.handle(
+                ManageAgentWorkflows(
+                    .remoteLaunchModelCatalog(
+                        projectID: projectP,
+                        targetHostID: hostB,
+                        pluginID: "codex",
+                        providerID: nil,
+                        refresh: false,
+                        workingDirectory: "/work/shared"
+                    ),
+                    expectedHostID: hostA,
+                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                )
+            )
+        }
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await serviceA.handle(
+                ManageAgentWorkflows(
+                    .remoteInstanceModels(
+                        projectID: projectP,
+                        targetHostID: hostB,
+                        instanceID: instY.id,
+                        refresh: false,
+                        expectedConversationID: "conv-Y"
+                    ),
+                    expectedHostID: hostA,
+                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                )
+            )
+        }
+        #expect(remoteModelRPCs.value == rpcsBeforeDowngrade)
+        // Non-model v1 `.catalog` still passes capability validation on old v1 Host B.
+        #expect(throws: Never.self) {
+            try AppCoordinator.validateRemoteWorkflowPeerCapabilities(
+                request: .catalog(projectID: projectP, runID: nil),
+                isConnected: true,
+                hostProjectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion,
+                hostSupportsRemoteModels: false,
+                hostName: "Mac B"
+            )
+        }
+    }
+
+    @Test("Round 2/3 Review (#1): Revoking delegation or removing Project membership during the final projectMembers or second refreshCatalog await fails closed across catalog, launchModelCatalog, and instanceModels while preserving normal authorized queries")
+    func round2ReviewFixesFinalAuthCheckAfterLastAsyncAwait() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-xw-r2-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let projectP = UUID()
+        let hostB = UUID()
+        let paneBUUID = UUID()
+        let (_, rtB) = makePeer(pid: 970)
+        let obsB = AgentWorkflowObservation(
+            pluginID: "codex",
+            processID: 970,
+            processRuntimeID: rtB,
+            workspacePane: .init(serverID: "srv-b", sessionID: UUID(), windowID: UUID(), paneID: paneBUUID),
+            paneID: "%1",
+            conversationID: "conv-b-final",
+            displayName: "Agent B",
+            workingDirectory: "/work/shared",
+            capabilities: .init(maximumInputBytes: 256 * 1_024),
+            readiness: .ready
+        )
+
+        let storeB = AgentWorkflowStore(fileURL: root.appendingPathComponent("b.json"), hostID: hostB)
+        let gateB = AgentWorkflowInputGate(now: { now })
+        let delegatedB = AgentWorkflowDelegatedStore(fileURL: root.appendingPathComponent("db.json"), hostID: hostB, inputGate: gateB, now: { now })
+        let instB = try await storeB.reconcile([obsB])[0]
+        let callerA = DelegatedWorkflowCaller(pairID: "pair-A", publicKey: "key-A", keyID: "kid-A")
+
+        let allowed = AllowedProjectsBox(allowed: [projectP])
+        let membership = MembershipBox(members: [.init(hostID: hostB, paneID: paneBUUID)])
+        let membersCallCount = LockIsolated(0)
+        let refreshCallCount = LockIsolated(0)
+        let pauseOnMembersCallNumber = LockIsolated<Int?>(nil)
+        let pauseOnRefreshCallNumber = LockIsolated<Int?>(nil)
+        let finalMembersGate = SuspensionGate()
+        let secondRefreshGate = SuspensionGate()
+
+        let runtimeB = AgentWorkflowDelegatedRuntime(
+            delegatedStore: delegatedB,
+            gate: gateB,
+            temporaryDirectory: root.appendingPathComponent("btmp"),
+            isAuthorized: { _, pid in await allowed.contains(pid) },
+            projectMembers: { pid in
+                let call = membersCallCount.withValue { count -> Int in
+                    count += 1
+                    return count
+                }
+                if pauseOnMembersCallNumber.value == call {
+                    await finalMembersGate.pauseIfArmed()
+                }
+                return pid == projectP ? await membership.allMembers() : []
+            },
+            localOccupiedAgents: { [] },
+            refreshCatalog: {
+                let call = refreshCallCount.withValue { count -> Int in
+                    count += 1
+                    return count
+                }
+                if pauseOnRefreshCallNumber.value == call {
+                    await secondRefreshGate.pauseIfArmed()
+                }
+                return try await storeB.reconcile([obsB])
+            },
+            launchCatalog: { pluginID, _, _, _ in
+                AgentWorkflowLaunchCatalog(
+                    engines: [.init(id: "codex", name: "Codex", supportsLaunchModelSelection: true)],
+                    sessions: [],
+                    models: pluginID == nil ? nil : [.init(id: "model-b", name: "Model B", efforts: ["high"], defaultEffort: "high")]
+                )
+            },
+            inspectInput: { $0 },
+            loadModels: { instance, _ in
+                AgentModelSnapshot(
+                    runtimeID: instance.processRuntimeID,
+                    models: [.init(id: "model-b", name: "Model B", efforts: ["high"], defaultEffort: "high")],
+                    selection: .init(model: "model-b", effort: "high"),
+                    unavailableReason: nil,
+                    conversationID: instance.conversationID
+                )
+            },
+            submit: { _, _, _, beforeWrite, _ in try beforeWrite { } },
+            now: { now }
+        )
+
+        // 1. `.launchModelCatalog`: revoke during the FINAL (2nd) `projectMembers` await -> must fail closed!
+        membersCallCount.setValue(0)
+        pauseOnMembersCallNumber.setValue(2)
+        await finalMembersGate.arm()
+        let launchTask = Task {
+            try await runtimeB.handle(
+                .launchModelCatalog(projectID: projectP, pluginID: "codex", providerID: nil, refresh: true, workingDirectory: "/work/shared"),
+                caller: callerA
+            )
+        }
+        try await waitUntil { await finalMembersGate.isSuspended() }
+        await allowed.revokeAll()
+        await finalMembersGate.resume()
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await launchTask.value
+        }
+
+        // 2. `.catalog(projectID, runID: nil)`: revoke during the FINAL (2nd) `projectMembers` await -> must fail closed!
+        await allowed.setAllowed([projectP])
+        membersCallCount.setValue(0)
+        pauseOnMembersCallNumber.setValue(2)
+        await finalMembersGate.arm()
+        let catalogTask = Task {
+            try await runtimeB.handle(.catalog(projectID: projectP, runID: nil), caller: callerA)
+        }
+        try await waitUntil { await finalMembersGate.isSuspended() }
+        await allowed.revokeAll()
+        await finalMembersGate.resume()
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await catalogTask.value
+        }
+
+        // 3a. `.instanceModels`: first refreshCatalog + loadModels succeed, then suspend on the
+        // SECOND `refreshCatalog()` and revoke delegation -> must fail closed!
+        await allowed.setAllowed([projectP])
+        pauseOnMembersCallNumber.setValue(nil)
+        refreshCallCount.setValue(0)
+        pauseOnRefreshCallNumber.setValue(2)
+        await secondRefreshGate.arm()
+        let instanceRevokeTask = Task {
+            try await runtimeB.handle(.instanceModels(projectID: projectP, instance: instB, refresh: true), caller: callerA)
+        }
+        try await waitUntil { await secondRefreshGate.isSuspended() }
+        await allowed.revokeAll()
+        await secondRefreshGate.resume()
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await instanceRevokeTask.value
+        }
+
+        // 3b. `.instanceModels` (Round 3 #1): keep delegation authorized, suspend on the SECOND
+        // `refreshCatalog()`, move Agent out of Project P -> must fail closed before returning!
+        await allowed.setAllowed([projectP])
+        pauseOnMembersCallNumber.setValue(nil)
+        refreshCallCount.setValue(0)
+        pauseOnRefreshCallNumber.setValue(2)
+        await secondRefreshGate.arm()
+        let instanceMemberRemovedTask = Task {
+            try await runtimeB.handle(.instanceModels(projectID: projectP, instance: instB, refresh: true), caller: callerA)
+        }
+        try await waitUntil { await secondRefreshGate.isSuspended() }
+        await membership.remove(.init(hostID: hostB, paneID: paneBUUID))
+        await secondRefreshGate.resume()
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await instanceMemberRemovedTask.value
+        }
+
+        // 4. Preserved path: normal authorized `.catalog`, `.launchModelCatalog`, and `.instanceModels` succeed!
+        await allowed.setAllowed([projectP])
+        await membership.add(.init(hostID: hostB, paneID: paneBUUID))
+        pauseOnRefreshCallNumber.setValue(nil)
+        let okCatalog = try await runtimeB.handle(.catalog(projectID: projectP, runID: nil), caller: callerA)
+        #expect(okCatalog.instances?.map(\.agentID) == [instB.agentID])
+        let okLaunch = try await runtimeB.handle(
+            .launchModelCatalog(projectID: projectP, pluginID: "codex", providerID: nil, refresh: false, workingDirectory: "/work/shared"),
+            caller: callerA
+        )
+        #expect(okLaunch.launchCatalog?.models?.map(\.id) == ["model-b"])
+        let okInstance = try await runtimeB.handle(.instanceModels(projectID: projectP, instance: instB, refresh: false), caller: callerA)
+        #expect(okInstance.modelSnapshot?.models.map(\.id) == ["model-b"])
+    }
+
     // MARK: - Test Helpers
+
+    private actor SuspensionGate {
+        private var armed = false
+        private var continuation: CheckedContinuation<Void, Never>?
+
+        func arm() {
+            armed = true
+        }
+
+        func isSuspended() -> Bool {
+            continuation != nil
+        }
+
+        func pauseIfArmed() async {
+            guard armed else { return }
+            armed = false
+            await withCheckedContinuation { cont in
+                continuation = cont
+            }
+        }
+
+        func resume() {
+            continuation?.resume()
+            continuation = nil
+        }
+    }
 
     private actor AllowedProjectsBox {
         var allowed: Set<UUID>
@@ -4782,6 +5772,7 @@ struct CrossHostProjectWorkflowTests {
         init(members: [WorkspaceProjectMember]) { self.members = Set(members.map(\.agentID)) }
         func contains(_ member: WorkspaceProjectMember) -> Bool { members.contains(member.agentID) }
         func allMembers() -> Set<AgentID> { members }
+        func add(_ member: WorkspaceProjectMember) { members.insert(member.agentID) }
         func remove(_ member: WorkspaceProjectMember) { members.remove(member.agentID) }
     }
 

@@ -401,9 +401,14 @@ extension AppCoordinator {
                     }
                     return try await service.refreshInstancesCatalog()
                 },
-                launchCatalog: { [weak self] in
+                launchCatalog: { [weak self] pluginID, providerID, workingDirectory, refresh in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-                    return try await workflowLaunchCatalog(pluginID: nil, providerID: nil, refresh: false)
+                    return try await workflowLaunchCatalog(
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        workingDirectory: workingDirectory,
+                        refresh: refresh
+                    )
                 },
                 inspectInput: { [weak self] instance in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -414,10 +419,10 @@ extension AppCoordinator {
                     let live = try await inspectWorkflowInstance(instance)
                     return try await inspectWorkflowReadiness(live, chatFollowUp: true)
                 },
-                loadModels: { [weak self] instance in
+                loadModels: { [weak self] instance, refresh in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                     _ = try await inspectWorkflowInstance(instance)
-                    return try await handleAgentModels(.init(workspacePane: instance.workspacePane), paneID: instance.paneID)
+                    return try await handleAgentModels(.init(workspacePane: instance.workspacePane, refresh: refresh), paneID: instance.paneID)
                 },
                 configureModel: { [weak self] instance, selection, input in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -474,6 +479,14 @@ extension AppCoordinator {
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 let verified = try await inspectWorkflowInstance(instance, verifyNativeWriter: true)
                 return try await inspectWorkflowReadiness(verified)
+            }, inspectActiveSession: { [weak self] instance in
+                guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                return try await inspectWorkflowInstance(instance, verifyNativeWriter: true, requireActiveSession: true)
+            }, activeSessionCommitGuard: { [weak self] instance in
+                guard let self else { return { false } }
+                return await MainActor.run {
+                    self.activeSessionCommitGuard(for: instance)
+                }
             }, provider: { [weak self] pluginID in
                 await self?.pluginRegistry?.core(pluginID) as? any AgentWorkflowProviding
             }, synchronizeIngress: { [weak self] in
@@ -538,9 +551,14 @@ extension AppCoordinator {
                 let snapshot = try await handleAgentModels(.init(workspacePane: instance.workspacePane, refresh: refresh), paneID: instance.paneID)
                 guard snapshot.runtimeID == instance.processRuntimeID else { throw AgentWorkflowError("The Agent restarted. Refresh the Agent list.") }
                 return snapshot
-            }, launchCatalog: { [weak self] pluginID, providerID, refresh in
+            }, launchCatalog: { [weak self] pluginID, providerID, refresh, workingDirectory in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-                return try await workflowLaunchCatalog(pluginID: pluginID, providerID: providerID, refresh: refresh)
+                return try await workflowLaunchCatalog(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    workingDirectory: workingDirectory,
+                    refresh: refresh
+                )
             }, validateAutoCreateRoles: { [weak self] definition, instances in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 return try await validateWorkflowAutoCreateRoles(definition, instances: instances)
@@ -1055,6 +1073,33 @@ extension AppCoordinator {
             return try await inspectWorkflowCapabilities(live, provider: provider, allowsFirstSubmission: !verifyNativeWriter && !requireActiveSession)
         } catch is AgentWorkflowNonInteractiveHelperProcess {
             throw AgentWorkflowInspectionUnavailable()
+        }
+    }
+
+    /// Synchronous commit-boundary guard capturing the verified Antigravity
+    /// presence configuration root so parallel or delayed resume commits reject
+    /// if the process switches conversations before `store.resume` acquires its lock.
+    func activeSessionCommitGuard(for instance: AgentWorkflowInstance) -> @Sendable () -> Bool {
+        let cached = antigravityPresenceRootByPane[instance.paneID]
+        let root = cached?.runtimeID == instance.processRuntimeID ? cached?.root : nil
+        return {
+            @Dependency(AgentSessionIdentityClient.self) var identities
+            guard identities.runtimeID(String(instance.processID)) == instance.processRuntimeID else {
+                return false
+            }
+            if instance.pluginID == "antigravity" {
+                @Dependency(AntigravityProcessSessionClient.self) var antigravity
+                switch antigravity.livePresenceAtLaunch(String(instance.processID), instance.processRuntimeID, root) {
+                case let .verified(liveID, _):
+                    return liveID.caseInsensitiveCompare(instance.conversationID) == .orderedSame
+                case .absent,
+                     .unknown:
+                    return false
+                case .unavailable:
+                    return root == nil
+                }
+            }
+            return true
         }
     }
 

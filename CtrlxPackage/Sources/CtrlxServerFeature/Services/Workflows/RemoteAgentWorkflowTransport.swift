@@ -15,6 +15,24 @@ struct RemoteWorkflowPeerClient: Sendable {
     var controlInvocation: @Sendable (_ hostID: UUID, _ projectID: UUID, _ runID: UUID, _ invocationID: UUID, _ action: RemoteWorkflowControlAction) async throws -> RemoteWorkflowInvocationSnapshot
     var provisionRole: @Sendable (_ hostID: UUID, _ request: RemoteWorkflowProvisionRequest) async throws -> AgentWorkflowProvisionedResult
     var verifyCandidate: @Sendable (_ hostID: UUID, _ projectID: UUID, _ directory: String, _ manifestText: String) async throws -> Void
+    var launchModelCatalog: @Sendable (
+        _ hostID: UUID,
+        _ projectID: UUID,
+        _ pluginID: String,
+        _ providerID: String?,
+        _ refresh: Bool,
+        _ workingDirectory: String?
+    ) async throws -> AgentWorkflowLaunchCatalog = { _, _, _, _, _, _ in
+        throw AgentWorkflowError("Remote model catalog lookup is unavailable on this Participant Host.")
+    }
+    var instanceModels: @Sendable (
+        _ hostID: UUID,
+        _ projectID: UUID,
+        _ instance: AgentWorkflowInstance,
+        _ refresh: Bool
+    ) async throws -> AgentModelSnapshot = { _, _, _, _ in
+        throw AgentWorkflowError("Remote Agent model lookup is unavailable on this Participant Host.")
+    }
 
     /// Reads the complete paged result text for a succeeded remote delegated invocation.
     func fetchFullResultText(hostID: UUID, runID: UUID, invocationID: UUID) async throws -> String {

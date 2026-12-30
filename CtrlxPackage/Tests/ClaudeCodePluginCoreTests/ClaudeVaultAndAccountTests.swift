@@ -1057,6 +1057,168 @@ import Testing
             #expect(withExplicitClear.modelShortcuts(forProviderID: nil) == .init())
             #expect(withExplicitClear.modelShortcuts(forProviderID: "") == legacyEmpty)
         }
+
+        @Test("AC-3: Unconfigured Claude Auto falls back to Official default, preserves --here binding, and fails closed on corrupt registry or removed custom default")
+        func unconfiguredClaudeOfficialFallbackAndFailClosed() async throws {
+            let root = URL(fileURLWithPath: "/tmp/cx-ac3-claude-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            let boundDir = root.appendingPathComponent("bound", isDirectory: true)
+            try FileManager.default.createDirectory(at: boundDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let k1 = try registry.allocateAccount(pluginID: "claude-code", alias: "Work")
+            try registry.registerAccount(k1)
+            try registry.bindProject(pluginID: "claude-code", directory: boundDir.path, identifier: k1.id)
+
+            try await withDependencies {
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+            } operation: {
+                let core = ClaudeCodePluginCore()
+                try await core.initialize(
+                    PluginEnv(
+                        pluginRoot: root,
+                        stateDir: root,
+                        appVersion: "1.0.0",
+                        settings: try JSONEncoder().encode(ClaudeCodeSettings(commandPath: "claude")),
+                        marketplaceSource: root
+                    ),
+                    host: DummyClaudeHost()
+                )
+
+                // 1. Unconfigured Auto in unbound dir -> Official default ("anthropic") with full env scrub.
+                let official = try #require(try await core.commandForLaunch(projectPath: root.path, providerID: nil))
+                #expect(official.env[AgentProviderEnvironment.markerKey] == ClaudeCodeSettings.builtInProviderID)
+                #expect(official.unsetEnvironment.contains("ANTHROPIC_BASE_URL"))
+                #expect(official.unsetEnvironment.contains("ANTHROPIC_API_KEY"))
+                #expect(official.unsetEnvironment.contains("ANTHROPIC_AUTH_TOKEN"))
+                #expect(official.unsetEnvironment.contains("ANTHROPIC_MODEL"))
+                #expect(official.unsetEnvironment.contains("CLAUDE_CODE_MAX_CONTEXT_TOKENS"))
+                #expect(official.unsetEnvironment.contains("CLAUDE_CONFIG_DIR"))
+
+                // 2. Preserved path: `--here` binding wins over Official default.
+                let bound = try #require(try await core.commandForLaunch(projectPath: boundDir.path, providerID: nil))
+                #expect(bound.env[AgentProviderEnvironment.markerKey] == k1.providerID)
+                #expect(bound.env["CLAUDE_CONFIG_DIR"] == k1.path)
+
+                // 3. Fail-closed: Deleted custom defaultProviderID throws instead of switching to Official.
+                _ = await core.applySettings(try JSONEncoder().encode(ClaudeCodeSettings(
+                    commandPath: "claude",
+                    defaultProviderID: "removed-custom"
+                )))
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await core.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+
+                // 4. Fail-closed: Corrupt accounts.json throws instead of switching to Official.
+                _ = await core.applySettings(try JSONEncoder().encode(ClaudeCodeSettings(commandPath: "claude")))
+                try Data("{ bad json".utf8).write(to: registry.accountsFileURL, options: .atomic)
+                await #expect(throws: Error.self) {
+                    _ = try await core.commandForLaunch(projectPath: boundDir.path, providerID: nil)
+                }
+            }
+        }
+
+        @Test("R01: Corrupt or 0-byte Claude settings fail closed on launch while absent settings uses Official default")
+        func r01CorruptAndEmptySettingsFailClosedWhileMissingSettingsUsesOfficialDefault() async throws {
+            let root = URL(fileURLWithPath: "/tmp/cx-r01-claude-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            try await withDependencies {
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+            } operation: {
+                let corruptCore = ClaudeCodePluginCore()
+                try await corruptCore.initialize(
+                    PluginEnv(
+                        pluginRoot: root,
+                        stateDir: root,
+                        appVersion: "1.0.0",
+                        settings: Data(#"{"default_provider_id":"team","providers":{}}"#.utf8),
+                        marketplaceSource: root
+                    ),
+                    host: DummyClaudeHost()
+                )
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await corruptCore.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+
+                let zeroByteCore = ClaudeCodePluginCore()
+                try await zeroByteCore.initialize(
+                    PluginEnv(
+                        pluginRoot: root,
+                        stateDir: root,
+                        appVersion: "1.0.0",
+                        settings: Data(" ".utf8),
+                        marketplaceSource: root
+                    ),
+                    host: DummyClaudeHost()
+                )
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await zeroByteCore.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+
+                let badApply = await corruptCore.applySettings(Data(#"{"default_provider_id":"team","providers":{}}"#.utf8))
+                if case .error = badApply {
+                    // Expected
+                } else {
+                    Issue.record("Expected applySettings to reject malformed providers object")
+                }
+                let goodApply = await corruptCore.applySettings(try JSONEncoder().encode(ClaudeCodeSettings(commandPath: "claude")))
+                if case .applied = goodApply {
+                    // Expected
+                } else {
+                    Issue.record("Expected valid applySettings to succeed")
+                }
+                let recovered = try #require(try await corruptCore.commandForLaunch(projectPath: root.path, providerID: nil))
+                #expect(recovered.env[AgentProviderEnvironment.markerKey] == ClaudeCodeSettings.builtInProviderID)
+
+                // Fresh install (`Data()`, representing ENOENT) launches Official default cleanly.
+                let freshCore = ClaudeCodePluginCore()
+                try await freshCore.initialize(
+                    PluginEnv(
+                        pluginRoot: root,
+                        stateDir: root,
+                        appVersion: "1.0.0",
+                        settings: Data(),
+                        marketplaceSource: root
+                    ),
+                    host: DummyClaudeHost()
+                )
+                let freshLaunch = try #require(try await freshCore.commandForLaunch(projectPath: root.path, providerID: nil))
+                #expect(freshLaunch.env[AgentProviderEnvironment.markerKey] == ClaudeCodeSettings.builtInProviderID)
+
+                // R01 (Round 2): Valid boot -> GUI `applySettings` rejection preserves valid state,
+                // while external `reloadSettingsFromDisk` corruption blocks launch until valid reload.
+                let badGUISave = await freshCore.applySettings(Data(#"{"default_provider_id":"team","providers":{}}"#.utf8))
+                if case .error = badGUISave {
+                    // Expected
+                } else {
+                    Issue.record("Expected GUI applySettings to reject malformed settings")
+                }
+                let stillWorksAfterGUIRollback = try #require(try await freshCore.commandForLaunch(projectPath: root.path, providerID: nil))
+                #expect(stillWorksAfterGUIRollback.env[AgentProviderEnvironment.markerKey] == ClaudeCodeSettings.builtInProviderID)
+
+                let badExternalReload = await freshCore.reloadSettingsFromDisk(Data(#"{"default_provider_id":"team","providers":{}}"#.utf8))
+                if case .error = badExternalReload {
+                    // Expected
+                } else {
+                    Issue.record("Expected external reloadSettingsFromDisk to reject malformed settings")
+                }
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await freshCore.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+
+                let recoveredExternalReload = await freshCore.reloadSettingsFromDisk(Data("{}".utf8))
+                if case .applied = recoveredExternalReload {
+                    // Expected
+                } else {
+                    Issue.record("Expected valid external reload to recover launch")
+                }
+                let recoveredAgain = try #require(try await freshCore.commandForLaunch(projectPath: root.path, providerID: nil))
+                #expect(recoveredAgain.env[AgentProviderEnvironment.markerKey] == ClaudeCodeSettings.builtInProviderID)
+            }
+        }
     }
 
     private actor DummyClaudeHost: PluginHost {

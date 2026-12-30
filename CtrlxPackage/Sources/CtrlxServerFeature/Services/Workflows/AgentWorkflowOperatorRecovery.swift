@@ -208,6 +208,7 @@ extension AgentWorkflowResultRecovery {
                 let anchorTurnID = call.resultTurnID ?? call.nativeTurnID, !anchorTurnID.isEmpty,
                 let transcriptPath = call.resultTranscriptPath ?? call.nativeTranscriptPath, !transcriptPath.isEmpty,
                 let original = run.instance(for: call),
+                original.hostID == store.hostID,
                 !archive.hasActiveApproval(for: call.id, agentID: original.agentID, in: run) else { continue }
             let requiresApproval = run.definition.requiresApproval(node.id)
             if requiresApproval, node.completion == .explicit, call.stepTurn?.completionRequested != true {
@@ -221,7 +222,8 @@ extension AgentWorkflowResultRecovery {
                 case .verifiable:
                     guard !requiresApproval else { continue }
                     requiresFollowUpOnly = true
-                case .temporarilyUnreviewable,
+                case .liveBackgroundWorkActive,
+                     .temporarilyUnreviewable,
                      .unavailableOrIncomplete,
                      nil:
                     continue
@@ -279,7 +281,8 @@ extension AgentWorkflowResultRecovery {
             run.invocations.last(where: { $0.nodeID == call.nodeID && $0.round == run.round })?.id == call.id,
             let anchorTurnID = call.resultTurnID ?? call.nativeTurnID, !anchorTurnID.isEmpty,
             let transcriptPath = call.resultTranscriptPath ?? call.nativeTranscriptPath, !transcriptPath.isEmpty,
-            let original = run.instance(for: call) else {
+            let original = run.instance(for: call),
+            original.hostID == store.hostID else {
             throw AgentWorkflowError("This step has no unresolved native turn eligible for latest-reply review. Refresh the run and check its terminal.")
         }
         let hasBackgroundTurn = archive.unresolvedBackgroundTurn(for: call) != nil
@@ -324,6 +327,8 @@ extension AgentWorkflowResultRecovery {
                     throw AgentWorkflowError("Protected approval actions can only review the saved background reply after the original process exits.")
                 }
                 requiresFollowUpOnly = true
+            case .liveBackgroundWorkActive:
+                throw AgentWorkflowError("The Agent still has active background work in progress. Wait for it to finish before reviewing its latest reply.")
             case .temporarilyUnreviewable,
                  .unavailableOrIncomplete:
                 throw AgentWorkflowError("Review the saved background reply or wait for the original Agent process to become idle or exit first.")

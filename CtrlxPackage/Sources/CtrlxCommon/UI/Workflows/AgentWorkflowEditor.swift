@@ -412,8 +412,11 @@ struct AgentWorkflowEditor: View {
                                 AgentWorkflowModelSettings(
                                     endpoint: endpoint,
                                     hostID: draft.hostID,
+                                    projectID: draft.projectID,
                                     instance: draft.instance(for: node.agentInstanceID, in: instances),
                                     launchSpec: draft.launchSpec(for: node.agentInstanceID),
+                                    launchWorkingDirectory: launchWorkingDirectory(for: node.agentInstanceID),
+                                    remoteHostStatus: remoteHostStatus(for: node.agentInstanceID),
                                     selection: $node.modelSelection
                                 )
                                 .accessibilityIdentifier("workflow-model-\(node.id)")
@@ -658,8 +661,14 @@ struct AgentWorkflowEditor: View {
                 role: role,
                 initial: draft.launchSpec(for: role.id),
                 workflowWorkingDirectory: trimmedDraft.workingDirectory,
+                projectID: draft.projectID,
                 availableHosts: (projectCatalog?.hosts ?? []).map { ($0.hostID, $0.hostName) },
-                launchCatalogsByHostID: projectCatalog?.launchCatalogsByHostID ?? [:]
+                launchCatalogsByHostID: projectCatalog?.launchCatalogsByHostID ?? [:],
+                hostStatusesByID: projectCatalog?.hostStatusesByHostID ?? [:],
+                followedWorkingDirectory: followedWorkingDirectory(for: role.id, targetHostID: draft.launchSpec(for: role.id)?.hostID ?? draft.hostID),
+                followedWorkingDirectoryForHost: { targetHostID in
+                    followedWorkingDirectory(for: role.id, targetHostID: targetHostID)
+                }
             ) { spec in
                 guard !importing else { return }
                 if creatingRoleID == role.id {
@@ -818,6 +827,38 @@ struct AgentWorkflowEditor: View {
             }
         }
         return choices
+    }
+
+    private func launchWorkingDirectory(for roleID: UUID?) -> String? {
+        AgentWorkflowModelSettings.resolvedLaunchWorkingDirectory(
+            for: roleID,
+            in: trimmedDraft,
+            instances: instances,
+            sessionDirectories: sessionDirectories,
+            launchCatalogsByHostID: projectCatalog?.launchCatalogsByHostID ?? [:]
+        )
+    }
+
+    private func followedWorkingDirectory(for roleID: UUID, targetHostID: UUID? = nil) -> String? {
+        AgentWorkflowModelSettings.followedWorkingDirectory(
+            for: roleID,
+            in: trimmedDraft,
+            instances: instances,
+            sessionDirectories: sessionDirectories,
+            targetHostID: targetHostID,
+            launchCatalogsByHostID: projectCatalog?.launchCatalogsByHostID ?? [:]
+        )
+    }
+
+    private func remoteHostStatus(for roleID: UUID?) -> AgentWorkflowProjectCatalog.HostStatus? {
+        guard let roleID else { return nil }
+        let targetHostID: UUID? = if let instance = draft.instance(for: roleID, in: instances) {
+            instance.hostID
+        } else {
+            draft.launchSpec(for: roleID)?.hostID
+        }
+        guard let targetHostID, targetHostID != draft.hostID else { return nil }
+        return projectCatalog?.hostStatus(for: targetHostID)
     }
 
     private func refreshSessionDirectories() async {

@@ -140,6 +140,7 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsWorkspaceProjects = false
     public private(set) var hostWorkspaceProjectsRevision: Int?
     public private(set) var hostProjectWorkflowVersion: Int?
+    public private(set) var hostSupportsRemoteWorkflowModels = false
     public var onProjectsChanged: (@MainActor @Sendable (Int) -> Void)?
 
     public private(set) var hostSupportsIndependentResources = false
@@ -519,6 +520,7 @@ final public class ViewerRelayClient {
             hostSupportsWorkspaceProjects = false
             hostWorkspaceProjectsRevision = nil
             hostProjectWorkflowVersion = nil
+            hostSupportsRemoteWorkflowModels = false
             hostSupportsIndependentResources = false
             hostSupportsResourceAuthorization = false
         }
@@ -857,6 +859,8 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to mark all completed workflows read."))
         case let .manageAgentWorkflows(spec) where spec.operation.requiresProjectWorkflowCapability && hostProjectWorkflowVersion != AgentWorkflowWire.projectWorkflowVersion:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use cross-Host Project workflows."))
+        case let .manageAgentWorkflows(spec) where spec.operation.requiresRemoteWorkflowModelsCapability && !hostSupportsRemoteWorkflowModels:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to load remote models and effort options."))
         case .trustAgentHooks where !hostSupportsAgentHookTrust:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to approve hooks from CtrlX."))
         case .setAgentModelShortcuts where !hostSupportsSharedAgentModelShortcuts:
@@ -1872,6 +1876,7 @@ final public class ViewerRelayClient {
                 onProjectsChanged?(nextRevision)
             }
             hostProjectWorkflowVersion = sessionState.projectWorkflowProtocolVersion
+            hostSupportsRemoteWorkflowModels = sessionState.supportsRemoteWorkflowModels == true
             hostSupportsIndependentResources = sessionState.independentResources != nil
             hostSupportsResourceAuthorization = sessionState.supportsResourceAuthorization == true
             hostSupportsRepositoryFileLinks = sessionState.supportsRepositoryFileLinks == true
@@ -2698,6 +2703,7 @@ final public class ViewerRelayClient {
             hostSupportsWorkspaceProjects = false
             hostWorkspaceProjectsRevision = nil
             hostProjectWorkflowVersion = nil
+            hostSupportsRemoteWorkflowModels = false
             sharedReads.reset()
             readCache.reset()
             let retiredTransport = peerTransport

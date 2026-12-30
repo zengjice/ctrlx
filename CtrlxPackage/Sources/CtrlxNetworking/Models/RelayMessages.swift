@@ -199,6 +199,8 @@ public struct SessionStateMessage: Codable, Sendable {
     public let workspaceProjectsRevision: Int?
     /// Independent Project / cross-Host workflow capability version (preserving v16 single-Host wire).
     public let projectWorkflowProtocolVersion: Int?
+    /// Host supports cross-Host read-only remote workflow model & effort lookup.
+    public let supportsRemoteWorkflowModels: Bool?
 
     public var fileTabs: [HostFileTab]? {
         guard legacyFileTabs != nil || independentResources != nil else { return nil }
@@ -313,6 +315,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsWorkspaceProjects
         case workspaceProjectsRevision
         case projectWorkflowProtocolVersion
+        case supportsRemoteWorkflowModels
     }
 
     public init(
@@ -411,7 +414,8 @@ public struct SessionStateMessage: Codable, Sendable {
         archivedAgentsRevision: UUID? = nil,
         supportsWorkspaceProjects: Bool? = nil,
         workspaceProjectsRevision: Int? = nil,
-        projectWorkflowProtocolVersion: Int? = nil
+        projectWorkflowProtocolVersion: Int? = nil,
+        supportsRemoteWorkflowModels: Bool? = nil
     ) {
         self.independentResources = independentResources
         self.supportsResourceAuthorization = supportsResourceAuthorization
@@ -510,6 +514,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsWorkspaceProjects = supportsWorkspaceProjects
         self.workspaceProjectsRevision = workspaceProjectsRevision
         self.projectWorkflowProtocolVersion = projectWorkflowProtocolVersion
+        self.supportsRemoteWorkflowModels = supportsRemoteWorkflowModels
     }
 
     /// Returns a copy with the `pairId` replaced. Centralises the per-connection
@@ -769,7 +774,8 @@ public struct SessionStateMessage: Codable, Sendable {
             archivedAgentsRevision: archivedAgentsRevision,
             supportsWorkspaceProjects: supportsWorkspaceProjects,
             workspaceProjectsRevision: workspaceProjectsRevision,
-            projectWorkflowProtocolVersion: projectWorkflowProtocolVersion
+            projectWorkflowProtocolVersion: projectWorkflowProtocolVersion,
+            supportsRemoteWorkflowModels: supportsRemoteWorkflowModels
         )
     }
 }

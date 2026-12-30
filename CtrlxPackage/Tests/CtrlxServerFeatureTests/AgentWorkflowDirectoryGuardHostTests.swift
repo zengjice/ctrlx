@@ -1447,8 +1447,8 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 store: store,
                 scan: { _ in [obsDev] },
                 schedule: { _ in },
-                launchCatalog: { pluginID, providerID, refresh in
-                    try await coordinator.workflowLaunchCatalog(pluginID: pluginID, providerID: providerID, refresh: refresh)
+                launchCatalog: { pluginID, providerID, refresh, workingDirectory in
+                    try await coordinator.workflowLaunchCatalog(pluginID: pluginID, providerID: providerID, workingDirectory: workingDirectory, refresh: refresh)
                 },
                 validateAutoCreateRoles: { candidate, live in
                     try await coordinator.validateWorkflowAutoCreateRoles(candidate, instances: live)

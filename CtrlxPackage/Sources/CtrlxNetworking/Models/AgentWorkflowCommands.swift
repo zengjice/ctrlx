@@ -53,7 +53,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
     public enum Operation: Codable, Equatable, Sendable {
         case catalog(offset: Int)
         case models(instanceID: UUID, refresh: Bool)
-        case launchCatalog(pluginID: String?, providerID: String?, refresh: Bool)
+        case launchCatalog(pluginID: String?, providerID: String?, refresh: Bool, workingDirectory: String? = nil)
         case terminal(WorkspacePaneIdentity)
         case definitions(offset: Int)
         case definition(UUID)
@@ -103,6 +103,21 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case linkConversion(sourceID: UUID, outputs: [AgentWorkflowConversionOutput])
         case projectCatalog(projectID: UUID)
         case remoteWorkflow(RemoteWorkflowRequest)
+        case remoteLaunchModelCatalog(
+            projectID: UUID,
+            targetHostID: UUID,
+            pluginID: String,
+            providerID: String?,
+            refresh: Bool,
+            workingDirectory: String? = nil
+        )
+        case remoteInstanceModels(
+            projectID: UUID,
+            targetHostID: UUID,
+            instanceID: UUID,
+            refresh: Bool,
+            expectedConversationID: String? = nil
+        )
 
         public var isMutation: Bool {
             switch self {
@@ -141,10 +156,24 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         public var requiresProjectWorkflowCapability: Bool {
             switch self {
             case .projectCatalog,
-                 .remoteWorkflow:
+                 .remoteWorkflow,
+                 .remoteLaunchModelCatalog,
+                 .remoteInstanceModels:
                 true
             case let .save(definition, _, _):
                 definition.projectID != nil
+            default:
+                false
+            }
+        }
+
+        public var requiresRemoteWorkflowModelsCapability: Bool {
+            switch self {
+            case .remoteLaunchModelCatalog,
+                 .remoteInstanceModels:
+                true
+            case let .remoteWorkflow(remote):
+                remote.requiresRemoteModelsCapability
             default:
                 false
             }
@@ -609,6 +638,7 @@ public struct AgentWorkflowProjectCatalog: Codable, Equatable, Sendable {
         public let isAuthorized: Bool
         public let issue: String?
         public let launchCatalog: AgentWorkflowLaunchCatalog?
+        public let supportsRemoteModels: Bool?
 
         public var id: UUID {
             hostID
@@ -621,7 +651,8 @@ public struct AgentWorkflowProjectCatalog: Codable, Equatable, Sendable {
             isConnected: Bool,
             isAuthorized: Bool,
             issue: String? = nil,
-            launchCatalog: AgentWorkflowLaunchCatalog? = nil
+            launchCatalog: AgentWorkflowLaunchCatalog? = nil,
+            supportsRemoteModels: Bool? = nil
         ) {
             self.hostID = hostID
             self.hostName = hostName
@@ -630,6 +661,7 @@ public struct AgentWorkflowProjectCatalog: Codable, Equatable, Sendable {
             self.isAuthorized = isAuthorized
             self.issue = issue
             self.launchCatalog = launchCatalog
+            self.supportsRemoteModels = supportsRemoteModels
         }
     }
 
@@ -668,6 +700,14 @@ public struct AgentWorkflowProjectCatalog: Codable, Equatable, Sendable {
             }
         }
         return result
+    }
+
+    public var hostStatusesByHostID: [UUID: HostStatus] {
+        Dictionary(uniqueKeysWithValues: hosts.map { ($0.hostID, $0) })
+    }
+
+    public func hostStatus(for hostID: UUID) -> HostStatus? {
+        hosts.first { $0.hostID == hostID }
     }
 }
 
@@ -790,13 +830,23 @@ public enum RemoteWorkflowRequest: Codable, Equatable, Sendable {
     case controlInvocation(projectID: UUID, runID: UUID, invocationID: UUID, action: RemoteWorkflowControlAction)
     case provisionRole(RemoteWorkflowProvisionRequest)
     case verifyCandidate(projectID: UUID, directory: String, manifestText: String)
+    case launchModelCatalog(
+        projectID: UUID,
+        pluginID: String,
+        providerID: String?,
+        refresh: Bool,
+        workingDirectory: String? = nil
+    )
+    case instanceModels(projectID: UUID, instance: AgentWorkflowInstance, refresh: Bool)
 
     public var isMutation: Bool {
         switch self {
         case .catalog,
              .invocationStatus,
              .invocationResultText,
-             .verifyCandidate:
+             .verifyCandidate,
+             .launchModelCatalog,
+             .instanceModels:
             false
         case .reserve,
              .releaseReservation,
@@ -813,6 +863,16 @@ public enum RemoteWorkflowRequest: Codable, Equatable, Sendable {
         case .catalog,
              .invocationStatus,
              .invocationResultText:
+            true
+        default:
+            false
+        }
+    }
+
+    public var requiresRemoteModelsCapability: Bool {
+        switch self {
+        case .launchModelCatalog,
+             .instanceModels:
             true
         default:
             false
@@ -883,6 +943,8 @@ public struct RemoteWorkflowResponse: Codable, Equatable, Sendable {
     public var launchedModelSelection: AgentModelSelection?
     public var verifiedCandidate: Bool?
     public var stagedAttachmentComplete: Bool?
+    public var modelSnapshot: AgentModelSnapshot?
+    public var supportsRemoteModels: Bool?
 
     public init(
         instances: [AgentWorkflowInstance]? = nil,
@@ -894,7 +956,9 @@ public struct RemoteWorkflowResponse: Codable, Equatable, Sendable {
         provisionedInstance: AgentWorkflowInstance? = nil,
         launchedModelSelection: AgentModelSelection? = nil,
         verifiedCandidate: Bool? = nil,
-        stagedAttachmentComplete: Bool? = nil
+        stagedAttachmentComplete: Bool? = nil,
+        modelSnapshot: AgentModelSnapshot? = nil,
+        supportsRemoteModels: Bool? = nil
     ) {
         self.instances = instances
         self.homeDirectory = homeDirectory
@@ -906,6 +970,8 @@ public struct RemoteWorkflowResponse: Codable, Equatable, Sendable {
         self.launchedModelSelection = launchedModelSelection
         self.verifiedCandidate = verifiedCandidate
         self.stagedAttachmentComplete = stagedAttachmentComplete
+        self.modelSnapshot = modelSnapshot
+        self.supportsRemoteModels = supportsRemoteModels
     }
 }
 

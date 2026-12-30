@@ -198,6 +198,10 @@
             case "workflow.launch_catalog":
                 let pluginID = p["plugin_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let providerID = p["provider_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard p["working_directory"] == nil || p["working_directory"]?.stringValue != nil else {
+                    throw APIError.invalidParams("working_directory must be a string.")
+                }
+                let workingDirectory = p["working_directory"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let refresh = p["refresh"]?.boolValue ?? false
                 if let pluginID, pluginID.isEmpty {
                     throw APIError.invalidParams("plugin_id must be nonempty.")
@@ -205,8 +209,11 @@
                 if let providerID, providerID.isEmpty || pluginID == nil {
                     throw APIError.invalidParams("Specify plugin_id alongside a nonempty provider_id.")
                 }
+                if let workingDirectory, workingDirectory.isEmpty {
+                    throw APIError.invalidParams("working_directory must be nonempty.")
+                }
                 let response = try await perform(
-                    .init(.launchCatalog(pluginID: pluginID, providerID: providerID, refresh: refresh)),
+                    .init(.launchCatalog(pluginID: pluginID, providerID: providerID, refresh: refresh, workingDirectory: workingDirectory)),
                     "CLI"
                 )
                 return try encodeResponse(response)

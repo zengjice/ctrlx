@@ -587,10 +587,11 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
     /// in `agents` order.
     public func followDestinationSource(
         for roleID: UUID,
-        in instances: [AgentWorkflowInstance]
+        in instances: [AgentWorkflowInstance],
+        targetHostIDOverride: UUID? = nil
     ) -> FollowDestinationSource? {
         let usedRoleIDs = agentInstanceIDs
-        let targetHostID = agentLaunchSpecs?[roleID]?.hostID ?? hostID
+        let targetHostID = targetHostIDOverride ?? agentLaunchSpecs?[roleID]?.hostID ?? hostID
         let candidates = agents.filter { $0.id != roleID && usedRoleIDs.contains($0.id) }
         for candidate in candidates {
             if let bound = instance(for: candidate.id, in: instances), projectID == nil || bound.hostID == targetHostID {

@@ -253,6 +253,7 @@ struct WorkflowLaunchCatalogCommand: ParsableCommand {
     )
     @Option(name: .customLong("plugin-id"), help: "Inspect launch models for a specific engine plugin ID") var pluginID: String?
     @Option(name: .customLong("provider-id"), help: "Inspect a specific provider ID (requires --plugin-id)") var providerID: String?
+    @Option(name: .customLong("working-directory"), help: "Optional target directory for project-bound provider model discovery") var workingDirectory: String?
     @Flag(name: .long, help: "Bypass the Host model catalog cache") var refresh = false
     @OptionGroup var options: GlobalOptions
 
@@ -269,6 +270,13 @@ struct WorkflowLaunchCatalogCommand: ParsableCommand {
         }
         if let providerID {
             params["provider_id"] = .string(providerID)
+        }
+        if let workingDirectory {
+            let trimmed = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw ValidationError("--working-directory must be nonempty.")
+            }
+            params["working_directory"] = .string(trimmed)
         }
         if refresh {
             params["refresh"] = .bool(true)

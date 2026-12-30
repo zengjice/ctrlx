@@ -86,6 +86,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     private var lsEndpointOrder: UInt64 = 0
     private let pluginVersion: String?
     var settings = AntigravitySettings()
+    var settingsLoadError: String?
     var command = "agy"
     var additionalConfigFolders: [String] = []
     var nativeAuthentication = ""
@@ -937,8 +938,10 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         // silently resetting active settings on restart).
         switch validateAndDecodeSettingsPayload(env.settings) {
         case let .success(decoded):
+            settingsLoadError = nil
             applyDecodedSettings(decoded)
         case let .failure(validationError):
+            settingsLoadError = validationError.message
             throw AgentProviderError(validationError.message)
         }
         try await sidecar.initialize(env, host: host)
@@ -996,6 +999,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     /// Settings → Model Shortcuts and Fork Panel never trigger `CtrlXVault` /
     /// Touch ID during read-only preparation.
     public func customProviderModelOptions(providerID: String) -> [AgentModelOption]? {
+        guard settingsLoadError == nil else { return nil }
         guard let profile = settings.providers.first(where: { $0.id == providerID }) else { return nil }
         let ids = profile.modelIDs
         guard !ids.isEmpty else { return nil }
@@ -1243,7 +1247,20 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         }
         let result = await sidecar.applySettings(decoded.sidecarSettingsData())
         if case .applied = result {
+            settingsLoadError = nil
             applyDecodedSettings(decoded)
+        }
+        return result
+    }
+
+    /// Applies an external on-disk `settings.json` reload. Unlike GUI saves
+    /// (which roll back disk on rejection), a corrupt or unreadable file on
+    /// disk marks the plugin fail-closed for new launches until valid settings
+    /// are loaded again.
+    public func reloadSettingsFromDisk(_ raw: Data) async -> SettingsResult {
+        let result = await applySettings(raw)
+        if case let .error(_, message) = result {
+            settingsLoadError = message
         }
         return result
     }
