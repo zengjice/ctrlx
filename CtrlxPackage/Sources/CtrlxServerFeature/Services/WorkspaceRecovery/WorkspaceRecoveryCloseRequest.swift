@@ -88,7 +88,24 @@ struct WorkspaceRecoveryCloseRequest: Sendable {
         }
     }
 
-    func arguments(keepingResourceRoom: Bool = false) -> [String] {
+    private static func isValidPaneRuntimeID(_ paneID: String) -> Bool {
+        paneID.first == "%" && UInt64(paneID.dropFirst()) != nil
+    }
+
+    private static func paneInSetCondition(_ paneIDs: [String]) -> String {
+        let checks = paneIDs.map { "#{==:#{pane_id},\($0)}" }
+        guard let first = checks.first else { return "0" }
+        return checks.dropFirst().reduce(first) { lhs, rhs in
+            "#{||:\(lhs),\(rhs)}"
+        }
+    }
+
+    func arguments(
+        keepingResourceRoom: Bool = false,
+        requireSinglePane: Bool = false,
+        expectedPaneCount: Int? = nil,
+        expectedPaneIDs: [String]? = nil
+    ) -> [String] {
         var target = runtimeID
         var condition = "#{==:#{pid}:#{start_time},\(serverID)}"
         if let identity {
@@ -109,7 +126,26 @@ struct WorkspaceRecoveryCloseRequest: Sendable {
                 let endsSession = keepingResourceRoom ? "#{&&:\(onlyTargetWindow),#{!=:#{session_id},\(terminalTab.sessionRuntimeID)}}" : onlyTargetWindow
                 scope = "#{==:#{S:#{?\(endsSession),1,}},}"
             }
-            condition = "#{&&:\(condition),#{&&:\(sameTab),\(scope)}}"
+            let tabCondition = "#{&&:\(sameTab),\(scope)}"
+            condition = "#{&&:\(condition),\(tabCondition)}"
+        }
+        let enforcesWindowPanes = kind == .window || (kind == .session && terminalTab != nil)
+        if let expectedPaneIDs {
+            let uniquePaneIDs = Array(Set(expectedPaneIDs)).sorted()
+            if uniquePaneIDs.isEmpty || !uniquePaneIDs.allSatisfy(Self.isValidPaneRuntimeID) {
+                condition = "0"
+            } else {
+                let inSet = Self.paneInSetCondition(uniquePaneIDs)
+                if enforcesWindowPanes {
+                    let paneSetMatches = "#{&&:#{==:#{window_panes},\(uniquePaneIDs.count)},#{==:#{P:#{?\(inSet),,1}},}}"
+                    condition = "#{&&:\(condition),\(paneSetMatches)}"
+                } else if kind == .session {
+                    let sessionPaneSetMatches = "#{==:#{W:#{P:#{?\(inSet),,1}}},}"
+                    condition = "#{&&:\(condition),\(sessionPaneSetMatches)}"
+                }
+            }
+        } else if enforcesWindowPanes, let targetPaneCount = expectedPaneCount ?? (requireSinglePane ? 1 : nil) {
+            condition = "#{&&:\(condition),#{==:#{window_panes},\(targetPaneCount)}}"
         }
         // A formerly unmanaged object may receive its recovery UUID while this
         // request waits. Read that UUID before killing the same physical object.

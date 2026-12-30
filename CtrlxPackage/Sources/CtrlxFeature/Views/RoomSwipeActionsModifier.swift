@@ -17,6 +17,7 @@
         let onSetColor: (String, RoomColor?) -> Void
         let onSetState: (String, CLIRoomState?) -> Void
         var onSetPinned: (RemoteRoomPinTarget, Bool) -> Void = { _, _ in }
+        var onPromoteToRoom: (() -> Void)?
         let onClose: (String) -> Void
 
         @State private var isShowingMore = false
@@ -34,6 +35,7 @@
         @Environment(IOSSettings.self) private var settings
 
         private enum MoreAction {
+            case promoteToRoom
             case setPinned(Bool)
             case editDescription
             case removeDescription
@@ -145,6 +147,17 @@
         private var moreActions: some View {
             NavigationStack {
                 List {
+                    if onPromoteToRoom != nil {
+                        Section {
+                            Button {
+                                select(.promoteToRoom)
+                            } label: {
+                                Label("Promote to Room", symbol: .folderBadgePlus)
+                            }
+                            .disabled(isDisabled)
+                            .accessibilityIdentifier("more-promote-to-room")
+                        }
+                    }
                     if supportsPinning {
                         Section {
                             Button {
@@ -214,8 +227,10 @@
 
         private func beginMoreActions() {
             let capturedPinTarget = RemoteRoomPinTarget.capture(session: session, inputState: inputState)
-            moreActionHandler = { [session, capturedPinTarget, onSetPinned, onSetDescription, onSetEmoji, onSetColor, onSetState] action in
+            moreActionHandler = { [session, capturedPinTarget, onPromoteToRoom, onSetPinned, onSetDescription, onSetEmoji, onSetColor, onSetState] action in
                 switch action {
+                case .promoteToRoom:
+                    onPromoteToRoom?()
                 case let .setPinned(pinned):
                     onSetPinned(capturedPinTarget, pinned)
                 case .editDescription:

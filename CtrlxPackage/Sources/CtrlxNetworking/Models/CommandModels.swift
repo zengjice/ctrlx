@@ -676,6 +676,12 @@ public struct CreateTmuxSession: CommandSpec, Equatable {
     /// (requires `supportsExtendedRemoteLaunch`).
     public let extraArgs: [String]?
 
+    /// When true, workbench / workflow launches reuse an existing single-directory
+    /// backing tmux session for `workingDirectory` instead of creating a duplicate
+    /// session. Explicit CLI `session.create(if_missing: false)` leaves this nil/false
+    /// to preserve named session creation.
+    public let reuseDirectorySession: Bool?
+
     public init(
         sessionName: String,
         width: Int,
@@ -688,7 +694,8 @@ public struct CreateTmuxSession: CommandSpec, Equatable {
         providerID: String? = nil,
         ifMissing: Bool? = nil,
         windowName: String? = nil,
-        extraArgs: [String]? = nil
+        extraArgs: [String]? = nil,
+        reuseDirectorySession: Bool? = nil
     ) {
         self.sessionName = sessionName
         self.width = width
@@ -702,6 +709,7 @@ public struct CreateTmuxSession: CommandSpec, Equatable {
         self.ifMissing = ifMissing
         self.windowName = windowName
         self.extraArgs = extraArgs
+        self.reuseDirectorySession = reuseDirectorySession
     }
 
     public var commandType: CommandType {
@@ -725,6 +733,7 @@ public struct CreateTmuxSession: CommandSpec, Equatable {
         case ifMissing
         case windowName
         case extraArgs
+        case reuseDirectorySession
     }
 
     public init(from decoder: Decoder) throws {
@@ -741,6 +750,7 @@ public struct CreateTmuxSession: CommandSpec, Equatable {
         self.ifMissing = try container.decodeIfPresent(Bool.self, forKey: .ifMissing)
         self.windowName = try container.decodeIfPresent(String.self, forKey: .windowName)
         self.extraArgs = try container.decodeIfPresent([String].self, forKey: .extraArgs)
+        self.reuseDirectorySession = try container.decodeIfPresent(Bool.self, forKey: .reuseDirectorySession)
     }
 }
 
@@ -1319,11 +1329,28 @@ public struct KillTmuxWindow: CommandSpec, Equatable {
     public let skipArchive: Bool?
     /// Optional note attached when archiving closed Agent tabs. Optional for older peers.
     public let archiveNote: String?
+    /// Optional exact pane count required in tmux before killing the window atomically (#3).
+    public let expectedPaneCount: Int?
+    /// Optional exact set of confirmed tmux pane runtime IDs (e.g. `["%0", "%1"]`) required
+    /// in tmux before killing the window atomically (#3). Optional for older peers.
+    public let expectedPaneIDs: [String]?
+    /// Optional Room source key identifying the caller's authoritative Room catalog (#2/#3).
+    public let workspaceSourceKey: String?
 
-    public init(windowId: String, skipArchive: Bool? = nil, archiveNote: String? = nil) {
+    public init(
+        windowId: String,
+        skipArchive: Bool? = nil,
+        archiveNote: String? = nil,
+        expectedPaneCount: Int? = nil,
+        expectedPaneIDs: [String]? = nil,
+        workspaceSourceKey: String? = nil
+    ) {
         self.windowId = windowId
         self.skipArchive = skipArchive
         self.archiveNote = archiveNote
+        self.expectedPaneCount = expectedPaneCount
+        self.expectedPaneIDs = expectedPaneIDs
+        self.workspaceSourceKey = workspaceSourceKey
     }
 
     public var commandType: CommandType {
@@ -1340,11 +1367,24 @@ public struct KillTmuxSession: CommandSpec, Equatable {
     public let skipArchive: Bool?
     /// Optional note attached when archiving closed Agent tabs. Optional for older peers.
     public let archiveNote: String?
+    /// Optional set of confirmed tmux pane runtime IDs allowed to exist in the closing
+    /// session before `kill-session` executes atomically (#3). Optional for older peers.
+    public let expectedPaneIDs: [String]?
+    /// Optional Room source key identifying the caller's authoritative Room catalog (#2/#3).
+    public let workspaceSourceKey: String?
 
-    public init(sessionName: String, skipArchive: Bool? = nil, archiveNote: String? = nil) {
+    public init(
+        sessionName: String,
+        skipArchive: Bool? = nil,
+        archiveNote: String? = nil,
+        expectedPaneIDs: [String]? = nil,
+        workspaceSourceKey: String? = nil
+    ) {
         self.sessionName = sessionName
         self.skipArchive = skipArchive
         self.archiveNote = archiveNote
+        self.expectedPaneIDs = expectedPaneIDs
+        self.workspaceSourceKey = workspaceSourceKey
     }
 
     public var commandType: CommandType {
@@ -1357,6 +1397,7 @@ public struct CloseTerminalTab: CommandSpec, Equatable {
     public typealias Response = CommandResponseMessage
 
     public enum Scope: String, Codable, Sendable {
+        case pane
         case window
         case session
     }
@@ -1364,6 +1405,23 @@ public struct CloseTerminalTab: CommandSpec, Equatable {
     public let sessionName: String
     public let windowID: String
     public let scope: Scope
+    /// Specific tmux pane ID (e.g. `"%5"`) when `scope == .pane`. Optional for older peers.
+    public let paneID: String?
+    /// When true, Host atomically verifies the target window still has exactly one pane
+    /// (`#{==:#{window_panes},1}`) before closing a window/session, preventing races that
+    /// would kill another Room's pane sharing the physical window.
+    public let requireSinglePane: Bool?
+    /// Optional exact set of confirmed tmux pane runtime IDs required in the closing window
+    /// before closing a window/session atomically (#3). Optional for older peers.
+    public let expectedPaneIDs: [String]?
+    /// Optional unified `WorkspaceRoom.id` that the closing pane must still belong to when
+    /// closing from a Room workbench (#2/#3). Optional for older peers.
+    public let expectedWorkspaceRoomID: UUID?
+    /// When true, Host re-verifies right before physical close that the closing pane(s) are
+    /// still unclaimed by any unified Room (#2/#3). Optional for older peers.
+    public let requireUnclaimedMembership: Bool?
+    /// Optional Room source key identifying the caller's authoritative Room catalog (#2/#3).
+    public let workspaceSourceKey: String?
     /// When true, skips automatic archiving of closed Agent tabs. Optional for older peers.
     public let skipArchive: Bool?
     /// Optional note attached when archiving closed Agent tabs. Optional for older peers.
@@ -1373,12 +1431,24 @@ public struct CloseTerminalTab: CommandSpec, Equatable {
         sessionName: String,
         windowID: String,
         scope: Scope,
+        paneID: String? = nil,
+        requireSinglePane: Bool? = nil,
+        expectedPaneIDs: [String]? = nil,
+        expectedWorkspaceRoomID: UUID? = nil,
+        requireUnclaimedMembership: Bool? = nil,
+        workspaceSourceKey: String? = nil,
         skipArchive: Bool? = nil,
         archiveNote: String? = nil
     ) {
         self.sessionName = sessionName
         self.windowID = windowID
         self.scope = scope
+        self.paneID = paneID
+        self.requireSinglePane = requireSinglePane
+        self.expectedPaneIDs = expectedPaneIDs
+        self.expectedWorkspaceRoomID = expectedWorkspaceRoomID
+        self.requireUnclaimedMembership = requireUnclaimedMembership
+        self.workspaceSourceKey = workspaceSourceKey
         self.skipArchive = skipArchive
         self.archiveNote = archiveNote
     }
@@ -1453,7 +1523,7 @@ public enum CommandType: Codable, Sendable, Equatable {
     /// Install the Host's verified CtrlX app update.
     case installCtrlXAppUpdate(InstallCtrlXAppUpdate)
     case manageAgentWorkflows(ManageAgentWorkflows)
-    case manageWorkspaceProjects(ManageWorkspaceProjects)
+    case manageWorkspaceRooms(ManageWorkspaceRooms)
     case manageOrbieChat(ManageOrbieChat)
     case manageAgentChat(ManageAgentChat)
     /// Send keystrokes to a tmux pane
@@ -1745,7 +1815,7 @@ public extension CommandType {
              .checkCtrlXAppUpdate,
              .installCtrlXAppUpdate,
              .manageAgentWorkflows,
-             .manageWorkspaceProjects,
+             .manageWorkspaceRooms,
              .manageRoomNotes,
              .manageArchivedAgents,
              .killTmuxWindow,
@@ -1892,7 +1962,7 @@ public struct CommandResponseMessage: Codable, Sendable {
     /// Host-owned CtrlX app update state, when this command changed it.
     public let ctrlXAppUpdate: CtrlXAppUpdateState?
     public let agentWorkflow: AgentWorkflowResponse?
-    public let workspaceProjects: WorkspaceProjectsResponse?
+    public let workspaceRooms: WorkspaceRoomsResponse?
     public let orbieChat: OrbieChatResponse?
     public let agentChat: AgentChatResponse?
     public let agentModels: AgentModelSnapshot?
@@ -1941,7 +2011,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         dashboard: DashboardSnapshot? = nil,
         ctrlXAppUpdate: CtrlXAppUpdateState? = nil,
         agentWorkflow: AgentWorkflowResponse? = nil,
-        workspaceProjects: WorkspaceProjectsResponse? = nil,
+        workspaceRooms: WorkspaceRoomsResponse? = nil,
         orbieChat: OrbieChatResponse? = nil,
         agentChat: AgentChatResponse? = nil,
         agentModels: AgentModelSnapshot? = nil,
@@ -1987,7 +2057,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         self.dashboard = dashboard
         self.ctrlXAppUpdate = ctrlXAppUpdate
         self.agentWorkflow = agentWorkflow
-        self.workspaceProjects = workspaceProjects
+        self.workspaceRooms = workspaceRooms
         self.orbieChat = orbieChat
         self.agentChat = agentChat
         self.agentModels = agentModels

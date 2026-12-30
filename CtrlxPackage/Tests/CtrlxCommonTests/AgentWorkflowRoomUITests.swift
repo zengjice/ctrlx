@@ -6,7 +6,7 @@ import Testing
 
 @Suite("Cross-Host Project Workflow UI models & capability gating")
 @MainActor
-struct AgentWorkflowProjectUITests {
+struct AgentWorkflowRoomUITests {
     private func makeInstance(
         hostID: UUID,
         serverID: String,
@@ -55,7 +55,7 @@ struct AgentWorkflowProjectUITests {
                 AgentWorkflowParticipant(agentInstanceID: roleDev, name: "Dev"),
                 AgentWorkflowParticipant(agentInstanceID: roleRev, name: "Rev"),
             ],
-            projectID: projectID
+            roomID: projectID
         )
         definition.usesRoles = true
         definition.agentTargets = [roleDev: instA.target]
@@ -92,7 +92,7 @@ struct AgentWorkflowProjectUITests {
         #expect(nonMatchingHostSearch.primaryVisibleInstances.isEmpty)
     }
 
-    @Test("AgentWorkflowEndpoint enforces projectWorkflowVersion capability gating while keeping single-Host v16 intact")
+    @Test("AgentWorkflowEndpoint enforces roomWorkflowVersion capability gating while keeping single-Host v16 intact")
     func endpointProjectWorkflowCapabilityGating() throws {
         let hostID = UUID()
         let projectID = UUID()
@@ -110,7 +110,7 @@ struct AgentWorkflowProjectUITests {
             nodes: [node],
             edges: [],
             entryNodeID: node.id,
-            projectID: projectID
+            roomID: projectID
         )
 
         let legacyEndpoint = AgentWorkflowEndpoint(
@@ -118,22 +118,22 @@ struct AgentWorkflowProjectUITests {
             name: "Legacy Mac",
             connected: { true },
             supported: { true },
-            supportsProjectWorkflows: { false }
+            supportsRoomWorkflows: { false }
         ) { _ in
             AgentWorkflowResponse(hostID: hostID)
         }
 
-        // Single-Host save passes on legacy Host without projectWorkflowVersion
+        // Single-Host save passes on legacy Host without roomWorkflowVersion
         let legacySingleCmd = try legacyEndpoint.prepareCommand(.save(singleHostDef, expectedRevision: nil), hostID: hostID)
         #expect(legacySingleCmd.version == AgentWorkflowWire.version)
-        #expect(legacySingleCmd.projectWorkflowVersion == nil)
+        #expect(legacySingleCmd.roomWorkflowVersion == nil)
 
-        // Project workflow save and projectCatalog fail clearly on legacy Host
+        // Project workflow save and roomCatalog fail clearly on legacy Host
         #expect(throws: AgentWorkflowError.self) {
             _ = try legacyEndpoint.prepareCommand(.save(projectDef, expectedRevision: nil), hostID: hostID)
         }
         #expect(throws: AgentWorkflowError.self) {
-            _ = try legacyEndpoint.prepareCommand(.projectCatalog(projectID: projectID), hostID: hostID)
+            _ = try legacyEndpoint.prepareCommand(.roomCatalog(roomID: projectID), hostID: hostID)
         }
 
         let modernEndpoint = AgentWorkflowEndpoint(
@@ -141,17 +141,17 @@ struct AgentWorkflowProjectUITests {
             name: "Modern Mac",
             connected: { true },
             supported: { true },
-            supportsProjectWorkflows: { true }
+            supportsRoomWorkflows: { true }
         ) { _ in
             AgentWorkflowResponse(hostID: hostID)
         }
 
         let modernProjectCmd = try modernEndpoint.prepareCommand(.save(projectDef, expectedRevision: nil), hostID: hostID)
         #expect(modernProjectCmd.version == AgentWorkflowWire.version)
-        #expect(modernProjectCmd.projectWorkflowVersion == AgentWorkflowWire.projectWorkflowVersion)
+        #expect(modernProjectCmd.roomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion)
 
-        let modernCatalogCmd = try modernEndpoint.prepareCommand(.projectCatalog(projectID: projectID), hostID: hostID)
-        #expect(modernCatalogCmd.projectWorkflowVersion == AgentWorkflowWire.projectWorkflowVersion)
+        let modernCatalogCmd = try modernEndpoint.prepareCommand(.roomCatalog(roomID: projectID), hostID: hostID)
+        #expect(modernCatalogCmd.roomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion)
     }
 
     @Test("AgentWorkflowAgentLaunchSpec preserves optional cross-Host target hostID through Codable")
@@ -240,7 +240,7 @@ struct AgentWorkflowProjectUITests {
 
         // Verify cross-Host explicit `spec.hostID != nil` produces a distinct fingerprint.
         var projectDef = def
-        projectDef.projectID = UUID()
+        projectDef.roomID = UUID()
         projectDef.agentLaunchSpecs?[roleAuto]?.hostID = UUID()
         let projectCheck = AgentWorkflowDirectoryCheck.evaluate(
             definition: projectDef,
@@ -250,14 +250,14 @@ struct AgentWorkflowProjectUITests {
         #expect(check.fingerprint != projectCheck.fingerprint)
     }
 
-    @Test("AgentWorkflowProjectCatalog exposes per-Host launch catalogs (#6)")
-    func projectCatalogExposesLaunchCatalogsByHost() {
+    @Test("AgentWorkflowRoomCatalog exposes per-Host launch catalogs (#6)")
+    func roomCatalogExposesLaunchCatalogsByHost() {
         let hostA = UUID()
         let hostB = UUID()
         let engineA = AgentWorkflowLaunchCatalog.Engine(id: "codex", name: "Codex")
         let engineB = AgentWorkflowLaunchCatalog.Engine(id: "claude-code", name: "Claude Code")
-        let catalog = AgentWorkflowProjectCatalog(
-            projectID: UUID(),
+        let catalog = AgentWorkflowRoomCatalog(
+            roomID: UUID(),
             instances: [],
             hosts: [
                 .init(hostID: hostA, hostName: "Mac A", isConnected: true, isAuthorized: true, launchCatalog: .init(engines: [engineA], sessions: [])),
@@ -277,21 +277,21 @@ struct AgentWorkflowProjectUITests {
 
         // Scope keys isolate across Project, Host, plugin, provider, and effective directory.
         let keyA = AgentWorkflowAutoCreateRoleView.modelLoadScopeKey(
-            projectID: projectP,
+            roomID: projectP,
             hostID: hostA,
             pluginID: "codex",
             providerID: nil,
             effectiveDirectory: "/work/shared"
         )
         let keyB = AgentWorkflowAutoCreateRoleView.modelLoadScopeKey(
-            projectID: projectP,
+            roomID: projectP,
             hostID: hostB,
             pluginID: "codex",
             providerID: nil,
             effectiveDirectory: "/work/shared"
         )
         let keyQ = AgentWorkflowAutoCreateRoleView.modelLoadScopeKey(
-            projectID: projectQ,
+            roomID: projectQ,
             hostID: hostB,
             pluginID: "codex",
             providerID: nil,
@@ -330,7 +330,7 @@ struct AgentWorkflowProjectUITests {
                 .init(agentInstanceID: roleBoundB, name: "Rev B"),
                 .init(agentInstanceID: roleAuto, name: "Auto"),
             ],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentTargets = [roleBoundA: instA.target, roleBoundB: instB.target]
@@ -421,8 +421,8 @@ struct AgentWorkflowProjectUITests {
                 .init(name: "Empty Room B", identity: emptyPaneB, directory: "/Users/bob/empty-b"),
             ]
         )
-        let projectCatalog = AgentWorkflowProjectCatalog(
-            projectID: projectID,
+        let roomCatalog = AgentWorkflowRoomCatalog(
+            roomID: projectID,
             instances: [],
             hosts: [
                 .init(hostID: hostA, hostName: "Mac A", isConnected: true, isAuthorized: true, launchCatalog: localCatalog, supportsRemoteModels: true),
@@ -453,28 +453,28 @@ struct AgentWorkflowProjectUITests {
         let emptyRoomB = try #require(groups.first { $0.sessionReference == AgentWorkflowSessionReference(emptyPaneB) })
 
         // Target Host resolution distinguishes Coordinator Room A vs remote Room B (live and empty).
-        #expect(AgentWorkflowStartView.targetHostID(for: roomA, coordinatorHostID: hostA, projectCatalog: projectCatalog) == hostA)
-        #expect(AgentWorkflowStartView.targetHostID(for: roomB, coordinatorHostID: hostA, projectCatalog: projectCatalog) == hostB)
-        #expect(AgentWorkflowStartView.targetHostID(for: emptyRoomB, coordinatorHostID: hostA, projectCatalog: projectCatalog) == hostB)
+        #expect(AgentWorkflowStartView.targetHostID(for: roomA, coordinatorHostID: hostA, roomCatalog: roomCatalog) == hostA)
+        #expect(AgentWorkflowStartView.targetHostID(for: roomB, coordinatorHostID: hostA, roomCatalog: roomCatalog) == hostB)
+        #expect(AgentWorkflowStartView.targetHostID(for: emptyRoomB, coordinatorHostID: hostA, roomCatalog: roomCatalog) == hostB)
 
         // Engine lookup uses Host B's engines for Host B and fails closed (nil) when remote Host is offline/missing catalog.
         #expect(AgentWorkflowStartView.enginesForAutoCreate(
             roomHostID: hostB,
             coordinatorHostID: hostA,
             localLaunchCatalog: localCatalog,
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )?.map(\.name) == ["Codex B"])
         #expect(AgentWorkflowStartView.enginesForAutoCreate(
             roomHostID: hostOffline,
             coordinatorHostID: hostA,
             localLaunchCatalog: localCatalog,
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         ) == nil)
         #expect(AgentWorkflowStartView.enginesForAutoCreate(
             roomHostID: hostB,
             coordinatorHostID: hostA,
             localLaunchCatalog: localCatalog,
-            projectCatalog: nil
+            roomCatalog: nil
         ) == nil)
 
         // 2-role Project workflow: role1 bound to instB, role2 previously had a Host A auto-create spec with A's provider & model.
@@ -489,7 +489,7 @@ struct AgentWorkflowProjectUITests {
             edges: [.init(source: n1.id, target: n2.id)],
             entryNodeID: n1.id,
             participants: [.init(agentInstanceID: role1, name: "Dev"), .init(agentInstanceID: role2, name: "Reviewer")],
-            projectID: projectID
+            roomID: projectID
         )
         baseline.usesRoles = true
         baseline.agentLaunchSpecs = [
@@ -565,7 +565,7 @@ struct AgentWorkflowProjectUITests {
 
         // Preserved single-Host path: Room A keeps hostID == nil and Host A's defaultProviderID.
         var singleBaseline = baseline
-        singleBaseline.projectID = nil
+        singleBaseline.roomID = nil
         singleBaseline.agentLaunchSpecs = nil
         var workingA = singleBaseline
         let ticketA = AgentWorkflowRoleMatcher.AutoCreateTicket(roomID: roomA.id, generation: 1)
@@ -657,8 +657,8 @@ struct AgentWorkflowProjectUITests {
             directory: "/Users/alice/remote-c"
         )
 
-        let projectCatalog = AgentWorkflowProjectCatalog(
-            projectID: projectID,
+        let roomCatalog = AgentWorkflowRoomCatalog(
+            roomID: projectID,
             instances: [instA, instB],
             hosts: [
                 .init(
@@ -705,7 +705,7 @@ struct AgentWorkflowProjectUITests {
         let showMulti = AgentWorkflowStartView.showsHostNamesInRoomMenu(
             rooms: groups,
             coordinatorHostID: hostA,
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
         #expect(showMulti)
 
@@ -714,14 +714,14 @@ struct AgentWorkflowProjectUITests {
             includeHostName: showMulti,
             coordinatorHostID: hostA,
             coordinatorHostName: "Mac A",
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
         let titleB = AgentWorkflowStartView.roomSelectionTitle(
             for: roomB,
             includeHostName: showMulti,
             coordinatorHostID: hostA,
             coordinatorHostName: "Mac A",
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
         #expect(titleA == "Mac A · Dev")
         #expect(titleB == "Mac B · Dev")
@@ -730,19 +730,19 @@ struct AgentWorkflowProjectUITests {
             for: roomA,
             coordinatorHostID: hostA,
             coordinatorHomeDirectory: "/Users/alice",
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
         let homeB = AgentWorkflowStartView.homeDirectory(
             for: roomB,
             coordinatorHostID: hostA,
             coordinatorHomeDirectory: "/Users/alice",
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
         let homeC = AgentWorkflowStartView.homeDirectory(
             for: roomC,
             coordinatorHostID: hostA,
             coordinatorHomeDirectory: "/Users/alice",
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
         #expect(homeA == "/Users/alice")
         #expect(homeB == "/Users/bob")
@@ -770,14 +770,14 @@ struct AgentWorkflowProjectUITests {
             includeHostName: showMulti,
             coordinatorHostID: hostA,
             coordinatorHostName: "Mac A",
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
         let sharedTitleB = AgentWorkflowStartView.roomSelectionTitle(
             for: roomSharedB,
             includeHostName: showMulti,
             coordinatorHostID: hostA,
             coordinatorHostName: "Mac A",
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
         let sharedLabelA = AgentWorkflowStartView.roomMenuLabel(
             for: roomSharedA,
@@ -800,7 +800,7 @@ struct AgentWorkflowProjectUITests {
             includeHostName: showMulti,
             coordinatorHostID: hostA,
             coordinatorHostName: "Mac A",
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
         let labelC = AgentWorkflowStartView.roomMenuLabel(
             for: roomC,
@@ -814,7 +814,7 @@ struct AgentWorkflowProjectUITests {
         let showSingle = AgentWorkflowStartView.showsHostNamesInRoomMenu(
             rooms: [roomA],
             coordinatorHostID: hostA,
-            projectCatalog: nil
+            roomCatalog: nil
         )
         #expect(!showSingle)
         let singleTitle = AgentWorkflowStartView.roomSelectionTitle(
@@ -822,13 +822,13 @@ struct AgentWorkflowProjectUITests {
             includeHostName: showSingle,
             coordinatorHostID: hostA,
             coordinatorHostName: "Mac A",
-            projectCatalog: nil
+            roomCatalog: nil
         )
         let singleHome = AgentWorkflowStartView.homeDirectory(
             for: roomA,
             coordinatorHostID: hostA,
             coordinatorHomeDirectory: "/Users/alice",
-            projectCatalog: nil
+            roomCatalog: nil
         )
         let singleLabel = AgentWorkflowStartView.roomMenuLabel(
             for: roomA,

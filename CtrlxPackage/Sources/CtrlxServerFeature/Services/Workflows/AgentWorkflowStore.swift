@@ -287,12 +287,12 @@ extension PluginWorkflowEvent {
 }
 
 struct AgentWorkflowArchive: Codable, Equatable, Sendable {
-    static let currentSchemaVersion = 17
+    static let currentSchemaVersion = 18
     var schemaVersion = Self.currentSchemaVersion
     let hostID: UUID
     var definitions: [AgentWorkflowDefinition] = []
     var instances: [AgentWorkflowInstance] = []
-    /// Remote Participant Host instances cached for cross-Host Project workflows.
+    /// Remote Participant Host instances cached for cross-Host Room workflows.
     /// Kept separate from local `instances` so single-Host `.catalog` never leaks
     /// remote Agents and local `reconcile` never wipes remote readiness.
     var remoteInstancesByHost: [UUID: [AgentWorkflowInstance]]?
@@ -1770,13 +1770,13 @@ actor AgentWorkflowStore {
         for index in updated.runs.indices where !updated.runs[index].status.isTerminal && updated.runs[index].status != .paused {
             var execution = try AgentWorkflowExecution(validating: updated.runs[index])
             do {
-                let effectiveInstances = execution.run.definition.projectID != nil ? updated.allInstances : updated.instances
+                let effectiveInstances = execution.run.definition.roomID != nil ? updated.allInstances : updated.instances
                 if let saved = resumedInputs[execution.run.id] {
                     try validateAutomaticInputs(saved.inputs, in: execution.run, instances: effectiveInstances)
                 }
                 try execution.refreshBindings(
                     instances: effectiveInstances,
-                    scopedHostIDs: execution.run.definition.projectID != nil ? [hostID] : nil
+                    scopedHostIDs: execution.run.definition.roomID != nil ? [hostID] : nil
                 )
                 for call in execution.run.invocations where call.round == execution.run.round && call.status == .running {
                     guard
@@ -1801,17 +1801,17 @@ actor AgentWorkflowStore {
         return updated.instances
     }
 
-    /// Tracks which remote `AgentID`s were last observed for each `(hostID, projectID)`
-    /// partition so reconciling Project `P` on Host B never wipes Project `Q`'s instances (#9).
-    private var remoteProjectAgentIDs: [UUID: [UUID: Set<AgentID>]] = [:]
+    /// Tracks which remote `AgentID`s were last observed for each `(hostID, roomID)`
+    /// partition so reconciling Room `P` on Host B never wipes Room `Q`'s instances (#9).
+    private var remoteRoomAgentIDs: [UUID: [UUID: Set<AgentID>]] = [:]
 
     /// Reconciles fresh catalog instances received from a remote Participant Host
-    /// for cross-Host Project workflows without affecting local Host instances or
-    /// instances belonging to other remote Hosts (or other Projects on the same Host).
+    /// for cross-Host Room workflows without affecting local Host instances or
+    /// instances belonging to other remote Hosts (or other Rooms on the same Host).
     @discardableResult
     func reconcileRemote(
         hostID remoteHostID: UUID,
-        projectID: UUID? = nil,
+        roomID: UUID? = nil,
         instances remoteInstances: [AgentWorkflowInstance],
         scopedAgentIDs: Set<AgentID>? = nil
     ) throws -> [AgentWorkflowInstance] {
@@ -1830,28 +1830,28 @@ actor AgentWorkflowStore {
         var remoteMap = updated.remoteInstancesByHost ?? [:]
         if let scopedAgentIDs {
             // #1/#9: Run-scoped refresh updates only the Agents belonging to that Run without
-            // disturbing other Runs or Project catalogs on the same remote Host.
+            // disturbing other Runs or Room catalogs on the same remote Host.
             let existing = remoteMap[remoteHostID] ?? []
             let preserved = existing.filter {
                 !scopedAgentIDs.contains($0.agentID) && !seenAgentIDs.contains($0.agentID)
             }
             remoteMap[remoteHostID] = preserved + validated
-        } else if let projectID {
+        } else if let roomID {
             let activeRunAgentIDs = Set(
                 updated.runs
-                    .filter { !$0.status.isTerminal && $0.definition.projectID == projectID }
+                    .filter { !$0.status.isTerminal && $0.definition.roomID == roomID }
                     .flatMap { $0.instances.filter { $0.hostID == remoteHostID }.map(\.agentID) }
             )
-            // Keep snapshotted Agents of already-started Runs intact when a Project-wide catalog
-            // refresh runs after a member moved out of `projectID` (#1/#9).
-            let knownForProject = (remoteProjectAgentIDs[remoteHostID]?[projectID] ?? [])
+            // Keep snapshotted Agents of already-started Runs intact when a Room-wide catalog
+            // refresh runs after a member moved out of `roomID` (#1/#9).
+            let knownForRoom = (remoteRoomAgentIDs[remoteHostID]?[roomID] ?? [])
                 .subtracting(activeRunAgentIDs)
             let existing = remoteMap[remoteHostID] ?? []
-            let preservedOtherProjects = existing.filter {
-                !knownForProject.contains($0.agentID) && !seenAgentIDs.contains($0.agentID)
+            let preservedOtherRooms = existing.filter {
+                !knownForRoom.contains($0.agentID) && !seenAgentIDs.contains($0.agentID)
             }
-            remoteMap[remoteHostID] = preservedOtherProjects + validated
-            remoteProjectAgentIDs[remoteHostID, default: [:]][projectID] = seenAgentIDs
+            remoteMap[remoteHostID] = preservedOtherRooms + validated
+            remoteRoomAgentIDs[remoteHostID, default: [:]][roomID] = seenAgentIDs
         } else {
             remoteMap[remoteHostID] = validated
         }
@@ -1859,8 +1859,8 @@ actor AgentWorkflowStore {
 
         let affectedAgentIDs = scopedAgentIDs?.union(seenAgentIDs)
         for index in updated.runs.indices where
-            updated.runs[index].definition.projectID != nil
-            && (projectID == nil || updated.runs[index].definition.projectID == projectID)
+            updated.runs[index].definition.roomID != nil
+            && (roomID == nil || updated.runs[index].definition.roomID == roomID)
             && !updated.runs[index].status.isTerminal
             && updated.runs[index].status != .paused {
             if let affectedAgentIDs {
@@ -1939,9 +1939,9 @@ actor AgentWorkflowStore {
         try validateAttachments(normalizedDefinition.attachmentIDs, in: updated)
         let previousAttachments = updated.definitions.first { $0.id == normalizedDefinition.id }?.attachmentIDs ?? []
         var saved = normalizedDefinition
-        let referenceInstances = saved.projectID != nil ? updated.allInstances : updated.instances
+        let referenceInstances = saved.roomID != nil ? updated.allInstances : updated.instances
         saved.rememberTargets(from: referenceInstances)
-        saved.migrateToRoles(from: saved.projectID != nil ? referenceInstances : updated.instancesForNames)
+        saved.migrateToRoles(from: saved.roomID != nil ? referenceInstances : updated.instancesForNames)
         if let index = updated.definitions.firstIndex(where: { $0.id == normalizedDefinition.id }) {
             guard expectedRevision == updated.definitions[index].revision else {
                 throw AgentWorkflowError("Another Viewer changed this workflow. Reload before saving.")
@@ -2069,7 +2069,7 @@ actor AgentWorkflowStore {
         }
         try AgentWorkflowWire.validate(definition)
         try validateAttachments(definition.attachmentIDs, in: updated)
-        let catalogInstances = definition.projectID != nil ? updated.allInstances : updated.instances
+        let catalogInstances = definition.roomID != nil ? updated.allInstances : updated.instances
         definition = definition.resolvingAgents(in: catalogInstances)
         let instanceIDs = definition.agentInstanceIDs
         let boundRoleIDs = Set(instanceIDs.filter { definition.agentLaunchSpecs?[$0] == nil })
@@ -2201,7 +2201,7 @@ actor AgentWorkflowStore {
         let localClaimAgentIDs = Set(instances.filter { $0.hostID == hostID }.map(\.agentID))
         let claimID = UUID()
         guard inputGate?.tryClaimLocalWorkflowAgents(localClaimAgentIDs, claimID: claimID) ?? true else {
-            throw AgentWorkflowStartRejection("One or more local Agents are currently reserved by an active cross-Host Project workflow.")
+            throw AgentWorkflowStartRejection("One or more local Agents are currently reserved by an active cross-Host Room workflow.")
         }
         defer { inputGate?.releaseLocalWorkflowClaim(claimID: claimID) }
 
@@ -2238,7 +2238,7 @@ actor AgentWorkflowStore {
         let claimID = UUID()
         if instance.hostID == hostID {
             guard inputGate?.tryClaimLocalWorkflowAgents([instance.agentID], claimID: claimID) ?? true else {
-                throw AgentWorkflowError("\(instance.displayName) is currently reserved by an active cross-Host Project workflow.")
+                throw AgentWorkflowError("\(instance.displayName) is currently reserved by an active cross-Host Room workflow.")
             }
         }
         defer {
@@ -2279,7 +2279,7 @@ actor AgentWorkflowStore {
         let claimID = UUID()
         if instance.hostID == hostID {
             guard inputGate?.tryClaimLocalWorkflowAgents([instance.agentID], claimID: claimID) ?? true else {
-                throw AgentWorkflowError("\(instance.displayName) is currently reserved by an active cross-Host Project workflow.")
+                throw AgentWorkflowError("\(instance.displayName) is currently reserved by an active cross-Host Room workflow.")
             }
         }
         defer {
@@ -2665,7 +2665,7 @@ actor AgentWorkflowStore {
                 execution.pause(reason: failure.text)
             } else {
                 try execution.resume(
-                    instances: execution.run.definition.projectID != nil ? archive.allInstances : archive.instances,
+                    instances: execution.run.definition.roomID != nil ? archive.allInstances : archive.instances,
                     roundLimit: roundLimit,
                     now: now,
                     reboundInterrupted: reboundInterrupted,
@@ -3197,7 +3197,9 @@ actor AgentWorkflowStore {
             inputGate?.reserveWorkflowAgents([])
             return empty
         }
-        var loaded = try JSONDecoder().decode(AgentWorkflowArchive.self, from: Data(contentsOf: fileURL))
+        let rawData = try Data(contentsOf: fileURL)
+        let decodeData = try Self.sanitizingRetiredTrialProjectLedger(rawData, expectedHostID: hostID)
+        var loaded = try JSONDecoder().decode(AgentWorkflowArchive.self, from: decodeData)
         guard
             (1...AgentWorkflowArchive.currentSchemaVersion).contains(loaded.schemaVersion), loaded.hostID == hostID,
             Set(loaded.definitions.map(\.id)).count == loaded.definitions.count,
@@ -3283,6 +3285,103 @@ actor AgentWorkflowStore {
         loaded.schemaVersion = AgentWorkflowArchive.currentSchemaVersion
         try commit(loaded)
         return archive ?? loaded
+    }
+
+    /// Safely upgrades schema <= 17 workflow ledgers to schema 18 (unified Room workflows).
+    /// Official released single-Host workflows and run history (which have no `projectID`)
+    /// are preserved verbatim, while any retired trial Project definitions/runs carrying
+    /// a non-null `projectID` are pruned instead of silently losing `projectID` and
+    /// downgrading into single-Host execution.
+    private static func sanitizingRetiredTrialProjectLedger(_ rawData: Data, expectedHostID: UUID) throws -> Data {
+        guard
+            var root = try JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+            let rawSchema = root["schemaVersion"] as? Int,
+            rawSchema < AgentWorkflowArchive.currentSchemaVersion,
+            let rawHost = root["hostID"] as? String,
+            UUID(uuidString: rawHost) == expectedHostID else {
+            return rawData
+        }
+
+        func hasLegacyProjectID(_ dict: [String: Any]) -> Bool {
+            guard let raw = dict["projectID"] else { return false }
+            return !(raw is NSNull)
+        }
+
+        var prunedAny = false
+        var retiredRunIDs: Set<String> = []
+        var retiredInvocationIDs: Set<String> = []
+
+        if let rawDefs = root["definitions"] as? [[String: Any]] {
+            let keptDefs = rawDefs.filter { !hasLegacyProjectID($0) }
+            if keptDefs.count != rawDefs.count {
+                root["definitions"] = keptDefs
+                prunedAny = true
+            }
+        }
+
+        if let rawRuns = root["runs"] as? [[String: Any]] {
+            var keptRuns: [[String: Any]] = []
+            for run in rawRuns {
+                if let def = run["definition"] as? [String: Any], hasLegacyProjectID(def) {
+                    prunedAny = true
+                    if let runID = run["id"] as? String {
+                        retiredRunIDs.insert(runID.uppercased())
+                        retiredRunIDs.insert(runID.lowercased())
+                    }
+                    if let calls = run["invocations"] as? [[String: Any]] {
+                        for call in calls {
+                            if let callID = call["id"] as? String {
+                                retiredInvocationIDs.insert(callID.uppercased())
+                                retiredInvocationIDs.insert(callID.lowercased())
+                            }
+                        }
+                    }
+                    continue
+                }
+                keptRuns.append(run)
+            }
+            if !retiredRunIDs.isEmpty {
+                root["runs"] = keptRuns
+            }
+        }
+
+        guard prunedAny else {
+            return rawData
+        }
+
+        func filterUUIDKeyedDict(_ key: String, removing retired: Set<String>) {
+            guard let dict = root[key] as? [String: Any] else { return }
+            let filtered = dict.filter { !retired.contains($0.key) && !retired.contains($0.key.uppercased()) && !retired.contains($0.key.lowercased()) }
+            root[key] = filtered.isEmpty ? nil : filtered
+        }
+
+        func filterUUIDArray(_ key: String, removing retired: Set<String>) {
+            guard let arr = root[key] as? [String] else { return }
+            let filtered = arr.filter { !retired.contains($0) && !retired.contains($0.uppercased()) && !retired.contains($0.lowercased()) }
+            root[key] = filtered.isEmpty ? nil : filtered
+        }
+
+        if !retiredRunIDs.isEmpty {
+            filterUUIDArray("retainedRunIDs", removing: retiredRunIDs)
+            filterUUIDKeyedDict("startSelections", removing: retiredRunIDs)
+            filterUUIDKeyedDict("startLaunchSpecs", removing: retiredRunIDs)
+            filterUUIDKeyedDict("startAppendedAttachmentIDs", removing: retiredRunIDs)
+            filterUUIDKeyedDict("startAllowDirectoryMismatch", removing: retiredRunIDs)
+            filterUUIDKeyedDict("startConfirmedDirectoryFingerprints", removing: retiredRunIDs)
+            filterUUIDKeyedDict("pendingRemoteReleases", removing: retiredRunIDs)
+            filterUUIDKeyedDict("notifications", removing: retiredRunIDs)
+            filterUUIDKeyedDict("approvalNotifications", removing: retiredRunIDs)
+            filterUUIDArray("suppressedApprovalRunIDs", removing: retiredRunIDs)
+        }
+        if !retiredInvocationIDs.isEmpty {
+            filterUUIDKeyedDict("pendingReceipts", removing: retiredInvocationIDs)
+            filterUUIDKeyedDict("earlyCompletions", removing: retiredInvocationIDs)
+        }
+        // Clear cached remote instances from retired trial Project runs; fresh Room workflows
+        // repopulate remoteInstancesByHost on demand.
+        root["remoteInstancesByHost"] = nil
+
+        return try JSONSerialization.data(withJSONObject: root)
     }
 
     func commit(_ updated: AgentWorkflowArchive) throws {

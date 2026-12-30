@@ -63,6 +63,9 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
     /// The last literal tab title written by CtrlX automatic Agent title sync
     /// (or carried across restore/handoff/fork) via `@ctrlx-auto-title`.
     public let autoTitle: String?
+    /// Canonical single-directory anchor written via `@ctrlx-directory-path` on
+    /// directory-backed tmux sessions (`nil` on legacy / unanchored sessions).
+    public let directoryPath: String?
 
     /// Window identifier combining session name and window index (e.g., "mysession:0")
     public var windowId: String {
@@ -97,6 +100,7 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
         isPinned: Bool = false,
         hasManualTitle: Bool = false,
         autoTitle: String? = nil,
+        directoryPath: String? = nil,
         workspaceIdentity: WorkspacePaneIdentity? = nil,
         tmuxServerID: String? = nil,
         tmuxSessionID: String? = nil,
@@ -127,6 +131,7 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
         self.isPinned = isPinned
         self.hasManualTitle = hasManualTitle
         self.autoTitle = autoTitle
+        self.directoryPath = directoryPath
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -155,6 +160,7 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
         hasher.combine(isPinned)
         hasher.combine(hasManualTitle)
         hasher.combine(autoTitle)
+        hasher.combine(directoryPath)
     }
 }
 
@@ -240,6 +246,7 @@ public extension PaneInfo {
         self.isPinned = components.count > 23 && components[23] == "1"
         self.hasManualTitle = components.count > 24 && components[24] == "1"
         self.autoTitle = (components.count > 25 && !components[25].isEmpty) ? components[25] : nil
+        self.directoryPath = (components.count > 26 && !components[26].isEmpty) ? components[26] : nil
         if
             components.count >= 21, !components[17].isEmpty,
             let session = UUID(uuidString: components[18]),

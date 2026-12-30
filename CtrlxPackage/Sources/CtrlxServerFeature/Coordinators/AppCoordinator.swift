@@ -41,27 +41,26 @@
         /// Host-owned desktop app update status and installer.
         let ctrlXAppUpdateService = CtrlXAppUpdateService()
 
-        /// Unified Workspace Projects client store (Relay account or self-hosted Primary Host).
-        /// Cache directory is configured from `ctrlxPaths.stateRoot` in `setupWorkspaceProjects()`
+        /// Unified Workspace Rooms client store (Relay account or self-hosted Primary Host).
+        /// Cache directory is configured from `ctrlxPaths.stateRoot` in `setupWorkspaceRooms()`
         /// so isolated E2E instances and unit tests never touch the live user's cache on `init`.
-        public let workspaceProjectStore = WorkspaceProjectStore()
+        public let workspaceRoomStore = WorkspaceRoomStore()
 
-        /// Local Primary Host durable Workspace Projects store (`<stateRoot>/projects.json`).
-        @ObservationIgnored var hostWorkspaceProjects: HostWorkspaceProjectStore?
+        /// Local Primary Host durable Workspace Rooms store (`<stateRoot>/rooms.json`).
+        @ObservationIgnored var hostWorkspaceRooms: HostWorkspaceRoomStore?
 
         public enum MainSidebarTab: String, Equatable, Hashable, Sendable {
             case rooms
-            case projects
             case workflows
         }
 
         public enum ActiveWorkspaceMode: Equatable, Hashable, Sendable {
-            case room
-            case project(UUID)
+            case directorySession
+            case room(UUID)
         }
 
         public var mainSidebarTab: MainSidebarTab = .rooms
-        public var activeWorkspaceMode: ActiveWorkspaceMode = .room
+        public var activeWorkspaceMode: ActiveWorkspaceMode = .directorySession
         /// Incremented when an action requires the main window's sidebar to be expanded
         /// (e.g. `⌘⇧W`, notifications, `Open Run`, or `Show Rooms` while collapsed).
         public var revealMainSidebarRequest = 0
@@ -256,6 +255,32 @@
         /// when the probe found a conflict and the mode is still `.ask`.
         public var isShowingEditorOverrideDialog = false
 
+        /// Per-`(sourceKey, roomID)` key isolating concurrent promotion observations across
+        /// multiple Primary Hosts targeting the same physical session (#11).
+        struct SameSourcePromotionKey: Hashable, Sendable {
+            let sourceKey: String
+            let roomID: UUID
+        }
+
+        /// Tracks same-source promotion pin landing/expiry state without deleting the durable pin
+        /// from `AgentNotesStore` on arrival, distinguishing stale pre-delete Room snapshots from
+        /// newly committed promotions (#11).
+        struct SameSourcePromotionObservation: Equatable, Sendable {
+            let sourceKey: String
+            var observedAt: Date
+            var requiredSnapshotEpoch: UInt64 = 0
+            var supersededCreatedAt: Date?
+            var supersededRoomRevision: Int?
+            var sawAbsentSincePin = false
+            var landed = false
+        }
+
+        static let sameSourcePromotedNoteProtectionTTL: TimeInterval = 120
+        @ObservationIgnored var sameSourcePromotedNoteClock: @MainActor () -> Date = { Date() }
+        @ObservationIgnored var sameSourcePromotedNoteObservedAt: [SameSourcePromotionKey: SameSourcePromotionObservation] = [:]
+        @ObservationIgnored var verifiedAbsentSameSourceNoteRooms: [SameSourcePromotionKey: Date] = [:]
+        @ObservationIgnored var inFlightSameSourcePinVerifications: Set<SameSourcePromotionKey> = []
+
         /// Latches once the consent dialog has been offered this launch so it
         /// isn't re-presented on every subsequent session creation.
         @ObservationIgnored private var hasPresentedEditorOverrideDialogThisLaunch = false
@@ -388,6 +413,22 @@
         @ObservationIgnored var agentHandoffService: AgentHandoffService?
         @ObservationIgnored var agentHandoffPresentationTask: Task<Void, Never>?
         @ObservationIgnored var agentHandoffMessageObserverTask: Task<Void, Never>?
+
+        struct ForkCreationReceipt: Sendable, Equatable {
+            let paneID: String
+            let sessionName: String
+            let serverID: String?
+            let routedToDirectorySession: Bool
+        }
+
+        @ObservationIgnored private var recentForkReceipts: [String: ForkCreationReceipt] = [:]
+
+        func recordForkCreationReceipt(_ receipt: ForkCreationReceipt) {
+            if recentForkReceipts.count >= 64 {
+                recentForkReceipts.removeAll(keepingCapacity: true)
+            }
+            recentForkReceipts[receipt.paneID] = receipt
+        }
 
         @ObservationIgnored private lazy var agentForkService = makeAgentForkService()
         @ObservationIgnored lazy var agentRestartService = makeAgentRestartService(manualFolderTrust: true)
@@ -554,6 +595,9 @@
                 agentLaunchPresent: agentLaunch != nil
             )
             let paneID: String
+            var createdSessionName = source.sessionName
+            var createdServerID: String? = source.workspaceIdentity?.serverID
+            var routedToDirectorySession = false
             do {
                 if let creationID {
                     guard let placement = orbieSessionPlacement else { throw OrbieSessionPlacement.NotStarted(reason: "The Orbie room is unavailable.") }
@@ -571,6 +615,7 @@
                                 promptLaunch: forkPromptLaunch
                             )
                             serverID = session.identity.serverID
+                            createdSessionName = session.name
                         } else {
                             let new = try await tmuxService.createSession(
                                 baseName: "Orbie", width: 120, height: 40, workingDirectory: prepared.workingDirectory,
@@ -582,7 +627,10 @@
                             )
                             created = new.paneId
                             serverID = new.serverID
+                            createdSessionName = new.sessionName
                         }
+                        createdServerID = serverID.isEmpty ? createdServerID : serverID
+                        routedToDirectorySession = createdSessionName != source.sessionName
                         return .init(paneID: created, scope: .init(hostID: placement.hostID, serverID: serverID), pluginID: source.pluginID)
                     }
                     try await vaultLaunch.awaitReady()
@@ -591,21 +639,58 @@
                         throw AgentForkError("The Fork tab may have started. Refresh before retrying.")
                     }
                     paneID = current.paneId
+                    createdSessionName = current.sessionName
+                    createdServerID = current.workspaceIdentity?.serverID ?? createdServerID
+                    routedToDirectorySession = createdSessionName != source.sessionName
                 } else {
-                    paneID = try await tmuxService.newWindow(
-                        sessionName: source.sessionName, workingDirectory: prepared.workingDirectory,
-                        windowName: windowName, titleOrigin: titleOrigin,
-                        runCommand: agentLaunch?.command, launchPayload: agentLaunch?.payload,
-                        forceLoginShell: true, expectedWorkspacePane: source.workspaceIdentity, expectedSourcePaneID: source.paneID,
-                        creationID: creationID,
-                        promptLaunch: forkPromptLaunch
-                    )
+                    if
+                        let resolvedDir = prepared.workingDirectory,
+                        TmuxWindowCreation.routesToDistinctDirectory(
+                            sessionName: source.sessionName,
+                            workingDirectory: resolvedDir,
+                            resourceSessionID: nil,
+                            tmux: tmuxService
+                        ) {
+                        let created = try await tmuxService.createOrReuseDirectoryPane(
+                            workingDirectory: resolvedDir,
+                            preferredBaseName: nil,
+                            width: 120,
+                            height: 40,
+                            runCommand: agentLaunch?.command,
+                            launchPayload: agentLaunch?.payload,
+                            firstWindowName: windowName,
+                            firstWindowTitleOrigin: titleOrigin,
+                            creationID: creationID,
+                            expectedSourcePaneID: source.paneID,
+                            expectedSourceIdentity: source.workspaceIdentity,
+                            promptLaunch: forkPromptLaunch
+                        )
+                        paneID = created.paneId
+                        createdSessionName = created.sessionName
+                        createdServerID = created.serverID.isEmpty ? createdServerID : created.serverID
+                        routedToDirectorySession = true
+                    } else {
+                        paneID = try await tmuxService.newWindow(
+                            sessionName: source.sessionName, workingDirectory: prepared.workingDirectory,
+                            windowName: windowName, titleOrigin: titleOrigin,
+                            runCommand: agentLaunch?.command, launchPayload: agentLaunch?.payload,
+                            forceLoginShell: true, expectedWorkspacePane: source.workspaceIdentity, expectedSourcePaneID: source.paneID,
+                            creationID: creationID,
+                            promptLaunch: forkPromptLaunch
+                        )
+                    }
                     try await vaultLaunch.awaitReady()
                 }
             } catch {
                 vaultLaunch.cleanup()
                 throw error
             }
+            recordForkCreationReceipt(ForkCreationReceipt(
+                paneID: paneID,
+                sessionName: createdSessionName,
+                serverID: createdServerID,
+                routedToDirectorySession: routedToDirectorySession
+            ))
             // `tmuxService.newWindow` already refreshed panes; reuse that snapshot
             // immediately if the new pane is already visible, avoiding an extra
             // `tmux list-clients` + `list-panes -a` round-trip.
@@ -623,7 +708,9 @@
                     }
                 }
             }
-            if let captured = try? await tmuxService.captureWorkspacePane(target: paneID) {
+            if
+                let captured = try? await tmuxService.captureWorkspacePane(target: paneID, expectedServerID: createdServerID),
+                captured.info.sessionName == createdSessionName {
                 agentModelPreferences.initialize(.init(pane: captured.identity, defaults: shortcutDefaults), hostID: "local")
                 if inheritsSource, let sourcePreferences {
                     agentModelPreferences.update(sourcePreferences.hidden, for: .init(hostID: "local", windowID: captured.identity.windowID))
@@ -640,6 +727,20 @@
             }
             await connectedViewerManager?.pushSessionStateToAll()
             return paneID
+        }
+
+        func forkAgentSessionResult(
+            _ request: ForkAgentSession,
+            expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+            creationID: UUID? = nil
+        ) async throws -> (paneID: String, receipt: ForkCreationReceipt?) {
+            let paneID = try await agentForkService.fork(
+                request,
+                expectedWorkspacePane: expectedWorkspacePane,
+                creationID: creationID
+            )
+            let receipt = request.returnToHandoffID == nil ? recentForkReceipts.removeValue(forKey: paneID) : nil
+            return (paneID, receipt)
         }
 
         func prepareAgentFork(
@@ -1061,7 +1162,7 @@
             setupAgentTabAutoTitle()
             await setupAPIServer()
             await setupWorkspaceRecovery()
-            await setupWorkspaceProjects()
+            await setupWorkspaceRooms()
             await setupConnectedViewerManager()
             reconcilePendingArchivesAfterStartup()
             workspaceAgentDiscoveryComplete = true
@@ -3816,18 +3917,30 @@
                 },
                 onWindowCreate: { [tmux] sessionId, path, paneId, name in
                     let target = try await Self.resolveSessionTarget(sessionId: sessionId, paneId: paneId, tmux: tmux, method: "window.create", allowUnattached: true)
-                    let workingDirectory = path ?? FileManager.default.homeDirectoryForCurrentUser.path
-                    let initialTitle = AgentTabAutoTitle.resolvedInitialWindowTitle(explicitName: name)
-                    let newPaneId = try await tmux.newWindow(
+                    let spec = CreateTmuxWindow(
                         sessionName: target.info.sessionName,
-                        workingDirectory: workingDirectory,
-                        windowName: initialTitle.name,
-                        titleOrigin: initialTitle.origin,
-                        expectedWorkspacePane: target.identity
+                        workingDirectory: path,
+                        windowName: name
                     )
-                    let created = try await tmux.captureWorkspacePane(target: newPaneId, expectedServerID: target.identity.serverID)
-                    guard created.identity.sessionID == target.identity.sessionID else {
-                        throw APIError.notFound("The new window changed before it could be returned")
+                    let result = try await TmuxWindowCreation.createWithResolvedProvider(
+                        spec,
+                        core: nil,
+                        tmux: tmux,
+                        expectedWorkspacePane: target.identity,
+                        windowName: name
+                    )
+                    let created = try await tmux.captureWorkspacePane(
+                        target: result.paneID,
+                        expectedServerID: result.serverID ?? target.identity.serverID
+                    )
+                    if result.routedToDirectorySession {
+                        guard created.info.sessionName == result.sessionName else {
+                            throw APIError.notFound("The new window changed before it could be returned")
+                        }
+                    } else {
+                        guard created.identity.sessionID == target.identity.sessionID else {
+                            throw APIError.notFound("The new window changed before it could be returned")
+                        }
                     }
                     let newPane = created.info
                     return APIWindowInfo(
@@ -3903,16 +4016,25 @@
                         providerID: providerID,
                         resourceSessionID: resourceSessionID
                     )
-                    let newPaneId = try await TmuxWindowCreation.create(
+                    let result = try await TmuxWindowCreation.createWithResolvedProvider(
                         spec,
                         core: core,
                         tmux: tmux,
                         expectedWorkspacePane: expectedWorkspacePane,
                         windowName: name
                     )
-                    let created = try await tmux.captureWorkspacePane(target: newPaneId, expectedServerID: expectedServerID)
-                    guard created.identity.sessionID == expectedSessionID else {
-                        throw APIError.notFound("The new window changed before it could be returned")
+                    let created = try await tmux.captureWorkspacePane(
+                        target: result.paneID,
+                        expectedServerID: result.serverID ?? expectedServerID
+                    )
+                    if result.routedToDirectorySession {
+                        guard created.info.sessionName == result.sessionName else {
+                            throw APIError.notFound("The new window changed before it could be returned")
+                        }
+                    } else {
+                        guard created.identity.sessionID == expectedSessionID else {
+                            throw APIError.notFound("The new window changed before it could be returned")
+                        }
                     }
                     let newPane = created.info
                     return APIWindowInfo(
@@ -4334,17 +4456,55 @@
                         []
                     }
 
-                    // Validate and capture an existing Room BEFORE creating any Git worktree
-                    // so a missing Room leaves zero orphaned branches or worktrees (R48).
-                    var existingRoomTarget: (info: PaneInfo, identity: WorkspacePaneIdentity)?
+                    let core = await self.pluginRegistry?.core(pluginID)
+                    let extraPluginNames = await MainActor.run { self.autoTitlePluginPlaceholderNames() }
                     if let roomName, !roomName.isEmpty {
-                        guard await tmux.sessionExists(named: roomName) else {
-                            throw APIError.notFound("Room '\(roomName)' not found.")
+                        // Ensure live panes are populated so `routesToDistinctDirectory` sees
+                        // `roomName`'s immutable Directory anchor even right after external creation.
+                        let hasCachedPanes = await MainActor.run {
+                            tmux.panes.contains { $0.sessionName == roomName }
                         }
-                        existingRoomTarget = try await tmux.captureWorkspacePane(target: TmuxService.sessionTarget(roomName))
+                        if !hasCachedPanes {
+                            _ = await tmux.refreshPanes()
+                        }
+                        // Route local `start-project --room` through `TmuxWindowCreation` so
+                        // distinct directories and new Git worktrees stay isolated in their
+                        // own single-Directory tmux session, matching remote CLI behavior (#7a).
+                        let spec = CreateTmuxWindow(
+                            sessionName: roomName,
+                            workingDirectory: path,
+                            pluginID: pluginID,
+                            providerID: providerID,
+                            windowName: windowName,
+                            worktree: worktree,
+                            extraArgs: extraArgs.isEmpty ? nil : extraArgs
+                        )
+                        let createdWindow = try await TmuxWindowCreation.createWithResolvedProvider(
+                            spec,
+                            core: core,
+                            tmux: tmux,
+                            fallbackWindowName: pluginID,
+                            extraPluginPlaceholderNames: extraPluginNames
+                        )
+                        let actualSessionName = createdWindow.sessionName
+                        let created = try await tmux.captureWorkspacePane(
+                            target: createdWindow.paneID,
+                            expectedServerID: createdWindow.serverID
+                        )
+                        let panes = await tmux.refreshPanes()
+                        let attached = await MainActor.run { tmux.attachedSessionNames }
+                        let windowCount = LocalTmuxWindow.groupPanes(panes).filter { $0.sessionName == actualSessionName }.count
+                        return [
+                            "id": .string(actualSessionName),
+                            "name": .string(actualSessionName),
+                            "window_id": .string(created.info.windowId),
+                            "window_name": .string(created.info.windowName),
+                            "pane_id": .string(created.info.paneId),
+                            "window_count": .int(max(windowCount, 1)),
+                            "is_attached": .bool(attached.contains(actualSessionName)),
+                        ]
                     }
 
-                    let core = await self.pluginRegistry?.core(pluginID)
                     let finalPrep = try await RoomLaunchPreparation.prepare(
                         path: path,
                         pluginID: pluginID,
@@ -4356,7 +4516,6 @@
                     )
                     let effectiveLaunch = finalPrep.launch
                     let workingDir = finalPrep.workingDirectory ?? URL(fileURLWithPath: path).standardizedFileURL.path
-                    let extraPluginNames = await MainActor.run { self.autoTitlePluginPlaceholderNames() }
                     let initialTitle = AgentTabAutoTitle.resolvedInitialWindowTitle(
                         explicitName: windowName,
                         worktreeName: worktree?.name,
@@ -4365,51 +4524,6 @@
                         fallbackName: pluginID,
                         extraPluginNames: extraPluginNames
                     )
-                    if let roomName, !roomName.isEmpty, let target = existingRoomTarget {
-                        #if os(macOS)
-                            var vaultLaunch: TmuxService.PreparedVaultLaunch?
-                        #endif
-                        do {
-                            #if os(macOS)
-                                let preparedVault = try await tmux.prepareVaultLaunch(finalPrep)
-                                vaultLaunch = preparedVault
-                                let agentLaunch = preparedVault.agentLaunch
-                            #else
-                                let agentLaunch = try await MainActor.run { try tmux.agentLaunch(finalPrep) }
-                            #endif
-                            let newPaneId = try await tmux.newWindow(
-                                sessionName: roomName,
-                                workingDirectory: workingDir,
-                                windowName: initialTitle.name,
-                                titleOrigin: initialTitle.origin,
-                                runCommand: agentLaunch?.command,
-                                launchPayload: agentLaunch?.payload,
-                                expectedWorkspacePane: target.identity,
-                                promptLaunch: agentLaunch != nil ? .init(pluginID: pluginID, mode: .fresh, directory: workingDir) : nil
-                            )
-                            #if os(macOS)
-                                try await vaultLaunch?.awaitReady()
-                            #endif
-                            let created = try await tmux.captureWorkspacePane(target: newPaneId, expectedServerID: target.identity.serverID)
-                            let panes = await tmux.refreshPanes()
-                            let attached = await MainActor.run { tmux.attachedSessionNames }
-                            let windowCount = LocalTmuxWindow.groupPanes(panes).filter { $0.sessionName == roomName }.count
-                            return [
-                                "id": .string(roomName),
-                                "name": .string(roomName),
-                                "window_id": .string(created.info.windowId),
-                                "window_name": .string(created.info.windowName),
-                                "pane_id": .string(created.info.paneId),
-                                "window_count": .int(max(windowCount, 1)),
-                                "is_attached": .bool(attached.contains(roomName)),
-                            ]
-                        } catch {
-                            #if os(macOS)
-                                vaultLaunch?.cleanup()
-                            #endif
-                            throw finalPrep.worktreeAwareError(error)
-                        }
-                    }
                     #if os(macOS)
                         let vaultLaunch: TmuxService.PreparedVaultLaunch
                         do {
@@ -5205,11 +5319,11 @@
                         )
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
-                if case let .manageWorkspaceProjects(spec) = command.command {
+                if case let .manageWorkspaceRooms(spec) = command.command {
                     guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
                     do {
-                        let response = try await self.handleManageWorkspaceProjects(spec)
-                        return CommandResponseMessage(commandId: command.id, success: true, workspaceProjects: response)
+                        let response = try await self.handleManageWorkspaceRooms(spec)
+                        return CommandResponseMessage(commandId: command.id, success: true, workspaceRooms: response)
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case let .trustAgentHooks(spec) = command.command {
@@ -5772,7 +5886,27 @@
                 if case let .forkAgentSession(spec) = command.command {
                     guard let self else { return .failure(for: command.id, error: "Host is shutting down.") }
                     do {
-                        return try .success(for: command.id, paneId: await forkAgentSession(spec, expectedWorkspacePane: command.expectedWorkspacePane))
+                        let (paneID, receipt) = try await forkAgentSessionResult(spec, expectedWorkspacePane: command.expectedWorkspacePane)
+                        let expectedServerID = receipt?.serverID ?? spec.source.workspaceIdentity?.serverID
+                        let captured = try? await tmux.captureWorkspacePane(target: paneID, expectedServerID: expectedServerID)
+                        let validCaptured = captured.flatMap { captured in
+                            (expectedServerID == nil || captured.identity.serverID == expectedServerID)
+                                && (receipt == nil || captured.info.sessionName == receipt?.sessionName)
+                                ? captured
+                                : nil
+                        }
+                        let hostID = workspaceRecovery?.hostID
+                        let resolvedServerID = receipt?.serverID ?? validCaptured?.identity.serverID
+                        let resolvedSessionName = receipt?.sessionName ?? validCaptured?.info.sessionName
+                        return CommandResponseMessage(
+                            commandId: command.id,
+                            success: true,
+                            paneId: paneID,
+                            sessionName: resolvedSessionName,
+                            createdPaneScope: hostID.flatMap { id in
+                                resolvedServerID.map { .init(hostID: id, serverID: $0) }
+                            }
+                        )
                     } catch let error as WorktreeVaultLaunchError {
                         return .failure(for: command.id, error: "[\(error.vaultError.errorCode)] \(error.localizedDescription)")
                     } catch let error as VaultError {
@@ -5821,6 +5955,7 @@
                         core: effectivePlugin.flatMap { self?.pluginRegistry?.core($0) },
                         modelShortcutDefaults: resolveShortcuts,
                         modelPreferences: self?.agentModelPreferences,
+                        hostID: self?.workspaceRecovery?.hostID,
                         tmuxService: tmux,
                         windowManager: winManager,
                         connectionManager: connectionManager
@@ -5838,24 +5973,14 @@
 
                 // Handle kill window
                 if case let .killTmuxWindow(spec) = command.command {
-                    return await Self.handleKillWindow(
-                        command: command,
-                        spec: spec,
-                        tmuxService: tmux,
-                        windowManager: winManager,
-                        connectionManager: connectionManager
-                    )
+                    guard let self else { return .failure(for: command.id, error: "Host is shutting down.") }
+                    return await handleKillWindow(command: command, spec: spec)
                 }
 
                 // Handle kill session
                 if case let .killTmuxSession(spec) = command.command {
-                    return await Self.handleKillSession(
-                        command: command,
-                        spec: spec,
-                        tmuxService: tmux,
-                        windowManager: winManager,
-                        connectionManager: connectionManager
-                    )
+                    guard let self else { return .failure(for: command.id, error: "Host is shutting down.") }
+                    return await handleKillSession(command: command, spec: spec)
                 }
                 if case let .closeTerminalTab(spec) = command.command {
                     guard let self else { return .failure(for: command.id, error: "Host is shutting down.") }
@@ -6030,9 +6155,9 @@
                     supportsWorkflowDirectoryGuard: true,
                     supportsArchivedAgents: true,
                     archivedAgentsRevision: await self?.archivedAgents.revision,
-                    supportsWorkspaceProjects: true,
-                    workspaceProjectsRevision: await self?.hostWorkspaceProjectsRevision(),
-                    projectWorkflowProtocolVersion: AgentWorkflowWire.projectWorkflowVersion,
+                    supportsWorkspaceRooms: true,
+                    workspaceRoomsRevision: await self?.hostWorkspaceRoomsRevision(),
+                    roomWorkflowProtocolVersion: AgentWorkflowWire.roomWorkflowVersion,
                     supportsRemoteWorkflowModels: true
                 ).fittingUnreadCompletedWorkflows(unreadCompletedWorkflows, watermark: unreadCompletedWorkflowWatermark)
             }
@@ -6065,8 +6190,8 @@
                 await self.hostEgressGateway.resetViewer(viewerID: pairId)
             }
 
-            connectionManager.onProjectsChanged = { [weak self] revision in
-                self?.workspaceProjectStore.handleRevisionHint(revision, fromPairID: nil)
+            connectionManager.onRoomsChanged = { [weak self] revision in
+                self?.workspaceRoomStore.handleRevisionHint(revision, fromPairID: nil)
             }
 
             Self.wirePaneRefresh(tmuxService: tmuxService, windowManager: windowManager, agentSimulator: agentSimulator, files: hostFileTabs, browser: agentBrowser, editors: editorSessionManager, updateResources: { [weak self] panes in
@@ -6699,23 +6824,61 @@
                     launch: spec.workingDirectory != nil ? launch : nil,
                     fallbackName: spec.workingDirectory != nil ? (defaultCommand ?? spec.pluginID) : "terminal 1"
                 )
-                let created = try await tmuxService.createSession(
-                    baseName: spec.sessionName,
-                    width: spec.width,
-                    height: spec.height,
-                    workingDirectory: workingDirectory,
-                    runCommand: agentLaunch?.command,
-                    extraEnvironment: extraEnvironment,
-                    launchPayload: agentLaunch?.payload,
-                    firstWindowName: initialTitle.name ?? "terminal 1",
-                    firstWindowTitleOrigin: initialTitle.origin,
-                    reuseIfExists: spec.ifMissing == true,
-                    promptLaunch: (agentLaunch != nil && launch != nil)
-                        ? .init(pluginID: spec.pluginID, mode: .fresh, directory: workingDirectory)
-                        : nil
-                )
+                let created: TmuxService.CreatedRoom
+                let reusedExistingPaneWithoutLaunch: Bool
+                if spec.ifMissing == true {
+                    created = try await tmuxService.createSession(
+                        baseName: spec.sessionName,
+                        width: spec.width,
+                        height: spec.height,
+                        workingDirectory: workingDirectory,
+                        runCommand: agentLaunch?.command,
+                        extraEnvironment: extraEnvironment,
+                        launchPayload: agentLaunch?.payload,
+                        firstWindowName: initialTitle.name ?? "terminal 1",
+                        firstWindowTitleOrigin: initialTitle.origin,
+                        reuseIfExists: true,
+                        promptLaunch: (agentLaunch != nil && launch != nil)
+                            ? .init(pluginID: spec.pluginID, mode: .fresh, directory: workingDirectory)
+                            : nil
+                    )
+                    reusedExistingPaneWithoutLaunch = !created.created
+                } else if spec.reuseDirectorySession == true {
+                    created = try await tmuxService.createOrReuseDirectoryPane(
+                        workingDirectory: workingDirectory,
+                        preferredBaseName: spec.sessionName,
+                        width: spec.width,
+                        height: spec.height,
+                        runCommand: agentLaunch?.command,
+                        extraEnvironment: extraEnvironment,
+                        launchPayload: agentLaunch?.payload,
+                        firstWindowName: initialTitle.name ?? "terminal 1",
+                        firstWindowTitleOrigin: initialTitle.origin,
+                        promptLaunch: (agentLaunch != nil && launch != nil)
+                            ? .init(pluginID: spec.pluginID, mode: .fresh, directory: workingDirectory)
+                            : nil
+                    )
+                    reusedExistingPaneWithoutLaunch = false
+                } else {
+                    created = try await tmuxService.createSession(
+                        baseName: spec.sessionName,
+                        width: spec.width,
+                        height: spec.height,
+                        workingDirectory: workingDirectory,
+                        runCommand: agentLaunch?.command,
+                        extraEnvironment: extraEnvironment,
+                        launchPayload: agentLaunch?.payload,
+                        firstWindowName: initialTitle.name ?? "terminal 1",
+                        firstWindowTitleOrigin: initialTitle.origin,
+                        reuseIfExists: false,
+                        promptLaunch: (agentLaunch != nil && launch != nil)
+                            ? .init(pluginID: spec.pluginID, mode: .fresh, directory: workingDirectory)
+                            : nil
+                    )
+                    reusedExistingPaneWithoutLaunch = false
+                }
 
-                guard created.created else {
+                guard !reusedExistingPaneWithoutLaunch else {
                     vaultLaunch.cleanup()
                     if preparation.createdWorktreeDirectory != nil {
                         throw RoomReuseWorktreeConflictError(
@@ -6751,7 +6914,7 @@
                     success: true,
                     paneId: created.paneId,
                     sessionName: created.sessionName,
-                    sessionCreated: true,
+                    sessionCreated: created.created,
                     createdPaneScope: hostID.map { .init(hostID: $0, serverID: created.serverID) },
                     agentModelShortcuts: initialization
                 )
@@ -6847,6 +7010,7 @@
             core: (any PluginCore)?,
             modelShortcutDefaults: (@MainActor (String?) -> AgentModelShortcuts?)?,
             modelPreferences: AgentModelPreferences?,
+            hostID: UUID? = nil,
             tmuxService: TmuxService,
             windowManager: MirrorWindowManager,
             connectionManager: ConnectedViewerManager?
@@ -6876,9 +7040,18 @@
                         try? await Task.sleep(for: PaneSurfaceRetry.delay)
                     }
                 }
-                let capturedCreated = try? await tmuxService.captureWorkspacePane(target: paneId)
+                let capturedCreated = try? await tmuxService.captureWorkspacePane(
+                    target: paneId,
+                    expectedServerID: created.serverID
+                )
+                let validCaptured = capturedCreated.flatMap { captured in
+                    (created.serverID == nil || captured.identity.serverID == created.serverID)
+                        && (created.sessionName.isEmpty || captured.info.sessionName == created.sessionName)
+                        ? captured
+                        : nil
+                }
                 var initialization: AgentModelShortcutInitialization?
-                if let resolvedShortcuts, let captured = capturedCreated {
+                if let resolvedShortcuts, let captured = validCaptured {
                     initialization = .init(pane: captured.identity, defaults: resolvedShortcuts)
                 }
                 if let initialization {
@@ -6886,15 +7059,22 @@
                 }
                 windowManager.recordUserInteraction(paneID: paneId)
                 await connectionManager?.pushSessionStateToAll()
+                let resolvedServerID = created.serverID ?? validCaptured?.identity.serverID
+                let resolvedSessionName = created.sessionName.isEmpty
+                    ? (validCaptured?.info.sessionName ?? spec.sessionName)
+                    : created.sessionName
                 return CommandResponseMessage(
                     commandId: command.id,
                     success: true,
                     paneId: paneId,
-                    sessionName: capturedCreated?.info.sessionName ?? spec.sessionName,
-                    windowId: capturedCreated?.info.windowId,
-                    tmuxWindowId: capturedCreated?.info.tmuxWindowId,
-                    windowName: capturedCreated?.info.windowName,
-                    windowIndex: capturedCreated?.info.windowIndex,
+                    sessionName: resolvedSessionName,
+                    windowId: validCaptured?.info.windowId,
+                    tmuxWindowId: validCaptured?.info.tmuxWindowId,
+                    windowName: validCaptured?.info.windowName,
+                    windowIndex: validCaptured?.info.windowIndex,
+                    createdPaneScope: hostID.flatMap { id in
+                        resolvedServerID.map { .init(hostID: id, serverID: $0) }
+                    },
                     agentModelShortcuts: initialization
                 )
             } catch {
@@ -6935,23 +7115,34 @@
             }
         }
 
-        private static func handleKillWindow(
+        func handleKillWindow(
             command: CommandMessage,
-            spec: KillTmuxWindow,
-            tmuxService: TmuxService,
-            windowManager: MirrorWindowManager,
-            connectionManager: ConnectedViewerManager?
+            spec: KillTmuxWindow
         ) async -> CommandResponseMessage {
+            let guards = makeCloseMembershipGuards(callerSourceKey: spec.workspaceSourceKey) { [weak self] authority, snapshot in
+                try self?.verifyLocalWindowUnclaimedForClose(
+                    windowID: command.expectedWorkspacePane?.windowID,
+                    windowTarget: spec.windowId,
+                    authority: authority,
+                    snapshot: snapshot
+                )
+            }
             do {
+                try await guards.refresh()
+                try guards.check()
                 // killWindow internally refreshes panes
                 try await tmuxService.killWindow(
                     spec.windowId,
                     expectedWorkspacePane: command.expectedWorkspacePane,
                     skipArchive: spec.skipArchive == true,
-                    archiveNote: spec.archiveNote
+                    archiveNote: spec.archiveNote,
+                    expectedPaneCount: spec.expectedPaneCount,
+                    expectedPaneIDs: spec.expectedPaneIDs,
+                    refreshBeforePhysicalCloseCheck: guards.refresh,
+                    beforePhysicalCloseCheck: guards.check
                 )
                 windowManager.updatePaneStates(from: tmuxService.panes)
-                await connectionManager?.pushSessionStateToAll()
+                await connectedViewerManager?.pushSessionStateToAll()
                 return .success(for: command.id)
             } catch let error as VaultError {
                 return .failure(for: command.id, error: "[\(error.errorCode)] \(error.localizedDescription)")
@@ -6960,23 +7151,34 @@
             }
         }
 
-        private static func handleKillSession(
+        func handleKillSession(
             command: CommandMessage,
-            spec: KillTmuxSession,
-            tmuxService: TmuxService,
-            windowManager: MirrorWindowManager,
-            connectionManager: ConnectedViewerManager?
+            spec: KillTmuxSession
         ) async -> CommandResponseMessage {
+            let guards = makeCloseMembershipGuards(callerSourceKey: spec.workspaceSourceKey) { [weak self] authority, snapshot in
+                try self?.verifyLocalSessionUnclaimedForClose(
+                    sessionID: command.expectedWorkspacePane?.sessionID,
+                    sessionName: spec.sessionName,
+                    authority: authority,
+                    snapshot: snapshot
+                )
+            }
             do {
+                _ = await tmuxService.refreshPanes()
+                try await guards.refresh()
+                try guards.check()
                 // killSession internally refreshes panes
                 try await tmuxService.killSession(
                     spec.sessionName,
                     expectedWorkspacePane: command.expectedWorkspacePane,
                     skipArchive: spec.skipArchive == true,
-                    archiveNote: spec.archiveNote
+                    archiveNote: spec.archiveNote,
+                    expectedPaneIDs: spec.expectedPaneIDs,
+                    refreshBeforePhysicalCloseCheck: guards.refresh,
+                    beforePhysicalCloseCheck: guards.check
                 )
                 windowManager.updatePaneStates(from: tmuxService.panes)
-                await connectionManager?.pushSessionStateToAll()
+                await connectedViewerManager?.pushSessionStateToAll()
                 return .success(for: command.id)
             } catch let error as VaultError {
                 return .failure(for: command.id, error: "[\(error.errorCode)] \(error.localizedDescription)")
@@ -6985,15 +7187,53 @@
             }
         }
 
-        private func handleCloseTerminalTab(command: CommandMessage, spec: CloseTerminalTab) async -> CommandResponseMessage {
+        func handleCloseTerminalTab(command: CommandMessage, spec: CloseTerminalTab) async -> CommandResponseMessage {
+            let guards = makeCloseMembershipGuards(callerSourceKey: spec.workspaceSourceKey) { [weak self] authority, snapshot in
+                guard let self else { throw WorkspaceRecoveryError("Host is shutting down.") }
+                switch spec.scope {
+                case .pane:
+                    let targetPaneID = spec.paneID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? command.paneId
+                    try self.verifyLocalPaneMembershipForClose(
+                        paneID: targetPaneID,
+                        paneUUID: command.expectedWorkspacePane?.paneID,
+                        expectedWorkspaceRoomID: spec.expectedWorkspaceRoomID,
+                        requireUnclaimedMembership: spec.requireUnclaimedMembership == true,
+                        authority: authority,
+                        snapshot: snapshot
+                    )
+                case .window:
+                    try self.verifyLocalWindowUnclaimedForClose(
+                        windowID: command.expectedWorkspacePane?.windowID,
+                        windowTarget: spec.windowID,
+                        sessionName: spec.sessionName,
+                        authority: authority,
+                        snapshot: snapshot
+                    )
+                case .session:
+                    try self.verifyLocalSessionUnclaimedForClose(
+                        sessionID: command.expectedWorkspacePane?.sessionID,
+                        sessionName: spec.sessionName,
+                        authority: authority,
+                        snapshot: snapshot
+                    )
+                }
+            }
             let response: CommandResponseMessage
             do {
-                try await tmuxService.closeTerminalTab(spec, expectedWorkspacePane: command.expectedWorkspacePane) { sessionID in
-                    let catalog = self.independentResourceCatalog
-                    return catalog.files.contains { $0.resourceSessionID == sessionID }
-                        || catalog.browsers.contains { $0.resourceSessionID == sessionID }
-                        || catalog.simulators.contains { $0.resourceSessionID == sessionID }
-                }
+                try await guards.refresh()
+                try guards.check()
+                try await tmuxService.closeTerminalTab(
+                    spec,
+                    expectedWorkspacePane: command.expectedWorkspacePane,
+                    hasIndependentResources: { sessionID in
+                        let catalog = self.independentResourceCatalog
+                        return catalog.files.contains { $0.resourceSessionID == sessionID }
+                            || catalog.browsers.contains { $0.resourceSessionID == sessionID }
+                            || catalog.simulators.contains { $0.resourceSessionID == sessionID }
+                    },
+                    refreshBeforePhysicalCloseCheck: guards.refresh,
+                    beforePhysicalCloseCheck: guards.check
+                )
                 response = .success(for: command.id)
             } catch {
                 await tmuxService.refreshPanes()
@@ -7247,20 +7487,25 @@
                     store?.handleStateUpdate(state)
                     if let self {
                         let hostName = self.settings.getHostPairing(id: state.pairId)?.displayName ?? state.pairId
-                        self.workspaceProjectStore.handleRemoteHostSessionState(
+                        self.workspaceRoomStore.handleRemoteHostSessionState(
                             pairID: state.pairId,
                             hostID: state.workspaceIdentity?.hostID,
                             hostName: hostName,
-                            supportsWorkspaceProjects: state.supportsWorkspaceProjects == true,
-                            revision: state.workspaceProjectsRevision
+                            supportsWorkspaceRooms: state.supportsWorkspaceRooms == true,
+                            revision: state.workspaceRoomsRevision
                         )
-                        let needsScopeProbe = self.workspaceProjectStore.needsRemoteScopeProbe(pairID: state.pairId)
+                        if state.supportsWorkspaceRooms == true, !self.workspaceRoomStore.pendingRemoteNoteUnpins(forPairID: state.pairId).isEmpty {
+                            Task { [weak self] in
+                                await self?.drainPendingRemoteNoteUnpins(forPairID: state.pairId)
+                            }
+                        }
+                        let needsScopeProbe = self.workspaceRoomStore.needsRemoteScopeProbe(pairID: state.pairId)
                         if
                             needsScopeProbe
-                                || !self.workspaceProjectStore.isAuthoritativeOnline
-                                || (self.settings.primaryProjectHostPairID == state.pairId && self.workspaceProjectStore.source != .primaryRemoteHost(pairID: state.pairId, hostID: state.workspaceIdentity?.hostID ?? UUID(), hostName: hostName)) {
+                                || !self.workspaceRoomStore.isAuthoritativeOnline
+                                || (self.settings.primaryRoomHostPairID == state.pairId && self.workspaceRoomStore.source != .primaryRemoteHost(pairID: state.pairId, hostID: state.workspaceIdentity?.hostID ?? UUID(), hostName: hostName)) {
                             Task { [weak self] in
-                                await self?.refreshWorkspaceProjectSource()
+                                await self?.refreshWorkspaceRoomSource()
                             }
                         }
                     }
@@ -7321,7 +7566,7 @@
                     if let self {
                         self.viewerWorkspaceRecovery.suspend(hostId, windows: self.detachedWindows)
                         self.recoveredWorkspaceDrafts.suspendRemote(hostId, editors: self.remoteEditorContentStore)
-                        self.workspaceProjectStore.handleRemoteHostDisconnected(pairID: hostId)
+                        self.workspaceRoomStore.handleRemoteHostDisconnected(pairID: hostId)
                     }
                     store?.clearRooms(for: hostId)
                 }
@@ -7333,7 +7578,7 @@
                     if let self {
                         self.viewerWorkspaceRecovery.suspend(hostId, windows: self.detachedWindows)
                         self.recoveredWorkspaceDrafts.suspendRemote(hostId, editors: self.remoteEditorContentStore)
-                        self.workspaceProjectStore.handleRemoteHostDisconnected(pairID: hostId)
+                        self.workspaceRoomStore.handleRemoteHostDisconnected(pairID: hostId)
                     }
                     store?.clearRooms(for: hostId)
                 }
@@ -7369,8 +7614,8 @@
                 manager.onEgressAuthorizationChanged = { [weak self] hostId, authorized in
                     self?.localEgressProxyManager.handleAuthorizationChanged(hostID: hostId, authorized: authorized)
                 }
-                manager.onProjectsChanged = { [weak self] pairID, revision in
-                    self?.workspaceProjectStore.handleRevisionHint(revision, fromPairID: pairID)
+                manager.onRoomsChanged = { [weak self] pairID, revision in
+                    self?.workspaceRoomStore.handleRevisionHint(revision, fromPairID: pairID)
                 }
                 await localEgressProxyManager.reconcileAll()
 
@@ -7386,17 +7631,18 @@
             reconcileRemovedWorkflowHosts(availableRoutes: remainingRoutes, fallbackRoute: "local")
             viewerWorkspaceRecovery.suspend(hostId, windows: detachedWindows)
             recoveredWorkspaceDrafts.suspendRemote(hostId, editors: remoteEditorContentStore)
-            workspaceProjectStore.handleRemoteHostDisconnected(pairID: hostId)
-            workspaceProjectStore.clearProbedRemotePairID(hostId)
-            let clearedPrimary = settings.primaryProjectHostPairID == hostId
+            workspaceRoomStore.handleRemoteHostDisconnected(pairID: hostId)
+            workspaceRoomStore.clearPendingRemoteNoteUnpins(forPairID: hostId)
+            workspaceRoomStore.clearProbedRemotePairID(hostId)
+            let clearedPrimary = settings.primaryRoomHostPairID == hostId
             if clearedPrimary {
-                settings.primaryProjectHostPairID = nil
+                settings.primaryRoomHostPairID = nil
             }
             remoteRoomStore?.clearRooms(for: hostId)
             settings.removeHostPairing(id: hostId)
-            if workspaceProjectStore.source != .unconfigured || clearedPrimary {
+            if workspaceRoomStore.source != .unconfigured || clearedPrimary {
                 Task { [weak self] in
-                    await self?.refreshWorkspaceProjectSource()
+                    await self?.refreshWorkspaceRoomSource()
                 }
             }
             Task { await self.localEgressProxyManager.handleHostUnpaired(hostId) }
@@ -7525,7 +7771,7 @@
                 deviceName: deviceNameClient.current()
             )
             // #12: Recompute the active Relay account Host scope immediately when a new Host is paired.
-            await refreshWorkspaceProjectSource()
+            await refreshWorkspaceRoomSource()
         }
 
         private func autoConnectIfConfigured() async {

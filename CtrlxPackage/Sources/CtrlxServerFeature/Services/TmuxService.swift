@@ -165,6 +165,8 @@ enum PaneSurfaceRetry {
         for paneId: String,
         serverID: String? = nil,
         expectedSession: WorkspacePaneIdentity? = nil,
+        expectedSessionName: String? = nil,
+        excludedPaneID: UUID? = nil,
         attempts: Int = PaneSurfaceRetry.attempts,
         delay: Duration = PaneSurfaceRetry.delay,
         windows: @escaping @MainActor () -> [LocalTmuxWindow],
@@ -179,14 +181,17 @@ enum PaneSurfaceRetry {
         for attempt in 0..<attempts {
             if
                 let window = windows().first(where: { window in
-                    window.panes.contains(where: { $0.paneId == paneId && (serverID == nil || $0.tmuxServerID == serverID) })
+                    (expectedSessionName == nil || window.sessionName == expectedSessionName)
+                        && window.panes.contains(where: { $0.paneId == paneId && (serverID == nil || $0.tmuxServerID == serverID) })
                 }) {
                 lastWindow = window
                 let resolvedIdentity = paneIdentity(window, paneId)
                     ?? window.panes.first(where: { $0.paneId == paneId })?.workspaceIdentity
                 if let expectedSession {
                     if let resolvedIdentity {
-                        if resolvedIdentity.isSameSession(as: expectedSession) {
+                        if
+                            resolvedIdentity.isSameSession(as: expectedSession),
+                            excludedPaneID == nil || resolvedIdentity.paneID != excludedPaneID {
                             return .resolved(window: window, identity: resolvedIdentity)
                         }
                         return .sessionChanged(window: window)
@@ -195,6 +200,12 @@ enum PaneSurfaceRetry {
                         return .sessionChanged(window: window)
                     }
                 } else if let resolvedIdentity {
+                    if let serverID, resolvedIdentity.serverID != serverID {
+                        return .sessionChanged(window: window)
+                    }
+                    if let excludedPaneID, resolvedIdentity.paneID == excludedPaneID {
+                        return .sessionChanged(window: window)
+                    }
                     return .resolved(window: window, identity: resolvedIdentity)
                 }
             }
@@ -222,6 +233,9 @@ final public class TmuxService {
         get { gateStorage.withLock { $0 } }
         set { gateStorage.withLock { $0 = newValue } }
     }
+    /// Serializes concurrent directory-backed launches per canonical path on this Host
+    /// so parallel creates targeting the same Directory reuse a single backing session.
+    @ObservationIgnored let directoryCoordinator = HostDirectoryCoordinator()
 
     /// Base environment variables set on all sessions/windows/panes created by the app.
     /// Includes Claude Code rendering/accessibility config, color + locale fidelity
@@ -1463,7 +1477,7 @@ final public class TmuxService {
     static var paneListFormat: String {
         // Keep live routing and UI parsing on the same field contract.
         let sep = String(PaneInfo.fieldSeparator)
-        return "#{pane_id}\(sep)#{session_name}\(sep)#{window_index}\(sep)#{pane_index}\(sep)#{pane_current_command}\(sep)\(WorkspaceTmuxRecovery.paneDirectoryFormat)\(sep)#{pane_width}\(sep)#{pane_height}\(sep)#{pane_active}\(sep)#{pane_title}\(sep)#{window_layout}\(sep)#{window_name}\(sep)#{window_active}\(sep)#{\(Self.colorOptionKey)}\(sep)#{\(Self.emojiOptionKey)}\(sep)#{\(Self.descriptionOptionKey)}\(sep)#{window_id}\(sep)#{pid}:#{start_time}\(sep)#{\(WorkspaceTmuxRecovery.sessionKey)}\(sep)#{\(WorkspaceTmuxRecovery.windowKey)}\(sep)#{\(WorkspaceTmuxRecovery.paneKey)}\(sep)#{session_id}\(sep)#{\(WorkspaceTmuxRecovery.orbieHostKey)}\(sep)#{\(Self.pinnedOptionKey)}\(sep)#{\(Self.manualTitleOptionKey)}\(sep)#{\(Self.autoTitleOptionKey)}"
+        return "#{pane_id}\(sep)#{session_name}\(sep)#{window_index}\(sep)#{pane_index}\(sep)#{pane_current_command}\(sep)\(WorkspaceTmuxRecovery.paneDirectoryFormat)\(sep)#{pane_width}\(sep)#{pane_height}\(sep)#{pane_active}\(sep)#{pane_title}\(sep)#{window_layout}\(sep)#{window_name}\(sep)#{window_active}\(sep)#{\(Self.colorOptionKey)}\(sep)#{\(Self.emojiOptionKey)}\(sep)#{\(Self.descriptionOptionKey)}\(sep)#{window_id}\(sep)#{pid}:#{start_time}\(sep)#{\(WorkspaceTmuxRecovery.sessionKey)}\(sep)#{\(WorkspaceTmuxRecovery.windowKey)}\(sep)#{\(WorkspaceTmuxRecovery.paneKey)}\(sep)#{session_id}\(sep)#{\(WorkspaceTmuxRecovery.orbieHostKey)}\(sep)#{\(Self.pinnedOptionKey)}\(sep)#{\(Self.manualTitleOptionKey)}\(sep)#{\(Self.autoTitleOptionKey)}\(sep)#{\(HostDirectoryPath.sessionOptionName)}"
     }
 
     /// Queries tmux and folds every signal into a single `RefreshOutcome`.
@@ -3917,7 +3931,7 @@ final public class TmuxService {
         if let creationID {
             // A separate command preserves the new-window target through the
             // workspace guard; an embedded semicolon would become shell argv.
-            commands.append(["set-option", "-p", "@ctrlx-creation-id", creationID.uuidString])
+            commands.append(["set-option", "-p", "-t", target, "@ctrlx-creation-id", creationID.uuidString])
         }
         switch titleOrigin {
         case .automaticDefault:
@@ -4357,14 +4371,20 @@ final public class TmuxService {
         _ sessionName: String,
         expectedWorkspacePane: WorkspacePaneIdentity? = nil,
         skipArchive: Bool = false,
-        archiveNote: String? = nil
+        archiveNote: String? = nil,
+        expectedPaneIDs: [String]? = nil,
+        refreshBeforePhysicalCloseCheck: (@MainActor @Sendable () async throws -> Void)? = nil,
+        beforePhysicalCloseCheck: (@MainActor @Sendable () throws -> Void)? = nil
     ) async throws {
         try await closeTarget(
             .session,
             target: Self.sessionTarget(sessionName),
             expected: expectedWorkspacePane,
             skipArchive: skipArchive,
-            archiveNote: archiveNote
+            archiveNote: archiveNote,
+            expectedPaneIDs: expectedPaneIDs,
+            refreshBeforePhysicalCloseCheck: refreshBeforePhysicalCloseCheck,
+            beforePhysicalCloseCheck: beforePhysicalCloseCheck
         )
     }
 
@@ -4373,14 +4393,18 @@ final public class TmuxService {
         _ paneId: String,
         expectedWorkspacePane: WorkspacePaneIdentity? = nil,
         skipArchive: Bool = false,
-        archiveNote: String? = nil
+        archiveNote: String? = nil,
+        refreshBeforePhysicalCloseCheck: (@MainActor @Sendable () async throws -> Void)? = nil,
+        beforePhysicalCloseCheck: (@MainActor @Sendable () throws -> Void)? = nil
     ) async throws {
         try await closeTarget(
             .pane,
             target: paneId,
             expected: expectedWorkspacePane,
             skipArchive: skipArchive,
-            archiveNote: archiveNote
+            archiveNote: archiveNote,
+            refreshBeforePhysicalCloseCheck: refreshBeforePhysicalCloseCheck,
+            beforePhysicalCloseCheck: beforePhysicalCloseCheck
         )
     }
 
@@ -4389,22 +4413,49 @@ final public class TmuxService {
         _ windowTarget: String,
         expectedWorkspacePane: WorkspacePaneIdentity? = nil,
         skipArchive: Bool = false,
-        archiveNote: String? = nil
+        archiveNote: String? = nil,
+        expectedPaneCount: Int? = nil,
+        expectedPaneIDs: [String]? = nil,
+        refreshBeforePhysicalCloseCheck: (@MainActor @Sendable () async throws -> Void)? = nil,
+        beforePhysicalCloseCheck: (@MainActor @Sendable () throws -> Void)? = nil
     ) async throws {
         try await closeTarget(
             .window,
             target: windowTarget,
             expected: expectedWorkspacePane,
             skipArchive: skipArchive,
-            archiveNote: archiveNote
+            archiveNote: archiveNote,
+            expectedPaneCount: expectedPaneCount,
+            expectedPaneIDs: expectedPaneIDs,
+            refreshBeforePhysicalCloseCheck: refreshBeforePhysicalCloseCheck,
+            beforePhysicalCloseCheck: beforePhysicalCloseCheck
         )
     }
 
     func closeTerminalTab(
         _ spec: CloseTerminalTab,
         expectedWorkspacePane: WorkspacePaneIdentity?,
-        hasIndependentResources: @escaping @MainActor (UUID) -> Bool
+        hasIndependentResources: @escaping @MainActor (UUID) -> Bool,
+        refreshBeforePhysicalCloseCheck: (@MainActor @Sendable () async throws -> Void)? = nil,
+        beforePhysicalCloseCheck: (@MainActor @Sendable () throws -> Void)? = nil
     ) async throws {
+        if spec.scope == .pane {
+            guard
+                let targetPaneID = spec.paneID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !targetPaneID.isEmpty,
+                let expectedWorkspacePane else {
+                throw WorkspaceRecoveryCloseRequest.scopeChanged
+            }
+            try await killPane(
+                targetPaneID,
+                expectedWorkspacePane: expectedWorkspacePane,
+                skipArchive: spec.skipArchive == true,
+                archiveNote: spec.archiveNote,
+                refreshBeforePhysicalCloseCheck: refreshBeforePhysicalCloseCheck,
+                beforePhysicalCloseCheck: beforePhysicalCloseCheck
+            )
+            return
+        }
         let kind: WorkspaceRecoveryCloseRequest.Kind = spec.scope == .session ? .session : .window
         let target = Self.sessionTarget(spec.sessionName) + spec.windowID
         let request = try await workspaceCloseRequest(kind, target: target, expected: expectedWorkspacePane, tabWindowID: spec.windowID)
@@ -4415,16 +4466,28 @@ final public class TmuxService {
             runtimeID: request.runtimeID,
             identity: request.identity,
             skipArchive: spec.skipArchive == true,
-            archiveNote: spec.archiveNote
+            archiveNote: spec.archiveNote,
+            refreshBeforePhysicalCloseCheck: refreshBeforePhysicalCloseCheck,
+            beforePhysicalCloseCheck: beforePhysicalCloseCheck
         )
         try await runArchiveGuardedClose(archiveRequest) { [self] beforePhysicalClose in
             try await performWorkspaceClose { [self] in
+                try await refreshBeforePhysicalCloseCheck?()
                 let keepsResources = request.resourceSessionID.map(hasIndependentResources) == true
                 if spec.scope == .session, keepsResources {
                     throw WorkspaceRecoveryCloseRequest.scopeChanged
                 }
+                try beforePhysicalCloseCheck?()
                 try beforePhysicalClose()
-                return try await request.closedTarget(runTmuxCommand(request.arguments(keepingResourceRoom: keepsResources)))
+                return try await request.closedTarget(
+                    runTmuxCommand(
+                        request.arguments(
+                            keepingResourceRoom: keepsResources,
+                            requireSinglePane: spec.requireSinglePane == true,
+                            expectedPaneIDs: spec.expectedPaneIDs
+                        )
+                    )
+                )
             }
         }
         await refreshPanes()
@@ -4444,9 +4507,20 @@ final public class TmuxService {
         target: String,
         expected: WorkspacePaneIdentity?,
         skipArchive: Bool = false,
-        archiveNote: String? = nil
+        archiveNote: String? = nil,
+        expectedPaneCount: Int? = nil,
+        expectedPaneIDs: [String]? = nil,
+        refreshBeforePhysicalCloseCheck: (@MainActor @Sendable () async throws -> Void)? = nil,
+        beforePhysicalCloseCheck: (@MainActor @Sendable () throws -> Void)? = nil
     ) async throws {
-        if workspaceCloseHandler != nil || archiveCloseHandler != nil || expected != nil {
+        if
+            workspaceCloseHandler != nil
+                || archiveCloseHandler != nil
+                || expected != nil
+                || expectedPaneCount != nil
+                || expectedPaneIDs != nil
+                || refreshBeforePhysicalCloseCheck != nil
+                || beforePhysicalCloseCheck != nil {
             let request = try await workspaceCloseRequest(kind, target: target, expected: expected)
             let archiveRequest = TmuxCloseArchiveRequest(
                 kind: kind,
@@ -4455,12 +4529,23 @@ final public class TmuxService {
                 runtimeID: request.runtimeID,
                 identity: request.identity,
                 skipArchive: skipArchive,
-                archiveNote: archiveNote
+                archiveNote: archiveNote,
+                refreshBeforePhysicalCloseCheck: refreshBeforePhysicalCloseCheck,
+                beforePhysicalCloseCheck: beforePhysicalCloseCheck
             )
             try await runArchiveGuardedClose(archiveRequest) { [self] beforePhysicalClose in
                 try await performWorkspaceClose { [self] in
+                    try await refreshBeforePhysicalCloseCheck?()
+                    try beforePhysicalCloseCheck?()
                     try beforePhysicalClose()
-                    return try await request.closedTarget(runTmuxCommand(request.arguments()))
+                    return try await request.closedTarget(
+                        runTmuxCommand(
+                            request.arguments(
+                                expectedPaneCount: expectedPaneCount,
+                                expectedPaneIDs: expectedPaneIDs
+                            )
+                        )
+                    )
                 }
             }
         } else {
@@ -4950,6 +5035,166 @@ final public class TmuxService {
     ///     disables tmux's automatic-rename so the tab doesn't track the
     ///     running command.
     /// Returns the physical tmux incarnation along with the created session.
+    /// Creates a new pane inside the Host's lightweight single-directory backing tmux session
+    /// for `workingDirectory` (reusing an existing single-directory session for the exact same
+    /// canonicalized path while keeping distinct Git worktrees and legacy multi-directory
+    /// sessions isolated). Serialized per canonical path via `directoryCoordinator` to prevent
+    /// concurrent launches from creating duplicate backing sessions.
+    public func createOrReuseDirectoryPane(
+        workingDirectory: String?,
+        preferredBaseName: String? = nil,
+        width: Int = 120,
+        height: Int = 40,
+        runCommand: String? = nil,
+        extraEnvironment: [String] = [],
+        launchPayload: String? = nil,
+        firstWindowName: String = "terminal 1",
+        firstWindowTitleOrigin: TmuxWindowTitleOrigin = .automaticDefault,
+        creationID: UUID? = nil,
+        sessionOptions: [String: String] = [:],
+        expectedSourcePaneID: String? = nil,
+        expectedSourceIdentity: WorkspacePaneIdentity? = nil,
+        promptLaunch: AgentPromptLaunchContext? = nil,
+        beforeCreate: (@Sendable () async throws -> Void)? = nil
+    ) async throws -> CreatedRoom {
+        let canonicalPath = HostDirectoryPath.canonicalize(workingDirectory)
+        let baseName: String = if let preferred = preferredBaseName?.trimmingCharacters(in: .whitespacesAndNewlines), !preferred.isEmpty {
+            preferred
+        } else {
+            HostDirectoryPath.defaultSessionBaseName(for: canonicalPath)
+        }
+        return try await directoryCoordinator.withDirectoryLock(canonicalPath: canonicalPath) { @MainActor in
+            await self.refreshPanes()
+            let recent = await self.directoryCoordinator.recentSession(for: canonicalPath)
+            if let existing = HostDirectoryCoordinator.matchingSingleDirectorySession(
+                for: canonicalPath,
+                panes: self.panes,
+                resourceRooms: self.resourceRooms,
+                recentSession: recent
+            ) {
+                let hasLivePanes = self.panes.contains { $0.sessionName == existing.sessionName }
+                let existingResourceID: UUID? = hasLivePanes
+                    ? nil
+                    : self.resourceRooms.first(where: { $0.id == existing.sessionID && $0.name == existing.sessionName })?.id
+                var canReuse = true
+                if !hasLivePanes, existingResourceID == nil {
+                    // Only skip reuse BEFORE invoking creation when a stale `recent` entry has no
+                    // live tmux session and no retained resource room. Never retry after `newWindow`
+                    // or `createSession` has started, so post-launch confirmation errors cannot
+                    // launch the Agent twice.
+                    if !(await self.sessionExists(named: existing.sessionName)) {
+                        await self.directoryCoordinator.clearRecentSession(named: existing.sessionName)
+                        canReuse = false
+                    }
+                }
+                if canReuse {
+                    if !hasLivePanes, let existingResourceID {
+                        let created = try await self.createSession(
+                            baseName: existing.sessionName,
+                            width: width,
+                            height: height,
+                            workingDirectory: canonicalPath,
+                            runCommand: runCommand,
+                            extraEnvironment: extraEnvironment,
+                            launchPayload: launchPayload,
+                            firstWindowName: firstWindowName,
+                            firstWindowTitleOrigin: firstWindowTitleOrigin,
+                            resourceSessionID: existingResourceID,
+                            creationID: creationID,
+                            expectedSourcePaneID: expectedSourcePaneID,
+                            expectedSourceIdentity: expectedSourceIdentity,
+                            promptLaunch: promptLaunch,
+                            beforeCreate: beforeCreate
+                        )
+                        let resolvedSessionID = self.panes.first(where: { $0.paneId == created.paneId })?.workspaceIdentity?.sessionID
+                            ?? existingResourceID
+                        await self.directoryCoordinator.recordCreatedSession(
+                            HostDirectorySession(
+                                sessionName: created.sessionName,
+                                sessionID: resolvedSessionID,
+                                canonicalPath: canonicalPath
+                            )
+                        )
+                        return CreatedRoom(
+                            sessionName: created.sessionName,
+                            paneId: created.paneId,
+                            serverID: created.serverID,
+                            created: false
+                        )
+                    }
+                    let paneId = try await self.newWindow(
+                        sessionName: existing.sessionName,
+                        workingDirectory: canonicalPath,
+                        windowName: firstWindowName,
+                        titleOrigin: firstWindowTitleOrigin,
+                        runCommand: runCommand,
+                        extraEnvironment: extraEnvironment,
+                        launchPayload: launchPayload,
+                        expectedSourcePaneID: expectedSourcePaneID,
+                        expectedSourceIdentity: expectedSourceIdentity,
+                        resourceSessionID: existingResourceID,
+                        creationID: creationID,
+                        promptLaunch: promptLaunch,
+                        beforeCreate: beforeCreate
+                    )
+                    var serverID = self.panes.first(where: { $0.paneId == paneId })?.tmuxServerID
+                        ?? self.panes.first(where: { $0.sessionName == existing.sessionName })?.tmuxServerID
+                        ?? ""
+                    var resolvedSessionID = self.panes.first(where: { $0.paneId == paneId })?.workspaceIdentity?.sessionID
+                        ?? existing.sessionID
+                    if serverID.isEmpty, let captured = try? await self.captureWorkspacePane(target: paneId) {
+                        serverID = captured.identity.serverID
+                        resolvedSessionID = captured.identity.sessionID
+                    }
+                    await self.directoryCoordinator.recordCreatedSession(
+                        HostDirectorySession(
+                            sessionName: existing.sessionName,
+                            sessionID: resolvedSessionID,
+                            canonicalPath: canonicalPath
+                        )
+                    )
+                    return CreatedRoom(
+                        sessionName: existing.sessionName,
+                        paneId: paneId,
+                        serverID: serverID,
+                        created: false
+                    )
+                }
+            }
+
+            var mergedOptions = sessionOptions
+            if mergedOptions[HostDirectoryPath.sessionOptionName] == nil, mergedOptions[WorkspaceTmuxRecovery.orbieHostKey] == nil {
+                mergedOptions[HostDirectoryPath.sessionOptionName] = canonicalPath
+            }
+            let created = try await self.createSession(
+                baseName: baseName,
+                width: width,
+                height: height,
+                workingDirectory: canonicalPath,
+                runCommand: runCommand,
+                extraEnvironment: extraEnvironment,
+                launchPayload: launchPayload,
+                firstWindowName: firstWindowName,
+                firstWindowTitleOrigin: firstWindowTitleOrigin,
+                creationID: creationID,
+                sessionOptions: mergedOptions,
+                expectedSourcePaneID: expectedSourcePaneID,
+                expectedSourceIdentity: expectedSourceIdentity,
+                promptLaunch: promptLaunch,
+                beforeCreate: beforeCreate
+            )
+            let createdSessionID = self.panes.first(where: { $0.paneId == created.paneId })?.workspaceIdentity?.sessionID
+            await self.directoryCoordinator.recordCreatedSession(
+                HostDirectorySession(
+                    sessionName: created.sessionName,
+                    sessionID: createdSessionID,
+                    canonicalPath: canonicalPath
+                )
+            )
+            return created
+        }
+    }
+
     public func createSession(
         baseName: String,
         width: Int,
@@ -5073,7 +5318,15 @@ final public class TmuxService {
         case .explicitManual:
             commands.append(["set-option", "-w", "-t", Self.sessionTarget(sessionName), Self.manualTitleOptionKey, "1"])
         }
-        for (key, value) in sessionOptions.sorted(by: { $0.key < $1.key }) {
+        var effectiveSessionOptions = sessionOptions
+        if
+            effectiveSessionOptions[HostDirectoryPath.sessionOptionName] == nil,
+            effectiveSessionOptions[WorkspaceTmuxRecovery.orbieHostKey] == nil,
+            let workingDirectory,
+            !workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            effectiveSessionOptions[HostDirectoryPath.sessionOptionName] = HostDirectoryPath.canonicalize(workingDirectory)
+        }
+        for (key, value) in effectiveSessionOptions.sorted(by: { $0.key < $1.key }) {
             commands.append(["set-option", "-t", Self.sessionTarget(sessionName), key, value])
         }
         // Create the session with specified dimensions

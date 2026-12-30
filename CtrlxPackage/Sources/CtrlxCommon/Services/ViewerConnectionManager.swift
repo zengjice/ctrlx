@@ -71,8 +71,8 @@ final public class ViewerConnectionManager {
     /// Called whenever a host publishes an updated egress authorization status.
     public var onEgressAuthorizationChanged: (@MainActor @Sendable (_ hostId: String, _ authorized: Bool) -> Void)?
 
-    /// Called when the Relay pushes a `projectsChanged` revision update for this account.
-    public var onProjectsChanged: (@MainActor @Sendable (_ hostId: String, _ revision: Int) -> Void)?
+    /// Called when the Relay pushes a `roomsChanged` revision update for this account.
+    public var onRoomsChanged: (@MainActor @Sendable (_ hostId: String, _ revision: Int) -> Void)?
 
     // MARK: - Computed Properties
 
@@ -450,8 +450,8 @@ final public class ViewerConnectionManager {
         connection.relayClient.onEgressAuthorizationChanged = { [weak self] authorized in
             self?.onEgressAuthorizationChanged?(hostId, authorized)
         }
-        connection.relayClient.onProjectsChanged = { [weak self] revision in
-            self?.onProjectsChanged?(hostId, revision)
+        connection.relayClient.onRoomsChanged = { [weak self] revision in
+            self?.onRoomsChanged?(hostId, revision)
         }
     }
 }

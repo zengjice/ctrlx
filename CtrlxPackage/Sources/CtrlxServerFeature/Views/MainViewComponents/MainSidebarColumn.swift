@@ -17,18 +17,17 @@ final class MainSidebarVisibilityState {
     var isVisible = true
 }
 
-/// Hosts the Mac main-window left sidebar switcher (`Rooms` / `Projects` / `Workflows`)
+/// Hosts the Mac main-window left sidebar switcher (`Rooms` / `Workflows`)
 /// in its own observation scope and keeps visited tabs mounted so switching never tears
 /// down `NSOutlineView`, mutates `NSWindow.toolbar`, invalidates `MainView.body`,
 /// or re-evaluates sibling lists.
 @MainActor
-struct MainSidebarColumn<RoomsContent: View, ProjectsContent: View, WorkflowsContent: View>: View {
+struct MainSidebarColumn<RoomsContent: View, WorkflowsContent: View>: View {
     let coordinator: AppCoordinator
     let visibilityState: MainSidebarVisibilityState
     let workflowSummary: () -> WorkflowEntrySummary
     let ensureWorkflowsRoute: () -> Void
     private let roomsContent: ObservationScope<RoomsContent>
-    private let projectsContent: ObservationScope<ProjectsContent>
     private let workflowsContent: ObservationScope<WorkflowsContent>
 
     init(
@@ -37,7 +36,6 @@ struct MainSidebarColumn<RoomsContent: View, ProjectsContent: View, WorkflowsCon
         workflowSummary: @escaping () -> WorkflowEntrySummary,
         ensureWorkflowsRoute: @escaping () -> Void,
         @ViewBuilder rooms: @escaping () -> RoomsContent,
-        @ViewBuilder projects: @escaping () -> ProjectsContent,
         @ViewBuilder workflows: @escaping () -> WorkflowsContent
     ) {
         self.coordinator = coordinator
@@ -45,27 +43,7 @@ struct MainSidebarColumn<RoomsContent: View, ProjectsContent: View, WorkflowsCon
         self.workflowSummary = workflowSummary
         self.ensureWorkflowsRoute = ensureWorkflowsRoute
         self.roomsContent = ObservationScope(content: rooms)
-        self.projectsContent = ObservationScope(content: projects)
         self.workflowsContent = ObservationScope(content: workflows)
-    }
-
-    init(
-        coordinator: AppCoordinator,
-        visibilityState: MainSidebarVisibilityState = MainSidebarVisibilityState(),
-        workflowSummary: @escaping () -> WorkflowEntrySummary,
-        ensureWorkflowsRoute: @escaping () -> Void,
-        @ViewBuilder rooms: @escaping () -> RoomsContent,
-        @ViewBuilder workflows: @escaping () -> WorkflowsContent
-    ) where ProjectsContent == EmptyView {
-        self.init(
-            coordinator: coordinator,
-            visibilityState: visibilityState,
-            workflowSummary: workflowSummary,
-            ensureWorkflowsRoute: ensureWorkflowsRoute,
-            rooms: rooms,
-            projects: { EmptyView() },
-            workflows: workflows
-        )
     }
 
     var body: some View {
@@ -80,13 +58,6 @@ struct MainSidebarColumn<RoomsContent: View, ProjectsContent: View, WorkflowsCon
                 roomsContent
                     .ctrlxScrollEdgeEffect(for: .top)
                     .modifier(SidebarTabLayerVisibility(coordinator: coordinator, tab: .rooms))
-
-                LazySidebarTabLayer(
-                    coordinator: coordinator,
-                    visibilityState: visibilityState,
-                    tab: .projects,
-                    content: projectsContent
-                )
 
                 LazySidebarTabLayer(
                     coordinator: coordinator,
@@ -184,16 +155,6 @@ private struct MainSidebarTabBar: View {
                 identifier: "main-sidebar-tab-rooms"
             ) {
                 coordinator.mainSidebarTab = .rooms
-            }
-            tabButton(
-                title: "Projects",
-                symbol: .folder,
-                isSelected: activeTab == .projects,
-                badgeCount: 0,
-                badgeColor: .accentColor,
-                identifier: "main-sidebar-tab-projects"
-            ) {
-                coordinator.mainSidebarTab = .projects
             }
             tabButton(
                 title: "Workflows",

@@ -335,19 +335,19 @@ struct MacUXPerformanceRegressionTests {
         }
     }
 
-    @Test("Projects offline banner in MainSidebarColumn keeps window minHeight bounded across tab switches and sidebar toggles")
-    func sidebarProjectsOfflineBannerKeepsWindowMinHeightBounded() async throws {
+    @Test("Rooms offline banner in MainSidebarColumn keeps window minHeight bounded across tab switches and sidebar toggles")
+    func sidebarRoomsOfflineBannerKeepsWindowMinHeightBounded() async throws {
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
             $0[SecretsService.self] = .inMemory()
             $0[SimulatorSystemClient.self] = SimulatorSystemClient()
-            $0[RelayProjectsClient.self] = RelayProjectsClient(
-                list: { _ in throw WorkspaceProjectError(code: .unavailable, message: "Offline") },
-                create: { _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Offline") },
-                update: { _, _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Offline") },
-                delete: { _, _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Offline") },
-                assignMember: { _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Offline") },
-                reorder: { _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Offline") }
+            $0[RelayRoomsClient.self] = RelayRoomsClient(
+                list: { _ in throw WorkspaceRoomError(code: .unavailable, message: "Offline") },
+                create: { _, _ in throw WorkspaceRoomError(code: .unavailable, message: "Offline") },
+                update: { _, _, _ in throw WorkspaceRoomError(code: .unavailable, message: "Offline") },
+                delete: { _, _, _ in throw WorkspaceRoomError(code: .unavailable, message: "Offline") },
+                assignMember: { _, _ in throw WorkspaceRoomError(code: .unavailable, message: "Offline") },
+                reorder: { _, _ in throw WorkspaceRoomError(code: .unavailable, message: "Offline") }
             )
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
         } operation: {
@@ -355,13 +355,13 @@ struct MacUXPerformanceRegressionTests {
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
 
             let coordinator = AppCoordinator()
-            coordinator.workspaceProjectStore.configureSource(
+            coordinator.workspaceRoomStore.configureSource(
                 .relayAccount(
                     accountID: "acct-offline-repro",
-                    auth: RelayProjectsAuthContext(server: "https://relay.example.com")
+                    auth: RelayRoomsAuthContext(server: "https://relay.example.com")
                 )
             )
-            #expect(coordinator.workspaceProjectStore.offlineReadOnlyBannerText != nil)
+            #expect(coordinator.workspaceRoomStore.offlineReadOnlyBannerText != nil)
 
             let hostID = UUID()
             let node = AgentWorkflowNode(name: "Review", content: .init(text: "Check"))
@@ -386,7 +386,7 @@ struct MacUXPerformanceRegressionTests {
             let visibilityBox = SidebarVisibilityBox()
             let sidebarVisibilityState = MainSidebarVisibilityState()
 
-            struct ProjectsSidebarShell: View {
+            struct RoomsSidebarShell: View {
                 let coordinator: AppCoordinator
                 let visibilityBox: SidebarVisibilityBox
                 let sidebarVisibilityState: MainSidebarVisibilityState
@@ -408,12 +408,15 @@ struct MacUXPerformanceRegressionTests {
                                     },
                                     rooms: {
                                         List {
+                                            MacWorkspaceRoomsSection(
+                                                onOpenNotes: { _, _ in },
+                                                onSelectRoom: { coordinator.activeWorkspaceMode = .room($0) }
+                                            )
                                             Text("ctrlx")
                                         }
                                         .listStyle(.sidebar)
                                         .frame(minWidth: 200)
                                     },
-                                    projects: { MacProjectsSidebarView() },
                                     workflows: {
                                         AgentWorkflowSidebarListView(
                                             endpoints: { [endpoint] },
@@ -442,11 +445,11 @@ struct MacUXPerformanceRegressionTests {
                     .environment(coordinator.settings)
                     .environment(coordinator.tmuxService)
                     .environment(coordinator.windowManager)
-                    .environment(coordinator.workspaceProjectStore)
+                    .environment(coordinator.workspaceRoomStore)
                 }
             }
 
-            let host = NSHostingView(rootView: ProjectsSidebarShell(
+            let host = NSHostingView(rootView: RoomsSidebarShell(
                 coordinator: coordinator,
                 visibilityBox: visibilityBox,
                 sidebarVisibilityState: sidebarVisibilityState,
@@ -475,15 +478,11 @@ struct MacUXPerformanceRegressionTests {
                 }
             }
 
-            try await settle()
+            try await settle(iterations: 12)
             let baselineHeight = window.frame.height
             #expect(window.minSize.height < 400)
 
-            // Mount Projects with the offline read-only banner active.
-            coordinator.mainSidebarTab = .projects
-            try await settle(iterations: 12)
-
-            let bannerNodes = findElements(identifier: "projects-offline-readonly-banner", in: window)
+            let bannerNodes = findElements(identifier: "rooms-offline-readonly-banner", in: window)
             #expect(!bannerNodes.isEmpty)
             let frameSel = NSSelectorFromString("accessibilityFrame")
             let maxBannerHeight = bannerNodes.compactMap { node -> CGFloat? in
@@ -501,7 +500,7 @@ struct MacUXPerformanceRegressionTests {
             #expect(window.minSize.height < 400)
             #expect(window.frame.height == baselineHeight)
 
-            // Switch to Workflows (Projects stays mounted off-screen in MainSidebarColumn's ZStack),
+            // Switch to Workflows (Rooms stays mounted off-screen in MainSidebarColumn's ZStack),
             // then collapse and re-expand the sidebar.
             coordinator.mainSidebarTab = .workflows
             try await settle()

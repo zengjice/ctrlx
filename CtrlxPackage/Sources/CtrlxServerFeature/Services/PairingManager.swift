@@ -391,7 +391,7 @@ final public class PairingManager {
             pairingOrigin: viewer.pairingOrigin,
             legacyPairingConfirmation: sameKey ? viewer.legacyPairingConfirmation : nil,
             egressAuthorization: sameKey ? viewer.egressAuthorization : nil,
-            projectWorkflowAuthorization: sameKey ? viewer.projectWorkflowAuthorization : nil
+            roomWorkflowAuthorization: sameKey ? viewer.roomWorkflowAuthorization : nil
         )
         settings.updatePairing(viewer)
         logger.info("Partner public key updated for E2EE", metadata: ["deviceId": "\(deviceId)"])

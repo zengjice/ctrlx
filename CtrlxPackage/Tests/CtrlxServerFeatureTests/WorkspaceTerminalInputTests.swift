@@ -89,10 +89,19 @@ struct WorkspaceTerminalInputTests {
                 await recovery.start(periodic: false)
                 coordinator.workspaceRecoveryReady = true
                 let host = try #require(recovery.hostID)
+                coordinator.workspaceRoomStore.configureTransports(
+                    localHost: WorkspaceRoomHostTransport { _ in
+                        WorkspaceRoomsResponse(snapshot: WorkspaceRoomsSnapshot())
+                    },
+                    remoteHostProvider: nil
+                )
+                coordinator.workspaceRoomStore.configureSource(.localHost(hostID: host))
+                _ = await coordinator.workspaceRoomStore.refresh()
                 let pane = try #require(await tmux.refreshPanes().first)
                 try #require(pane.workspaceIdentity == source)
-                let target = ResourceRoom(id: UUID(), name: "Files room", directory: "/tmp")
-                coordinator.resourceRooms.restore([target])
+                let target = ResourceRoom(id: UUID(), name: "Files room", directory: pane.currentPath)
+                let distinctTarget = ResourceRoom(id: UUID(), name: "Other dir room", directory: "/var/tmp")
+                coordinator.resourceRooms.restore([target, distinctTarget])
                 let files = coordinator.hostFileTabs
                 let independent = try files.open(session: target)
                 coordinator.refreshResourceRooms()
@@ -114,6 +123,9 @@ struct WorkspaceTerminalInputTests {
                 try #require(moves.paneIDs.contains(source.paneID))
                 #expect(moves.allows(request))
                 #expect(moves.disappearingRoomIDs.contains(source.sessionID) == !keepNotes)
+                // Cross-directory physical move is rejected authoritatively on the Host (#8b).
+                let crossDirRequest = MoveAgentTab(hostID: host, paneID: "%0", source: source, destination: .room(distinctTarget.id))
+                await #expect(throws: (any Error).self) { try await coordinator.moveAgentTab(crossDirRequest) }
                 failRead.setValue(failCapture)
                 try await coordinator.moveAgentTab(request)
                 #expect(recovery.error == (failCapture ? "Cannot read after move" : nil))
@@ -287,6 +299,14 @@ struct WorkspaceTerminalInputTests {
                 await recovery.start(periodic: false)
                 coordinator.workspaceRecoveryReady = true
                 let host = try #require(recovery.hostID)
+                coordinator.workspaceRoomStore.configureTransports(
+                    localHost: WorkspaceRoomHostTransport { _ in
+                        WorkspaceRoomsResponse(snapshot: WorkspaceRoomsSnapshot())
+                    },
+                    remoteHostProvider: nil
+                )
+                coordinator.workspaceRoomStore.configureSource(.localHost(hostID: host))
+                _ = await coordinator.workspaceRoomStore.refresh()
                 let panes = await coordinator.tmuxService.refreshPanes()
                 let sourcePane = try #require(panes.first { $0.paneId == "%0" })
                 let destPane = try #require(panes.first { $0.sessionName == "dest" })
@@ -745,11 +765,14 @@ struct WorkspaceTerminalInputTests {
         }
     }
 
-    @Test("Agent preparation cannot create a window in a replaced session")
-    func agentWindowPreparation() async throws {
+    @Test("Agent preparation cannot create a window in a replaced session", arguments: [false, true])
+    func agentWindowPreparation(withResourceSessionID: Bool) async throws {
         try await withTmux { tmux, _, run in
-            _ = try await setup(run, paneID: UUID())
+            let original = try await setup(run, paneID: UUID())
             _ = await tmux.refreshPanes()
+            if withResourceSessionID {
+                tmux.resourceRooms = [ResourceRoom(id: original.sessionID, name: "input", directory: FileManager.default.currentDirectoryPath)]
+            }
             let core = SessionLaunchTestCore(launch: .init(command: "must-not-launch"))
             try await withDependencies {
                 $0[RoomDirectoryClient.self].resolve = { path in
@@ -758,11 +781,1025 @@ struct WorkspaceTerminalInputTests {
                 }
             } operation: {
                 await #expect(throws: TmuxError.self) {
-                    _ = try await TmuxWindowCreation.create(.init(sessionName: "input", workingDirectory: "/tmp", pluginID: "codex"), core: core, tmux: tmux)
+                    _ = try await TmuxWindowCreation.create(
+                        .init(
+                            sessionName: "input",
+                            workingDirectory: "/tmp",
+                            pluginID: "codex",
+                            resourceSessionID: withResourceSessionID ? original.sessionID : nil
+                        ),
+                        core: core,
+                        tmux: tmux
+                    )
                 }
             }
             #expect(await core.paths == ["/tmp"])
             #expect(try await run(["list-windows", "-t", "input", "-F", "#{window_id}"]).stdoutString == "@0\n")
+            #expect(try await run(["list-sessions", "-F", "#{session_name}"]).stdoutString == "input\n")
+        }
+    }
+
+    @Test("killWindow with expectedPaneCount atomically rejects a window split during archive prep (#3)")
+    func killWindowExpectedPaneCountRejectsSplitDuringArchivePrep() async throws {
+        try await withTmux { tmux, _, run in
+            let original = try await setup(run, paneID: UUID())
+            _ = try await run(["new-window", "-t", "input:", "/bin/cat"])
+            _ = await tmux.refreshPanes()
+            let targetIdentity = try #require(tmux.panes.first(where: { $0.tmuxWindowId == "@1" })?.workspaceIdentity)
+
+            // Pause during archive preparation and split @1 so window_panes becomes 2.
+            tmux.archiveCloseHandler = { _, closeOperation in
+                _ = try await run(["split-window", "-t", "@1", "/bin/cat"])
+                try await closeOperation {}
+            }
+            await #expect(throws: WorkspaceRecoveryError.self) {
+                try await tmux.killWindow(
+                    "@1",
+                    expectedWorkspacePane: targetIdentity,
+                    expectedPaneCount: 1
+                )
+            }
+            // Both panes of @1 MUST survive intact!
+            let remainingPanes = try await run(["list-panes", "-t", "@1", "-F", "#{pane_id}"]).stdoutString
+                .split(separator: "\n")
+            #expect(remainingPanes.count == 2)
+
+            // Contrast: an unsplit 1-pane window closes cleanly with expectedPaneCount == 1.
+            tmux.archiveCloseHandler = nil
+            try await tmux.killWindow(
+                "@0",
+                expectedWorkspacePane: original,
+                expectedPaneCount: 1
+            )
+            let windowsAfter = try await run(["list-windows", "-t", "input", "-F", "#{window_id}"]).stdoutString
+            #expect(windowsAfter == "@1\n")
+        }
+    }
+
+    @Test("killWindow with expectedPaneIDs atomically rejects both a 2->3 multi-pane split and a same-count pane swap (#3)")
+    func killWindowExpectedPaneIDsRejectsMultiPaneSplitAndSameCountSwap() async throws {
+        try await withTmux { tmux, _, run in
+            let original = try await setup(run, paneID: UUID())
+            // Create a 2-pane window @1 (%1 and %2).
+            _ = try await run(["new-window", "-t", "input:", "/bin/cat"])
+            _ = try await run(["split-window", "-t", "@1", "/bin/cat"])
+            _ = await tmux.refreshPanes()
+            let window1Panes = tmux.panes.filter { $0.tmuxWindowId == "@1" }
+            #expect(window1Panes.count == 2)
+            let window1Identity = try #require(window1Panes.first?.workspaceIdentity)
+            let confirmedWindow1PaneIDs = window1Panes.map(\.paneId).sorted()
+
+            // Case A: 2-pane window split to 3 panes during archive prep -> rejected, all 3 survive!
+            tmux.archiveCloseHandler = { _, closeOperation in
+                _ = try await run(["split-window", "-t", "@1", "/bin/cat"])
+                try await closeOperation {}
+            }
+            await #expect(throws: WorkspaceRecoveryError.self) {
+                try await tmux.killWindow(
+                    "@1",
+                    expectedWorkspacePane: window1Identity,
+                    expectedPaneIDs: confirmedWindow1PaneIDs
+                )
+            }
+            let panesAfterSplit = try await run(["list-panes", "-t", "@1", "-F", "#{pane_id}"]).stdoutString
+                .split(separator: "\n")
+                .map(String.init)
+            #expect(panesAfterSplit.count == 3)
+
+            // Case B: 1-pane window @0 (%0) splits to a new pane AND %0 exits during archive prep
+            // so window_panes is STILL 1, but the live pane ID changed -> rejected, new pane survives!
+            tmux.archiveCloseHandler = { _, closeOperation in
+                _ = try await run(["split-window", "-t", "@0", "/bin/cat"])
+                _ = try await run(["kill-pane", "-t", "%0"])
+                try await closeOperation {}
+            }
+            await #expect(throws: WorkspaceRecoveryError.self) {
+                try await tmux.killWindow(
+                    "@0",
+                    expectedWorkspacePane: original,
+                    expectedPaneIDs: ["%0"]
+                )
+            }
+            let panesAfterSwap = try await run(["list-panes", "-t", "@0", "-F", "#{pane_id}"]).stdoutString
+                .split(separator: "\n")
+                .map(String.init)
+            #expect(panesAfterSwap.count == 1)
+            #expect(panesAfterSwap.first != "%0")
+
+            // Contrast (preserved path): unchanged 3-pane window closes cleanly with exact expectedPaneIDs!
+            tmux.archiveCloseHandler = nil
+            try await tmux.killWindow(
+                "@1",
+                expectedWorkspacePane: window1Identity,
+                expectedPaneIDs: panesAfterSplit
+            )
+            let remainingWindows = try await run(["list-windows", "-t", "input", "-F", "#{window_id}"]).stdoutString
+            #expect(remainingWindows == "@0\n")
+        }
+    }
+
+    @Test("Room membership change during archive preparation aborts both fallback session close and single-pane Room close (#2/#3)")
+    func archivePrepRoomMembershipDriftAbortsSessionAndPaneClose() async throws {
+        try await withTmux { _, _, run in
+            let original = try await setup(run, paneID: UUID())
+            let socket = try await run(["display-message", "-p", "-t", "%0", "#{socket_path}"]).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+            let binary = try #require(TmuxBinaryLocator.liveValue.find())
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[WorkspaceRecoverySystem.self] = .liveValue
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[RoomNotesStorageClient.self] = .inMemory()
+            } operation: {
+                let settings = AppSettings()
+                settings.tmuxPath = binary
+                settings.tmuxSocket = socket
+                let coordinator = AppCoordinator(settings: settings)
+                let recovery = WorkspaceRecoveryController(
+                    store: .inMemory(),
+                    tmux: coordinator.tmuxService.workspaceRecoveryClient(),
+                    system: .liveValue,
+                    mode: { .layoutAndAgents },
+                    captureExtras: { $0 },
+                    present: { _, _ in },
+                    resumeAgents: { source, _, _, _ in (source, []) }
+                )
+                coordinator.workspaceRecovery = recovery
+                await recovery.start(periodic: false)
+                coordinator.workspaceRecoveryReady = true
+                let hostID = try #require(recovery.hostID)
+
+                let initialPanes = await coordinator.tmuxService.refreshPanes()
+                coordinator.windowManager.updatePaneStates(from: initialPanes)
+                coordinator.updateResourceRooms(initialPanes)
+                let resource = try #require(coordinator.resourceRooms.sessions.first { $0.id == original.sessionID })
+
+                let roomA = WorkspaceRoom(id: UUID(), name: "Room A", members: [])
+                let roomB = WorkspaceRoom(id: UUID(), name: "Room B", members: [])
+                let storeRooms = LockIsolated<[WorkspaceRoom]>([roomA, roomB])
+                let storeRevision = LockIsolated(1)
+                coordinator.workspaceRoomStore.configureTransports(
+                    localHost: WorkspaceRoomHostTransport { _ in
+                        WorkspaceRoomsResponse(
+                            hostID: hostID,
+                            snapshot: WorkspaceRoomsSnapshot(revision: storeRevision.value, rooms: storeRooms.value)
+                        )
+                    },
+                    remoteHostProvider: nil
+                )
+                coordinator.workspaceRoomStore.configureSource(.localHost(hostID: hostID))
+                _ = await coordinator.workspaceRoomStore.refresh(forceFresh: true)
+
+                // Case 1: Whole fallback session close — pane is claimed into Room A during archive prep!
+                coordinator.tmuxService.archiveCloseHandler = { request, closeOperation in
+                    try await coordinator.handleArchiveGuardedClose(
+                        request,
+                        prepareRecordsOverride: { _, _ in
+                            storeRooms.setValue([
+                                WorkspaceRoom(id: roomA.id, name: "Room A", members: [.init(hostID: hostID, paneID: original.paneID)]),
+                                roomB,
+                            ])
+                            storeRevision.setValue(2)
+                            _ = await coordinator.workspaceRoomStore.refresh(forceFresh: true)
+                            return []
+                        },
+                        closeOperation: closeOperation
+                    )
+                }
+                await #expect(throws: (any Error).self) {
+                    try await coordinator.closeResourceRoom(resource)
+                }
+                let sessionsAfterCase1 = try await run(["list-sessions", "-F", "#{session_name}"]).stdoutString
+                #expect(sessionsAfterCase1 == "input\n")
+
+                // Case 2: Single-pane close authorized for Room A — pane moves from Room A to Room B during archive prep!
+                coordinator.tmuxService.archiveCloseHandler = { request, closeOperation in
+                    try await coordinator.handleArchiveGuardedClose(
+                        request,
+                        prepareRecordsOverride: { _, _ in
+                            storeRooms.setValue([
+                                roomA,
+                                WorkspaceRoom(id: roomB.id, name: "Room B", members: [.init(hostID: hostID, paneID: original.paneID)]),
+                            ])
+                            storeRevision.setValue(3)
+                            _ = await coordinator.workspaceRoomStore.refresh(forceFresh: true)
+                            return []
+                        },
+                        closeOperation: closeOperation
+                    )
+                }
+                await #expect(throws: (any Error).self) {
+                    try await coordinator.tmuxService.killPane(
+                        "%0",
+                        expectedWorkspacePane: original,
+                        beforePhysicalCloseCheck: {
+                            try coordinator.verifyLocalPaneMembershipForClose(
+                                paneID: "%0",
+                                paneUUID: original.paneID,
+                                expectedWorkspaceRoomID: roomA.id,
+                                requireUnclaimedMembership: false
+                            )
+                        }
+                    )
+                }
+                let panesAfterCase2 = try await run(["list-panes", "-t", "input", "-F", "#{pane_id}"]).stdoutString
+                #expect(panesAfterCase2 == "%0\n")
+
+                // Preserved path: unchanged Room B authorization closes cleanly!
+                coordinator.tmuxService.archiveCloseHandler = { request, closeOperation in
+                    try await coordinator.handleArchiveGuardedClose(
+                        request,
+                        prepareRecordsOverride: { _, _ in [] },
+                        closeOperation: closeOperation
+                    )
+                }
+                try await coordinator.tmuxService.killPane(
+                    "%0",
+                    expectedWorkspacePane: original,
+                    beforePhysicalCloseCheck: {
+                        try coordinator.verifyLocalPaneMembershipForClose(
+                            paneID: "%0",
+                            paneUUID: original.paneID,
+                            expectedWorkspaceRoomID: roomB.id,
+                            requireUnclaimedMembership: false
+                        )
+                    }
+                )
+                let afterValidClose = try await run(["list-sessions", "-F", "#{session_name}"])
+                #expect(!afterValidClose.isSuccess || afterValidClose.stdoutString.isEmpty)
+            }
+        }
+    }
+
+    @Test("TmuxWindowCreation retires unlaunched Directory panes even when creationID is nil (#7a)", arguments: [false, true])
+    func windowCreationRetiresUnlaunchedPaneWhenCreationIDIsNil(reuseExistingTargetDir: Bool) async throws {
+        try await withTmux { tmux, _, run in
+            let tempRoot = URL(fileURLWithPath: "/tmp/ctrlx-retire-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            let dirA = tempRoot.appendingPathComponent("repo-a", isDirectory: true)
+            let dirB = tempRoot.appendingPathComponent("repo-b", isDirectory: true)
+            try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+            let sourceIdentity = try await setup(run, paneID: UUID())
+            _ = try await run(["set-option", "-t", "input", HostDirectoryPath.sessionOptionName, HostDirectoryPath.canonicalize(dirA.path)])
+            var initialRepoBPanes: [String] = []
+            if reuseExistingTargetDir {
+                _ = try await run([
+                    "new-session", "-d", "-s", "repo-b", "-c", dirB.path, "/bin/cat",
+                    ";", "set-option", "-t", "repo-b", HostDirectoryPath.sessionOptionName, HostDirectoryPath.canonicalize(dirB.path),
+                ])
+                initialRepoBPanes = try await run(["list-panes", "-s", "-t", "repo-b", "-F", "#{pane_id}"]).stdoutString
+                    .split(separator: "\n")
+                    .map(String.init)
+                    .sorted()
+                #expect(initialRepoBPanes.count == 1)
+            }
+            _ = await tmux.refreshPanes()
+
+            let targetCommand = reuseExistingTargetDir ? "new-window" : "new-session"
+            let mutatedSource = LockIsolated(false)
+            let core = SessionLaunchTestCore(launch: .init(command: "/bin/cat"))
+
+            try await withDependencies {
+                $0[RoomDirectoryClient.self].resolve = { $0 }
+                $0[ProcessRunner.self].run = { executable, arguments, environment, timeout in
+                    let result = try await ProcessRunner.liveValue.run(
+                        executable: executable,
+                        arguments: arguments,
+                        environment: environment,
+                        timeout: timeout
+                    )
+                    if
+                        result.isSuccess,
+                        arguments.joined(separator: " ").contains(targetCommand),
+                        !mutatedSource.withValue({ current in
+                            let prev = current
+                            current = true
+                            return prev
+                        }) {
+                        // Replace source session identity immediately after the target pane is created
+                        // and BEFORE launch so `beforeCreate` (`verifySourceSession`) aborts launch!
+                        _ = try? await run(["set-option", "-t", "input", WorkspaceTmuxRecovery.sessionKey, UUID().uuidString])
+                    }
+                    return result
+                }
+            } operation: {
+                await #expect(throws: (any Error).self) {
+                    _ = try await TmuxWindowCreation.createWithResolvedProvider(
+                        CreateTmuxWindow(sessionName: "input", workingDirectory: dirB.path, pluginID: "codex"),
+                        core: core,
+                        tmux: tmux,
+                        expectedWorkspacePane: sourceIdentity,
+                        creationID: nil
+                    )
+                }
+            }
+            #expect(mutatedSource.value)
+            let sessions = try await run(["list-sessions", "-F", "#{session_name}"]).stdoutString
+                .split(separator: "\n")
+                .map(String.init)
+                .sorted()
+            if reuseExistingTargetDir {
+                #expect(sessions == ["input", "repo-b"])
+                // Check EVERY window in session repo-b (`-s`): exact pre-existing pane set intact, zero orphan windows!
+                let repoBPanes = try await run(["list-panes", "-s", "-t", "repo-b", "-F", "#{pane_id}"]).stdoutString
+                    .split(separator: "\n")
+                    .map(String.init)
+                    .sorted()
+                #expect(repoBPanes == initialRepoBPanes)
+            } else {
+                // Brand-new Directory session for dirB was completely retired — zero orphan session!
+                #expect(sessions == ["input"])
+            }
+        }
+    }
+
+    @Test("Dual-Host self-hosted close allows independent Room member close and aborts when paired Primary Host claims or moves Agent during archive prep (#2/#3)")
+    func dualHostSelfHostedCloseAuthority() async throws {
+        try await withTmux { _, _, run in
+            let original = try await setup(run, paneID: UUID())
+            _ = try await run(["new-window", "-t", "input:", "/bin/cat"])
+            let socket = try await run(["display-message", "-p", "-t", "%0", "#{socket_path}"]).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+            let binary = try #require(TmuxBinaryLocator.liveValue.find())
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[WorkspaceRecoverySystem.self] = .liveValue
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[RoomNotesStorageClient.self] = .inMemory()
+            } operation: {
+                let settings = AppSettings()
+                settings.tmuxPath = binary
+                settings.tmuxSocket = socket
+                let hostBCoord = AppCoordinator(settings: settings)
+                let recoveryB = WorkspaceRecoveryController(
+                    store: .inMemory(),
+                    tmux: hostBCoord.tmuxService.workspaceRecoveryClient(),
+                    system: .liveValue,
+                    mode: { .layoutAndAgents },
+                    captureExtras: { $0 },
+                    present: { _, _ in },
+                    resumeAgents: { source, _, _, _ in (source, []) }
+                )
+                hostBCoord.workspaceRecovery = recoveryB
+                await recoveryB.start(periodic: false)
+                hostBCoord.workspaceRecoveryReady = true
+                let hostBID = try #require(recoveryB.hostID)
+                let hostAID = UUID()
+                let roomRID = UUID()
+                let primarySourceKey = "local:\(hostAID.uuidString)"
+
+                let initialPanes = await hostBCoord.tmuxService.refreshPanes()
+                hostBCoord.windowManager.updatePaneStates(from: initialPanes)
+                hostBCoord.updateResourceRooms(initialPanes)
+                let pane0 = try #require(initialPanes.first { $0.paneId == "%0" })
+                let pane1 = try #require(initialPanes.first { $0.paneId == "%1" })
+                let pane0Identity = try #require(pane0.workspaceIdentity)
+                let pane1Identity = try #require(pane1.workspaceIdentity)
+
+                // Host B runs its own independent local Room store (empty — does NOT know Primary A's Room R).
+                let primaryARooms = LockIsolated<[WorkspaceRoom]>([
+                    WorkspaceRoom(id: roomRID, name: "Room R", members: [.init(hostID: hostBID, paneID: pane1Identity.paneID)]),
+                ])
+                let primaryARevision = LockIsolated(1)
+                hostBCoord.workspaceRoomStore.configureTransports(
+                    localHost: WorkspaceRoomHostTransport { _ in
+                        WorkspaceRoomsResponse(
+                            hostID: hostBID,
+                            snapshot: WorkspaceRoomsSnapshot(revision: 1, rooms: [])
+                        )
+                    },
+                    remoteHostProvider: { pairID in
+                        guard pairID == "pair-a" else { return nil }
+                        return WorkspaceRoomHostTransport { _ in
+                            WorkspaceRoomsResponse(
+                                hostID: hostAID,
+                                snapshot: WorkspaceRoomsSnapshot(revision: primaryARevision.value, rooms: primaryARooms.value)
+                            )
+                        }
+                    }
+                )
+                hostBCoord.workspaceRoomStore.configureSource(.localHost(hostID: hostBID))
+                _ = await hostBCoord.workspaceRoomStore.refresh(forceFresh: true)
+
+                // Case 1 (one-way independent Host B, NO viewer link to A):
+                // Primary A / iOS closes Room R member `%1` on B -> MUST SUCCEED instead of falsely failing against B's local store!
+                let closePane1Spec = CloseTerminalTab(
+                    sessionName: "input",
+                    windowID: pane1.stableWindowId,
+                    scope: .pane,
+                    paneID: "%1",
+                    expectedWorkspaceRoomID: roomRID,
+                    workspaceSourceKey: primarySourceKey
+                )
+                let closePane1Response = await hostBCoord.handleCloseTerminalTab(
+                    command: CommandMessage(paneId: "%1", command: closePane1Spec.commandType, expectedWorkspacePane: pane1Identity),
+                    spec: closePane1Spec
+                )
+                #expect(closePane1Response.success)
+                let panesAfterCase1 = try await run(["list-panes", "-s", "-t", "input", "-F", "#{pane_id}"]).stdoutString
+                    .split(separator: "\n")
+                    .map(String.init)
+                #expect(panesAfterCase1 == ["%0"])
+
+                // Case 2 (two-way paired Host B with viewer catalog to Primary A, while B's own UI stays on `.localHost(hostB)`):
+                // Primary A initiates fallback session close of `"input"` on B; during B's archive prep,
+                // Primary A claims `%0` into Room R -> B refreshes from Primary A and ABORTS close!
+                let remoteStore = RoomStore()
+                remoteStore.handleStateUpdate(
+                    SessionStateMessage(
+                        pairId: "pair-a",
+                        paneStates: [:],
+                        workspaceIdentity: WorkspaceIdentityScope(hostID: hostAID, serverID: "a:1")
+                    )
+                )
+                hostBCoord.remoteRoomStore = remoteStore
+                primaryARooms.setValue([])
+                primaryARevision.setValue(2)
+                hostBCoord.tmuxService.archiveCloseHandler = { request, closeOperation in
+                    try await hostBCoord.handleArchiveGuardedClose(
+                        request,
+                        prepareRecordsOverride: { _, _ in
+                            primaryARooms.setValue([
+                                WorkspaceRoom(id: roomRID, name: "Room R", members: [.init(hostID: hostBID, paneID: pane0Identity.paneID)]),
+                            ])
+                            primaryARevision.setValue(3)
+                            return []
+                        },
+                        closeOperation: closeOperation
+                    )
+                }
+                let killSessionSpec = KillTmuxSession(
+                    sessionName: "input",
+                    expectedPaneIDs: ["%0"],
+                    workspaceSourceKey: primarySourceKey
+                )
+                let killSessionResponse = await hostBCoord.handleKillSession(
+                    command: CommandMessage(paneId: "", command: killSessionSpec.commandType, expectedWorkspacePane: pane0Identity),
+                    spec: killSessionSpec
+                )
+                #expect(!killSessionResponse.success)
+                let panesAfterCase2 = try await run(["list-panes", "-s", "-t", "input", "-F", "#{pane_id}"]).stdoutString
+                    .split(separator: "\n")
+                    .map(String.init)
+                #expect(panesAfterCase2 == ["%0"])
+
+                // Case 3 (two-way paired Host B closing Room R member `%0` — moved out of Room R on A during archive prep -> ABORTS!):
+                hostBCoord.tmuxService.archiveCloseHandler = { request, closeOperation in
+                    try await hostBCoord.handleArchiveGuardedClose(
+                        request,
+                        prepareRecordsOverride: { _, _ in
+                            primaryARooms.setValue([])
+                            primaryARevision.setValue(4)
+                            return []
+                        },
+                        closeOperation: closeOperation
+                    )
+                }
+                let closePane0Spec = CloseTerminalTab(
+                    sessionName: "input",
+                    windowID: pane0.stableWindowId,
+                    scope: .pane,
+                    paneID: "%0",
+                    expectedWorkspaceRoomID: roomRID,
+                    workspaceSourceKey: primarySourceKey
+                )
+                let closePane0Response = await hostBCoord.handleCloseTerminalTab(
+                    command: CommandMessage(paneId: "%0", command: closePane0Spec.commandType, expectedWorkspacePane: pane0Identity),
+                    spec: closePane0Spec
+                )
+                #expect(!closePane0Response.success)
+                let panesAfterCase3 = try await run(["list-panes", "-s", "-t", "input", "-F", "#{pane_id}"]).stdoutString
+                    .split(separator: "\n")
+                    .map(String.init)
+                #expect(panesAfterCase3 == ["%0"])
+
+                // Case 4 (lock-wait remote drift on `.pairedPrimaryHost`):
+                // Archive prep AND post-archive refresh succeed while `%0` is still in Room R;
+                // during `workspaceCloseHandler` (simulating `captureRolesBeforeClose` / recovery lock wait),
+                // Primary A moves `%0` out of Room R -> lock-time refresh inside `performWorkspaceClose`
+                // catches the drift and ABORTS close!
+                primaryARooms.setValue([
+                    WorkspaceRoom(id: roomRID, name: "Room R", members: [.init(hostID: hostBID, paneID: pane0Identity.paneID)]),
+                ])
+                primaryARevision.setValue(5)
+                hostBCoord.tmuxService.archiveCloseHandler = { request, closeOperation in
+                    try await hostBCoord.handleArchiveGuardedClose(
+                        request,
+                        prepareRecordsOverride: { _, _ in [] },
+                        closeOperation: closeOperation
+                    )
+                }
+                hostBCoord.tmuxService.workspaceCloseHandler = { operation in
+                    primaryARooms.setValue([])
+                    primaryARevision.setValue(6)
+                    _ = try await operation()
+                }
+                let lockWaitRemoteResponse = await hostBCoord.handleCloseTerminalTab(
+                    command: CommandMessage(paneId: "%0", command: closePane0Spec.commandType, expectedWorkspacePane: pane0Identity),
+                    spec: closePane0Spec
+                )
+                #expect(!lockWaitRemoteResponse.success)
+                let panesAfterCase4 = try await run(["list-panes", "-s", "-t", "input", "-F", "#{pane_id}"]).stdoutString
+                    .split(separator: "\n")
+                    .map(String.init)
+                #expect(panesAfterCase4 == ["%0"])
+
+                // Case 5 (lock-wait local drift on `.localStore`):
+                // Host B owns Room R locally; archive prep succeeds while `%0` is in Room R;
+                // during `workspaceCloseHandler`, Room R drops `%0` locally -> `.localStore` reads
+                // LIVE `workspaceRoomStore.snapshot` (never a frozen copy) and ABORTS close!
+                let localBRooms = LockIsolated<[WorkspaceRoom]>([
+                    WorkspaceRoom(id: roomRID, name: "Room R", members: [.init(hostID: hostBID, paneID: pane0Identity.paneID)]),
+                ])
+                hostBCoord.workspaceRoomStore.configureTransports(
+                    localHost: WorkspaceRoomHostTransport { _ in
+                        WorkspaceRoomsResponse(
+                            hostID: hostBID,
+                            snapshot: WorkspaceRoomsSnapshot(revision: 2, rooms: localBRooms.value)
+                        )
+                    },
+                    remoteHostProvider: nil
+                )
+                hostBCoord.workspaceRoomStore.applyLocalHostSnapshot(
+                    WorkspaceRoomsSnapshot(revision: 2, rooms: localBRooms.value),
+                    hostID: hostBID
+                )
+                hostBCoord.tmuxService.workspaceCloseHandler = { operation in
+                    localBRooms.setValue([])
+                    hostBCoord.workspaceRoomStore.applyLocalHostSnapshot(
+                        WorkspaceRoomsSnapshot(revision: 3, rooms: []),
+                        hostID: hostBID
+                    )
+                    _ = try await operation()
+                }
+                let localClosePane0Spec = CloseTerminalTab(
+                    sessionName: "input",
+                    windowID: pane0.stableWindowId,
+                    scope: .pane,
+                    paneID: "%0",
+                    expectedWorkspaceRoomID: roomRID,
+                    workspaceSourceKey: "local:\(hostBID.uuidString)"
+                )
+                let lockWaitLocalResponse = await hostBCoord.handleCloseTerminalTab(
+                    command: CommandMessage(paneId: "%0", command: localClosePane0Spec.commandType, expectedWorkspacePane: pane0Identity),
+                    spec: localClosePane0Spec
+                )
+                #expect(!lockWaitLocalResponse.success)
+                let panesAfterCase5 = try await run(["list-panes", "-s", "-t", "input", "-F", "#{pane_id}"]).stdoutString
+                    .split(separator: "\n")
+                    .map(String.init)
+                #expect(panesAfterCase5 == ["%0"])
+
+                // Case 6 (Round 8 #5 / Round 9 #5: restore `"pair-a"` transport so initial refresh
+                // genuinely succeeds and enters `workspaceCloseHandler`; switching Room source to
+                // `.unconfigured` or independent `.localHost(hostC)` during lock wait MUST fail closed!):
+                let hostCID = UUID()
+                hostBCoord.workspaceRoomStore.configureTransports(
+                    localHost: WorkspaceRoomHostTransport { _ in
+                        WorkspaceRoomsResponse(
+                            hostID: hostCID,
+                            snapshot: WorkspaceRoomsSnapshot(revision: 1, rooms: [])
+                        )
+                    },
+                    remoteHostProvider: { pairID in
+                        guard pairID == "pair-a" else { return nil }
+                        return WorkspaceRoomHostTransport { _ in
+                            WorkspaceRoomsResponse(
+                                hostID: hostAID,
+                                snapshot: WorkspaceRoomsSnapshot(revision: primaryARevision.value, rooms: primaryARooms.value)
+                            )
+                        }
+                    }
+                )
+                primaryARooms.setValue([])
+                primaryARevision.setValue(7)
+                hostBCoord.workspaceRoomStore.configureSource(.primaryRemoteHost(pairID: "pair-a", hostID: hostAID, hostName: "Host A"))
+                let initialRefreshUnconfigured = await hostBCoord.workspaceRoomStore.refresh(forceFresh: true)
+                #expect(initialRefreshUnconfigured != nil)
+                let unconfiguredLockCalls = LockIsolated(0)
+                hostBCoord.tmuxService.workspaceCloseHandler = { operation in
+                    unconfiguredLockCalls.withValue { $0 += 1 }
+                    primaryARooms.setValue([
+                        WorkspaceRoom(id: roomRID, name: "Room R", members: [.init(hostID: hostBID, paneID: pane0Identity.paneID)]),
+                    ])
+                    hostBCoord.workspaceRoomStore.configureSource(.unconfigured)
+                    _ = try await operation()
+                }
+                let fallbackCloseSpec = KillTmuxSession(
+                    sessionName: "input",
+                    expectedPaneIDs: ["%0"],
+                    workspaceSourceKey: primarySourceKey
+                )
+                let sourceSwitchResponse = await hostBCoord.handleKillSession(
+                    command: CommandMessage(paneId: "", command: fallbackCloseSpec.commandType, expectedWorkspacePane: pane0Identity),
+                    spec: fallbackCloseSpec
+                )
+                #expect(unconfiguredLockCalls.value == 1)
+                #expect(!sourceSwitchResponse.success)
+                #expect(sourceSwitchResponse.error?.contains("Active Room storage changed while closing") == true)
+
+                // Also test switching to an independent local Host C with empty Rooms during lock wait.
+                primaryARooms.setValue([])
+                primaryARevision.setValue(8)
+                hostBCoord.workspaceRoomStore.configureSource(.primaryRemoteHost(pairID: "pair-a", hostID: hostAID, hostName: "Host A"))
+                let initialRefreshHostC = await hostBCoord.workspaceRoomStore.refresh(forceFresh: true)
+                #expect(initialRefreshHostC != nil)
+                let hostCLockCalls = LockIsolated(0)
+                hostBCoord.tmuxService.workspaceCloseHandler = { operation in
+                    hostCLockCalls.withValue { $0 += 1 }
+                    primaryARooms.setValue([
+                        WorkspaceRoom(id: roomRID, name: "Room R", members: [.init(hostID: hostBID, paneID: pane0Identity.paneID)]),
+                    ])
+                    hostBCoord.workspaceRoomStore.configureSource(.localHost(hostID: hostCID))
+                    _ = try await operation()
+                }
+                let hostCSwitchResponse = await hostBCoord.handleKillSession(
+                    command: CommandMessage(paneId: "", command: fallbackCloseSpec.commandType, expectedWorkspacePane: pane0Identity),
+                    spec: fallbackCloseSpec
+                )
+                #expect(hostCLockCalls.value == 1)
+                #expect(!hostCSwitchResponse.success)
+                #expect(hostCSwitchResponse.error?.contains("Active Room storage changed while closing") == true)
+                let panesAfterCase6 = try await run(["list-panes", "-s", "-t", "input", "-F", "#{pane_id}"]).stdoutString
+                    .split(separator: "\n")
+                    .map(String.init)
+                #expect(panesAfterCase6 == ["%0"])
+
+                // Case 7 (Round 9 #3: freezing `sourceToken` at close-confirmation request time rejects
+                // switching source to `.unconfigured` or Host C BEFORE `performClose` / `closeResourceRoom` runs!):
+                primaryARooms.setValue([])
+                primaryARevision.setValue(9)
+                hostBCoord.workspaceRoomStore.configureSource(.primaryRemoteHost(pairID: "pair-a", hostID: hostAID, hostName: "Host A"))
+                #expect(await hostBCoord.workspaceRoomStore.refresh(forceFresh: true) != nil)
+                let confirmationSourceToken = hostBCoord.workspaceRoomStore.captureSourceToken()
+                let resource = try #require(hostBCoord.resourceRooms.sessions.first { $0.id == original.sessionID })
+                // While confirmation dialog is open, Primary A claims `%0` AND local store drops to `.unconfigured`.
+                primaryARooms.setValue([
+                    WorkspaceRoom(id: roomRID, name: "Room R", members: [.init(hostID: hostBID, paneID: pane0Identity.paneID)]),
+                ])
+                hostBCoord.workspaceRoomStore.configureSource(.unconfigured)
+                do {
+                    try await hostBCoord.closeResourceRoom(
+                        resource,
+                        expectedPaneIDs: ["%0"],
+                        workspaceSourceKey: confirmationSourceToken.sourceKey,
+                        expectedSourceToken: confirmationSourceToken
+                    )
+                    Issue.record("Expected confirmation-time sourceToken mismatch to abort closeResourceRoom")
+                } catch let error as WorkspaceRecoveryError {
+                    #expect(error.localizedDescription.contains("Active Room storage changed while closing"))
+                }
+                let panesAfterCase7 = try await run(["list-panes", "-s", "-t", "input", "-F", "#{pane_id}"]).stdoutString
+                    .split(separator: "\n")
+                    .map(String.init)
+                #expect(panesAfterCase7 == ["%0"])
+
+                // Sanity: original session still alive until an authorized close runs.
+                #expect(pane0Identity.sessionID == original.sessionID)
+            }
+        }
+    }
+
+    @Test("closeResourceRoom rejects a newly created terminal added while the close confirmation dialog was open (#3)")
+    func closeResourceRoomRejectsNewPaneCreatedWhileConfirmationOpen() async throws {
+        try await withTmux { _, _, run in
+            let original = try await setup(run, paneID: UUID())
+            let socket = try await run(["display-message", "-p", "-t", "%0", "#{socket_path}"]).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+            let binary = try #require(TmuxBinaryLocator.liveValue.find())
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[WorkspaceRecoverySystem.self] = .liveValue
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[RoomNotesStorageClient.self] = .inMemory()
+            } operation: {
+                let settings = AppSettings()
+                settings.tmuxPath = binary
+                settings.tmuxSocket = socket
+                let coordinator = AppCoordinator(settings: settings)
+                let recovery = WorkspaceRecoveryController(
+                    store: .inMemory(),
+                    tmux: coordinator.tmuxService.workspaceRecoveryClient(),
+                    system: .liveValue,
+                    mode: { .layoutAndAgents },
+                    captureExtras: { $0 },
+                    present: { _, _ in },
+                    resumeAgents: { source, _, _, _ in (source, []) }
+                )
+                coordinator.workspaceRecovery = recovery
+                await recovery.start(periodic: false)
+                coordinator.workspaceRecoveryReady = true
+
+                let initialPanes = await coordinator.tmuxService.refreshPanes()
+                coordinator.updateResourceRooms(initialPanes)
+                let resource = try #require(coordinator.resourceRooms.sessions.first { $0.id == original.sessionID })
+                let frozenConfirmedPaneIDs = initialPanes.filter { $0.workspaceIdentity?.sessionID == original.sessionID }.map(\.paneId).sorted()
+                #expect(frozenConfirmedPaneIDs == ["%0"])
+
+                // While the confirmation dialog is open, another client creates a new unassigned terminal `%1` in the same session.
+                _ = try await run(["new-window", "-t", "input:", "/bin/cat"])
+                let updatedPanes = await coordinator.tmuxService.refreshPanes()
+                coordinator.updateResourceRooms(updatedPanes)
+                #expect(updatedPanes.count == 2)
+
+                // Confirming with the frozen `["%0"]` set MUST fail closed — both `%0` and `%1` survive!
+                await #expect(throws: WorkspaceRecoveryError.self) {
+                    try await coordinator.closeResourceRoom(resource, expectedPaneIDs: frozenConfirmedPaneIDs)
+                }
+                let survivingPanes = try await run(["list-panes", "-s", "-t", "input", "-F", "#{pane_id}"]).stdoutString
+                    .split(separator: "\n")
+                    .map(String.init)
+                    .sorted()
+                #expect(survivingPanes.count == 2)
+
+                // Also reject a 0-pane frozen confirmation (`expectedPaneIDs: []`) once a live terminal exists!
+                await #expect(throws: WorkspaceRecoveryError.self) {
+                    try await coordinator.closeResourceRoom(resource, expectedPaneIDs: [])
+                }
+                let stillSurviving = try await run(["list-panes", "-s", "-t", "input", "-F", "#{pane_id}"]).stdoutString
+                    .split(separator: "\n")
+                    .map(String.init)
+                    .sorted()
+                #expect(stillSurviving == survivingPanes)
+
+                // Preserved path: confirming with the complete current pane set closes the session cleanly!
+                try await coordinator.closeResourceRoom(resource, expectedPaneIDs: survivingPanes)
+                let afterClose = try await run(["list-sessions", "-F", "#{session_name}"])
+                #expect(!afterClose.isSuccess || afterClose.stdoutString.isEmpty)
+            }
+        }
+    }
+
+    @Test("closeResourceRoom on a 0-pane resource room rejects a terminal created while membership refresh is suspended and preserves Notes (#3)")
+    func closeResourceRoomZeroPaneRejectsTerminalCreatedDuringRefresh() async throws {
+        try await withTmux { _, _, run in
+            let original = try await setup(run, paneID: UUID())
+            let socket = try await run(["display-message", "-p", "-t", "%0", "#{socket_path}"]).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+            let binary = try #require(TmuxBinaryLocator.liveValue.find())
+            // Start with 0 live panes for the resource room (e.g. note-only resource room).
+            _ = try await run(["kill-session", "-t", "input"])
+
+            let hostA = UUID()
+            let refreshEntered = AsyncStream<Void>.makeStream()
+            let releaseRefresh = AsyncStream<Void>.makeStream()
+            let listCalls = LockIsolated(0)
+            defer {
+                refreshEntered.continuation.finish()
+                releaseRefresh.continuation.finish()
+            }
+
+            try await withDependencies {
+                $0.date = .constant(Date(timeIntervalSince1970: 1_760_000_000))
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[WorkspaceRecoverySystem.self] = .liveValue
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[RoomNotesStorageClient.self] = .inMemory()
+            } operation: {
+                let settings = AppSettings()
+                settings.tmuxPath = binary
+                settings.tmuxSocket = socket
+                let coordinator = AppCoordinator(settings: settings)
+                await coordinator.agentNotes.ensureLoaded()
+                let recovery = WorkspaceRecoveryController(
+                    store: .inMemory(),
+                    tmux: coordinator.tmuxService.workspaceRecoveryClient(),
+                    system: .liveValue,
+                    mode: { .layoutAndAgents },
+                    captureExtras: { $0 },
+                    present: { _, _ in },
+                    resumeAgents: { source, _, _, _ in (source, []) }
+                )
+                coordinator.workspaceRecovery = recovery
+                await recovery.start(periodic: false)
+                coordinator.workspaceRecoveryReady = true
+
+                coordinator.workspaceRoomStore.configureTransports(
+                    localHost: nil,
+                    remoteHostProvider: { pairID in
+                        guard pairID == "pair-primary" else { return nil }
+                        return WorkspaceRoomHostTransport { _ in
+                            let call = listCalls.withValue { count -> Int in
+                                count += 1
+                                return count
+                            }
+                            if call == 2 {
+                                refreshEntered.continuation.yield()
+                                for await _ in releaseRefresh.stream {
+                                    break
+                                }
+                            }
+                            return WorkspaceRoomsResponse(
+                                hostID: hostA,
+                                snapshot: WorkspaceRoomsSnapshot(revision: call, rooms: [])
+                            )
+                        }
+                    }
+                )
+                coordinator.workspaceRoomStore.configureSource(.primaryRemoteHost(pairID: "pair-primary", hostID: hostA, hostName: "Primary"))
+                _ = await coordinator.workspaceRoomStore.refresh(forceFresh: true)
+
+                let resource = ResourceRoom(id: original.sessionID, name: "input", directory: "/tmp")
+                coordinator.resourceRooms.restore([resource])
+                let scope = RoomNoteScope(hostID: nil, roomID: resource.id)
+                _ = try coordinator.agentNotes.save("Zero-pane room note", id: nil, for: scope)
+                await coordinator.agentNotes.flushPersistence()
+                coordinator.refreshResourceRooms()
+
+                let closeTask = Task { @MainActor in
+                    try await coordinator.closeResourceRoom(
+                        resource,
+                        expectedPaneIDs: [],
+                        workspaceSourceKey: "local:\(hostA.uuidString)"
+                    )
+                }
+                for await _ in refreshEntered.stream {
+                    break
+                }
+
+                // While the initial `guards.refresh()` awaits Primary, create a live pane in the same session!
+                _ = try await run(["new-session", "-d", "-s", "input", "/bin/cat"])
+                _ = try await run(["set-option", "-t", "input", WorkspaceTmuxRecovery.sessionKey, original.sessionID.uuidString])
+                _ = try await run(["set-option", "-w", "-t", "input:0", WorkspaceTmuxRecovery.windowKey, UUID().uuidString])
+                _ = try await run(["set-option", "-p", "-t", "input:0.0", WorkspaceTmuxRecovery.paneKey, UUID().uuidString])
+                releaseRefresh.continuation.finish()
+
+                await #expect(throws: WorkspaceRecoveryError.self) {
+                    try await closeTask.value
+                }
+                // Both the newly created terminal AND the ResourceRoom + its Notes MUST survive!
+                let liveSessionPanes = try await run(["list-panes", "-s", "-t", "input", "-F", "#{pane_id}"]).stdoutString
+                    .split(separator: "\n")
+                    .map(String.init)
+                #expect(liveSessionPanes.count == 1)
+                await coordinator.agentNotes.flushPersistence()
+                #expect(coordinator.agentNotes.notes(for: scope).map(\.text) == ["Zero-pane room note"])
+                #expect((try? coordinator.resourceRooms.resolve(resource.id)) != nil)
+            }
+        }
+    }
+
+    @Test("closeResourceRoom on a 0-pane resource room waits past an in-flight refreshPanes and fails closed on tmux read failure (#3 #6)")
+    func closeResourceRoomZeroPaneWaitsPastInFlightRefreshAndFailsClosedOnReadFailure() async throws {
+        let sessionID = UUID()
+        let liveIdentity = WorkspacePaneIdentity(serverID: "s:1", sessionID: sessionID, windowID: UUID(), paneID: UUID())
+        let sep = String(PaneInfo.fieldSeparator)
+        let liveLine = [
+            "%9", "input", "0", "0", "zsh", "/tmp", "120", "40", "1", "", "", "input", "1",
+            "", "", "", "@9", liveIdentity.serverID,
+            liveIdentity.sessionID.uuidString, liveIdentity.windowID.uuidString, liveIdentity.paneID.uuidString,
+            "$0", "", "", "", "", "/tmp",
+        ].joined(separator: sep)
+
+        let firstListEntered = AsyncStream<Void>.makeStream()
+        let releaseFirstList = AsyncStream<Void>.makeStream()
+        let listCallCount = LockIsolated(0)
+        let failReads = LockIsolated(false)
+        defer {
+            firstListEntered.continuation.finish()
+            releaseFirstList.continuation.finish()
+        }
+
+        try await withDependencies {
+            $0.date = .constant(Date(timeIntervalSince1970: 1_760_000_000))
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[ProcessRunner.self].run = { _, args, _, _ in
+                if args.contains("list-panes") {
+                    if failReads.value {
+                        return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("server temporarily busy\n".utf8))
+                    }
+                    let call = listCallCount.withValue { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    if call == 1 {
+                        // Simulate an already-in-flight refreshPanes() that started when tmux was empty!
+                        firstListEntered.continuation.yield()
+                        for await _ in releaseFirstList.stream {
+                            break
+                        }
+                        return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("no server running\n".utf8))
+                    }
+                    // Subsequent fresh query (readWorkspacePanes) sees the newly created live pane!
+                    return ProcessResult(exitCode: 0, stdout: Data((liveLine + "\n").utf8), stderr: Data())
+                }
+                if args.contains("list-sessions") {
+                    return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("no server running\n".utf8))
+                }
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let settings = AppSettings()
+            settings.tmuxPath = "/bin/echo"
+            let coordinator = AppCoordinator(settings: settings)
+            await coordinator.agentNotes.ensureLoaded()
+            let resource = ResourceRoom(id: sessionID, name: "input", directory: "/tmp")
+            coordinator.resourceRooms.restore([resource])
+            let scope = RoomNoteScope(hostID: nil, roomID: sessionID)
+            _ = try coordinator.agentNotes.save("Protected across in-flight refresh", id: nil, for: scope)
+            await coordinator.agentNotes.flushPersistence()
+
+            // Case A: Start an in-flight `refreshPanes()` that sees empty cache, then invoke `closeResourceRoom`
+            // while a new terminal exists -> `readWorkspacePanes()` waits for refresh & detects live pane!
+            let backgroundRefresh = Task { @MainActor in
+                _ = await coordinator.tmuxService.refreshPanes()
+            }
+            for await _ in firstListEntered.stream {
+                break
+            }
+            let closeTask = Task { @MainActor in
+                try await coordinator.closeResourceRoom(resource, expectedPaneIDs: [])
+            }
+            releaseFirstList.continuation.finish()
+            await backgroundRefresh.value
+
+            await #expect(throws: WorkspaceRecoveryError.self) {
+                try await closeTask.value
+            }
+            #expect((try? coordinator.resourceRooms.resolve(sessionID)) != nil)
+            await coordinator.agentNotes.flushPersistence()
+            #expect(coordinator.agentNotes.notes(for: scope).map(\.text) == ["Protected across in-flight refresh"])
+
+            // Case B: Tmux query error (`.keep` outcome) fails closed instead of trusting empty cache!
+            failReads.setValue(true)
+            await #expect(throws: TmuxError.self) {
+                try await coordinator.closeResourceRoom(resource, expectedPaneIDs: [])
+            }
+            #expect((try? coordinator.resourceRooms.resolve(sessionID)) != nil)
+            await coordinator.agentNotes.flushPersistence()
+            #expect(coordinator.agentNotes.notes(for: scope).map(\.text) == ["Protected across in-flight refresh"])
+        }
+    }
+
+    @Test("closeResourceRoom rejects a renamed session once one of its panes is claimed by a unified Room (#2/#3)")
+    func closeResourceRoomRejectsRenamedSessionWithClaimedPane() async throws {
+        try await withTmux { _, _, run in
+            let original = try await setup(run, paneID: UUID())
+            let socket = try await run(["display-message", "-p", "-t", "%0", "#{socket_path}"]).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+            let binary = try #require(TmuxBinaryLocator.liveValue.find())
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[WorkspaceRecoverySystem.self] = .liveValue
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[RoomNotesStorageClient.self] = .inMemory()
+            } operation: {
+                let settings = AppSettings()
+                settings.tmuxPath = binary
+                settings.tmuxSocket = socket
+                let coordinator = AppCoordinator(settings: settings)
+                let recovery = WorkspaceRecoveryController(
+                    store: .inMemory(),
+                    tmux: coordinator.tmuxService.workspaceRecoveryClient(),
+                    system: .liveValue,
+                    mode: { .layoutAndAgents },
+                    captureExtras: { $0 },
+                    present: { _, _ in },
+                    resumeAgents: { source, _, _, _ in (source, []) }
+                )
+                coordinator.workspaceRecovery = recovery
+                await recovery.start(periodic: false)
+                coordinator.workspaceRecoveryReady = true
+                let hostID = try #require(recovery.hostID)
+
+                let initialPanes = await coordinator.tmuxService.refreshPanes()
+                coordinator.updateResourceRooms(initialPanes)
+                let staleResource = try #require(coordinator.resourceRooms.sessions.first { $0.id == original.sessionID })
+
+                // Another device renames the session AND claims its pane into a unified Room while confirmation is open.
+                _ = try await run(["rename-session", "-t", "input", "renamed"])
+                let claimingRoom = WorkspaceRoom(
+                    name: "Claimed Room",
+                    members: [.init(hostID: hostID, paneID: original.paneID)]
+                )
+                coordinator.workspaceRoomStore.configureTransports(
+                    localHost: WorkspaceRoomHostTransport { _ in
+                        WorkspaceRoomsResponse(
+                            hostID: hostID,
+                            snapshot: WorkspaceRoomsSnapshot(revision: 1, rooms: [claimingRoom])
+                        )
+                    },
+                    remoteHostProvider: nil
+                )
+                coordinator.workspaceRoomStore.configureSource(.localHost(hostID: hostID))
+                _ = await coordinator.workspaceRoomStore.refresh()
+
+                // Closing via the pre-rename ResourceRoom MUST fail closed, keeping "renamed" alive!
+                await #expect(throws: FileBrowserError.self) {
+                    try await coordinator.closeResourceRoom(staleResource)
+                }
+                let sessionsAfter = try await run(["list-sessions", "-F", "#{session_name}"]).stdoutString
+                #expect(sessionsAfter == "renamed\n")
+            }
         }
     }
 

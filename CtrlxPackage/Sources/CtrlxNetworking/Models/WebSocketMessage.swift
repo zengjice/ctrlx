@@ -87,8 +87,8 @@ public enum WebSocketMessage: Codable, Sendable {
     case relayTransportConfig(RelayTransportConfig)
 
     /// Server notifies connected peers belonging to the same Relay account when
-    /// Project metadata or membership changes (zero workspace/business payload).
-    case projectsChanged(WorkspaceProjectsChangeNotification)
+    /// Room metadata or membership changes (zero workspace/business payload).
+    case roomsChanged(WorkspaceRoomsChangeNotification)
 
     /// Ping to keep connection alive
     case ping
@@ -239,7 +239,7 @@ public extension WebSocketMessage {
         case quickPhraseSync
         case egressTunnel
         case relayTransportConfig
-        case projectsChanged
+        case roomsChanged
         case ping
         case pong
         case error
@@ -313,8 +313,8 @@ public extension WebSocketMessage {
             self = try .egressTunnel(container.decode(EgressTunnelMessage.self, forKey: .payload))
         case .relayTransportConfig:
             self = try .relayTransportConfig(container.decode(RelayTransportConfig.self, forKey: .payload))
-        case .projectsChanged:
-            self = try .projectsChanged(container.decode(WorkspaceProjectsChangeNotification.self, forKey: .payload))
+        case .roomsChanged:
+            self = try .roomsChanged(container.decode(WorkspaceRoomsChangeNotification.self, forKey: .payload))
         case .ping:
             self = .ping
         case .pong:
@@ -408,8 +408,8 @@ public extension WebSocketMessage {
         case let .relayTransportConfig(payload):
             try container.encode(MessageType.relayTransportConfig, forKey: .type)
             try container.encode(payload, forKey: .payload)
-        case let .projectsChanged(payload):
-            try container.encode(MessageType.projectsChanged, forKey: .type)
+        case let .roomsChanged(payload):
+            try container.encode(MessageType.roomsChanged, forKey: .type)
             try container.encode(payload, forKey: .payload)
         case .ping:
             try container.encode(MessageType.ping, forKey: .type)
@@ -464,7 +464,7 @@ public extension WebSocketMessage {
         case .quickPhraseSync: MessageType.quickPhraseSync.rawValue
         case .egressTunnel: MessageType.egressTunnel.rawValue
         case .relayTransportConfig: MessageType.relayTransportConfig.rawValue
-        case .projectsChanged: MessageType.projectsChanged.rawValue
+        case .roomsChanged: MessageType.roomsChanged.rawValue
         case .ping: MessageType.ping.rawValue
         case .pong: MessageType.pong.rawValue
         case .error: MessageType.error.rawValue

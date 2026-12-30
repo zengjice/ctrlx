@@ -5,11 +5,11 @@ import SwiftUI
 struct AgentWorkflowModelSettings: View {
     let endpoint: AgentWorkflowEndpoint
     let hostID: UUID
-    var projectID: UUID?
+    var roomID: UUID?
     let instance: AgentWorkflowInstance?
     var launchSpec: AgentWorkflowAgentLaunchSpec?
     var launchWorkingDirectory: String?
-    var remoteHostStatus: AgentWorkflowProjectCatalog.HostStatus?
+    var remoteHostStatus: AgentWorkflowRoomCatalog.HostStatus?
     @Binding var selection: AgentModelSelection?
     @State private var choosing = false
 
@@ -155,7 +155,7 @@ struct AgentWorkflowModelSettings: View {
                 AgentWorkflowModelSelectionView(
                     endpoint: endpoint,
                     hostID: hostID,
-                    projectID: projectID,
+                    roomID: roomID,
                     remoteHostStatus: remoteHostStatus,
                     source: .instance(instance),
                     initial: selection
@@ -166,7 +166,7 @@ struct AgentWorkflowModelSettings: View {
                 AgentWorkflowModelSelectionView(
                     endpoint: endpoint,
                     hostID: hostID,
-                    projectID: projectID,
+                    roomID: roomID,
                     remoteHostStatus: remoteHostStatus,
                     source: .launchSpec(launchSpec, workingDirectory: launchWorkingDirectory),
                     initial: selection
@@ -187,8 +187,8 @@ private struct AgentWorkflowModelSelectionView: View {
 
     let endpoint: AgentWorkflowEndpoint
     let hostID: UUID
-    let projectID: UUID?
-    let remoteHostStatus: AgentWorkflowProjectCatalog.HostStatus?
+    let roomID: UUID?
+    let remoteHostStatus: AgentWorkflowRoomCatalog.HostStatus?
     let source: Source
     let choose: (AgentModelSelection?) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -207,15 +207,15 @@ private struct AgentWorkflowModelSelectionView: View {
     init(
         endpoint: AgentWorkflowEndpoint,
         hostID: UUID,
-        projectID: UUID? = nil,
-        remoteHostStatus: AgentWorkflowProjectCatalog.HostStatus? = nil,
+        roomID: UUID? = nil,
+        remoteHostStatus: AgentWorkflowRoomCatalog.HostStatus? = nil,
         source: Source,
         initial: AgentModelSelection?,
         choose: @escaping (AgentModelSelection?) -> Void
     ) {
         self.endpoint = endpoint
         self.hostID = hostID
-        self.projectID = projectID
+        self.roomID = roomID
         self.remoteHostStatus = remoteHostStatus
         self.source = source
         self.choose = choose
@@ -224,20 +224,20 @@ private struct AgentWorkflowModelSelectionView: View {
 
     static func modelLoadScopeKey(
         for source: Source,
-        projectID: UUID? = nil,
+        roomID: UUID? = nil,
         coordinatorHostID: UUID? = nil
     ) -> String {
-        let projectKey = projectID?.uuidString ?? ""
+        let roomKey = roomID?.uuidString ?? ""
         switch source {
         case let .instance(instance):
-            return "instance|\(projectKey)|\(instance.hostID.uuidString)|\(instance.id.uuidString)|\(instance.processRuntimeID)|\(instance.conversationID)"
+            return "instance|\(roomKey)|\(instance.hostID.uuidString)|\(instance.id.uuidString)|\(instance.processRuntimeID)|\(instance.conversationID)"
         case let .launchSpec(spec, workingDirectory):
             let effectiveHost = (spec.hostID ?? coordinatorHostID)?.uuidString ?? ""
             let trimmedProvider = spec.providerID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let directoryKey = trimmedProvider.isEmpty
                 ? (workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
                 : ""
-            return "launch|\(projectKey)|\(effectiveHost)|\(spec.pluginID)|\(trimmedProvider)|\(directoryKey)"
+            return "launch|\(roomKey)|\(effectiveHost)|\(spec.pluginID)|\(trimmedProvider)|\(directoryKey)"
         }
     }
 
@@ -248,17 +248,17 @@ private struct AgentWorkflowModelSelectionView: View {
 
     private func remoteUnavailableError(for targetHostID: UUID) -> String? {
         guard targetHostID != hostID else { return nil }
-        guard projectID != nil else {
-            return "Choose a Project before loading models from a remote Host."
+        guard roomID != nil else {
+            return "Choose a Room before loading models from a remote Host."
         }
         guard let status = remoteHostStatus, status.hostID == targetHostID else {
-            return "Refresh the Project catalog to verify remote model support before loading models."
+            return "Refresh the Room catalog to verify remote model support before loading models."
         }
         if !status.isConnected {
             return status.issue ?? "\(status.hostName) is offline."
         }
         if !status.isAuthorized {
-            return status.issue ?? "Enable Project Workflow Delegation on \(status.hostName) in Settings → Remote Access."
+            return status.issue ?? "Enable Room Workflow Delegation on \(status.hostName) in Settings → Remote Access."
         }
         if status.supportsRemoteModels != true {
             return "Update CtrlX on \(status.hostName) to load remote models and effort options."
@@ -338,7 +338,7 @@ private struct AgentWorkflowModelSelectionView: View {
                     .disabled(!valid || loading).accessibilityIdentifier("workflow-model-apply")
                 }
             }
-            .task(id: "\(Self.modelLoadScopeKey(for: source, projectID: projectID, coordinatorHostID: hostID))|\(remoteStatusTaskKey)|\(reloadToken)") {
+            .task(id: "\(Self.modelLoadScopeKey(for: source, roomID: roomID, coordinatorHostID: hostID))|\(remoteStatusTaskKey)|\(reloadToken)") {
                 await load(refresh: reloadToken > 0)
             }
             .onChange(of: selection.model) { _, _ in
@@ -353,7 +353,7 @@ private struct AgentWorkflowModelSelectionView: View {
     }
 
     private func load(refresh: Bool) async {
-        let scopeKey = Self.modelLoadScopeKey(for: source, projectID: projectID, coordinatorHostID: hostID)
+        let scopeKey = Self.modelLoadScopeKey(for: source, roomID: roomID, coordinatorHostID: hostID)
         requestGeneration += 1
         let generation = requestGeneration
         if loadedScopeKey != scopeKey {
@@ -382,12 +382,12 @@ private struct AgentWorkflowModelSelectionView: View {
                     if let unavailable = remoteUnavailableError(for: instance.hostID) {
                         throw AgentWorkflowError(unavailable)
                     }
-                    guard let projectID else {
-                        throw AgentWorkflowError("Choose a Project before loading models from a remote Host.")
+                    guard let roomID else {
+                        throw AgentWorkflowError("Choose a Room before loading models from a remote Host.")
                     }
                     response = try await endpoint.request(
                         .remoteInstanceModels(
-                            projectID: projectID,
+                            roomID: roomID,
                             targetHostID: instance.hostID,
                             instanceID: instance.id,
                             refresh: refresh,
@@ -422,12 +422,12 @@ private struct AgentWorkflowModelSelectionView: View {
                     if let unavailable = remoteUnavailableError(for: effectiveTargetHost) {
                         throw AgentWorkflowError(unavailable)
                     }
-                    guard let projectID else {
-                        throw AgentWorkflowError("Choose a Project before loading models from a remote Host.")
+                    guard let roomID else {
+                        throw AgentWorkflowError("Choose a Room before loading models from a remote Host.")
                     }
                     response = try await endpoint.request(
                         .remoteLaunchModelCatalog(
-                            projectID: projectID,
+                            roomID: roomID,
                             targetHostID: effectiveTargetHost,
                             pluginID: spec.pluginID,
                             providerID: spec.providerID,

@@ -20,12 +20,18 @@
         let restoresSelection: Bool
         let onMoveAgentTab: ((MoveAgentTab) -> Void)?
         let onOpenRoom: ((RoomNavigation) -> Void)?
-        let onAgentForked: ((String, WorkspacePaneIdentity?) -> Void)?
+        let onAgentForked: ((CreatedWorkspacePaneReceipt) -> Void)?
+        let onWindowCreated: ((CreatedWorkspacePaneReceipt) -> Void)?
+        let scopedPaneID: String?
+        let scopedWorkspaceRoomID: UUID?
+        let scopedAgentID: AgentID?
+        let unifiedNotesOverride: UnifiedRoomNotesOverride?
         @Binding private var initialPaneSelection: InitialPaneSelection
 
         @Environment(RoomStore.self) private var roomStore
         @Environment(IOSFileBrowserWorkspaceStore.self) private var fileWorkspaces
         @Environment(ViewerConnectionManager.self) private var connectionManager
+        @Environment(WorkspaceRoomStore.self) private var workspaceRoomStore: WorkspaceRoomStore?
         @Environment(\.dismiss) private var dismiss
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @Environment(\.colorSchemeContrast) private var colorSchemeContrast
@@ -46,6 +52,7 @@
         private struct PendingArchiveNoteWindow: Identifiable {
             let id = UUID()
             let window: TmuxWindow
+            let sourceToken: WorkspaceRoomSourceToken?
         }
 
         private struct PendingArchiveCloseRecovery: Identifiable {
@@ -54,6 +61,11 @@
             let window: TmuxWindow
             let inputBinding: ViewerWorkspaceInputBinding
             let closesSession: Bool
+            let confirmedPaneIDs: Set<String>
+            let expectedSharedPaneClose: Bool
+            let scopedWorkspaceRoomID: UUID?
+            let expectedAgentID: AgentID?
+            let sourceToken: WorkspaceRoomSourceToken?
         }
 
         @State private var fallbackNotesPresentation: RoomNotesSheetPresenter.Presentation?
@@ -231,7 +243,12 @@
             initialPaneSelection: Binding<InitialPaneSelection> = .constant(.init(paneID: nil)),
             onMoveAgentTab: ((MoveAgentTab) -> Void)? = nil,
             onOpenRoom: ((RoomNavigation) -> Void)? = nil,
-            onAgentForked: ((String, WorkspacePaneIdentity?) -> Void)? = nil
+            onAgentForked: ((CreatedWorkspacePaneReceipt) -> Void)? = nil,
+            onWindowCreated: ((CreatedWorkspacePaneReceipt) -> Void)? = nil,
+            scopedPaneID: String? = nil,
+            scopedWorkspaceRoomID: UUID? = nil,
+            scopedAgentID: AgentID? = nil,
+            unifiedNotesOverride: UnifiedRoomNotesOverride? = nil
         ) {
             self.sessionName = sessionName
             self.hostId = hostId
@@ -247,14 +264,36 @@
             self.onMoveAgentTab = onMoveAgentTab
             self.onOpenRoom = onOpenRoom
             self.onAgentForked = onAgentForked
+            self.onWindowCreated = onWindowCreated
+            self.scopedPaneID = scopedPaneID
+            self.scopedWorkspaceRoomID = scopedWorkspaceRoomID
+            self.scopedAgentID = scopedAgentID
+            self.unifiedNotesOverride = unifiedNotesOverride
             self._initialPaneSelection = initialPaneSelection
             self._isKeyboardActive = State(initialValue: settings.showTerminalKeyboardOnEntry)
         }
 
-        /// All windows in this session
-        private var sessionWindows: [TmuxWindow] {
-            roomStore.windows(for: hostId).filter { $0.sessionName == sessionName }
+        /// Unfiltered physical windows in this tmux session (used for accurate close-scope checks).
+        private var unfilteredSessionWindows: [TmuxWindow] {
+            roomStore.windows(for: hostId)
+                .filter { $0.sessionName == sessionName }
                 .sorted { $0.windowIndex < $1.windowIndex }
+        }
+
+        /// Visible windows in this view: pane-isolated when `scopedPaneID` is set inside a unified
+        /// Room, or excluding panes claimed by unified Rooms when viewing an unassigned fallback directory.
+        private var sessionWindows: [TmuxWindow] {
+            let all = unfilteredSessionWindows
+            if let scopedPaneID {
+                return all.compactMap { $0.scopedToPane(paneID: scopedPaneID) }
+            }
+            let claimed = workspaceRoomStore?.claimedAgentIDs ?? []
+            guard
+                !claimed.isEmpty,
+                let hostUUID = roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID else {
+                return all
+            }
+            return all.compactMap { $0.excludingClaimedPanes(hostID: hostUUID, claimedAgentIDs: claimed) }
         }
 
         private var sharedTabSessionID: UUID? {
@@ -625,13 +664,14 @@
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
                             HStack(spacing: 12) {
+                                let canUseEmptyNotes = unifiedNotesOverride?.isEnabled ?? relayClient.hostSupportsRoomNotes
                                 Button { showRoomNotes(newNote: false) } label: {
                                     Label("Show Notes", symbol: .noteText)
                                 }
                                 .buttonStyle(.bordered)
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
-                                .disabled(!relayClient.hostSupportsRoomNotes)
+                                .disabled(!canUseEmptyNotes)
                                 .accessibilityIdentifier("note-only-room-show-notes")
                                 Button { showRoomNotes(newNote: true) } label: {
                                     Label("New Note", symbol: .noteTextBadgePlus)
@@ -639,7 +679,7 @@
                                 .buttonStyle(.borderedProminent)
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
-                                .disabled(!relayClient.hostSupportsRoomNotes)
+                                .disabled(!canUseEmptyNotes)
                                 .accessibilityIdentifier("note-only-room-new-note")
                             }
                         }
@@ -1062,7 +1102,12 @@
                         title: request.window.windowName,
                         onConfirm: { note in
                             pendingArchiveNoteWindow = nil
-                            requestCloseWindow(request.window, skipArchive: false, archiveNote: note)
+                            requestCloseWindow(
+                                request.window,
+                                skipArchive: false,
+                                archiveNote: note,
+                                expectedSourceToken: request.sourceToken
+                            )
                         },
                         onCancel: {
                             pendingArchiveNoteWindow = nil
@@ -1145,7 +1190,12 @@
                                 inputBinding: confirmation.inputBinding,
                                 closesSession: confirmation.closesSession,
                                 skipArchive: confirmation.skipArchive,
-                                archiveNote: confirmation.archiveNote
+                                archiveNote: confirmation.archiveNote,
+                                confirmedPaneIDs: confirmation.confirmedPaneIDs,
+                                expectedSharedPaneClose: confirmation.expectedSharedPaneClose,
+                                expectedWorkspaceRoomID: confirmation.scopedWorkspaceRoomID,
+                                expectedAgentID: confirmation.expectedAgentID,
+                                expectedSourceToken: confirmation.sourceToken
                             )
                         },
                         secondaryButton: .cancel()
@@ -1170,7 +1220,12 @@
                             inputBinding: failure.inputBinding,
                             closesSession: failure.closesSession,
                             skipArchive: true,
-                            archiveNote: nil
+                            archiveNote: nil,
+                            confirmedPaneIDs: failure.confirmedPaneIDs,
+                            expectedSharedPaneClose: failure.expectedSharedPaneClose,
+                            expectedWorkspaceRoomID: failure.scopedWorkspaceRoomID,
+                            expectedAgentID: failure.expectedAgentID,
+                            expectedSourceToken: failure.sourceToken
                         )
                     }
                     Button("Keep Open", role: .cancel) {
@@ -1837,6 +1892,9 @@
         }
 
         private var roomNotesBadge: RoomNotesBadge? {
+            if let unifiedNotesOverride {
+                return unifiedNotesOverride.badge
+            }
             guard let roomID = sharedTabSessionID else { return nil }
             return relayClient.cachedRoomNotesBadge(roomID: roomID)
         }
@@ -1888,7 +1946,8 @@
         }
 
         private func legacyWindowShortcutButtons(_ window: TmuxWindow?, scope: WindowShortcutScope) -> some View {
-            let notesEnabled = sharedTabSessionID != nil && relayClient.isHostConnected && relayClient.hostSupportsRoomNotes
+            let notesEnabled = unifiedNotesOverride?.isEnabled
+                ?? (sharedTabSessionID != nil && relayClient.isHostConnected && relayClient.hostSupportsRoomNotes)
             let archivedEnabled = sharedTabSessionID != nil && relayClient.isHostConnected && relayClient.hostSupportsArchivedAgents
             return HStack(spacing: 8) {
                 Group {
@@ -1959,7 +2018,9 @@
                 forkUnavailableReason: agentForkUnavailableReason(),
                 hostSupportsAgentHandoff: roomStore.hostsSupportingAgentHandoff.contains(hostId),
                 hostSupportsArchivedAgents: relayClient.hostSupportsArchivedAgents,
-                onNewNote: (sharedTabSessionID != nil && relayClient.isHostConnected && relayClient.hostSupportsRoomNotes) ? { showRoomNotes(newNote: true) } : nil,
+                onNewNote: (unifiedNotesOverride?.isEnabled ?? (sharedTabSessionID != nil && relayClient.isHostConnected && relayClient.hostSupportsRoomNotes))
+                    ? { showRoomNotes(newNote: true) }
+                    : nil,
                 includesWindowManagement: includesWindowManagement,
                 includesFork: scope.includesFork,
                 restartUnavailableReason: roomStore.agentRestartUnavailableReason(hostID: hostId, isConnected: relayClient.isHostConnected),
@@ -1976,6 +2037,10 @@
         }
 
         private func showRoomNotes(newNote: Bool) {
+            if let unifiedNotesOverride {
+                unifiedNotesOverride.openNotes(newNote)
+                return
+            }
             guard let id = sharedTabSessionID, relayClient.isHostConnected, relayClient.hostSupportsRoomNotes else { return }
             let presentation = RoomNotesSheetPresenter.Presentation(
                 access: connectionManager.liveRoomNotesAccess(hostID: hostId, roomID: id),
@@ -2242,7 +2307,10 @@
                     renamingAgentTarget = activeTargetPane?.agentControlTarget
                     renamingWindow = target
                 case .archiveWithNote:
-                    pendingArchiveNoteWindow = PendingArchiveNoteWindow(window: closeSource ?? target)
+                    pendingArchiveNoteWindow = PendingArchiveNoteWindow(
+                        window: closeSource ?? target,
+                        sourceToken: workspaceRoomStore?.captureSourceToken()
+                    )
                 case .closeWithoutArchiving:
                     requestCloseWindow(closeSource ?? target, skipArchive: true)
                 case .close:
@@ -2534,6 +2602,9 @@
         private func forkConfiguration(window: TmuxWindow) -> AgentForkConfiguration {
             let supportsHandoff = roomStore.hostsSupportingAgentHandoff.contains(hostId)
             let inputState = relayClient.workspaceInputState
+            let candidatePanes = scopedPaneID.map { id in
+                window.panes.filter { $0.paneId == id }
+            } ?? window.panes
             let directorySource: RoomDirectorySource? = roomStore.hostsSupportingAgentForkDirectory.contains(hostId) ? .remote(
                 hostID: hostId, connection: connectionManager.connection(for: hostId),
                 supportsBrowsing: roomStore.hostsSupportingDirectoryBrowsing.contains(hostId),
@@ -2541,8 +2612,8 @@
             ) : nil
             return AgentForkConfiguration(
                 sources: AgentForkConfiguration.orderedSources(
-                    panes: window.panes,
-                    focusedPaneID: activePaneId,
+                    panes: candidatePanes,
+                    focusedPaneID: scopedPaneID ?? activePaneId,
                     hostSupportsHandoff: supportsHandoff
                 ),
                 directorySource: directorySource,
@@ -2628,16 +2699,73 @@
                 }
             }
             let response = try await connectionManager.sendCommand(request, paneId: "", hostId: hostId, timeout: ForkAgentSession.commandTimeout, inputBinding: inputState.binding(paneID: request.source.paneID)).get()
-            _ = try sessionBinding.expectedPane(current: relayClient.workspaceInputState.sessionBinding(name: sessionName))
+            let isReturningToExistingHandoff = request.returnToHandoffID != nil
+            let actualSessionName = response.sessionName ?? request.source.sessionName
+            let routedToDirectorySession = !isReturningToExistingHandoff
+                && (actualSessionName != request.source.sessionName
+                    || request.worktree != nil
+                    || request.workingDirectory != nil)
+            if !isReturningToExistingHandoff, !routedToDirectorySession {
+                _ = try sessionBinding.expectedPane(current: relayClient.workspaceInputState.sessionBinding(name: sessionName))
+            }
             guard let paneId = response.paneId else {
                 throw AgentForkError("Host returned no target pane. Check its windows before retrying.")
             }
-            if windowCreation.receivePaneID(paneId, revision: revision) {
+            if !isReturningToExistingHandoff, onAgentForked == nil, !routedToDirectorySession, windowCreation.receivePaneID(paneId, revision: revision) {
                 fileWorkspace.selectedID = nil
                 reconcileWindowSelection(candidates: windowSelectionCandidates)
             }
             await connectionManager.requestSessionState(for: hostId)
-            onAgentForked?(paneId, request.source.workspaceIdentity)
+            if isReturningToExistingHandoff {
+                // Continuing an existing Handoff conversation returns an already-running Agent;
+                // never steal or reassign its Room membership via `onAgentForked` (#12b/#14a).
+                let returnedAgentID: AgentID? = {
+                    guard
+                        let hostUUID = roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
+                        let paneUUID = roomStore.panes(for: hostId)
+                            .first(where: { $0.paneId == paneId })?.workspaceIdentity?.paneID else {
+                        return nil
+                    }
+                    return AgentID(hostID: hostUUID, paneID: paneUUID)
+                }()
+                if WorkspaceRoomHandoffReturnTarget.shouldStayInFallbackSession(
+                    scopedPaneID: scopedPaneID,
+                    currentSessionName: sessionName,
+                    actualSessionName: actualSessionName,
+                    targetAgentID: returnedAgentID,
+                    rooms: workspaceRoomStore?.rooms ?? []
+                ) {
+                    if windowCreation.receivePaneID(paneId, revision: revision) {
+                        fileWorkspace.selectedID = nil
+                        reconcileWindowSelection(candidates: windowSelectionCandidates)
+                    }
+                } else if let onOpenRoom {
+                    let ref = fileWorkspaces.catalogs[hostId]?.reference(sessionName: actualSessionName)
+                    onOpenRoom(RoomNavigation(
+                        sessionName: actualSessionName,
+                        hostId: hostId,
+                        reference: ref,
+                        paneSelection: .init(paneID: paneId)
+                    ))
+                }
+            } else if let onAgentForked {
+                onAgentForked(CreatedWorkspacePaneReceipt(
+                    paneID: paneId,
+                    sessionName: actualSessionName,
+                    routedToDirectorySession: routedToDirectorySession,
+                    createdPaneScope: response.createdPaneScope,
+                    expectedSourceSession: routedToDirectorySession ? nil : request.source.workspaceIdentity,
+                    excludedSourcePaneID: request.source.workspaceIdentity?.paneID
+                ))
+            } else if routedToDirectorySession, let onOpenRoom {
+                let ref = fileWorkspaces.catalogs[hostId]?.reference(sessionName: actualSessionName)
+                onOpenRoom(RoomNavigation(
+                    sessionName: actualSessionName,
+                    hostId: hostId,
+                    reference: ref,
+                    paneSelection: .init(paneID: paneId)
+                ))
+            }
         }
 
         private func createWindow(_ request: CreateTmuxWindow, binding: ViewerWorkspaceInputBinding) async throws {
@@ -2668,19 +2796,44 @@
                 }
             }
             let response = try await relayClient.sendCommand(request, paneId: "", inputBinding: binding).get()
-            if resourceID == nil {
+            let actualSessionName = response.sessionName ?? request.sessionName
+            let routedToDirectorySession = actualSessionName != request.sessionName
+            if resourceID == nil && !routedToDirectorySession {
                 _ = try binding.expectedPane(current: relayClient.workspaceInputState.sessionBinding(name: sessionName))
-            } else if !relayClient.resourceRooms.contains(where: { $0.id == resourceID }) {
+            } else if resourceID != nil && !routedToDirectorySession && !relayClient.resourceRooms.contains(where: { $0.id == resourceID }) {
                 throw CancellationError()
             }
             guard let paneId = response.paneId else {
                 throw NewAgentTabConfiguration.LaunchError("Host returned no new pane. Check its windows before retrying.")
             }
-            if windowCreation.receivePaneID(paneId, revision: revision) {
+            if onWindowCreated == nil, !routedToDirectorySession, windowCreation.receivePaneID(paneId, revision: revision) {
                 // State may arrive before or after the command response.
                 reconcileWindowSelection(candidates: windowSelectionCandidates)
             }
             await relayClient.requestSessionState()
+            if let onWindowCreated {
+                let expectedSourceSession: WorkspacePaneIdentity? = if !routedToDirectorySession, case let .session(_, _, identity) = binding {
+                    identity
+                } else {
+                    nil
+                }
+                onWindowCreated(CreatedWorkspacePaneReceipt(
+                    paneID: paneId,
+                    sessionName: actualSessionName,
+                    routedToDirectorySession: routedToDirectorySession,
+                    createdPaneScope: response.createdPaneScope,
+                    expectedSourceSession: expectedSourceSession,
+                    excludedSourcePaneID: nil
+                ))
+            } else if routedToDirectorySession, let onOpenRoom {
+                let ref = fileWorkspaces.catalogs[hostId]?.reference(sessionName: actualSessionName)
+                onOpenRoom(RoomNavigation(
+                    sessionName: actualSessionName,
+                    hostId: hostId,
+                    reference: ref,
+                    paneSelection: .init(paneID: paneId)
+                ))
+            }
         }
 
         private func reconcileWindowSelection(
@@ -3440,32 +3593,102 @@
             _ window: TmuxWindow,
             requiresConfirmation: Bool = false,
             skipArchive: Bool = false,
-            archiveNote: String? = nil
+            archiveNote: String? = nil,
+            expectedSourceToken: WorkspaceRoomSourceToken? = nil
         ) {
+            let liveSourceToken = workspaceRoomStore?.captureSourceToken()
+            if let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
+                expected: expectedSourceToken,
+                current: liveSourceToken
+            ) {
+                commandError = sourceError
+                return
+            }
+            let sourceToken = expectedSourceToken ?? liveSourceToken
+            let confirmedPaneIDs = Set(window.panes.map(\.paneId))
+            let frozenRoomID = scopedWorkspaceRoomID
+            let frozenAgentID: AgentID? = scopedAgentID ?? {
+                guard
+                    frozenRoomID != nil,
+                    window.panes.count == 1,
+                    let hostUUID = roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
+                    let paneUUID = window.panes.first?.workspaceIdentity?.paneID else {
+                    return nil
+                }
+                return AgentID(hostID: hostUUID, paneID: paneUUID)
+            }()
             let binding = relayClient.workspaceInputState.windowBinding(target: window.stableId)
             Task {
                 guard validateCloseTarget(window) else { return }
+                if let ownershipError = WorkspaceRoomCloseGuard.validateWindowCloseOwnership(
+                    windowPanes: window.panes,
+                    hostUUID: roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
+                    expectedRoomID: frozenRoomID,
+                    expectedAgentID: frozenAgentID,
+                    rooms: workspaceRoomStore?.rooms ?? [],
+                    claimedAgentIDs: workspaceRoomStore?.claimedAgentIDs ?? []
+                ) {
+                    commandError = ownershipError
+                    return
+                }
                 let spec = CheckRunningProcesses(target: .window(window.stableId))
                 let result = await relayClient.sendCommand(spec, paneId: "", inputBinding: binding)
+                if let sourceToken, workspaceRoomStore?.captureSourceToken() != sourceToken {
+                    commandError = "Active Room storage changed while closing. Verify Room membership and try again."
+                    return
+                }
                 if case let .success(response) = result {
-                    guard validateCloseTarget(window) else { return }
-                    let processes = response.runningProcesses ?? []
-                    let closesSession = closesEntireRoom(window)
+                    guard
+                        let currentWindow = sessionWindows.first(where: { $0.matchesActionSource(window) }),
+                        Set(currentWindow.panes.map(\.paneId)) == confirmedPaneIDs else {
+                        commandError = "The terminal changed. Reopen the tab menu and try again."
+                        return
+                    }
+                    if let ownershipError = WorkspaceRoomCloseGuard.validateWindowCloseOwnership(
+                        windowPanes: currentWindow.panes,
+                        hostUUID: roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
+                        expectedRoomID: frozenRoomID,
+                        expectedAgentID: frozenAgentID,
+                        rooms: workspaceRoomStore?.rooms ?? [],
+                        claimedAgentIDs: workspaceRoomStore?.claimedAgentIDs ?? []
+                    ) {
+                        commandError = ownershipError
+                        return
+                    }
+                    let physicalWindow = unfilteredSessionWindows.first(where: { $0.matchesActionSource(window) })
+                    let isSharedPaneClose = frozenRoomID != nil
+                        || (physicalWindow?.panes.count ?? currentWindow.panes.count) > currentWindow.panes.count
+                    let processes: [RunningProcessInfo] = if isSharedPaneClose, currentWindow.panes.count == 1, let onlyPane = currentWindow.panes.first {
+                        (response.runningProcesses ?? []).filter { $0.paneIndex == onlyPane.paneIndex }
+                    } else {
+                        response.runningProcesses ?? []
+                    }
+                    let closesSession = !isSharedPaneClose && closesEntireRoom(currentWindow)
                     if processes.isEmpty, !closesSession, !requiresConfirmation {
                         performCloseWindow(
-                            window,
+                            currentWindow,
                             inputBinding: binding,
                             skipArchive: skipArchive,
-                            archiveNote: archiveNote
+                            archiveNote: archiveNote,
+                            confirmedPaneIDs: confirmedPaneIDs,
+                            expectedSharedPaneClose: isSharedPaneClose,
+                            expectedWorkspaceRoomID: frozenRoomID,
+                            expectedAgentID: frozenAgentID,
+                            expectedSourceToken: sourceToken
                         )
                     } else {
                         closeConfirmation = TerminalCloseConfirmation(
-                            target: window,
+                            target: currentWindow,
                             runningProcesses: processes,
                             inputBinding: binding,
                             closesSession: closesSession,
                             skipArchive: skipArchive,
-                            archiveNote: archiveNote
+                            archiveNote: archiveNote,
+                            confirmedPaneIDs: confirmedPaneIDs,
+                            expectedSharedPaneClose: isSharedPaneClose,
+                            scopedWorkspaceRoomID: frozenRoomID,
+                            expectedAgentID: frozenAgentID,
+                            sourceToken: sourceToken
                         )
                     }
                 } else if case let .failure(error) = result {
@@ -3479,17 +3702,130 @@
             inputBinding: ViewerWorkspaceInputBinding,
             closesSession: Bool = false,
             skipArchive: Bool = false,
-            archiveNote: String? = nil
+            archiveNote: String? = nil,
+            confirmedPaneIDs: Set<String>? = nil,
+            expectedSharedPaneClose: Bool? = nil,
+            expectedWorkspaceRoomID: UUID? = nil,
+            expectedAgentID: AgentID? = nil,
+            expectedSourceToken: WorkspaceRoomSourceToken? = nil
         ) {
+            let expectedPaneIDs = confirmedPaneIDs ?? Set(window.panes.map(\.paneId))
+            let frozenRoomID = expectedWorkspaceRoomID ?? scopedWorkspaceRoomID
+            let frozenAgentID = expectedAgentID ?? scopedAgentID
+            let frozenSourceToken = expectedSourceToken ?? workspaceRoomStore?.captureSourceToken()
             let previousCandidates = windowSelectionCandidates
             Task {
+                if let expectedSourceToken, workspaceRoomStore?.captureSourceToken() != expectedSourceToken {
+                    commandError = "Active Room storage changed while closing. Verify Room membership and try again."
+                    return
+                }
                 guard validateCloseTarget(window) else { return }
-                guard closesSession == closesEntireRoom(window) else {
+                guard let physicalWindow = unfilteredSessionWindows.first(where: { $0.matchesActionSource(window) }) else {
+                    commandError = "The terminal changed. Reopen the tab menu and try again."
+                    return
+                }
+                guard
+                    let currentWindow = sessionWindows.first(where: { $0.matchesActionSource(window) }),
+                    !currentWindow.panes.isEmpty else {
+                    commandError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                    return
+                }
+                let livePaneIDs = Set(currentWindow.panes.map(\.paneId))
+                guard livePaneIDs == expectedPaneIDs else {
+                    // Membership changed while the confirmation was open (e.g. a sibling pane
+                    // returned from another Room). Never widen a single-pane close into a whole-window close.
                     requestCloseWindow(
-                        window,
+                        currentWindow,
                         requiresConfirmation: true,
                         skipArchive: skipArchive,
-                        archiveNote: archiveNote
+                        archiveNote: archiveNote,
+                        expectedSourceToken: frozenSourceToken
+                    )
+                    return
+                }
+                if let ownershipError = WorkspaceRoomCloseGuard.validateWindowCloseOwnership(
+                    windowPanes: currentWindow.panes,
+                    hostUUID: roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
+                    expectedRoomID: frozenRoomID,
+                    expectedAgentID: frozenAgentID,
+                    rooms: workspaceRoomStore?.rooms ?? [],
+                    claimedAgentIDs: workspaceRoomStore?.claimedAgentIDs ?? []
+                ) {
+                    commandError = ownershipError
+                    return
+                }
+                let sharedWithOtherPanes = physicalWindow.panes.count > currentWindow.panes.count
+                let closesAsSinglePane = frozenRoomID != nil
+                    || sharedWithOtherPanes
+                    || (expectedSharedPaneClose == true && expectedPaneIDs.count == 1)
+                if closesAsSinglePane {
+                    guard !closesSession else {
+                        requestCloseWindow(
+                            currentWindow,
+                            requiresConfirmation: true,
+                            skipArchive: skipArchive,
+                            archiveNote: archiveNote,
+                            expectedSourceToken: frozenSourceToken
+                        )
+                        return
+                    }
+                    guard
+                        currentWindow.panes.count == 1,
+                        let targetPane = currentWindow.panes.first,
+                        relayClient.hostSupportsWorkspaceRooms else {
+                        commandError = "Cannot safely close only this Agent because its window is shared with another pane."
+                        return
+                    }
+                    let paneBinding = relayClient.workspaceInputState.binding(paneID: targetPane.paneId)
+                    guard case .pane = paneBinding else {
+                        commandError = "Cannot verify this Agent's pane identity yet. Refresh and try again."
+                        return
+                    }
+                    let supportsArchive = relayClient.hostSupportsArchivedAgents
+                    let spec = CloseTerminalTab(
+                        sessionName: window.sessionName,
+                        windowID: window.stableId,
+                        scope: .pane,
+                        paneID: targetPane.paneId,
+                        expectedWorkspaceRoomID: frozenRoomID,
+                        requireUnclaimedMembership: frozenRoomID == nil ? true : nil,
+                        workspaceSourceKey: frozenSourceToken?.sourceKey ?? workspaceRoomStore?.notesReconcileSourceKey,
+                        skipArchive: (supportsArchive && skipArchive) ? true : nil,
+                        archiveNote: supportsArchive ? archiveNote : nil
+                    )
+                    let result = await relayClient.sendCommand(spec, paneId: targetPane.paneId, inputBinding: paneBinding)
+                    if case let .failure(error) = result {
+                        let message = error.localizedDescription
+                        if !skipArchive, ArchivedAgentsWire.isSkippableArchiveCloseError(message: message) {
+                            pendingArchiveCloseRecovery = PendingArchiveCloseRecovery(
+                                message: message,
+                                window: currentWindow,
+                                inputBinding: paneBinding,
+                                closesSession: false,
+                                confirmedPaneIDs: expectedPaneIDs,
+                                expectedSharedPaneClose: true,
+                                scopedWorkspaceRoomID: frozenRoomID,
+                                expectedAgentID: frozenAgentID,
+                                sourceToken: frozenSourceToken
+                            )
+                        } else {
+                            commandError = message
+                        }
+                        return
+                    }
+                    reconcileWindowSelection(
+                        candidates: windowSelectionCandidates.filter { $0.stableWindowId != window.stableId },
+                        previousCandidates: previousCandidates
+                    )
+                    return
+                }
+                guard closesSession == closesEntireRoom(currentWindow) else {
+                    requestCloseWindow(
+                        currentWindow,
+                        requiresConfirmation: true,
+                        skipArchive: skipArchive,
+                        archiveNote: archiveNote,
+                        expectedSourceToken: frozenSourceToken
                     )
                     return
                 }
@@ -3498,6 +3834,10 @@
                     sessionName: window.sessionName,
                     windowID: window.stableId,
                     scope: closesSession ? .session : .window,
+                    requireSinglePane: (scopedPaneID != nil || expectedPaneIDs.count == 1) ? true : nil,
+                    expectedPaneIDs: Array(expectedPaneIDs).sorted(),
+                    requireUnclaimedMembership: true,
+                    workspaceSourceKey: frozenSourceToken?.sourceKey ?? workspaceRoomStore?.notesReconcileSourceKey,
                     skipArchive: (supportsArchive && skipArchive) ? true : nil,
                     archiveNote: supportsArchive ? archiveNote : nil
                 )
@@ -3507,11 +3847,16 @@
                     if !skipArchive, ArchivedAgentsWire.isSkippableArchiveCloseError(message: message) {
                         pendingArchiveCloseRecovery = PendingArchiveCloseRecovery(
                             message: message,
-                            window: window,
+                            window: currentWindow,
                             inputBinding: inputBinding,
-                            closesSession: closesSession
+                            closesSession: closesSession,
+                            confirmedPaneIDs: expectedPaneIDs,
+                            expectedSharedPaneClose: false,
+                            scopedWorkspaceRoomID: frozenRoomID,
+                            expectedAgentID: frozenAgentID,
+                            sourceToken: frozenSourceToken
                         )
-                    } else if visibleTerminalWindow?.matchesActionSource(window) == true, closesSession != closesEntireRoom(window) {
+                    } else if visibleTerminalWindow?.matchesActionSource(window) == true, closesSession != closesEntireRoom(currentWindow) {
                         requestCloseWindow(
                             window,
                             requiresConfirmation: true,
@@ -3541,7 +3886,16 @@
         }
 
         private func closesEntireRoom(_ window: TmuxWindow) -> Bool {
-            sessionWindows.count == 1 && sessionWindows.first?.matchesActionSource(window) == true
+            guard
+                let physicalWindow = unfilteredSessionWindows.first(where: { $0.matchesActionSource(window) }),
+                physicalWindow.panes.count == window.panes.count else {
+                return false
+            }
+            if let scopedPaneID, physicalWindow.panes.contains(where: { $0.paneId != scopedPaneID }) {
+                return false
+            }
+            return unfilteredSessionWindows.count == 1
+                && unfilteredSessionWindows.first?.matchesActionSource(window) == true
                 && !fileWorkspace.tabs.contains { $0.hostTab?.resourceSessionID != nil }
                 && !roomBrowsers.contains { $0.resourceSessionID != nil }
                 && !roomSimulators.contains { $0.resourceSessionID != nil }

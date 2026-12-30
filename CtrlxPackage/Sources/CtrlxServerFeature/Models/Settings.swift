@@ -253,27 +253,27 @@ public struct ViewerEgressAuthorization: Codable, Sendable, Hashable {
 }
 
 /// Public-key-bound authorization allowing a paired Coordinator Host (connected as a
-/// paired Viewer) to orchestrate cross-Host Project Workflows on this Participant Host.
+/// paired Viewer) to orchestrate cross-Host Room Workflows on this Participant Host.
 /// Default is OFF (`nil`). Key rotation, unpair, or explicit revocation immediately
 /// invalidates authorization for new delegated writes.
-public struct ViewerProjectWorkflowAuthorization: Codable, Sendable, Hashable {
+public struct ViewerRoomWorkflowAuthorization: Codable, Sendable, Hashable {
     public let partnerPublicKey: String
     public let partnerPublicKeyId: String
-    public let allowsAllProjects: Bool
-    public let allowedProjectIDs: Set<UUID>
+    public let allowsAllRooms: Bool
+    public let allowedRoomIDs: Set<UUID>
     public let authorizedAt: Date
 
     public init(
         partnerPublicKey: String,
         partnerPublicKeyId: String,
-        allowsAllProjects: Bool,
-        allowedProjectIDs: Set<UUID> = [],
+        allowsAllRooms: Bool,
+        allowedRoomIDs: Set<UUID> = [],
         authorizedAt: Date = Date()
     ) {
         self.partnerPublicKey = partnerPublicKey
         self.partnerPublicKeyId = partnerPublicKeyId
-        self.allowsAllProjects = allowsAllProjects
-        self.allowedProjectIDs = allowsAllProjects ? [] : allowedProjectIDs
+        self.allowsAllRooms = allowsAllRooms
+        self.allowedRoomIDs = allowsAllRooms ? [] : allowedRoomIDs
         self.authorizedAt = authorizedAt
     }
 }
@@ -322,9 +322,9 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
     /// Explicit egress authorization bound to this viewer's E2EE public key.
     public var egressAuthorization: ViewerEgressAuthorization?
 
-    /// Explicit cross-Host Project Workflow delegation authorization bound to this
+    /// Explicit cross-Host Room Workflow delegation authorization bound to this
     /// viewer's E2EE public key. Default is `nil` (disabled).
-    public var projectWorkflowAuthorization: ViewerProjectWorkflowAuthorization?
+    public var roomWorkflowAuthorization: ViewerRoomWorkflowAuthorization?
 
     // MARK: - Computed Properties
 
@@ -395,43 +395,43 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
     }
 
     /// Review invitations and pairings without a verified E2EE key cannot be delegated
-    /// cross-Host Project Workflow execution.
-    public var isEligibleForProjectWorkflowAuthorization: Bool {
+    /// cross-Host Room Workflow execution.
+    public var isEligibleForRoomWorkflowAuthorization: Bool {
         pairingOrigin != .reviewInvitation
             && !partnerPublicKey.isEmpty
             && !partnerPublicKeyId.isEmpty
     }
 
-    /// True when this viewer holds a valid, key-bound Project Workflow authorization
-    /// covering all Projects or at least one explicit Project ID.
-    public var isProjectWorkflowAuthorizedForAnyProject: Bool {
+    /// True when this viewer holds a valid, key-bound Room Workflow authorization
+    /// covering all Rooms or at least one explicit Room ID.
+    public var isRoomWorkflowAuthorizedForAnyRoom: Bool {
         guard
-            isEligibleForProjectWorkflowAuthorization,
-            let auth = projectWorkflowAuthorization,
+            isEligibleForRoomWorkflowAuthorization,
+            let auth = roomWorkflowAuthorization,
             auth.partnerPublicKey == partnerPublicKey,
             auth.partnerPublicKeyId == partnerPublicKeyId
         else { return false }
-        return auth.allowsAllProjects || !auth.allowedProjectIDs.isEmpty
+        return auth.allowsAllRooms || !auth.allowedRoomIDs.isEmpty
     }
 
-    /// Verifies that this viewer is explicitly authorized for `projectID` under the exact
+    /// Verifies that this viewer is explicitly authorized for `roomID` under the exact
     /// live E2EE public key and key ID from the active connection.
-    public func isProjectWorkflowAuthorized(
-        for projectID: UUID,
+    public func isRoomWorkflowAuthorized(
+        for roomID: UUID,
         livePublicKey: String,
         liveKeyID: String
     ) -> Bool {
         guard
-            isEligibleForProjectWorkflowAuthorization,
+            isEligibleForRoomWorkflowAuthorization,
             !livePublicKey.isEmpty,
             !liveKeyID.isEmpty,
             livePublicKey == partnerPublicKey,
             liveKeyID == partnerPublicKeyId,
-            let auth = projectWorkflowAuthorization,
+            let auth = roomWorkflowAuthorization,
             auth.partnerPublicKey == livePublicKey,
             auth.partnerPublicKeyId == liveKeyID
         else { return false }
-        return auth.allowsAllProjects || auth.allowedProjectIDs.contains(projectID)
+        return auth.allowsAllRooms || auth.allowedRoomIDs.contains(roomID)
     }
 
     // MARK: - Initialization
@@ -448,7 +448,7 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
         pairingOrigin: PairingOrigin? = nil,
         legacyPairingConfirmation: LegacyPairingConfirmation? = nil,
         egressAuthorization: ViewerEgressAuthorization? = nil,
-        projectWorkflowAuthorization: ViewerProjectWorkflowAuthorization? = nil
+        roomWorkflowAuthorization: ViewerRoomWorkflowAuthorization? = nil
     ) {
         self.id = id
         self.deviceName = deviceName
@@ -461,7 +461,7 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
         self.pairingOrigin = pairingOrigin
         self.legacyPairingConfirmation = legacyPairingConfirmation
         self.egressAuthorization = egressAuthorization
-        self.projectWorkflowAuthorization = projectWorkflowAuthorization
+        self.roomWorkflowAuthorization = roomWorkflowAuthorization
     }
 }
 
@@ -960,8 +960,8 @@ final public class AppSettings {
 
     /// Designated Primary Mac Host pair ID for Workspace Projects in self-hosted `open` Relay mode.
     /// When `nil`, this Mac acts as its own Primary Project Host.
-    public var primaryProjectHostPairID: String? {
-        didSet { preferences.setString(primaryProjectHostPairID, Keys.primaryProjectHostPairID) }
+    public var primaryRoomHostPairID: String? {
+        didSet { preferences.setString(primaryRoomHostPairID, Keys.primaryRoomHostPairID) }
     }
 
     // MARK: - Sidebar Layout Settings
@@ -1205,7 +1205,7 @@ final public class AppSettings {
             let decoded = try? JSONDecoder().decode([String: LocalEgressProxyConfig].self, from: data) {
             self.localEgressProxyConfigs = decoded
         }
-        self.primaryProjectHostPairID = preferences.string(Keys.primaryProjectHostPairID)
+        self.primaryRoomHostPairID = preferences.string(Keys.primaryRoomHostPairID)
 
         // Sidebar Layout
         self.sidebarFields = Self.loadSidebarFields(
@@ -1333,7 +1333,7 @@ final public class AppSettings {
         case trialAlertsFired
         case egressGatewayPolicy
         case localEgressProxyConfigs
-        case primaryProjectHostPairID
+        case primaryRoomHostPairID
         // Sidebar Layout
         case sidebarFields
         case sidebarTerminalFields
@@ -1638,51 +1638,51 @@ final public class AppSettings {
         return true
     }
 
-    /// Updates public-key-bound cross-Host Project Workflow delegation authorization
+    /// Updates public-key-bound cross-Host Room Workflow delegation authorization
     /// for a paired viewer. Returns `false` if the viewer is missing or ineligible.
     @discardableResult
-    public func setViewerProjectWorkflowAuthorization(
-        allowsAllProjects: Bool,
-        allowedProjectIDs: Set<UUID> = [],
+    public func setViewerRoomWorkflowAuthorization(
+        allowsAllRooms: Bool,
+        allowedRoomIDs: Set<UUID> = [],
         for viewerID: String
     ) -> Bool {
         guard var viewer = getPairing(id: viewerID) else { return false }
-        if !allowsAllProjects, allowedProjectIDs.isEmpty {
-            viewer.projectWorkflowAuthorization = nil
+        if !allowsAllRooms, allowedRoomIDs.isEmpty {
+            viewer.roomWorkflowAuthorization = nil
             updatePairing(viewer)
             return true
         }
-        guard viewer.isEligibleForProjectWorkflowAuthorization else { return false }
-        viewer.projectWorkflowAuthorization = ViewerProjectWorkflowAuthorization(
+        guard viewer.isEligibleForRoomWorkflowAuthorization else { return false }
+        viewer.roomWorkflowAuthorization = ViewerRoomWorkflowAuthorization(
             partnerPublicKey: viewer.partnerPublicKey,
             partnerPublicKeyId: viewer.partnerPublicKeyId,
-            allowsAllProjects: allowsAllProjects,
-            allowedProjectIDs: allowedProjectIDs
+            allowsAllRooms: allowsAllRooms,
+            allowedRoomIDs: allowedRoomIDs
         )
         updatePairing(viewer)
         return true
     }
 
-    /// Revokes cross-Host Project Workflow delegation authorization for a paired viewer.
+    /// Revokes cross-Host Room Workflow delegation authorization for a paired viewer.
     @discardableResult
-    public func revokeViewerProjectWorkflowAuthorization(for viewerID: String) -> Bool {
+    public func revokeViewerRoomWorkflowAuthorization(for viewerID: String) -> Bool {
         guard var viewer = getPairing(id: viewerID) else { return false }
-        viewer.projectWorkflowAuthorization = nil
+        viewer.roomWorkflowAuthorization = nil
         updatePairing(viewer)
         return true
     }
 
     /// Authoritative live check for whether a paired viewer is currently allowed to
-    /// orchestrate delegated cross-Host Project Workflows on this Host.
-    public func isViewerProjectWorkflowAuthorized(
+    /// orchestrate delegated cross-Host Room Workflows on this Host.
+    public func isViewerRoomWorkflowAuthorized(
         pairID: String,
-        projectID: UUID,
+        roomID: UUID,
         livePublicKey: String,
         liveKeyID: String
     ) -> Bool {
         guard let viewer = getPairing(id: pairID) else { return false }
-        return viewer.isProjectWorkflowAuthorized(
-            for: projectID,
+        return viewer.isRoomWorkflowAuthorized(
+            for: roomID,
             livePublicKey: livePublicKey,
             liveKeyID: liveKeyID
         )

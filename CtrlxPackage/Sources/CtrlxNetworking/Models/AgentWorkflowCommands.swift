@@ -2,7 +2,7 @@ import Foundation
 
 public enum AgentWorkflowWire {
     public static let version = 16
-    public static let projectWorkflowVersion = 1
+    public static let roomWorkflowVersion = 1
     public static let maximumEncodedBytes = 256 * 1_024
     public static let imageEncodedBytes = 576 * 1_024
     public static let maximumDefinitionBytes = 128 * 1_024
@@ -101,10 +101,10 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case uploadAttachment(AgentWorkflowAttachmentUpload)
         case discardAttachments([UUID])
         case linkConversion(sourceID: UUID, outputs: [AgentWorkflowConversionOutput])
-        case projectCatalog(projectID: UUID)
+        case roomCatalog(roomID: UUID)
         case remoteWorkflow(RemoteWorkflowRequest)
         case remoteLaunchModelCatalog(
-            projectID: UUID,
+            roomID: UUID,
             targetHostID: UUID,
             pluginID: String,
             providerID: String?,
@@ -112,7 +112,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
             workingDirectory: String? = nil
         )
         case remoteInstanceModels(
-            projectID: UUID,
+            roomID: UUID,
             targetHostID: UUID,
             instanceID: UUID,
             refresh: Bool,
@@ -153,15 +153,15 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
             return false
         }
 
-        public var requiresProjectWorkflowCapability: Bool {
+        public var requiresRoomWorkflowCapability: Bool {
             switch self {
-            case .projectCatalog,
+            case .roomCatalog,
                  .remoteWorkflow,
                  .remoteLaunchModelCatalog,
                  .remoteInstanceModels:
                 true
             case let .save(definition, _, _):
-                definition.projectID != nil
+                definition.roomID != nil
             default:
                 false
             }
@@ -195,7 +195,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                  .backgroundResult,
                  .latestReply,
                  .attachmentChunk,
-                 .projectCatalog: true
+                 .roomCatalog: true
             case let .remoteWorkflow(remote):
                 remote.isFixedSizeRead
             default: false
@@ -205,18 +205,18 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
 
     public let version: Int
     public let expectedHostID: UUID?
-    public let projectWorkflowVersion: Int?
+    public let roomWorkflowVersion: Int?
     public let operation: Operation
 
     public init(
         _ operation: Operation,
         expectedHostID: UUID? = nil,
         version: Int = AgentWorkflowWire.version,
-        projectWorkflowVersion: Int? = nil
+        roomWorkflowVersion: Int? = nil
     ) {
         self.version = version
         self.expectedHostID = expectedHostID
-        self.projectWorkflowVersion = projectWorkflowVersion
+        self.roomWorkflowVersion = roomWorkflowVersion
         self.operation = operation
     }
 
@@ -251,8 +251,8 @@ public struct AgentWorkflowDefinitionSummary: Codable, Equatable, Identifiable, 
     public let scenarioID: String?
     /// Stable role bindings supplied by Host list requests; older Hosts omit them.
     public let agentIDs: [AgentID]?
-    /// Optional Workspace Project binding for cross-Host Project workflows.
-    public let projectID: UUID?
+    /// Optional logical Workspace Room binding for cross-Host Room workflows.
+    public let roomID: UUID?
 
     public init(_ definition: AgentWorkflowDefinition) {
         self.init(definition, includingAgents: false)
@@ -266,7 +266,7 @@ public struct AgentWorkflowDefinitionSummary: Codable, Equatable, Identifiable, 
         self.tags = definition.tags
         self.scenarioID = definition.template?.scenarioID
         self.agentIDs = includingAgents ? definition.agents.filter { definition.agentInstanceIDs.contains($0.id) }.compactMap { definition.agentTargets?[$0.id]?.agentID } : nil
-        self.projectID = definition.projectID
+        self.roomID = definition.roomID
     }
 }
 
@@ -304,8 +304,8 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     public let initialTaskPreview: String?
     public let createdAt: Date
     public let authorizationExpiresAt: Date
-    /// Optional Workspace Project binding when this run spans multiple Hosts in a Project.
-    public let projectID: UUID?
+    /// Optional logical Workspace Room binding when this run spans multiple Hosts in a Room.
+    public let roomID: UUID?
 
     public init(_ run: AgentWorkflowRun) {
         self.init(run, includingAgents: false)
@@ -351,7 +351,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.initialTaskPreview = includingInitialTask ? NotificationContent.truncatedContext(run.definition.initialInput.text, maximumUTF8Bytes: 4 * 1_024) : nil
         self.createdAt = run.createdAt
         self.authorizationExpiresAt = run.authorizationExpiresAt
-        self.projectID = run.definition.projectID
+        self.roomID = run.definition.roomID
     }
 }
 
@@ -616,7 +616,7 @@ public struct AgentWorkflowResponse: Codable, Equatable, Sendable {
     public var uploadedOffset: Int?
     public var modelSnapshot: AgentModelSnapshot?
     public var launchCatalog: AgentWorkflowLaunchCatalog?
-    public var projectCatalog: AgentWorkflowProjectCatalog?
+    public var roomCatalog: AgentWorkflowRoomCatalog?
     public var remoteWorkflow: RemoteWorkflowResponse?
 
     public init(hostID: UUID) {
@@ -624,12 +624,12 @@ public struct AgentWorkflowResponse: Codable, Equatable, Sendable {
     }
 }
 
-// MARK: - Cross-Host Project Workflow Protocol (projectWorkflowVersion = 1)
+// MARK: - Cross-Host Room Workflow Protocol (roomWorkflowVersion = 1)
 
-/// Aggregated cross-Host catalog returned by a Coordinator Host for a Workspace Project,
+/// Aggregated cross-Host catalog returned by a Coordinator Host for a unified Workspace Room,
 /// allowing even a mobile Viewer paired only with the Coordinator Host to inspect eligible
-/// Project Agents across authorized Participant Hosts.
-public struct AgentWorkflowProjectCatalog: Codable, Equatable, Sendable {
+/// Room Agents across authorized Participant Hosts.
+public struct AgentWorkflowRoomCatalog: Codable, Equatable, Sendable {
     public struct HostStatus: Codable, Equatable, Identifiable, Sendable {
         public let hostID: UUID
         public let hostName: String
@@ -665,16 +665,16 @@ public struct AgentWorkflowProjectCatalog: Codable, Equatable, Sendable {
         }
     }
 
-    public let projectID: UUID
+    public let roomID: UUID
     public let instances: [AgentWorkflowInstance]
     public let hosts: [HostStatus]
 
     public init(
-        projectID: UUID,
+        roomID: UUID,
         instances: [AgentWorkflowInstance],
         hosts: [HostStatus]
     ) {
-        self.projectID = projectID
+        self.roomID = roomID
         self.instances = instances
         self.hosts = hosts
     }
@@ -712,7 +712,7 @@ public struct AgentWorkflowProjectCatalog: Codable, Equatable, Sendable {
 }
 
 public struct RemoteWorkflowAttachmentChunkRequest: Codable, Equatable, Sendable {
-    public let projectID: UUID
+    public let roomID: UUID
     public let runID: UUID
     public let invocationID: UUID
     public let attachment: AgentWorkflowAttachment
@@ -721,7 +721,7 @@ public struct RemoteWorkflowAttachmentChunkRequest: Codable, Equatable, Sendable
     public let isLast: Bool
 
     public init(
-        projectID: UUID,
+        roomID: UUID,
         runID: UUID,
         invocationID: UUID,
         attachment: AgentWorkflowAttachment,
@@ -729,7 +729,7 @@ public struct RemoteWorkflowAttachmentChunkRequest: Codable, Equatable, Sendable
         data: Data,
         isLast: Bool
     ) {
-        self.projectID = projectID
+        self.roomID = roomID
         self.runID = runID
         self.invocationID = invocationID
         self.attachment = attachment
@@ -740,7 +740,7 @@ public struct RemoteWorkflowAttachmentChunkRequest: Codable, Equatable, Sendable
 }
 
 public struct RemoteWorkflowDispatchRequest: Codable, Equatable, Sendable {
-    public let projectID: UUID
+    public let roomID: UUID
     public let runID: UUID
     public let invocation: AgentWorkflowInvocation
     public let instance: AgentWorkflowInstance
@@ -753,7 +753,7 @@ public struct RemoteWorkflowDispatchRequest: Codable, Equatable, Sendable {
     public let stagedAttachmentIDs: [UUID]?
 
     public init(
-        projectID: UUID,
+        roomID: UUID,
         runID: UUID,
         invocation: AgentWorkflowInvocation,
         instance: AgentWorkflowInstance,
@@ -765,7 +765,7 @@ public struct RemoteWorkflowDispatchRequest: Codable, Equatable, Sendable {
         authorizationExpiresAt: Date,
         stagedAttachmentIDs: [UUID]? = nil
     ) {
-        self.projectID = projectID
+        self.roomID = roomID
         self.runID = runID
         self.invocation = invocation
         self.instance = instance
@@ -786,7 +786,7 @@ public enum RemoteWorkflowControlAction: Codable, Equatable, Sendable {
 }
 
 public struct RemoteWorkflowProvisionRequest: Codable, Equatable, Sendable {
-    public let projectID: UUID
+    public let roomID: UUID
     public let runID: UUID
     public let roleID: UUID
     public let roleName: String
@@ -797,7 +797,7 @@ public struct RemoteWorkflowProvisionRequest: Codable, Equatable, Sendable {
     public let followedSession: AgentWorkflowSessionReference?
 
     public init(
-        projectID: UUID,
+        roomID: UUID,
         runID: UUID,
         roleID: UUID,
         roleName: String,
@@ -807,7 +807,7 @@ public struct RemoteWorkflowProvisionRequest: Codable, Equatable, Sendable {
         resolvedWorkingDirectory: String? = nil,
         followedSession: AgentWorkflowSessionReference? = nil
     ) {
-        self.projectID = projectID
+        self.roomID = roomID
         self.runID = runID
         self.roleID = roleID
         self.roleName = roleName
@@ -820,24 +820,24 @@ public struct RemoteWorkflowProvisionRequest: Codable, Equatable, Sendable {
 }
 
 public enum RemoteWorkflowRequest: Codable, Equatable, Sendable {
-    case catalog(projectID: UUID, runID: UUID? = nil)
-    case reserve(projectID: UUID, runID: UUID, agentIDs: [AgentID], authorizationExpiresAt: Date)
+    case catalog(roomID: UUID, runID: UUID? = nil)
+    case reserve(roomID: UUID, runID: UUID, agentIDs: [AgentID], authorizationExpiresAt: Date)
     case releaseReservation(runID: UUID)
     case stageAttachmentChunk(RemoteWorkflowAttachmentChunkRequest)
     case dispatchInvocation(RemoteWorkflowDispatchRequest)
     case invocationStatus(runID: UUID, invocationID: UUID)
     case invocationResultText(runID: UUID, invocationID: UUID, offset: Int)
-    case controlInvocation(projectID: UUID, runID: UUID, invocationID: UUID, action: RemoteWorkflowControlAction)
+    case controlInvocation(roomID: UUID, runID: UUID, invocationID: UUID, action: RemoteWorkflowControlAction)
     case provisionRole(RemoteWorkflowProvisionRequest)
-    case verifyCandidate(projectID: UUID, directory: String, manifestText: String)
+    case verifyCandidate(roomID: UUID, directory: String, manifestText: String)
     case launchModelCatalog(
-        projectID: UUID,
+        roomID: UUID,
         pluginID: String,
         providerID: String?,
         refresh: Bool,
         workingDirectory: String? = nil
     )
-    case instanceModels(projectID: UUID, instance: AgentWorkflowInstance, refresh: Bool)
+    case instanceModels(roomID: UUID, instance: AgentWorkflowInstance, refresh: Bool)
 
     public var isMutation: Bool {
         switch self {

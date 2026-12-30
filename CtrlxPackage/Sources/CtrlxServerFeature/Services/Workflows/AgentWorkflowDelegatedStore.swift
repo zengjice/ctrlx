@@ -9,11 +9,11 @@ extension AgentWorkflowInvocationStatus {
 }
 
 /// Participant-Host durable record of an active Coordinator Host's cross-Host
-/// Project Workflow reservation, persisted in `<stateRoot>/Workflows/delegated.json`.
+/// Room Workflow reservation, persisted in `<stateRoot>/Workflows/delegated.json`.
 public struct DelegatedWorkflowReservation: Codable, Equatable, Sendable {
     public let runID: UUID
     public let coordinatorPairID: String
-    public let projectID: UUID
+    public let roomID: UUID
     public var agentIDs: [AgentID]
     public var authorizationExpiresAt: Date
     public let createdAt: Date
@@ -21,14 +21,14 @@ public struct DelegatedWorkflowReservation: Codable, Equatable, Sendable {
     public init(
         runID: UUID,
         coordinatorPairID: String,
-        projectID: UUID,
+        roomID: UUID,
         agentIDs: [AgentID],
         authorizationExpiresAt: Date,
         createdAt: Date = Date()
     ) {
         self.runID = runID
         self.coordinatorPairID = coordinatorPairID
-        self.projectID = projectID
+        self.roomID = roomID
         self.agentIDs = agentIDs
         self.authorizationExpiresAt = authorizationExpiresAt
         self.createdAt = createdAt
@@ -54,7 +54,7 @@ public struct DelegatedWorkflowInvocation: Codable, Equatable, Sendable {
     public let runID: UUID
     public let invocationID: UUID
     public let coordinatorPairID: String
-    public let projectID: UUID
+    public let roomID: UUID
     public var instance: AgentWorkflowInstance
     public let delivery: AgentWorkflowDelivery
     public let nodeID: UUID
@@ -115,7 +115,7 @@ public struct DelegatedWorkflowInvocation: Codable, Equatable, Sendable {
 }
 
 struct DelegatedWorkflowArchive: Codable, Equatable, Sendable {
-    static let currentSchemaVersion = 1
+    static let currentSchemaVersion = 2
     var schemaVersion = Self.currentSchemaVersion
     let hostID: UUID
     var reservations: [UUID: DelegatedWorkflowReservation] = [:]
@@ -125,14 +125,14 @@ struct DelegatedWorkflowArchive: Codable, Equatable, Sendable {
     var revokedOrReleasedRunKeys: [String: Date]?
 }
 
-/// Durable Participant-Host store for cross-Host Project Workflow reservations and
+/// Durable Participant-Host store for cross-Host Room Workflow reservations and
 /// delegated invocations. Shares Agent occupancy with local `AgentWorkflowStore`
 /// and `AgentWorkflowInputGate`.
 actor AgentWorkflowDelegatedStore {
     private struct TrackedProvisioningPermit {
         let runID: UUID
         let coordinatorPairID: String
-        let projectID: UUID
+        let roomID: UUID
         let permit: AgentWorkflowWriteAuthorization
     }
 
@@ -144,15 +144,15 @@ actor AgentWorkflowDelegatedStore {
     private var attachmentsRoot: URL?
     private struct RevocationEvent {
         let sequence: UInt64
-        /// `nil` means full Coordinator revocation/unpair; non-nil lists the still-authorized Projects.
-        let keepingProjects: Set<UUID>?
+        /// `nil` means full Coordinator revocation/unpair; non-nil lists the still-authorized Rooms.
+        let keepingRooms: Set<UUID>?
     }
 
     private var writeAuthorizations: [UUID: [AgentWorkflowWriteAuthorization]] = [:]
     private var provisioningPermits: [TrackedProvisioningPermit] = []
     private var revokedOrReleasedRunKeys: Set<String> = []
     /// Per-Coordinator revocation event log closing in-flight `.reserve` / `.provisionRole` races
-    /// for revoked Projects without falsely rejecting still-authorized Projects when narrowing (#5b/#2).
+    /// for revoked Projects without falsely rejecting still-authorized Rooms when narrowing (#5b/#2).
     private var revocationSequence: UInt64 = 0
     private var revocationEventsByPairID: [String: [RevocationEvent]] = [:]
     private var stagingRunByInvocation: [UUID: UUID] = [:]
@@ -275,46 +275,46 @@ actor AgentWorkflowDelegatedStore {
         )
     }
 
-    private func wasProjectRevoked(
+    private func wasRoomRevoked(
         since epoch: UInt64,
         coordinatorPairID: String,
-        projectID: UUID
+        roomID: UUID
     ) -> Bool {
         guard let events = revocationEventsByPairID[coordinatorPairID] else { return false }
         return events.contains { event in
             guard event.sequence > epoch else { return false }
-            guard let keepingProjects = event.keepingProjects else { return true }
-            return !keepingProjects.contains(projectID)
+            guard let keepingRooms = event.keepingRooms else { return true }
+            return !keepingRooms.contains(roomID)
         }
     }
 
-    /// Returns whether `(runID, coordinatorPairID, projectID)` already owns a reservation
+    /// Returns whether `(runID, coordinatorPairID, roomID)` already owns a reservation
     /// (including expired reservations kept alive by active/uncertain invocations for renewal #5).
-    func hasReservation(runID: UUID, coordinatorPairID: String, projectID: UUID) throws -> Bool {
+    func hasReservation(runID: UUID, coordinatorPairID: String, roomID: UUID) throws -> Bool {
         let current = try load()
         guard let existing = current.reservations[runID] else { return false }
-        return existing.coordinatorPairID == coordinatorPairID && existing.projectID == projectID
+        return existing.coordinatorPairID == coordinatorPairID && existing.roomID == roomID
     }
 
     /// Returns the snapshotted Agent IDs reserved for an already-started Run so run-scoped
-    /// inspection/recovery continues even if a member was later moved out of the Project (#1/#9).
+    /// inspection/recovery continues even if a member was later moved out of the Room (#1/#9).
     func reservedAgentIDs(
         runID: UUID,
         coordinatorPairID: String,
-        projectID: UUID
+        roomID: UUID
     ) throws -> Set<AgentID>? {
         let current = try load()
         var ids: Set<AgentID> = []
         if
             let reservation = current.reservations[runID],
             reservation.coordinatorPairID == coordinatorPairID,
-            reservation.projectID == projectID {
+            reservation.roomID == roomID {
             ids.formUnion(reservation.agentIDs)
         }
         for invocation in current.invocations.values where
             invocation.runID == runID
                 && invocation.coordinatorPairID == coordinatorPairID
-                && invocation.projectID == projectID
+                && invocation.roomID == roomID
                 && isLiveOccupancyInvocation(invocation, in: current) {
             ids.insert(invocation.instance.agentID)
         }
@@ -359,13 +359,13 @@ actor AgentWorkflowDelegatedStore {
     }
 
     /// Atomically reserves `agentIDs` on this Participant Host for `runID`.
-    /// Idempotent for the exact same `(runID, coordinatorPairID, projectID, agentIDs)`.
+    /// Idempotent for the exact same `(runID, coordinatorPairID, roomID, agentIDs)`.
     /// Rejects if any requested Agent is already occupied locally or by another active reservation/invocation.
     @discardableResult
     func reserve(
         runID: UUID,
         coordinatorPairID: String,
-        projectID: UUID,
+        roomID: UUID,
         agentIDs: [AgentID],
         authorizationExpiresAt: Date,
         localOccupiedAgents: Set<AgentID>,
@@ -373,10 +373,10 @@ actor AgentWorkflowDelegatedStore {
         expectedRevocationEpoch: UInt64? = nil
     ) throws -> DelegatedWorkflowReservation {
         guard isStillAuthorized else {
-            throw AgentWorkflowError("Cross-Host Project Workflow delegation authorization was revoked.")
+            throw AgentWorkflowError("Cross-Host Room Workflow delegation authorization was revoked.")
         }
-        if let expectedRevocationEpoch, wasProjectRevoked(since: expectedRevocationEpoch, coordinatorPairID: coordinatorPairID, projectID: projectID) {
-            throw AgentWorkflowError("Cross-Host Project Workflow delegation authorization was revoked.")
+        if let expectedRevocationEpoch, wasRoomRevoked(since: expectedRevocationEpoch, coordinatorPairID: coordinatorPairID, roomID: roomID) {
+            throw AgentWorkflowError("Cross-Host Room Workflow delegation authorization was revoked.")
         }
         let refTime = now()
         guard authorizationExpiresAt > refTime else {
@@ -400,7 +400,7 @@ actor AgentWorkflowDelegatedStore {
         if var existing = updated.reservations[runID] {
             guard
                 existing.coordinatorPairID == coordinatorPairID,
-                existing.projectID == projectID,
+                existing.roomID == roomID,
                 requestedSet.isSubset(of: Set(existing.agentIDs)) else {
                 throw AgentWorkflowError("A conflicting cross-Host reservation already exists for this workflow run.")
             }
@@ -465,7 +465,7 @@ actor AgentWorkflowDelegatedStore {
         let reservation = DelegatedWorkflowReservation(
             runID: runID,
             coordinatorPairID: coordinatorPairID,
-            projectID: projectID,
+            roomID: roomID,
             agentIDs: agentIDs,
             authorizationExpiresAt: authorizationExpiresAt,
             createdAt: refTime
@@ -480,16 +480,16 @@ actor AgentWorkflowDelegatedStore {
     func authorizeProvisioning(
         runID: UUID,
         coordinatorPairID: String,
-        projectID: UUID,
+        roomID: UUID,
         expiresAt: Date,
         isStillAuthorized: Bool,
         expectedRevocationEpoch: UInt64? = nil
     ) throws -> AgentWorkflowWriteAuthorization {
         guard isStillAuthorized else {
-            throw AgentWorkflowError("Cross-Host Project Workflow delegation authorization was revoked.")
+            throw AgentWorkflowError("Cross-Host Room Workflow delegation authorization was revoked.")
         }
-        if let expectedRevocationEpoch, wasProjectRevoked(since: expectedRevocationEpoch, coordinatorPairID: coordinatorPairID, projectID: projectID) {
-            throw AgentWorkflowError("Cross-Host Project Workflow delegation authorization was revoked.")
+        if let expectedRevocationEpoch, wasRoomRevoked(since: expectedRevocationEpoch, coordinatorPairID: coordinatorPairID, roomID: roomID) {
+            throw AgentWorkflowError("Cross-Host Room Workflow delegation authorization was revoked.")
         }
         let refTime = now()
         guard expiresAt > refTime else {
@@ -500,7 +500,7 @@ actor AgentWorkflowDelegatedStore {
             throw AgentWorkflowError("This cross-Host workflow run was already ended or revoked.")
         }
         if let existing = current.reservations[runID] {
-            guard existing.coordinatorPairID == coordinatorPairID, existing.projectID == projectID else {
+            guard existing.coordinatorPairID == coordinatorPairID, existing.roomID == roomID else {
                 throw AgentWorkflowError("Cannot provision a role for a reservation belonging to another Coordinator Host.")
             }
         }
@@ -509,7 +509,7 @@ actor AgentWorkflowDelegatedStore {
             TrackedProvisioningPermit(
                 runID: runID,
                 coordinatorPairID: coordinatorPairID,
-                projectID: projectID,
+                roomID: roomID,
                 permit: permit
             )
         )
@@ -519,7 +519,7 @@ actor AgentWorkflowDelegatedStore {
     func isProvisioningActive(
         runID: UUID,
         coordinatorPairID: String,
-        projectID: UUID,
+        roomID: UUID,
         permit: AgentWorkflowWriteAuthorization,
         isStillAuthorized: Bool
     ) -> Bool {
@@ -529,7 +529,7 @@ actor AgentWorkflowDelegatedStore {
             return false
         }
         return provisioningPermits.contains {
-            $0.permit === permit && $0.runID == runID && $0.coordinatorPairID == coordinatorPairID && $0.projectID == projectID
+            $0.permit === permit && $0.runID == runID && $0.coordinatorPairID == coordinatorPairID && $0.roomID == roomID
         }
     }
 
@@ -541,16 +541,16 @@ actor AgentWorkflowDelegatedStore {
         _ agentID: AgentID,
         runID: UUID,
         coordinatorPairID: String,
-        projectID: UUID,
+        roomID: UUID,
         authorizationExpiresAt: Date,
         isStillAuthorized: Bool = true,
         expectedRevocationEpoch: UInt64? = nil
     ) throws {
         guard isStillAuthorized else {
-            throw AgentWorkflowError("Cross-Host Project Workflow delegation authorization was revoked.")
+            throw AgentWorkflowError("Cross-Host Room Workflow delegation authorization was revoked.")
         }
-        if let expectedRevocationEpoch, wasProjectRevoked(since: expectedRevocationEpoch, coordinatorPairID: coordinatorPairID, projectID: projectID) {
-            throw AgentWorkflowError("Cross-Host Project Workflow delegation authorization was revoked.")
+        if let expectedRevocationEpoch, wasRoomRevoked(since: expectedRevocationEpoch, coordinatorPairID: coordinatorPairID, roomID: roomID) {
+            throw AgentWorkflowError("Cross-Host Room Workflow delegation authorization was revoked.")
         }
         guard agentID.hostID == hostID else {
             throw AgentWorkflowError("The provisioned Agent does not belong to this Participant Host.")
@@ -576,7 +576,7 @@ actor AgentWorkflowDelegatedStore {
         defer { inputGate?.releaseDelegatedWorkflowClaim(claimID: claimID) }
 
         if var existing = updated.reservations[runID] {
-            guard existing.coordinatorPairID == coordinatorPairID, existing.projectID == projectID else {
+            guard existing.coordinatorPairID == coordinatorPairID, existing.roomID == roomID else {
                 throw AgentWorkflowError("Cannot update a reservation belonging to another Coordinator Host.")
             }
             if !existing.agentIDs.contains(agentID) {
@@ -588,7 +588,7 @@ actor AgentWorkflowDelegatedStore {
             updated.reservations[runID] = DelegatedWorkflowReservation(
                 runID: runID,
                 coordinatorPairID: coordinatorPairID,
-                projectID: projectID,
+                roomID: roomID,
                 agentIDs: [agentID],
                 authorizationExpiresAt: authorizationExpiresAt,
                 createdAt: refTime
@@ -647,10 +647,10 @@ actor AgentWorkflowDelegatedStore {
     /// set narrowed (#2). Removes disallowed reservations and immediately revokes all
     /// tracked in-flight write and provisioning authorizations so suspended writers/launchers
     /// never touch the terminal or launch a new Agent.
-    func revokeCoordinator(pairID: String, keepingProjects: Set<UUID>? = nil) throws {
+    func revokeCoordinator(pairID: String, keepingRooms: Set<UUID>? = nil) throws {
         revocationSequence &+= 1
-        let event = RevocationEvent(sequence: revocationSequence, keepingProjects: keepingProjects)
-        if keepingProjects == nil {
+        let event = RevocationEvent(sequence: revocationSequence, keepingRooms: keepingRooms)
+        if keepingRooms == nil {
             revocationEventsByPairID[pairID] = [event]
         } else {
             revocationEventsByPairID[pairID, default: []].append(event)
@@ -662,22 +662,22 @@ actor AgentWorkflowDelegatedStore {
             updated.reservations.values
                 .filter { reservation in
                     guard reservation.coordinatorPairID == pairID else { return false }
-                    if let keepingProjects {
-                        return !keepingProjects.contains(reservation.projectID)
+                    if let keepingRooms {
+                        return !keepingRooms.contains(reservation.roomID)
                     }
                     return true
                 }
                 .map(\.runID)
         )
         for entry in provisioningPermits where entry.coordinatorPairID == pairID {
-            let isRevokedProject = keepingProjects.map { !$0.contains(entry.projectID) } ?? true
-            guard isRevokedProject else { continue }
+            let isRevokedRoom = keepingRooms.map { !$0.contains(entry.roomID) } ?? true
+            guard isRevokedRoom else { continue }
             entry.permit.revoke()
             revokedRunIDs.insert(entry.runID)
         }
         provisioningPermits.removeAll { entry in
             guard entry.coordinatorPairID == pairID else { return false }
-            return keepingProjects.map { !$0.contains(entry.projectID) } ?? true
+            return keepingRooms.map { !$0.contains(entry.roomID) } ?? true
         }
         for runID in revokedRunIDs {
             recordRevokedOrReleased(coordinatorPairID: pairID, runID: runID, in: &updated, at: refTime)
@@ -687,12 +687,12 @@ actor AgentWorkflowDelegatedStore {
             }
         }
         for (id, var invocation) in updated.invocations where invocation.coordinatorPairID == pairID {
-            let isRevokedProject: Bool = if let keepingProjects {
-                !keepingProjects.contains(invocation.projectID)
+            let isRevokedRoom: Bool = if let keepingRooms {
+                !keepingRooms.contains(invocation.roomID)
             } else {
                 true
             }
-            guard isRevokedProject else { continue }
+            guard isRevokedRoom else { continue }
             let wasRecorded = updated.revokedOrReleasedRunKeys?[runKey(coordinatorPairID: pairID, runID: invocation.runID)] != nil
             recordRevokedOrReleased(coordinatorPairID: pairID, runID: invocation.runID, in: &updated, at: refTime)
             if !wasRecorded {
@@ -737,12 +737,12 @@ actor AgentWorkflowDelegatedStore {
         sweepOrphanedAttachmentDirectories(olderThan: 60)
     }
 
-    /// Verifies that an active reservation exists for `(runID, coordinatorPairID, projectID)`
+    /// Verifies that an active reservation exists for `(runID, coordinatorPairID, roomID)`
     /// before staging attachments or dispatching work.
     func hasActiveReservation(
         runID: UUID,
         coordinatorPairID: String,
-        projectID: UUID,
+        roomID: UUID,
         at timestamp: Date? = nil
     ) throws -> Bool {
         let current = try load()
@@ -750,7 +750,7 @@ actor AgentWorkflowDelegatedStore {
         guard
             let reservation = current.reservations[runID],
             reservation.coordinatorPairID == coordinatorPairID,
-            reservation.projectID == projectID,
+            reservation.roomID == roomID,
             reservation.authorizationExpiresAt > refTime else {
             return false
         }
@@ -777,20 +777,20 @@ actor AgentWorkflowDelegatedStore {
         runID: UUID,
         invocationID: UUID,
         coordinatorPairID: String,
-        projectID: UUID,
+        roomID: UUID,
         allowedStatuses: Set<AgentWorkflowInvocationStatus>,
         numberOfWrites: Int = 1,
         isStillAuthorized: Bool
     ) throws -> AgentWorkflowWriteAuthorization {
         guard isStillAuthorized else {
-            throw AgentWorkflowInputNotWritten(reason: "Cross-Host Project Workflow delegation authorization was revoked. Nothing was sent.")
+            throw AgentWorkflowInputNotWritten(reason: "Cross-Host Room Workflow delegation authorization was revoked. Nothing was sent.")
         }
         let refTime = now()
         let current = try load()
         guard
             let reservation = current.reservations[runID],
             reservation.coordinatorPairID == coordinatorPairID,
-            reservation.projectID == projectID,
+            reservation.roomID == roomID,
             reservation.authorizationExpiresAt > refTime else {
             throw AgentWorkflowInputNotWritten(reason: "This cross-Host workflow run is no longer active or its reservation was released. Nothing was sent.")
         }
@@ -798,7 +798,7 @@ actor AgentWorkflowDelegatedStore {
             let invocation = current.invocations[invocationID],
             invocation.runID == runID,
             invocation.coordinatorPairID == coordinatorPairID,
-            invocation.projectID == projectID,
+            invocation.roomID == roomID,
             allowedStatuses.contains(invocation.status),
             invocation.authorizationExpiresAt > refTime else {
             throw AgentWorkflowInputNotWritten(reason: "This delegated workflow step is no longer active. Nothing was sent.")
@@ -823,11 +823,11 @@ actor AgentWorkflowDelegatedStore {
     }
 
     /// Returns whether `directory` matches an active reserved Agent or delegated invocation
-    /// workspace for `(coordinatorPairID, projectID)` (#1).
+    /// workspace for `(coordinatorPairID, roomID)` (#1).
     func isAuthorizedCandidateDirectory(
         _ directory: String,
         coordinatorPairID: String,
-        projectID: UUID,
+        roomID: UUID,
         catalogInstances: [AgentWorkflowInstance]
     ) throws -> Bool {
         let normalizedTarget = AgentWorkflowDirectoryPath.normalize(directory, homeDirectory: nil)
@@ -837,12 +837,12 @@ actor AgentWorkflowDelegatedStore {
         var reservedAgents: Set<AgentID> = []
         for reservation in current.reservations.values where
             reservation.coordinatorPairID == coordinatorPairID
-                && reservation.projectID == projectID
+                && reservation.roomID == roomID
                 && reservation.authorizationExpiresAt > refTime {
             reservedAgents.formUnion(reservation.agentIDs)
         }
         for invocation in current.invocations.values where
-            invocation.coordinatorPairID == coordinatorPairID && invocation.projectID == projectID {
+            invocation.coordinatorPairID == coordinatorPairID && invocation.roomID == roomID {
             let norm = AgentWorkflowDirectoryPath.normalize(invocation.instance.workingDirectory, homeDirectory: nil)
             if !norm.isEmpty, norm == normalizedTarget {
                 return true
@@ -883,7 +883,7 @@ actor AgentWorkflowDelegatedStore {
         guard
             let reservation = updated.reservations[request.runID],
             reservation.coordinatorPairID == coordinatorPairID,
-            reservation.projectID == request.projectID,
+            reservation.roomID == request.roomID,
             reservation.agentIDs.contains(request.instance.agentID),
             reservation.authorizationExpiresAt > refTime else {
             throw AgentWorkflowError("This Agent is not reserved for the cross-Host workflow run.")
@@ -899,7 +899,7 @@ actor AgentWorkflowDelegatedStore {
             runID: request.runID,
             invocationID: request.invocation.id,
             coordinatorPairID: coordinatorPairID,
-            projectID: request.projectID,
+            roomID: request.roomID,
             instance: request.instance,
             delivery: request.invocation.delivery,
             nodeID: request.invocation.nodeID,
@@ -993,14 +993,14 @@ actor AgentWorkflowDelegatedStore {
         runID: UUID,
         invocationID: UUID,
         coordinatorPairID: String,
-        projectID: UUID
+        roomID: UUID
     ) throws -> DelegatedWorkflowInvocation {
         var updated = try load()
         guard
             var invocation = updated.invocations[invocationID],
             invocation.runID == runID,
             invocation.coordinatorPairID == coordinatorPairID,
-            invocation.projectID == projectID else {
+            invocation.roomID == roomID else {
             throw AgentWorkflowError("Delegated workflow invocation not found.")
         }
         let wasDispatched = revokeWriteAuthorizations(forInvocationID: invocationID)
@@ -1382,7 +1382,20 @@ actor AgentWorkflowDelegatedStore {
             inputGate?.reserveDelegatedWorkflowAgents([])
             return empty
         }
-        var loaded = try JSONDecoder().decode(DelegatedWorkflowArchive.self, from: Data(contentsOf: fileURL))
+        let rawData = try Data(contentsOf: fileURL)
+        // Retired trial v1 Project delegated workflow archives are reset cleanly on upgrade
+        // (paired devices remain paired; cross-Host Room Workflows require explicit re-authorization).
+        struct SchemaProbe: Decodable {
+            let schemaVersion: Int
+            let hostID: UUID
+        }
+        if let probe = try? JSONDecoder().decode(SchemaProbe.self, from: rawData), probe.schemaVersion == 1, probe.hostID == hostID {
+            let empty = DelegatedWorkflowArchive(hostID: hostID)
+            try commit(empty)
+            inputGate?.reserveDelegatedWorkflowAgents([])
+            return empty
+        }
+        var loaded = try JSONDecoder().decode(DelegatedWorkflowArchive.self, from: rawData)
         guard loaded.schemaVersion == DelegatedWorkflowArchive.currentSchemaVersion, loaded.hostID == hostID else {
             throw AgentWorkflowError("The saved delegated workflow state belongs to another Host or uses an unsupported format.")
         }

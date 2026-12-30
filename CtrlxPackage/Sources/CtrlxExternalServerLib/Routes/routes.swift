@@ -23,7 +23,7 @@ func routes(_ app: Application) throws {
     // API routes group
     let api = app.grouped("api")
     try api.register(collection: RelayAccessController())
-    try api.register(collection: RelayProjectsController())
+    try api.register(collection: RelayRoomsController())
     try api.register(collection: RelaySpeedTestController())
 
     // Register controllers

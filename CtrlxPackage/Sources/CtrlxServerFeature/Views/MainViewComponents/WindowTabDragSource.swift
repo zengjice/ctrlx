@@ -8,17 +8,42 @@ struct WindowTabDragSource: NSViewRepresentable {
     let tab: TabDragPayload
     let label: String
     let sessionName: String?
+    let explicitDrag: WorkbenchTabDrag?
+    let allowsDetach: Bool
     let detach: (CGPoint) -> Void
     @Environment(\.workbenchTabContext) private var tabContext
 
-    init(windowID: String, label: String, sessionName: String? = nil, detach: @escaping (CGPoint) -> Void) {
-        self.init(tab: .window(windowID), label: label, sessionName: sessionName, detach: detach)
+    init(
+        windowID: String,
+        label: String,
+        sessionName: String? = nil,
+        explicitDrag: WorkbenchTabDrag? = nil,
+        allowsDetach: Bool = true,
+        detach: @escaping (CGPoint) -> Void
+    ) {
+        self.init(
+            tab: .window(windowID),
+            label: label,
+            sessionName: sessionName,
+            explicitDrag: explicitDrag,
+            allowsDetach: allowsDetach,
+            detach: detach
+        )
     }
 
-    init(tab: TabDragPayload, label: String, sessionName: String? = nil, detach: @escaping (CGPoint) -> Void) {
+    init(
+        tab: TabDragPayload,
+        label: String,
+        sessionName: String? = nil,
+        explicitDrag: WorkbenchTabDrag? = nil,
+        allowsDetach: Bool = true,
+        detach: @escaping (CGPoint) -> Void
+    ) {
         self.tab = tab
         self.label = label
         self.sessionName = sessionName
+        self.explicitDrag = explicitDrag
+        self.allowsDetach = allowsDetach
         self.detach = detach
     }
 
@@ -30,6 +55,8 @@ struct WindowTabDragSource: NSViewRepresentable {
         view.tab = tab
         view.label = label
         view.sessionName = sessionName
+        view.explicitDrag = explicitDrag
+        view.allowsDetach = allowsDetach
         view.dragContext = tabContext
         view.detach = detach
     }
@@ -131,9 +158,12 @@ struct WindowTabDragSource: NSViewRepresentable {
         var tab = TabDragPayload.window("")
         var label = ""
         var sessionName: String?
+        var explicitDrag: WorkbenchTabDrag?
+        var allowsDetach = true
         var dragContext: WorkbenchTabContext?
         private(set) weak static var activeTab: DragView?
         private(set) var roomDrag: SidebarTabDrag?
+        private(set) var workbenchDrag: WorkbenchTabDrag?
         weak var sidebar: SidebarAgentTabDrop.DropView?
         var detach: ((CGPoint) -> Void)?
         private var monitor: Any?
@@ -221,7 +251,7 @@ struct WindowTabDragSource: NSViewRepresentable {
                 } else {
                     let data = try JSONEncoder().encode(tab)
                     item.setData(data, forType: NSPasteboard.PasteboardType(UTType.ctrlxTabDrag.identifier))
-                    let drag = dragContext?.drag(tab)
+                    let drag = explicitDrag ?? dragContext?.drag(tab)
                     if let drag {
                         try item.setData(JSONEncoder().encode(drag), forType: NSPasteboard.PasteboardType(UTType.ctrlxWorkbenchTab.identifier))
                     }
@@ -248,7 +278,8 @@ struct WindowTabDragSource: NSViewRepresentable {
         }
 
         func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
-            let canDetachHere = detach != nil
+            let canDetachHere = allowsDetach
+                && detach != nil
                 && !cancelled
                 && sidebar?.containsScreenPoint(screenPoint) != true
                 && WindowTabDragSource.shouldDetach(
@@ -262,8 +293,11 @@ struct WindowTabDragSource: NSViewRepresentable {
         }
 
         func beginTabDrag(_ drag: WorkbenchTabDrag?) {
-            if let drag, let options = dragContext?.roomMoveOptions(drag) {
+            workbenchDrag = drag
+            if explicitDrag == nil, let drag, let options = dragContext?.roomMoveOptions(drag) {
                 roomDrag = SidebarTabDrag(drag: drag, options: options)
+            } else {
+                roomDrag = nil
             }
             Self.activeTab = self
             WorkbenchTabDrag.active = (tab, drag)
@@ -286,6 +320,7 @@ struct WindowTabDragSource: NSViewRepresentable {
                 Self.activeTab = nil
                 WorkbenchTabDrag.active = nil
                 roomDrag = nil
+                workbenchDrag = nil
                 let overSidebar = sidebar?.containsScreenPoint(release) == true
                 sidebar?.clear()
                 sidebar = nil
@@ -295,6 +330,7 @@ struct WindowTabDragSource: NSViewRepresentable {
                 }
             }
             if
+                allowsDetach,
                 WindowTabDragSource.shouldDetach(
                     operation: operation,
                     cancelled: cancelled,

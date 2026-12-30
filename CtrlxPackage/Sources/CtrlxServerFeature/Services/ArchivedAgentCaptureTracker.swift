@@ -10,6 +10,30 @@ struct TmuxCloseArchiveRequest: Sendable {
     let identity: UUID?
     let skipArchive: Bool
     let archiveNote: String?
+    let refreshBeforePhysicalCloseCheck: (@MainActor @Sendable () async throws -> Void)?
+    let beforePhysicalCloseCheck: (@MainActor @Sendable () throws -> Void)?
+
+    init(
+        kind: WorkspaceRecoveryCloseRequest.Kind,
+        target: String,
+        serverID: String?,
+        runtimeID: String?,
+        identity: UUID?,
+        skipArchive: Bool,
+        archiveNote: String?,
+        refreshBeforePhysicalCloseCheck: (@MainActor @Sendable () async throws -> Void)? = nil,
+        beforePhysicalCloseCheck: (@MainActor @Sendable () throws -> Void)? = nil
+    ) {
+        self.kind = kind
+        self.target = target
+        self.serverID = serverID
+        self.runtimeID = runtimeID
+        self.identity = identity
+        self.skipArchive = skipArchive
+        self.archiveNote = archiveNote
+        self.refreshBeforePhysicalCloseCheck = refreshBeforePhysicalCloseCheck
+        self.beforePhysicalCloseCheck = beforePhysicalCloseCheck
+    }
 }
 
 /// Tracks verified coding-agent session identities and lightweight display metadata

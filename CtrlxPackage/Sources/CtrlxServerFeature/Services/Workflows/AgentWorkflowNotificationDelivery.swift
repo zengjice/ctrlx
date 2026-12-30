@@ -91,14 +91,14 @@ extension AgentWorkflowStore {
     @discardableResult
     func acknowledgeCompletedNotifications(
         upToSequence: UInt64,
-        includeProjectWorkflows: Bool = true,
+        includeRoomWorkflows: Bool = true,
         now: Date = Date()
     ) throws -> Int {
         var archive = try snapshot()
         guard var notifications = archive.notifications, !notifications.isEmpty else { return 0 }
         let completedRunIDs = Set(
             archive.runs.lazy
-                .filter { $0.status == .completed && (includeProjectWorkflows || $0.definition.projectID == nil) }
+                .filter { $0.status == .completed && (includeRoomWorkflows || $0.definition.roomID == nil) }
                 .map(\.id)
         )
         var acknowledged = 0

@@ -1,3 +1,4 @@
+import CtrlxNetworking
 import Foundation
 
 /// Groups local tmux panes (PaneInfo) that belong to the same window.
@@ -32,6 +33,44 @@ public struct LocalTmuxWindow: Identifiable, Sendable, Hashable {
     /// The active pane in this window, or the first pane if none is active
     public var activePane: PaneInfo? {
         panes.first(where: \.isActive) ?? panes.first
+    }
+
+    /// Returns a pane-isolated slice containing only `paneID` so multi-pane tmux
+    /// windows whose panes belong to different unified Rooms never render sibling
+    /// panes from another Room.
+    public func scopedToPane(paneID: String) -> LocalTmuxWindow? {
+        guard let target = panes.first(where: { $0.paneId == paneID }) else { return nil }
+        guard panes.count > 1 else { return self }
+        return LocalTmuxWindow(
+            id: id,
+            sessionName: sessionName,
+            windowIndex: windowIndex,
+            windowName: windowName,
+            windowLayout: "",
+            isWindowActive: isWindowActive,
+            panes: [target]
+        )
+    }
+
+    /// Returns a copy excluding any pane whose durable `AgentID(hostID, paneID)` is
+    /// already claimed by a unified `WorkspaceRoom`, or `nil` if no unclaimed panes remain.
+    public func excludingClaimedPanes(hostID: UUID?, claimedAgentIDs: Set<AgentID>) -> LocalTmuxWindow? {
+        guard let hostID, !claimedAgentIDs.isEmpty else { return self }
+        let remaining = panes.filter { pane in
+            guard let paneUUID = pane.workspaceIdentity?.paneID else { return true }
+            return !claimedAgentIDs.contains(AgentID(hostID: hostID, paneID: paneUUID))
+        }
+        guard !remaining.isEmpty else { return nil }
+        guard remaining.count != panes.count else { return self }
+        return LocalTmuxWindow(
+            id: id,
+            sessionName: sessionName,
+            windowIndex: windowIndex,
+            windowName: windowName,
+            windowLayout: remaining.count == 1 ? "" : windowLayout,
+            isWindowActive: isWindowActive,
+            panes: remaining
+        )
     }
 
     /// Groups panes by window and returns sorted windows

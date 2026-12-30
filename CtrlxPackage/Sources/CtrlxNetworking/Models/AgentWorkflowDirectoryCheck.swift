@@ -203,7 +203,7 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
         let activeRoleIDs = definition.agentInstanceIDs
         let activeRoles = definition.agents.filter { activeRoleIDs.contains($0.id) }
         let rawTarget = definition.normalizedWorkingDirectoryInput
-        let isCrossHostProject = definition.projectID != nil
+        let isCrossHostRoom = definition.roomID != nil
         let coordinatorHome = homeDirectoriesByHostID[definition.hostID] ?? homeDirectory
         let normalizedTarget: String? = if let rawTarget {
             nonEmpty(AgentWorkflowDirectoryPath.normalize(rawTarget, homeDirectory: coordinatorHome))
@@ -242,7 +242,7 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
                 let roleHome = homeDirectoriesByHostID[specHostID] ?? (specHostID == definition.hostID ? coordinatorHome : nil)
                 let sessionServer = spec.session?.serverID ?? ""
                 let sessionID = spec.session?.sessionID.uuidString ?? ""
-                let token = if isCrossHostProject || spec.hostID != nil {
+                let token = if isCrossHostRoom || spec.hostID != nil {
                     "auto:\(specHostID.uuidString):\(spec.pluginID):\(spec.destination.rawValue):\(sessionServer):\(sessionID)"
                 } else {
                     "auto:\(spec.pluginID):\(spec.destination.rawValue):\(sessionServer):\(sessionID)"
@@ -290,11 +290,11 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
             }
         }
 
-        // For cross-Host Project workflows, compare peer working directories within each
+        // For cross-Host Room workflows, compare peer working directories within each
         // owning Host separately so distinct machine home paths (/Users/alice vs /Users/bob)
         // never trigger false mismatches across different Macs.
         var mismatchedHostIDs: Set<UUID> = []
-        if isCrossHostProject {
+        if isCrossHostRoom {
             var dirsByHost: [UUID: Set<String>] = [:]
             for entry in resolved {
                 if let norm = entry.normalizedDirectory {
@@ -305,7 +305,7 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
                 mismatchedHostIDs.insert(hID)
             }
         }
-        let hasCrossRoleMismatch = isCrossHostProject ? !mismatchedHostIDs.isEmpty : distinct.count > 1
+        let hasCrossRoleMismatch = isCrossHostRoom ? !mismatchedHostIDs.isEmpty : distinct.count > 1
         let deviatesFromTargetDirectory = normalizedTarget != nil
             && resolved.contains { entry in
                 guard let norm = entry.normalizedDirectory else { return false }
@@ -320,7 +320,7 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
             let hostTarget = rawTarget.flatMap {
                 nonEmpty(AgentWorkflowDirectoryPath.normalize($0, homeDirectory: homeDirectoriesByHostID[entry.hostID] ?? coordinatorHome))
             } ?? normalizedTarget
-            let differsFromPeers = isCrossHostProject
+            let differsFromPeers = isCrossHostRoom
                 ? (mismatchedHostIDs.contains(entry.hostID) && entry.normalizedDirectory != nil)
                 : (hasCrossRoleMismatch && entry.normalizedDirectory != nil)
             return RoleDirectory(
@@ -331,7 +331,7 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
                 normalizedDirectory: entry.normalizedDirectory,
                 differsFromTarget: hostTarget != nil && entry.normalizedDirectory != nil && entry.normalizedDirectory != hostTarget,
                 differsFromPeers: differsFromPeers,
-                hostID: isCrossHostProject ? entry.hostID : nil
+                hostID: isCrossHostRoom ? entry.hostID : nil
             )
         }
 

@@ -79,7 +79,7 @@ final public class ConnectedViewer: Identifiable {
     /// Current connection state
     public private(set) var state: ConnectionState = .disconnected
 
-    public var onProjectsChanged: (@MainActor @Sendable (Int) -> Void)?
+    public var onRoomsChanged: (@MainActor @Sendable (Int) -> Void)?
 
     /// Live verified partner E2EE key identity for the current connection.
     public var livePartnerIdentity: (publicKey: String, keyID: String)? {
@@ -1571,9 +1571,9 @@ final public class ConnectedViewer: Identifiable {
             relayTransportConfig = config
             await applyNegotiatedTransportConfig()
 
-        case let .projectsChanged(change):
+        case let .roomsChanged(change):
             guard connectionGeneration.isCurrent(generation) else { return }
-            onProjectsChanged?(change.revision)
+            onRoomsChanged?(change.revision)
 
         case let .error(errorMessage):
             if let failure = errorMessage.relayAccess {

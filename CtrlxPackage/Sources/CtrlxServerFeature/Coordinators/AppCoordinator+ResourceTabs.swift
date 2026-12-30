@@ -273,13 +273,153 @@ extension AppCoordinator {
         let panes = tmuxService.layoutPanes
         if agentNotes.hasReadableCatalog, workspaceRecoveryReady, tmuxService.hasAuthoritativePaneSnapshot, panes.allSatisfy({ $0.workspaceIdentity != nil }) {
             var retainedRooms = Set(tmuxService.resourceRooms.map(\.id))
+            // Keep in-flight closing resource rooms retained for Notes reconciliation until
+            // close succeeds and removes the session, so a rolled-back close never loses Notes (#3).
+            retainedRooms.formUnion(resourceRooms.sessions.compactMap { resourceRooms.isClosing($0.id) ? $0.id : nil })
             if let recovery = workspaceRecovery, recovery.phase != .ready || recovery.snapshot?.recovery != nil {
                 retainedRooms.formUnion(recovery.snapshot?.sessions.map(\.id) ?? [])
             }
+            let allowPruning: Bool
+            let ownedWorkspaceRoomIDs: Set<UUID>
+            let workspaceSourceKey: String?
+            if let localHostID = workspaceRecovery?.hostID {
+                ownedWorkspaceRoomIDs = workspaceRoomStore.notesRoomIDs(ownedBy: localHostID)
+                retainedRooms.formUnion(ownedWorkspaceRoomIDs)
+                workspaceSourceKey = workspaceRoomStore.notesReconcileSourceKey
+                // Retain per-`(sourceKey, roomID)` promotion observations as long as their durable
+                // pin remains in `AgentNotesStore` so concurrent Primary Hosts or transient source
+                // switches never wipe superseded-snapshot tracking (#11).
+                sameSourcePromotedNoteObservedAt = sameSourcePromotedNoteObservedAt.filter { key, _ in
+                    agentNotes.hasExternalPromotedWorkspaceSource(
+                        for: RoomNoteScope(hostID: nil, roomID: key.roomID),
+                        matching: key.sourceKey
+                    )
+                }
+                verifiedAbsentSameSourceNoteRooms = verifiedAbsentSameSourceNoteRooms.filter { key, _ in
+                    agentNotes.hasExternalPromotedWorkspaceSource(
+                        for: RoomNoteScope(hostID: nil, roomID: key.roomID),
+                        matching: key.sourceKey
+                    )
+                }
+                // Retain same-source promotion pins persisted in `AgentNotesStore` without deleting
+                // durable pins on arrival (preserving external access if this Host later switches
+                // away) and without letting a stale pre-delete Room snapshot retire a new pin (#11).
+                if let workspaceSourceKey, !workspaceSourceKey.isEmpty {
+                    let activePinnedIDs = agentNotes.promotedRoomIDs(forSourceKey: workspaceSourceKey, hostID: nil)
+                    let currentTime = sameSourcePromotedNoteClock()
+                    let isAuthoritative = workspaceRoomStore.isAuthoritativeForNotesReconcile
+                    for roomID in activePinnedIDs {
+                        let key = SameSourcePromotionKey(sourceKey: workspaceSourceKey, roomID: roomID)
+                        let liveRoom = workspaceRoomStore.room(id: roomID)
+                        var observation: SameSourcePromotionObservation
+                        if let existing = sameSourcePromotedNoteObservedAt[key] {
+                            observation = existing
+                        } else {
+                            observation = SameSourcePromotionObservation(
+                                sourceKey: workspaceSourceKey,
+                                observedAt: currentTime,
+                                supersededCreatedAt: nil,
+                                supersededRoomRevision: nil,
+                                sawAbsentSincePin: false,
+                                landed: isAuthoritative && liveRoom != nil
+                            )
+                        }
+                        if let liveRoom {
+                            let snapshotPostDatesPin = workspaceRoomStore.authoritativeSnapshotRequestEpoch >= observation.requiredSnapshotEpoch
+                            if !observation.landed, isAuthoritative, snapshotPostDatesPin {
+                                let isNewRoomInstance: Bool = if let oldCreatedAt = observation.supersededCreatedAt {
+                                    observation.sawAbsentSincePin
+                                        || liveRoom.createdAt != oldCreatedAt
+                                        || (observation.supersededRoomRevision.map { liveRoom.revision < $0 } ?? false)
+                                } else {
+                                    true
+                                }
+                                if isNewRoomInstance {
+                                    observation.landed = true
+                                }
+                            }
+                            sameSourcePromotedNoteObservedAt[key] = observation
+                            if !observation.landed {
+                                retainedRooms.insert(roomID)
+                            }
+                            continue
+                        }
+                        if isAuthoritative, workspaceRoomStore.authoritativeSnapshotRequestEpoch >= observation.requiredSnapshotEpoch {
+                            observation.sawAbsentSincePin = true
+                        }
+                        sameSourcePromotedNoteObservedAt[key] = observation
+                        if observation.landed {
+                            // Genuine post-landing deletion: allow reconcile to prune activeKey.
+                            continue
+                        }
+                        if
+                            let verifiedAt = verifiedAbsentSameSourceNoteRooms[key],
+                            verifiedAt >= observation.observedAt {
+                            continue
+                        }
+                        retainedRooms.insert(roomID)
+                        if
+                            isAuthoritative,
+                            currentTime.timeIntervalSince(observation.observedAt) >= Self.sameSourcePromotedNoteProtectionTTL,
+                            !inFlightSameSourcePinVerifications.contains(key) {
+                            scheduleExpiredSameSourcePinVerification(
+                                roomID: roomID,
+                                expectedSourceKey: workspaceSourceKey,
+                                observedAt: observation.observedAt
+                            )
+                        }
+                    }
+                }
+                // Never prune persisted Notes while unified Room metadata is initializing,
+                // switching accounts, unconfigured, stale behind a newer revision hint,
+                // or running on an offline cache.
+                allowPruning = workspaceRoomStore.isAuthoritativeForNotesReconcile
+            } else {
+                ownedWorkspaceRoomIDs = []
+                workspaceSourceKey = nil
+                allowPruning = false
+            }
             agentNotes.reconcile(
-                hostID: nil, livePanes: panes.compactMap(\.workspaceIdentity),
-                resourceRoomIDs: retainedRooms
+                hostID: nil,
+                livePanes: panes.compactMap(\.workspaceIdentity),
+                resourceRoomIDs: retainedRooms,
+                workspaceRoomIDs: ownedWorkspaceRoomIDs,
+                workspaceSourceKey: workspaceSourceKey,
+                allowPruning: allowPruning
             )
+        }
+    }
+
+    private func scheduleExpiredSameSourcePinVerification(
+        roomID: UUID,
+        expectedSourceKey: String,
+        observedAt: Date
+    ) {
+        let sourceToken = workspaceRoomStore.captureSourceToken()
+        guard sourceToken.sourceKey == expectedSourceKey else { return }
+        let key = SameSourcePromotionKey(sourceKey: expectedSourceKey, roomID: roomID)
+        inFlightSameSourcePinVerifications.insert(key)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.inFlightSameSourcePinVerifications.remove(key) }
+            guard let fresh = await self.workspaceRoomStore.refresh(forceFresh: true) else {
+                // Offline or transient failure: keep provisional protection intact until a fresh
+                // authoritative response succeeds (#11).
+                return
+            }
+            guard self.workspaceRoomStore.captureSourceToken() == sourceToken else {
+                return
+            }
+            if fresh.room(id: roomID) != nil {
+                self.refreshResourceRooms()
+                return
+            }
+            if
+                let current = self.sameSourcePromotedNoteObservedAt[key],
+                current.observedAt <= observedAt {
+                self.verifiedAbsentSameSourceNoteRooms[key] = self.sameSourcePromotedNoteClock()
+                self.refreshResourceRooms()
+            }
         }
     }
 
@@ -436,7 +576,12 @@ extension AppCoordinator {
                 return .init(simulator: tab)
             }
         case .closeSession:
-            try await closeResourceRoom(session, skipArchive: request.skipArchive == true)
+            try await closeResourceRoom(
+                session,
+                skipArchive: request.skipArchive == true,
+                expectedPaneIDs: request.expectedPaneIDs,
+                workspaceSourceKey: request.workspaceSourceKey
+            )
             return .init()
         case let .sendPath(tabID, path, agentID):
             @Dependency(SimulatorSystemClient.self) var system
@@ -534,19 +679,399 @@ extension AppCoordinator {
         }
     }
 
-    func closeResourceRoom(_ session: ResourceRoom, skipArchive: Bool = false) async throws {
-        let sourcePanes = Set(tmuxService.panes.filter { $0.workspaceIdentity?.sessionID == session.id }.map(\.paneId))
-        let browserIDs = Set(agentBrowser.sharedBrowserTabs.filter { $0.sourcePaneID.map(sourcePanes.contains) == true }.map(\.id))
-        let simulatorIDs = Set(agentSimulator.sharedSimulatorTabs.filter { $0.sourcePaneID.map(sourcePanes.contains) == true }.map(\.id))
+    /// Returns true if any live pane belonging to persistent `sessionID` (or `sessionName`
+    /// when `sessionID` is unavailable) is currently claimed by a unified Room on this Host,
+    /// or if local Host identity cannot be verified while claimed Agents exist (#2/#3).
+    func localSessionHasClaimedWorkspaceAgents(sessionID: UUID?, sessionName: String? = nil) async -> Bool {
+        let claimed = workspaceRoomStore.claimedAgentIDs
+        guard !claimed.isEmpty else { return false }
+        guard let localHostID = workspaceRecovery?.hostID else { return true }
+        let panes = await tmuxService.refreshPanes()
+        let matchingPanes: [PaneInfo]
+        if let sessionID {
+            matchingPanes = panes.filter { $0.workspaceIdentity?.sessionID == sessionID }
+        } else if let sessionName {
+            matchingPanes = panes.filter { $0.sessionName == sessionName }
+        } else {
+            return true
+        }
+        return matchingPanes.contains { pane in
+            guard let paneUUID = pane.workspaceIdentity?.paneID else { return true }
+            return claimed.contains(AgentID(hostID: localHostID, paneID: paneUUID))
+        }
+    }
+
+    enum CloseMembershipAuthority: Equatable, Sendable {
+        /// Caller shares this Host's authoritative `workspaceRoomStore` (local UI, hosted Relay
+        /// account, or self-hosted Host configured with the same Primary Room Host).
+        case localStore
+        /// Self-hosted Host running an independent local store that still has a live viewer
+        /// connection to the caller's Primary Room Host and can verify against it directly.
+        case pairedPrimaryHost(pairID: String, ownerHostID: UUID)
+        /// Independent one-way paired Host with no transport to the caller's private local store.
+        case externalUnreachable
+    }
+
+    @MainActor
+    private final class CloseAuthoritySnapshotBox {
+        var snapshot: WorkspaceRoomsSnapshot?
+    }
+
+    @MainActor
+    private final class CloseFreshPanesBox {
+        var panes: [PaneInfo] = []
+    }
+
+    func resolveCloseMembershipAuthority(callerSourceKey: String?) -> CloseMembershipAuthority {
+        let trimmed = callerSourceKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+        if normalized == nil || normalized == workspaceRoomStore.notesReconcileSourceKey {
+            return .localStore
+        }
+        if
+            let normalized,
+            normalized.hasPrefix("local:"),
+            let ownerHostID = UUID(uuidString: String(normalized.dropFirst("local:".count))),
+            let pairID = remoteRoomStore?.workspaceCatalogsByHost.first(where: { $0.value.scope.hostID == ownerHostID })?.key {
+            return .pairedPrimaryHost(pairID: pairID, ownerHostID: ownerHostID)
+        }
+        return .externalUnreachable
+    }
+
+    /// Builds paired async refresh + synchronous pre-kill ownership checks for a close
+    /// operation, routing against the caller's authoritative Room source and fencing against
+    /// mid-close source/account switches (including switches during confirmation dialogs) (#2/#3).
+    func makeCloseMembershipGuards(
+        callerSourceKey: String?,
+        expectedSourceToken: WorkspaceRoomSourceToken? = nil,
+        verify: @escaping @MainActor @Sendable (CloseMembershipAuthority, WorkspaceRoomsSnapshot?) throws -> Void
+    ) -> (
+        refresh: @MainActor @Sendable () async throws -> Void,
+        check: @MainActor @Sendable () throws -> Void
+    ) {
+        let authority = resolveCloseMembershipAuthority(callerSourceKey: callerSourceKey)
+        let initialSourceToken = expectedSourceToken ?? workspaceRoomStore.captureSourceToken()
+        let box = CloseAuthoritySnapshotBox()
+        let refresh: @MainActor @Sendable () async throws -> Void = { [weak self] in
+            guard let self else { throw WorkspaceRecoveryError("Host is shutting down.") }
+            if let expectedSourceToken, self.workspaceRoomStore.captureSourceToken() != expectedSourceToken {
+                throw WorkspaceRecoveryError("Active Room storage changed while closing. Verify Room membership and try again.")
+            }
+            switch authority {
+            case .localStore:
+                guard self.workspaceRoomStore.captureSourceToken() == initialSourceToken else {
+                    throw WorkspaceRecoveryError("Active Room storage changed while closing. Verify Room membership and try again.")
+                }
+                switch self.workspaceRoomStore.source {
+                case .relayAccount,
+                     .primaryRemoteHost:
+                    guard await self.workspaceRoomStore.refresh(forceFresh: true) != nil else {
+                        throw WorkspaceRecoveryError("Could not verify Room membership while offline. Reconnect and try closing again.")
+                    }
+                    guard self.workspaceRoomStore.captureSourceToken() == initialSourceToken else {
+                        throw WorkspaceRecoveryError("Active Room storage changed while closing. Verify Room membership and try again.")
+                    }
+                case .localHost,
+                     .unconfigured:
+                    break
+                }
+            case let .pairedPrimaryHost(pairID, ownerHostID):
+                box.snapshot = try await self.workspaceRoomStore.fetchRemoteHostSnapshot(
+                    pairID: pairID,
+                    expectedHostID: ownerHostID
+                )
+            case .externalUnreachable:
+                box.snapshot = nil
+            }
+        }
+        let check: @MainActor @Sendable () throws -> Void = { [weak self] in
+            if let expectedSourceToken {
+                guard let self else { throw WorkspaceRecoveryError("Host is shutting down.") }
+                guard self.workspaceRoomStore.captureSourceToken() == expectedSourceToken else {
+                    throw WorkspaceRecoveryError("Active Room storage changed while closing. Verify Room membership and try again.")
+                }
+            }
+            if authority == .localStore {
+                guard let self else { throw WorkspaceRecoveryError("Host is shutting down.") }
+                guard self.workspaceRoomStore.captureSourceToken() == initialSourceToken else {
+                    throw WorkspaceRecoveryError("Active Room storage changed while closing. Verify Room membership and try again.")
+                }
+                // Never freeze a stale snapshot for `.localStore`: always read live
+                // `workspaceRoomStore.snapshot` synchronously at check time (#2/#3).
+                try verify(authority, nil)
+                return
+            }
+            try verify(authority, box.snapshot)
+        }
+        return (refresh: refresh, check: check)
+    }
+
+    /// Synchronously verifies right before physical close that no live pane in the target
+    /// session is claimed by a unified Room, failing closed when Host/pane identity cannot
+    /// be confirmed while claimed Room Agents exist (#2/#3).
+    func verifyLocalSessionUnclaimedForClose(
+        sessionID: UUID?,
+        sessionName: String? = nil,
+        additionalPanes: [PaneInfo] = [],
+        authority: CloseMembershipAuthority = .localStore,
+        snapshot: WorkspaceRoomsSnapshot? = nil
+    ) throws {
+        let effectiveSnapshot: WorkspaceRoomsSnapshot
+        switch authority {
+        case .localStore:
+            effectiveSnapshot = snapshot ?? workspaceRoomStore.snapshot
+        case .pairedPrimaryHost:
+            guard let snapshot else {
+                throw FileBrowserError.message("Could not verify Room membership with the Primary Host before closing.")
+            }
+            effectiveSnapshot = snapshot
+        case .externalUnreachable:
+            // Still protect this Host's own local Rooms against whole-session close.
+            effectiveSnapshot = workspaceRoomStore.snapshot
+        }
+        let claimed = effectiveSnapshot.claimedAgentIDs
+        guard !claimed.isEmpty else { return }
+        guard let localHostID = workspaceRecovery?.hostID else {
+            throw FileBrowserError.message("This directory contains Agents belonging to a Room and cannot be closed as a whole.")
+        }
+        let allInfoPanes = tmuxService.panes + additionalPanes
+        let matchingInfoPanes: [PaneInfo] = if let sessionID {
+            allInfoPanes.filter { $0.workspaceIdentity?.sessionID == sessionID }
+        } else if let sessionName {
+            allInfoPanes.filter { $0.sessionName == sessionName }
+        } else {
+            []
+        }
+        let matchingStatePanes: [PaneState] = if let sessionID {
+            windowManager.paneStates.values.filter { $0.workspaceIdentity?.sessionID == sessionID }
+        } else if let sessionName {
+            windowManager.paneStates.values.filter { $0.sessionName == sessionName }
+        } else {
+            []
+        }
+        if sessionID == nil && sessionName == nil {
+            throw FileBrowserError.message("This directory contains Agents belonging to a Room and cannot be closed as a whole.")
+        }
+        for pane in matchingInfoPanes {
+            guard let paneUUID = pane.workspaceIdentity?.paneID else {
+                throw FileBrowserError.message("This directory contains Agents belonging to a Room and cannot be closed as a whole.")
+            }
+            if claimed.contains(AgentID(hostID: localHostID, paneID: paneUUID)) {
+                throw FileBrowserError.message("This directory contains Agents belonging to a Room and cannot be closed as a whole.")
+            }
+        }
+        for pane in matchingStatePanes {
+            guard let paneUUID = pane.workspaceIdentity?.paneID else {
+                throw FileBrowserError.message("This directory contains Agents belonging to a Room and cannot be closed as a whole.")
+            }
+            if claimed.contains(AgentID(hostID: localHostID, paneID: paneUUID)) {
+                throw FileBrowserError.message("This directory contains Agents belonging to a Room and cannot be closed as a whole.")
+            }
+        }
+    }
+
+    /// Synchronously verifies right before physical close that no live pane in the target
+    /// window is claimed by a unified Room, failing closed when Host/pane identity cannot
+    /// be confirmed while claimed Room Agents exist (#2/#3).
+    func verifyLocalWindowUnclaimedForClose(
+        windowID: UUID?,
+        windowTarget: String,
+        sessionName: String? = nil,
+        authority: CloseMembershipAuthority = .localStore,
+        snapshot: WorkspaceRoomsSnapshot? = nil
+    ) throws {
+        let effectiveSnapshot: WorkspaceRoomsSnapshot
+        switch authority {
+        case .localStore:
+            effectiveSnapshot = snapshot ?? workspaceRoomStore.snapshot
+        case .pairedPrimaryHost:
+            guard let snapshot else {
+                throw FileBrowserError.message("Could not verify Room membership with the Primary Host before closing.")
+            }
+            effectiveSnapshot = snapshot
+        case .externalUnreachable:
+            effectiveSnapshot = workspaceRoomStore.snapshot
+        }
+        let claimed = effectiveSnapshot.claimedAgentIDs
+        guard !claimed.isEmpty else { return }
+        guard let localHostID = workspaceRecovery?.hostID else {
+            throw FileBrowserError.message("This window contains Agents belonging to a Room and cannot be closed as a whole.")
+        }
+        let matchesInfo: (PaneInfo) -> Bool = { pane in
+            if let windowID, let paneWindowID = pane.workspaceIdentity?.windowID {
+                return paneWindowID == windowID
+            }
+            if pane.stableWindowId == windowTarget || pane.tmuxWindowId == windowTarget || "\(pane.sessionName):\(pane.windowIndex)" == windowTarget {
+                return sessionName == nil || pane.sessionName == sessionName
+            }
+            return false
+        }
+        let matchesState: (PaneState) -> Bool = { pane in
+            if let windowID, let paneWindowID = pane.workspaceIdentity?.windowID {
+                return paneWindowID == windowID
+            }
+            if pane.stableWindowId == windowTarget || pane.tmuxWindowId == windowTarget || "\(pane.sessionName):\(pane.windowIndex)" == windowTarget {
+                return sessionName == nil || pane.sessionName == sessionName
+            }
+            return false
+        }
+        for pane in tmuxService.panes where matchesInfo(pane) {
+            guard let paneUUID = pane.workspaceIdentity?.paneID else {
+                throw FileBrowserError.message("This window contains Agents belonging to a Room and cannot be closed as a whole.")
+            }
+            if claimed.contains(AgentID(hostID: localHostID, paneID: paneUUID)) {
+                throw FileBrowserError.message("This window contains Agents belonging to a Room and cannot be closed as a whole.")
+            }
+        }
+        for pane in windowManager.paneStates.values where matchesState(pane) {
+            guard let paneUUID = pane.workspaceIdentity?.paneID else {
+                throw FileBrowserError.message("This window contains Agents belonging to a Room and cannot be closed as a whole.")
+            }
+            if claimed.contains(AgentID(hostID: localHostID, paneID: paneUUID)) {
+                throw FileBrowserError.message("This window contains Agents belonging to a Room and cannot be closed as a whole.")
+            }
+        }
+    }
+
+    /// Synchronously verifies right before physical close that a single-pane close still
+    /// matches its authorized Room membership (either member of `expectedWorkspaceRoomID`
+    /// or unclaimed fallback when `requireUnclaimedMembership` is true) (#2/#3).
+    func verifyLocalPaneMembershipForClose(
+        paneID: String,
+        paneUUID: UUID?,
+        expectedWorkspaceRoomID: UUID?,
+        requireUnclaimedMembership: Bool,
+        authority: CloseMembershipAuthority = .localStore,
+        snapshot: WorkspaceRoomsSnapshot? = nil
+    ) throws {
+        let effectivePaneUUID = paneUUID
+            ?? tmuxService.panes.first(where: { $0.paneId == paneID })?.workspaceIdentity?.paneID
+            ?? windowManager.paneStates[paneID]?.workspaceIdentity?.paneID
+        if let expectedWorkspaceRoomID {
+            switch authority {
+            case .externalUnreachable:
+                // Independent one-way self-hosted Host does not hold the caller's private
+                // Primary Host Room store; single-pane identity is still enforced by
+                // `expectedWorkspacePane` (serverID + paneUUID).
+                return
+            case .localStore:
+                let effectiveSnapshot = snapshot ?? workspaceRoomStore.snapshot
+                guard
+                    let localHostID = workspaceRecovery?.hostID,
+                    let effectivePaneUUID,
+                    effectiveSnapshot.room(id: expectedWorkspaceRoomID)?.contains(hostID: localHostID, paneID: effectivePaneUUID) == true else {
+                    throw FileBrowserError.message("This Agent is no longer a member of this Room.")
+                }
+                return
+            case .pairedPrimaryHost:
+                guard
+                    let snapshot,
+                    let localHostID = workspaceRecovery?.hostID,
+                    let effectivePaneUUID,
+                    snapshot.room(id: expectedWorkspaceRoomID)?.contains(hostID: localHostID, paneID: effectivePaneUUID) == true else {
+                    throw FileBrowserError.message("This Agent is no longer a member of this Room.")
+                }
+                return
+            }
+        }
+        if requireUnclaimedMembership {
+            let effectiveSnapshot: WorkspaceRoomsSnapshot
+            switch authority {
+            case .localStore:
+                effectiveSnapshot = snapshot ?? workspaceRoomStore.snapshot
+            case .pairedPrimaryHost:
+                guard let snapshot else {
+                    throw FileBrowserError.message("Could not verify Room membership with the Primary Host before closing.")
+                }
+                effectiveSnapshot = snapshot
+            case .externalUnreachable:
+                effectiveSnapshot = workspaceRoomStore.snapshot
+            }
+            guard !effectiveSnapshot.claimedAgentIDs.isEmpty else { return }
+            guard
+                let localHostID = workspaceRecovery?.hostID,
+                let effectivePaneUUID,
+                !effectiveSnapshot.claimedAgentIDs.contains(AgentID(hostID: localHostID, paneID: effectivePaneUUID)) else {
+                throw FileBrowserError.message("This Agent now belongs to a Room and cannot be closed from this directory.")
+            }
+        }
+    }
+
+    func closeResourceRoom(
+        _ session: ResourceRoom,
+        skipArchive: Bool = false,
+        expectedPaneIDs: [String]? = nil,
+        workspaceSourceKey: String? = nil,
+        expectedSourceToken: WorkspaceRoomSourceToken? = nil
+    ) async throws {
+        let freshPanesBox = CloseFreshPanesBox()
+        let guards = makeCloseMembershipGuards(
+            callerSourceKey: workspaceSourceKey,
+            expectedSourceToken: expectedSourceToken
+        ) { [weak self] authority, snapshot in
+            let fallbackName = freshPanesBox.panes.first?.sessionName
+                ?? self?.tmuxService.panes.first(where: { $0.workspaceIdentity?.sessionID == session.id })?.sessionName
+                ?? session.name
+            try self?.verifyLocalSessionUnclaimedForClose(
+                sessionID: session.id,
+                sessionName: fallbackName,
+                additionalPanes: freshPanesBox.panes,
+                authority: authority,
+                snapshot: snapshot
+            )
+        }
+        try await guards.refresh()
+        // Fence new terminals/resources from attaching to `session.id` BEFORE reading live
+        // tmux panes and performing scope/membership validation (#3).
         resourceRooms.beginClosing(session.id)
         refreshResourceRooms()
+        let browserIDs: Set<UUID>
+        let simulatorIDs: Set<UUID>
         do {
-            if let pane = tmuxService.panes.first(where: { $0.workspaceIdentity?.sessionID == session.id }) {
+            // Use `readWorkspacePanes()` (never `refreshPanes()`) so an in-flight background
+            // refresh or transient tmux read failure can never return a stale empty cache (#3).
+            let livePanes = try await tmuxService.readWorkspacePanes()
+            let liveSessionPanes = livePanes.filter { $0.workspaceIdentity?.sessionID == session.id }
+            freshPanesBox.panes = liveSessionPanes
+            let liveSessionPaneIDs = Set(liveSessionPanes.map(\.paneId))
+            if let expectedPaneIDs {
+                if expectedPaneIDs.isEmpty {
+                    guard liveSessionPaneIDs.isEmpty else {
+                        throw WorkspaceRecoveryCloseRequest.scopeChanged
+                    }
+                } else {
+                    guard liveSessionPaneIDs.isSubset(of: Set(expectedPaneIDs)) else {
+                        throw WorkspaceRecoveryCloseRequest.scopeChanged
+                    }
+                }
+            }
+            try await guards.refresh()
+            try guards.check()
+
+            let effectiveExpectedPaneIDs: [String]? = if let expectedPaneIDs {
+                expectedPaneIDs
+            } else {
+                liveSessionPaneIDs.isEmpty ? nil : Array(liveSessionPaneIDs).sorted()
+            }
+            browserIDs = Set(agentBrowser.sharedBrowserTabs.filter { $0.sourcePaneID.map(liveSessionPaneIDs.contains) == true }.map(\.id))
+            simulatorIDs = Set(agentSimulator.sharedSimulatorTabs.filter { $0.sourcePaneID.map(liveSessionPaneIDs.contains) == true }.map(\.id))
+            if let pane = liveSessionPanes.first {
                 try await tmuxService.killSession(
                     pane.sessionName,
                     expectedWorkspacePane: pane.workspaceIdentity,
-                    skipArchive: skipArchive
+                    skipArchive: skipArchive,
+                    expectedPaneIDs: effectiveExpectedPaneIDs,
+                    refreshBeforePhysicalCloseCheck: guards.refresh,
+                    beforePhysicalCloseCheck: guards.check
                 )
+            } else {
+                // Re-read live panes directly from tmux after the final async `guards.refresh()`
+                // for 0-pane resource rooms in case a terminal appeared concurrently (#3).
+                let recheckedPanes = try await tmuxService.readWorkspacePanes()
+                let recheckedSessionPanes = recheckedPanes.filter { $0.workspaceIdentity?.sessionID == session.id }
+                guard recheckedSessionPanes.isEmpty else {
+                    throw WorkspaceRecoveryCloseRequest.scopeChanged
+                }
             }
         } catch {
             resourceRooms.cancelClosing(session)

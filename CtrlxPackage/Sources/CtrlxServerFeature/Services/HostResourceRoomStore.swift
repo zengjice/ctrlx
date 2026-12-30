@@ -24,6 +24,7 @@ final class HostResourceRoomStore {
             room.lastUserInteractionAt.map { (room.id, $0) }
         })
         var live: [UUID: ResourceRoom] = [:]
+        var anchoredSessionIDs: Set<UUID> = []
         var routes: [UUID: WorkspacePaneIdentity] = [:]
         for pane in panes {
             guard let identity = pane.workspaceIdentity, !closedIDs.contains(identity.sessionID) else { continue }
@@ -35,14 +36,25 @@ final class HostResourceRoomStore {
                 }
             }
             let interaction = [interactionAt(id), existingInteractions[id]].compactMap { $0 }.max()
-            if live[id]?.directory.hasPrefix("/") != true {
+            // Prefer the immutable session Directory anchor (`directoryPath`) over mutable shell
+            // `currentPath` so `cd` in a terminal never drifts remote Directory matching or
+            // pane-less resource-only session reuse (#8b).
+            let explicitAnchor = pane.directoryPath?.hasPrefix("/") == true ? pane.directoryPath : nil
+            let candidateDirectory = explicitAnchor ?? pane.currentPath
+            let shouldAdoptDirectory = live[id]?.directory.hasPrefix("/") != true
+                || (explicitAnchor != nil && !anchoredSessionIDs.contains(id))
+            if shouldAdoptDirectory {
+                if explicitAnchor != nil {
+                    anchoredSessionIDs.insert(id)
+                }
+                let previous = live[id]
                 live[id] = .init(
                     id: id,
                     name: pane.sessionName,
-                    directory: pane.currentPath,
+                    directory: candidateDirectory,
                     orbieHostID: pane.orbieHostID,
-                    isPinned: pane.isPinned ? true : nil,
-                    lastUserInteractionAt: interaction
+                    isPinned: (previous?.isPinned == true || pane.isPinned) ? true : nil,
+                    lastUserInteractionAt: [previous?.lastUserInteractionAt, interaction].compactMap { $0 }.max()
                 )
             } else {
                 if pane.isPinned {

@@ -1,8 +1,10 @@
 import CtrlxCommon
 import Foundation
 
-/// Session names are unique only within one Host.
+/// Unified top-level Rooms are keyed by their durable `WorkspaceRoom.id`;
+/// unassigned single-Host directory fallback sessions are keyed by `(host, sessionName)`.
 enum SidebarRoomSelection: Hashable {
+    case workspaceRoom(id: UUID)
     case local(sessionName: String)
     case remote(hostID: String, sessionName: String)
 }
@@ -29,6 +31,7 @@ enum SidebarRoomCycling {
     ///   selects a hidden row.
     static func visibleOrder(
         groupingMode: RoomGroupingMode,
+        workspaceRooms: [UUID] = [],
         pinnedRooms: [SidebarRoomSelection] = [],
         activeRooms: [SidebarRoomSelection],
         recentRooms: [SidebarRoomSelection],
@@ -57,6 +60,10 @@ enum SidebarRoomCycling {
                     append(selection, scrollID: aggregateScrollID(for: selection))
                 }
             }
+        }
+
+        for id in workspaceRooms {
+            append(.workspaceRoom(id: id), scrollID: workspaceRoomScrollID(id: id))
         }
 
         if isLocalExpanded {
@@ -185,8 +192,13 @@ enum SidebarRoomCycling {
         return items[nextIndex]
     }
 
+    static func workspaceRoomScrollID(id: UUID) -> String {
+        "workspace-room:\(id.uuidString)"
+    }
+
     static func aggregateScrollID(for selection: SidebarRoomSelection) -> String {
         switch selection {
+        case let .workspaceRoom(id): workspaceRoomScrollID(id: id)
         case let .local(name): "aggregate:\(name)"
         case let .remote(hostID, name): "aggregate:\(hostID):\(name)"
         }

@@ -1241,7 +1241,7 @@
             }
 
             let catalogB = AgentWorkflowLaunchCatalog(engines: [engineB], sessions: [])
-            let statusB = AgentWorkflowProjectCatalog.HostStatus(
+            let statusB = AgentWorkflowRoomCatalog.HostStatus(
                 hostID: hostB,
                 hostName: "Mac B",
                 isConnected: true,
@@ -1249,7 +1249,7 @@
                 launchCatalog: catalogB,
                 supportsRemoteModels: true
             )
-            let statusOld = AgentWorkflowProjectCatalog.HostStatus(
+            let statusOld = AgentWorkflowRoomCatalog.HostStatus(
                 hostID: hostOld,
                 hostName: "Old Mac",
                 isConnected: true,
@@ -1257,7 +1257,7 @@
                 launchCatalog: catalogB,
                 supportsRemoteModels: false
             )
-            let statusMissing = AgentWorkflowProjectCatalog.HostStatus(
+            let statusMissing = AgentWorkflowRoomCatalog.HostStatus(
                 hostID: hostMissing,
                 hostName: "Missing Mac",
                 isConnected: true,
@@ -1282,7 +1282,7 @@
                         hostID: hostA
                     ),
                     workflowWorkingDirectory: "/work/shared",
-                    projectID: projectID,
+                    roomID: projectID,
                     availableHosts: [
                         (hostA, "Mac A"),
                         (hostB, "Mac B"),
@@ -1366,7 +1366,7 @@
                         hostID: hostB
                     ),
                     workflowWorkingDirectory: "/work/shared",
-                    projectID: projectID,
+                    roomID: projectID,
                     availableHosts: [
                         (hostA, "Mac A"),
                         (hostB, "Mac B"),
@@ -1426,7 +1426,7 @@
                         workingDirectory: "/work/shared",
                         hostID: hostMissing
                     ),
-                    projectID: projectID,
+                    roomID: projectID,
                     availableHosts: [(hostA, "Mac A"), (hostMissing, "Missing Mac")],
                     launchCatalogsByHostID: [:],
                     hostStatusesByID: [hostMissing: statusMissing]
@@ -1467,7 +1467,7 @@
             oldStepWin.contentView = NSHostingView(rootView: AgentWorkflowModelSettings(
                 endpoint: oldStepEndpoint,
                 hostID: hostA,
-                projectID: projectID,
+                roomID: projectID,
                 instance: remoteInstanceOld,
                 remoteHostStatus: statusOld,
                 selection: Binding(get: { boundStepSelection }, set: { boundStepSelection = $0 })
@@ -1511,7 +1511,7 @@
             let modelsA: [AgentModelOption] = [.init(id: "model-a-c1", name: "Model A C1", efforts: ["low"], defaultEffort: "low")]
             let modelsBDir: [AgentModelOption] = [.init(id: "model-b-c2", name: "Model B Dir C2", efforts: ["high"], defaultEffort: "high")]
             let catalogB = AgentWorkflowLaunchCatalog(engines: [engineB], sessions: [])
-            let statusB = AgentWorkflowProjectCatalog.HostStatus(
+            let statusB = AgentWorkflowRoomCatalog.HostStatus(
                 hostID: hostB,
                 hostName: "Mac B",
                 isConnected: true,
@@ -1555,7 +1555,7 @@
                     role: .init(agentInstanceID: UUID(), name: "Reviewer"),
                     initial: nil,
                     workflowWorkingDirectory: "/work/shared",
-                    projectID: projectID,
+                    roomID: projectID,
                     availableHosts: [(hostA, "Mac A"), (hostB, "Mac B")],
                     launchCatalogsByHostID: [hostB: catalogB],
                     hostStatusesByID: [hostB: statusB]
@@ -1606,7 +1606,7 @@
                         hostID: hostA
                     ),
                     workflowWorkingDirectory: "/work/shared",
-                    projectID: projectID,
+                    roomID: projectID,
                     availableHosts: [(hostA, "Mac A"), (hostB, "Mac B")],
                     launchCatalogsByHostID: [hostB: catalogB],
                     hostStatusesByID: [hostB: statusB]
@@ -1651,7 +1651,7 @@
                         hostID: hostA
                     ),
                     workflowWorkingDirectory: "/work/shared",
-                    projectID: projectID,
+                    roomID: projectID,
                     availableHosts: [(hostA, "Mac A"), (hostB, "Mac B")],
                     launchCatalogsByHostID: [hostB: catalogB],
                     hostStatusesByID: [hostB: statusB]
@@ -1713,7 +1713,7 @@
             win3.contentView = NSHostingView(rootView: AgentWorkflowModelSettings(
                 endpoint: convEndpoint,
                 hostID: hostA,
-                projectID: projectID,
+                roomID: projectID,
                 instance: remoteInstConvX,
                 remoteHostStatus: statusB,
                 selection: Binding(get: { convSelection }, set: { convSelection = $0 })
@@ -1756,7 +1756,7 @@
             win4a.contentView = NSHostingView(rootView: AgentWorkflowModelSettings(
                 endpoint: refreshStepEndpoint,
                 hostID: hostA,
-                projectID: projectID,
+                roomID: projectID,
                 instance: remoteInstConvX,
                 remoteHostStatus: statusB,
                 selection: Binding(get: { refreshSelection }, set: { refreshSelection = $0 })
@@ -1807,7 +1807,7 @@
                         workingDirectory: "/work/shared",
                         hostID: hostB
                     ),
-                    projectID: projectID,
+                    roomID: projectID,
                     availableHosts: [(hostA, "Mac A"), (hostB, "Mac B")],
                     launchCatalogsByHostID: [hostB: catalogB],
                     hostStatusesByID: [hostB: statusB]
@@ -1845,7 +1845,7 @@
             win5a.contentView = NSHostingView(rootView: AgentWorkflowModelSettings(
                 endpoint: zeroRPCEndpoint,
                 hostID: hostA,
-                projectID: projectID,
+                roomID: projectID,
                 instance: remoteInstConvX,
                 remoteHostStatus: nil,
                 selection: Binding(get: { missingStepSelection }, set: { missingStepSelection = $0 })
@@ -1872,7 +1872,7 @@
                         workingDirectory: "/work/shared",
                         hostID: hostB
                     ),
-                    projectID: projectID,
+                    roomID: projectID,
                     availableHosts: [(hostA, "Mac A"), (hostB, "Mac B")],
                     launchCatalogsByHostID: [hostB: catalogB],
                     hostStatusesByID: [:]
@@ -1898,13 +1898,13 @@
             }
             await #expect(throws: AgentWorkflowError.self) {
                 _ = try await oldCoordinatorEndpoint.request(
-                    .remoteLaunchModelCatalog(projectID: projectID, targetHostID: hostB, pluginID: "codex", providerID: nil, refresh: false),
+                    .remoteLaunchModelCatalog(roomID: projectID, targetHostID: hostB, pluginID: "codex", providerID: nil, refresh: false),
                     hostID: hostA
                 )
             }
             await #expect(throws: AgentWorkflowError.self) {
                 _ = try await oldCoordinatorEndpoint.request(
-                    .remoteInstanceModels(projectID: projectID, targetHostID: hostB, instanceID: remoteInstConvX.id, refresh: false, expectedConversationID: "conv-X"),
+                    .remoteInstanceModels(roomID: projectID, targetHostID: hostB, instanceID: remoteInstConvX.id, refresh: false, expectedConversationID: "conv-X"),
                     hostID: hostA
                 )
             }

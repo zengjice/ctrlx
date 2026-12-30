@@ -19,7 +19,7 @@ extension AppCoordinator {
             id: "local", name: "This Mac", connected: { true },
             supported: { true },
             supportsDirectoryGuard: { true },
-            supportsProjectWorkflows: { true },
+            supportsRoomWorkflows: { true },
             hostHomeDirectory: { FileManager.default.homeDirectoryForCurrentUser.path }
         ) { [weak self] request in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -296,7 +296,7 @@ extension AppCoordinator {
                 transport: composedTransport,
                 provisionRole: { [weak self] run, roleID, spec, record, verifyBeforeLaunch, onPaneCreated in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-                    if let targetHostID = spec.hostID, targetHostID != hostID, let projectID = run.definition.projectID {
+                    if let targetHostID = spec.hostID, targetHostID != hostID, let roomID = run.definition.roomID {
                         try await verifyBeforeLaunch()
                         let roleName = run.definition.agents.first(where: { $0.id == roleID })?.name ?? "Agent"
                         let resolvedDir = run.pinnedAutoCreateDirectories?[roleID]
@@ -316,7 +316,7 @@ extension AppCoordinator {
                         let result = try await remotePeerClient.provisionRole(
                             targetHostID,
                             RemoteWorkflowProvisionRequest(
-                                projectID: projectID,
+                                roomID: roomID,
                                 runID: run.id,
                                 roleID: roleID,
                                 roleName: roleName,
@@ -342,17 +342,16 @@ extension AppCoordinator {
                         verifyBeforeLaunch: verifyBeforeLaunch,
                         onPaneCreated: onPaneCreated
                     )
-                    if let projectID = run.definition.projectID {
-                        // #6b: Require Project membership bind before Runner binds the role for execution.
-                        try await bindAutoCreatedAgentToProject(
-                            projectID: projectID,
+                    if let roomID = run.definition.roomID {
+                        try await bindAutoCreatedAgentToRoom(
+                            roomID: roomID,
                             instance: localResult.instance
                         )
                     }
                     return localResult
                 },
-                verifyRemoteCandidate: { targetHostID, projectID, directory, manifestText in
-                    try await remotePeerClient.verifyCandidate(targetHostID, projectID, directory, manifestText)
+                verifyRemoteCandidate: { targetHostID, roomID, directory, manifestText in
+                    try await remotePeerClient.verifyCandidate(targetHostID, roomID, directory, manifestText)
                 },
                 onFailure: { workflowLogger.error("\($0)") }
             )
@@ -361,30 +360,30 @@ extension AppCoordinator {
                 delegatedStore: delegatedStore,
                 gate: gate,
                 temporaryDirectory: paths.stateRoot.appendingPathComponent("Workflows/delegated-input"),
-                isAuthorized: { [weak self] caller, projectID in
+                isAuthorized: { [weak self] caller, roomID in
                     await MainActor.run {
-                        self?.settings.isViewerProjectWorkflowAuthorized(
+                        self?.settings.isViewerRoomWorkflowAuthorized(
                             pairID: caller.pairID,
-                            projectID: projectID,
+                            roomID: roomID,
                             livePublicKey: caller.publicKey,
                             liveKeyID: caller.keyID
                         ) ?? false
                     }
                 },
-                projectMembers: { [weak self] projectID in
+                roomMembers: { [weak self] roomID in
                     guard let self else {
                         throw AgentWorkflowError("The Host is shutting down.")
                     }
-                    let project = try await MainActor.run {
-                        self.workspaceProjectStore
-                    }.verifyFreshMembership(projectID: projectID, requiredAgents: [])
-                    return Set(project.members.map(\.agentID))
+                    let room = try await MainActor.run {
+                        self.workspaceRoomStore
+                    }.verifyFreshMembership(roomID: roomID, requiredAgents: [])
+                    return Set(room.members.map(\.agentID))
                 },
-                bindProvisionedMember: { [weak self] projectID, instance in
+                bindProvisionedMember: { [weak self] roomID, instance in
                     guard let self else {
                         throw AgentWorkflowError("The Host is shutting down.")
                     }
-                    try await self.bindAutoCreatedAgentToProject(projectID: projectID, instance: instance)
+                    try await self.bindAutoCreatedAgentToRoom(roomID: roomID, instance: instance)
                 },
                 localOccupiedAgents: {
                     let archive = try await store.snapshot()
@@ -565,14 +564,14 @@ extension AppCoordinator {
             }, livePaneSnapshot: { [weak self] in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 return try await workflowLivePaneSnapshot()
-            }, delegatedStore: delegatedStore, delegatedRuntime: delegatedRuntime, remotePeerClient: remotePeerClient, verifyProjectMembership: { [weak self] projectID, members in
+            }, delegatedStore: delegatedStore, delegatedRuntime: delegatedRuntime, remotePeerClient: remotePeerClient, verifyRoomMembership: { [weak self] roomID, members in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-                try await verifyProjectWorkflowMembership(projectID: projectID, members: members)
-            }, projectCatalogProvider: { [weak self] projectID in
+                try await verifyRoomWorkflowMembership(roomID: roomID, members: members)
+            }, roomCatalogProvider: { [weak self] roomID in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-                return try await buildProjectWorkflowCatalog(projectID: projectID, localHostID: hostID, peerClient: remotePeerClient)
+                return try await buildRoomWorkflowCatalog(roomID: roomID, localHostID: hostID, peerClient: remotePeerClient)
             }, hostDisplayNames: { [weak self] in
-                await MainActor.run { self?.projectWorkflowHostDisplayNames() ?? [:] }
+                await MainActor.run { self?.roomWorkflowHostDisplayNames() ?? [:] }
             }, automaticResume: automaticResume, retryConfiguration: { [settings = self.settings] in
                 await MainActor.run { settings.workflowRetryConfiguration }
             }, stallConfiguration: { [settings = self.settings] in

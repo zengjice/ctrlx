@@ -11,6 +11,20 @@ public enum ViewerWorkspaceInputBinding: Equatable, Sendable {
     case window(pairID: String, hostID: UUID, identity: WorkspacePaneIdentity)
     case session(pairID: String, hostID: UUID, identity: WorkspacePaneIdentity)
 
+    /// Persistent workspace identity captured by this binding when available.
+    public var workspaceIdentity: WorkspacePaneIdentity? {
+        switch self {
+        case let .pane(_, _, identity),
+             let .window(_, _, identity),
+             let .session(_, _, identity):
+            identity
+        case .unavailable,
+             .legacy,
+             .legacyWindow:
+            nil
+        }
+    }
+
     public func expectedPane(current: Self) throws -> WorkspacePaneIdentity? {
         switch (self, current) {
         case let (.legacy(pair), .legacy(currentPair)) where pair == currentPair:

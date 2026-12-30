@@ -80,6 +80,14 @@ public struct ManageRoomNotes: CommandSpec, Equatable {
     /// commit instead of `.acknowledged`, saving one network round-trip. Older
     /// Hosts ignore this field and reply `.acknowledged`.
     public let returnCatalog: Bool?
+    /// Optional unified Room source key (e.g. from a self-hosted primary Host)
+    /// allowing a non-primary paired Host to retain and serve promoted Room Notes
+    /// after all terminals in that physical session exit. Older Hosts ignore this field.
+    public let workspaceSourceKey: String?
+    /// Explicit promotion flag set only while promoting a remote live session so the
+    /// remote Host records durable external ownership without confusing ordinary Room
+    /// source tags for promotion grants (#11).
+    public let pinExternalWorkspaceSource: Bool?
 
     public enum Operation: Codable, Sendable, Equatable {
         case list
@@ -100,6 +108,14 @@ public struct ManageRoomNotes: CommandSpec, Equatable {
         case setPinned(id: UUID, pinned: Bool)
         case delete(id: UUID)
         case importLegacy([RoomNote])
+        /// Explicitly pins a live session's Notes for cross-Host promotion so older Hosts
+        /// cannot silently treat `.list` as a successful pin (#11).
+        /// Optional `pinID` identifies a single promotion attempt so delayed rollbacks from
+        /// another device or an earlier failed attempt can never remove a newer attempt's pin.
+        case pinPromotionSource(sourceKey: String, pinID: UUID? = nil)
+        /// Explicitly rolls back a newly created promotion pin if Room creation definitively
+        /// failed (#11).
+        case unpinPromotionSource(sourceKey: String, pinID: UUID? = nil)
 
         public var isMutation: Bool {
             switch self {
@@ -120,15 +136,25 @@ public struct ManageRoomNotes: CommandSpec, Equatable {
                  .setReminderDate,
                  .setPinned,
                  .delete,
-                 .importLegacy: true
+                 .importLegacy,
+                 .pinPromotionSource,
+                 .unpinPromotionSource: true
             }
         }
     }
 
-    public init(roomID: UUID, operation: Operation, returnCatalog: Bool? = nil) {
+    public init(
+        roomID: UUID,
+        operation: Operation,
+        returnCatalog: Bool? = nil,
+        workspaceSourceKey: String? = nil,
+        pinExternalWorkspaceSource: Bool? = nil
+    ) {
         self.roomID = roomID
         self.operation = operation
         self.returnCatalog = returnCatalog
+        self.workspaceSourceKey = workspaceSourceKey
+        self.pinExternalWorkspaceSource = pinExternalWorkspaceSource
     }
 
     public var commandType: CommandType {
@@ -158,6 +184,10 @@ public enum RoomNotesReply: Codable, Sendable, Equatable {
     case chunk(RoomNotesChunk)
     case acknowledged
     case thumbnail(imageID: String, image: RoomNoteImage?)
+    /// Confirms `.pinPromotionSource` persisted protection on a Workspace-Rooms-capable Host.
+    /// `created == true` indicates this call newly established the pin (eligible for rollback
+    /// on definitive promotion failure); `false` means the pin already existed (#11).
+    case promotionPin(created: Bool)
 }
 
 public enum RoomNotesWire {
@@ -194,6 +224,9 @@ public enum RoomNotesWire {
             contentID.utf8.count <= maxTextBytes
         case let .thumbnail(_, imageID):
             imageID.utf8.count <= maxTextBytes
+        case let .pinPromotionSource(sourceKey, _),
+             let .unpinPromotionSource(sourceKey, _):
+            sourceKey.utf8.count <= maxTextBytes
         case let .writeChunk(_, _, _, data),
              let .importChunk(_, _, _, data):
             data.count <= chunkBytes
@@ -257,6 +290,8 @@ public extension CommandType {
             case .delete: "delete"
             case .importLegacy: "importLegacy"
             case .importChunk: "importChunk"
+            case .pinPromotionSource: "pinPromotionSource"
+            case .unpinPromotionSource: "unpinPromotionSource"
             }
             return "manageRoomNotes.\(operation) roomID=\(request.roomID.uuidString)"
         case let .manageArchivedAgents(request):

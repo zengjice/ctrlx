@@ -255,7 +255,7 @@
                 let text = switch phase {
                 case .completed: "Recovery completed"
                 case .failed: "A previous recovery attempt cannot be verified"
-                default: "Agent resumed"
+                default: "Retrying your last message…"
                 }
                 try await wait(web, "recoveryBubble.textContent.includes('\(text)')")
                 #expect(try await bool(web, "document.querySelectorAll('.automatic-recovery:not([hidden])').length===1 && document.querySelector('.automatic-recovery')===recoveryBubble"))

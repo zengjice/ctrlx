@@ -9,13 +9,12 @@
         @Entry var hidesRootTabBar: Bool?
     }
 
-    /// Production root `Rooms` / `Projects` / `Workflows` tab container shared by `MainView`
+    /// Production root `Rooms` / `Workflows` tab container shared by `MainView`
     /// and UIKit visibility tests so both exercise the exact same `TabView`,
     /// `NavigationStack`, toolbar visibility, and `UITabBarController` bridge.
     struct IOSRootTabShell: View {
         @Binding var selectedTab: IOSRootTab
         @Binding var roomsNavigationPath: NavigationPath
-        var projectsNavigationPath: Binding<NavigationPath>?
         let workflowNavigation: AgentWorkflowNavigation
         let workflowBadgeCount: Int
         let onOpenSettings: () -> Void
@@ -24,17 +23,10 @@
         var onOpenWorkflows: () -> Void = { }
         var onOpenOrbie: (PairedHost) -> Void = { _ in }
 
-        @State private var fallbackProjectsNavigationPath = NavigationPath()
-
-        private var effectiveProjectsNavigationPath: Binding<NavigationPath> {
-            projectsNavigationPath ?? $fallbackProjectsNavigationPath
-        }
-
         private var hidesTabBar: Bool {
             IOSRootTab.hidesTabBar(
                 selectedTab: selectedTab,
-                roomsNavigationDepth: roomsNavigationPath.count,
-                projectsNavigationDepth: effectiveProjectsNavigationPath.wrappedValue.count
+                roomsNavigationDepth: roomsNavigationPath.count
             )
         }
 
@@ -53,17 +45,6 @@
                     }
                 } label: {
                     Label("Rooms", symbol: .rectangleStack)
-                }
-
-                Tab(value: IOSRootTab.projects) {
-                    NavigationStack(path: effectiveProjectsNavigationPath) {
-                        IOSProjectsListView(
-                            navigationPath: effectiveProjectsNavigationPath,
-                            onOpenSettings: onOpenSettings
-                        )
-                    }
-                } label: {
-                    Label("Projects", symbol: .folder)
                 }
 
                 Tab(value: IOSRootTab.workflows) {

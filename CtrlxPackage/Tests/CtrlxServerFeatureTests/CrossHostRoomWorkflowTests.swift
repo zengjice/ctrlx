@@ -11,7 +11,7 @@ import Testing
 @testable import AntigravityPluginCore
 @testable import CtrlxServerFeature
 
-struct CrossHostProjectWorkflowTests {
+struct CrossHostRoomWorkflowTests {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
     private actor RecordedSubmissions {
@@ -83,21 +83,21 @@ struct CrossHostProjectWorkflowTests {
         )
 
         // Default OFF
-        #expect(!viewer.isProjectWorkflowAuthorizedForAnyProject)
-        #expect(!viewer.isProjectWorkflowAuthorized(for: projectA, livePublicKey: "pubkey-v1", liveKeyID: "kid-v1"))
+        #expect(!viewer.isRoomWorkflowAuthorizedForAnyRoom)
+        #expect(!viewer.isRoomWorkflowAuthorized(for: projectA, livePublicKey: "pubkey-v1", liveKeyID: "kid-v1"))
 
         // Explicit single-project authorization
-        viewer.projectWorkflowAuthorization = ViewerProjectWorkflowAuthorization(
+        viewer.roomWorkflowAuthorization = ViewerRoomWorkflowAuthorization(
             partnerPublicKey: "pubkey-v1",
             partnerPublicKeyId: "kid-v1",
-            allowsAllProjects: false,
-            allowedProjectIDs: [projectA]
+            allowsAllRooms: false,
+            allowedRoomIDs: [projectA]
         )
-        #expect(viewer.isProjectWorkflowAuthorized(for: projectA, livePublicKey: "pubkey-v1", liveKeyID: "kid-v1"))
-        #expect(!viewer.isProjectWorkflowAuthorized(for: projectB, livePublicKey: "pubkey-v1", liveKeyID: "kid-v1"))
+        #expect(viewer.isRoomWorkflowAuthorized(for: projectA, livePublicKey: "pubkey-v1", liveKeyID: "kid-v1"))
+        #expect(!viewer.isRoomWorkflowAuthorized(for: projectB, livePublicKey: "pubkey-v1", liveKeyID: "kid-v1"))
 
         // Key mismatch / rotation invalidates immediately
-        #expect(!viewer.isProjectWorkflowAuthorized(for: projectA, livePublicKey: "pubkey-v2", liveKeyID: "kid-v2"))
+        #expect(!viewer.isRoomWorkflowAuthorized(for: projectA, livePublicKey: "pubkey-v2", liveKeyID: "kid-v2"))
 
         // Review invitation is never eligible
         var reviewViewer = PairedViewer(
@@ -107,18 +107,18 @@ struct CrossHostProjectWorkflowTests {
             partnerPublicKeyId: "kid-r1",
             pairingOrigin: .reviewInvitation
         )
-        reviewViewer.projectWorkflowAuthorization = ViewerProjectWorkflowAuthorization(
+        reviewViewer.roomWorkflowAuthorization = ViewerRoomWorkflowAuthorization(
             partnerPublicKey: "pubkey-r1",
             partnerPublicKeyId: "kid-r1",
-            allowsAllProjects: true
+            allowsAllRooms: true
         )
-        #expect(!reviewViewer.isProjectWorkflowAuthorized(for: projectA, livePublicKey: "pubkey-r1", liveKeyID: "kid-r1"))
+        #expect(!reviewViewer.isRoomWorkflowAuthorized(for: projectA, livePublicKey: "pubkey-r1", liveKeyID: "kid-r1"))
     }
 
     @Test
     func wireCompatibilityPreservesV16AndBlocksLegacyClientsFromProjectWorkflows() async throws {
         #expect(AgentWorkflowWire.version == 16)
-        #expect(AgentWorkflowWire.projectWorkflowVersion == 1)
+        #expect(AgentWorkflowWire.roomWorkflowVersion == 1)
 
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-xw-compat-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -131,12 +131,12 @@ struct CrossHostProjectWorkflowTests {
             store: store,
             scan: { _ in [obs] },
             schedule: { _ in },
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
         let instances = try await service.refreshInstancesCatalog()
 
-        // 1. Legacy v16 client (projectWorkflowVersion == nil) still works for single-Host definitions.
+        // 1. Legacy v16 client (roomWorkflowVersion == nil) still works for single-Host definitions.
         let singleNode = AgentWorkflowNode(name: "Solo", agentInstanceID: instances[0].id, input: .init(text: "Do work"))
         let singleDef = AgentWorkflowDefinition(
             name: "Single Host",
@@ -147,9 +147,9 @@ struct CrossHostProjectWorkflowTests {
             initialInput: .init(text: "Go")
         )
         let savedSingle = try await service.handle(
-            ManageAgentWorkflows(.save(singleDef, expectedRevision: nil), expectedHostID: hostID, projectWorkflowVersion: nil)
+            ManageAgentWorkflows(.save(singleDef, expectedRevision: nil), expectedHostID: hostID, roomWorkflowVersion: nil)
         )
-        #expect(savedSingle.definition?.projectID == nil)
+        #expect(savedSingle.definition?.roomID == nil)
 
         // 2. Legacy client cannot save a Project-bound workflow.
         let projectDef = AgentWorkflowDefinition(
@@ -160,25 +160,25 @@ struct CrossHostProjectWorkflowTests {
             edges: [],
             entryNodeID: singleNode.id,
             initialInput: .init(text: "Go"),
-            projectID: projectID
+            roomID: projectID
         )
         await #expect(throws: AgentWorkflowError.self) {
             _ = try await service.handle(
-                ManageAgentWorkflows(.save(projectDef, expectedRevision: nil), expectedHostID: hostID, projectWorkflowVersion: nil)
+                ManageAgentWorkflows(.save(projectDef, expectedRevision: nil), expectedHostID: hostID, roomWorkflowVersion: nil)
             )
         }
 
-        // 3. Updated client (projectWorkflowVersion == 1) saves it, then legacy client cannot edit, start, or delete it.
+        // 3. Updated client (roomWorkflowVersion == 1) saves it, then legacy client cannot edit, start, or delete it.
         let savedProject = try #require(
             try await service.handle(
                 ManageAgentWorkflows(
                     .save(projectDef, expectedRevision: nil),
                     expectedHostID: hostID,
-                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                    roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
                 )
             ).definition
         )
-        #expect(savedProject.projectID == projectID)
+        #expect(savedProject.roomID == projectID)
 
         await #expect(throws: AgentWorkflowError.self) {
             _ = try await service.handle(
@@ -190,7 +190,7 @@ struct CrossHostProjectWorkflowTests {
                         authorizationExpiresAt: now.addingTimeInterval(3_600)
                     ),
                     expectedHostID: hostID,
-                    projectWorkflowVersion: nil
+                    roomWorkflowVersion: nil
                 )
             )
         }
@@ -199,7 +199,7 @@ struct CrossHostProjectWorkflowTests {
                 ManageAgentWorkflows(
                     .deleteDefinition(savedProject.id, expectedRevision: savedProject.revision),
                     expectedHostID: hostID,
-                    projectWorkflowVersion: nil
+                    roomWorkflowVersion: nil
                 )
             )
         }
@@ -271,7 +271,7 @@ struct CrossHostProjectWorkflowTests {
                 AgentWorkflowParticipant(agentInstanceID: roleA, name: "Dev"),
                 AgentWorkflowParticipant(agentInstanceID: roleB, name: "Rev"),
             ],
-            projectID: projectID
+            roomID: projectID
         )
         crossDef.template = .init(scenarioID: "review-loop", version: 1)
         crossDef.usesRoles = true
@@ -302,7 +302,7 @@ struct CrossHostProjectWorkflowTests {
                 AgentWorkflowParticipant(agentInstanceID: roleA2, name: "Dev2"),
                 AgentWorkflowParticipant(agentInstanceID: roleB, name: "Rev"),
             ],
-            projectID: projectID
+            roomID: projectID
         )
         sameHostDef.template = .init(scenarioID: "review-loop", version: 1)
         sameHostDef.usesRoles = true
@@ -350,8 +350,8 @@ struct CrossHostProjectWorkflowTests {
 
         // Authoritative Project membership oracle
         let membershipBox = MembershipBox(members: [
-            WorkspaceProjectMember(hostID: hostA, paneID: paneA),
-            WorkspaceProjectMember(hostID: hostB, paneID: paneB),
+            WorkspaceRoomMember(hostID: hostA, paneID: paneA),
+            WorkspaceRoomMember(hostID: hostB, paneID: paneB),
         ])
 
         let allowedProjectsBox = AllowedProjectsBox(allowed: [projectID])
@@ -363,7 +363,7 @@ struct CrossHostProjectWorkflowTests {
                 guard caller.pairID == "pair-A-to-B", caller.publicKey == "key-A" else { return false }
                 return await allowedProjectsBox.contains(requestedProjectID)
             },
-            projectMembers: { requestedProjectID in
+            roomMembers: { requestedProjectID in
                 guard requestedProjectID == projectID else { return [] }
                 return await membershipBox.allMembers()
             },
@@ -394,10 +394,10 @@ struct CrossHostProjectWorkflowTests {
         let callerA = DelegatedWorkflowCaller(pairID: "pair-A-to-B", publicKey: "key-A", keyID: "kid-A")
         let peerClientA = RemoteWorkflowPeerClient(
             catalog: { _, pid, runID in
-                try await delegatedRuntimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA)
+                try await delegatedRuntimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA)
             },
             reserve: { _, pid, runID, agentIDs, expiresAt in
-                _ = try await delegatedRuntimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: expiresAt), caller: callerA)
+                _ = try await delegatedRuntimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: expiresAt), caller: callerA)
             },
             releaseReservation: { _, runID in
                 _ = try await delegatedRuntimeB.handle(.releaseReservation(runID: runID), caller: callerA)
@@ -412,14 +412,14 @@ struct CrossHostProjectWorkflowTests {
                 try #require(try await delegatedRuntimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText)
             },
             controlInvocation: { _, pid, runID, invID, action in
-                try #require(try await delegatedRuntimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation)
+                try #require(try await delegatedRuntimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation)
             },
             provisionRole: { _, req in
                 let res = try await delegatedRuntimeB.handle(.provisionRole(req), caller: callerA)
                 return AgentWorkflowProvisionedResult(instance: try #require(res.provisionedInstance), launchedModelSelection: res.launchedModelSelection)
             },
             verifyCandidate: { _, pid, dir, manifest in
-                _ = try await delegatedRuntimeB.handle(.verifyCandidate(projectID: pid, directory: dir, manifestText: manifest), caller: callerA)
+                _ = try await delegatedRuntimeB.handle(.verifyCandidate(roomID: pid, directory: dir, manifestText: manifest), caller: callerA)
             }
         )
 
@@ -451,7 +451,7 @@ struct CrossHostProjectWorkflowTests {
             scan: { _ in [obsA] },
             schedule: { await runnerA.schedule(runID: $0) },
             remotePeerClient: peerClientA,
-            verifyProjectMembership: { pid, required in
+            verifyRoomMembership: { pid, required in
                 guard pid == projectID else { throw AgentWorkflowError("Project not found") }
                 for member in required {
                     guard await membershipBox.contains(member) else {
@@ -459,10 +459,10 @@ struct CrossHostProjectWorkflowTests {
                     }
                 }
             },
-            projectCatalogProvider: { pid in
+            roomCatalogProvider: { pid in
                 let remote = try await peerClientA.catalog(hostB, pid, nil)
-                return AgentWorkflowProjectCatalog(
-                    projectID: pid,
+                return AgentWorkflowRoomCatalog(
+                    roomID: pid,
                     instances: [instA] + (remote.instances ?? []),
                     hosts: [
                         .init(hostID: hostA, hostName: "Mac A", homeDirectory: "/Users/alice", isConnected: true, isAuthorized: true),
@@ -474,13 +474,13 @@ struct CrossHostProjectWorkflowTests {
             now: { now }
         )
 
-        // 1. Mobile Viewer paired only to Coordinator Host A fetches `.projectCatalog(projectID:)`
+        // 1. Mobile Viewer paired only to Coordinator Host A fetches `.roomCatalog(roomID:)`
         let catalogResp = try await serviceA.handle(
-            ManageAgentWorkflows(.projectCatalog(projectID: projectID), expectedHostID: hostA, projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion)
+            ManageAgentWorkflows(.roomCatalog(roomID: projectID), expectedHostID: hostA, roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion)
         )
-        let projectCatalog = try #require(catalogResp.projectCatalog)
-        #expect(projectCatalog.instances.count == 2)
-        #expect(projectCatalog.hostNamesByHostID[hostB] == "Mac B")
+        let roomCatalog = try #require(catalogResp.roomCatalog)
+        #expect(roomCatalog.instances.count == 2)
+        #expect(roomCatalog.hostNamesByHostID[hostB] == "Mac B")
 
         // 2. Define 2-role cross-Host workflow: Step 1 on Host A -> Step 2 (explicit completion) on Host B
         let roleA = UUID()
@@ -498,13 +498,13 @@ struct CrossHostProjectWorkflowTests {
                 AgentWorkflowParticipant(agentInstanceID: roleA, name: "Dev A"),
                 AgentWorkflowParticipant(agentInstanceID: roleB, name: "Rev B"),
             ],
-            projectID: projectID
+            roomID: projectID
         )
         def.usesRoles = true
         def.agentTargets = [roleA: instA.target, roleB: instB.target]
         let savedDef = try #require(
             try await serviceA.handle(
-                ManageAgentWorkflows(.save(def, expectedRevision: nil), expectedHostID: hostA, projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion)
+                ManageAgentWorkflows(.save(def, expectedRevision: nil), expectedHostID: hostA, roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion)
             ).definition
         )
 
@@ -520,7 +520,7 @@ struct CrossHostProjectWorkflowTests {
                         authorizationExpiresAt: now.addingTimeInterval(3_600)
                     ),
                     expectedHostID: hostA,
-                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                    roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
                 )
             ).run
         )
@@ -556,7 +556,7 @@ struct CrossHostProjectWorkflowTests {
         let call2 = try #require(runAfterStep2Dispatch.invocations.first { $0.nodeID == step2.id })
 
         // Move Agent B OUT of the Project mid-run -> active Run MUST still continue, while a NEW start is blocked!
-        await membershipBox.remove(WorkspaceProjectMember(hostID: hostB, paneID: paneB))
+        await membershipBox.remove(WorkspaceRoomMember(hostID: hostB, paneID: paneB))
         await #expect(throws: Error.self) {
             _ = try await serviceA.start(
                 definitionID: savedDef.id,
@@ -608,20 +608,20 @@ struct CrossHostProjectWorkflowTests {
         #expect(finalRun.invocations.first(where: { $0.id == call2.id })?.result?.text == "LGTM from Host B")
         #expect(!gateB.isWorkflowReserved(instB.agentID))
 
-        // Mobile Viewer reads the completed Run result from Coordinator Host A (with projectWorkflowVersion #19)
+        // Mobile Viewer reads the completed Run result from Coordinator Host A (with roomWorkflowVersion #19)
         let textResp = try await serviceA.handle(
             ManageAgentWorkflows(
                 .text(runID: runID, invocationID: call2.id, part: .result, offset: 0),
                 expectedHostID: hostA,
-                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
             )
         )
         #expect(textResp.text?.text == "LGTM from Host B")
 
-        // Legacy v16 client (projectWorkflowVersion == nil) MUST be blocked from reading Project Run text (#19)
+        // Legacy v16 client (roomWorkflowVersion == nil) MUST be blocked from reading Project Run text (#19)
         await #expect(throws: AgentWorkflowError.self) {
             _ = try await serviceA.handle(
-                ManageAgentWorkflows(.text(runID: runID, invocationID: call2.id, part: .result, offset: 0), expectedHostID: hostA, projectWorkflowVersion: nil)
+                ManageAgentWorkflows(.text(runID: runID, invocationID: call2.id, part: .result, offset: 0), expectedHostID: hostA, roomWorkflowVersion: nil)
             )
         }
 
@@ -644,7 +644,7 @@ struct CrossHostProjectWorkflowTests {
         _ = try await delegatedB.reserve(
             runID: run1,
             coordinatorPairID: "coord-1",
-            projectID: projectID,
+            roomID: projectID,
             agentIDs: [agentB],
             authorizationExpiresAt: now.addingTimeInterval(3_600),
             localOccupiedAgents: []
@@ -655,7 +655,7 @@ struct CrossHostProjectWorkflowTests {
             _ = try await delegatedB.reserve(
                 runID: UUID(),
                 coordinatorPairID: "coord-2",
-                projectID: projectID,
+                roomID: projectID,
                 agentIDs: [agentB],
                 authorizationExpiresAt: now.addingTimeInterval(3_600),
                 localOccupiedAgents: []
@@ -681,7 +681,7 @@ struct CrossHostProjectWorkflowTests {
             },
             reserve: { hostID, pid, runID, agentIDs, expiresAt in
                 if hostID == hostB {
-                    _ = try await delegatedB.reserve(runID: runID, coordinatorPairID: "coord-A", projectID: pid, agentIDs: agentIDs, authorizationExpiresAt: expiresAt, localOccupiedAgents: [])
+                    _ = try await delegatedB.reserve(runID: runID, coordinatorPairID: "coord-A", roomID: pid, agentIDs: agentIDs, authorizationExpiresAt: expiresAt, localOccupiedAgents: [])
                 } else {
                     throw AgentWorkflowStartRejection("Host C Agent busy")
                 }
@@ -704,7 +704,7 @@ struct CrossHostProjectWorkflowTests {
             scan: { _ in [] },
             schedule: { _ in },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
         _ = try await storeA.reconcileRemote(hostID: hostB, instances: [instB])
@@ -722,7 +722,7 @@ struct CrossHostProjectWorkflowTests {
             entryNodeID: nB.id,
             initialInput: .init(text: "Run"),
             participants: [.init(agentInstanceID: roleB, name: "B"), .init(agentInstanceID: roleC, name: "C")],
-            projectID: projectID
+            roomID: projectID
         )
         rollbackDef.usesRoles = true
         rollbackDef.agentTargets = [roleB: instB.target, roleC: instC.target]
@@ -756,7 +756,7 @@ struct CrossHostProjectWorkflowTests {
         _ = try await storeBeforeCrash.reserve(
             runID: runID,
             coordinatorPairID: "coord-A",
-            projectID: projectID,
+            roomID: projectID,
             agentIDs: [instB.agentID],
             authorizationExpiresAt: now.addingTimeInterval(3_600),
             localOccupiedAgents: []
@@ -770,7 +770,7 @@ struct CrossHostProjectWorkflowTests {
             createdAt: now
         )
         let dispatchReq = RemoteWorkflowDispatchRequest(
-            projectID: projectID,
+            roomID: projectID,
             runID: runID,
             invocation: inv,
             instance: instB,
@@ -824,7 +824,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("tmp"),
             isAuthorized: { _, pid in pid == projectP },
-            projectMembers: { pid in
+            roomMembers: { pid in
                 if pid == projectP { return [instP.agentID] }
                 if pid == projectQ { return [instQ.agentID] }
                 return []
@@ -837,13 +837,13 @@ struct CrossHostProjectWorkflowTests {
         )
 
         // `.catalog(P)` returns ONLY Project P's Agent (never leaks Q's Agent)
-        let catResp = try await runtimeB.handle(.catalog(projectID: projectP), caller: callerA)
+        let catResp = try await runtimeB.handle(.catalog(roomID: projectP), caller: callerA)
         #expect(catResp.instances?.map(\.agentID) == [instP.agentID])
 
         // `.reserve(P)` rejects Agent belonging to Project Q
         await #expect(throws: AgentWorkflowStartRejection.self) {
             _ = try await runtimeB.handle(
-                .reserve(projectID: projectP, runID: UUID(), agentIDs: [instQ.agentID], authorizationExpiresAt: now.addingTimeInterval(3_600)),
+                .reserve(roomID: projectP, runID: UUID(), agentIDs: [instQ.agentID], authorizationExpiresAt: now.addingTimeInterval(3_600)),
                 caller: callerA
             )
         }
@@ -851,7 +851,7 @@ struct CrossHostProjectWorkflowTests {
         // `.verifyCandidate(P)` rejects unrelated directory `/work/q`
         await #expect(throws: AgentWorkflowError.self) {
             _ = try await runtimeB.handle(
-                .verifyCandidate(projectID: projectP, directory: "/work/q", manifestText: "[]"),
+                .verifyCandidate(roomID: projectP, directory: "/work/q", manifestText: "[]"),
                 caller: callerA
             )
         }
@@ -884,7 +884,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("tmp"),
             isAuthorized: { _, pid in await allowedBox.contains(pid) },
-            projectMembers: { _ in [instB.agentID] },
+            roomMembers: { _ in [instB.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { target in
@@ -903,7 +903,7 @@ struct CrossHostProjectWorkflowTests {
         )
 
         _ = try await runtimeB.handle(
-            .reserve(projectID: projectP, runID: runID, agentIDs: [instB.agentID], authorizationExpiresAt: now.addingTimeInterval(3_600)),
+            .reserve(roomID: projectP, runID: runID, agentIDs: [instB.agentID], authorizationExpiresAt: now.addingTimeInterval(3_600)),
             caller: callerA
         )
 
@@ -916,7 +916,7 @@ struct CrossHostProjectWorkflowTests {
             createdAt: now
         )
         let req = RemoteWorkflowDispatchRequest(
-            projectID: projectP,
+            roomID: projectP,
             runID: runID,
             invocation: inv,
             instance: instB,
@@ -970,7 +970,7 @@ struct CrossHostProjectWorkflowTests {
         _ = try await delegatedB.reserve(
             runID: remoteRunID,
             coordinatorPairID: "coord-A",
-            projectID: UUID(),
+            roomID: UUID(),
             agentIDs: [instB.agentID],
             authorizationExpiresAt: now.addingTimeInterval(3_600),
             localOccupiedAgents: []
@@ -998,7 +998,7 @@ struct CrossHostProjectWorkflowTests {
             _ = try await delegatedB.reserve(
                 runID: UUID(),
                 coordinatorPairID: "coord-A",
-                projectID: UUID(),
+                roomID: UUID(),
                 agentIDs: [instB.agentID],
                 authorizationExpiresAt: now.addingTimeInterval(3_600),
                 localOccupiedAgents: []
@@ -1028,7 +1028,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("tmp"),
             isAuthorized: { _, _ in true },
-            projectMembers: { _ in [instB.agentID] },
+            roomMembers: { _ in [instB.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
@@ -1036,7 +1036,7 @@ struct CrossHostProjectWorkflowTests {
             now: { now }
         )
         _ = try await runtimeB.handle(
-            .reserve(projectID: projectP, runID: runID, agentIDs: [instB.agentID], authorizationExpiresAt: now.addingTimeInterval(3_600)),
+            .reserve(roomID: projectP, runID: runID, agentIDs: [instB.agentID], authorizationExpiresAt: now.addingTimeInterval(3_600)),
             caller: callerA
         )
         let invID = UUID()
@@ -1049,7 +1049,7 @@ struct CrossHostProjectWorkflowTests {
         )
         _ = try await runtimeB.handle(
             .dispatchInvocation(RemoteWorkflowDispatchRequest(
-                projectID: projectP,
+                roomID: projectP,
                 runID: runID,
                 invocation: inv,
                 instance: instB,
@@ -1133,7 +1133,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("b-tmp"),
             isAuthorized: { _, pid in pid == projectP || pid == projectQ },
-            projectMembers: { pid in
+            roomMembers: { pid in
                 pid == projectP ? [instBP.agentID] : (pid == projectQ ? [instBQ.agentID] : [])
             },
             bindProvisionedMember: { pid, _ in
@@ -1184,7 +1184,7 @@ struct CrossHostProjectWorkflowTests {
         let provRoleID = UUID()
         let provResp = try await runtimeB.handle(
             .provisionRole(RemoteWorkflowProvisionRequest(
-                projectID: projectP,
+                roomID: projectP,
                 runID: UUID(),
                 roleID: provRoleID,
                 roleName: "AutoB",
@@ -1223,9 +1223,9 @@ struct CrossHostProjectWorkflowTests {
         #expect(uploadFinish.attachment?.id == attachmentID)
 
         let peerClientA = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
+            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
             reserve: { _, pid, runID, agentIDs, expiresAt in
-                _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: expiresAt), caller: callerA)
+                _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: expiresAt), caller: callerA)
             },
             releaseReservation: { _, runID in
                 let shouldFail = releaseShouldFailOnce.withValue { flag -> Bool in
@@ -1253,14 +1253,14 @@ struct CrossHostProjectWorkflowTests {
                 try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText)
             },
             controlInvocation: { _, pid, runID, invID, action in
-                try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation)
+                try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation)
             },
             provisionRole: { _, req in
                 let res = try await runtimeB.handle(.provisionRole(req), caller: callerA)
                 return AgentWorkflowProvisionedResult(instance: try #require(res.provisionedInstance), launchedModelSelection: res.launchedModelSelection)
             },
             verifyCandidate: { _, pid, dir, manifest in
-                _ = try await runtimeB.handle(.verifyCandidate(projectID: pid, directory: dir, manifestText: manifest), caller: callerA)
+                _ = try await runtimeB.handle(.verifyCandidate(roomID: pid, directory: dir, manifestText: manifest), caller: callerA)
             }
         )
 
@@ -1282,7 +1282,7 @@ struct CrossHostProjectWorkflowTests {
             scan: { _ in [obsA] },
             schedule: { await runnerA.schedule(runID: $0) },
             remotePeerClient: peerClientA,
-            verifyProjectMembership: { pid, required in
+            verifyRoomMembership: { pid, required in
                 let allowed: Set<AgentID> = pid == projectP
                     ? [instA.agentID, instBP.agentID]
                     : [instA.agentID, instBQ.agentID]
@@ -1290,10 +1290,10 @@ struct CrossHostProjectWorkflowTests {
                     throw AgentWorkflowError("Agent does not belong to Project.")
                 }
             },
-            projectCatalogProvider: { pid in
+            roomCatalogProvider: { pid in
                 let remote = try await peerClientA.catalog(hostB, pid, nil)
-                return AgentWorkflowProjectCatalog(
-                    projectID: pid,
+                return AgentWorkflowRoomCatalog(
+                    roomID: pid,
                     instances: [instA] + (remote.instances ?? []),
                     hosts: [
                         .init(hostID: hostA, hostName: "Mac A", isConnected: true, isAuthorized: true),
@@ -1322,7 +1322,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [AgentWorkflowEdge(source: stepB.id, target: stepA.id)],
             entryNodeID: stepB.id,
             participants: [.init(agentInstanceID: roleB, name: "B"), .init(agentInstanceID: roleA, name: "A")],
-            projectID: projectP
+            roomID: projectP
         )
         badSaveDef.usesRoles = true
         badSaveDef.agentTargets = [roleB: instBQ.target, roleA: instA.target]
@@ -1346,7 +1346,7 @@ struct CrossHostProjectWorkflowTests {
                     roleBindings: [roleB: instBQ.target, roleA: instA.target]
                 ),
                 expectedHostID: hostA,
-                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
             )
         )
         #expect(rejectStartResp.startRejection != nil)
@@ -1362,7 +1362,7 @@ struct CrossHostProjectWorkflowTests {
 
         // #9: Refreshing Project Q's catalog on Host B MUST NOT wipe Project P's running remote Agent!
         _ = try await serviceA.handle(
-            ManageAgentWorkflows(.projectCatalog(projectID: projectQ), expectedHostID: hostA, projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion)
+            ManageAgentWorkflows(.roomCatalog(roomID: projectQ), expectedHostID: hostA, roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion)
         )
         let afterQCatalog = try #require(try await storeA.snapshot().runs.first { $0.id == runID })
         #expect(afterQCatalog.instances.first(where: { $0.agentID == instBP.agentID })?.readiness == .ready)
@@ -1468,15 +1468,15 @@ struct CrossHostProjectWorkflowTests {
         #expect(!gateB.isWorkflowReserved(instBP.agentID))
 
         // #19: Legacy v16 client lists definitions & runs cleanly (filtering out Project workflows without error)
-        let legacyDefs = try await serviceA.handle(ManageAgentWorkflows(.definitions(offset: 0), expectedHostID: hostA, projectWorkflowVersion: nil))
+        let legacyDefs = try await serviceA.handle(ManageAgentWorkflows(.definitions(offset: 0), expectedHostID: hostA, roomWorkflowVersion: nil))
         #expect(legacyDefs.definitions?.items.isEmpty == true)
-        let legacyRuns = try await serviceA.handle(ManageAgentWorkflows(.runs(offset: 0), expectedHostID: hostA, projectWorkflowVersion: nil))
+        let legacyRuns = try await serviceA.handle(ManageAgentWorkflows(.runs(offset: 0), expectedHostID: hostA, roomWorkflowVersion: nil))
         #expect(legacyRuns.runs?.items.isEmpty == true)
         await #expect(throws: AgentWorkflowError.self) {
-            _ = try await serviceA.handle(ManageAgentWorkflows(.run(runID), expectedHostID: hostA, projectWorkflowVersion: nil))
+            _ = try await serviceA.handle(ManageAgentWorkflows(.run(runID), expectedHostID: hostA, roomWorkflowVersion: nil))
         }
         await #expect(throws: AgentWorkflowError.self) {
-            _ = try await serviceA.handle(ManageAgentWorkflows(.deleteRun(runID, expectedRevision: 1), expectedHostID: hostA, projectWorkflowVersion: nil))
+            _ = try await serviceA.handle(ManageAgentWorkflows(.deleteRun(runID, expectedRevision: 1), expectedHostID: hostA, roomWorkflowVersion: nil))
         }
 
         await runnerA.shutdown()
@@ -1503,8 +1503,8 @@ struct CrossHostProjectWorkflowTests {
         let instB = try await storeB.reconcile([obsB])[0]
 
         let membersP = MembershipBox(members: [
-            WorkspaceProjectMember(hostID: hostA, paneID: paneA),
-            WorkspaceProjectMember(hostID: hostB, paneID: paneB),
+            WorkspaceRoomMember(hostID: hostA, paneID: paneA),
+            WorkspaceRoomMember(hostID: hostB, paneID: paneB),
         ])
         let submissions = RecordedSubmissions()
         let callerA = DelegatedWorkflowCaller(pairID: "pair-A", publicKey: "key-A", keyID: "kid-A")
@@ -1513,7 +1513,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("b-tmp"),
             isAuthorized: { _, pid in pid == projectP },
-            projectMembers: { pid in pid == projectP ? await membersP.allMembers() : [] },
+            roomMembers: { pid in pid == projectP ? await membersP.allMembers() : [] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
@@ -1526,9 +1526,9 @@ struct CrossHostProjectWorkflowTests {
             now: { now }
         )
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
+            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
             reserve: { _, pid, runID, agentIDs, exp in
-                _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
+                _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
             },
             releaseReservation: { _, runID in
                 _ = try await runtimeB.handle(.releaseReservation(runID: runID), caller: callerA)
@@ -1537,7 +1537,7 @@ struct CrossHostProjectWorkflowTests {
             invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
             controlInvocation: { _, pid, runID, invID, action in
-                try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation)
+                try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation)
             },
             provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
             verifyCandidate: { _, _, _, _ in }
@@ -1562,7 +1562,7 @@ struct CrossHostProjectWorkflowTests {
             scan: { _ in [obsA] },
             schedule: { await runnerA.schedule(runID: $0) },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { pid, required in
+            verifyRoomMembership: { pid, required in
                 guard pid == projectP else { throw AgentWorkflowError("Wrong project") }
                 for m in required where !(await membersP.contains(m)) {
                     throw AgentWorkflowError("Moved out")
@@ -1582,7 +1582,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [.init(source: n1.id, target: n2.id)],
             entryNodeID: n1.id,
             participants: [.init(agentInstanceID: roleA, name: "A"), .init(agentInstanceID: roleB, name: "B")],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentTargets = [roleA: instA.target, roleB: instB.target]
@@ -1603,10 +1603,10 @@ struct CrossHostProjectWorkflowTests {
         let call1 = try #require(try await storeA.snapshot().runs.first { $0.id == runID }?.invocations.first { $0.nodeID == n1.id })
 
         // Move Agent B OUT of Project P BEFORE Step 1 completes (and also refresh Project P catalog)!
-        await membersP.remove(WorkspaceProjectMember(hostID: hostB, paneID: paneB))
-        let postMoveCatalog = try await runtimeB.handle(.catalog(projectID: projectP), caller: callerA)
+        await membersP.remove(WorkspaceRoomMember(hostID: hostB, paneID: paneB))
+        let postMoveCatalog = try await runtimeB.handle(.catalog(roomID: projectP), caller: callerA)
         #expect(postMoveCatalog.instances?.isEmpty == true)
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [])
 
         // Complete Step 1 -> Step 2 on B MUST still inspect, dispatch, and succeed via run-scoped snapshot!
         try await runnerA.accepted(runID: runID, invocationID: call1.id, instance: instA, nativeTurnID: "tA", transcriptPath: "/tmp/ta.jsonl")
@@ -1671,7 +1671,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("tmp1"),
             isAuthorized: { _, pid in await allowed.contains(pid) },
-            projectMembers: { _ in [] },
+            roomMembers: { _ in [] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
@@ -1694,7 +1694,7 @@ struct CrossHostProjectWorkflowTests {
         let runRevoked = UUID()
         let roleID = UUID()
         let provReq = RemoteWorkflowProvisionRequest(
-            projectID: projectP,
+            roomID: projectP,
             runID: runRevoked,
             roleID: roleID,
             roleName: "Auto",
@@ -1722,7 +1722,7 @@ struct CrossHostProjectWorkflowTests {
                 instB.agentID,
                 runID: runRevoked,
                 coordinatorPairID: callerA.pairID,
-                projectID: projectP,
+                roomID: projectP,
                 authorizationExpiresAt: now.addingTimeInterval(3_600),
                 isStillAuthorized: true
             )
@@ -1735,7 +1735,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("tmp2"),
             isAuthorized: { _, _ in true },
-            projectMembers: { _ in [] },
+            roomMembers: { _ in [] },
             bindProvisionedMember: { _, _ in
                 throw AgentWorkflowError("Project bind failed (offline).")
             },
@@ -1752,7 +1752,7 @@ struct CrossHostProjectWorkflowTests {
         let runBindFail = UUID()
         var req2 = provReq
         req2 = RemoteWorkflowProvisionRequest(
-            projectID: projectP,
+            roomID: projectP,
             runID: runBindFail,
             roleID: roleID,
             roleName: "Auto",
@@ -1789,7 +1789,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, _ in true },
-            projectMembers: { _ in [instB.agentID] },
+            roomMembers: { _ in [instB.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
@@ -1797,13 +1797,13 @@ struct CrossHostProjectWorkflowTests {
             now: { now }
         )
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
-            reserve: { _, pid, runID, agentIDs, exp in _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
+            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
+            reserve: { _, pid, runID, agentIDs, exp in _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
             releaseReservation: { _, runID in _ = try await runtimeB.handle(.releaseReservation(runID: runID), caller: callerA) },
             dispatchInvocation: { _, req in try #require(try await runtimeB.handle(.dispatchInvocation(req), caller: callerA).invocation) },
             invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
             provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
             verifyCandidate: { _, _, _, _ in }
         )
@@ -1822,10 +1822,10 @@ struct CrossHostProjectWorkflowTests {
             scan: { _ in [] },
             schedule: { await runnerA.schedule(runID: $0) },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB])
         let roleB = UUID()
         let stepB = AgentWorkflowNode(name: "RemoteStep", agentInstanceID: roleB, input: .init(text: "Audit"))
         var def = AgentWorkflowDefinition(
@@ -1835,7 +1835,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [],
             entryNodeID: stepB.id,
             participants: [.init(agentInstanceID: roleB, name: "B")],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentTargets = [roleB: instB.target]
@@ -1870,7 +1870,7 @@ struct CrossHostProjectWorkflowTests {
         ))
         try await serviceA.reconcileRemoteRuns()
         let runResp = try await serviceA.handle(
-            ManageAgentWorkflows(.run(runID), expectedHostID: hostA, projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion)
+            ManageAgentWorkflows(.run(runID), expectedHostID: hostA, roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion)
         )
         #expect(runResp.run?.summary.status == .paused)
         #expect(runResp.recoverableUncertainInvocationIDs == [callID])
@@ -1910,7 +1910,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: tempDirB,
             isAuthorized: { _, _ in true },
-            projectMembers: { _ in [instB.agentID] },
+            roomMembers: { _ in [instB.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
@@ -1954,8 +1954,8 @@ struct CrossHostProjectWorkflowTests {
         let chunkCount = LockIsolated(0)
 
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
-            reserve: { _, pid, runID, agentIDs, exp in _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
+            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
+            reserve: { _, pid, runID, agentIDs, exp in _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
             releaseReservation: { _, runID in _ = try await runtimeB.handle(.releaseReservation(runID: runID), caller: callerA) },
             stageAttachmentChunk: { _, chunk in
                 let result = try await runtimeB.handle(.stageAttachmentChunk(chunk), caller: callerA).stagedAttachmentComplete ?? false
@@ -1977,7 +1977,7 @@ struct CrossHostProjectWorkflowTests {
             },
             invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
             provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
             verifyCandidate: { _, _, _, _ in }
         )
@@ -1995,10 +1995,10 @@ struct CrossHostProjectWorkflowTests {
             scan: { _ in [] },
             schedule: { await runnerA.schedule(runID: $0) },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB])
 
         let roleB = UUID()
         let stepB = AgentWorkflowNode(name: "ImageStep", agentInstanceID: roleB, input: .init(text: "Analyze", attachmentIDs: [attID]))
@@ -2009,7 +2009,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [],
             entryNodeID: stepB.id,
             participants: [.init(agentInstanceID: roleB, name: "B")],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentTargets = [roleB: instB.target]
@@ -2067,7 +2067,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("b-tmp"),
             isAuthorized: { _, _ in true },
-            projectMembers: { _ in [instB.agentID] },
+            roomMembers: { _ in [instB.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
@@ -2078,10 +2078,10 @@ struct CrossHostProjectWorkflowTests {
 
         let dropReserveReplyOnce = LockIsolated(true)
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
+            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
             reserve: { _, pid, runID, agentIDs, exp in
                 // Host B persists reservation first...
-                _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
+                _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
                 // ...then simulate dropped response back to Coordinator A (#8a)!
                 let drop = dropReserveReplyOnce.withValue { flag -> Bool in
                     if flag { flag = false; return true }
@@ -2095,7 +2095,7 @@ struct CrossHostProjectWorkflowTests {
             dispatchInvocation: { _, req in try #require(try await runtimeB.handle(.dispatchInvocation(req), caller: callerA).invocation) },
             invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
             provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
             verifyCandidate: { _, _, _, _ in }
         )
@@ -2114,10 +2114,10 @@ struct CrossHostProjectWorkflowTests {
             scan: { _ in [] },
             schedule: { await runnerA.schedule(runID: $0) },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { clock.value }
         )
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB])
         let roleB = UUID()
         let step1 = AgentWorkflowNode(name: "S1", agentInstanceID: roleB, input: .init(text: "First"))
         let step2 = AgentWorkflowNode(name: "S2", agentInstanceID: roleB, input: .init(text: "Second"))
@@ -2128,7 +2128,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [.init(source: step1.id, target: step2.id)],
             entryNodeID: step1.id,
             participants: [.init(agentInstanceID: roleB, name: "B")],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentTargets = [roleB: instB.target]
@@ -2213,7 +2213,7 @@ struct CrossHostProjectWorkflowTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-xw-misc-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
 
-        // 1. #17: Multi-pane drag safety in MacProjectRouteResolver
+        // 1. #17: Multi-pane drag safety in MacWorkspaceRoomRouteResolver
         let hostUUID = UUID()
         let paneA = UUID()
         let paneB = UUID()
@@ -2225,7 +2225,7 @@ struct CrossHostProjectWorkflowTests {
             agentID: AgentID(hostID: hostUUID, paneID: paneA)
         )
         #expect(
-            MacProjectRouteResolver.resolveDraggedAgent(
+            MacWorkspaceRoomRouteResolver.resolveDraggedAgent(
                 projectDragA,
                 allowsHost: true,
                 expectedHostUUID: hostUUID,
@@ -2239,7 +2239,7 @@ struct CrossHostProjectWorkflowTests {
             tab: .window("win-1")
         )
         #expect(
-            MacProjectRouteResolver.resolveDraggedAgent(
+            MacWorkspaceRoomRouteResolver.resolveDraggedAgent(
                 ambiguousRoomDrag,
                 allowsHost: true,
                 expectedHostUUID: hostUUID,
@@ -2247,7 +2247,7 @@ struct CrossHostProjectWorkflowTests {
             ) == .ambiguousMultiPane
         )
         #expect(
-            MacProjectRouteResolver.resolveDraggedAgent(
+            MacWorkspaceRoomRouteResolver.resolveDraggedAgent(
                 ambiguousRoomDrag,
                 allowsHost: true,
                 expectedHostUUID: hostUUID,
@@ -2282,7 +2282,7 @@ struct CrossHostProjectWorkflowTests {
             let roleID = UUID()
             // Case A: `.newRoom` with Coordinator-resolved workflow default directory
             let newRoomReq = RemoteWorkflowProvisionRequest(
-                projectID: UUID(),
+                roomID: UUID(),
                 runID: UUID(),
                 roleID: roleID,
                 roleName: "RemoteAuto",
@@ -2298,7 +2298,7 @@ struct CrossHostProjectWorkflowTests {
 
             // Case B: `.followBoundRole` targeting a same-Host session on Host B resolves that session
             let followSameHostReq = RemoteWorkflowProvisionRequest(
-                projectID: UUID(),
+                roomID: UUID(),
                 runID: UUID(),
                 roleID: roleID,
                 roleName: "FollowB",
@@ -2331,12 +2331,12 @@ struct CrossHostProjectWorkflowTests {
             store: storeA,
             scan: { _ in [obsA] },
             schedule: { await runnerA.schedule(runID: $0) },
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
         let nProj = AgentWorkflowNode(name: "P", agentInstanceID: instA.id, input: .init(text: "P"))
         let defProj = try await serviceA.save(
-            AgentWorkflowDefinition(name: "Proj", hostID: hostA, nodes: [nProj], edges: [], entryNodeID: nProj.id, projectID: projectP),
+            AgentWorkflowDefinition(name: "Proj", hostID: hostA, nodes: [nProj], edges: [], entryNodeID: nProj.id, roomID: projectP),
             expectedRevision: nil
         )
         let projRun = try await serviceA.start(definitionID: defProj.id, expectedRevision: defProj.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600))
@@ -2358,7 +2358,7 @@ struct CrossHostProjectWorkflowTests {
 
         // Legacy v16 batch ack MUST acknowledge ONLY regRun and leave projRun unread!
         let legacyAck = try await serviceA.handle(
-            ManageAgentWorkflows(.acknowledgeCompletedNotifications(upToSequence: 999), expectedHostID: hostA, projectWorkflowVersion: nil)
+            ManageAgentWorkflows(.acknowledgeCompletedNotifications(upToSequence: 999), expectedHostID: hostA, roomWorkflowVersion: nil)
         )
         #expect(legacyAck.acknowledgedNotificationCount == 1)
         let snapAfterLegacy = try await storeA.snapshot()
@@ -2367,7 +2367,7 @@ struct CrossHostProjectWorkflowTests {
 
         // Modern v1 batch ack acknowledges the remaining Project Run!
         let modernAck = try await serviceA.handle(
-            ManageAgentWorkflows(.acknowledgeCompletedNotifications(upToSequence: 999), expectedHostID: hostA, projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion)
+            ManageAgentWorkflows(.acknowledgeCompletedNotifications(upToSequence: 999), expectedHostID: hostA, roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion)
         )
         #expect(modernAck.acknowledgedNotificationCount == 1)
         #expect((try await storeA.snapshot()).notification(for: projRun.id)?.viewedAt != nil)
@@ -2403,7 +2403,7 @@ struct CrossHostProjectWorkflowTests {
                 [roleAutoB: AgentWorkflowCapabilities(maximumInputBytes: 256 * 1_024)]
             },
             remotePeerClient: peerWithSessions,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
         let nAuto = AgentWorkflowNode(name: "AutoExistingRoom", agentInstanceID: roleAutoB, input: .init(text: "Run"))
@@ -2414,7 +2414,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [],
             entryNodeID: nAuto.id,
             participants: [.init(agentInstanceID: roleAutoB, name: "AutoB")],
-            projectID: projectP
+            roomID: projectP
         )
         defAuto.usesRoles = true
         defAuto.agentLaunchSpecs = [
@@ -2459,7 +2459,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, _ in true },
-            projectMembers: { _ in [instB.agentID] },
+            roomMembers: { _ in [instB.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
@@ -2475,13 +2475,13 @@ struct CrossHostProjectWorkflowTests {
             now: { now }
         )
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
-            reserve: { _, pid, runID, agentIDs, exp in _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
+            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
+            reserve: { _, pid, runID, agentIDs, exp in _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
             releaseReservation: { _, runID in _ = try await runtimeB.handle(.releaseReservation(runID: runID), caller: callerA) },
             dispatchInvocation: { _, req in try #require(try await runtimeB.handle(.dispatchInvocation(req), caller: callerA).invocation) },
             invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
             provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
             verifyCandidate: { _, _, _, _ in }
         )
@@ -2500,10 +2500,10 @@ struct CrossHostProjectWorkflowTests {
             scan: { _ in [] },
             schedule: { await runnerA.schedule(runID: $0) },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB])
 
         // 1. Remote `exit-loop` advances from looping node -> after-loop finish node -> completes!
         let roleB = UUID()
@@ -2517,7 +2517,7 @@ struct CrossHostProjectWorkflowTests {
             entryNodeID: reviewNode.id,
             loop: AgentWorkflowLoop(finalNodeID: reviewNode.id, maximumRounds: 5, entryNodeID: reviewNode.id, exitNodeID: deliverNode.id),
             participants: [.init(agentInstanceID: roleB, name: "B")],
-            projectID: projectP
+            roomID: projectP
         )
         loopDef.usesRoles = true
         loopDef.agentTargets = [roleB: instB.target]
@@ -2603,7 +2603,7 @@ struct CrossHostProjectWorkflowTests {
             revision: 1
         )
         let failNewBOnce = LockIsolated(true)
-        let snap = WorkspaceProjectsSnapshot(accountID: "acct-mac", revision: 1)
+        let snap = WorkspaceRoomsSnapshot(accountID: "acct-mac", revision: 1)
         await withDependencies {
             $0[PreferencesService.self] = .inMemory()
             $0[SecretsService.self] = .inMemory()
@@ -2631,38 +2631,38 @@ struct CrossHostProjectWorkflowTests {
                 removePair: { _, _, _ in },
                 validateKey: { _, _ in RelayAccessStatus(metered: true, quota: quotaA) }
             )
-            $0[RelayProjectsClient.self] = RelayProjectsClient(
+            $0[RelayRoomsClient.self] = RelayRoomsClient(
                 list: { _ in snap },
-                create: { _, _ in WorkspaceProjectsResponse(snapshot: snap) },
-                update: { _, _, _ in WorkspaceProjectsResponse(snapshot: snap) },
-                delete: { _, _, _ in WorkspaceProjectsResponse(snapshot: snap) },
-                assignMember: { _, _ in WorkspaceProjectsResponse(snapshot: snap) },
-                reorder: { _, _ in WorkspaceProjectsResponse(snapshot: snap) }
+                create: { _, _ in WorkspaceRoomsResponse(snapshot: snap) },
+                update: { _, _, _ in WorkspaceRoomsResponse(snapshot: snap) },
+                delete: { _, _, _ in WorkspaceRoomsResponse(snapshot: snap) },
+                assignMember: { _, _ in WorkspaceRoomsResponse(snapshot: snap) },
+                reorder: { _, _ in WorkspaceRoomsResponse(snapshot: snap) }
             )
         } operation: {
             let coordinator = AppCoordinator()
             coordinator.settings.externalServerURL = "https://relay.ctrlx.io"
-            await coordinator.refreshWorkspaceProjectSource()
-            #expect(coordinator.workspaceProjectStore.isAuthoritativeOnline)
-            #expect(!coordinator.workspaceProjectStore.allowsRemoteHost(pairID: "pair-new-b"))
+            await coordinator.refreshWorkspaceRoomSource()
+            #expect(coordinator.workspaceRoomStore.isAuthoritativeOnline)
+            #expect(!coordinator.workspaceRoomStore.allowsRemoteHost(pairID: "pair-new-b"))
 
             // Pair a same-account Host B and an other-account Host C while already online
             coordinator.settings.addHostPairing(PairedHost(id: "pair-new-b", hostName: "Mac B", username: "bob", partnerPublicKey: "pk-b", partnerPublicKeyId: "kid-b"))
             coordinator.settings.addHostPairing(PairedHost(id: "pair-other", hostName: "Mac C", username: "eve", partnerPublicKey: "pk-c", partnerPublicKeyId: "kid-c"))
-            #expect(coordinator.workspaceProjectStore.needsRemoteScopeProbe(pairID: "pair-new-b"))
+            #expect(coordinator.workspaceRoomStore.needsRemoteScopeProbe(pairID: "pair-new-b"))
 
             // First refresh hits transient timeout on pair-new-b: must NOT mark pair-new-b probed!
-            await coordinator.refreshWorkspaceProjectSource()
-            #expect(!coordinator.workspaceProjectStore.allowsRemoteHost(pairID: "pair-new-b"))
-            #expect(coordinator.workspaceProjectStore.needsRemoteScopeProbe(pairID: "pair-new-b"))
-            #expect(!coordinator.workspaceProjectStore.allowsRemoteHost(pairID: "pair-other"))
-            #expect(!coordinator.workspaceProjectStore.needsRemoteScopeProbe(pairID: "pair-other"))
+            await coordinator.refreshWorkspaceRoomSource()
+            #expect(!coordinator.workspaceRoomStore.allowsRemoteHost(pairID: "pair-new-b"))
+            #expect(coordinator.workspaceRoomStore.needsRemoteScopeProbe(pairID: "pair-new-b"))
+            #expect(!coordinator.workspaceRoomStore.allowsRemoteHost(pairID: "pair-other"))
+            #expect(!coordinator.workspaceRoomStore.needsRemoteScopeProbe(pairID: "pair-other"))
 
             // Retry after transient error clears -> pair-new-b is admitted and marked probed.
-            await coordinator.refreshWorkspaceProjectSource()
-            #expect(coordinator.workspaceProjectStore.allowsRemoteHost(pairID: "pair-new-b"))
-            #expect(!coordinator.workspaceProjectStore.needsRemoteScopeProbe(pairID: "pair-new-b"))
-            #expect(!coordinator.workspaceProjectStore.allowsRemoteHost(pairID: "pair-other"))
+            await coordinator.refreshWorkspaceRoomSource()
+            #expect(coordinator.workspaceRoomStore.allowsRemoteHost(pairID: "pair-new-b"))
+            #expect(!coordinator.workspaceRoomStore.needsRemoteScopeProbe(pairID: "pair-new-b"))
+            #expect(!coordinator.workspaceRoomStore.allowsRemoteHost(pairID: "pair-other"))
         }
     }
 
@@ -2693,7 +2693,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, pid in pid == projectP },
-            projectMembers: { _ in [] },
+            roomMembers: { _ in [] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [] },
             inspectInput: { $0 },
@@ -2711,8 +2711,8 @@ struct CrossHostProjectWorkflowTests {
         )
 
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
-            reserve: { _, pid, runID, agentIDs, exp in _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
+            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
+            reserve: { _, pid, runID, agentIDs, exp in _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
             releaseReservation: { targetHost, runID in
                 if targetHost == hostB {
                     releaseCalledForHostB.setValue(true)
@@ -2722,7 +2722,7 @@ struct CrossHostProjectWorkflowTests {
             dispatchInvocation: { _, req in try #require(try await runtimeB.handle(.dispatchInvocation(req), caller: callerA).invocation) },
             invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
             provisionRole: { _, req in
                 let res = try await runtimeB.handle(.provisionRole(req), caller: callerA)
                 return AgentWorkflowProvisionedResult(instance: try #require(res.provisionedInstance), launchedModelSelection: res.launchedModelSelection)
@@ -2745,7 +2745,7 @@ struct CrossHostProjectWorkflowTests {
                 return try await peerClient.provisionRole(
                     targetHost,
                     RemoteWorkflowProvisionRequest(
-                        projectID: projectP,
+                        roomID: projectP,
                         runID: run.id,
                         roleID: roleID,
                         roleName: run.definition.agents.first { $0.id == roleID }?.name ?? "AutoB",
@@ -2768,7 +2768,7 @@ struct CrossHostProjectWorkflowTests {
                 [roleB: AgentWorkflowCapabilities(maximumInputBytes: 256 * 1_024)]
             },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
 
@@ -2780,7 +2780,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [],
             entryNodeID: stepB.id,
             participants: [.init(agentInstanceID: roleB, name: "AutoB")],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentLaunchSpecs = [
@@ -2835,7 +2835,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, _ in true },
-            projectMembers: { _ in [instB.agentID] },
+            roomMembers: { _ in [instB.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
@@ -2850,14 +2850,14 @@ struct CrossHostProjectWorkflowTests {
         let releaseCount = LockIsolated(0)
 
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
+            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
             reserve: { _, pid, runID, agentIDs, exp in
                 reserveCount.withValue { $0 += 1 }
                 reserveEntered.setValue(true)
                 for await _ in releaseReserve.stream {
                     break
                 }
-                _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
+                _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
             },
             releaseReservation: { _, runID in
                 releaseCount.withValue { $0 += 1 }
@@ -2866,19 +2866,19 @@ struct CrossHostProjectWorkflowTests {
             dispatchInvocation: { _, req in try #require(try await runtimeB.handle(.dispatchInvocation(req), caller: callerA).invocation) },
             invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
             provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
             verifyCandidate: { _, _, _, _ in }
         )
 
         let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA)
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB])
         let serviceA = AgentWorkflowService(
             store: storeA,
             scan: { _ in [] },
             schedule: { _ in },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
 
@@ -2891,7 +2891,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [],
             entryNodeID: stepB.id,
             participants: [.init(agentInstanceID: roleB, name: "B")],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentTargets = [roleB: instB.target]
@@ -2944,7 +2944,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, _ in true },
-            projectMembers: { _ in [instB.agentID] },
+            roomMembers: { _ in [instB.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
@@ -2954,8 +2954,8 @@ struct CrossHostProjectWorkflowTests {
         let hostBOffline = LockIsolated(false)
         let makePeerClient: () -> RemoteWorkflowPeerClient = {
             RemoteWorkflowPeerClient(
-                catalog: { _, pid, runID in try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
-                reserve: { _, pid, runID, agentIDs, exp in _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
+                catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
+                reserve: { _, pid, runID, agentIDs, exp in _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
                 releaseReservation: { _, runID in
                     if hostBOffline.value {
                         throw AgentWorkflowError("Host B offline")
@@ -2965,7 +2965,7 @@ struct CrossHostProjectWorkflowTests {
                 dispatchInvocation: { _, req in try #require(try await runtimeB.handle(.dispatchInvocation(req), caller: callerA).invocation) },
                 invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
                 invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-                controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+                controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
                 provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
                 verifyCandidate: { _, _, _, _ in }
             )
@@ -2973,13 +2973,13 @@ struct CrossHostProjectWorkflowTests {
 
         // Session 1: Start Run, take Host B offline, end Run, AND delete Run from Coordinator ledger!
         let storeA1 = AgentWorkflowStore(fileURL: ledgerA, hostID: hostA)
-        _ = try await storeA1.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
+        _ = try await storeA1.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB])
         let serviceA1 = AgentWorkflowService(
             store: storeA1,
             scan: { _ in [] },
             schedule: { _ in },
             remotePeerClient: makePeerClient(),
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
         let roleB = UUID()
@@ -2991,7 +2991,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [],
             entryNodeID: stepB.id,
             participants: [.init(agentInstanceID: roleB, name: "B")],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentTargets = [roleB: instB.target]
@@ -3014,7 +3014,7 @@ struct CrossHostProjectWorkflowTests {
             scan: { _ in [] },
             schedule: { _ in },
             remotePeerClient: makePeerClient(),
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
         try await serviceA2.checkActiveRuns()
@@ -3043,8 +3043,8 @@ struct CrossHostProjectWorkflowTests {
         let storeB = AgentWorkflowStore(fileURL: root.appendingPathComponent("b.json"), hostID: hostB)
         let instB = try await storeB.reconcile([obsB])[0]
         let membersP = MembershipBox(members: [
-            WorkspaceProjectMember(hostID: hostA, paneID: paneA),
-            WorkspaceProjectMember(hostID: hostB, paneID: paneB),
+            WorkspaceRoomMember(hostID: hostA, paneID: paneA),
+            WorkspaceRoomMember(hostID: hostB, paneID: paneB),
         ])
         let submissions = RecordedSubmissions()
         let callerA = DelegatedWorkflowCaller(pairID: "pair-A", publicKey: "key-A", keyID: "kid-A")
@@ -3057,7 +3057,7 @@ struct CrossHostProjectWorkflowTests {
                 gate: gate,
                 temporaryDirectory: root.appendingPathComponent("btmp"),
                 isAuthorized: { _, pid in pid == projectP },
-                projectMembers: { pid in pid == projectP ? await membersP.allMembers() : [] },
+                roomMembers: { pid in pid == projectP ? await membersP.allMembers() : [] },
                 localOccupiedAgents: { [] },
                 refreshCatalog: { [instB] },
                 inspectInput: { $0 },
@@ -3075,20 +3075,20 @@ struct CrossHostProjectWorkflowTests {
         let (_, _, initialRuntimeB) = makeRuntimeB()
         let activeRuntimeB = LockIsolated(initialRuntimeB)
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await activeRuntimeB.value.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
-            reserve: { _, pid, runID, agentIDs, exp in _ = try await activeRuntimeB.value.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
+            catalog: { _, pid, runID in try await activeRuntimeB.value.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
+            reserve: { _, pid, runID, agentIDs, exp in _ = try await activeRuntimeB.value.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
             releaseReservation: { _, runID in _ = try await activeRuntimeB.value.handle(.releaseReservation(runID: runID), caller: callerA) },
             dispatchInvocation: { _, req in try #require(try await activeRuntimeB.value.handle(.dispatchInvocation(req), caller: callerA).invocation) },
             invocationStatus: { _, runID, invID in try #require(try await activeRuntimeB.value.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await activeRuntimeB.value.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-            controlInvocation: { _, pid, runID, invID, action in try #require(try await activeRuntimeB.value.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await activeRuntimeB.value.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
             provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
             verifyCandidate: { _, _, _, _ in }
         )
 
         let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA)
         let instA = try await storeA.reconcile([obsA])[0]
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB])
         let composedA = RemoteAgentWorkflowTransport.compose(
             localHostID: hostA,
             store: storeA,
@@ -3106,7 +3106,7 @@ struct CrossHostProjectWorkflowTests {
             scan: { _ in [obsA] },
             schedule: { await runnerA.schedule(runID: $0) },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { pid, required in
+            verifyRoomMembership: { pid, required in
                 guard pid == projectP else { throw AgentWorkflowError("Wrong project") }
                 for m in required where !(await membersP.contains(m)) {
                     throw AgentWorkflowError("Moved out")
@@ -3126,7 +3126,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [.init(source: nA.id, target: nB.id)],
             entryNodeID: nA.id,
             participants: [.init(agentInstanceID: roleA, name: "A"), .init(agentInstanceID: roleB, name: "B")],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentTargets = [roleA: instA.target, roleB: instB.target]
@@ -3144,7 +3144,7 @@ struct CrossHostProjectWorkflowTests {
         let callA = try #require(try await storeA.snapshot().runs.first { $0.id == runID }?.invocations.first { $0.nodeID == nA.id })
 
         // Move B out of Project P while B has 0 invocations, pause A, advance clock PAST expiry, AND restart Host B!
-        await membersP.remove(WorkspaceProjectMember(hostID: hostB, paneID: paneB))
+        await membersP.remove(WorkspaceRoomMember(hostID: hostB, paneID: paneB))
         let revBeforePause = try #require(try await storeA.snapshot().runs.first { $0.id == runID }?.revision)
         _ = try await serviceA.pause(runID: runID, expectedRevision: revBeforePause)
         clock.withValue { $0 = $0.addingTimeInterval(700) }
@@ -3211,13 +3211,13 @@ struct CrossHostProjectWorkflowTests {
         let gateB1 = AgentWorkflowInputGate(now: { now })
         let dB1 = AgentWorkflowDelegatedStore(fileURL: fileB, hostID: hostB, inputGate: gateB1, now: { now })
         let deadRunID = UUID()
-        _ = try await dB1.reserve(runID: deadRunID, coordinatorPairID: "pair-A", projectID: projectP, agentIDs: [instB.agentID], authorizationExpiresAt: now.addingTimeInterval(600), localOccupiedAgents: [])
+        _ = try await dB1.reserve(runID: deadRunID, coordinatorPairID: "pair-A", roomID: projectP, agentIDs: [instB.agentID], authorizationExpiresAt: now.addingTimeInterval(600), localOccupiedAgents: [])
         try await dB1.releaseReservation(runID: deadRunID, coordinatorPairID: "pair-A")
 
         let gateB2 = AgentWorkflowInputGate(now: { now })
         let dB2 = AgentWorkflowDelegatedStore(fileURL: fileB, hostID: hostB, inputGate: gateB2, now: { now })
         await #expect(throws: AgentWorkflowError.self) {
-            _ = try await dB2.reserve(runID: deadRunID, coordinatorPairID: "pair-A", projectID: projectP, agentIDs: [instB.agentID], authorizationExpiresAt: now.addingTimeInterval(1_800), localOccupiedAgents: [])
+            _ = try await dB2.reserve(runID: deadRunID, coordinatorPairID: "pair-A", roomID: projectP, agentIDs: [instB.agentID], authorizationExpiresAt: now.addingTimeInterval(1_800), localOccupiedAgents: [])
         }
         #expect(!gateB2.isWorkflowReserved(instB.agentID))
 
@@ -3225,8 +3225,8 @@ struct CrossHostProjectWorkflowTests {
         let gateC = AgentWorkflowInputGate(now: { now })
         let dC = AgentWorkflowDelegatedStore(fileURL: fileC, hostID: hostC, inputGate: gateC, now: { now })
         let callerA = DelegatedWorkflowCaller(pairID: "pair-A", publicKey: "key-A", keyID: "kid-A")
-        let rtHostB = AgentWorkflowDelegatedRuntime(delegatedStore: dB2, gate: gateB2, temporaryDirectory: root.appendingPathComponent("btmp"), isAuthorized: { _, _ in true }, projectMembers: { _ in [instB.agentID] }, localOccupiedAgents: { [] }, refreshCatalog: { [instB] }, inspectInput: { $0 }, submit: { _, _, _, _, _ in }, now: { now })
-        let rtHostC = AgentWorkflowDelegatedRuntime(delegatedStore: dC, gate: gateC, temporaryDirectory: root.appendingPathComponent("ctmp"), isAuthorized: { _, _ in true }, projectMembers: { _ in [instC.agentID] }, localOccupiedAgents: { [] }, refreshCatalog: { [instC] }, inspectInput: { $0 }, submit: { _, _, _, _, _ in }, now: { now })
+        let rtHostB = AgentWorkflowDelegatedRuntime(delegatedStore: dB2, gate: gateB2, temporaryDirectory: root.appendingPathComponent("btmp"), isAuthorized: { _, _ in true }, roomMembers: { _ in [instB.agentID] }, localOccupiedAgents: { [] }, refreshCatalog: { [instB] }, inspectInput: { $0 }, submit: { _, _, _, _, _ in }, now: { now })
+        let rtHostC = AgentWorkflowDelegatedRuntime(delegatedStore: dC, gate: gateC, temporaryDirectory: root.appendingPathComponent("ctmp"), isAuthorized: { _, _ in true }, roomMembers: { _ in [instC.agentID] }, localOccupiedAgents: { [] }, refreshCatalog: { [instC] }, inspectInput: { $0 }, submit: { _, _, _, _, _ in }, now: { now })
 
         let pauseSecondHostRenewal = LockIsolated(false)
         let secondHostRenewEntered = LockIsolated(false)
@@ -3235,7 +3235,7 @@ struct CrossHostProjectWorkflowTests {
         let renewalCount = LockIsolated(0)
 
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { h, pid, runID in try await (h == hostB ? rtHostB : rtHostC).handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
+            catalog: { h, pid, runID in try await (h == hostB ? rtHostB : rtHostC).handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
             reserve: { h, pid, runID, agentIDs, exp in
                 if pauseSecondHostRenewal.value {
                     let n = renewalCount.withValue { val -> Int in
@@ -3249,7 +3249,7 @@ struct CrossHostProjectWorkflowTests {
                         }
                     }
                 }
-                _ = try await (h == hostB ? rtHostB : rtHostC).handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
+                _ = try await (h == hostB ? rtHostB : rtHostC).handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
             },
             releaseReservation: { h, runID in _ = try await (h == hostB ? rtHostB : rtHostC).handle(.releaseReservation(runID: runID), caller: callerA) },
             dispatchInvocation: { _, _ in throw AgentWorkflowError("Unused") },
@@ -3261,14 +3261,14 @@ struct CrossHostProjectWorkflowTests {
         )
 
         let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA)
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
-        _ = try await storeA.reconcileRemote(hostID: hostC, projectID: projectP, instances: [instC])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB])
+        _ = try await storeA.reconcileRemote(hostID: hostC, roomID: projectP, instances: [instC])
         let serviceA = AgentWorkflowService(
             store: storeA,
             scan: { _ in [] },
             schedule: { _ in },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
         let roleB = UUID()
@@ -3282,7 +3282,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [.init(source: nB.id, target: nC.id)],
             entryNodeID: nB.id,
             participants: [.init(agentInstanceID: roleB, name: "B"), .init(agentInstanceID: roleC, name: "C")],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentTargets = [roleB: instB.target, roleC: instC.target]
@@ -3336,7 +3336,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, pid in await allowed.contains(pid) },
-            projectMembers: { _ in [instB.agentID] },
+            roomMembers: { _ in [instB.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { target in
@@ -3354,19 +3354,19 @@ struct CrossHostProjectWorkflowTests {
         )
 
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
-            reserve: { _, pid, runID, agentIDs, exp in _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
+            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
+            reserve: { _, pid, runID, agentIDs, exp in _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
             releaseReservation: { _, runID in _ = try await runtimeB.handle(.releaseReservation(runID: runID), caller: callerA) },
             dispatchInvocation: { _, req in try #require(try await runtimeB.handle(.dispatchInvocation(req), caller: callerA).invocation) },
             invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
             provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
             verifyCandidate: { _, _, _, _ in }
         )
 
         let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA)
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB])
         let composedA = RemoteAgentWorkflowTransport.compose(
             localHostID: hostA,
             store: storeA,
@@ -3380,7 +3380,7 @@ struct CrossHostProjectWorkflowTests {
             scan: { _ in [] },
             schedule: { await runnerA.schedule(runID: $0) },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
 
@@ -3393,7 +3393,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [],
             entryNodeID: stepB.id,
             participants: [.init(agentInstanceID: roleB, name: "B")],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentTargets = [roleB: instB.target]
@@ -3551,7 +3551,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, pid in await allowed.contains(pid) },
-            projectMembers: { _ in [instB.agentID] },
+            roomMembers: { _ in [instB.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
@@ -3568,19 +3568,19 @@ struct CrossHostProjectWorkflowTests {
         )
 
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
-            reserve: { _, pid, runID, agentIDs, exp in _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
+            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
+            reserve: { _, pid, runID, agentIDs, exp in _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA) },
             releaseReservation: { _, runID in _ = try await runtimeB.handle(.releaseReservation(runID: runID), caller: callerA) },
             dispatchInvocation: { _, req in try #require(try await runtimeB.handle(.dispatchInvocation(req), caller: callerA).invocation) },
             invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
             provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
             verifyCandidate: { _, _, _, _ in }
         )
 
         let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA)
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB])
         let composedA = RemoteAgentWorkflowTransport.compose(
             localHostID: hostA,
             store: storeA,
@@ -3594,7 +3594,7 @@ struct CrossHostProjectWorkflowTests {
             scan: { _ in [] },
             schedule: { await runnerA.schedule(runID: $0) },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
 
@@ -3607,7 +3607,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [],
             entryNodeID: stepB.id,
             participants: [.init(agentInstanceID: roleB, name: "B")],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentTargets = [roleB: instB.target]
@@ -3658,7 +3658,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, _ in true },
-            projectMembers: { _ in [instB.agentID] },
+            roomMembers: { _ in [instB.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
@@ -3671,9 +3671,9 @@ struct CrossHostProjectWorkflowTests {
         let releaseSucceededCount = LockIsolated(0)
 
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
+            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
             reserve: { _, pid, runID, agentIDs, exp in
-                _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
+                _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
                 let drop = dropFirstReserveReply.withValue { flag -> Bool in
                     if flag { flag = false; return true }
                     return false
@@ -3692,19 +3692,19 @@ struct CrossHostProjectWorkflowTests {
             dispatchInvocation: { _, req in try #require(try await runtimeB.handle(.dispatchInvocation(req), caller: callerA).invocation) },
             invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
             provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
             verifyCandidate: { _, _, _, _ in }
         )
 
         let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA)
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB])
         let serviceA = AgentWorkflowService(
             store: storeA,
             scan: { _ in [] },
             schedule: { _ in },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
         let roleB = UUID()
@@ -3716,7 +3716,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [],
             entryNodeID: stepB.id,
             participants: [.init(agentInstanceID: roleB, name: "B")],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentTargets = [roleB: instB.target]
@@ -3770,7 +3770,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, pid in await allowed.contains(pid) },
-            projectMembers: { _ in
+            roomMembers: { _ in
                 membersEntered.setValue(true)
                 for await _ in releaseMembers.stream {
                     break
@@ -3786,7 +3786,7 @@ struct CrossHostProjectWorkflowTests {
 
         let reserveTask = Task {
             try await runtimeB.handle(
-                .reserve(projectID: projectP, runID: UUID(), agentIDs: [instB.agentID], authorizationExpiresAt: now.addingTimeInterval(3_600)),
+                .reserve(roomID: projectP, runID: UUID(), agentIDs: [instB.agentID], authorizationExpiresAt: now.addingTimeInterval(3_600)),
                 caller: callerA
             )
         }
@@ -3831,7 +3831,7 @@ struct CrossHostProjectWorkflowTests {
         _ = try await delegatedB.reserve(
             runID: idleRunID,
             coordinatorPairID: "pair-A",
-            projectID: projectP,
+            roomID: projectP,
             agentIDs: [instB.agentID],
             authorizationExpiresAt: clock.value.addingTimeInterval(600),
             localOccupiedAgents: []
@@ -3859,7 +3859,7 @@ struct CrossHostProjectWorkflowTests {
         _ = try await delegatedB.reserve(
             runID: activeRunID,
             coordinatorPairID: "pair-A",
-            projectID: projectP,
+            roomID: projectP,
             agentIDs: [instB.agentID],
             authorizationExpiresAt: clock.value.addingTimeInterval(600),
             localOccupiedAgents: []
@@ -3874,7 +3874,7 @@ struct CrossHostProjectWorkflowTests {
         )
         _ = try await delegatedB.beginDispatch(
             RemoteWorkflowDispatchRequest(
-                projectID: projectP,
+                roomID: projectP,
                 runID: activeRunID,
                 invocation: inv,
                 instance: instB,
@@ -3914,7 +3914,7 @@ struct CrossHostProjectWorkflowTests {
         let permit = try await delegatedB.authorizeProvisioning(
             runID: runID,
             coordinatorPairID: "pair-A",
-            projectID: projectP,
+            roomID: projectP,
             expiresAt: historicalClock.value.addingTimeInterval(60),
             isStillAuthorized: true
         )
@@ -3953,7 +3953,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, _ in true },
-            projectMembers: { _ in [instB1.agentID, instB2.agentID] },
+            roomMembers: { _ in [instB1.agentID, instB2.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB1, instB2] },
             inspectInput: { $0 },
@@ -3970,9 +3970,9 @@ struct CrossHostProjectWorkflowTests {
         let releasedRunIDs = LockIsolated<[UUID]>([])
 
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
+            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
             reserve: { _, pid, runID, agentIDs, exp in
-                _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
+                _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
                 if dropReserveReplies.value {
                     throw AgentWorkflowError("Simulated lost reserve reply")
                 }
@@ -4000,32 +4000,32 @@ struct CrossHostProjectWorkflowTests {
             dispatchInvocation: { _, req in try #require(try await runtimeB.handle(.dispatchInvocation(req), caller: callerA).invocation) },
             invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
             provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
             verifyCandidate: { _, _, _, _ in }
         )
 
         let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA)
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB1, instB2])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB1, instB2])
         let serviceA = AgentWorkflowService(
             store: storeA,
             scan: { _ in [] },
             schedule: { _ in },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
 
         let role1 = UUID()
         let n1 = AgentWorkflowNode(name: "S1", agentInstanceID: role1, input: .init(text: "One"))
-        var def1 = AgentWorkflowDefinition(name: "Def1", hostID: hostA, nodes: [n1], edges: [], entryNodeID: n1.id, participants: [.init(agentInstanceID: role1, name: "B1")], projectID: projectP)
+        var def1 = AgentWorkflowDefinition(name: "Def1", hostID: hostA, nodes: [n1], edges: [], entryNodeID: n1.id, participants: [.init(agentInstanceID: role1, name: "B1")], roomID: projectP)
         def1.usesRoles = true
         def1.agentTargets = [role1: instB1.target]
         let saved1 = try await serviceA.save(def1, expectedRevision: nil)
 
         let role2 = UUID()
         let n2 = AgentWorkflowNode(name: "S2", agentInstanceID: role2, input: .init(text: "Two"))
-        var def2 = AgentWorkflowDefinition(name: "Def2", hostID: hostA, nodes: [n2], edges: [], entryNodeID: n2.id, participants: [.init(agentInstanceID: role2, name: "B2")], projectID: projectP)
+        var def2 = AgentWorkflowDefinition(name: "Def2", hostID: hostA, nodes: [n2], edges: [], entryNodeID: n2.id, participants: [.init(agentInstanceID: role2, name: "B2")], roomID: projectP)
         def2.usesRoles = true
         def2.agentTargets = [role2: instB2.target]
         let saved2 = try await serviceA.save(def2, expectedRevision: nil)
@@ -4105,7 +4105,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB1,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, pid in await allowed.contains(pid) },
-            projectMembers: { _ in [instB.agentID] },
+            roomMembers: { _ in [instB.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
@@ -4124,7 +4124,7 @@ struct CrossHostProjectWorkflowTests {
         let invID = UUID()
         let expiresAt = clock.value.addingTimeInterval(600)
         _ = try await runtimeB1.handle(
-            .reserve(projectID: projectP, runID: runID, agentIDs: [instB.agentID], authorizationExpiresAt: expiresAt),
+            .reserve(roomID: projectP, runID: runID, agentIDs: [instB.agentID], authorizationExpiresAt: expiresAt),
             caller: callerA
         )
         let inv = AgentWorkflowInvocation(
@@ -4135,7 +4135,7 @@ struct CrossHostProjectWorkflowTests {
             createdAt: clock.value
         )
         let req = RemoteWorkflowDispatchRequest(
-            projectID: projectP,
+            roomID: projectP,
             runID: runID,
             invocation: inv,
             instance: instB,
@@ -4169,7 +4169,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB2,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, _ in false },
-            projectMembers: { _ in [] },
+            roomMembers: { _ in [] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [localInstB] },
             inspectInput: { $0 },
@@ -4256,7 +4256,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, pid in await allowed.contains(pid) },
-            projectMembers: { pid in
+            roomMembers: { pid in
                 if pid == projectQ, provQEntered.value {
                     reserveQEntered.setValue(true)
                     for await _ in releaseReserveQ.stream {
@@ -4271,7 +4271,7 @@ struct CrossHostProjectWorkflowTests {
             inspectInput: { $0 },
             submit: { _, _, _, beforeWrite, _ in try beforeWrite { } },
             provisionRole: { req, _, verifyBeforeLaunch in
-                if req.projectID == projectP {
+                if req.roomID == projectP {
                     provPEntered.setValue(true)
                     for await _ in releaseProvP.stream {
                         break
@@ -4283,7 +4283,7 @@ struct CrossHostProjectWorkflowTests {
                     }
                 }
                 try await verifyBeforeLaunch()
-                return AgentWorkflowProvisionedResult(instance: req.projectID == projectP ? instP : instQ, launchedModelSelection: nil)
+                return AgentWorkflowProvisionedResult(instance: req.roomID == projectP ? instP : instQ, launchedModelSelection: nil)
             },
             now: { now }
         )
@@ -4297,7 +4297,7 @@ struct CrossHostProjectWorkflowTests {
         let provPTask = Task {
             try await runtimeB.handle(
                 .provisionRole(RemoteWorkflowProvisionRequest(
-                    projectID: projectP,
+                    roomID: projectP,
                     runID: runP,
                     roleID: roleP,
                     roleName: "AutoP",
@@ -4312,7 +4312,7 @@ struct CrossHostProjectWorkflowTests {
         let provQTask = Task {
             try await runtimeB.handle(
                 .provisionRole(RemoteWorkflowProvisionRequest(
-                    projectID: projectQ,
+                    roomID: projectQ,
                     runID: runQProv,
                     roleID: roleQ,
                     roleName: "AutoQ",
@@ -4328,7 +4328,7 @@ struct CrossHostProjectWorkflowTests {
 
         let reserveQTask = Task {
             try await runtimeB.handle(
-                .reserve(projectID: projectQ, runID: runQReserve, agentIDs: [instQ.agentID], authorizationExpiresAt: now.addingTimeInterval(3_600)),
+                .reserve(roomID: projectQ, runID: runQReserve, agentIDs: [instQ.agentID], authorizationExpiresAt: now.addingTimeInterval(3_600)),
                 caller: callerA
             )
         }
@@ -4336,7 +4336,7 @@ struct CrossHostProjectWorkflowTests {
 
         // Narrow authorization from [P, Q] -> [P] while P & Q operations are in flight!
         await allowed.setAllowed([projectP])
-        try await delegatedB.revokeCoordinator(pairID: callerA.pairID, keepingProjects: [projectP])
+        try await delegatedB.revokeCoordinator(pairID: callerA.pairID, keepingRooms: [projectP])
         releaseProvP.continuation.yield()
         releaseProvP.continuation.finish()
         releaseProvQ.continuation.yield()
@@ -4381,7 +4381,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, _ in true },
-            projectMembers: { _ in [instB.agentID] },
+            roomMembers: { _ in [instB.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
@@ -4410,12 +4410,12 @@ struct CrossHostProjectWorkflowTests {
         let run2 = UUID()
 
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
+            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
             reserve: { _, pid, runID, agentIDs, exp in
                 if releaseSuspended.value {
                     reserveCountDuringSuspend.withValue { $0 += 1 }
                 }
-                _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
+                _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
                 if dropReserveReplies.value {
                     throw AgentWorkflowError("Simulated lost reserve reply")
                 }
@@ -4447,19 +4447,19 @@ struct CrossHostProjectWorkflowTests {
             dispatchInvocation: { _, req in try #require(try await runtimeB.handle(.dispatchInvocation(req), caller: callerA).invocation) },
             invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
             provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
             verifyCandidate: { _, _, _, _ in }
         )
 
         let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA)
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB])
         let serviceA = AgentWorkflowService(
             store: storeA,
             scan: { _ in [] },
             schedule: { _ in },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
 
@@ -4472,7 +4472,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [],
             entryNodeID: node.id,
             participants: [.init(agentInstanceID: role, name: "B")],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentTargets = [role: instB.target]
@@ -4571,7 +4571,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB1,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, pid in await allowed.contains(pid) },
-            projectMembers: { _ in [instB.agentID] },
+            roomMembers: { _ in [instB.agentID] },
             localOccupiedAgents: { [] },
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
@@ -4592,9 +4592,9 @@ struct CrossHostProjectWorkflowTests {
         )
 
         let peerClient = RemoteWorkflowPeerClient(
-            catalog: { _, pid, runID in try await runtimeB1.handle(.catalog(projectID: pid, runID: runID), caller: callerA) },
+            catalog: { _, pid, runID in try await runtimeB1.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
             reserve: { _, pid, runID, agentIDs, exp in
-                _ = try await runtimeB1.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
+                _ = try await runtimeB1.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
             },
             releaseReservation: { _, runID in
                 _ = try await runtimeB1.handle(.releaseReservation(runID: runID), caller: callerA)
@@ -4602,13 +4602,13 @@ struct CrossHostProjectWorkflowTests {
             dispatchInvocation: { _, req in try #require(try await runtimeB1.handle(.dispatchInvocation(req), caller: callerA).invocation) },
             invocationStatus: { _, runID, invID in try #require(try await runtimeB1.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB1.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB1.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB1.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
             provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
             verifyCandidate: { _, _, _, _ in }
         )
 
         let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA)
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB])
         let localTransportA = AgentWorkflowTransport(
             inspect: { $0 },
             prepare: { _, _ in },
@@ -4632,7 +4632,7 @@ struct CrossHostProjectWorkflowTests {
             scan: { _ in [] },
             schedule: { await runnerA.schedule(runID: $0) },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { clock.value }
         )
 
@@ -4651,7 +4651,7 @@ struct CrossHostProjectWorkflowTests {
             edges: [],
             entryNodeID: stepB.id,
             participants: [.init(agentInstanceID: roleB, name: "B")],
-            projectID: projectP
+            roomID: projectP
         )
         def.usesRoles = true
         def.agentTargets = [roleB: instB.target]
@@ -4804,7 +4804,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, pid in await allowed.contains(pid) },
-            projectMembers: { pid in
+            roomMembers: { pid in
                 guard pid == projectP else { return [] }
                 return await membership.allMembers()
             },
@@ -4840,10 +4840,10 @@ struct CrossHostProjectWorkflowTests {
                     // Simulate older Participant Host omitting `supportsRemoteModels`.
                     return RemoteWorkflowResponse(instances: [], homeDirectory: "/Users/old", launchCatalog: .init(engines: [], sessions: []))
                 }
-                return try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA)
+                return try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA)
             },
             reserve: { _, pid, runID, agentIDs, exp in
-                _ = try await runtimeB.handle(.reserve(projectID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
+                _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: exp), caller: callerA)
             },
             releaseReservation: { _, runID in
                 _ = try await runtimeB.handle(.releaseReservation(runID: runID), caller: callerA)
@@ -4851,7 +4851,7 @@ struct CrossHostProjectWorkflowTests {
             dispatchInvocation: { _, req in try #require(try await runtimeB.handle(.dispatchInvocation(req), caller: callerA).invocation) },
             invocationStatus: { _, runID, invID in try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation) },
             invocationResultText: { _, runID, invID, offset in try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText) },
-            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(projectID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
+            controlInvocation: { _, pid, runID, invID, action in try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation) },
             provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
             verifyCandidate: { _, _, _, _ in },
             launchModelCatalog: { hostID, pid, pluginID, providerID, refresh, workingDirectory in
@@ -4859,7 +4859,7 @@ struct CrossHostProjectWorkflowTests {
                     throw AgentWorkflowError("Update CtrlX on Old Mac to load remote models and effort options.")
                 }
                 let resp = try await runtimeB.handle(
-                    .launchModelCatalog(projectID: pid, pluginID: pluginID, providerID: providerID, refresh: refresh, workingDirectory: workingDirectory),
+                    .launchModelCatalog(roomID: pid, pluginID: pluginID, providerID: providerID, refresh: refresh, workingDirectory: workingDirectory),
                     caller: callerA
                 )
                 return try #require(resp.launchCatalog)
@@ -4869,7 +4869,7 @@ struct CrossHostProjectWorkflowTests {
                     throw AgentWorkflowError("Update CtrlX on Old Mac to load remote models and effort options.")
                 }
                 let resp = try await runtimeB.handle(
-                    .instanceModels(projectID: pid, instance: instance, refresh: refresh),
+                    .instanceModels(roomID: pid, instance: instance, refresh: refresh),
                     caller: callerA
                 )
                 return try #require(resp.modelSnapshot)
@@ -4894,7 +4894,7 @@ struct CrossHostProjectWorkflowTests {
                 return AgentWorkflowLaunchCatalog(engines: [], sessions: [], models: hostAModels)
             },
             remotePeerClient: peerClient,
-            verifyProjectMembership: { pid, required in
+            verifyRoomMembership: { pid, required in
                 guard pid == projectP else { throw AgentWorkflowError("Project not found") }
                 for member in required {
                     guard await membership.contains(member) else {
@@ -4902,11 +4902,11 @@ struct CrossHostProjectWorkflowTests {
                     }
                 }
             },
-            projectCatalogProvider: { pid in
+            roomCatalogProvider: { pid in
                 let respB = try await peerClient.catalog(hostB, pid, nil)
                 let respOld = try await peerClient.catalog(hostOld, pid, nil)
-                return AgentWorkflowProjectCatalog(
-                    projectID: pid,
+                return AgentWorkflowRoomCatalog(
+                    roomID: pid,
                     instances: [instA] + (respB.instances ?? []),
                     hosts: [
                         .init(hostID: hostA, hostName: "Mac A", isConnected: true, isAuthorized: true, supportsRemoteModels: true),
@@ -4918,18 +4918,18 @@ struct CrossHostProjectWorkflowTests {
             now: { now }
         )
 
-        // 1. Mobile Viewer paired ONLY with Coordinator A fetches projectCatalog -> sees capability on B and `false` on Old Mac.
+        // 1. Mobile Viewer paired ONLY with Coordinator A fetches roomCatalog -> sees capability on B and `false` on Old Mac.
         let catResp = try await serviceA.handle(
-            ManageAgentWorkflows(.projectCatalog(projectID: projectP), expectedHostID: hostA, projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion)
+            ManageAgentWorkflows(.roomCatalog(roomID: projectP), expectedHostID: hostA, roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion)
         )
-        #expect(catResp.projectCatalog?.hostStatus(for: hostB)?.supportsRemoteModels == true)
-        #expect(catResp.projectCatalog?.hostStatus(for: hostOld)?.supportsRemoteModels == false)
+        #expect(catResp.roomCatalog?.hostStatus(for: hostB)?.supportsRemoteModels == true)
+        #expect(catResp.roomCatalog?.hostStatus(for: hostOld)?.supportsRemoteModels == false)
 
         // 2. Remote launch model query for `/work/shared` returns Host B's models & efforts (NOT Host A's).
         let remoteLaunchResp = try await serviceA.handle(
             ManageAgentWorkflows(
                 .remoteLaunchModelCatalog(
-                    projectID: projectP,
+                    roomID: projectP,
                     targetHostID: hostB,
                     pluginID: "codex",
                     providerID: nil,
@@ -4937,7 +4937,7 @@ struct CrossHostProjectWorkflowTests {
                     workingDirectory: sharedDir
                 ),
                 expectedHostID: hostA,
-                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
             )
         )
         #expect(remoteLaunchResp.launchCatalog?.models == hostBModels)
@@ -4947,27 +4947,27 @@ struct CrossHostProjectWorkflowTests {
         // 3. Remote bound Agent model query returns Host B's live model snapshot (NOT Host A's).
         let remoteInstResp = try await serviceA.handle(
             ManageAgentWorkflows(
-                .remoteInstanceModels(projectID: projectP, targetHostID: hostB, instanceID: instB1.id, refresh: true),
+                .remoteInstanceModels(roomID: projectP, targetHostID: hostB, instanceID: instB1.id, refresh: true),
                 expectedHostID: hostA,
-                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
             )
         )
         #expect(remoteInstResp.modelSnapshot?.models == hostBModels)
         #expect(remoteInstResp.modelSnapshot?.selection == .init(model: "gpt-b-account", effort: "xhigh"))
         #expect(hostAModelCalls.value == 0)
 
-        // 4. Legacy v16 client (projectWorkflowVersion == nil) is blocked from remote model queries while local Host A queries still work.
+        // 4. Legacy v16 client (roomWorkflowVersion == nil) is blocked from remote model queries while local Host A queries still work.
         await #expect(throws: AgentWorkflowError.self) {
             _ = try await serviceA.handle(
                 ManageAgentWorkflows(
-                    .remoteLaunchModelCatalog(projectID: projectP, targetHostID: hostB, pluginID: "codex", providerID: nil, refresh: false, workingDirectory: sharedDir),
+                    .remoteLaunchModelCatalog(roomID: projectP, targetHostID: hostB, pluginID: "codex", providerID: nil, refresh: false, workingDirectory: sharedDir),
                     expectedHostID: hostA,
-                    projectWorkflowVersion: nil
+                    roomWorkflowVersion: nil
                 )
             )
         }
         let localModelsResp = try await serviceA.handle(
-            ManageAgentWorkflows(.models(instanceID: instA.id, refresh: false), expectedHostID: hostA, projectWorkflowVersion: nil)
+            ManageAgentWorkflows(.models(instanceID: instA.id, refresh: false), expectedHostID: hostA, roomWorkflowVersion: nil)
         )
         #expect(localModelsResp.modelSnapshot?.models == hostAModels)
         let hostAModelsAfterLocal = hostAModelCalls.value
@@ -4976,9 +4976,9 @@ struct CrossHostProjectWorkflowTests {
         await #expect(throws: AgentWorkflowError.self) {
             _ = try await serviceA.handle(
                 ManageAgentWorkflows(
-                    .remoteLaunchModelCatalog(projectID: projectP, targetHostID: hostOld, pluginID: "codex", providerID: nil, refresh: false, workingDirectory: sharedDir),
+                    .remoteLaunchModelCatalog(roomID: projectP, targetHostID: hostOld, pluginID: "codex", providerID: nil, refresh: false, workingDirectory: sharedDir),
                     expectedHostID: hostA,
-                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                    roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
                 )
             )
         }
@@ -4990,9 +4990,9 @@ struct CrossHostProjectWorkflowTests {
         await #expect(throws: AgentWorkflowError.self) {
             _ = try await serviceA.handle(
                 ManageAgentWorkflows(
-                    .remoteInstanceModels(projectID: projectP, targetHostID: hostB, instanceID: instB1.id, refresh: false),
+                    .remoteInstanceModels(roomID: projectP, targetHostID: hostB, instanceID: instB1.id, refresh: false),
                     expectedHostID: hostA,
-                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                    roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
                 )
             )
         }
@@ -5004,9 +5004,9 @@ struct CrossHostProjectWorkflowTests {
         await #expect(throws: AgentWorkflowError.self) {
             _ = try await serviceA.handle(
                 ManageAgentWorkflows(
-                    .remoteInstanceModels(projectID: projectP, targetHostID: hostB, instanceID: instB1.id, refresh: false),
+                    .remoteInstanceModels(roomID: projectP, targetHostID: hostB, instanceID: instB1.id, refresh: false),
                     expectedHostID: hostA,
-                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                    roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
                 )
             )
         }
@@ -5017,9 +5017,9 @@ struct CrossHostProjectWorkflowTests {
         await #expect(throws: AgentWorkflowError.self) {
             _ = try await serviceA.handle(
                 ManageAgentWorkflows(
-                    .remoteLaunchModelCatalog(projectID: projectP, targetHostID: hostB, pluginID: "codex", providerID: nil, refresh: false, workingDirectory: sharedDir),
+                    .remoteLaunchModelCatalog(roomID: projectP, targetHostID: hostB, pluginID: "codex", providerID: nil, refresh: false, workingDirectory: sharedDir),
                     expectedHostID: hostA,
-                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                    roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
                 )
             )
         }
@@ -5064,7 +5064,7 @@ struct CrossHostProjectWorkflowTests {
             let instA = try await storeA.reconcile([obsA])[0]
             let storeB = AgentWorkflowStore(fileURL: root.appendingPathComponent("b.json"), hostID: hostB)
             let instB = try await storeB.reconcile([obsB])[0]
-            _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instB])
+            _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instB])
 
             let remoteDispatches = LockIsolated(0)
             let peerClient = RemoteWorkflowPeerClient(
@@ -5129,7 +5129,7 @@ struct CrossHostProjectWorkflowTests {
                 recoverResults: { try await recovery.recover($0) },
                 backgroundRecovery: recovery,
                 remotePeerClient: peerClient,
-                verifyProjectMembership: { _, _ in },
+                verifyRoomMembership: { _, _ in },
                 now: { now }
             )
 
@@ -5152,7 +5152,7 @@ struct CrossHostProjectWorkflowTests {
                 ],
                 entryNodeID: startNode.id,
                 participants: [.init(agentInstanceID: roleA, name: "A"), .init(agentInstanceID: roleB, name: "B")],
-                projectID: projectP
+                roomID: projectP
             )
             def.usesRoles = true
             def.agentTargets = [roleA: instA.target, roleB: instB.target]
@@ -5311,7 +5311,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, pid in await allowed.contains(pid) },
-            projectMembers: { pid in pid == projectP ? await membership.allMembers() : [] },
+            roomMembers: { pid in pid == projectP ? await membership.allMembers() : [] },
             localOccupiedAgents: { [] },
             refreshCatalog: {
                 await catalogGate.pauseIfArmed()
@@ -5348,7 +5348,7 @@ struct CrossHostProjectWorkflowTests {
         await launchGate.arm()
         let launchTask = Task {
             try await runtimeB.handle(
-                .launchModelCatalog(projectID: projectP, pluginID: "codex", providerID: nil, refresh: true, workingDirectory: "/work/shared"),
+                .launchModelCatalog(roomID: projectP, pluginID: "codex", providerID: nil, refresh: true, workingDirectory: "/work/shared"),
                 caller: callerA
             )
         }
@@ -5363,7 +5363,7 @@ struct CrossHostProjectWorkflowTests {
         await allowed.setAllowed([projectP])
         await instanceModelGate.arm()
         let instRevokeTask = Task {
-            try await runtimeB.handle(.instanceModels(projectID: projectP, instance: instX, refresh: true), caller: callerA)
+            try await runtimeB.handle(.instanceModels(roomID: projectP, instance: instX, refresh: true), caller: callerA)
         }
         try await waitUntil { await instanceModelGate.isSuspended() }
         await allowed.revokeAll()
@@ -5376,7 +5376,7 @@ struct CrossHostProjectWorkflowTests {
         await allowed.setAllowed([projectP])
         await instanceModelGate.arm()
         let instRemoveTask = Task {
-            try await runtimeB.handle(.instanceModels(projectID: projectP, instance: instX, refresh: true), caller: callerA)
+            try await runtimeB.handle(.instanceModels(roomID: projectP, instance: instX, refresh: true), caller: callerA)
         }
         try await waitUntil { await instanceModelGate.isSuspended() }
         await membership.remove(.init(hostID: hostB, paneID: paneBUUID))
@@ -5389,7 +5389,7 @@ struct CrossHostProjectWorkflowTests {
         await membership.add(.init(hostID: hostB, paneID: paneBUUID))
         await catalogGate.arm()
         let catalogTask = Task {
-            try await runtimeB.handle(.catalog(projectID: projectP, runID: nil), caller: callerA)
+            try await runtimeB.handle(.catalog(roomID: projectP, runID: nil), caller: callerA)
         }
         try await waitUntil { await catalogGate.isSuspended() }
         await allowed.revokeAll()
@@ -5403,7 +5403,7 @@ struct CrossHostProjectWorkflowTests {
         liveObsB.setValue(obsConvX)
         await instanceModelGate.arm()
         let midSwitchTask = Task {
-            try await runtimeB.handle(.instanceModels(projectID: projectP, instance: instX, refresh: true), caller: callerA)
+            try await runtimeB.handle(.instanceModels(roomID: projectP, instance: instX, refresh: true), caller: callerA)
         }
         try await waitUntil { await instanceModelGate.isSuspended() }
         liveObsB.setValue(obsConvY)
@@ -5414,25 +5414,25 @@ struct CrossHostProjectWorkflowTests {
 
         // --- #3b: Same-process conversation switch cached on Coordinator A (same instance.id!) is rejected before hitting Host B ---
         let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA)
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instX])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instX])
         let instY = try await storeB.reconcile([obsConvY])[0]
         #expect(instY.id == instX.id)
         #expect(instY.processRuntimeID == instX.processRuntimeID)
         #expect(instY.conversationID == "conv-Y")
-        _ = try await storeA.reconcileRemote(hostID: hostB, projectID: projectP, instances: [instY])
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: projectP, instances: [instY])
 
         let remoteModelRPCs = LockIsolated(0)
         let hostBSupportsRemoteModels = LockIsolated(true)
         let gatedPeerClient = RemoteWorkflowPeerClient(
             catalog: { _, pid, runID in
                 try AppCoordinator.validateRemoteWorkflowPeerCapabilities(
-                    request: .catalog(projectID: pid, runID: runID),
+                    request: .catalog(roomID: pid, runID: runID),
                     isConnected: true,
-                    hostProjectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion,
+                    hostRoomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion,
                     hostSupportsRemoteModels: hostBSupportsRemoteModels.value,
                     hostName: "Mac B"
                 )
-                return try await runtimeB.handle(.catalog(projectID: pid, runID: runID), caller: callerA)
+                return try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA)
             },
             reserve: { _, _, _, _, _ in },
             releaseReservation: { _, _ in },
@@ -5444,7 +5444,7 @@ struct CrossHostProjectWorkflowTests {
             verifyCandidate: { _, _, _, _ in },
             launchModelCatalog: { _, pid, pluginID, providerID, refresh, dir in
                 let req = RemoteWorkflowRequest.launchModelCatalog(
-                    projectID: pid,
+                    roomID: pid,
                     pluginID: pluginID,
                     providerID: providerID,
                     refresh: refresh,
@@ -5453,7 +5453,7 @@ struct CrossHostProjectWorkflowTests {
                 try AppCoordinator.validateRemoteWorkflowPeerCapabilities(
                     request: req,
                     isConnected: true,
-                    hostProjectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion,
+                    hostRoomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion,
                     hostSupportsRemoteModels: hostBSupportsRemoteModels.value,
                     hostName: "Mac B"
                 )
@@ -5461,11 +5461,11 @@ struct CrossHostProjectWorkflowTests {
                 return try #require(try await runtimeB.handle(req, caller: callerA).launchCatalog)
             },
             instanceModels: { _, pid, inst, refresh in
-                let req = RemoteWorkflowRequest.instanceModels(projectID: pid, instance: inst, refresh: refresh)
+                let req = RemoteWorkflowRequest.instanceModels(roomID: pid, instance: inst, refresh: refresh)
                 try AppCoordinator.validateRemoteWorkflowPeerCapabilities(
                     request: req,
                     isConnected: true,
-                    hostProjectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion,
+                    hostRoomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion,
                     hostSupportsRemoteModels: hostBSupportsRemoteModels.value,
                     hostName: "Mac B"
                 )
@@ -5478,7 +5478,7 @@ struct CrossHostProjectWorkflowTests {
             scan: { _ in [] },
             schedule: { _ in },
             remotePeerClient: gatedPeerClient,
-            verifyProjectMembership: { _, _ in },
+            verifyRoomMembership: { _, _ in },
             now: { now }
         )
 
@@ -5487,14 +5487,14 @@ struct CrossHostProjectWorkflowTests {
             _ = try await serviceA.handle(
                 ManageAgentWorkflows(
                     .remoteInstanceModels(
-                        projectID: projectP,
+                        roomID: projectP,
                         targetHostID: hostB,
                         instanceID: instX.id,
                         refresh: true,
                         expectedConversationID: "conv-X"
                     ),
                     expectedHostID: hostA,
-                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                    roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
                 )
             )
         }
@@ -5505,14 +5505,14 @@ struct CrossHostProjectWorkflowTests {
         let matchingConvResp = try await serviceA.handle(
             ManageAgentWorkflows(
                 .remoteInstanceModels(
-                    projectID: projectP,
+                    roomID: projectP,
                     targetHostID: hostB,
                     instanceID: instY.id,
                     refresh: true,
                     expectedConversationID: "conv-Y"
                 ),
                 expectedHostID: hostA,
-                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
             )
         )
         #expect(matchingConvResp.modelSnapshot?.models.map(\.id) == ["model-b"])
@@ -5526,7 +5526,7 @@ struct CrossHostProjectWorkflowTests {
             _ = try await serviceA.handle(
                 ManageAgentWorkflows(
                     .remoteLaunchModelCatalog(
-                        projectID: projectP,
+                        roomID: projectP,
                         targetHostID: hostB,
                         pluginID: "codex",
                         providerID: nil,
@@ -5534,7 +5534,7 @@ struct CrossHostProjectWorkflowTests {
                         workingDirectory: "/work/shared"
                     ),
                     expectedHostID: hostA,
-                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                    roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
                 )
             )
         }
@@ -5542,14 +5542,14 @@ struct CrossHostProjectWorkflowTests {
             _ = try await serviceA.handle(
                 ManageAgentWorkflows(
                     .remoteInstanceModels(
-                        projectID: projectP,
+                        roomID: projectP,
                         targetHostID: hostB,
                         instanceID: instY.id,
                         refresh: false,
                         expectedConversationID: "conv-Y"
                     ),
                     expectedHostID: hostA,
-                    projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                    roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
                 )
             )
         }
@@ -5557,16 +5557,16 @@ struct CrossHostProjectWorkflowTests {
         // Non-model v1 `.catalog` still passes capability validation on old v1 Host B.
         #expect(throws: Never.self) {
             try AppCoordinator.validateRemoteWorkflowPeerCapabilities(
-                request: .catalog(projectID: projectP, runID: nil),
+                request: .catalog(roomID: projectP, runID: nil),
                 isConnected: true,
-                hostProjectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion,
+                hostRoomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion,
                 hostSupportsRemoteModels: false,
                 hostName: "Mac B"
             )
         }
     }
 
-    @Test("Round 2/3 Review (#1): Revoking delegation or removing Project membership during the final projectMembers or second refreshCatalog await fails closed across catalog, launchModelCatalog, and instanceModels while preserving normal authorized queries")
+    @Test("Round 2/3 Review (#1): Revoking delegation or removing Project membership during the final roomMembers or second refreshCatalog await fails closed across catalog, launchModelCatalog, and instanceModels while preserving normal authorized queries")
     func round2ReviewFixesFinalAuthCheckAfterLastAsyncAwait() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-xw-r2-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -5608,7 +5608,7 @@ struct CrossHostProjectWorkflowTests {
             gate: gateB,
             temporaryDirectory: root.appendingPathComponent("btmp"),
             isAuthorized: { _, pid in await allowed.contains(pid) },
-            projectMembers: { pid in
+            roomMembers: { pid in
                 let call = membersCallCount.withValue { count -> Int in
                     count += 1
                     return count
@@ -5650,13 +5650,13 @@ struct CrossHostProjectWorkflowTests {
             now: { now }
         )
 
-        // 1. `.launchModelCatalog`: revoke during the FINAL (2nd) `projectMembers` await -> must fail closed!
+        // 1. `.launchModelCatalog`: revoke during the FINAL (2nd) `roomMembers` await -> must fail closed!
         membersCallCount.setValue(0)
         pauseOnMembersCallNumber.setValue(2)
         await finalMembersGate.arm()
         let launchTask = Task {
             try await runtimeB.handle(
-                .launchModelCatalog(projectID: projectP, pluginID: "codex", providerID: nil, refresh: true, workingDirectory: "/work/shared"),
+                .launchModelCatalog(roomID: projectP, pluginID: "codex", providerID: nil, refresh: true, workingDirectory: "/work/shared"),
                 caller: callerA
             )
         }
@@ -5667,13 +5667,13 @@ struct CrossHostProjectWorkflowTests {
             _ = try await launchTask.value
         }
 
-        // 2. `.catalog(projectID, runID: nil)`: revoke during the FINAL (2nd) `projectMembers` await -> must fail closed!
+        // 2. `.catalog(projectID, runID: nil)`: revoke during the FINAL (2nd) `roomMembers` await -> must fail closed!
         await allowed.setAllowed([projectP])
         membersCallCount.setValue(0)
         pauseOnMembersCallNumber.setValue(2)
         await finalMembersGate.arm()
         let catalogTask = Task {
-            try await runtimeB.handle(.catalog(projectID: projectP, runID: nil), caller: callerA)
+            try await runtimeB.handle(.catalog(roomID: projectP, runID: nil), caller: callerA)
         }
         try await waitUntil { await finalMembersGate.isSuspended() }
         await allowed.revokeAll()
@@ -5690,7 +5690,7 @@ struct CrossHostProjectWorkflowTests {
         pauseOnRefreshCallNumber.setValue(2)
         await secondRefreshGate.arm()
         let instanceRevokeTask = Task {
-            try await runtimeB.handle(.instanceModels(projectID: projectP, instance: instB, refresh: true), caller: callerA)
+            try await runtimeB.handle(.instanceModels(roomID: projectP, instance: instB, refresh: true), caller: callerA)
         }
         try await waitUntil { await secondRefreshGate.isSuspended() }
         await allowed.revokeAll()
@@ -5707,7 +5707,7 @@ struct CrossHostProjectWorkflowTests {
         pauseOnRefreshCallNumber.setValue(2)
         await secondRefreshGate.arm()
         let instanceMemberRemovedTask = Task {
-            try await runtimeB.handle(.instanceModels(projectID: projectP, instance: instB, refresh: true), caller: callerA)
+            try await runtimeB.handle(.instanceModels(roomID: projectP, instance: instB, refresh: true), caller: callerA)
         }
         try await waitUntil { await secondRefreshGate.isSuspended() }
         await membership.remove(.init(hostID: hostB, paneID: paneBUUID))
@@ -5720,18 +5720,18 @@ struct CrossHostProjectWorkflowTests {
         await allowed.setAllowed([projectP])
         await membership.add(.init(hostID: hostB, paneID: paneBUUID))
         pauseOnRefreshCallNumber.setValue(nil)
-        let okCatalog = try await runtimeB.handle(.catalog(projectID: projectP, runID: nil), caller: callerA)
+        let okCatalog = try await runtimeB.handle(.catalog(roomID: projectP, runID: nil), caller: callerA)
         #expect(okCatalog.instances?.map(\.agentID) == [instB.agentID])
         let okLaunch = try await runtimeB.handle(
-            .launchModelCatalog(projectID: projectP, pluginID: "codex", providerID: nil, refresh: false, workingDirectory: "/work/shared"),
+            .launchModelCatalog(roomID: projectP, pluginID: "codex", providerID: nil, refresh: false, workingDirectory: "/work/shared"),
             caller: callerA
         )
         #expect(okLaunch.launchCatalog?.models?.map(\.id) == ["model-b"])
-        let okInstance = try await runtimeB.handle(.instanceModels(projectID: projectP, instance: instB, refresh: false), caller: callerA)
+        let okInstance = try await runtimeB.handle(.instanceModels(roomID: projectP, instance: instB, refresh: false), caller: callerA)
         #expect(okInstance.modelSnapshot?.models.map(\.id) == ["model-b"])
     }
 
-    @Test("Remote Agent stays online in MacProjectRouteResolver and CLIRemoteHostBridge after agentSession attaches")
+    @Test("Remote Agent stays online in MacWorkspaceRoomRouteResolver and CLIRemoteHostBridge after agentSession attaches")
     @MainActor
     func remoteAgentStaysOnlineInProjectRoutesAndCLIBridgeAfterPluginAttaches() async {
         await withDependencies {
@@ -5760,10 +5760,10 @@ struct CrossHostProjectWorkflowTests {
                 windowID: UUID(),
                 paneID: UUID()
             )
-            let project = WorkspaceProject(
+            let project = WorkspaceRoom(
                 name: "test project",
                 members: [
-                    WorkspaceProjectMember(hostID: officeHostID, paneID: officeIdentity.paneID),
+                    WorkspaceRoomMember(hostID: officeHostID, paneID: officeIdentity.paneID),
                 ]
             )
 
@@ -5788,7 +5788,7 @@ struct CrossHostProjectWorkflowTests {
             )
             remoteStore.handleStateUpdate(initialState)
 
-            let initialRoutes = MacProjectRouteResolver.routes(
+            let initialRoutes = MacWorkspaceRoomRouteResolver.routes(
                 for: project,
                 coordinator: coordinator,
                 tmuxService: coordinator.tmuxService,
@@ -5801,7 +5801,7 @@ struct CrossHostProjectWorkflowTests {
             #expect(initialRoutes[0].title == "office-agent")
 
             // 2. Agent plugin attaches agentSession (working + open permission form).
-            //    MacProjectRouteResolver must keep the remote Agent Online rather than flipping
+            //    MacWorkspaceRoomRouteResolver must keep the remote Agent Online rather than flipping
             //    to "Offline Agent" / "Not running on Office".
             var attachedPane = initialPane
             attachedPane.command = "codex"
@@ -5820,7 +5820,7 @@ struct CrossHostProjectWorkflowTests {
             )
             remoteStore.handleStateUpdate(attachedState)
 
-            let attachedRoutes = MacProjectRouteResolver.routes(
+            let attachedRoutes = MacWorkspaceRoomRouteResolver.routes(
                 for: project,
                 coordinator: coordinator,
                 tmuxService: coordinator.tmuxService,
@@ -5837,7 +5837,7 @@ struct CrossHostProjectWorkflowTests {
 
             // 3. Disconnecting Office transitions the route cleanly to offline (both transient
             //    connectivity drop and production clearRooms(for:) cache teardown), and reconnect recovers.
-            let disconnectedRoutes = MacProjectRouteResolver.routes(
+            let disconnectedRoutes = MacWorkspaceRoomRouteResolver.routes(
                 for: project,
                 coordinator: coordinator,
                 tmuxService: coordinator.tmuxService,
@@ -5851,7 +5851,7 @@ struct CrossHostProjectWorkflowTests {
 
             remoteStore.clearRooms(for: officePairID)
             #expect(remoteStore.panes(for: officePairID).isEmpty)
-            let clearedRoutes = MacProjectRouteResolver.routes(
+            let clearedRoutes = MacWorkspaceRoomRouteResolver.routes(
                 for: project,
                 coordinator: coordinator,
                 tmuxService: coordinator.tmuxService,
@@ -5865,7 +5865,7 @@ struct CrossHostProjectWorkflowTests {
             #expect(clearedRoutes[0].subtitle == "Host unavailable on this Mac")
 
             remoteStore.handleStateUpdate(attachedState)
-            let reconnectedRoutes = MacProjectRouteResolver.routes(
+            let reconnectedRoutes = MacWorkspaceRoomRouteResolver.routes(
                 for: project,
                 coordinator: coordinator,
                 tmuxService: coordinator.tmuxService,
@@ -6060,11 +6060,11 @@ struct CrossHostProjectWorkflowTests {
 
     private actor MembershipBox {
         var members: Set<AgentID>
-        init(members: [WorkspaceProjectMember]) { self.members = Set(members.map(\.agentID)) }
-        func contains(_ member: WorkspaceProjectMember) -> Bool { members.contains(member.agentID) }
+        init(members: [WorkspaceRoomMember]) { self.members = Set(members.map(\.agentID)) }
+        func contains(_ member: WorkspaceRoomMember) -> Bool { members.contains(member.agentID) }
         func allMembers() -> Set<AgentID> { members }
-        func add(_ member: WorkspaceProjectMember) { members.insert(member.agentID) }
-        func remove(_ member: WorkspaceProjectMember) { members.remove(member.agentID) }
+        func add(_ member: WorkspaceRoomMember) { members.insert(member.agentID) }
+        func remove(_ member: WorkspaceRoomMember) { members.remove(member.agentID) }
     }
 
     private func waitUntil(

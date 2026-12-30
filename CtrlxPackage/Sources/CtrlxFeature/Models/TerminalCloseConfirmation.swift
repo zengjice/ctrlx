@@ -8,9 +8,14 @@ struct TerminalCloseConfirmation<Target>: Identifiable {
     let runningProcesses: [RunningProcessInfo]
     let inputBinding: ViewerWorkspaceInputBinding
     var closesSession = false
-    var resourceSessionID: UUID? = nil
+    var resourceSessionID: UUID?
     var skipArchive = false
     var archiveNote: String?
+    var confirmedPaneIDs: Set<String> = []
+    var expectedSharedPaneClose = false
+    var scopedWorkspaceRoomID: UUID?
+    var expectedAgentID: AgentID?
+    var sourceToken: WorkspaceRoomSourceToken?
 
     var title: String {
         closesSession ? "Close Room?" : "Close Tab?"

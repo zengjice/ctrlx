@@ -1353,7 +1353,7 @@ struct AgentWorkflowServiceTests {
         #expect(f.backend.scheduled == [run.id])
         #expect(AgentWorkflowRetryPolicy.candidate(in: current) == nil)
         if readiness == .ready {
-            #expect(current.issue?.contains("without a verified final result") == true)
+            #expect(current.issue?.contains("without a verified final Stop") == true)
         }
     }
 

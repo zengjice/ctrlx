@@ -18,6 +18,32 @@ public struct LocalRoom: Identifiable, Sendable, Hashable {
         resourceRoom?.orbieHostID != nil || windows.contains { $0.panes.contains { $0.orbieHostID != nil } }
     }
 
+    /// Filters out panes already claimed by a unified `WorkspaceRoom` so the local Host
+    /// fallback directory list never duplicates Agents owned by unified Rooms.
+    public func excludingClaimedPanes(
+        hostID: UUID?,
+        claimedAgentIDs: Set<AgentID>,
+        promotedRoomIDs: Set<UUID> = []
+    ) -> LocalRoom? {
+        if isOrbie { return self }
+        guard let hostID else { return self }
+        if let resourceID = resourceRoom?.id, promotedRoomIDs.contains(resourceID) {
+            let remaining = windows.compactMap { $0.excludingClaimedPanes(hostID: hostID, claimedAgentIDs: claimedAgentIDs) }
+            guard !remaining.isEmpty else { return nil }
+            return LocalRoom(sessionName: sessionName, windows: remaining, resourceRoom: nil)
+        }
+        guard !claimedAgentIDs.isEmpty else { return self }
+        let hadWindows = !windows.isEmpty
+        let remaining = windows.compactMap { $0.excludingClaimedPanes(hostID: hostID, claimedAgentIDs: claimedAgentIDs) }
+        if hadWindows && remaining.isEmpty {
+            return nil
+        }
+        guard remaining.count != windows.count || zip(remaining, windows).contains(where: { $0.panes.count != $1.panes.count }) else {
+            return self
+        }
+        return LocalRoom(sessionName: sessionName, windows: remaining, resourceRoom: resourceRoom)
+    }
+
     public func isPinned(paneStates: [String: PaneState]) -> Bool {
         if resourceRoom?.isPinned == true {
             return true

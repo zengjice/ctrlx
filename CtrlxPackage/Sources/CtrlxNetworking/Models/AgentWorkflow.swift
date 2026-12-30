@@ -356,9 +356,89 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
     /// Absent or false sends only the workflow's completion notification.
     public var notifyOnAgentCompletion: Bool?
     public var template: AgentWorkflowTemplateSource?
-    /// Optional Workspace Project binding. When set, participating Agents may span multiple
-    /// paired Hosts provided every participant belongs to this Project.
-    public var projectID: UUID?
+    /// Optional logical Workspace Room binding (`WorkspaceRoom.id`). When set,
+    /// participating Agents may span multiple paired Hosts provided every participant
+    /// belongs to this Room. Distinct from physical tmux `creationSession.sessionID`.
+    public var roomID: UUID?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case revision
+        case name
+        case hostID
+        case nodes
+        case edges
+        case entryNodeID
+        case initialInput
+        case loop
+        case creationSession
+        case participants
+        case usesRoles
+        case agentTargets
+        case agentLaunchSpecs
+        case tags
+        case workingDirectory
+        case notifyOnAgentCompletion
+        case template
+        case roomID
+        case legacyProjectID = "projectID"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if container.contains(.legacyProjectID) {
+            let legacyValue = try container.decodeIfPresent(UUID.self, forKey: .legacyProjectID)
+            if legacyValue != nil {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .legacyProjectID,
+                    in: container,
+                    debugDescription: "Legacy projectID workflows are no longer supported; migrate to unified Room workflows (roomID)."
+                )
+            }
+        }
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.revision = try container.decode(Int.self, forKey: .revision)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.hostID = try container.decode(UUID.self, forKey: .hostID)
+        self.nodes = try container.decode([AgentWorkflowNode].self, forKey: .nodes)
+        self.edges = try container.decode([AgentWorkflowEdge].self, forKey: .edges)
+        self.entryNodeID = try container.decode(UUID.self, forKey: .entryNodeID)
+        self.initialInput = try container.decode(AgentWorkflowInput.self, forKey: .initialInput)
+        self.loop = try container.decodeIfPresent(AgentWorkflowLoop.self, forKey: .loop)
+        self.creationSession = try container.decodeIfPresent(AgentWorkflowSessionReference.self, forKey: .creationSession)
+        self.participants = try container.decodeIfPresent([AgentWorkflowParticipant].self, forKey: .participants)
+        self.usesRoles = try container.decodeIfPresent(Bool.self, forKey: .usesRoles)
+        self.agentTargets = try container.decodeIfPresent([UUID: AgentWorkflowTarget].self, forKey: .agentTargets)
+        self.agentLaunchSpecs = try container.decodeIfPresent([UUID: AgentWorkflowAgentLaunchSpec].self, forKey: .agentLaunchSpecs)
+        self.tags = try container.decodeIfPresent([String].self, forKey: .tags)
+        self.workingDirectory = try container.decodeIfPresent(String.self, forKey: .workingDirectory)
+        self.notifyOnAgentCompletion = try container.decodeIfPresent(Bool.self, forKey: .notifyOnAgentCompletion)
+        self.template = try container.decodeIfPresent(AgentWorkflowTemplateSource.self, forKey: .template)
+        self.roomID = try container.decodeIfPresent(UUID.self, forKey: .roomID)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(revision, forKey: .revision)
+        try container.encode(name, forKey: .name)
+        try container.encode(hostID, forKey: .hostID)
+        try container.encode(nodes, forKey: .nodes)
+        try container.encode(edges, forKey: .edges)
+        try container.encode(entryNodeID, forKey: .entryNodeID)
+        try container.encode(initialInput, forKey: .initialInput)
+        try container.encodeIfPresent(loop, forKey: .loop)
+        try container.encodeIfPresent(creationSession, forKey: .creationSession)
+        try container.encodeIfPresent(participants, forKey: .participants)
+        try container.encodeIfPresent(usesRoles, forKey: .usesRoles)
+        try container.encodeIfPresent(agentTargets, forKey: .agentTargets)
+        try container.encodeIfPresent(agentLaunchSpecs, forKey: .agentLaunchSpecs)
+        try container.encodeIfPresent(tags, forKey: .tags)
+        try container.encodeIfPresent(workingDirectory, forKey: .workingDirectory)
+        try container.encodeIfPresent(notifyOnAgentCompletion, forKey: .notifyOnAgentCompletion)
+        try container.encodeIfPresent(template, forKey: .template)
+        try container.encodeIfPresent(roomID, forKey: .roomID)
+    }
 
     public init(
         id: UUID = UUID(),
@@ -373,7 +453,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         creationSession: AgentWorkflowSessionReference? = nil,
         participants: [AgentWorkflowParticipant]? = nil,
         workingDirectory: String? = nil,
-        projectID: UUID? = nil
+        roomID: UUID? = nil
     ) {
         self.id = id
         self.revision = revision
@@ -387,7 +467,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         self.creationSession = creationSession
         self.participants = participants
         self.workingDirectory = workingDirectory
-        self.projectID = projectID
+        self.roomID = roomID
     }
 
     public var normalizedWorkingDirectoryInput: String? {
@@ -535,7 +615,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         if let normalizedBindings {
             guard
                 Set(normalizedBindings.keys).isSubset(of: validRoleIDs),
-                projectID != nil || normalizedBindings.values.allSatisfy({ $0.hostID == hostID }) else {
+                roomID != nil || normalizedBindings.values.allSatisfy({ $0.hostID == hostID }) else {
                 throw AgentWorkflowError("Choose Agents on this Host for the workflow's roles.")
             }
         }
@@ -544,8 +624,8 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
                 throw AgentWorkflowError("Choose valid roles in this workflow for auto-created Agent overrides.")
             }
             for spec in normalizedSpecs.values {
-                if projectID == nil, let specHostID = spec.hostID, specHostID != hostID {
-                    throw AgentWorkflowError("Auto-created Agents must run on this Host unless the workflow belongs to a Project.")
+                if roomID == nil, let specHostID = spec.hostID, specHostID != hostID {
+                    throw AgentWorkflowError("Auto-created Agents must run on this Host unless the workflow belongs to a Room.")
                 }
                 try spec.validate(fallbackWorkingDirectory: workingDirectory)
             }
@@ -594,13 +674,13 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         let targetHostID = targetHostIDOverride ?? agentLaunchSpecs?[roleID]?.hostID ?? hostID
         let candidates = agents.filter { $0.id != roleID && usedRoleIDs.contains($0.id) }
         for candidate in candidates {
-            if let bound = instance(for: candidate.id, in: instances), projectID == nil || bound.hostID == targetHostID {
+            if let bound = instance(for: candidate.id, in: instances), roomID == nil || bound.hostID == targetHostID {
                 return .boundInstance(bound)
             }
         }
         for candidate in candidates {
             guard let otherSpec = agentLaunchSpecs?[candidate.id] else { continue }
-            guard projectID == nil || (otherSpec.hostID ?? hostID) == targetHostID else { continue }
+            guard roomID == nil || (otherSpec.hostID ?? hostID) == targetHostID else { continue }
             let rawDir = otherSpec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
             let nonEmptyDir = (rawDir?.isEmpty == false) ? rawDir : nil
             switch otherSpec.destination {
@@ -718,11 +798,11 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
     public func validate() throws {
         let targets = (agentTargets ?? [:]).filter { id, _ in agents.contains { $0.id == id } }
         guard
-            projectID != nil || targets.values.allSatisfy({ $0.hostID == hostID }),
+            roomID != nil || targets.values.allSatisfy({ $0.hostID == hostID }),
             Set(targets.values.map(\.agentID)).count == targets.count else {
             throw AgentWorkflowError(
-                projectID != nil
-                    ? "Choose distinct Agent tabs across your Project."
+                roomID != nil
+                    ? "Choose distinct Agent tabs across your Room."
                     : "Choose distinct Agent tabs on this Host."
             )
         }
@@ -743,8 +823,8 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
                 guard targets[roleID] == nil else {
                     throw AgentWorkflowError("A role cannot both bind an existing Agent and auto-create a new Agent.")
                 }
-                if projectID == nil, let specHostID = spec.hostID, specHostID != hostID {
-                    throw AgentWorkflowError("Auto-created Agents must run on this Host unless the workflow belongs to a Project.")
+                if roomID == nil, let specHostID = spec.hostID, specHostID != hostID {
+                    throw AgentWorkflowError("Auto-created Agents must run on this Host unless the workflow belongs to a Room.")
                 }
                 try spec.validate(fallbackWorkingDirectory: workingDirectory)
             }

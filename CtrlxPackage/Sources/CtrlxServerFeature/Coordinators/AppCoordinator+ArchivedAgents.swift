@@ -456,6 +456,47 @@ extension AppCoordinator {
         }
     }
 
+    private func workspaceRoomIDForCloseCheck(for pane: PaneState) -> UUID? {
+        guard
+            let localHostID = workspaceRecovery?.hostID,
+            let paneUUID = pane.workspaceIdentity?.paneID else {
+            return nil
+        }
+        return workspaceRoomStore.room(containing: AgentID(hostID: localHostID, paneID: paneUUID))?.id
+    }
+
+    private func closeArchiveRoomMembershipSnapshot(for panes: [PaneState]) -> [UUID: UUID?] {
+        var snapshot: [UUID: UUID?] = [:]
+        snapshot.reserveCapacity(panes.count)
+        for pane in panes {
+            guard let paneUUID = pane.workspaceIdentity?.paneID else { continue }
+            snapshot[paneUUID] = workspaceRoomIDForCloseCheck(for: pane)
+        }
+        return snapshot
+    }
+
+    private func verifyCloseArchiveRoomMembershipUnchanged(
+        in panes: [PaneState],
+        initialByPane: [UUID: UUID?],
+        beforePhysicalCloseCheck: (@MainActor @Sendable () throws -> Void)?
+    ) throws {
+        try beforePhysicalCloseCheck?()
+        let currentByPane = closeArchiveRoomMembershipSnapshot(for: panes)
+        for (paneUUID, currentRoomID) in currentByPane {
+            if let initialRoomID = initialByPane[paneUUID] {
+                if initialRoomID != currentRoomID {
+                    throw WorkspaceRecoveryError(
+                        "This Agent's Room membership changed while closing. Reopen the close menu and try again."
+                    )
+                }
+            } else if currentRoomID != nil {
+                throw WorkspaceRecoveryError(
+                    "This terminal now contains an Agent belonging to a Room and cannot be closed as a whole."
+                )
+            }
+        }
+    }
+
     func handleArchiveGuardedClose(
         _ request: TmuxCloseArchiveRequest,
         preparationBudget: Duration = AppCoordinator.archiveClosePreparationBudget,
@@ -463,16 +504,25 @@ extension AppCoordinator {
         closeOperation: @escaping TmuxService.TmuxArchiveCloseOperation
     ) async throws {
         let closeDeadline = ContinuousClock.now + preparationBudget
+        try await request.refreshBeforePhysicalCloseCheck?()
+        try request.beforePhysicalCloseCheck?()
+        let baselinePanes = resolvePanesForArchiveClose(request)
+        let baselineRoomByPane = closeArchiveRoomMembershipSnapshot(for: baselinePanes)
 
         if request.skipArchive {
-            let initialPanes = resolvePanesForArchiveClose(request)
-            var markedPaneUUIDs = Set(initialPanes.compactMap { $0.workspaceIdentity?.paneID })
+            var markedPaneUUIDs = Set(baselinePanes.compactMap { $0.workspaceIdentity?.paneID })
             if !markedPaneUUIDs.isEmpty {
                 archivedAgentTracker.markExplicitCloseInFlight(paneIDs: Array(markedPaneUUIDs), skipArchive: true)
             }
             do {
+                try await request.refreshBeforePhysicalCloseCheck?()
                 try await runCloseOperationWithinDeadline(closeDeadline, closeOperation: closeOperation) {
                     let finalPanes = self.resolvePanesForArchiveClose(request)
+                    try self.verifyCloseArchiveRoomMembershipUnchanged(
+                        in: finalPanes,
+                        initialByPane: baselineRoomByPane,
+                        beforePhysicalCloseCheck: request.beforePhysicalCloseCheck
+                    )
                     let finalUUIDSet = Set(finalPanes.compactMap { $0.workspaceIdentity?.paneID })
                     let removed = markedPaneUUIDs.subtracting(finalUUIDSet)
                     if !removed.isEmpty {
@@ -497,18 +547,27 @@ extension AppCoordinator {
             return
         }
 
-        // Re-validate closing panes, active session identities, and full archive eligibility
-        // (conversation evidence + recovery descriptor) BOTH after async archive preparation AND
-        // synchronously inside `beforePhysicalClose` (after `captureRolesBeforeClose` and
-        // `recovery.performClose` lock acquisition, immediately before `tmux kill-*` with zero
-        // intervening awaits). Both preparation and recovery-lock wait share one `closeDeadline`
-        // so timeouts abort before staging or killing, while physical close itself is never cancelled.
+        // Re-validate closing panes, active session identities, live Room membership, and full
+        // archive eligibility BOTH after async archive preparation AND synchronously inside
+        // `beforePhysicalClose` (after `captureRolesBeforeClose` and `recovery.performClose` lock
+        // acquisition, immediately before `tmux kill-*` with zero intervening awaits). Room
+        // membership drift ALWAYS aborts immediately rather than retrying with the new owner (#2/#3).
         var inFlightPaneUUIDs: [UUID] = []
         var stagedTransactionID: UUID?
         var closedSuccessfully = false
 
         for _ in 0..<2 {
             let matchingPanes = resolvePanesForArchiveClose(request)
+            do {
+                try verifyCloseArchiveRoomMembershipUnchanged(
+                    in: matchingPanes,
+                    initialByPane: baselineRoomByPane,
+                    beforePhysicalCloseCheck: request.beforePhysicalCloseCheck
+                )
+            } catch {
+                archivedAgentTracker.finishExplicitClose(paneIDs: inFlightPaneUUIDs, succeeded: false)
+                throw error
+            }
             let paneUUIDs = matchingPanes.compactMap { $0.workspaceIdentity?.paneID }
             let serverID = request.serverID ?? matchingPanes.first(where: { $0.workspaceIdentity != nil })?.workspaceIdentity?.serverID
 
@@ -559,6 +618,17 @@ extension AppCoordinator {
             })
 
             let afterPreparePanes = resolvePanesForArchiveClose(request)
+            do {
+                try await request.refreshBeforePhysicalCloseCheck?()
+                try verifyCloseArchiveRoomMembershipUnchanged(
+                    in: afterPreparePanes,
+                    initialByPane: baselineRoomByPane,
+                    beforePhysicalCloseCheck: request.beforePhysicalCloseCheck
+                )
+            } catch {
+                archivedAgentTracker.finishExplicitClose(paneIDs: inFlightPaneUUIDs, succeeded: false)
+                throw error
+            }
             let afterPrepareFingerprint = Self.closeArchiveFingerprints(for: afterPreparePanes, tracker: archivedAgentTracker)
             if
                 afterPrepareFingerprint != beforeFingerprint
@@ -575,6 +645,11 @@ extension AppCoordinator {
             do {
                 try await runCloseOperationWithinDeadline(closeDeadline, closeOperation: closeOperation) {
                     let finalPanes = self.resolvePanesForArchiveClose(request)
+                    try self.verifyCloseArchiveRoomMembershipUnchanged(
+                        in: finalPanes,
+                        initialByPane: baselineRoomByPane,
+                        beforePhysicalCloseCheck: request.beforePhysicalCloseCheck
+                    )
                     let finalFingerprint = Self.closeArchiveFingerprints(for: finalPanes, tracker: self.archivedAgentTracker)
                     guard
                         finalFingerprint == beforeFingerprint,

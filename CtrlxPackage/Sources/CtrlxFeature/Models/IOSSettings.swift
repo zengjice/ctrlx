@@ -82,7 +82,7 @@
             case isRecentRoomsSectionCollapsed
             case recentRoomsRetention
             case roomVisitHistory
-            case primaryProjectHostPairID
+            case primaryRoomHostPairID
         }
 
         // MARK: - Dependencies
@@ -122,9 +122,9 @@
             }
         }
 
-        /// Designated Primary Mac Host pair ID for Workspace Projects in self-hosted `open` Relay mode.
-        public var primaryProjectHostPairID: String? {
-            didSet { preferences.setString(primaryProjectHostPairID, Keys.primaryProjectHostPairID) }
+        /// Designated Primary Mac Host pair ID for unified Rooms in self-hosted `open` Relay mode.
+        public var primaryRoomHostPairID: String? {
+            didSet { preferences.setString(primaryRoomHostPairID, Keys.primaryRoomHostPairID) }
         }
 
         /// Viewer-local session order, isolated by remote host pair ID.
@@ -305,7 +305,7 @@
 
             // Load paired hosts
             self.pairedHosts = loadPairedHosts()
-            self.primaryProjectHostPairID = preferences.string(Keys.primaryProjectHostPairID)
+            self.primaryRoomHostPairID = preferences.string(Keys.primaryRoomHostPairID)
             self.remoteSessionOrderByHost = loadRemoteSessionOrder()
             self.roomGroupingMode = RoomGroupingMode(rawValue: preferences.string(Keys.roomGroupingMode) ?? "") ?? .activityFirst
             self.expandedHostIDs = loadStringSet(for: Keys.expandedHostIDs)

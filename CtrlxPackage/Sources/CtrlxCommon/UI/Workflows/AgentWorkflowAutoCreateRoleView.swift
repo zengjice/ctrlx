@@ -8,10 +8,10 @@ struct AgentWorkflowAutoCreateRoleView: View {
     let role: AgentWorkflowParticipant
     let initial: AgentWorkflowAgentLaunchSpec?
     var workflowWorkingDirectory: String?
-    var projectID: UUID?
+    var roomID: UUID?
     var availableHosts: [(id: UUID, name: String)] = []
     var launchCatalogsByHostID: [UUID: AgentWorkflowLaunchCatalog] = [:]
-    var hostStatusesByID: [UUID: AgentWorkflowProjectCatalog.HostStatus] = [:]
+    var hostStatusesByID: [UUID: AgentWorkflowRoomCatalog.HostStatus] = [:]
     var followedWorkingDirectory: String?
     var followedWorkingDirectoryForHost: ((UUID) -> String?)?
     var allowsRemoval = true
@@ -88,7 +88,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
     }
 
     static func modelLoadScopeKey(
-        projectID: UUID? = nil,
+        roomID: UUID? = nil,
         hostID: UUID? = nil,
         pluginID: String,
         providerID: String?,
@@ -97,8 +97,8 @@ struct AgentWorkflowAutoCreateRoleView: View {
         let directoryKey = (providerID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? ""
             : (effectiveDirectory ?? "")
-        let prefix: String = if projectID != nil || hostID != nil {
-            "\(projectID?.uuidString ?? "")|\(hostID?.uuidString ?? "")|"
+        let prefix: String = if roomID != nil || hostID != nil {
+            "\(roomID?.uuidString ?? "")|\(hostID?.uuidString ?? "")|"
         } else {
             ""
         }
@@ -106,14 +106,14 @@ struct AgentWorkflowAutoCreateRoleView: View {
     }
 
     static func modelLoadTaskID(
-        projectID: UUID? = nil,
+        roomID: UUID? = nil,
         hostID: UUID? = nil,
         pluginID: String,
         providerID: String?,
         effectiveDirectory: String?,
         reloadToken: Int
     ) -> String {
-        "\(modelLoadScopeKey(projectID: projectID, hostID: hostID, pluginID: pluginID, providerID: providerID, effectiveDirectory: effectiveDirectory))|\(reloadToken)"
+        "\(modelLoadScopeKey(roomID: roomID, hostID: hostID, pluginID: pluginID, providerID: providerID, effectiveDirectory: effectiveDirectory))|\(reloadToken)"
     }
 
     init(
@@ -122,10 +122,10 @@ struct AgentWorkflowAutoCreateRoleView: View {
         role: AgentWorkflowParticipant,
         initial: AgentWorkflowAgentLaunchSpec?,
         workflowWorkingDirectory: String? = nil,
-        projectID: UUID? = nil,
+        roomID: UUID? = nil,
         availableHosts: [(id: UUID, name: String)] = [],
         launchCatalogsByHostID: [UUID: AgentWorkflowLaunchCatalog] = [:],
-        hostStatusesByID: [UUID: AgentWorkflowProjectCatalog.HostStatus] = [:],
+        hostStatusesByID: [UUID: AgentWorkflowRoomCatalog.HostStatus] = [:],
         followedWorkingDirectory: String? = nil,
         followedWorkingDirectoryForHost: ((UUID) -> String?)? = nil,
         allowsRemoval: Bool = true,
@@ -136,7 +136,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
         self.role = role
         self.initial = initial
         self.workflowWorkingDirectory = workflowWorkingDirectory
-        self.projectID = projectID
+        self.roomID = roomID
         self.availableHosts = availableHosts
         self.launchCatalogsByHostID = launchCatalogsByHostID
         self.hostStatusesByID = hostStatusesByID
@@ -235,7 +235,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
                 return status.issue ?? "\(status.hostName) is offline."
             }
             if !status.isAuthorized {
-                return status.issue ?? "Enable Project Workflow Delegation on \(status.hostName) in Settings → Remote Access."
+                return status.issue ?? "Enable Room Workflow Delegation on \(status.hostName) in Settings → Remote Access."
             }
             if requiringModelSupport, status.supportsRemoteModels != true {
                 return "Update CtrlX on \(status.hostName) to load remote models and effort options."
@@ -243,12 +243,12 @@ struct AgentWorkflowAutoCreateRoleView: View {
             if let issue = status.issue, !issue.isEmpty {
                 return issue
             }
-            return "\(status.hostName)'s launch catalog is unavailable. Refresh the Project catalog and try again."
+            return "\(status.hostName)'s launch catalog is unavailable. Refresh the Room catalog and try again."
         }
         let hostName = availableHosts.first(where: { $0.id == targetHost })?.name ?? "This remote Host"
         return requiringModelSupport
-            ? "Could not verify remote model support on \(hostName). Refresh the Project catalog and try again."
-            : "\(hostName)'s launch catalog is unavailable. Refresh the Project catalog and try again."
+            ? "Could not verify remote model support on \(hostName). Refresh the Room catalog and try again."
+            : "\(hostName)'s launch catalog is unavailable. Refresh the Room catalog and try again."
     }
 
     private var validationError: String? {
@@ -477,7 +477,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
             modelsUnavailableReason = nil
             error = nil
         }
-        .task(id: "\(Self.modelLoadTaskID(projectID: projectID, hostID: effectiveTargetHostID, pluginID: pluginID, providerID: providerID, effectiveDirectory: effectiveModelWorkingDirectory, reloadToken: modelReloadToken))|\(effectiveTargetHostStatusKey)") {
+        .task(id: "\(Self.modelLoadTaskID(roomID: roomID, hostID: effectiveTargetHostID, pluginID: pluginID, providerID: providerID, effectiveDirectory: effectiveModelWorkingDirectory, reloadToken: modelReloadToken))|\(effectiveTargetHostStatusKey)") {
             guard !pluginID.isEmpty else {
                 modelRequestGeneration += 1
                 models = []
@@ -571,7 +571,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
     private func loadModels(refresh: Bool) async {
         let effectiveHostID = effectiveTargetHostID
         let scopeKey = Self.modelLoadScopeKey(
-            projectID: projectID,
+            roomID: roomID,
             hostID: effectiveHostID,
             pluginID: pluginID,
             providerID: providerID,
@@ -592,10 +592,10 @@ struct AgentWorkflowAutoCreateRoleView: View {
                 modelsUnavailableReason = remoteHostUnavailableMessage(for: effectiveHostID, requiringModelSupport: false)
                 return
             }
-            guard let projectID else {
+            guard let roomID else {
                 loadingModels = false
                 models = []
-                modelsUnavailableReason = "Choose a Project before loading models from a remote Host."
+                modelsUnavailableReason = "Choose a Room before loading models from a remote Host."
                 return
             }
             guard
@@ -618,7 +618,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
             do {
                 let response = try await endpoint.request(
                     .remoteLaunchModelCatalog(
-                        projectID: projectID,
+                        roomID: roomID,
                         targetHostID: effectiveHostID,
                         pluginID: pluginID,
                         providerID: providerID,
@@ -643,7 +643,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
                     )
                 }
                 let postCatalogScopeKey = Self.modelLoadScopeKey(
-                    projectID: projectID,
+                    roomID: roomID,
                     hostID: effectiveTargetHostID,
                     pluginID: pluginID,
                     providerID: providerID,
@@ -687,7 +687,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
             if let loaded = response.launchCatalog {
                 catalog = loaded
                 let postCatalogScopeKey = Self.modelLoadScopeKey(
-                    projectID: projectID,
+                    roomID: roomID,
                     hostID: effectiveTargetHostID,
                     pluginID: pluginID,
                     providerID: providerID,

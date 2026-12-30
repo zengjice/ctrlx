@@ -59,7 +59,7 @@ struct AgentWorkflowStartView: View {
     @State private var creationSheetID = UUID()
     @State private var lateImportGuard = LateImportGuard()
     @State private var instances: [AgentWorkflowInstance] = []
-    @State private var projectCatalog: AgentWorkflowProjectCatalog?
+    @State private var roomCatalog: AgentWorkflowRoomCatalog?
     @State private var hasLoadedInstances = false
     @State private var launchCatalog: AgentWorkflowLaunchCatalog?
     @State private var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
@@ -196,8 +196,8 @@ struct AgentWorkflowStartView: View {
     }
 
     private var roomGroups: [AgentWorkflowRoomGroup] {
-        let sessions: [AgentWorkflowLaunchCatalog.Session] = if definition?.projectID != nil, let projectCatalog {
-            (launchCatalog?.sessions ?? []) + projectCatalog.hosts
+        let sessions: [AgentWorkflowLaunchCatalog.Session] = if definition?.roomID != nil, let roomCatalog {
+            (launchCatalog?.sessions ?? []) + roomCatalog.hosts
                 .filter { $0.hostID != hostID && $0.isConnected && $0.isAuthorized }
                 .flatMap { $0.launchCatalog?.sessions ?? [] }
         } else {
@@ -244,7 +244,7 @@ struct AgentWorkflowStartView: View {
             instances: instances,
             sessionDirectories: sessionDirectories,
             homeDirectory: endpoint.hostHomeDirectory,
-            homeDirectoriesByHostID: projectCatalog?.homeDirectoriesByHostID ?? [:]
+            homeDirectoriesByHostID: roomCatalog?.homeDirectoriesByHostID ?? [:]
         )
     }
 
@@ -412,17 +412,17 @@ struct AgentWorkflowStartView: View {
                         role: role,
                         initial: definition.launchSpec(for: role.id),
                         workflowWorkingDirectory: definition.workingDirectory,
-                        projectID: definition.projectID,
-                        availableHosts: (projectCatalog?.hosts ?? []).map { ($0.hostID, $0.hostName) },
-                        launchCatalogsByHostID: projectCatalog?.launchCatalogsByHostID ?? [:],
-                        hostStatusesByID: projectCatalog?.hostStatusesByHostID ?? [:],
+                        roomID: definition.roomID,
+                        availableHosts: (roomCatalog?.hosts ?? []).map { ($0.hostID, $0.hostName) },
+                        launchCatalogsByHostID: roomCatalog?.launchCatalogsByHostID ?? [:],
+                        hostStatusesByID: roomCatalog?.hostStatusesByHostID ?? [:],
                         followedWorkingDirectory: AgentWorkflowModelSettings.followedWorkingDirectory(
                             for: role.id,
                             in: definition,
                             instances: instances,
                             sessionDirectories: sessionDirectories,
                             targetHostID: definition.launchSpec(for: role.id)?.hostID ?? hostID,
-                            launchCatalogsByHostID: projectCatalog?.launchCatalogsByHostID ?? [:]
+                            launchCatalogsByHostID: roomCatalog?.launchCatalogsByHostID ?? [:]
                         ),
                         followedWorkingDirectoryForHost: { targetHostID in
                             AgentWorkflowModelSettings.followedWorkingDirectory(
@@ -431,7 +431,7 @@ struct AgentWorkflowStartView: View {
                                 instances: instances,
                                 sessionDirectories: sessionDirectories,
                                 targetHostID: targetHostID,
-                                launchCatalogsByHostID: projectCatalog?.launchCatalogsByHostID ?? [:]
+                                launchCatalogsByHostID: roomCatalog?.launchCatalogsByHostID ?? [:]
                             )
                         },
                         allowsRemoval: false
@@ -456,7 +456,7 @@ struct AgentWorkflowStartView: View {
                         savedDefinition: savedDefinition,
                         historyAnchorAgentID: effectiveHistoryAnchorAgentID(for: role.id),
                         recentRuns: recentWorkflowRuns,
-                        hostNamesByHostID: projectCatalog?.hostNamesByHostID ?? [:],
+                        hostNamesByHostID: roomCatalog?.hostNamesByHostID ?? [:],
                         isPopover: false,
                         refreshing: refreshingAgents,
                         error: agentError,
@@ -771,7 +771,7 @@ struct AgentWorkflowStartView: View {
                 let currentDirectoryCheck = directoryCheck
                 if !definition.agents.isEmpty {
                     Section {
-                        if let catalog = projectCatalog {
+                        if let catalog = roomCatalog {
                             let hostIssues = catalog.hosts.filter { !$0.isConnected || !$0.isAuthorized || $0.issue != nil }
                             if !hostIssues.isEmpty {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -779,14 +779,14 @@ struct AgentWorkflowStartView: View {
                                         let detail = host.issue ?? (
                                             !host.isConnected
                                                 ? "\(host.hostName) is offline."
-                                                : "Enable Project Workflow Delegation on \(host.hostName) in Settings → Remote Access."
+                                                : "Enable Room Workflow Delegation on \(host.hostName) in Settings → Remote Access."
                                         )
                                         Label(detail, symbol: .exclamationmarkTriangle)
                                             .font(.caption)
                                             .foregroundStyle(.orange)
                                     }
                                 }
-                                .accessibilityIdentifier("workflow-start-project-host-issues")
+                                .accessibilityIdentifier("workflow-start-room-host-issues")
                             }
                         }
                         roomQuickFillBar(definition: definition)
@@ -866,7 +866,7 @@ struct AgentWorkflowStartView: View {
                             savedDefinition: savedDefinition,
                             historyAnchorAgentID: { effectiveHistoryAnchorAgentID(for: $0) },
                             recentRuns: recentWorkflowRuns,
-                            hostNamesByHostID: projectCatalog?.hostNamesByHostID ?? [:],
+                            hostNamesByHostID: roomCatalog?.hostNamesByHostID ?? [:],
                             compact: true,
                             unassignedRoleIDs: unassignedRoleIDs,
                             sameDirectorySuggestions: sameDirectorySuggestions,
@@ -1111,13 +1111,13 @@ struct AgentWorkflowStartView: View {
                                     includeHostName: showHosts,
                                     coordinatorHostID: hostID,
                                     coordinatorHostName: endpoint.name,
-                                    projectCatalog: projectCatalog
+                                    roomCatalog: roomCatalog
                                 )
                                 let roomHome = Self.homeDirectory(
                                     for: group,
                                     coordinatorHostID: hostID,
                                     coordinatorHomeDirectory: endpoint.hostHomeDirectory,
-                                    projectCatalog: projectCatalog
+                                    roomCatalog: roomCatalog
                                 )
                                 let label = Self.roomMenuLabel(
                                     for: group,
@@ -1183,7 +1183,7 @@ struct AgentWorkflowStartView: View {
                     Spacer(minLength: 4)
                     if !unfilledRoleIDs.isEmpty, let room = selectedRoomGroup {
                         let roomHostID = targetHostID(for: room)
-                        let catalogPending = roomHostID != hostID ? (projectCatalog == nil) : (launchCatalog == nil)
+                        let catalogPending = roomHostID != hostID ? (roomCatalog == nil) : (launchCatalog == nil)
                         let canAutoCreateAny = catalogPending || canAutoCreateRemaining(in: room, definition: definition)
                         if canAutoCreateAny {
                             Button("Auto-create remaining") {
@@ -1209,13 +1209,13 @@ struct AgentWorkflowStartView: View {
     static func targetHostID(
         for room: AgentWorkflowRoomGroup,
         coordinatorHostID: UUID,
-        projectCatalog: AgentWorkflowProjectCatalog?
+        roomCatalog: AgentWorkflowRoomCatalog?
     ) -> UUID {
         if let instanceHostID = room.instances.first?.hostID {
             return instanceHostID
         }
-        if let ref = room.sessionReference, let projectCatalog {
-            for (remoteHostID, remoteCatalog) in projectCatalog.launchCatalogsByHostID
+        if let ref = room.sessionReference, let roomCatalog {
+            for (remoteHostID, remoteCatalog) in roomCatalog.launchCatalogsByHostID
                 where remoteCatalog.sessions.contains(where: { AgentWorkflowSessionReference($0.identity) == ref }) {
                 return remoteHostID
             }
@@ -1227,11 +1227,11 @@ struct AgentWorkflowStartView: View {
         roomHostID: UUID,
         coordinatorHostID: UUID,
         localLaunchCatalog: AgentWorkflowLaunchCatalog?,
-        projectCatalog: AgentWorkflowProjectCatalog?
+        roomCatalog: AgentWorkflowRoomCatalog?
     ) -> [AgentWorkflowLaunchCatalog.Engine]? {
         if roomHostID != coordinatorHostID {
             guard
-                let status = projectCatalog?.hostStatus(for: roomHostID),
+                let status = roomCatalog?.hostStatus(for: roomHostID),
                 status.isConnected,
                 status.isAuthorized else {
                 return nil
@@ -1244,13 +1244,13 @@ struct AgentWorkflowStartView: View {
     static func showsHostNamesInRoomMenu(
         rooms: [AgentWorkflowRoomGroup],
         coordinatorHostID: UUID,
-        projectCatalog: AgentWorkflowProjectCatalog?
+        roomCatalog: AgentWorkflowRoomCatalog?
     ) -> Bool {
-        if let projectCatalog, projectCatalog.hosts.count > 1 {
+        if let roomCatalog, roomCatalog.hosts.count > 1 {
             return true
         }
         return rooms.contains {
-            targetHostID(for: $0, coordinatorHostID: coordinatorHostID, projectCatalog: projectCatalog) != coordinatorHostID
+            targetHostID(for: $0, coordinatorHostID: coordinatorHostID, roomCatalog: roomCatalog) != coordinatorHostID
         }
     }
 
@@ -1258,14 +1258,14 @@ struct AgentWorkflowStartView: View {
         for room: AgentWorkflowRoomGroup,
         coordinatorHostID: UUID,
         coordinatorHomeDirectory: String?,
-        projectCatalog: AgentWorkflowProjectCatalog?
+        roomCatalog: AgentWorkflowRoomCatalog?
     ) -> String? {
         let roomHostID = targetHostID(
             for: room,
             coordinatorHostID: coordinatorHostID,
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
-        if let hostHome = projectCatalog?.homeDirectoriesByHostID[roomHostID], !hostHome.isEmpty {
+        if let hostHome = roomCatalog?.homeDirectoriesByHostID[roomHostID], !hostHome.isEmpty {
             return hostHome
         }
         return roomHostID == coordinatorHostID ? coordinatorHomeDirectory : nil
@@ -1276,16 +1276,16 @@ struct AgentWorkflowStartView: View {
         includeHostName: Bool,
         coordinatorHostID: UUID,
         coordinatorHostName: String,
-        projectCatalog: AgentWorkflowProjectCatalog?
+        roomCatalog: AgentWorkflowRoomCatalog?
     ) -> String {
         guard includeHostName else { return room.name }
         let roomHostID = targetHostID(
             for: room,
             coordinatorHostID: coordinatorHostID,
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
         let resolvedHostName: String?
-        if let name = projectCatalog?.hostNamesByHostID[roomHostID]?.trimmingCharacters(in: .whitespacesAndNewlines),
+        if let name = roomCatalog?.hostNamesByHostID[roomHostID]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !name.isEmpty {
             resolvedHostName = name
         } else if roomHostID == coordinatorHostID {
@@ -1312,7 +1312,7 @@ struct AgentWorkflowStartView: View {
         Self.showsHostNamesInRoomMenu(
             rooms: roomGroups,
             coordinatorHostID: hostID,
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
     }
 
@@ -1322,7 +1322,7 @@ struct AgentWorkflowStartView: View {
             includeHostName: showsHostNamesInRoomMenu,
             coordinatorHostID: hostID,
             coordinatorHostName: endpoint.name,
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
     }
 
@@ -1331,12 +1331,12 @@ struct AgentWorkflowStartView: View {
             for: room,
             coordinatorHostID: hostID,
             coordinatorHomeDirectory: endpoint.hostHomeDirectory,
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
     }
 
     private func targetHostID(for room: AgentWorkflowRoomGroup) -> UUID {
-        Self.targetHostID(for: room, coordinatorHostID: hostID, projectCatalog: projectCatalog)
+        Self.targetHostID(for: room, coordinatorHostID: hostID, roomCatalog: roomCatalog)
     }
 
     private func enginesForAutoCreate(for room: AgentWorkflowRoomGroup) -> [AgentWorkflowLaunchCatalog.Engine]? {
@@ -1344,7 +1344,7 @@ struct AgentWorkflowStartView: View {
             roomHostID: targetHostID(for: room),
             coordinatorHostID: hostID,
             localLaunchCatalog: launchCatalog,
-            projectCatalog: projectCatalog
+            roomCatalog: roomCatalog
         )
     }
 
@@ -1401,7 +1401,7 @@ struct AgentWorkflowStartView: View {
             } else {
                 roomFillNotice = "Matched \(plan.appliedBindingsCount)/\(plan.totalActiveRoleCount) roles in \(roomDisplayName). \(plan.unfilledRoleIDs.count) role(s) still need an Agent."
                 let roomHostID = targetHostID(for: room)
-                let catalogKnown = roomHostID != hostID ? (projectCatalog != nil) : (launchCatalog != nil)
+                let catalogKnown = roomHostID != hostID ? (roomCatalog != nil) : (launchCatalog != nil)
                 if catalogKnown, !canAutoCreateRemaining(in: room, definition: updated) {
                     roomFillUnavailableEngineNotice = "No available engine for automatic creation — choose an Agent manually or Reset."
                 }
@@ -1416,10 +1416,10 @@ struct AgentWorkflowStartView: View {
         defer { autoCreatingRemaining = false }
         let initialRoomHostID = targetHostID(for: room)
         if initialRoomHostID != hostID {
-            if projectCatalog == nil, let projectID = definition?.projectID {
-                if let response = try? await endpoint.request(.projectCatalog(projectID: projectID), hostID: hostID),
-                   let fetched = response.projectCatalog {
-                    projectCatalog = fetched
+            if roomCatalog == nil, let roomID = definition?.roomID {
+                if let response = try? await endpoint.request(.roomCatalog(roomID: roomID), hostID: hostID),
+                   let fetched = response.roomCatalog {
+                    roomCatalog = fetched
                 }
             }
         } else if launchCatalog == nil {
@@ -1914,7 +1914,7 @@ struct AgentWorkflowStartView: View {
             try Task.checkCancellation()
 
             var preloadedInstances: [AgentWorkflowInstance]?
-            var preloadedProjectCatalog: AgentWorkflowProjectCatalog?
+            var preloadedRoomCatalog: AgentWorkflowRoomCatalog?
             var preloadedInstancesError: String?
             var preloadedOccupancy: AgentWorkflowOccupancy?
             var preloadedRecentRuns: [AgentWorkflowRecentRun]?
@@ -1930,7 +1930,7 @@ struct AgentWorkflowStartView: View {
                 && preFetchDraft != nil
             if shouldPreloadInstancesForPrebind {
                 didAttemptPreloadInstances = true
-                async let instancesResult: Result<([AgentWorkflowInstance], AgentWorkflowProjectCatalog?), Error> = {
+                async let instancesResult: Result<([AgentWorkflowInstance], AgentWorkflowRoomCatalog?), Error> = {
                     do {
                         return .success(try await fetchCatalogInstances(for: value))
                     } catch {
@@ -1949,7 +1949,7 @@ struct AgentWorkflowStartView: View {
                 switch loadedInstances {
                 case let .success(loaded):
                     preloadedInstances = loaded.0
-                    preloadedProjectCatalog = loaded.1
+                    preloadedRoomCatalog = loaded.1
                 case let .failure(error):
                     if error is CancellationError { throw CancellationError() }
                     preloadedInstancesError = error.localizedDescription
@@ -2012,7 +2012,7 @@ struct AgentWorkflowStartView: View {
                     let loaded = try await fetchCatalogInstances(for: value)
                     try Task.checkCancellation()
                     preloadedInstances = loaded.0
-                    preloadedProjectCatalog = loaded.1
+                    preloadedRoomCatalog = loaded.1
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -2053,8 +2053,8 @@ struct AgentWorkflowStartView: View {
             isRestoringState = true
             if let preloadedInstances {
                 instances = preloadedInstances
-                projectCatalog = preloadedProjectCatalog
-                mergeProjectSessionDirectories(from: preloadedProjectCatalog)
+                roomCatalog = preloadedRoomCatalog
+                mergeRoomSessionDirectories(from: preloadedRoomCatalog)
                 hasLoadedInstances = true
                 agentError = nil
             } else if let preloadedInstancesError {
@@ -2192,10 +2192,10 @@ struct AgentWorkflowStartView: View {
 
     private func fetchCatalogInstances(
         for targetDefinition: AgentWorkflowDefinition?
-    ) async throws -> ([AgentWorkflowInstance], AgentWorkflowProjectCatalog?) {
-        if let projectID = targetDefinition?.projectID {
-            let response = try await endpoint.request(.projectCatalog(projectID: projectID), hostID: hostID)
-            let catalog = response.projectCatalog
+    ) async throws -> ([AgentWorkflowInstance], AgentWorkflowRoomCatalog?) {
+        if let roomID = targetDefinition?.roomID {
+            let response = try await endpoint.request(.roomCatalog(roomID: roomID), hostID: hostID)
+            let catalog = response.roomCatalog
             return (catalog?.instances ?? response.instances?.items ?? [], catalog)
         }
         return (try await endpoint.instances(hostID: hostID), nil)
@@ -2206,14 +2206,14 @@ struct AgentWorkflowStartView: View {
         guard !refreshingAgents else { return false }
         refreshingAgents = true
         defer { refreshingAgents = false }
-        let requestedProjectID = (definition ?? savedDefinition)?.projectID
+        let requestedRoomID = (definition ?? savedDefinition)?.roomID
         do {
             let loaded = try await fetchCatalogInstances(for: definition ?? savedDefinition)
             try Task.checkCancellation()
-            guard (definition ?? savedDefinition)?.projectID == requestedProjectID else { return false }
+            guard (definition ?? savedDefinition)?.roomID == requestedRoomID else { return false }
             let values = loaded.0
-            projectCatalog = loaded.1
-            mergeProjectSessionDirectories(from: loaded.1)
+            roomCatalog = loaded.1
+            mergeRoomSessionDirectories(from: loaded.1)
             instances = values
             hasLoadedInstances = true
             if let saved = savedDefinition, saved.usesRoles != true {
@@ -2323,7 +2323,7 @@ struct AgentWorkflowStartView: View {
                     map[ref] = session.directory
                 }
             }
-            if let catalog = projectCatalog {
+            if let catalog = roomCatalog {
                 for remoteCatalog in catalog.launchCatalogsByHostID.values {
                     for session in remoteCatalog.sessions {
                         let ref = AgentWorkflowSessionReference(session.identity)
@@ -2359,7 +2359,7 @@ struct AgentWorkflowStartView: View {
                     map[ref] = session.directory
                 }
             }
-            if let catalog = projectCatalog {
+            if let catalog = roomCatalog {
                 for remoteCatalog in catalog.launchCatalogsByHostID.values {
                     for session in remoteCatalog.sessions {
                         let ref = AgentWorkflowSessionReference(session.identity)
@@ -2389,7 +2389,7 @@ struct AgentWorkflowStartView: View {
         }
     }
 
-    private func mergeProjectSessionDirectories(from catalog: AgentWorkflowProjectCatalog?) {
+    private func mergeRoomSessionDirectories(from catalog: AgentWorkflowRoomCatalog?) {
         guard let catalog else { return }
         var merged = sessionDirectories
         var changed = false

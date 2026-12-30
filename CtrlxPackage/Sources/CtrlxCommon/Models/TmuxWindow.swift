@@ -84,6 +84,44 @@ public struct TmuxWindow: Identifiable, Sendable {
         panes.compactMap(\.lastUserInteractionAt).max()
     }
 
+    /// Returns a pane-isolated slice containing only `paneID` so multi-pane tmux
+    /// windows whose panes belong to different unified Rooms never render sibling
+    /// panes from another Room.
+    public func scopedToPane(paneID: String) -> TmuxWindow? {
+        guard let target = panes.first(where: { $0.paneId == paneID }) else { return nil }
+        guard panes.count > 1 else { return self }
+        return TmuxWindow(
+            id: id,
+            sessionName: sessionName,
+            windowIndex: windowIndex,
+            windowName: windowName,
+            windowLayout: "",
+            isWindowActive: isWindowActive,
+            panes: [target]
+        )
+    }
+
+    /// Returns a copy excluding any pane whose durable `AgentID(hostID, paneID)` is
+    /// already claimed by a unified `WorkspaceRoom`, or `nil` if no unclaimed panes remain.
+    public func excludingClaimedPanes(hostID: UUID?, claimedAgentIDs: Set<AgentID>) -> TmuxWindow? {
+        guard let hostID, !claimedAgentIDs.isEmpty else { return self }
+        let remaining = panes.filter { pane in
+            guard let paneUUID = pane.workspaceIdentity?.paneID else { return true }
+            return !claimedAgentIDs.contains(AgentID(hostID: hostID, paneID: paneUUID))
+        }
+        guard !remaining.isEmpty else { return nil }
+        guard remaining.count != panes.count else { return self }
+        return TmuxWindow(
+            id: id,
+            sessionName: sessionName,
+            windowIndex: windowIndex,
+            windowName: windowName,
+            windowLayout: remaining.count == 1 ? "" : windowLayout,
+            isWindowActive: isWindowActive,
+            panes: remaining
+        )
+    }
+
     /// Groups pane states by window and returns sorted windows
     public static func groupPanes(_ paneStates: [PaneState]) -> [TmuxWindow] {
         // Status can arrive before tmux metadata; it does not establish a window.

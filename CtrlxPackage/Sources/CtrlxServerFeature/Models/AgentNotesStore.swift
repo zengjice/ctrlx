@@ -19,10 +19,62 @@ final class AgentNotesStore {
         let rooms: Set<UUID>
     }
 
+    fileprivate struct ExternalPromotionPins: Equatable, Sendable {
+        var hasLegacyPin = false
+        var pinIDs: Set<UUID> = []
+
+        var isEmpty: Bool {
+            !hasLegacyPin && pinIDs.isEmpty
+        }
+
+        func contains(_ pinID: UUID?) -> Bool {
+            if let pinID {
+                return pinIDs.contains(pinID)
+            }
+            return hasLegacyPin
+        }
+
+        mutating func insert(_ pinID: UUID?) -> Bool {
+            if let pinID {
+                return pinIDs.insert(pinID).inserted
+            }
+            if hasLegacyPin {
+                return false
+            }
+            hasLegacyPin = true
+            return true
+        }
+
+        mutating func remove(_ pinID: UUID?) -> Bool {
+            if let pinID {
+                return pinIDs.remove(pinID) != nil
+            }
+            guard hasLegacyPin else { return false }
+            hasLegacyPin = false
+            return true
+        }
+
+        mutating func formUnion(_ other: Self) {
+            hasLegacyPin = hasLegacyPin || other.hasLegacyPin
+            pinIDs.formUnion(other.pinIDs)
+        }
+    }
+
+    fileprivate struct PersistedPromotionPin: Codable, Equatable, Sendable {
+        let sourceKey: String
+        var legacy: Bool?
+        var pinIDs: [UUID]?
+    }
+
     fileprivate struct Collection: Codable, Sendable {
         let scope: RoomNoteScope
         var notes: [AgentNote]
         var importedIDs: Set<UUID>?
+        var workspaceSourceKey: String?
+        var workspaceSourceKeys: [String]?
+        var externalPromotedSourceKey: String?
+        var externalPromotedSourceKeys: [String]?
+        var externalPromotedSourcePins: [PersistedPromotionPin]?
     }
 
     fileprivate struct LegacyScope: Codable, Hashable, Sendable {
@@ -53,8 +105,16 @@ final class AgentNotesStore {
         var collections: [RoomNoteScope: [AgentNote]]
         var importedIDs: [RoomNoteScope: Set<UUID>]
         var pendingPaneNotes: [LegacyScope: [AgentNote]]
+        var workspaceSourceKeys: [RoomNoteScope: Set<String>] = [:]
+        var externalPromotedSourceKeys: [RoomNoteScope: [String: ExternalPromotionPins]] = [:]
 
-        static let empty = Self(collections: [:], importedIDs: [:], pendingPaneNotes: [:])
+        static let empty = Self(
+            collections: [:],
+            importedIDs: [:],
+            pendingPaneNotes: [:],
+            workspaceSourceKeys: [:],
+            externalPromotedSourceKeys: [:]
+        )
     }
 
     fileprivate enum LoadOutcome: Sendable {
@@ -71,6 +131,14 @@ final class AgentNotesStore {
         var rooms: Set<UUID>
         /// First unambiguous `paneID -> roomID` mapping observed for pending legacy pane notes.
         var firstPaneRooms: [UUID: UUID]
+        /// Unified `WorkspaceRoom` IDs owned by this Host under `workspaceSourceKey`.
+        var workspaceRoomIDs: Set<UUID> = []
+        /// Active Room source/account key (e.g. `"relay:<accountID>"` or `"local:<hostID>"`).
+        /// Reconcile never prunes collections tagged with a different source key.
+        var workspaceSourceKey: String?
+        /// False when unified Room metadata is offline, switching accounts, or not yet loaded,
+        /// preventing incomplete catalogs from pruning synced Room notes.
+        var allowPruning: Bool
     }
 
     fileprivate struct NoteFragmentKey: Hashable, Sendable {
@@ -91,6 +159,8 @@ final class AgentNotesStore {
         let collections: [RoomNoteScope: [AgentNote]]
         let pending: [LegacyScope: [AgentNote]]
         let imports: [RoomNoteScope: Set<UUID>]
+        var workspaceSourceKeys: [RoomNoteScope: Set<String>]?
+        var externalPromotedSourceKeys: [RoomNoteScope: [String: ExternalPromotionPins]]?
         var changedScopes: Set<RoomNoteScope>?
         var mutatedNoteID: UUID?
         var contentMutated = true
@@ -165,6 +235,12 @@ final class AgentNotesStore {
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored var onLoadCompleted: (() -> Void)?
     @ObservationIgnored private var importedIDs: [RoomNoteScope: Set<UUID>] = [:]
+    @ObservationIgnored private var workspaceSourceKeys: [RoomNoteScope: Set<String>] = [:]
+    @ObservationIgnored private var externalPromotedSourceKeys: [RoomNoteScope: [String: ExternalPromotionPins]] = [:]
+    /// Tokenized in-flight promotion pins registered synchronously before any persistence `await`
+    /// so a concurrent last-pane-exit `reconcile` cannot prune existing notes before the pin
+    /// commits to disk (#11).
+    @ObservationIgnored private var inFlightExternalPromotedPins: [RoomNoteScope: [(id: UUID, sourceKey: String, pinID: UUID?)]] = [:]
     private var collections: [RoomNoteScope: [AgentNote]] = [:]
     private var pendingPaneNotes: [LegacyScope: [AgentNote]] = [:]
     @ObservationIgnored private var roomCatalogs: [String?: RoomCatalog] = [:]
@@ -206,6 +282,10 @@ final class AgentNotesStore {
         await loadTask?.value
     }
 
+    var serializedMutationSequenceForTesting: UInt64 {
+        mutationSequence
+    }
+
     func flushPersistence() async {
         await loadTask?.value
         while let tail = pendingMutationTail {
@@ -226,11 +306,18 @@ final class AgentNotesStore {
     private func applyLoadOutcome(_ outcome: LoadOutcome, notify: Bool) {
         switch outcome {
         case let .loaded(state, pendingLegacyCleanup):
-            if notify, !collections.isEmpty || !importedIDs.isEmpty || !pendingPaneNotes.isEmpty {
+            if
+                notify,
+                !collections.isEmpty
+                    || !importedIDs.isEmpty
+                    || !pendingPaneNotes.isEmpty
+                    || !externalPromotedSourceKeys.isEmpty {
                 let current = DecodedState(
                     collections: collections,
                     importedIDs: importedIDs,
-                    pendingPaneNotes: pendingPaneNotes
+                    pendingPaneNotes: pendingPaneNotes,
+                    workspaceSourceKeys: workspaceSourceKeys,
+                    externalPromotedSourceKeys: externalPromotedSourceKeys
                 )
                 applyLoadedState(Self.merge(state, with: current))
             } else {
@@ -255,7 +342,13 @@ final class AgentNotesStore {
                         filtered[scope.paneID] = target
                     }
                 }
-                pendingReconciles[hostID] = PendingReconcile(rooms: pending.rooms, firstPaneRooms: filtered)
+                pendingReconciles[hostID] = PendingReconcile(
+                    rooms: pending.rooms,
+                    firstPaneRooms: filtered,
+                    workspaceRoomIDs: pending.workspaceRoomIDs,
+                    workspaceSourceKey: pending.workspaceSourceKey,
+                    allowPruning: pending.allowPruning
+                )
             }
             if pinnedAny {
                 persistPinnedLegacyPaneTargets()
@@ -263,6 +356,8 @@ final class AgentNotesStore {
         case let .failed(message):
             collections = [:]
             importedIDs = [:]
+            workspaceSourceKeys = [:]
+            externalPromotedSourceKeys = [:]
             pendingPaneNotes = [:]
             roomRevisions = [:]
             noteContentTokens = [:]
@@ -324,7 +419,9 @@ final class AgentNotesStore {
                 let archive = try Self.makeArchive(
                     collections: merged.collections,
                     pending: merged.pendingPaneNotes,
-                    imports: merged.importedIDs
+                    imports: merged.importedIDs,
+                    workspaceSourceKeys: merged.workspaceSourceKeys,
+                    externalPromotedSourceKeys: merged.externalPromotedSourceKeys
                 )
                 let encoded = try archive.map { try JSONEncoder().encode($0) }
                 if (try? storage.save(encoded)) != nil {
@@ -356,6 +453,8 @@ final class AgentNotesStore {
         let staleRevisions = Set(roomRevisions.values)
         collections = state.collections
         importedIDs = state.importedIDs
+        workspaceSourceKeys = state.workspaceSourceKeys
+        externalPromotedSourceKeys = state.externalPromotedSourceKeys
         pendingPaneNotes = state.pendingPaneNotes
         roomRevisions = Dictionary(uniqueKeysWithValues: state.collections.keys.map { ($0, UUID()) })
         var tokensByScope: [RoomNoteScope: [UUID: UUID]] = [:]
@@ -433,15 +532,52 @@ final class AgentNotesStore {
         }
         var decodedCollections: [RoomNoteScope: [AgentNote]] = [:]
         var decodedImports: [RoomNoteScope: Set<UUID>] = [:]
+        var decodedSourceKeys: [RoomNoteScope: Set<String>] = [:]
+        var decodedExternalPromotedSourceKeys: [RoomNoteScope: [String: ExternalPromotionPins]] = [:]
         var decodedPending: [LegacyScope: [AgentNote]] = [:]
+        var seenScopes: Set<RoomNoteScope> = []
         for collection in archive.collections {
             guard
-                decodedCollections[collection.scope] == nil,
+                seenScopes.insert(collection.scope).inserted,
                 Set(collection.notes.map(\.id)).count == collection.notes.count else {
                 throw NoteError("The saved notes contain duplicate entries.")
             }
-            decodedCollections[collection.scope] = collection.notes
+            if !collection.notes.isEmpty {
+                decodedCollections[collection.scope] = collection.notes
+            }
             decodedImports[collection.scope] = collection.importedIDs
+            var ownerKeys = Set<String>()
+            if let sourceKey = collection.workspaceSourceKey, !sourceKey.isEmpty {
+                ownerKeys.insert(sourceKey)
+            }
+            for sourceKey in collection.workspaceSourceKeys ?? [] where !sourceKey.isEmpty {
+                ownerKeys.insert(sourceKey)
+            }
+            if !ownerKeys.isEmpty {
+                decodedSourceKeys[collection.scope] = ownerKeys
+            }
+            var bySource: [String: ExternalPromotionPins] = [:]
+            if let externalKey = collection.externalPromotedSourceKey, !externalKey.isEmpty {
+                _ = bySource[externalKey, default: ExternalPromotionPins()].insert(nil)
+            }
+            for externalKey in collection.externalPromotedSourceKeys ?? [] where !externalKey.isEmpty {
+                _ = bySource[externalKey, default: ExternalPromotionPins()].insert(nil)
+            }
+            for persisted in collection.externalPromotedSourcePins ?? [] where !persisted.sourceKey.isEmpty {
+                var pins = bySource[persisted.sourceKey, default: ExternalPromotionPins()]
+                if persisted.legacy == true {
+                    _ = pins.insert(nil)
+                }
+                for pinID in persisted.pinIDs ?? [] {
+                    _ = pins.insert(pinID)
+                }
+                if !pins.isEmpty {
+                    bySource[persisted.sourceKey] = pins
+                }
+            }
+            if !bySource.isEmpty {
+                decodedExternalPromotedSourceKeys[collection.scope] = bySource
+            }
         }
         for collection in archive.pendingPaneCollections ?? [] {
             guard
@@ -454,7 +590,9 @@ final class AgentNotesStore {
         return DecodedState(
             collections: decodedCollections,
             importedIDs: decodedImports,
-            pendingPaneNotes: decodedPending
+            pendingPaneNotes: decodedPending,
+            workspaceSourceKeys: decodedSourceKeys,
+            externalPromotedSourceKeys: decodedExternalPromotedSourceKeys
         )
     }
 
@@ -471,6 +609,20 @@ final class AgentNotesStore {
                 mergedImports[scope] = otherIDs
             }
         }
+        var mergedSourceKeys = primary.workspaceSourceKeys
+        for (scope, otherKeys) in secondary.workspaceSourceKeys {
+            mergedSourceKeys[scope, default: []].formUnion(otherKeys)
+        }
+        var mergedExternalPromotedSourceKeys = primary.externalPromotedSourceKeys
+        for (scope, otherBySource) in secondary.externalPromotedSourceKeys {
+            var mergedBySource = mergedExternalPromotedSourceKeys[scope] ?? [:]
+            for (sourceKey, otherPins) in otherBySource {
+                mergedBySource[sourceKey, default: ExternalPromotionPins()].formUnion(otherPins)
+            }
+            if !mergedBySource.isEmpty {
+                mergedExternalPromotedSourceKeys[scope] = mergedBySource
+            }
+        }
         var mergedPending = primary.pendingPaneNotes
         for (scope, otherNotes) in secondary.pendingPaneNotes {
             mergedPending[scope] = mergeNotes(mergedPending[scope] ?? [], with: otherNotes)
@@ -478,7 +630,9 @@ final class AgentNotesStore {
         return DecodedState(
             collections: mergedCollections,
             importedIDs: mergedImports,
-            pendingPaneNotes: mergedPending
+            pendingPaneNotes: mergedPending,
+            workspaceSourceKeys: mergedSourceKeys,
+            externalPromotedSourceKeys: mergedExternalPromotedSourceKeys
         )
     }
 
@@ -631,13 +785,218 @@ final class AgentNotesStore {
         try commit(updated)
     }
 
+    /// Records an owning unified Room source/account key for `scope` without overwriting
+    /// other independent Primary Hosts' ownership tags (#11).
+    func tagWorkspaceSource(_ sourceKey: String?, for scope: RoomNoteScope) {
+        guard let sourceKey, !sourceKey.isEmpty else { return }
+        workspaceSourceKeys[scope, default: []].insert(sourceKey)
+    }
+
+    /// True when `scope` was explicitly pinned via cross-Host external promotion for
+    /// `ownerKey`. Ordinary `workspaceSourceKeys` tags never grant external access (#11).
+    func hasExternalPromotedWorkspaceSource(for scope: RoomNoteScope, matching ownerKey: String? = nil) -> Bool {
+        if let ownerKey, !ownerKey.isEmpty {
+            if externalPromotedSourceKeys[scope]?[ownerKey]?.isEmpty == false {
+                return true
+            }
+            if inFlightExternalPromotedPins[scope]?.contains(where: { $0.sourceKey == ownerKey }) == true {
+                return true
+            }
+            return false
+        }
+        if let recorded = externalPromotedSourceKeys[scope], recorded.values.contains(where: { !$0.isEmpty }) {
+            return true
+        }
+        if let inFlight = inFlightExternalPromotedPins[scope], !inFlight.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    /// Returns all Room IDs on `hostID` that currently hold a persisted or in-flight promotion
+    /// protection pin under `sourceKey` (#11).
+    func promotedRoomIDs(forSourceKey sourceKey: String, hostID: String? = nil) -> Set<UUID> {
+        guard !sourceKey.isEmpty else { return [] }
+        var result: Set<UUID> = []
+        for (scope, bySource) in externalPromotedSourceKeys where scope.hostID == hostID {
+            if bySource[sourceKey]?.isEmpty == false {
+                result.insert(scope.roomID)
+            }
+        }
+        for (scope, entries) in inFlightExternalPromotedPins where scope.hostID == hostID {
+            if entries.contains(where: { $0.sourceKey == sourceKey }) {
+                result.insert(scope.roomID)
+            }
+        }
+        return result
+    }
+
+    /// Durably persists promotion ownership `(sourceKey, pinID)` for `scope` so a Host retains
+    /// and continues serving promoted Room Notes across last-pane exits, account switches, and
+    /// restarts (#11). Supports multiple independent Primary Host owners and per-attempt `pinID`
+    /// tokens so a delayed rollback from another device or an earlier failed attempt can never
+    /// remove a newer promotion's pin.
+    /// Returns `true` when this call newly inserted `(sourceKey, pinID)`, or `false` if already present.
+    @discardableResult
+    func pinExternalWorkspaceSource(_ sourceKey: String, pinID: UUID? = nil, for scope: RoomNoteScope) async throws -> Bool {
+        let trimmed = sourceKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NoteError("Missing Room storage source key for Notes protection.")
+        }
+        let pinToken = UUID()
+        inFlightExternalPromotedPins[scope, default: []].append((id: pinToken, sourceKey: trimmed, pinID: pinID))
+        defer {
+            if var entries = inFlightExternalPromotedPins[scope] {
+                entries.removeAll { $0.id == pinToken }
+                if entries.isEmpty {
+                    inFlightExternalPromotedPins.removeValue(forKey: scope)
+                } else {
+                    inFlightExternalPromotedPins[scope] = entries
+                }
+            }
+        }
+        return try await withSerializedMutation {
+            await ensureLoaded()
+            if !pendingReconciles.isEmpty || diskDivergedFromMemory {
+                await drainPendingReconciles()
+            }
+            for _ in 0..<4 {
+                if externalPromotedSourceKeys[scope]?[trimmed]?.contains(pinID) == true {
+                    return false
+                }
+                var nextExternalKeys = externalPromotedSourceKeys
+                var bySource = nextExternalKeys[scope] ?? [:]
+                var pins = bySource[trimmed] ?? ExternalPromotionPins()
+                guard pins.insert(pinID) else {
+                    return false
+                }
+                bySource[trimmed] = pins
+                nextExternalKeys[scope] = bySource
+                let plan = MutationPlan(
+                    collections: collections,
+                    pending: pendingPaneNotes,
+                    imports: importedIDs,
+                    workspaceSourceKeys: workspaceSourceKeys,
+                    externalPromotedSourceKeys: nextExternalKeys,
+                    changedScopes: [scope]
+                )
+                if try await persistAndPublish(plan) {
+                    return true
+                }
+            }
+            throw NoteError("Could not persist Notes protection before promotion. Try promoting again.")
+        }
+    }
+
+    /// Removes ONLY the matching `(sourceKey, pinID)` token from promotion ownership pins for
+    /// `scope` (used to roll back a single failed promotion attempt without disturbing other
+    /// devices, newer promotion attempts, or other Primary Hosts) (#11).
+    func unpinExternalWorkspaceSource(_ sourceKey: String, pinID: UUID? = nil, for scope: RoomNoteScope) async throws {
+        let trimmed = sourceKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        try await withSerializedMutation {
+            await ensureLoaded()
+            if !pendingReconciles.isEmpty || diskDivergedFromMemory {
+                await drainPendingReconciles()
+            }
+            for _ in 0..<4 {
+                guard
+                    var bySource = externalPromotedSourceKeys[scope],
+                    var pins = bySource[trimmed],
+                    pins.remove(pinID) else { return }
+                var nextExternalKeys = externalPromotedSourceKeys
+                if pins.isEmpty {
+                    bySource.removeValue(forKey: trimmed)
+                } else {
+                    bySource[trimmed] = pins
+                }
+                if bySource.isEmpty {
+                    nextExternalKeys.removeValue(forKey: scope)
+                } else {
+                    nextExternalKeys[scope] = bySource
+                }
+                let plan = MutationPlan(
+                    collections: collections,
+                    pending: pendingPaneNotes,
+                    imports: importedIDs,
+                    workspaceSourceKeys: workspaceSourceKeys,
+                    externalPromotedSourceKeys: nextExternalKeys,
+                    changedScopes: [scope]
+                )
+                if try await persistAndPublish(plan) {
+                    return
+                }
+            }
+            throw NoteError("Could not clear provisional Notes protection.")
+        }
+    }
+
+    private func isProtectedByOtherWorkspaceSource(
+        _ scope: RoomNoteScope,
+        activeSourceKey: String?,
+        sourceKeys: [RoomNoteScope: Set<String>],
+        externalSourceKeys: [RoomNoteScope: [String: ExternalPromotionPins]]
+    ) -> Bool {
+        if let inFlight = inFlightExternalPromotedPins[scope], !inFlight.isEmpty {
+            return true
+        }
+        if
+            let bySource = externalSourceKeys[scope],
+            bySource.contains(where: { key, pins in !key.isEmpty && key != activeSourceKey && !pins.isEmpty }) {
+            return true
+        }
+        if
+            let ownerKeys = sourceKeys[scope],
+            ownerKeys.contains(where: { !$0.isEmpty && $0 != activeSourceKey }) {
+            return true
+        }
+        return false
+    }
+
     /// Only call with a complete, current room catalog; disconnects are not closes.
-    func reconcile(hostID: String?, livePanes: [WorkspacePaneIdentity], resourceRoomIDs: Set<UUID> = []) {
-        let rooms = Set(livePanes.map(\.sessionID)).union(resourceRoomIDs)
+    /// Pass `allowPruning: false` whenever unified Room metadata is still initializing,
+    /// switching accounts, or offline so synced Room Notes owned by this Host are never pruned.
+    func reconcile(
+        hostID: String?,
+        livePanes: [WorkspacePaneIdentity],
+        resourceRoomIDs: Set<UUID> = [],
+        workspaceRoomIDs: Set<UUID> = [],
+        workspaceSourceKey: String? = nil,
+        allowPruning: Bool = true
+    ) {
+        var rooms = Set(livePanes.map(\.sessionID)).union(resourceRoomIDs).union(workspaceRoomIDs)
+        if !allowPruning {
+            for scope in collections.keys where scope.hostID == hostID {
+                rooms.insert(scope.roomID)
+            }
+            for scope in importedIDs.keys where scope.hostID == hostID {
+                rooms.insert(scope.roomID)
+            }
+        }
         let incomingPaneRooms = Self.unambiguousPaneRooms(from: livePanes)
         pruneTransfers()
-        snapshots = snapshots.filter { $0.key.hostID != hostID || rooms.contains($0.key.roomID) }
-        pendingImports = pendingImports.filter { $0.value.scope.hostID != hostID || rooms.contains($0.value.scope.roomID) }
+        if allowPruning {
+            snapshots = snapshots.filter {
+                $0.key.hostID != hostID
+                    || rooms.contains($0.key.roomID)
+                    || isProtectedByOtherWorkspaceSource(
+                        $0.key,
+                        activeSourceKey: workspaceSourceKey,
+                        sourceKeys: workspaceSourceKeys,
+                        externalSourceKeys: externalPromotedSourceKeys
+                    )
+            }
+            pendingImports = pendingImports.filter {
+                $0.value.scope.hostID != hostID
+                    || rooms.contains($0.value.scope.roomID)
+                    || isProtectedByOtherWorkspaceSource(
+                        $0.value.scope,
+                        activeSourceKey: workspaceSourceKey,
+                        sourceKeys: workspaceSourceKeys,
+                        externalSourceKeys: externalPromotedSourceKeys
+                    )
+            }
+        }
 
         if roomCatalogs[hostID]?.rooms != rooms {
             roomCatalogs[hostID] = RoomCatalog(rooms: rooms)
@@ -672,7 +1031,13 @@ final class AgentNotesStore {
             }
         }
 
-        let candidate = PendingReconcile(rooms: rooms, firstPaneRooms: mergedPaneRooms)
+        let candidate = PendingReconcile(
+            rooms: rooms,
+            firstPaneRooms: mergedPaneRooms,
+            workspaceRoomIDs: workspaceRoomIDs,
+            workspaceSourceKey: workspaceSourceKey,
+            allowPruning: allowPruning
+        )
         // If an active reconcile drain is already processing this exact catalog for `hostID`,
         // avoid queueing a redundant task behind unrelated later writes (R20).
         if
@@ -684,8 +1049,59 @@ final class AgentNotesStore {
             return
         }
 
-        let hasCollectionsToPrune = collections.keys.contains { $0.hostID == hostID && !rooms.contains($0.roomID) }
-        let hasImportsToPrune = importedIDs.keys.contains { $0.hostID == hostID && !rooms.contains($0.roomID) }
+        let hasCollectionsToPrune = allowPruning && collections.keys.contains { scope in
+            scope.hostID == hostID
+                && !rooms.contains(scope.roomID)
+                && !isProtectedByOtherWorkspaceSource(
+                    scope,
+                    activeSourceKey: workspaceSourceKey,
+                    sourceKeys: workspaceSourceKeys,
+                    externalSourceKeys: externalPromotedSourceKeys
+                )
+        }
+        let hasImportsToPrune = allowPruning && importedIDs.keys.contains { scope in
+            scope.hostID == hostID
+                && !rooms.contains(scope.roomID)
+                && !isProtectedByOtherWorkspaceSource(
+                    scope,
+                    activeSourceKey: workspaceSourceKey,
+                    sourceKeys: workspaceSourceKeys,
+                    externalSourceKeys: externalPromotedSourceKeys
+                )
+        }
+        let hasSourceKeysToPrune = allowPruning && workspaceSourceKeys.contains { scope, keys in
+            guard scope.hostID == hostID, !rooms.contains(scope.roomID) else { return false }
+            if let workspaceSourceKey, !workspaceSourceKey.isEmpty, keys.contains(workspaceSourceKey) {
+                return true
+            }
+            return !isProtectedByOtherWorkspaceSource(
+                scope,
+                activeSourceKey: workspaceSourceKey,
+                sourceKeys: workspaceSourceKeys,
+                externalSourceKeys: externalPromotedSourceKeys
+            )
+        }
+        let hasExternalPromotedToPrune = allowPruning && externalPromotedSourceKeys.contains { scope, bySource in
+            guard scope.hostID == hostID, !rooms.contains(scope.roomID) else { return false }
+            if let workspaceSourceKey, !workspaceSourceKey.isEmpty, bySource[workspaceSourceKey] != nil {
+                return true
+            }
+            return !isProtectedByOtherWorkspaceSource(
+                scope,
+                activeSourceKey: workspaceSourceKey,
+                sourceKeys: workspaceSourceKeys,
+                externalSourceKeys: externalPromotedSourceKeys
+            )
+        }
+        let hasSourceTagsToStamp: Bool = if let workspaceSourceKey, !workspaceSourceKey.isEmpty, !workspaceRoomIDs.isEmpty {
+            collections.keys.contains { scope in
+                scope.hostID == hostID
+                    && workspaceRoomIDs.contains(scope.roomID)
+                    && workspaceSourceKeys[scope]?.contains(workspaceSourceKey) != true
+            }
+        } else {
+            false
+        }
         let hasPendingLegacyForHost = !isLoaded ? false : pendingPaneNotes.keys.contains { scope in
             scope.hostID == hostID && pinnedLegacyPaneTargets[scope] != nil
         }
@@ -696,6 +1112,9 @@ final class AgentNotesStore {
             || hasPendingLegacyForHost
             || hasCollectionsToPrune
             || hasImportsToPrune
+            || hasSourceKeysToPrune
+            || hasExternalPromotedToPrune
+            || hasSourceTagsToStamp
             || diskDivergedFromMemory
 
         guard needsPersistence else { return }
@@ -739,7 +1158,13 @@ final class AgentNotesStore {
         for (paneID, roomID) in incoming.firstPaneRooms where merged[paneID] == nil {
             merged[paneID] = roomID
         }
-        return PendingReconcile(rooms: incoming.rooms, firstPaneRooms: merged)
+        return PendingReconcile(
+            rooms: incoming.rooms,
+            firstPaneRooms: merged,
+            workspaceRoomIDs: incoming.workspaceRoomIDs,
+            workspaceSourceKey: incoming.workspaceSourceKey,
+            allowPruning: incoming.allowPruning
+        )
     }
 
     private func drainPendingReconciles() async {
@@ -754,9 +1179,13 @@ final class AgentNotesStore {
             inFlightReconcileBatch = batch
             while true {
                 let plan = plannedReconcile(batch)
+                let nextSourceKeys = plan.workspaceSourceKeys ?? workspaceSourceKeys
+                let nextExternalKeys = plan.externalPromotedSourceKeys ?? externalPromotedSourceKeys
                 let changed = plan.collections != collections
                     || plan.pending != pendingPaneNotes
                     || plan.imports != importedIDs
+                    || nextSourceKeys != workspaceSourceKeys
+                    || nextExternalKeys != externalPromotedSourceKeys
                 guard changed || diskDivergedFromMemory else {
                     if !isArchiveUnreadable {
                         issue = nil
@@ -767,7 +1196,9 @@ final class AgentNotesStore {
                     let archive = try Self.makeArchive(
                         collections: plan.collections,
                         pending: plan.pending,
-                        imports: plan.imports
+                        imports: plan.imports,
+                        workspaceSourceKeys: nextSourceKeys,
+                        externalPromotedSourceKeys: nextExternalKeys
                     )
                     let tokenResolution = resolveTokens(for: plan)
                     let encoded = try await persistenceWriter.encode(archive, contentTokens: tokenResolution.tokensByScope)
@@ -838,6 +1269,8 @@ final class AgentNotesStore {
         var updated = collections
         var pending = pendingPaneNotes
         var imports = importedIDs
+        var sourceKeys = workspaceSourceKeys
+        var externalKeys = externalPromotedSourceKeys
         for (hostID, entry) in batch {
             // Migrate legacy pane notes into their first pinned Room before applying
             // the latest room survival filter, preserving synchronous migration semantics (R15).
@@ -847,10 +1280,71 @@ final class AgentNotesStore {
                 updated[destination] = Self.mergeNotes(updated[destination] ?? [], with: notes)
                 pending.removeValue(forKey: scope)
             }
-            updated = updated.filter { $0.key.hostID != hostID || entry.rooms.contains($0.key.roomID) }
-            imports = imports.filter { $0.key.hostID != hostID || entry.rooms.contains($0.key.roomID) }
+            if let activeKey = entry.workspaceSourceKey, !activeKey.isEmpty, !entry.workspaceRoomIDs.isEmpty {
+                for scope in updated.keys where scope.hostID == hostID && entry.workspaceRoomIDs.contains(scope.roomID) {
+                    sourceKeys[scope, default: []].insert(activeKey)
+                }
+            }
+            if entry.allowPruning {
+                updated = updated.filter { scope, _ in
+                    scope.hostID != hostID
+                        || entry.rooms.contains(scope.roomID)
+                        || isProtectedByOtherWorkspaceSource(
+                            scope,
+                            activeSourceKey: entry.workspaceSourceKey,
+                            sourceKeys: sourceKeys,
+                            externalSourceKeys: externalKeys
+                        )
+                }
+                imports = imports.filter { scope, _ in
+                    scope.hostID != hostID
+                        || entry.rooms.contains(scope.roomID)
+                        || isProtectedByOtherWorkspaceSource(
+                            scope,
+                            activeSourceKey: entry.workspaceSourceKey,
+                            sourceKeys: sourceKeys,
+                            externalSourceKeys: externalKeys
+                        )
+                }
+                var prunedSourceKeys: [RoomNoteScope: Set<String>] = [:]
+                for (scope, keys) in sourceKeys {
+                    if scope.hostID != hostID || entry.rooms.contains(scope.roomID) {
+                        prunedSourceKeys[scope] = keys
+                        continue
+                    }
+                    var remaining = keys
+                    if let activeKey = entry.workspaceSourceKey, !activeKey.isEmpty {
+                        remaining.remove(activeKey)
+                    }
+                    if !remaining.isEmpty {
+                        prunedSourceKeys[scope] = remaining
+                    }
+                }
+                sourceKeys = prunedSourceKeys
+                var prunedExternalKeys: [RoomNoteScope: [String: ExternalPromotionPins]] = [:]
+                for (scope, bySource) in externalKeys {
+                    if scope.hostID != hostID || entry.rooms.contains(scope.roomID) {
+                        prunedExternalKeys[scope] = bySource
+                        continue
+                    }
+                    var remaining = bySource
+                    if let activeKey = entry.workspaceSourceKey, !activeKey.isEmpty {
+                        remaining.removeValue(forKey: activeKey)
+                    }
+                    if !remaining.isEmpty {
+                        prunedExternalKeys[scope] = remaining
+                    }
+                }
+                externalKeys = prunedExternalKeys
+            }
         }
-        return MutationPlan(collections: updated, pending: pending, imports: imports)
+        return MutationPlan(
+            collections: updated,
+            pending: pending,
+            imports: imports,
+            workspaceSourceKeys: sourceKeys,
+            externalPromotedSourceKeys: externalKeys
+        )
     }
 
     func access(
@@ -1086,8 +1580,10 @@ final class AgentNotesStore {
         switch request.operation {
         case .catalog,
              .content,
-             .thumbnail:
-            throw NoteError("Use the asynchronous notes reader to read note summaries and content.")
+             .thumbnail,
+             .pinPromotionSource,
+             .unpinPromotionSource:
+            throw NoteError("Use the asynchronous notes reader to handle this Room notes request.")
         case .list:
             return try snapshot(for: scope, offset: 0, expectedRevision: nil)
         case let .synchronize(knownContentIDs):
@@ -1374,7 +1870,9 @@ final class AgentNotesStore {
              .synchronize,
              .readChanges,
              .writeChunk,
-             .importChunk:
+             .importChunk,
+             .pinPromotionSource,
+             .unpinPromotionSource:
             throw NoteError("Use the Host notes transfer API to transfer chunks.")
         case let .save(id, text, expectedText):
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw NoteError("A note cannot be empty.") }
@@ -1626,15 +2124,24 @@ final class AgentNotesStore {
     }
 
     private func planDiffersFromCurrent(_ plan: MutationPlan) -> Bool {
+        let nextSourceKeys = plan.workspaceSourceKeys ?? workspaceSourceKeys
+        let nextExternalKeys = plan.externalPromotedSourceKeys ?? externalPromotedSourceKeys
         if let scopes = plan.changedScopes {
             if plan.pending != pendingPaneNotes {
                 return true
             }
             return scopes.contains { scope in
-                plan.collections[scope] != collections[scope] || plan.imports[scope] != importedIDs[scope]
+                plan.collections[scope] != collections[scope]
+                    || plan.imports[scope] != importedIDs[scope]
+                    || nextSourceKeys[scope] != workspaceSourceKeys[scope]
+                    || nextExternalKeys[scope] != externalPromotedSourceKeys[scope]
             }
         }
-        return plan.collections != collections || plan.pending != pendingPaneNotes || plan.imports != importedIDs
+        return plan.collections != collections
+            || plan.pending != pendingPaneNotes
+            || plan.imports != importedIDs
+            || nextSourceKeys != workspaceSourceKeys
+            || nextExternalKeys != externalPromotedSourceKeys
     }
 
     private func persistAndPublish(
@@ -1652,7 +2159,9 @@ final class AgentNotesStore {
         let archive = try Self.makeArchive(
             collections: plan.collections,
             pending: plan.pending,
-            imports: plan.imports
+            imports: plan.imports,
+            workspaceSourceKeys: plan.workspaceSourceKeys ?? workspaceSourceKeys,
+            externalPromotedSourceKeys: plan.externalPromotedSourceKeys ?? externalPromotedSourceKeys
         )
         let tokenResolution = resolveTokens(for: plan)
 
@@ -1685,6 +2194,8 @@ final class AgentNotesStore {
                 let reconcileChangesArchive = effectivePlan.collections != collections
                     || effectivePlan.pending != pendingPaneNotes
                     || effectivePlan.imports != importedIDs
+                    || (effectivePlan.workspaceSourceKeys ?? workspaceSourceKeys) != workspaceSourceKeys
+                    || (effectivePlan.externalPromotedSourceKeys ?? externalPromotedSourceKeys) != externalPromotedSourceKeys
                     || diskDivergedFromMemory
                 if reconcileChangesArchive {
                     await persistenceWriter.discard(staged)
@@ -1739,6 +2250,8 @@ final class AgentNotesStore {
             reconcileChangesArchive = effectivePlan.collections != collections
                 || effectivePlan.pending != pendingPaneNotes
                 || effectivePlan.imports != importedIDs
+                || (effectivePlan.workspaceSourceKeys ?? workspaceSourceKeys) != workspaceSourceKeys
+                || (effectivePlan.externalPromotedSourceKeys ?? externalPromotedSourceKeys) != externalPromotedSourceKeys
             if !reconcileChangesArchive {
                 pendingReconciles.removeAll()
             }
@@ -1774,10 +2287,22 @@ final class AgentNotesStore {
         let pending = pending ?? pendingPaneNotes
         let imports = imports ?? importedIDs
         guard updated != collections || pending != pendingPaneNotes || imports != importedIDs else { return }
-        let archive = try Self.makeArchive(collections: updated, pending: pending, imports: imports)
+        let archive = try Self.makeArchive(
+            collections: updated,
+            pending: pending,
+            imports: imports,
+            workspaceSourceKeys: workspaceSourceKeys,
+            externalPromotedSourceKeys: externalPromotedSourceKeys
+        )
         let data = try archive.map { try JSONEncoder().encode($0) }
         try storage.save(data)
-        publish(MutationPlan(collections: updated, pending: pending, imports: imports))
+        publish(MutationPlan(
+            collections: updated,
+            pending: pending,
+            imports: imports,
+            workspaceSourceKeys: workspaceSourceKeys,
+            externalPromotedSourceKeys: externalPromotedSourceKeys
+        ))
     }
 
     private func resolveTokens(for plan: MutationPlan) -> TokenResolution {
@@ -1846,6 +2371,12 @@ final class AgentNotesStore {
         collections = plan.collections
         pendingPaneNotes = plan.pending
         importedIDs = plan.imports
+        if let nextSourceKeys = plan.workspaceSourceKeys {
+            workspaceSourceKeys = nextSourceKeys
+        }
+        if let nextExternalKeys = plan.externalPromotedSourceKeys {
+            externalPromotedSourceKeys = nextExternalKeys
+        }
         noteContentTokens = resolution.tokensByScope
         for scope in resolution.changedScopes {
             if plan.collections[scope] != nil {
@@ -1909,13 +2440,44 @@ final class AgentNotesStore {
     private nonisolated static func makeArchive(
         collections updated: [RoomNoteScope: [AgentNote]],
         pending: [LegacyScope: [AgentNote]],
-        imports: [RoomNoteScope: Set<UUID>]
+        imports: [RoomNoteScope: Set<UUID>],
+        workspaceSourceKeys: [RoomNoteScope: Set<String>] = [:],
+        externalPromotedSourceKeys: [RoomNoteScope: [String: ExternalPromotionPins]] = [:]
     ) throws -> Archive? {
         guard updated.values.allSatisfy({ Set($0.map(\.id)).count == $0.count }) else {
             throw NoteError("The saved notes contain duplicate entries.")
         }
-        let scopes = Set(updated.keys).union(imports.keys)
-        let entries = scopes.map { Collection(scope: $0, notes: updated[$0] ?? [], importedIDs: imports[$0]) }
+        let scopes = Set(updated.keys).union(imports.keys).union(externalPromotedSourceKeys.keys)
+        let entries = scopes.map { scope -> Collection in
+            let sortedSourceKeys: [String]? = if let keys = workspaceSourceKeys[scope], !keys.isEmpty {
+                keys.sorted()
+            } else {
+                nil
+            }
+            let persistedPins: [PersistedPromotionPin]? = if let bySource = externalPromotedSourceKeys[scope], !bySource.isEmpty {
+                bySource.keys.sorted().compactMap { key -> PersistedPromotionPin? in
+                    guard let pins = bySource[key], !pins.isEmpty else { return nil }
+                    let sortedIDs = pins.pinIDs.sorted { $0.uuidString < $1.uuidString }
+                    return PersistedPromotionPin(
+                        sourceKey: key,
+                        legacy: pins.hasLegacyPin ? true : nil,
+                        pinIDs: sortedIDs.isEmpty ? nil : sortedIDs
+                    )
+                }
+            } else {
+                nil
+            }
+            return Collection(
+                scope: scope,
+                notes: updated[scope] ?? [],
+                importedIDs: imports[scope],
+                workspaceSourceKey: nil,
+                workspaceSourceKeys: sortedSourceKeys,
+                externalPromotedSourceKey: nil,
+                externalPromotedSourceKeys: nil,
+                externalPromotedSourcePins: persistedPins?.isEmpty == false ? persistedPins : nil
+            )
+        }
         let legacy = pending.map { LegacyCollection(scope: $0.key, notes: $0.value) }
         guard !entries.isEmpty || !legacy.isEmpty else { return nil }
         // Older Hosts must refuse archives whose state they cannot preserve.
@@ -2004,17 +2566,38 @@ private actor RoomNotesPersistenceWriter {
 
         // Pre-encode only cache-missed notes (unchanged rich image notes reuse cached UTF-8 JSON).
         var usedKeys = Set<AgentNotesStore.NoteFragmentKey>()
-        var encodedCollections: [(scope: Data, notes: [Data], importedIDs: Data?)] = []
+        var encodedCollections: [(
+            scope: Data,
+            notes: [Data],
+            importedIDs: Data?,
+            workspaceSourceKey: Data?,
+            workspaceSourceKeys: Data?,
+            externalPromotedSourceKey: Data?,
+            externalPromotedSourceKeys: Data?,
+            externalPromotedSourcePins: Data?
+        )] = []
         encodedCollections.reserveCapacity(archive.collections.count)
         var estimatedBytes = 64
 
         for collection in archive.collections {
             let scopeData = try encoder.encode(collection.scope)
             let importsData = try collection.importedIDs.map { try encoder.encode($0) }
+            let sourceKeyData = try collection.workspaceSourceKey.map { try encoder.encode($0) }
+            let sourceKeysData = try collection.workspaceSourceKeys.map { try encoder.encode($0) }
+            let externalKeyData = try collection.externalPromotedSourceKey.map { try encoder.encode($0) }
+            let externalKeysData = try collection.externalPromotedSourceKeys.map { try encoder.encode($0) }
+            let externalPinsData = try collection.externalPromotedSourcePins.map { try encoder.encode($0) }
             let scopeTokens = contentTokens[collection.scope]
             var noteDatas: [Data] = []
             noteDatas.reserveCapacity(collection.notes.count)
-            estimatedBytes += scopeData.count + (importsData?.count ?? 0) + 48
+            estimatedBytes += scopeData.count
+                + (importsData?.count ?? 0)
+                + (sourceKeyData?.count ?? 0)
+                + (sourceKeysData?.count ?? 0)
+                + (externalKeyData?.count ?? 0)
+                + (externalKeysData?.count ?? 0)
+                + (externalPinsData?.count ?? 0)
+                + 64
 
             for note in collection.notes {
                 let fragment: Data
@@ -2046,7 +2629,16 @@ private actor RoomNotesPersistenceWriter {
                 noteDatas.append(fragment)
                 estimatedBytes += fragment.count + 1
             }
-            encodedCollections.append((scope: scopeData, notes: noteDatas, importedIDs: importsData))
+            encodedCollections.append((
+                scope: scopeData,
+                notes: noteDatas,
+                importedIDs: importsData,
+                workspaceSourceKey: sourceKeyData,
+                workspaceSourceKeys: sourceKeysData,
+                externalPromotedSourceKey: externalKeyData,
+                externalPromotedSourceKeys: externalKeysData,
+                externalPromotedSourcePins: externalPinsData
+            ))
         }
 
         if noteFragments.count > usedKeys.count {
@@ -2079,6 +2671,26 @@ private actor RoomNotesPersistenceWriter {
             if let importsData = entry.importedIDs {
                 output.append(contentsOf: ",\"importedIDs\":".utf8)
                 output.append(importsData)
+            }
+            if let sourceKeyData = entry.workspaceSourceKey {
+                output.append(contentsOf: ",\"workspaceSourceKey\":".utf8)
+                output.append(sourceKeyData)
+            }
+            if let sourceKeysData = entry.workspaceSourceKeys {
+                output.append(contentsOf: ",\"workspaceSourceKeys\":".utf8)
+                output.append(sourceKeysData)
+            }
+            if let externalKeyData = entry.externalPromotedSourceKey {
+                output.append(contentsOf: ",\"externalPromotedSourceKey\":".utf8)
+                output.append(externalKeyData)
+            }
+            if let externalKeysData = entry.externalPromotedSourceKeys {
+                output.append(contentsOf: ",\"externalPromotedSourceKeys\":".utf8)
+                output.append(externalKeysData)
+            }
+            if let externalPinsData = entry.externalPromotedSourcePins {
+                output.append(contentsOf: ",\"externalPromotedSourcePins\":".utf8)
+                output.append(externalPinsData)
             }
             output.append(0x7D) // }
         }

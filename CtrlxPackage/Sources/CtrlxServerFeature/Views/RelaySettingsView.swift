@@ -36,18 +36,18 @@ struct RelaySettingsView: View {
                 },
                 onMeteredChange: { meteredRelay = $0 },
                 onWillChangeAccountCredential: {
-                    coordinator.workspaceProjectStore.beginRelayCredentialChange()
+                    coordinator.workspaceRoomStore.beginRelayCredentialChange()
                 },
                 onDidChangeAccountCredential: { validatedAccountID, savedServer in
-                    coordinator.workspaceProjectStore.finishRelayCredentialChange(
+                    coordinator.workspaceRoomStore.finishRelayCredentialChange(
                         validatedAccountID: validatedAccountID,
                         serverURL: savedServer
                     )
-                    await coordinator.refreshWorkspaceProjectSource()
+                    await coordinator.refreshWorkspaceRoomSource()
                 }
             ) {
                 await coordinator.connectedViewerManager?.enableReconnectAndRetryAll()
-                await coordinator.refreshWorkspaceProjectSource()
+                await coordinator.refreshWorkspaceRoomSource()
             }
             .settingsAnchor(.relayAccess)
 

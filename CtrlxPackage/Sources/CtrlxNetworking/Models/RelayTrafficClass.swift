@@ -108,7 +108,7 @@ public extension WebSocketMessage {
                 default: request.operation.isMutation ? .interactive : .background
                 }
             case let .manageArchivedAgents(request): request.operation.isMutation ? .interactive : .background
-            case let .manageWorkspaceProjects(request): request.operation.isMutation ? .interactive : .background
+            case let .manageWorkspaceRooms(request): request.operation.isMutation ? .interactive : .background
             default: .interactive
             }
         default: .interactive
@@ -211,9 +211,9 @@ public extension WebSocketMessage {
                         ? "commands"
                         : "read:" + command.id.uuidString
                 }
-            case let .manageWorkspaceProjects(request):
+            case let .manageWorkspaceRooms(request):
                 request.operation.isMutation
-                    ? "projects"
+                    ? "rooms"
                     : "read:" + command.id.uuidString
             case let .controlSimulator(request): "simulator:" + request.tabID.uuidString
             default: command.conditionalReadKey == nil ? "commands" : "read:" + command.id.uuidString

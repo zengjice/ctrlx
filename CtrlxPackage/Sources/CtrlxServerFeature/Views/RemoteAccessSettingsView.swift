@@ -216,7 +216,7 @@ public struct RemoteAccessSettingsView: View {
             ViewerRow(
                 viewer: viewer,
                 connection: coordinator.connectedViewerManager?.connection(for: viewer.id),
-                projects: coordinator.workspaceProjectStore.projects,
+                rooms: coordinator.workspaceRoomStore.rooms,
                 onToggleEgressAuthorization: { enabled in
                     Task {
                         _ = await coordinator.setViewerEgressAuthorized(enabled, for: viewer.id)
@@ -225,16 +225,16 @@ public struct RemoteAccessSettingsView: View {
                 onConfirmLegacyEgressUpgrade: { request in
                     await coordinator.confirmLegacyViewerEgressAuthorization(request)
                 },
-                onUpdateProjectWorkflowAuthorization: { allowsAll, projectIDs in
+                onUpdateRoomWorkflowAuthorization: { allowsAll, roomIDs in
                     Task {
-                        if allowsAll || !projectIDs.isEmpty {
-                            _ = await coordinator.setViewerProjectWorkflowAuthorization(
-                                allowsAllProjects: allowsAll,
-                                allowedProjectIDs: projectIDs,
+                        if allowsAll || !roomIDs.isEmpty {
+                            _ = await coordinator.setViewerRoomWorkflowAuthorization(
+                                allowsAllRooms: allowsAll,
+                                allowedRoomIDs: roomIDs,
                                 for: viewer.id
                             )
                         } else {
-                            _ = await coordinator.revokeViewerProjectWorkflowAuthorization(for: viewer.id)
+                            _ = await coordinator.revokeViewerRoomWorkflowAuthorization(for: viewer.id)
                         }
                     }
                 },
@@ -370,10 +370,10 @@ public struct RemoteAccessSettingsView: View {
 private struct ViewerRow: View {
     let viewer: PairedViewer
     let connection: ConnectedViewer?
-    let projects: [WorkspaceProject]
+    let rooms: [WorkspaceRoom]
     let onToggleEgressAuthorization: (Bool) -> Void
     let onConfirmLegacyEgressUpgrade: @MainActor (LegacyPairingConfirmationRequest) async -> LegacyEgressUpgradeResult
-    let onUpdateProjectWorkflowAuthorization: (Bool, Set<UUID>) -> Void
+    let onUpdateRoomWorkflowAuthorization: (Bool, Set<UUID>) -> Void
     let onReconnect: () -> Void
     let onUnpair: () -> Void
     @State private var showUnpairConfirmation = false
@@ -403,7 +403,7 @@ private struct ViewerRow: View {
 
                 egressCaption
 
-                projectWorkflowCaption
+                roomWorkflowCaption
 
                 if let legacyConfirmationError {
                     Text(legacyConfirmationError)
@@ -438,48 +438,48 @@ private struct ViewerRow: View {
                     }
                     Divider()
                 }
-                if viewer.isEligibleForProjectWorkflowAuthorization {
-                    Menu("Project Workflow Delegation") {
-                        let auth = viewer.projectWorkflowAuthorization
-                        let isAll = viewer.isProjectWorkflowAuthorizedForAnyProject && auth?.allowsAllProjects == true
+                if viewer.isEligibleForRoomWorkflowAuthorization {
+                    Menu("Room Workflow Delegation") {
+                        let auth = viewer.roomWorkflowAuthorization
+                        let isAll = viewer.isRoomWorkflowAuthorizedForAnyRoom && auth?.allowsAllRooms == true
                         Button {
-                            onUpdateProjectWorkflowAuthorization(true, [])
+                            onUpdateRoomWorkflowAuthorization(true, [])
                         } label: {
                             if isAll {
-                                Label("Allow All Projects", symbol: .checkmark)
+                                Label("Allow All Rooms", symbol: .checkmark)
                             } else {
-                                Text("Allow All Projects")
+                                Text("Allow All Rooms")
                             }
                         }
-                        if !projects.isEmpty {
+                        if !rooms.isEmpty {
                             Divider()
-                            ForEach(projects) { project in
+                            ForEach(rooms) { room in
                                 let allowed = !isAll
-                                    && viewer.isProjectWorkflowAuthorizedForAnyProject
-                                    && auth?.allowedProjectIDs.contains(project.id) == true
+                                    && viewer.isRoomWorkflowAuthorizedForAnyRoom
+                                    && auth?.allowedRoomIDs.contains(room.id) == true
                                 Button {
-                                    var next = (viewer.isProjectWorkflowAuthorizedForAnyProject && auth?.allowsAllProjects == false)
-                                        ? (auth?.allowedProjectIDs ?? [])
+                                    var next = (viewer.isRoomWorkflowAuthorizedForAnyRoom && auth?.allowsAllRooms == false)
+                                        ? (auth?.allowedRoomIDs ?? [])
                                         : Set<UUID>()
-                                    if next.contains(project.id) {
-                                        next.remove(project.id)
+                                    if next.contains(room.id) {
+                                        next.remove(room.id)
                                     } else {
-                                        next.insert(project.id)
+                                        next.insert(room.id)
                                     }
-                                    onUpdateProjectWorkflowAuthorization(false, next)
+                                    onUpdateRoomWorkflowAuthorization(false, next)
                                 } label: {
                                     if allowed {
-                                        Label(project.name, symbol: .checkmark)
+                                        Label(room.name, symbol: .checkmark)
                                     } else {
-                                        Text(project.name)
+                                        Text(room.name)
                                     }
                                 }
                             }
                         }
-                        if viewer.projectWorkflowAuthorization != nil {
+                        if viewer.roomWorkflowAuthorization != nil {
                             Divider()
                             Button("Revoke Delegation", role: .destructive) {
-                                onUpdateProjectWorkflowAuthorization(false, [])
+                                onUpdateRoomWorkflowAuthorization(false, [])
                             }
                         }
                     }
@@ -587,20 +587,20 @@ private struct ViewerRow: View {
         }
     }
 
-    @ViewBuilder private var projectWorkflowCaption: some View {
-        if viewer.isProjectWorkflowAuthorizedForAnyProject, let auth = viewer.projectWorkflowAuthorization {
-            if auth.allowsAllProjects {
-                Label("Project Workflows Authorized (All Projects)", symbol: .shield)
+    @ViewBuilder private var roomWorkflowCaption: some View {
+        if viewer.isRoomWorkflowAuthorizedForAnyRoom, let auth = viewer.roomWorkflowAuthorization {
+            if auth.allowsAllRooms {
+                Label("Room Workflows Authorized (All Rooms)", symbol: .shield)
                     .font(.caption)
                     .foregroundStyle(.green)
             } else {
-                let names = auth.allowedProjectIDs.compactMap { id in
-                    projects.first(where: { $0.id == id })?.name
+                let names = auth.allowedRoomIDs.compactMap { id in
+                    rooms.first(where: { $0.id == id })?.name
                 }.sorted()
                 let summary = names.isEmpty
-                    ? "\(auth.allowedProjectIDs.count) project(s)"
+                    ? "\(auth.allowedRoomIDs.count) room(s)"
                     : names.joined(separator: ", ")
-                Label("Project Workflows Authorized (\(summary))", symbol: .shield)
+                Label("Room Workflows Authorized (\(summary))", symbol: .shield)
                     .font(.caption)
                     .foregroundStyle(.green)
             }

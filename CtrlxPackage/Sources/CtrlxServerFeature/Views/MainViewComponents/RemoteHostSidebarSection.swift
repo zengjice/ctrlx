@@ -31,14 +31,25 @@ struct RemoteHostSidebarSection: View {
     let onSetState: (String, CLIRoomState?) -> Void
     var onSetPinned: (String, Bool) -> Void = { _, _ in }
     var onNewNote: ((RemoteRoom) -> Void)?
+    var claimedAgentIDs: Set<AgentID> = []
+    var promotedRoomIDs: Set<UUID> = []
+    var onPromoteToRoom: ((RemoteRoom) -> Void)?
     let onToggleYolo: (String, Bool) -> Void
     let onCloseSession: (String) -> Void
 
     @Environment(AppSettings.self) private var settings
 
-    /// Remote sessions grouped by tmux session (mirrors local session grouping)
+    /// Unassigned remote sessions grouped by tmux session (mirrors local session grouping),
+    /// excluding any panes already claimed by unified `WorkspaceRoom`s.
     private var tmuxSessions: [RemoteRoom] {
-        roomStore.roomsForSidebar(for: host.id)
+        let hostUUID = roomStore.workspaceCatalogsByHost[host.id]?.scope.hostID
+        return roomStore.roomsForSidebar(for: host.id).compactMap {
+            $0.excludingClaimedPanes(
+                hostID: hostUUID,
+                claimedAgentIDs: claimedAgentIDs,
+                promotedRoomIDs: promotedRoomIDs
+            )
+        }
     }
 
     private var hasContent: Bool {
@@ -233,6 +244,7 @@ struct RemoteHostSidebarSection: View {
             onSetState: onSetState,
             onSetPinned: onSetPinned,
             onNewNote: onNewNote.map { action in { action(session) } },
+            onPromoteToRoom: onPromoteToRoom.map { action in { action(session) } },
             onToggleYolo: onToggleYolo,
             onCloseSession: onCloseSession
         )
@@ -315,6 +327,7 @@ struct RemoteRoomSidebarButton: View {
     let onSetState: (String, CLIRoomState?) -> Void
     var onSetPinned: (String, Bool) -> Void = { _, _ in }
     var onNewNote: (() -> Void)?
+    var onPromoteToRoom: (() -> Void)?
     let onToggleYolo: (String, Bool) -> Void
     let onCloseSession: (String) -> Void
 
@@ -370,6 +383,12 @@ struct RemoteRoomSidebarButton: View {
             onSetDescription: onSetDescription,
             onSetEmoji: onSetEmoji,
             additionalMenu: {
+                if let onPromoteToRoom {
+                    Button(action: onPromoteToRoom) {
+                        Label("Promote to Room", symbol: .folderBadgePlus)
+                    }
+                    .disabled(connection?.isHostConnected != true)
+                }
                 if let newNoteAction {
                     Button(action: newNoteAction) {
                         Label("New Note", symbol: .noteTextBadgePlus)

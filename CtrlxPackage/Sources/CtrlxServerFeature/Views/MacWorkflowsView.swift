@@ -32,7 +32,7 @@
                     coordinator.openMainWorkflows(route: route, source: .userSelection, openWindow: openWindow)
                 }
             )
-            .environment(coordinator.workspaceProjectStore)
+            .environment(coordinator.workspaceRoomStore)
             .environment(\.agentChatVoiceCorrection, coordinator.settings.voiceCorrection)
             .frame(minWidth: isStandalone ? 780 : 560, minHeight: isStandalone ? 520 : 480)
             .alert("Could not open Agent", isPresented: Binding(get: { error != nil }, set: {

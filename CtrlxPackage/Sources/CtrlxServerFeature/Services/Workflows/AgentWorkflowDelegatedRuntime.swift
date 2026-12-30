@@ -5,7 +5,7 @@ import CtrlxPluginProtocol
 import Foundation
 
 /// Verified E2EE caller identity extracted from the active `ConnectedViewer`
-/// transport for cross-Host Project Workflow delegation checks.
+/// transport for cross-Host Room Workflow delegation checks.
 public struct DelegatedWorkflowCaller: Equatable, Sendable {
     public let pairID: String
     public let publicKey: String
@@ -18,13 +18,13 @@ public struct DelegatedWorkflowCaller: Equatable, Sendable {
     }
 }
 
-/// Participant-Host actor executing delegated cross-Host Project Workflow operations
-/// after enforcing key-bound per-Viewer/per-Project authorization (`#1`) and sharing
+/// Participant-Host actor executing delegated cross-Host Room Workflow operations
+/// after enforcing key-bound per-Viewer/per-Room authorization (`#1`) and sharing
 /// local occupancy, input gate, writer, and native transcript verification (`#2`).
 actor AgentWorkflowDelegatedRuntime {
-    typealias AuthorizationCheck = @Sendable (_ caller: DelegatedWorkflowCaller, _ projectID: UUID) async -> Bool
-    typealias ProjectMembershipProvider = @Sendable (_ projectID: UUID) async throws -> Set<AgentID>
-    typealias BindProvisionedMemberProvider = @Sendable (_ projectID: UUID, _ instance: AgentWorkflowInstance) async throws -> Void
+    typealias AuthorizationCheck = @Sendable (_ caller: DelegatedWorkflowCaller, _ roomID: UUID) async -> Bool
+    typealias RoomMembershipProvider = @Sendable (_ roomID: UUID) async throws -> Set<AgentID>
+    typealias BindProvisionedMemberProvider = @Sendable (_ roomID: UUID, _ instance: AgentWorkflowInstance) async throws -> Void
     typealias LocalOccupancyProvider = @Sendable () async throws -> Set<AgentID>
     typealias CatalogProvider = @Sendable () async throws -> [AgentWorkflowInstance]
     typealias LaunchCatalogProvider = @Sendable (
@@ -60,7 +60,7 @@ actor AgentWorkflowDelegatedRuntime {
     private let files: AgentInputFiles
     private let attachmentsRoot: URL
     private let isAuthorized: AuthorizationCheck
-    private let projectMembers: ProjectMembershipProvider
+    private let roomMembers: RoomMembershipProvider
     private let bindProvisionedMember: BindProvisionedMemberProvider
     private let localOccupiedAgents: LocalOccupancyProvider
     private let checkInputOwner: @Sendable (AgentID) async throws -> Void
@@ -82,8 +82,8 @@ actor AgentWorkflowDelegatedRuntime {
         gate: AgentWorkflowInputGate,
         temporaryDirectory: URL,
         isAuthorized: @escaping AuthorizationCheck,
-        projectMembers: @escaping ProjectMembershipProvider = { _ in
-            throw AgentWorkflowError("Project membership verification is unavailable on this Participant Host.")
+        roomMembers: @escaping RoomMembershipProvider = { _ in
+            throw AgentWorkflowError("Room membership verification is unavailable on this Participant Host.")
         },
         bindProvisionedMember: @escaping BindProvisionedMemberProvider = { _, _ in },
         localOccupiedAgents: @escaping LocalOccupancyProvider,
@@ -112,7 +112,7 @@ actor AgentWorkflowDelegatedRuntime {
         self.files = AgentInputFiles(directory: temporaryDirectory)
         self.attachmentsRoot = temporaryDirectory.appendingPathComponent("staged-attachments", isDirectory: true)
         self.isAuthorized = isAuthorized
-        self.projectMembers = projectMembers
+        self.roomMembers = roomMembers
         self.bindProvisionedMember = bindProvisionedMember
         self.localOccupiedAgents = localOccupiedAgents
         self.checkInputOwner = checkInputOwner
@@ -138,33 +138,33 @@ actor AgentWorkflowDelegatedRuntime {
         }
         await delegatedStore.setAttachmentsRoot(attachmentsRoot)
         switch request {
-        case let .catalog(projectID, runID):
-            try await requireAuthorization(caller: caller, projectID: projectID)
+        case let .catalog(roomID, runID):
+            try await requireAuthorization(caller: caller, roomID: roomID)
             if let runID {
                 // #1/#9: Already-started Run inspection uses the snapshotted reserved Agents for
-                // `(caller.pairID, projectID, runID)` so moving a member mid-run never stalls an
+                // `(caller.pairID, roomID, runID)` so moving a member mid-run never stalls an
                 // in-flight Run, while never exposing arbitrary Agents outside that Run.
                 let reserved = try await delegatedStore.reservedAgentIDs(
                     runID: runID,
                     coordinatorPairID: caller.pairID,
-                    projectID: projectID
+                    roomID: roomID
                 ) ?? []
                 let instances = reserved.isEmpty
                     ? []
                     : try await refreshCatalog().filter { reserved.contains($0.agentID) }
-                try await requireAuthorization(caller: caller, projectID: projectID)
+                try await requireAuthorization(caller: caller, roomID: roomID)
                 return RemoteWorkflowResponse(
                     instances: instances,
                     homeDirectory: homeDirectory(),
                     supportsRemoteModels: true
                 )
             }
-            let allowedMembers = try await projectMembers(projectID)
+            let allowedMembers = try await roomMembers(roomID)
             let instances = try await refreshCatalog().filter { allowedMembers.contains($0.agentID) }
             let launch = try? await launchCatalog(nil, nil, nil, false)
-            let currentAllowedMembers = try await projectMembers(projectID)
+            let currentAllowedMembers = try await roomMembers(roomID)
             let authorizedInstances = instances.filter { currentAllowedMembers.contains($0.agentID) }
-            try await requireAuthorization(caller: caller, projectID: projectID)
+            try await requireAuthorization(caller: caller, roomID: roomID)
             return RemoteWorkflowResponse(
                 instances: authorizedInstances,
                 homeDirectory: homeDirectory(),
@@ -172,32 +172,32 @@ actor AgentWorkflowDelegatedRuntime {
                 supportsRemoteModels: true
             )
 
-        case let .reserve(projectID, runID, agentIDs, authorizationExpiresAt):
+        case let .reserve(roomID, runID, agentIDs, authorizationExpiresAt):
             let authEpoch = await delegatedStore.revocationEpoch(for: caller.pairID)
-            try await requireAuthorization(caller: caller, projectID: projectID)
+            try await requireAuthorization(caller: caller, roomID: roomID)
             guard agentIDs.allSatisfy({ $0.hostID == delegatedStore.hostID }) else {
                 throw AgentWorkflowStartRejection("All reserved Agents must belong to this Participant Host.")
             }
             let isExistingRunRenewal = (try? await delegatedStore.hasReservation(
                 runID: runID,
                 coordinatorPairID: caller.pairID,
-                projectID: projectID
+                roomID: roomID
             )) == true
             if !isExistingRunRenewal {
-                let allowedMembers = try await projectMembers(projectID)
+                let allowedMembers = try await roomMembers(roomID)
                 guard agentIDs.allSatisfy({ allowedMembers.contains($0) }) else {
-                    throw AgentWorkflowStartRejection("One or more requested Agents do not belong to the authorized Project.")
+                    throw AgentWorkflowStartRejection("One or more requested Agents do not belong to the authorized Room.")
                 }
             }
             let localOccupied = try await localOccupiedAgents()
             for agentID in agentIDs {
                 try await checkInputOwner(agentID)
             }
-            let stillAuthorized = await isAuthorized(caller, projectID)
+            let stillAuthorized = await isAuthorized(caller, roomID)
             _ = try await delegatedStore.reserve(
                 runID: runID,
                 coordinatorPairID: caller.pairID,
-                projectID: projectID,
+                roomID: roomID,
                 agentIDs: agentIDs,
                 authorizationExpiresAt: authorizationExpiresAt,
                 localOccupiedAgents: localOccupied,
@@ -211,12 +211,12 @@ actor AgentWorkflowDelegatedRuntime {
             return RemoteWorkflowResponse(reserved: false)
 
         case let .stageAttachmentChunk(chunk):
-            try await requireAuthorization(caller: caller, projectID: chunk.projectID)
+            try await requireAuthorization(caller: caller, roomID: chunk.roomID)
             let complete = try await stageAttachmentChunk(chunk, caller: caller)
             return RemoteWorkflowResponse(stagedAttachmentComplete: complete)
 
         case let .dispatchInvocation(dispatch):
-            try await requireAuthorization(caller: caller, projectID: dispatch.projectID)
+            try await requireAuthorization(caller: caller, roomID: dispatch.roomID)
             let snapshot = try await dispatchInvocation(dispatch, caller: caller)
             return RemoteWorkflowResponse(invocation: snapshot)
 
@@ -237,20 +237,20 @@ actor AgentWorkflowDelegatedRuntime {
             )
             return RemoteWorkflowResponse(resultText: page)
 
-        case let .controlInvocation(projectID, runID, invocationID, action):
-            try await requireAuthorization(caller: caller, projectID: projectID)
+        case let .controlInvocation(roomID, runID, invocationID, action):
+            try await requireAuthorization(caller: caller, roomID: roomID)
             switch action {
             case .cancel:
                 let updated = try await delegatedStore.cancelInvocation(
                     runID: runID,
                     invocationID: invocationID,
                     coordinatorPairID: caller.pairID,
-                    projectID: projectID
+                    roomID: roomID
                 )
                 return RemoteWorkflowResponse(invocation: updated.snapshot)
             case let .remindStep(prompt):
                 let updated = try await sendFollowUpPrompt(
-                    projectID: projectID,
+                    roomID: roomID,
                     runID: runID,
                     invocationID: invocationID,
                     caller: caller,
@@ -260,7 +260,7 @@ actor AgentWorkflowDelegatedRuntime {
                 return RemoteWorkflowResponse(invocation: updated.snapshot)
             case let .checkIn(prompt):
                 let updated = try await sendFollowUpPrompt(
-                    projectID: projectID,
+                    roomID: roomID,
                     runID: runID,
                     invocationID: invocationID,
                     caller: caller,
@@ -272,32 +272,32 @@ actor AgentWorkflowDelegatedRuntime {
 
         case let .provisionRole(provision):
             let authEpoch = await delegatedStore.revocationEpoch(for: caller.pairID)
-            try await requireAuthorization(caller: caller, projectID: provision.projectID)
-            _ = try await projectMembers(provision.projectID)
+            try await requireAuthorization(caller: caller, roomID: provision.roomID)
+            _ = try await roomMembers(provision.roomID)
             let expiresAt = provision.authorizationExpiresAt ?? now().addingTimeInterval(3_600)
             // #2: Acquire a tracked, revocable provisioning permit so revoking delegation or
             // ending the Run immediately aborts launch & folder-trust before starting an Agent.
             let trustAuth = try await delegatedStore.authorizeProvisioning(
                 runID: provision.runID,
                 coordinatorPairID: caller.pairID,
-                projectID: provision.projectID,
+                roomID: provision.roomID,
                 expiresAt: expiresAt,
-                isStillAuthorized: await isAuthorized(caller, provision.projectID),
+                isStillAuthorized: await isAuthorized(caller, provision.roomID),
                 expectedRevocationEpoch: authEpoch
             )
             let authCheck = isAuthorized
             let storeRef = delegatedStore
             let verifyBeforeLaunch: @Sendable () async throws -> Void = {
-                let stillAuth = await authCheck(caller, provision.projectID)
+                let stillAuth = await authCheck(caller, provision.roomID)
                 let active = await storeRef.isProvisioningActive(
                     runID: provision.runID,
                     coordinatorPairID: caller.pairID,
-                    projectID: provision.projectID,
+                    roomID: provision.roomID,
                     permit: trustAuth,
                     isStillAuthorized: stillAuth
                 )
                 guard active else {
-                    throw AgentWorkflowError("Cross-Host Project Workflow delegation authorization was revoked or the run ended before launch.")
+                    throw AgentWorkflowError("Cross-Host Room Workflow delegation authorization was revoked or the run ended before launch.")
                 }
             }
             let result: AgentWorkflowProvisionedResult
@@ -310,16 +310,16 @@ actor AgentWorkflowDelegatedRuntime {
                 throw error
             }
             await delegatedStore.finishProvisioning(runID: provision.runID, permit: trustAuth)
-            // #6b: Bind the newly created Agent into the target Project BEFORE reserving it for
+            // #6b: Bind the newly created Agent into the target Room BEFORE reserving it for
             // execution so a bind failure pauses the Run rather than executing an unbound Agent.
-            try await bindProvisionedMember(provision.projectID, result.instance)
+            try await bindProvisionedMember(provision.roomID, result.instance)
             try await delegatedStore.addReservedAgent(
                 result.instance.agentID,
                 runID: provision.runID,
                 coordinatorPairID: caller.pairID,
-                projectID: provision.projectID,
+                roomID: provision.roomID,
                 authorizationExpiresAt: expiresAt,
-                isStillAuthorized: await isAuthorized(caller, provision.projectID),
+                isStillAuthorized: await isAuthorized(caller, provision.roomID),
                 expectedRevocationEpoch: authEpoch
             )
             return RemoteWorkflowResponse(
@@ -327,42 +327,42 @@ actor AgentWorkflowDelegatedRuntime {
                 launchedModelSelection: result.launchedModelSelection
             )
 
-        case let .verifyCandidate(projectID, directory, manifestText):
-            try await requireAuthorization(caller: caller, projectID: projectID)
+        case let .verifyCandidate(roomID, directory, manifestText):
+            try await requireAuthorization(caller: caller, roomID: roomID)
             let catalog = (try? await refreshCatalog()) ?? []
             let allowedDir = try await delegatedStore.isAuthorizedCandidateDirectory(
                 directory,
                 coordinatorPairID: caller.pairID,
-                projectID: projectID,
+                roomID: roomID,
                 catalogInstances: catalog
             )
             guard allowedDir else {
-                throw AgentWorkflowError("Candidate verification directory does not match an active reserved Agent in this Project.")
+                throw AgentWorkflowError("Candidate verification directory does not match an active reserved Agent in this Room.")
             }
             let candidate = try AgentWorkflowCandidate.parse(from: manifestText)
             try await candidate.verify(in: directory)
             return RemoteWorkflowResponse(verifiedCandidate: true)
 
-        case let .launchModelCatalog(projectID, pluginID, providerID, refresh, workingDirectory):
-            try await requireAuthorization(caller: caller, projectID: projectID)
-            _ = try await projectMembers(projectID)
+        case let .launchModelCatalog(roomID, pluginID, providerID, refresh, workingDirectory):
+            try await requireAuthorization(caller: caller, roomID: roomID)
+            _ = try await roomMembers(roomID)
             let trimmedPlugin = pluginID.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedPlugin.isEmpty else {
                 throw AgentWorkflowError("Choose an Agent engine before loading remote models.")
             }
             let catalog = try await launchCatalog(trimmedPlugin, providerID, workingDirectory, refresh)
-            _ = try await projectMembers(projectID)
-            try await requireAuthorization(caller: caller, projectID: projectID)
+            _ = try await roomMembers(roomID)
+            try await requireAuthorization(caller: caller, roomID: roomID)
             return RemoteWorkflowResponse(launchCatalog: catalog, supportsRemoteModels: true)
 
-        case let .instanceModels(projectID, instance, refresh):
-            try await requireAuthorization(caller: caller, projectID: projectID)
+        case let .instanceModels(roomID, instance, refresh):
+            try await requireAuthorization(caller: caller, roomID: roomID)
             guard instance.hostID == delegatedStore.hostID else {
                 throw AgentWorkflowError("The requested Agent does not belong to this Participant Host.")
             }
-            let allowedMembers = try await projectMembers(projectID)
+            let allowedMembers = try await roomMembers(roomID)
             guard allowedMembers.contains(instance.agentID) else {
-                throw AgentWorkflowError("This Agent no longer belongs to the authorized Project.")
+                throw AgentWorkflowError("This Agent no longer belongs to the authorized Room.")
             }
             let liveInstances = try await refreshCatalog()
             guard let live = liveInstances.first(where: { $0.agentID == instance.agentID && $0.pluginID == instance.pluginID }) else {
@@ -389,11 +389,11 @@ actor AgentWorkflowDelegatedRuntime {
                 instance.conversationID.isEmpty || postLive.conversationID == instance.conversationID else {
                 throw AgentWorkflowError("The Agent restarted or changed conversations. Refresh the Agent list before choosing a model.")
             }
-            let postAllowedMembers = try await projectMembers(projectID)
+            let postAllowedMembers = try await roomMembers(roomID)
             guard postAllowedMembers.contains(instance.agentID) else {
-                throw AgentWorkflowError("This Agent no longer belongs to the authorized Project.")
+                throw AgentWorkflowError("This Agent no longer belongs to the authorized Room.")
             }
-            try await requireAuthorization(caller: caller, projectID: projectID)
+            try await requireAuthorization(caller: caller, roomID: roomID)
             return RemoteWorkflowResponse(modelSnapshot: snapshot, supportsRemoteModels: true)
         }
     }
@@ -488,9 +488,9 @@ actor AgentWorkflowDelegatedRuntime {
 
     // MARK: - Private Helpers
 
-    private func requireAuthorization(caller: DelegatedWorkflowCaller, projectID: UUID) async throws {
-        guard await isAuthorized(caller, projectID) else {
-            throw AgentWorkflowError("Cross-Host Project Workflow delegation is not authorized on this Participant Host for this Coordinator or Project. Enable delegation in Settings → Remote Access on the Participant Host.")
+    private func requireAuthorization(caller: DelegatedWorkflowCaller, roomID: UUID) async throws {
+        guard await isAuthorized(caller, roomID) else {
+            throw AgentWorkflowError("Cross-Host Room Workflow delegation is not authorized on this Participant Host for this Coordinator or Room. Enable delegation in Settings → Remote Access on the Participant Host.")
         }
     }
 
@@ -501,7 +501,7 @@ actor AgentWorkflowDelegatedRuntime {
         let reserved = try await delegatedStore.hasActiveReservation(
             runID: chunk.runID,
             coordinatorPairID: caller.pairID,
-            projectID: chunk.projectID
+            roomID: chunk.roomID
         )
         guard reserved else {
             throw AgentWorkflowError("This cross-Host workflow run is not reserved on this Participant Host.")
@@ -697,7 +697,7 @@ actor AgentWorkflowDelegatedRuntime {
             let instance = delegated.instance
             let runID = delegated.runID
             let invocationID = delegated.invocationID
-            let projectID = delegated.projectID
+            let roomID = delegated.roomID
             let modelSelection = request.modelSelection
             let modelTarget = preparedModelTarget
             let totalWrites = imageFiles.count + 1
@@ -723,12 +723,12 @@ actor AgentWorkflowDelegatedRuntime {
             }
             let authorizeAction: @Sendable () async throws -> AgentWorkflowWriteAuthorization = {
                 try await checkOwner(instance.agentID)
-                let stillAuthorized = await authCheck(caller, projectID)
+                let stillAuthorized = await authCheck(caller, roomID)
                 return try await storeRef.authorizeWrite(
                     runID: runID,
                     invocationID: invocationID,
                     coordinatorPairID: caller.pairID,
-                    projectID: projectID,
+                    roomID: roomID,
                     allowedStatuses: [.writing],
                     numberOfWrites: totalWrites,
                     isStillAuthorized: stillAuthorized
@@ -808,7 +808,7 @@ actor AgentWorkflowDelegatedRuntime {
     }
 
     private func sendFollowUpPrompt(
-        projectID: UUID,
+        roomID: UUID,
         runID: UUID,
         invocationID: UUID,
         caller: DelegatedWorkflowCaller,
@@ -819,7 +819,7 @@ actor AgentWorkflowDelegatedRuntime {
             let invocation = try await delegatedStore.invocation(id: invocationID),
             invocation.runID == runID,
             invocation.coordinatorPairID == caller.pairID,
-            invocation.projectID == projectID else {
+            invocation.roomID == roomID else {
             throw AgentWorkflowError("Delegated workflow invocation not found.")
         }
         guard invocation.status == .running else {
@@ -845,12 +845,12 @@ actor AgentWorkflowDelegatedRuntime {
             submitProvider: submit,
             authorize: {
                 try await checkOwner(instance.agentID)
-                let stillAuthorized = await authCheck(caller, projectID)
+                let stillAuthorized = await authCheck(caller, roomID)
                 return try await storeRef.authorizeWrite(
                     runID: runID,
                     invocationID: invocationID,
                     coordinatorPairID: caller.pairID,
-                    projectID: projectID,
+                    roomID: roomID,
                     allowedStatuses: [.running],
                     numberOfWrites: 1,
                     isStillAuthorized: stillAuthorized

@@ -62,14 +62,15 @@ extension AppCoordinator {
                 )
             },
             paneExists: { [weak self] paneID, expectedWorkspacePane in
-                guard let self else { return false }
+                guard let self, let expectedWorkspacePane else { return false }
                 let panes = await self.tmuxService.refreshPanes()
                 self.windowManager.updatePaneStates(from: panes)
-                guard let pane = panes.first(where: { $0.paneId == paneID }) else { return false }
-                if let expectedWorkspacePane, let current = pane.workspaceIdentity {
-                    return expectedWorkspacePane.isSamePane(as: current)
+                guard
+                    let pane = panes.first(where: { $0.paneId == paneID }),
+                    let current = pane.workspaceIdentity else {
+                    return false
                 }
-                return true
+                return expectedWorkspacePane.isSamePane(as: current)
             },
             discoverTarget: { [weak self] paneID, expectedWorkspacePane, targetPluginID in
                 guard let self else { throw AgentForkError("Host is shutting down.") }
@@ -301,7 +302,7 @@ extension AppCoordinator {
         return infos
     }
 
-    private func launchHandoffTarget(
+    func launchHandoffTarget(
         source: AgentForkSource,
         windowName: String,
         titleOrigin: TmuxWindowTitleOrigin,
@@ -328,19 +329,52 @@ extension AppCoordinator {
             nil
         }
         let paneID: String
+        let createdSessionName: String
+        let createdServerID: String?
+        let routedToDirectorySession: Bool
         do {
-            paneID = try await tmuxService.newWindow(
-                sessionName: source.sessionName,
-                workingDirectory: prepared.workingDirectory,
-                windowName: windowName,
-                titleOrigin: titleOrigin,
-                runCommand: agentLaunch?.command,
-                launchPayload: agentLaunch?.payload,
-                forceLoginShell: true,
-                expectedWorkspacePane: source.workspaceIdentity,
-                expectedSourcePaneID: source.paneID,
-                promptLaunch: promptLaunch
-            )
+            if
+                let resolvedDir = prepared.workingDirectory,
+                TmuxWindowCreation.routesToDistinctDirectory(
+                    sessionName: source.sessionName,
+                    workingDirectory: resolvedDir,
+                    resourceSessionID: nil,
+                    tmux: tmuxService
+                ) {
+                let created = try await tmuxService.createOrReuseDirectoryPane(
+                    workingDirectory: resolvedDir,
+                    preferredBaseName: nil,
+                    width: 120,
+                    height: 40,
+                    runCommand: agentLaunch?.command,
+                    launchPayload: agentLaunch?.payload,
+                    firstWindowName: windowName,
+                    firstWindowTitleOrigin: titleOrigin,
+                    expectedSourcePaneID: source.paneID,
+                    expectedSourceIdentity: source.workspaceIdentity,
+                    promptLaunch: promptLaunch
+                )
+                paneID = created.paneId
+                createdSessionName = created.sessionName
+                createdServerID = created.serverID.isEmpty ? source.workspaceIdentity?.serverID : created.serverID
+                routedToDirectorySession = true
+            } else {
+                paneID = try await tmuxService.newWindow(
+                    sessionName: source.sessionName,
+                    workingDirectory: prepared.workingDirectory,
+                    windowName: windowName,
+                    titleOrigin: titleOrigin,
+                    runCommand: agentLaunch?.command,
+                    launchPayload: agentLaunch?.payload,
+                    forceLoginShell: true,
+                    expectedWorkspacePane: source.workspaceIdentity,
+                    expectedSourcePaneID: source.paneID,
+                    promptLaunch: promptLaunch
+                )
+                createdSessionName = source.sessionName
+                createdServerID = source.workspaceIdentity?.serverID
+                routedToDirectorySession = false
+            }
             #if os(macOS)
                 try await vaultLaunch.awaitReady()
             #endif
@@ -350,29 +384,56 @@ extension AppCoordinator {
             #endif
             throw error
         }
+        recordForkCreationReceipt(ForkCreationReceipt(
+            paneID: paneID,
+            sessionName: createdSessionName,
+            serverID: createdServerID,
+            routedToDirectorySession: routedToDirectorySession
+        ))
+        var validCaptured: (info: PaneInfo, identity: WorkspacePaneIdentity)?
         for attempt in 0..<PaneSurfaceRetry.attempts {
             let panes = await tmuxService.refreshPanes()
             windowManager.updatePaneStates(from: panes)
-            if panes.contains(where: { $0.paneId == paneID }) {
-                break
+            if let livePane = panes.first(where: { $0.paneId == paneID }) {
+                if
+                    let createdServerID,
+                    let liveServerID = livePane.workspaceIdentity?.serverID,
+                    liveServerID != createdServerID {
+                    break
+                }
+                if
+                    let captured = try? await tmuxService.captureWorkspacePane(target: paneID, expectedServerID: createdServerID),
+                    createdServerID == nil || captured.identity.serverID == createdServerID,
+                    captured.info.sessionName == createdSessionName,
+                    captured.identity.paneID != source.workspaceIdentity?.paneID {
+                    validCaptured = captured
+                    break
+                }
             }
             if attempt < PaneSurfaceRetry.attempts - 1 {
                 try await Task.sleep(for: PaneSurfaceRetry.delay)
             }
         }
-        let captured = try? await tmuxService.captureWorkspacePane(target: paneID)
-        if let captured {
-            agentModelPreferences.initialize(.init(pane: captured.identity, defaults: shortcutDefaults), hostID: "local")
+        guard let validCaptured else {
+            await connectedViewerManager?.pushSessionStateToAll()
+            throw AgentForkError("The target terminal changed before handoff context could be verified. Check its tab before retrying.")
         }
+        agentModelPreferences.initialize(.init(pane: validCaptured.identity, defaults: shortcutDefaults), hostID: "local")
         await connectedViewerManager?.pushSessionStateToAll()
-        return AgentHandoffService.LaunchedTarget(paneID: paneID, workspacePane: captured?.identity)
+        return AgentHandoffService.LaunchedTarget(paneID: paneID, workspacePane: validCaptured.identity)
     }
 
-    private func discoverHandoffTarget(
+    func discoverHandoffTarget(
         paneID: String,
         expectedWorkspacePane: WorkspacePaneIdentity?,
         targetPluginID: String
     ) async throws -> AgentHandoffService.TargetDiscovery {
+        guard let expectedWorkspacePane else {
+            return AgentHandoffService.TargetDiscovery(
+                instance: nil,
+                issue: "Cannot verify the target Agent's persistent terminal identity."
+            )
+        }
         guard let catalog = agentRuntimeCatalog else {
             throw AgentForkError("The Agent runtime catalog is unavailable.")
         }
@@ -381,7 +442,7 @@ extension AppCoordinator {
             let entry = entries.first(where: { candidate in
                 candidate.instance.paneID == paneID
                     && candidate.instance.pluginID == targetPluginID
-                    && (expectedWorkspacePane == nil || expectedWorkspacePane?.isSamePane(as: candidate.instance.workspacePane) == true)
+                    && expectedWorkspacePane.isSamePane(as: candidate.instance.workspacePane)
             }) else {
             return AgentHandoffService.TargetDiscovery(
                 instance: nil,

@@ -3,12 +3,32 @@
     import CtrlxNetworking
     import SwiftUI
 
+    struct UnifiedRoomNotesOverride {
+        let badge: RoomNotesBadge?
+        let isEnabled: Bool
+        let openNotes: (Bool) -> Void
+    }
+
+    struct CreatedWorkspacePaneReceipt: Sendable {
+        let paneID: String
+        let sessionName: String
+        let routedToDirectorySession: Bool
+        let createdPaneScope: WorkspaceIdentityScope?
+        let expectedSourceSession: WorkspacePaneIdentity?
+        let excludedSourcePaneID: UUID?
+    }
+
     struct RoomWorkspaceDestination: View {
         let destination: RoomNavigation
         @Binding var initialSessionFit: NewRoomSizing.InitialFit?
         let automaticallyFitOnEntry: Bool
         let onMoved: (RoomNavigation) -> Void
-        var onAgentForked: ((String, WorkspacePaneIdentity?) -> Void)?
+        var onAgentForked: ((CreatedWorkspacePaneReceipt) -> Void)?
+        var onWindowCreated: ((CreatedWorkspacePaneReceipt) -> Void)?
+        var scopedPaneID: String?
+        var scopedWorkspaceRoomID: UUID?
+        var scopedAgentID: AgentID?
+        var unifiedNotesOverride: UnifiedRoomNotesOverride?
         @Environment(RoomStore.self) private var roomStore
         @State private var pendingMove: MoveAgentTab?
         private var moving: Bool {
@@ -28,11 +48,21 @@
             initialSessionFit: Binding<NewRoomSizing.InitialFit?>,
             automaticallyFitOnEntry: Bool,
             onMoved: @escaping (RoomNavigation) -> Void,
-            onAgentForked: ((String, WorkspacePaneIdentity?) -> Void)? = nil
+            onAgentForked: ((CreatedWorkspacePaneReceipt) -> Void)? = nil,
+            onWindowCreated: ((CreatedWorkspacePaneReceipt) -> Void)? = nil,
+            scopedPaneID: String? = nil,
+            scopedWorkspaceRoomID: UUID? = nil,
+            scopedAgentID: AgentID? = nil,
+            unifiedNotesOverride: UnifiedRoomNotesOverride? = nil
         ) {
             self.destination = destination
             self.onMoved = onMoved
             self.onAgentForked = onAgentForked
+            self.onWindowCreated = onWindowCreated
+            self.scopedPaneID = scopedPaneID
+            self.scopedWorkspaceRoomID = scopedWorkspaceRoomID
+            self.scopedAgentID = scopedAgentID
+            self.unifiedNotesOverride = unifiedNotesOverride
             self._initialSessionFit = initialSessionFit
             self.automaticallyFitOnEntry = automaticallyFitOnEntry
             self._initialPaneSelection = State(initialValue: .init(paneID: destination.paneSelection?.paneID))
@@ -87,7 +117,12 @@
                             }
                         },
                         onOpenRoom: onMoved,
-                        onAgentForked: onAgentForked
+                        onAgentForked: onAgentForked,
+                        onWindowCreated: onWindowCreated,
+                        scopedPaneID: scopedPaneID,
+                        scopedWorkspaceRoomID: scopedWorkspaceRoomID,
+                        scopedAgentID: scopedAgentID,
+                        unifiedNotesOverride: unifiedNotesOverride
                     )
                     .id(workspace.recoveryID)
                 } else {

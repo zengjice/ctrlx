@@ -38,7 +38,7 @@ extension AgentWorkflowRun {
         _ text: String,
         fromNode nodeID: UUID,
         invocationID: UUID,
-        verifyRemote: (@Sendable (_ hostID: UUID, _ projectID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)? = nil
+        verifyRemote: (@Sendable (_ hostID: UUID, _ roomID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)? = nil
     ) async throws -> Bool {
         guard let gate = definition.approvalRequiringArtifacts(fedBy: nodeID) else { return false }
         if definition.loopExit?.target == gate.id {
@@ -56,10 +56,10 @@ extension AgentWorkflowRun {
         }
         let candidate = try AgentWorkflowCandidate.parse(from: text)
         if publisher.hostID != definition.hostID {
-            guard let projectID = definition.projectID, let verifyRemote else {
+            guard let roomID = definition.roomID, let verifyRemote else {
                 throw AgentWorkflowError("Remote candidate verification is unavailable for this publisher Host.")
             }
-            try await verifyRemote(publisher.hostID, projectID, publisher.workingDirectory, text)
+            try await verifyRemote(publisher.hostID, roomID, publisher.workingDirectory, text)
             return true
         }
         try await candidate.verify(in: publisher.workingDirectory)
@@ -68,7 +68,7 @@ extension AgentWorkflowRun {
 
     func verifyCandidate(
         for request: AgentWorkflowInvocation,
-        verifyRemote: (@Sendable (_ hostID: UUID, _ projectID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)? = nil
+        verifyRemote: (@Sendable (_ hostID: UUID, _ roomID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)? = nil
     ) async throws {
         guard definition.nodes.first(where: { $0.id == request.nodeID })?.requiresArtifacts == true else { return }
         guard
@@ -79,10 +79,10 @@ extension AgentWorkflowRun {
         }
         let candidate = try AgentWorkflowCandidate.parse(from: evidence.text)
         if approval.target.hostID != definition.hostID {
-            guard let projectID = definition.projectID, let verifyRemote else {
+            guard let roomID = definition.roomID, let verifyRemote else {
                 throw AgentWorkflowError("Remote candidate verification is unavailable for this publisher Host.")
             }
-            try await verifyRemote(approval.target.hostID, projectID, approval.target.workingDirectory, evidence.text)
+            try await verifyRemote(approval.target.hostID, roomID, approval.target.workingDirectory, evidence.text)
             return
         }
         try await candidate.verify(in: approval.target.workingDirectory)

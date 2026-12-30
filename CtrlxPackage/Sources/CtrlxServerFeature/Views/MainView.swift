@@ -32,8 +32,15 @@ public struct MainView: View {
     @State private var pendingArchiveNoteTarget: PendingArchiveNoteTarget?
     @State private var pendingArchiveCloseFailure: PendingArchiveCloseFailure?
     @State private var pendingSwitcherArchivedPreview: RoomSwitcherArchivedResult?
-    @State private var projectWorkbenchRegistry = MacProjectWorkbenchRegistry()
-    @State private var projectAgentCreationTarget: ProjectAgentCreationTarget?
+    @State private var roomWorkbenchRegistry = MacWorkspaceRoomWorkbenchRegistry()
+    @State private var roomAgentCreationTarget: WorkspaceRoomAgentCreationTarget?
+    private struct PendingMacNotesHostChoice {
+        let roomName: String
+        let options: [WorkspaceRoomNotesHostOption]
+        let finish: @MainActor (WorkspaceRoomNotesHostOption?) -> Void
+    }
+
+    @State private var pendingNotesHostChoice: PendingMacNotesHostChoice?
 
     public init() {
         self.detachedWorkspace = nil
@@ -208,7 +215,7 @@ public struct MainView: View {
     private func repairLocalLeftSelection(sessionName: String, followsActive: Bool = false) {
         selectedLocalRoomName = sessionName
         detachedWorkspace?.sessionName = sessionName
-        let windows = tmuxService.windows.filter { $0.sessionName == sessionName }
+        let windows = visibleLocalRoomWindows(sessionName: sessionName)
         let tabs = roomFileTabsStates[sessionName]
         let id = WorkspaceTerminalSelection.leftWindowID(
             current: selectedWindow?.stableId, orderedIDs: windows.map(\.stableId),
@@ -443,8 +450,8 @@ public struct MainView: View {
     @State private var movingAgentTab = false
     @State private var pendingRoomMove: (options: AgentTabMoveOptions, pairID: String?)?
     @State private var moveRoomName = ""
-    @State private var pendingNewProjectMember: (hostID: UUID, paneID: UUID)?
-    @State private var newProjectMemberName = ""
+    @State private var pendingNewWorkspaceRoomMember: (hostID: UUID, paneID: UUID)?
+    @State private var newWorkspaceRoomMemberName = ""
     @State private var pendingAgentFork: AgentForkConfiguration?
     @State private var quickForkProgress: QuickForkProgressState?
     @State private var quickForkTracking: QuickForkTracking?
@@ -682,15 +689,15 @@ public struct MainView: View {
         true
     }
 
-    private var activeProjectID: UUID? {
-        guard detachedWorkspace == nil, case let .project(id) = coordinator.activeWorkspaceMode else {
+    private var activeWorkspaceRoomID: UUID? {
+        guard detachedWorkspace == nil, case let .room(id) = coordinator.activeWorkspaceMode else {
             return nil
         }
         return id
     }
 
-    private var isRoomDetailActive: Bool {
-        activeProjectID == nil
+    private var isDirectorySessionDetailActive: Bool {
+        activeWorkspaceRoomID == nil
     }
 
     private var workflowDetailSyncSnapshot: WorkflowDetailSyncSnapshot {
@@ -743,7 +750,7 @@ public struct MainView: View {
                     createAgent: createWorkflowAgent,
                     navigation: coordinator.workflowNavigation
                 )
-                .environment(coordinator.workspaceProjectStore)
+                .environment(coordinator.workspaceRoomStore)
                 .environment(\.agentChatVoiceCorrection, settings.voiceCorrection)
             )
         }
@@ -791,7 +798,6 @@ public struct MainView: View {
                         }
                     },
                     rooms: { sidebarContent },
-                    projects: { MacProjectsSidebarView() },
                     workflows: {
                         AgentWorkflowSidebarListView(
                             endpoints: workflowEndpoints,
@@ -939,7 +945,7 @@ public struct MainView: View {
                     fileTabCount: tabs?.openFileTabs.count ?? 0
                 )
             ))
-            .environment(coordinator.workspaceProjectStore)
+            .environment(coordinator.workspaceRoomStore)
             .environment(\.workbenchWindowID, detachedWorkspace?.id)
             .environment(\.terminalQuickActions, terminalQuickActions)
             .environment(\.remoteTerminalViewCache, remoteTerminalViews)
@@ -1113,16 +1119,45 @@ public struct MainView: View {
                 .padding()
             }
         }
-        .sheet(item: $projectAgentCreationTarget) { target in
+        .sheet(item: $roomAgentCreationTarget) { target in
             VStack(spacing: 0) {
-                projectNewAgentSheetContent(target: target)
+                workspaceRoomNewAgentSheetContent(target: target)
                 HStack {
                     Spacer()
-                    Button("Cancel") { projectAgentCreationTarget = nil }
+                    Button("Cancel") { roomAgentCreationTarget = nil }
                         .keyboardShortcut(.cancelAction)
                 }
                 .padding()
             }
+        }
+        .confirmationDialog(
+            "Choose Notes Storage Host for “\(pendingNotesHostChoice?.roomName ?? "")”",
+            isPresented: Binding(
+                get: { pendingNotesHostChoice != nil },
+                set: {
+                    if !$0, let choice = pendingNotesHostChoice {
+                        pendingNotesHostChoice = nil
+                        choice.finish(nil)
+                    }
+                }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let choice = pendingNotesHostChoice {
+                ForEach(choice.options) { option in
+                    Button(option.displayName) {
+                        pendingNotesHostChoice = nil
+                        choice.finish(option)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                let choice = pendingNotesHostChoice
+                pendingNotesHostChoice = nil
+                choice?.finish(nil)
+            }
+        } message: {
+            Text("Notes for this Room will be stored permanently on the chosen Mac on first save. You can access them whenever that Mac is online.")
         }
         .disabled(!coordinator.workspaceRecoveryReady || coordinator.workspaceRecovery?.phase == .restoring)
         .background(WorkspaceRecoveryWindowAnchor(windows: coordinator.detachedWindows, isMain: detachedWorkspace == nil))
@@ -1295,10 +1330,10 @@ public struct MainView: View {
                 pendingArchiveNoteTarget: $pendingArchiveNoteTarget,
                 pendingArchiveCloseFailure: $pendingArchiveCloseFailure,
                 onPerformClose: {
-                    performClose($0.target, skipArchive: $0.skipArchive, archiveNote: $0.archiveNote)
+                    performClose($0.target, skipArchive: $0.skipArchive, archiveNote: $0.archiveNote, expectedSourceToken: $0.sourceToken)
                 },
-                onCloseWithoutArchiving: { target in
-                    performClose(target, skipArchive: true, archiveNote: nil)
+                onCloseWithoutArchiving: { failure in
+                    performClose(failure.target, skipArchive: true, archiveNote: nil, expectedSourceToken: failure.sourceToken)
                 }
             ))
             .overlay(alignment: .bottomTrailing) {
@@ -1349,30 +1384,31 @@ public struct MainView: View {
             ))
             .modifier(TextEntryPresentation(
                 isPresented: Binding(
-                    get: { pendingNewProjectMember != nil },
+                    get: { pendingNewWorkspaceRoomMember != nil },
                     set: {
                         if !$0 {
-                            pendingNewProjectMember = nil
+                            pendingNewWorkspaceRoomMember = nil
                         }
                     }
                 ),
-                title: "Move to New Project",
-                message: "Create a new Project and move this Agent into it without restarting the Agent.",
-                placeholder: "Project Name",
-                text: $newProjectMemberName,
+                title: "Move to New Room",
+                message: "Create a new Room and move this Agent into it without restarting the Agent.",
+                placeholder: "Room Name",
+                text: $newWorkspaceRoomMemberName,
                 onSave: { name in
                     let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard let target = pendingNewProjectMember, !trimmed.isEmpty else { return }
-                    pendingNewProjectMember = nil
-                    newProjectMemberName = ""
+                    guard let target = pendingNewWorkspaceRoomMember, !trimmed.isEmpty else { return }
+                    pendingNewWorkspaceRoomMember = nil
+                    newWorkspaceRoomMemberName = ""
                     Task {
                         do {
-                            let created = try await coordinator.workspaceProjectStore.createProject(name: trimmed)
-                            try await coordinator.workspaceProjectStore.assignMember(
+                            let created = try await coordinator.workspaceRoomStore.createRoom(name: trimmed)
+                            try await coordinator.workspaceRoomStore.assignMember(
                                 hostID: target.hostID,
                                 paneID: target.paneID,
                                 to: created.id
                             )
+                            coordinator.activeWorkspaceMode = .room(created.id)
                         } catch {
                             attachError = error.localizedDescription
                         }
@@ -1633,6 +1669,25 @@ public struct MainView: View {
                 onSyncBrowserTabs: syncRemoteBrowserCatalogs,
                 onPrune: pruneStaleRemoteRightSideEntries
             ))
+            .onChange(of: claimedWorkspaceAgentIDs) {
+                guard detachedWorkspace == nil else { return }
+                let localSessionNames = Set(roomFileTabsStates.keys).union(currentLocalRoomName.map { [$0] } ?? [])
+                for sessionName in localSessionNames {
+                    reconcileRightPaneSelection(sessionName: sessionName)
+                }
+                if let localName = currentLocalRoomName {
+                    repairLocalLeftSelection(sessionName: localName)
+                }
+                pruneStaleRemoteRightSideEntries()
+                if let remote = selectedRemoteRoom {
+                    let visible = remoteRoomWindows(hostId: remote.hostId, sessionName: remote.sessionName)
+                    if let currentID = selectedRemoteWindowId, !visible.contains(where: { $0.id == currentID }) {
+                        selectedRemoteWindowId = (visible.first(where: \.isWindowActive) ?? visible.first)?.id
+                    }
+                    remoteRoomTabsStates[remoteTabsKey(hostId: remote.hostId, sessionName: remote.sessionName)]?
+                        .repairLeftContent(hasTerminal: selectedRemoteWindow != nil)
+                }
+            }
             .onChange(of: selectedWindow) { previous, current in
                 if let current {
                     selectedLocalRoomName = current.sessionName
@@ -1784,65 +1839,80 @@ public struct MainView: View {
 
     private var menuCommands: MenuCommandsModifier {
         let panelFocused = detachedWorkspace == nil && workflowDetailPanel.state.isPanelOrSheetKey
-        // #10: Gate Room shortcuts on `isRoomDetailActive` so shortcuts in Project mode never hit
-        // the hidden Room, while keeping Voice Input active and routing ⌘F to the active Project pane.
-        let roomActive = isRoomDetailActive && !panelFocused
-        let projectID = activeProjectID
+        let directorySessionActive = isDirectorySessionDetailActive && !panelFocused
+        let workspaceRoomID = activeWorkspaceRoomID
+        let activeWorkspaceRoom = workspaceRoomID.flatMap { coordinator.workspaceRoomStore.room(id: $0) }
         let switchRoom: (@MainActor () -> Void)? = detachedWorkspace == nil && !panelFocused && !isPresentingRoomPicker ? openRoomSwitcher : nil
         let voice: (@MainActor () -> Void)? = !panelFocused && settings.showStatusBar && terminalQuickActions.active?.isAvailable == true && !isPresentingRoomPicker
             ? terminalQuickActions.toggleVoiceInput : nil
-        let notesSupported = roomActive && roomNoteTarget != nil && hostSupportsRoomNotes
-        let newNote: (@MainActor () -> Void)? = !notesSupported || isPresentingRoomPicker ? nil : { @MainActor in showRoomNotes(newNote: true) }
-        let showNotes: (@MainActor () -> Void)? = !notesSupported || isPresentingRoomPicker ? nil : { @MainActor in showRoomNotes(newNote: false, toggle: true) }
-        let activeForkAction: (@MainActor () -> Void)? = if roomActive {
+        let directoryNotesSupported = directorySessionActive && roomNoteTarget != nil && hostSupportsRoomNotes
+        let newNote: (@MainActor () -> Void)? = if isPresentingRoomPicker || panelFocused {
+            nil
+        } else if let activeWorkspaceRoom {
+            { @MainActor in openWorkspaceRoomNotes(activeWorkspaceRoom, newNote: true) }
+        } else if directoryNotesSupported {
+            { @MainActor in showRoomNotes(newNote: true) }
+        } else {
+            nil
+        }
+        let showNotes: (@MainActor () -> Void)? = if isPresentingRoomPicker || panelFocused {
+            nil
+        } else if let activeWorkspaceRoom {
+            { @MainActor in openWorkspaceRoomNotes(activeWorkspaceRoom, newNote: false, toggle: true) }
+        } else if directoryNotesSupported {
+            { @MainActor in showRoomNotes(newNote: false, toggle: true) }
+        } else {
+            nil
+        }
+        let activeForkAction: (@MainActor () -> Void)? = if directorySessionActive {
             forkShortcutAction
-        } else if let projectID, !panelFocused {
-            projectForkShortcutAction(for: projectID)
+        } else if let workspaceRoomID, !panelFocused {
+            workspaceRoomForkShortcutAction(for: workspaceRoomID)
         } else {
             nil
         }
         return MenuCommandsModifier(
             onOpenContentSearch: {
-                if roomActive {
+                if directorySessionActive {
                     handleOpenContentSearch()
                 }
             },
-            tabCount: roomActive ? navigableTabCount : 0,
-            canSelectAdjacentTab: roomActive && canSelectAdjacentTab,
+            tabCount: directorySessionActive ? navigableTabCount : 0,
+            canSelectAdjacentTab: directorySessionActive && canSelectAdjacentTab,
             onSelectTabAtIndex: { index in
-                if roomActive {
+                if directorySessionActive {
                     selectTab(at: index)
                 }
             },
             onSelectPreviousTab: {
-                if roomActive {
+                if directorySessionActive {
                     selectAdjacentTab(direction: -1)
                 }
             },
             onSelectNextTab: {
-                if roomActive {
+                if directorySessionActive {
                     selectAdjacentTab(direction: 1)
                 }
             },
             onSelectPreviousRoom: {
-                if roomActive {
+                if !panelFocused {
                     selectAdjacentRoom(direction: -1)
                 }
             },
             onSelectNextRoom: {
-                if roomActive {
+                if !panelFocused {
                     selectAdjacentRoom(direction: 1)
                 }
             },
             onNewLocalRoom: {
                 showingNewLocalRoom = true
             },
-            onNewTab: roomActive ? newTabShortcutAction : nil,
-            onNewTerminal: roomActive ? newTerminalShortcutAction : nil,
+            onNewTab: directorySessionActive ? newTabShortcutAction : nil,
+            onNewTerminal: directorySessionActive ? newTerminalShortcutAction : nil,
             onFork: activeForkAction,
             onSwitchRoom: switchRoom,
             onToggleVoiceInput: voice,
-            allowsRoomNavigation: detachedWorkspace == nil && roomActive && !isPresentingRoomPicker,
+            allowsRoomNavigation: detachedWorkspace == nil && !panelFocused && !isPresentingRoomPicker,
             onNewAgentNote: newNote,
             onShowAgentNotes: showNotes,
             onShowWorkflows: {
@@ -1859,20 +1929,21 @@ public struct MainView: View {
                     )
                 }
             },
-            reloadsBrowser: roomActive && menuBrowserIsSelected,
-            allowsRoomContentActions: roomActive
+            reloadsBrowser: directorySessionActive && menuBrowserIsSelected,
+            allowsRoomContentActions: directorySessionActive
         )
     }
 
     // MARK: - Sidebar
 
     private var sidebarContent: some View {
-        Group {
-            if tmuxService.isRefreshing && tmuxService.panes.isEmpty && !settings.hasRemoteHosts {
+        let hasWorkspaceRooms = !coordinator.workspaceRoomStore.rooms.isEmpty || coordinator.workspaceRoomStore.canMutate
+        return Group {
+            if tmuxService.isRefreshing && tmuxService.panes.isEmpty && !settings.hasRemoteHosts && !hasWorkspaceRooms {
                 loadingView
-            } else if let error = tmuxService.lastError, tmuxService.panes.isEmpty, !settings.hasRemoteHosts {
+            } else if let error = tmuxService.lastError, tmuxService.panes.isEmpty, !settings.hasRemoteHosts, !hasWorkspaceRooms {
                 errorView(error)
-            } else if tmuxService.panes.isEmpty && !settings.hasRemoteHosts {
+            } else if tmuxService.panes.isEmpty && !settings.hasRemoteHosts && !hasWorkspaceRooms {
                 emptyView
             } else {
                 windowList
@@ -1905,16 +1976,30 @@ public struct MainView: View {
         )
     }
 
-    /// Sidebar-ordered local sessions, via the shared entry point (also used
-    /// by the menu bar dropdown so both surfaces cannot drift apart).
+    private var claimedWorkspaceAgentIDs: Set<AgentID> {
+        coordinator.workspaceRoomStore.claimedAgentIDs
+    }
+
+    private var promotedWorkspaceRoomIDs: Set<UUID> {
+        Set(coordinator.workspaceRoomStore.rooms.map(\.id))
+    }
+
+    /// Sidebar-ordered unassigned local sessions, excluding panes already claimed by unified
+    /// `WorkspaceRoom`s so no Agent ever appears twice in the sidebar.
     private var sortedLocalRooms: [LocalRoom] {
         let paneStates = windowManager.sidebarPaneStates(includeTelemetry: settings.sidebarFields.contains(.tokenUsage))
         return sortedLocalRooms(paneStates: paneStates)
     }
 
     private func sortedLocalRooms(paneStates: [String: PaneState]) -> [LocalRoom] {
-        RoomSortData.sortedLocalRooms(
-            tmuxService.sessions,
+        let localHostID = coordinator.workspaceRecovery?.hostID
+        let claimed = claimedWorkspaceAgentIDs
+        let promoted = promotedWorkspaceRoomIDs
+        let unassigned = tmuxService.sessions.compactMap {
+            $0.excludingClaimedPanes(hostID: localHostID, claimedAgentIDs: claimed, promotedRoomIDs: promoted)
+        }
+        return RoomSortData.sortedLocalRooms(
+            unassigned,
             mode: settings.sidebarSortMode,
             paneStates: paneStates,
             lastActivity: { paneStates[$0]?.lastAgentActivityAt },
@@ -1924,9 +2009,34 @@ public struct MainView: View {
         )
     }
 
+    private func unassignedRemoteRooms(for hostID: String) -> [RemoteRoom] {
+        guard let roomStore = coordinator.remoteRoomStore else { return [] }
+        let hostUUID = roomStore.workspaceCatalogsByHost[hostID]?.scope.hostID
+        let claimed = claimedWorkspaceAgentIDs
+        let promoted = promotedWorkspaceRoomIDs
+        return roomStore.roomsForSidebar(for: hostID).compactMap {
+            $0.excludingClaimedPanes(hostID: hostUUID, claimedAgentIDs: claimed, promotedRoomIDs: promoted)
+        }
+    }
+
     private enum MacSidebarRoomPayload {
+        case workspaceRoom(WorkspaceRoom)
         case local(LocalRoom)
         case remote(host: PairedHost, room: RemoteRoom)
+    }
+
+    private func memberPaneStates(
+        for routes: [WorkspaceRoomPaneRoute],
+        localPaneStates: [String: PaneState]
+    ) -> [PaneState] {
+        routes.compactMap { route -> PaneState? in
+            guard route.isOnline, let paneID = route.tmuxPaneID else { return nil }
+            if route.host == .local {
+                return localPaneStates[paneID] ?? windowManager.paneStates[paneID]
+            }
+            guard let pairID = route.pairID else { return nil }
+            return coordinator.remoteRoomStore?.paneState(for: paneID, hostId: pairID)
+        }
     }
 
     private func crossHostRoomsLayout(
@@ -1937,6 +2047,45 @@ public struct MainView: View {
         let paneStates = localPaneStates ?? windowManager.sidebarPaneStates(includeTelemetry: settings.sidebarFields.contains(.tokenUsage))
         let localRoomOrder = RemoteRoomOrder.rankByName(settings.localSessionOrder)
         var inputs: [CrossHostRoomInput<MacSidebarRoomPayload>] = []
+
+        for (index, room) in coordinator.workspaceRoomStore.rooms.enumerated() {
+            let routes = MacWorkspaceRoomRouteResolver.routes(
+                for: room,
+                coordinator: coordinator,
+                tmuxService: tmuxService,
+                windowManager: windowManager,
+                settings: settings
+            )
+            let memberPanes = memberPaneStates(for: routes, localPaneStates: paneStates)
+            let aggregate = WorkspaceRoomActivityAggregate.aggregate(
+                room: room,
+                routes: routes,
+                panes: memberPanes
+            )
+            inputs.append(CrossHostRoomInput(
+                key: WorkspaceRoomActivityAggregate.crossHostKey(for: room.id),
+                hostDisplayName: aggregate.hostDisplayName,
+                hostOrderIndex: -1,
+                roomOrderIndex: index,
+                isHostOnline: aggregate.isHostOnline,
+                isOrbie: false,
+                isPinned: room.isPinned,
+                displayedState: aggregate.displayedState,
+                hasPendingQuestions: aggregate.hasPendingQuestions,
+                hasProgress: aggregate.hasProgress,
+                hasActiveWorkflow: aggregate.hasActiveWorkflow,
+                hasWorkflowAttention: aggregate.hasWorkflowAttention,
+                lastAgentActivityAt: aggregate.lastAgentActivityAt,
+                lastUserInteractionAt: aggregate.lastUserInteractionAt,
+                localLastVisitedAt: settings.lastVisitedRoom(
+                    host: WorkspaceRoomActivityAggregate.visitHostKey,
+                    sessionName: room.id.uuidString
+                ),
+                searchableTexts: aggregate.searchableTexts,
+                payload: .workspaceRoom(room)
+            ))
+        }
+
         for session in localSessions {
             let states = session.windows.flatMap(\.panes).compactMap { paneStates[$0.paneId] }
             let representative = states.representativeAgentPane
@@ -1981,7 +2130,7 @@ public struct MainView: View {
                 let isOnline = connection?.isHostConnected == true
                 let hostName = host.displayName(showUsername: settings.hasDuplicateHostName(for: host))
                 let remoteRoomOrder = RemoteRoomOrder.rankByName(settings.remoteSessionOrder(for: host.id))
-                for room in roomStore.roomsForSidebar(for: host.id) {
+                for room in unassignedRemoteRooms(for: host.id) {
                     let panes = room.windows.flatMap(\.panes)
                     let workflows = panes.activeWorkflowStatuses
                     let searchable = [
@@ -2033,12 +2182,38 @@ public struct MainView: View {
                 if isActivityFirst {
                     crossHostActivitySections(layout: layout, localPaneStates: localPaneStates)
                 }
+                MacWorkspaceRoomsSection(
+                    onOpenNotes: { room, newNote in
+                        openWorkspaceRoomNotes(room, newNote: newNote)
+                    },
+                    onSelectRoom: { roomID in
+                        selectWorkspaceRoom(roomID)
+                    }
+                )
                 localRoomsSection(sessions: sortedSessions, summary: layout.summary(for: .local), localPaneStates: localPaneStates)
                 remoteHostSections(layout: layout)
             }
             .listStyle(.sidebar)
             .overlay {
-                SidebarAgentTabDrop(currentOptions: roomMoveOptions(for:), move: moveAgentTabToRoom)
+                SidebarAgentTabDrop(
+                    currentOptions: roomMoveOptions(for:),
+                    move: moveAgentTabToRoom,
+                    canAssignWorkspaceRoom: { drag, _ in
+                        canAssignDraggedTabToWorkspaceRoom(drag)
+                    },
+                    assignWorkspaceRoom: { drag, roomID in
+                        Task { await assignDraggedTabToWorkspaceRoom(drag, roomID: roomID) }
+                    },
+                    canPromoteFallbackRoom: { drag, selection, targetRoomID in
+                        canPromoteFallbackRoom(withDraggedTab: drag, target: selection, targetRoomID: targetRoomID)
+                    },
+                    promoteFallbackRoom: { drag, selection, targetRoomID in
+                        Task { await promoteFallbackRoom(withDraggedTab: drag, target: selection, targetRoomID: targetRoomID) }
+                    },
+                    canPhysicallyMoveTab: { drag, selection, targetRoomID in
+                        canPhysicallyMoveDraggedTab(drag, to: selection, targetRoomID: targetRoomID)
+                    }
+                )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .accessibilityHidden(true)
             }
@@ -2189,6 +2364,17 @@ public struct MainView: View {
         }
     }
 
+    private func selectWorkspaceRoom(_ roomID: UUID) {
+        noteQuickForkUserNavigation()
+        sidebarCycleSession = nil
+        settings.recordRoomVisit(
+            host: WorkspaceRoomActivityAggregate.visitHostKey,
+            sessionName: roomID.uuidString
+        )
+        sidebarClockNow = Date()
+        coordinator.activeWorkspaceMode = .room(roomID)
+    }
+
     @ViewBuilder
     private func crossHostSidebarRow(
         _ entry: CrossHostRoomEntry<MacSidebarRoomPayload>,
@@ -2197,6 +2383,97 @@ public struct MainView: View {
         let timeLabel = RoomActivityRelativeTime.label(for: entry.effectiveRecencyTimestamp, relativeTo: sidebarClockNow)
         let hostBadge: String? = settings.hasRemoteHosts ? entry.hostDisplayName : nil
         switch entry.payload {
+        case let .workspaceRoom(room):
+            let routes = MacWorkspaceRoomRouteResolver.routes(
+                for: room,
+                coordinator: coordinator,
+                tmuxService: tmuxService,
+                windowManager: windowManager,
+                settings: settings
+            )
+            let summary = WorkspaceRoomLiveSummary(routes: routes)
+            let isSelected = settings.highlightSelectedSidebarSession && coordinator.activeWorkspaceMode == .room(room.id)
+            let color = room.color.flatMap(RoomColor.init(rawValue:))
+            SidebarRoomNewNoteContainer(
+                roomName: room.name,
+                accessibilityID: "sidebar-activity-room-new-note-\(room.id.uuidString)",
+                onNewNote: { openWorkspaceRoomNotes(room, newNote: true) }
+            ) {
+                Button {
+                    selectWorkspaceRoom(room.id)
+                } label: {
+                    HStack(spacing: 8) {
+                        RoomColorBar(color: color, width: 3)
+                            .frame(height: 22)
+                        if let emoji = room.emoji, !emoji.isEmpty {
+                            RoomEmojiBadge(emoji: emoji)
+                                .font(.callout)
+                                .frame(width: 18)
+                        } else {
+                            Symbols.folderFill.image
+                                .font(.callout)
+                                .foregroundStyle(color?.swiftUIColor ?? Color.accentColor)
+                                .frame(width: 18)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Text(room.name)
+                                    .font(.callout.weight(isSelected ? .semibold : .medium))
+                                    .lineLimit(1)
+                                if room.isPinned {
+                                    Symbols.pinFill.image
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                }
+                                if summary.attentionCount > 0 {
+                                    Circle()
+                                        .fill(Color.orange)
+                                        .frame(width: 6, height: 6)
+                                } else if summary.workingCount > 0 {
+                                    Circle()
+                                        .fill(Color.green)
+                                        .frame(width: 6, height: 6)
+                                }
+                                Spacer(minLength: 4)
+                                if let timeLabel {
+                                    Text(timeLabel)
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            HStack(spacing: 6) {
+                                if summary.totalMembers > 0 {
+                                    Text("\(summary.onlineCount)/\(summary.totalMembers) Agents")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if let hostBadge, !hostBadge.isEmpty {
+                                    Text(hostBadge)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 3)
+                    .padding(.horizontal, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .tag(SidebarRoomSelection.workspaceRoom(id: room.id))
+            .id(SidebarRoomCycling.aggregateScrollID(for: .workspaceRoom(id: room.id)))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(isSelected ? settings.theme.selectedSidebarRowBackgroundColor : .clear, in: .rect(cornerRadius: 5))
+            .background(
+                SidebarSelectionBackground(
+                    room: .workspaceRoom(id: room.id),
+                    roomID: room.id,
+                    suppressNativeHighlight: !settings.highlightSelectedSidebarSession
+                )
+            )
+            .listRowBackground(Color.clear)
         case let .local(session):
             roomButton(
                 session: session,
@@ -2264,6 +2541,9 @@ public struct MainView: View {
 
     private var sidebarRoomSelection: Binding<SidebarRoomSelection?> {
         Binding {
+            if let workspaceRoomID = activeWorkspaceRoomID {
+                return .workspaceRoom(id: workspaceRoomID)
+            }
             if let remote = selectedRemoteRoom {
                 return .remote(hostID: remote.hostId, sessionName: remote.sessionName)
             }
@@ -2273,6 +2553,8 @@ public struct MainView: View {
             // an actual session change as navigation back to tmux's active tab.
             guard let selection, selection != sidebarRoomSelection.wrappedValue else { return }
             switch selection {
+            case let .workspaceRoom(id):
+                selectWorkspaceRoom(id)
             case let .local(name):
                 guard let session = tmuxService.room(named: name) else { return }
                 selectLocalRoom(session)
@@ -2370,9 +2652,114 @@ public struct MainView: View {
     /// selected window" lookup shared by the navigation title, session
     /// cycling, and ⌘⌥F content search so they all resolve it the same
     /// way.
+    private func visibleLocalRoomWindows(sessionName: String) -> [LocalTmuxWindow] {
+        let all = tmuxService.windows.filter { $0.sessionName == sessionName }
+        guard
+            detachedWorkspace == nil,
+            let localHostID = coordinator.workspaceRecovery?.hostID,
+            !claimedWorkspaceAgentIDs.isEmpty else {
+            return all
+        }
+        return all.compactMap { $0.excludingClaimedPanes(hostID: localHostID, claimedAgentIDs: claimedWorkspaceAgentIDs) }
+    }
+
+    private func sessionHasClaimedPanes(hostID: String?, sessionID: UUID? = nil, sessionName: String) -> Bool {
+        let claimed = claimedWorkspaceAgentIDs
+        guard !claimed.isEmpty else { return false }
+        if let hostID {
+            guard
+                let roomStore = coordinator.remoteRoomStore,
+                let hostUUID = roomStore.workspaceCatalogsByHost[hostID]?.scope.hostID else {
+                return true
+            }
+            let matchingPanes: [PaneState] = if let sessionID {
+                roomStore.windows(for: hostID)
+                    .flatMap(\.panes)
+                    .filter { $0.workspaceIdentity?.sessionID == sessionID }
+            } else {
+                roomStore.windows(for: hostID)
+                    .filter { $0.sessionName == sessionName }
+                    .flatMap(\.panes)
+            }
+            return matchingPanes.contains { pane in
+                guard let paneUUID = pane.workspaceIdentity?.paneID else { return true }
+                return claimed.contains(AgentID(hostID: hostUUID, paneID: paneUUID))
+            }
+        }
+        guard let localHostID = coordinator.workspaceRecovery?.hostID else { return true }
+        let matchingPanes: [PaneInfo] = if let sessionID {
+            tmuxService.panes.filter { $0.workspaceIdentity?.sessionID == sessionID }
+        } else {
+            tmuxService.panes.filter { $0.sessionName == sessionName }
+        }
+        return matchingPanes.contains { pane in
+            guard let paneUUID = pane.workspaceIdentity?.paneID else { return true }
+            return claimed.contains(AgentID(hostID: localHostID, paneID: paneUUID))
+        }
+    }
+
+    private func physicalWindowHasClaimedPanes(
+        hostID: String?,
+        sessionName: String,
+        windowStableID: String,
+        windowID: UUID? = nil
+    ) -> Bool {
+        let claimed = claimedWorkspaceAgentIDs
+        guard !claimed.isEmpty else { return false }
+        if let hostID {
+            guard
+                let roomStore = coordinator.remoteRoomStore,
+                let hostUUID = roomStore.workspaceCatalogsByHost[hostID]?.scope.hostID else {
+                return true
+            }
+            let window = roomStore.windows(for: hostID).first { candidate in
+                if let windowID, candidate.panes.contains(where: { $0.workspaceIdentity?.windowID == windowID }) {
+                    return true
+                }
+                return candidate.sessionName == sessionName && candidate.stableId == windowStableID
+            }
+            guard let window else { return true }
+            return window.panes.contains { pane in
+                guard let paneUUID = pane.workspaceIdentity?.paneID else { return true }
+                return claimed.contains(AgentID(hostID: hostUUID, paneID: paneUUID))
+            }
+        }
+        guard let localHostID = coordinator.workspaceRecovery?.hostID else { return true }
+        let window = tmuxService.windows.first { candidate in
+            if let windowID, candidate.panes.contains(where: { $0.workspaceIdentity?.windowID == windowID }) {
+                return true
+            }
+            return candidate.sessionName == sessionName && candidate.stableId == windowStableID
+        }
+        guard let window else { return true }
+        return window.panes.contains { pane in
+            guard let paneUUID = pane.workspaceIdentity?.paneID else { return true }
+            return claimed.contains(AgentID(hostID: localHostID, paneID: paneUUID))
+        }
+    }
+
+    private func isPaneClaimedByWorkspaceRoom(hostID: String?, paneID: UUID?) -> Bool {
+        guard let paneID else { return false }
+        let claimed = claimedWorkspaceAgentIDs
+        guard !claimed.isEmpty else { return false }
+        let hostUUID: UUID? = if let hostID {
+            coordinator.remoteRoomStore?.workspaceCatalogsByHost[hostID]?.scope.hostID
+        } else {
+            coordinator.workspaceRecovery?.hostID
+        }
+        guard let hostUUID else { return false }
+        return claimed.contains(AgentID(hostID: hostUUID, paneID: paneID))
+    }
+
     private func currentLocalRoom() -> LocalRoom? {
         guard let name = currentLocalRoomName else { return nil }
-        return tmuxService.room(named: name)
+        guard let room = tmuxService.room(named: name) else { return nil }
+        guard detachedWorkspace == nil else { return room }
+        return room.excludingClaimedPanes(
+            hostID: coordinator.workspaceRecovery?.hostID,
+            claimedAgentIDs: claimedWorkspaceAgentIDs,
+            promotedRoomIDs: promotedWorkspaceRoomIDs
+        )
     }
 
     private var currentLocalRoomName: String? {
@@ -2497,6 +2884,11 @@ public struct MainView: View {
                             showRoomNotes(target: target, newNote: true)
                         }
                     },
+                    claimedAgentIDs: claimedWorkspaceAgentIDs,
+                    promotedRoomIDs: promotedWorkspaceRoomIDs,
+                    onPromoteToRoom: coordinator.workspaceRoomStore.canMutate && coordinator.workspaceRoomStore.allowsRemoteHost(pairID: host.id)
+                        ? { room in promoteRemoteSessionToWorkspaceRoom(room, host: host) }
+                        : nil,
                     onToggleYolo: { paneId, enabled in
                         sendRemoteRoomYolo(enabled, paneId: paneId, on: host)
                     },
@@ -2610,6 +3002,18 @@ public struct MainView: View {
                 }
             },
             additionalMenu: {
+                if
+                    !session.isOrbie,
+                    coordinator.workspaceRoomStore.canMutate,
+                    coordinator.workspaceRoomStore.allowsLocalHostForRooms(),
+                    coordinator.workspaceRecovery?.hostID != nil,
+                    (session.resourceRoom?.id ?? session.windows.lazy.flatMap(\.panes).compactMap { $0.workspaceIdentity?.sessionID }.first) != nil {
+                    Button {
+                        promoteLocalSessionToWorkspaceRoom(session, data: data)
+                    } label: {
+                        Label("Promote to Room", symbol: .folderBadgePlus)
+                    }
+                }
                 if let newNoteAction {
                     Button(action: newNoteAction) {
                         Label("New Note", symbol: .noteTextBadgePlus)
@@ -2774,19 +3178,21 @@ public struct MainView: View {
     @ViewBuilder private var detailContent: some View {
         if
             detachedWorkspace == nil,
-            case let .project(projectID) = coordinator.activeWorkspaceMode {
-            MacProjectWorkbenchView(
-                projectID: projectID,
-                workbenchState: projectWorkbenchRegistry.state(for: projectID),
-                onOpenInRoom: openProjectRouteInRoom,
+            case let .room(roomID) = coordinator.activeWorkspaceMode {
+            MacWorkspaceRoomWorkbenchView(
+                roomID: roomID,
+                workbenchState: roomWorkbenchRegistry.state(for: roomID),
                 onForkRoute: { route in
-                    forkProjectRoute(route, projectID: projectID)
+                    forkWorkspaceRoomRoute(route, roomID: roomID)
                 },
-                onCreateLocalAgent: { pid in
-                    projectAgentCreationTarget = ProjectAgentCreationTarget(projectID: pid, remoteHost: nil)
+                onOpenNotes: { room, newNote in
+                    openWorkspaceRoomNotes(room, newNote: newNote)
                 },
-                onCreateRemoteAgent: { host, pid in
-                    projectAgentCreationTarget = ProjectAgentCreationTarget(projectID: pid, remoteHost: host)
+                onCreateLocalAgent: { rid in
+                    roomAgentCreationTarget = WorkspaceRoomAgentCreationTarget(roomID: rid, remoteHost: nil)
+                },
+                onCreateRemoteAgent: { host, rid in
+                    roomAgentCreationTarget = WorkspaceRoomAgentCreationTarget(roomID: rid, remoteHost: host)
                 },
                 onOpenLocalURL: { url, dirPath, session, window, paneID, behavior in
                     handleTerminalURLClick(
@@ -2808,11 +3214,12 @@ public struct MainView: View {
                         behaviorOverride: behavior
                     )
                 },
-                companionTabs: projectCompanionTabs(for:),
-                onOpenCompanion: openProjectCompanion(for:kind:),
-                onCloseCompanion: closeProjectCompanion(for:selection:),
-                companionContent: projectCompanionContent(for:selection:),
-                latestOpenedCompanion: latestProjectCompanion(for:)
+                companionTabs: workspaceRoomCompanionTabs(for:),
+                onOpenCompanion: openWorkspaceRoomCompanion(for:kind:),
+                onCloseCompanion: closeWorkspaceRoomCompanion(for:selection:),
+                companionContent: workspaceRoomCompanionContent(for:selection:),
+                latestOpenedCompanion: latestWorkspaceRoomCompanion(for:),
+                onUserNavigation: { noteQuickForkUserNavigation() }
             )
         } else if
             let remote = selectedRemoteRoom,
@@ -2947,7 +3354,9 @@ public struct MainView: View {
             }
             .id("\(remote.hostId)-\(remote.sessionName)")
         } else if let session = currentLocalRoom() {
-            let window = selectedWindow
+            let window = selectedWindow.flatMap { selected in
+                session.windows.first { $0.stableId == selected.stableId }
+            }
             // Legacy utility-tab flags are presentation-only, never tmux targets.
             let windowID = window?.id ?? ""
             let browserState = fileBrowserStates[session.sessionName]
@@ -3920,8 +4329,8 @@ public struct MainView: View {
     }
 
     private var workspaceTitle: String {
-        if let projectID = activeProjectID, let project = coordinator.workspaceProjectStore.project(id: projectID) {
-            return project.name
+        if let roomID = activeWorkspaceRoomID, let room = coordinator.workspaceRoomStore.room(id: roomID) {
+            return room.name
         }
         let title = selectedRoomTitle ?? "CtrlX"
         return detachedWorkspace == nil ? title : "\(title) — Workspace"
@@ -3931,7 +4340,7 @@ public struct MainView: View {
         if detachedWorkspace == nil {
             ToolbarItem(id: "ctrlx.toolbar.orbie", placement: .automatic) {
                 Button {
-                    if let projectID = activeProjectID, let route = activeProjectRoute(for: projectID) {
+                    if let roomID = activeWorkspaceRoomID, let route = activeWorkspaceRoomRoute(for: roomID) {
                         if let pairID = route.pairID {
                             coordinator.presentOrbiePanel(
                                 openWindow: openWindow,
@@ -4028,15 +4437,141 @@ public struct MainView: View {
 
         ToolbarItemGroup(placement: .primaryAction) {
             ObservationScope {
-                if isRoomDetailActive, selectedRemoteRoom != nil || currentLocalRoomName != nil {
+                if let roomID = activeWorkspaceRoomID {
+                    workspaceRoomActiveWorkflowControl(roomID: roomID)
+                } else if isDirectorySessionDetailActive, selectedRemoteRoom != nil || currentLocalRoomName != nil {
                     activeWorkflowControl
                 }
             }
             ObservationScope {
-                if isRoomDetailActive, let sessionName = selectedRemoteRoom?.sessionName ?? currentLocalRoomName {
+                if let roomID = activeWorkspaceRoomID {
+                    workspaceRoomToolbarActions(roomID: roomID)
+                } else if isDirectorySessionDetailActive, let sessionName = selectedRemoteRoom?.sessionName ?? currentLocalRoomName {
                     makeTabToolbar(sessionName: sessionName)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func workspaceRoomActiveWorkflowControl(roomID: UUID) -> some View {
+        if
+            let route = activeWorkspaceRoomRoute(for: roomID),
+            route.isOnline,
+            let paneID = route.tmuxPaneID {
+            let hostID: String? = route.host == .local ? nil : route.pairID
+            if
+                let pane = terminalMenuPane(hostID: hostID, paneID: paneID),
+                pane.agentSession != nil,
+                let identity = pane.workspaceIdentity {
+                let endpoint: AgentWorkflowEndpoint? = hostID == nil
+                    ? coordinator.localWorkflowEndpoint()
+                    : hostID.flatMap { id in
+                        settings.pairedHosts.first { $0.id == id }
+                            .map { AgentWorkflowEndpoint.remote($0, manager: coordinator.viewerConnectionManager) }
+                    }
+                if let endpoint {
+                    MacAgentWorkflowsButton(endpoint: endpoint, pane: identity)
+                        .id("\(hostID ?? "local"):\(identity.paneID)")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func workspaceRoomToolbarActions(roomID: UUID) -> some View {
+        if let room = coordinator.workspaceRoomStore.room(id: roomID) {
+            let route = activeWorkspaceRoomRoute(for: roomID)
+            let hostID: String? = route.flatMap { $0.host == .local ? nil : $0.pairID }
+            let canFit: Bool = if let route, route.isOnline {
+                hostID.map { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.hostSupportsTerminalFit == true } ?? true
+            } else {
+                false
+            }
+            let panesForFork: [PaneState] = route.flatMap(workspaceRoomMemberPane(for:)).map { [$0] } ?? []
+            let supportsHandoff = hostSupportsAgentHandoff(hostID: hostID)
+            HStack(spacing: 4) {
+                AgentForkButton(
+                    sources: AgentForkConfiguration.orderedSources(
+                        panes: panesForFork,
+                        focusedPaneID: route?.tmuxPaneID,
+                        hostSupportsHandoff: supportsHandoff
+                    ),
+                    unavailableReason: hostID.flatMap { agentForkUnavailableReason(hostID: $0) },
+                    sourceUnavailableReason: AgentForkSource.unavailableReason(
+                        panes: panesForFork,
+                        hostSupportsHandoff: supportsHandoff
+                    )
+                ) {
+                    if let route {
+                        forkWorkspaceRoomRoute(route, roomID: roomID)
+                    }
+                }
+                .labelStyle(.iconOnly)
+                .help("Fork Agent")
+
+                Button {
+                    openWorkspaceRoomNotes(room, newNote: false, toggle: true)
+                } label: {
+                    Label("Room Notes", symbol: .noteText)
+                }
+                .labelStyle(.iconOnly)
+                .help("Room Notes")
+
+                Button {
+                    fitVisibleWorkspaceRoomTerminals(roomID: roomID)
+                } label: {
+                    Label("Fit Terminal to Screen", symbol: .arrowUpLeftAndArrowDownRight)
+                }
+                .labelStyle(.iconOnly)
+                .disabled(!canFit)
+                .help("Fit Terminal to Screen")
+                .accessibilityIdentifier("workspace-room-fit-terminal")
+            }
+        }
+    }
+
+    private func fitVisibleWorkspaceRoomTerminals(roomID: UUID) {
+        guard let room = coordinator.workspaceRoomStore.room(id: roomID) else { return }
+        automaticTabFit.cancel()
+        attachError = nil
+        let routes = MacWorkspaceRoomRouteResolver.routes(
+            for: room,
+            coordinator: coordinator,
+            tmuxService: tmuxService,
+            windowManager: windowManager,
+            settings: settings
+        )
+        let state = roomWorkbenchRegistry.state(for: roomID)
+        var targets: [(route: WorkspaceRoomPaneRoute, width: CGFloat?)] = []
+        if let left = state.resolvedLeft(in: routes), left.isOnline {
+            let width: CGFloat? = state.isSplit
+                ? max(0, detailPaneSize.width * state.splitRatio - SplitLayout.dividerWidth / 2)
+                : nil
+            targets.append((left, width))
+        }
+        if state.isSplit, let right = state.resolvedRight(in: routes), right.isOnline {
+            let width = max(0, detailPaneSize.width * (1 - state.splitRatio) - SplitLayout.dividerWidth / 2)
+            targets.append((right, width))
+        }
+        let requests: [TerminalFitRequest] = targets.compactMap { entry in
+            guard let sessionName = entry.route.sessionName, let windowID = entry.route.windowStableID else {
+                return nil
+            }
+            let hostID: String? = entry.route.host == .local ? nil : entry.route.pairID
+            if let hostID, coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsTerminalFit != true {
+                return nil
+            }
+            return resizeRequest(
+                hostID: hostID,
+                sessionName: sessionName,
+                windowTarget: windowID,
+                width: entry.width
+            )
+        }
+        guard !requests.isEmpty else { return }
+        Task {
+            await performResize(requests)
         }
     }
 
@@ -4786,23 +5321,55 @@ public struct MainView: View {
     }
 
     private func requestCloseRoom(_ sessionName: String) {
+        let sourceToken = coordinator.workspaceRoomStore.captureSourceToken()
+        let resolvedSessionID = coordinator.resourceRooms.sessions.first(where: { $0.name == sessionName })?.id
+            ?? tmuxService.panes.first(where: { $0.sessionName == sessionName })?.workspaceIdentity?.sessionID
+        if sessionHasClaimedPanes(hostID: nil, sessionID: resolvedSessionID, sessionName: sessionName) {
+            attachError = "This directory still contains Agents belonging to a Room and cannot be closed as a whole. Close individual unassigned tabs instead."
+            return
+        }
+        let confirmedPaneIDs: [String] = Array(
+            Set(
+                tmuxService.panes
+                    .filter { pane in
+                        if let resolvedSessionID {
+                            return pane.workspaceIdentity?.sessionID == resolvedSessionID
+                        }
+                        return pane.sessionName == sessionName
+                    }
+                    .map(\.paneId)
+            )
+        ).sorted()
         if let session = coordinator.resourceRooms.sessions.first(where: { $0.name == sessionName }) {
-            closeConfirmation = .init(target: .resourceRoom(session, hostID: nil), runningProcesses: [])
+            closeConfirmation = .init(
+                target: .resourceRoom(session, hostID: nil, confirmedPaneIDs: confirmedPaneIDs),
+                runningProcesses: [],
+                sourceToken: sourceToken
+            )
             return
         }
         guard let identity = tmuxService.panes.first(where: { $0.sessionName == sessionName })?.workspaceIdentity else {
             attachError = "The terminal is still being discovered. Try again shortly."
             return
         }
-        let target = CloseConfirmation.Target.session(sessionName, identity: identity)
+        let target = CloseConfirmation.Target.session(sessionName, identity: identity, confirmedPaneIDs: confirmedPaneIDs)
         Task {
             let processes = await tmuxService.runningProcesses(inSession: sessionName)
+            guard coordinator.workspaceRoomStore.captureSourceToken() == sourceToken else {
+                attachError = "Active Room storage changed while closing. Verify Room membership and try again."
+                return
+            }
+            guard !sessionHasClaimedPanes(hostID: nil, sessionID: identity.sessionID, sessionName: sessionName) else {
+                attachError = "This directory now contains Agents belonging to a Room and cannot be closed as a whole."
+                return
+            }
             if processes.isEmpty {
-                performClose(target)
+                performClose(target, expectedSourceToken: sourceToken)
             } else {
                 closeConfirmation = CloseConfirmation(
                     target: target,
-                    localProcesses: processes
+                    localProcesses: processes,
+                    sourceToken: sourceToken
                 )
             }
         }
@@ -4811,38 +5378,143 @@ public struct MainView: View {
     private func requestCloseWindow(
         _ window: LocalTmuxWindow,
         skipArchive: Bool = false,
-        archiveNote: String? = nil
+        archiveNote: String? = nil,
+        expectedSourceToken: WorkspaceRoomSourceToken? = nil
     ) {
+        let liveSourceToken = coordinator.workspaceRoomStore.captureSourceToken()
+        if let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
+            expected: expectedSourceToken,
+            current: liveSourceToken
+        ) {
+            attachError = sourceError
+            return
+        }
+        let sourceToken = expectedSourceToken ?? liveSourceToken
         guard ownsTerminal(hostID: nil, windowID: window.stableId) else { return }
-        guard let identity = window.panes.first?.workspaceIdentity else {
+        let effectiveWindow: LocalTmuxWindow
+        if detachedWorkspace == nil {
+            guard
+                let visible = visibleLocalRoomWindows(sessionName: window.sessionName).first(where: { $0.stableId == window.stableId }),
+                !visible.panes.isEmpty else {
+                attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                repairLocalLeftSelection(sessionName: window.sessionName)
+                return
+            }
+            effectiveWindow = visible
+        } else {
+            effectiveWindow = window
+        }
+        let physicalWindow = tmuxService.windows.first { $0.sessionName == effectiveWindow.sessionName && $0.stableId == effectiveWindow.stableId }
+        let sharesWindowWithOtherPanes = (physicalWindow?.panes.count ?? effectiveWindow.panes.count) > effectiveWindow.panes.count
+            || physicalWindowHasClaimedPanes(hostID: nil, sessionName: effectiveWindow.sessionName, windowStableID: effectiveWindow.stableId)
+        if sharesWindowWithOtherPanes {
+            guard
+                effectiveWindow.panes.count == 1,
+                let onlyPane = effectiveWindow.panes.first,
+                let paneIdentity = onlyPane.workspaceIdentity,
+                !isPaneClaimedByWorkspaceRoom(hostID: nil, paneID: paneIdentity.paneID) else {
+                attachError = "This window is shared with an Agent in another Room and cannot be closed as a whole."
+                return
+            }
+            let target = CloseConfirmation.Target.pane(paneID: onlyPane.paneId, window: effectiveWindow, identity: paneIdentity)
+            Task {
+                let processes = await tmuxService.runningProcesses(inWindow: effectiveWindow.stableId)
+                    .filter { $0.paneIndex == onlyPane.paneIndex }
+                guard coordinator.workspaceRoomStore.captureSourceToken() == sourceToken else {
+                    attachError = "Active Room storage changed while closing. Verify Room membership and try again."
+                    return
+                }
+                guard ownsTerminal(hostID: nil, windowID: effectiveWindow.stableId) else { return }
+                guard !isPaneClaimedByWorkspaceRoom(hostID: nil, paneID: paneIdentity.paneID) else {
+                    attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                    return
+                }
+                if processes.isEmpty {
+                    performClose(target, skipArchive: skipArchive, archiveNote: archiveNote, expectedSourceToken: sourceToken)
+                } else {
+                    closeConfirmation = CloseConfirmation(
+                        target: target,
+                        localProcesses: processes,
+                        closesLastWindow: false,
+                        skipArchive: skipArchive,
+                        archiveNote: archiveNote,
+                        sourceToken: sourceToken
+                    )
+                }
+            }
+            return
+        }
+        guard let identity = effectiveWindow.panes.first?.workspaceIdentity else {
             attachError = "The terminal is still being discovered. Try again shortly."
             return
         }
-        let target = CloseConfirmation.Target.window(window, identity: identity)
+        let target = CloseConfirmation.Target.window(effectiveWindow, identity: identity)
         Task {
-            let processes = await tmuxService.runningProcesses(inWindow: window.stableId)
-            guard ownsTerminal(hostID: nil, windowID: window.stableId) else { return }
-            let windows = tmuxService.windows.filter { $0.sessionName == window.sessionName }
-            let closesSession = windows.count == 1 && windows.first?.stableId == window.stableId && !hasIndependentResources(hostID: nil, sessionName: window.sessionName)
+            let processes = await tmuxService.runningProcesses(inWindow: effectiveWindow.stableId)
+            guard coordinator.workspaceRoomStore.captureSourceToken() == sourceToken else {
+                attachError = "Active Room storage changed while closing. Verify Room membership and try again."
+                return
+            }
+            guard ownsTerminal(hostID: nil, windowID: effectiveWindow.stableId) else { return }
+            guard !physicalWindowHasClaimedPanes(hostID: nil, sessionName: effectiveWindow.sessionName, windowStableID: effectiveWindow.stableId) else {
+                attachError = "This window now contains an Agent belonging to a Room and cannot be closed as a whole."
+                return
+            }
+            let unfilteredWindows = tmuxService.windows.filter { $0.sessionName == effectiveWindow.sessionName }
+            let closesSession = unfilteredWindows.count == 1
+                && unfilteredWindows.first?.stableId == effectiveWindow.stableId
+                && !sessionHasClaimedPanes(hostID: nil, sessionName: effectiveWindow.sessionName)
+                && !hasIndependentResources(hostID: nil, sessionName: effectiveWindow.sessionName)
             if processes.isEmpty, !closesSession {
-                performClose(target, skipArchive: skipArchive, archiveNote: archiveNote)
+                performClose(target, skipArchive: skipArchive, archiveNote: archiveNote, expectedSourceToken: sourceToken)
             } else {
+                let frozenWindowPaneIDs = Array(Set(effectiveWindow.panes.map(\.paneId))).sorted()
                 closeConfirmation = CloseConfirmation(
-                    target: closesSession ? .session(window.sessionName, identity: identity) : target,
+                    target: closesSession ? .session(effectiveWindow.sessionName, identity: identity, confirmedPaneIDs: frozenWindowPaneIDs) : target,
                     localProcesses: processes,
                     closesLastWindow: closesSession,
                     skipArchive: skipArchive,
-                    archiveNote: archiveNote
+                    archiveNote: archiveNote,
+                    sourceToken: sourceToken
                 )
             }
         }
     }
 
     private func roomSwitcherItems(now: Date) -> [RoomSwitcherItem] {
+        var result: [RoomSwitcherItem] = MacWorkspaceRoomRouteResolver.orderedRooms(coordinator.workspaceRoomStore.rooms).map { room in
+            let routes = MacWorkspaceRoomRouteResolver.routes(
+                for: room,
+                coordinator: coordinator,
+                tmuxService: tmuxService,
+                windowManager: windowManager,
+                settings: settings
+            )
+            let summary = WorkspaceRoomLiveSummary(routes: routes)
+            let subtitleHost: String = if summary.totalMembers == 0 {
+                "Room"
+            } else if summary.hostCount > 1 {
+                "\(summary.hostCount) Hosts · \(summary.onlineCount)/\(summary.totalMembers) online"
+            } else {
+                routes.first?.hostDisplayName ?? "Room"
+            }
+            return RoomSwitcherItem(
+                id: .workspaceRoom(id: room.id),
+                name: room.description ?? room.name,
+                title: room.name,
+                host: subtitleHost,
+                isAvailable: true,
+                status: nil,
+                isPinned: room.isPinned,
+                activityTimeLabel: nil
+            )
+        }
         let layout = crossHostRoomsLayout(localSessions: sortedLocalRooms, now: now)
-        return layout.allEntries.compactMap { entry -> RoomSwitcherItem? in
+        result.append(contentsOf: layout.allEntries.compactMap { entry -> RoomSwitcherItem? in
             let timeLabel = RoomActivityRelativeTime.label(for: entry.effectiveRecencyTimestamp, relativeTo: now)
             switch entry.payload {
+            case .workspaceRoom:
+                return nil
             case let .local(session):
                 let data = RoomSidebarData(session: session, paneStates: windowManager.paneStates, includeTelemetry: false)
                 return RoomSwitcherItem(
@@ -4871,7 +5543,8 @@ public struct MainView: View {
                     activityTimeLabel: timeLabel
                 )
             }
-        }
+        })
+        return result
     }
 
     private func toggleLocalRoomPinned(_ session: LocalRoom, pinned: Bool) {
@@ -5213,6 +5886,499 @@ public struct MainView: View {
                 }
             }
             coordinator.recordRoomUserInteraction(paneID: lockedPaneID, sessionName: lockedSessionName, sessionID: scope.roomID)
+        }
+    }
+
+    private func chooseWorkspaceNotesHost(
+        roomName: String,
+        options: [WorkspaceRoomNotesHostOption]
+    ) async -> WorkspaceRoomNotesHostOption? {
+        await withCheckedContinuation { continuation in
+            var resumed = false
+            pendingNotesHostChoice = PendingMacNotesHostChoice(roomName: roomName, options: options) { selected in
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: selected)
+            }
+        }
+    }
+
+    private func makeWorkspaceRoomNotesAccess(
+        roomID: UUID,
+        preferredOption: WorkspaceRoomNotesHostOption? = nil
+    ) -> RoomNotesAccess {
+        var pendingPreferred = preferredOption
+        return RoomNotesAccess.deferredWorkspaceRoom(
+            currentFixedAccess: { [coordinator, settings] in
+                guard
+                    let latest = coordinator.workspaceRoomStore.room(id: roomID),
+                    let fixedHostID = latest.notesHostID else {
+                    return nil
+                }
+                let available = MacWorkspaceRoomRouteResolver.availableNotesHosts(
+                    coordinator: coordinator,
+                    settings: settings,
+                    fixedNotesHostID: fixedHostID
+                )
+                guard let match = available.first(where: { $0.hostID == fixedHostID }) else {
+                    return nil
+                }
+                return coordinator.roomNotesAccess(for: RoomNoteScope(hostID: match.pairID, roomID: roomID))
+            },
+            resolveForFirstWrite: { [coordinator, settings] in
+                guard let latest = coordinator.workspaceRoomStore.room(id: roomID) else {
+                    throw RoomNotesWire.Failure("This Room is no longer available.")
+                }
+                let available = MacWorkspaceRoomRouteResolver.availableNotesHosts(
+                    coordinator: coordinator,
+                    settings: settings,
+                    fixedNotesHostID: latest.notesHostID
+                )
+                let knownNames = MacWorkspaceRoomRouteResolver.knownHostNamesByID(
+                    coordinator: coordinator,
+                    settings: settings
+                )
+                switch WorkspaceRoomNotesPolicy.resolve(
+                    room: latest,
+                    availableHosts: available,
+                    knownHostNamesByID: knownNames,
+                    canMutate: coordinator.workspaceRoomStore.canMutate,
+                    forWrite: true
+                ) {
+                case let .ready(match):
+                    return coordinator.roomNotesAccess(for: RoomNoteScope(hostID: match.pairID, roomID: roomID))
+                case let .autoClaim(option):
+                    let updated = try await coordinator.workspaceRoomStore.claimNotesHostIfUnset(
+                        roomID: roomID,
+                        hostID: option.hostID
+                    )
+                    let refreshedAvailable = MacWorkspaceRoomRouteResolver.availableNotesHosts(
+                        coordinator: coordinator,
+                        settings: settings,
+                        fixedNotesHostID: updated.notesHostID
+                    )
+                    let resolved = refreshedAvailable.first(where: { $0.hostID == updated.notesHostID }) ?? option
+                    return coordinator.roomNotesAccess(for: RoomNoteScope(hostID: resolved.pairID, roomID: updated.id))
+                case let .needsHostSelection(options):
+                    let chosen: WorkspaceRoomNotesHostOption?
+                    if let preferred = pendingPreferred, options.contains(where: { $0.hostID == preferred.hostID }) {
+                        chosen = preferred
+                        pendingPreferred = nil
+                    } else {
+                        chosen = await chooseWorkspaceNotesHost(roomName: latest.name, options: options)
+                    }
+                    guard let chosen else {
+                        throw CancellationError()
+                    }
+                    let updated = try await coordinator.workspaceRoomStore.claimNotesHostIfUnset(
+                        roomID: roomID,
+                        hostID: chosen.hostID
+                    )
+                    let refreshedAvailable = MacWorkspaceRoomRouteResolver.availableNotesHosts(
+                        coordinator: coordinator,
+                        settings: settings,
+                        fixedNotesHostID: updated.notesHostID
+                    )
+                    let resolved = refreshedAvailable.first(where: { $0.hostID == updated.notesHostID }) ?? chosen
+                    return coordinator.roomNotesAccess(for: RoomNoteScope(hostID: resolved.pairID, roomID: updated.id))
+                case let .unavailable(message):
+                    throw RoomNotesWire.Failure(message)
+                case .unclaimedEmpty:
+                    throw RoomNotesWire.Failure("Unable to determine Notes storage Host for “\(latest.name)”.")
+                }
+            }
+        )
+    }
+
+    private func openWorkspaceRoomNotes(_ room: WorkspaceRoom, newNote: Bool, toggle: Bool = false) {
+        let availableHosts = MacWorkspaceRoomRouteResolver.availableNotesHosts(
+            coordinator: coordinator,
+            settings: settings,
+            fixedNotesHostID: room.notesHostID
+        )
+        let knownNames = MacWorkspaceRoomRouteResolver.knownHostNamesByID(
+            coordinator: coordinator,
+            settings: settings
+        )
+        switch WorkspaceRoomNotesPolicy.resolve(
+            room: room,
+            availableHosts: availableHosts,
+            knownHostNamesByID: knownNames,
+            canMutate: coordinator.workspaceRoomStore.canMutate,
+            forWrite: newNote
+        ) {
+        case let .ready(option):
+            let scope = RoomNoteScope(hostID: option.pairID, roomID: room.id)
+            showRoomNotes(target: (scope, room.name), newNote: newNote, toggle: toggle)
+        case .unclaimedEmpty:
+            let scope = RoomNoteScope(hostID: nil, roomID: room.id)
+            let access = makeWorkspaceRoomNotesAccess(roomID: room.id)
+            Task {
+                await agentNotesPanel.show(
+                    scope: scope,
+                    access: access,
+                    title: room.name,
+                    newNote: false,
+                    toggle: toggle,
+                    shortcuts: settings.keyboardShortcuts,
+                    terminalSender: nil
+                )
+            }
+        case let .autoClaim(option):
+            let scope = RoomNoteScope(hostID: option.pairID, roomID: room.id)
+            let access = makeWorkspaceRoomNotesAccess(roomID: room.id, preferredOption: option)
+            Task {
+                await agentNotesPanel.show(
+                    scope: scope,
+                    access: access,
+                    title: room.name,
+                    newNote: true,
+                    toggle: toggle,
+                    shortcuts: settings.keyboardShortcuts,
+                    terminalSender: nil
+                )
+            }
+        case let .needsHostSelection(options):
+            pendingNotesHostChoice = PendingMacNotesHostChoice(roomName: room.name, options: options) { selected in
+                guard let selected else { return }
+                let scope = RoomNoteScope(hostID: selected.pairID, roomID: room.id)
+                let access = makeWorkspaceRoomNotesAccess(roomID: room.id, preferredOption: selected)
+                Task {
+                    await agentNotesPanel.show(
+                        scope: scope,
+                        access: access,
+                        title: room.name,
+                        newNote: true,
+                        toggle: toggle,
+                        shortcuts: settings.keyboardShortcuts,
+                        terminalSender: nil
+                    )
+                }
+            }
+        case let .unavailable(message):
+            attachError = message
+        }
+    }
+
+    private func promoteLocalSessionToWorkspaceRoom(_ session: LocalRoom, data: RoomSidebarData) {
+        guard
+            let localHostID = coordinator.workspaceRecovery?.hostID,
+            let sessionID = session.resourceRoom?.id ?? session.windows.lazy.flatMap(\.panes).compactMap({ $0.workspaceIdentity?.sessionID }).first
+        else { return }
+        let paneIDs = session.windows.flatMap(\.panes).compactMap { pane -> UUID? in
+            pane.workspaceIdentity?.paneID ?? windowManager.paneStates[pane.paneId]?.workspaceIdentity?.paneID
+        }
+        Task {
+            do {
+                let room = try await coordinator.promoteLocalSessionWithProtectedNotes(
+                    sessionID: sessionID,
+                    hostID: localHostID,
+                    name: session.sessionName,
+                    description: data.customDescription,
+                    emoji: data.customEmoji,
+                    color: data.customColor?.rawValue,
+                    isPinned: data.isPinned,
+                    sessionPaneIDs: paneIDs
+                )
+                coordinator.activeWorkspaceMode = .room(room.id)
+            } catch {
+                attachError = error.localizedDescription
+            }
+        }
+    }
+
+    private func promoteRemoteSessionToWorkspaceRoom(_ session: RemoteRoom, host: PairedHost) {
+        guard
+            let remoteHostID = coordinator.remoteRoomStore?.workspaceCatalogsByHost[host.id]?.scope.hostID,
+            let sessionID = session.resourceRoom?.id ?? session.windows.lazy.flatMap(\.panes).compactMap({ $0.workspaceIdentity?.sessionID }).first
+        else { return }
+        let paneIDs = session.windows.flatMap(\.panes).compactMap { $0.workspaceIdentity?.paneID }
+        Task {
+            do {
+                let room = try await coordinator.promoteRemoteSessionWithProtectedNotes(
+                    pairID: host.id,
+                    sessionID: sessionID,
+                    hostID: remoteHostID,
+                    name: session.sessionName,
+                    description: session.customDescription,
+                    emoji: session.customEmoji,
+                    color: session.customColor?.rawValue,
+                    isPinned: session.isPinned,
+                    sessionPaneIDs: paneIDs
+                )
+                coordinator.activeWorkspaceMode = .room(room.id)
+            } catch {
+                attachError = error.localizedDescription
+            }
+        }
+    }
+
+    private func resolveDraggedAgentForWorkspaceRoom(_ drag: WorkbenchTabDrag) -> MacWorkspaceRoomRouteResolver.DraggedAgentResolution {
+        guard case let .window(stableWindowID) = drag.tab else { return .unresolved }
+        let store = coordinator.workspaceRoomStore
+        let allowsHost = store.allowsRoomHost(pairID: drag.hostID)
+        let expectedHostUUID: UUID?
+        let windowPaneIDs: [UUID?]?
+        if let pairID = drag.hostID {
+            expectedHostUUID = coordinator.remoteRoomStore?.workspaceCatalogsByHost[pairID]?.scope.hostID
+            if let window = coordinator.remoteRoomStore?.windows(for: pairID).first(where: { $0.stableId == stableWindowID }) {
+                windowPaneIDs = window.panes.map { $0.workspaceIdentity?.paneID }
+            } else {
+                windowPaneIDs = nil
+            }
+        } else {
+            expectedHostUUID = coordinator.workspaceRecovery?.hostID
+            if let window = tmuxService.windows.first(where: { $0.stableId == stableWindowID }) {
+                windowPaneIDs = window.panes.map { pane in
+                    pane.workspaceIdentity?.paneID ?? windowManager.paneStates[pane.paneId]?.workspaceIdentity?.paneID
+                }
+            } else {
+                windowPaneIDs = nil
+            }
+        }
+        return MacWorkspaceRoomRouteResolver.resolveDraggedAgent(
+            drag,
+            allowsHost: allowsHost,
+            expectedHostUUID: expectedHostUUID,
+            windowPaneIDs: windowPaneIDs
+        )
+    }
+
+    private func canAssignDraggedTabToWorkspaceRoom(_ drag: WorkbenchTabDrag) -> Bool {
+        guard coordinator.workspaceRoomStore.canMutate else { return false }
+        if case .resolved = resolveDraggedAgentForWorkspaceRoom(drag) {
+            return true
+        }
+        return false
+    }
+
+    private enum FallbackMoveDirectoryRelation {
+        case sameDirectory
+        case distinctDirectory
+        case unknownDirectory
+    }
+
+    private func fallbackMoveDirectoryRelation(
+        for drag: WorkbenchTabDrag,
+        target: SidebarRoomSelection
+    ) -> FallbackMoveDirectoryRelation {
+        let sourceDir: String?
+        let targetDir: String?
+        switch target {
+        case .workspaceRoom:
+            return .unknownDirectory
+        case let .local(name):
+            let sourcePane = tmuxService.windows
+                .first(where: { $0.stableId == drag.tab.windowId })?
+                .panes
+                .first(where: { drag.agentID == nil || $0.workspaceIdentity?.paneID == drag.agentID?.paneID })
+            sourceDir = sourcePane?.directoryPath ?? sourcePane?.currentPath
+            let targetPane = tmuxService.panes.first(where: { $0.sessionName == name && $0.orbieHostID == nil })
+            targetDir = targetPane?.directoryPath ?? targetPane?.currentPath
+                ?? coordinator.resourceRooms.sessions.first(where: { $0.name == name })?.directory
+        case let .remote(pairID, name):
+            // Prefer Host-reported ResourceRoom directory anchors over mutable shell `currentPath`,
+            // and never apply Viewer-local symlink resolution to remote filesystem paths.
+            let remoteResourceRooms = coordinator.viewerConnectionManager?.connection(for: pairID)?.relayClient.resourceRooms ?? []
+            let sourceResourceDir = remoteResourceRooms.first(where: { $0.name == drag.sessionName })?.directory
+            let targetResourceDir = remoteResourceRooms.first(where: { $0.name == name })?.directory
+            guard
+                let rawSource = sourceResourceDir?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSource.isEmpty,
+                let rawTarget = targetResourceDir?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTarget.isEmpty else {
+                return .unknownDirectory
+            }
+            let normalizedSource = URL(fileURLWithPath: rawSource).standardizedFileURL.path
+            let normalizedTarget = URL(fileURLWithPath: rawTarget).standardizedFileURL.path
+            return normalizedSource == normalizedTarget ? .sameDirectory : .distinctDirectory
+        }
+        guard
+            let sourceDir = sourceDir?.trimmingCharacters(in: .whitespacesAndNewlines), !sourceDir.isEmpty,
+            let targetDir = targetDir?.trimmingCharacters(in: .whitespacesAndNewlines), !targetDir.isEmpty else {
+            return .unknownDirectory
+        }
+        return HostDirectoryPath.canonicalize(sourceDir) == HostDirectoryPath.canonicalize(targetDir)
+            ? .sameDirectory
+            : .distinctDirectory
+    }
+
+    private func canPhysicallyMoveDraggedTab(
+        _ drag: WorkbenchTabDrag,
+        to target: SidebarRoomSelection,
+        targetRoomID: UUID
+    ) -> Bool {
+        switch target {
+        case .workspaceRoom:
+            return false
+        case .local:
+            guard drag.hostID == nil else { return false }
+        case let .remote(pairID, _):
+            guard drag.hostID == pairID else { return false }
+        }
+        guard fallbackMoveDirectoryRelation(for: drag, target: target) == .sameDirectory else {
+            return false
+        }
+        _ = targetRoomID
+        return true
+    }
+
+    private func canPromoteFallbackRoom(
+        withDraggedTab drag: WorkbenchTabDrag,
+        target: SidebarRoomSelection,
+        targetRoomID: UUID
+    ) -> Bool {
+        guard coordinator.workspaceRoomStore.canMutate else { return false }
+        guard case .resolved = resolveDraggedAgentForWorkspaceRoom(drag) else {
+            return false
+        }
+        let targetPairID: String?
+        let targetHostUUID: UUID?
+        switch target {
+        case .workspaceRoom:
+            return false
+        case let .local(name):
+            targetPairID = nil
+            targetHostUUID = coordinator.workspaceRecovery?.hostID
+            guard
+                let localRoom = tmuxService.room(named: name)?.excludingClaimedPanes(
+                    hostID: targetHostUUID,
+                    claimedAgentIDs: claimedWorkspaceAgentIDs,
+                    promotedRoomIDs: promotedWorkspaceRoomIDs
+                ),
+                !localRoom.isOrbie else {
+                return false
+            }
+            if
+                drag.hostID == nil,
+                let sourceSessionID = tmuxService.windows.first(where: { $0.stableId == drag.tab.windowId })?.panes.first?.workspaceIdentity?.sessionID,
+                sourceSessionID == targetRoomID {
+                return false
+            }
+        case let .remote(pairID, name):
+            targetPairID = pairID
+            targetHostUUID = coordinator.remoteRoomStore?.workspaceCatalogsByHost[pairID]?.scope.hostID
+            guard
+                let remoteRoom = coordinator.remoteRoomStore?.room(named: name, hostId: pairID)?.excludingClaimedPanes(
+                    hostID: targetHostUUID,
+                    claimedAgentIDs: claimedWorkspaceAgentIDs,
+                    promotedRoomIDs: promotedWorkspaceRoomIDs
+                ),
+                !remoteRoom.isOrbie else {
+                return false
+            }
+            if
+                drag.hostID == pairID,
+                let sourceSessionID = coordinator.remoteRoomStore?.windows(for: pairID).first(where: { $0.stableId == drag.tab.windowId })?.panes.first?.workspaceIdentity?.sessionID,
+                sourceSessionID == targetRoomID {
+                return false
+            }
+        }
+        guard targetHostUUID != nil, coordinator.workspaceRoomStore.allowsRoomHost(pairID: targetPairID) else {
+            return false
+        }
+        // Always promote in-place for cross-Host drops. For same-Host drops, promote in-place
+        // only when moving physically would mix two distinct directories into one tmux session
+        // (preserving same-Host same-directory physical window moves).
+        if drag.hostID != targetPairID {
+            return true
+        }
+        return fallbackMoveDirectoryRelation(for: drag, target: target) == .distinctDirectory
+    }
+
+    private func promoteFallbackRoom(
+        withDraggedTab drag: WorkbenchTabDrag,
+        target: SidebarRoomSelection,
+        targetRoomID: UUID
+    ) async {
+        guard case let .resolved(draggedAgent) = resolveDraggedAgentForWorkspaceRoom(drag) else {
+            attachError = "Could not identify the dropped Agent tab."
+            return
+        }
+        let additional = WorkspaceRoomInitialMember(hostID: draggedAgent.hostID, paneID: draggedAgent.paneID)
+        do {
+            let promoted: WorkspaceRoom
+            switch target {
+            case .workspaceRoom:
+                return
+            case let .local(name):
+                guard
+                    let localHostID = coordinator.workspaceRecovery?.hostID,
+                    let session = tmuxService.room(named: name)?.excludingClaimedPanes(
+                        hostID: localHostID,
+                        claimedAgentIDs: claimedWorkspaceAgentIDs,
+                        promotedRoomIDs: promotedWorkspaceRoomIDs
+                    ) else {
+                    attachError = "The target directory is no longer available."
+                    return
+                }
+                let data = RoomSidebarData(
+                    session: session,
+                    paneStates: windowManager.sidebarPaneStates(includeTelemetry: false),
+                    includeTelemetry: false
+                )
+                let paneIDs = session.windows.flatMap(\.panes).compactMap { pane -> UUID? in
+                    pane.workspaceIdentity?.paneID ?? windowManager.paneStates[pane.paneId]?.workspaceIdentity?.paneID
+                }
+                promoted = try await coordinator.promoteLocalSessionWithProtectedNotes(
+                    sessionID: targetRoomID,
+                    hostID: localHostID,
+                    name: session.sessionName,
+                    description: data.customDescription,
+                    emoji: data.customEmoji,
+                    color: data.customColor?.rawValue,
+                    isPinned: data.isPinned,
+                    sessionPaneIDs: paneIDs,
+                    additionalMember: additional
+                )
+            case let .remote(pairID, name):
+                guard
+                    let remoteHostID = coordinator.remoteRoomStore?.workspaceCatalogsByHost[pairID]?.scope.hostID,
+                    let session = coordinator.remoteRoomStore?.room(named: name, hostId: pairID)?.excludingClaimedPanes(
+                        hostID: remoteHostID,
+                        claimedAgentIDs: claimedWorkspaceAgentIDs,
+                        promotedRoomIDs: promotedWorkspaceRoomIDs
+                    ) else {
+                    attachError = "The target directory is no longer available."
+                    return
+                }
+                let paneIDs = session.windows.flatMap(\.panes).compactMap { $0.workspaceIdentity?.paneID }
+                promoted = try await coordinator.promoteRemoteSessionWithProtectedNotes(
+                    pairID: pairID,
+                    sessionID: targetRoomID,
+                    hostID: remoteHostID,
+                    name: session.sessionName,
+                    description: session.customDescription,
+                    emoji: session.customEmoji,
+                    color: session.customColor?.rawValue,
+                    isPinned: session.isPinned,
+                    sessionPaneIDs: paneIDs,
+                    additionalMember: additional
+                )
+            }
+            coordinator.activeWorkspaceMode = .room(promoted.id)
+        } catch {
+            attachError = error.localizedDescription
+        }
+    }
+
+    private func assignDraggedTabToWorkspaceRoom(_ drag: WorkbenchTabDrag, roomID: UUID) async {
+        switch resolveDraggedAgentForWorkspaceRoom(drag) {
+        case let .resolved(agentID):
+            do {
+                try await coordinator.workspaceRoomStore.assignMember(
+                    hostID: agentID.hostID,
+                    paneID: agentID.paneID,
+                    to: roomID
+                )
+                coordinator.activeWorkspaceMode = .room(roomID)
+            } catch {
+                attachError = error.localizedDescription
+            }
+        case .disallowedAccount:
+            attachError = "This Agent belongs to a Host on another Relay account and cannot be added to this account's Rooms."
+        case .ambiguousMultiPane:
+            attachError = "This window has multiple panes. Use the Agent’s Move to Room menu to choose which pane to move."
+        case .unresolved:
+            attachError = "Could not identify the dropped Agent tab."
         }
     }
 
@@ -5882,7 +7048,22 @@ public struct MainView: View {
             return
         }
         if detachedWorkspace == nil {
-            coordinator.activeWorkspaceMode = .room
+            if let paneUUID = live.workspaceIdentity?.paneID {
+                let resolvedHostID: UUID? = if let hostID {
+                    coordinator.remoteRoomStore?.workspaceCatalogsByHost[hostID]?.scope.hostID
+                } else {
+                    coordinator.workspaceRecovery?.hostID
+                }
+                if
+                    let resolvedHostID,
+                    let room = coordinator.workspaceRoomStore.room(containing: AgentID(hostID: resolvedHostID, paneID: paneUUID)) {
+                    coordinator.activeWorkspaceMode = .room(room.id)
+                    roomWorkbenchRegistry.state(for: room.id).select(AgentID(hostID: resolvedHostID, paneID: paneUUID))
+                    terminalQuickActions.requestFocus(hostID: hostID, paneID: pane.paneId)
+                    return
+                }
+            }
+            coordinator.activeWorkspaceMode = .directorySession
         }
         if let hostID {
             if selectedRemoteRoom?.hostId != hostID || selectedRemoteRoom?.sessionName != pane.sessionName {
@@ -5991,7 +7172,17 @@ public struct MainView: View {
     }
 
     private func terminalMenuWindowMatches(_ target: TerminalContentMenuTarget) -> Bool {
-        target.hostID == selectedRemoteRoom?.hostId
+        if case let .room(roomID) = coordinator.activeWorkspaceMode, detachedWorkspace == nil {
+            guard let room = coordinator.workspaceRoomStore.room(id: roomID) else { return false }
+            let targetHostUUID: UUID? = if let hostID = target.hostID {
+                coordinator.remoteRoomStore?.workspaceCatalogsByHost[hostID]?.scope.hostID
+            } else {
+                coordinator.workspaceRecovery?.hostID
+            }
+            guard let targetHostUUID, let paneUUID = target.workspacePane?.paneID else { return false }
+            return room.contains(hostID: targetHostUUID, paneID: paneUUID)
+        }
+        return target.hostID == selectedRemoteRoom?.hostId
             && target.sessionName == (selectedRemoteRoom?.sessionName ?? currentLocalRoom()?.sessionName)
             && ownsTerminal(hostID: target.hostID, windowID: target.windowID)
     }
@@ -6210,10 +7401,179 @@ public struct MainView: View {
         }
     }
 
-    private func terminalTabMenuItems(hostID: String?, panes: [PaneState], clickedPane: PaneState? = nil, terminalItems: [ContextMenuItem] = []) -> [ContextMenuItem] {
+    private func requestCloseSpecificPane(
+        hostID: String?,
+        paneID: String,
+        windowStableID: String,
+        sessionName: String,
+        expectedIdentity: WorkspacePaneIdentity,
+        workspaceRoomID: UUID?,
+        skipArchive: Bool = false,
+        archiveNote: String? = nil,
+        expectedSourceToken: WorkspaceRoomSourceToken? = nil
+    ) {
+        let liveSourceToken = coordinator.workspaceRoomStore.captureSourceToken()
+        if let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
+            expected: expectedSourceToken,
+            current: liveSourceToken
+        ) {
+            attachError = sourceError
+            return
+        }
+        let sourceToken = expectedSourceToken ?? liveSourceToken
+        let hostUUID: UUID? = if let hostID {
+            coordinator.remoteRoomStore?.workspaceCatalogsByHost[hostID]?.scope.hostID
+        } else {
+            coordinator.workspaceRecovery?.hostID
+        }
+        if let workspaceRoomID {
+            guard
+                let hostUUID,
+                coordinator.workspaceRoomStore.room(id: workspaceRoomID)?.contains(hostID: hostUUID, paneID: expectedIdentity.paneID) == true else {
+                attachError = "This Agent is no longer a member of this Room."
+                return
+            }
+        } else if isPaneClaimedByWorkspaceRoom(hostID: hostID, paneID: expectedIdentity.paneID) {
+            attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+            return
+        }
+
+        if let hostID {
+            guard
+                let manager = coordinator.viewerConnectionManager,
+                let client = manager.connection(for: hostID)?.relayClient,
+                let physicalWindow = coordinator.remoteRoomStore?.windows(for: hostID).first(where: {
+                    $0.sessionName == sessionName && $0.stableId == windowStableID
+                }),
+                let livePane = physicalWindow.panes.first(where: {
+                    $0.paneId == paneID && $0.workspaceIdentity == expectedIdentity
+                }) else {
+                attachError = "This terminal changed. Reopen its menu and try again."
+                return
+            }
+            let useSinglePaneClose = workspaceRoomID != nil || physicalWindow.panes.count > 1
+            if useSinglePaneClose {
+                guard client.hostSupportsWorkspaceRooms else {
+                    attachError = "Update the Host Mac to close an individual Agent inside a shared window."
+                    return
+                }
+                let paneBinding = client.workspaceInputState.binding(paneID: livePane.paneId)
+                guard case .pane = paneBinding else {
+                    attachError = "Cannot verify this Agent's pane identity yet. Refresh and try again."
+                    return
+                }
+                let scopedWindow = physicalWindow.scopedToPane(paneID: livePane.paneId) ?? physicalWindow
+                let target = CloseConfirmation.Target.remotePane(
+                    paneID: livePane.paneId,
+                    window: scopedWindow,
+                    hostId: hostID,
+                    binding: paneBinding,
+                    workspaceRoomID: workspaceRoomID
+                )
+                Task {
+                    let spec = CheckRunningProcesses(target: .window(physicalWindow.stableId))
+                    let result = await manager.sendCommand(
+                        spec,
+                        paneId: "",
+                        hostId: hostID,
+                        inputBinding: client.workspaceInputState.windowBinding(target: physicalWindow.stableId)
+                    )
+                    guard coordinator.workspaceRoomStore.captureSourceToken() == sourceToken else {
+                        attachError = "Active Room storage changed while closing. Verify Room membership and try again."
+                        return
+                    }
+                    switch result {
+                    case let .success(response):
+                        let processes = (response.runningProcesses ?? []).filter { $0.paneIndex == livePane.paneIndex }
+                        if processes.isEmpty {
+                            performClose(target, skipArchive: skipArchive, archiveNote: archiveNote, expectedSourceToken: sourceToken)
+                        } else {
+                            closeConfirmation = CloseConfirmation(
+                                target: target,
+                                runningProcesses: processes,
+                                closesLastWindow: false,
+                                skipArchive: skipArchive,
+                                archiveNote: archiveNote,
+                                sourceToken: sourceToken
+                            )
+                        }
+                    case let .failure(error):
+                        attachError = error.localizedDescription
+                    }
+                }
+            } else if let visible = remoteRoomWindows(hostId: hostID, sessionName: sessionName).first(where: { $0.stableId == windowStableID }) {
+                requestCloseRemoteWindow(
+                    visible,
+                    hostId: hostID,
+                    skipArchive: skipArchive,
+                    archiveNote: archiveNote,
+                    expectedSourceToken: sourceToken
+                )
+            }
+            return
+        }
+
         guard
-            let pane = clickedPane ?? panes.first(where: \.isActive) ?? panes.first,
+            let physicalWindow = tmuxService.windows.first(where: {
+                $0.sessionName == sessionName && $0.stableId == windowStableID
+            }),
+            let livePane = physicalWindow.panes.first(where: {
+                $0.paneId == paneID && $0.workspaceIdentity == expectedIdentity
+            }) else {
+            attachError = "This terminal changed. Reopen its menu and try again."
+            return
+        }
+        let useSinglePaneClose = workspaceRoomID != nil || physicalWindow.panes.count > 1
+        if useSinglePaneClose {
+            let scopedWindow = physicalWindow.scopedToPane(paneID: livePane.paneId) ?? physicalWindow
+            let target = CloseConfirmation.Target.pane(
+                paneID: livePane.paneId,
+                window: scopedWindow,
+                identity: expectedIdentity,
+                workspaceRoomID: workspaceRoomID
+            )
+            Task {
+                let processes = await tmuxService.runningProcesses(inWindow: physicalWindow.stableId)
+                    .filter { $0.paneIndex == livePane.paneIndex }
+                guard coordinator.workspaceRoomStore.captureSourceToken() == sourceToken else {
+                    attachError = "Active Room storage changed while closing. Verify Room membership and try again."
+                    return
+                }
+                if processes.isEmpty {
+                    performClose(target, skipArchive: skipArchive, archiveNote: archiveNote, expectedSourceToken: sourceToken)
+                } else {
+                    closeConfirmation = CloseConfirmation(
+                        target: target,
+                        localProcesses: processes,
+                        closesLastWindow: false,
+                        skipArchive: skipArchive,
+                        archiveNote: archiveNote,
+                        sourceToken: sourceToken
+                    )
+                }
+            }
+        } else if let visible = windows(forSession: sessionName).first(where: { $0.stableId == windowStableID }) {
+            requestCloseWindow(visible, skipArchive: skipArchive, archiveNote: archiveNote, expectedSourceToken: sourceToken)
+        }
+    }
+
+    private func terminalTabMenuItems(hostID: String?, panes: [PaneState], clickedPane: PaneState? = nil, terminalItems: [ContextMenuItem] = []) -> [ContextMenuItem] {
+        let activeWorkspaceRoomID: UUID? = if case let .room(roomID) = coordinator.activeWorkspaceMode, detachedWorkspace == nil {
+            roomID
+        } else {
+            nil
+        }
+        let scopedPanes: [PaneState] = if let clickedPane, activeWorkspaceRoomID != nil || isPaneClaimedByWorkspaceRoom(hostID: hostID, paneID: clickedPane.workspaceIdentity?.paneID) {
+            [clickedPane]
+        } else if detachedWorkspace == nil {
+            panes.filter { !isPaneClaimedByWorkspaceRoom(hostID: hostID, paneID: $0.workspaceIdentity?.paneID) }
+        } else {
+            panes
+        }
+        guard
+            let pane = clickedPane ?? scopedPanes.first(where: \.isActive) ?? scopedPanes.first,
             let target = TerminalContentMenuTarget(hostID: hostID, pane: pane) else { return [] }
+        let panes = scopedPanes
         let binding = terminalMenuBinding(for: target)
         let windowBinding = terminalMenuWindowBinding(for: target)
         let available = terminalMenuTargetIsCurrent(target, binding: binding)
@@ -6287,11 +7647,10 @@ public struct MainView: View {
             } : nil
         )
         var sessionItems: [ContextMenuItem] = []
-        if available, panes.count == 1, let move = moveAgentTabMenu(pane, pairID: hostID) {
+        if available, clickedPane != nil || panes.count == 1, let roomMove = moveAgentToWorkspaceRoomMenu(pane, pairID: hostID) {
+            sessionItems.append(roomMove)
+        } else if available, panes.count == 1, let move = moveAgentTabMenu(pane, pairID: hostID) {
             sessionItems.append(move)
-        }
-        if available, panes.count == 1, let projectMove = moveAgentToProjectMenu(pane, pairID: hostID) {
-            sessionItems.append(projectMove)
         }
         if pane.agentSession != nil {
             let enabled = hostID.map { store?.isYoloModeEnabled(paneId: pane.paneId, hostId: $0) == true }
@@ -6310,36 +7669,62 @@ public struct MainView: View {
             })
         }
         var closeItems: [ContextMenuItem] = []
+        let closeClickedTarget: (Bool, String?, WorkspaceRoomSourceToken?) -> Void = { skipArchive, archiveNote, expectedSourceToken in
+            if let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
+                expected: expectedSourceToken,
+                current: coordinator.workspaceRoomStore.captureSourceToken()
+            ) {
+                attachError = sourceError
+                return
+            }
+            if let clickedPane, let expectedIdentity = clickedPane.workspaceIdentity {
+                requestCloseSpecificPane(
+                    hostID: hostID,
+                    paneID: clickedPane.paneId,
+                    windowStableID: target.windowID,
+                    sessionName: target.sessionName,
+                    expectedIdentity: expectedIdentity,
+                    workspaceRoomID: activeWorkspaceRoomID,
+                    skipArchive: skipArchive,
+                    archiveNote: archiveNote,
+                    expectedSourceToken: expectedSourceToken
+                )
+            } else if let hostID, let window = remoteRoomWindows(hostId: hostID, sessionName: target.sessionName).first(where: { $0.stableId == target.windowID }) {
+                requestCloseRemoteWindow(
+                    window,
+                    hostId: hostID,
+                    skipArchive: skipArchive,
+                    archiveNote: archiveNote,
+                    expectedSourceToken: expectedSourceToken
+                )
+            } else if hostID == nil, let window = windows(forSession: target.sessionName).first(where: { $0.stableId == target.windowID }) {
+                requestCloseWindow(
+                    window,
+                    skipArchive: skipArchive,
+                    archiveNote: archiveNote,
+                    expectedSourceToken: expectedSourceToken
+                )
+            }
+        }
         if hostSupportsArchivedAgents(hostID: hostID) {
             let tabTitle = panes.first?.windowName ?? target.sessionName
             closeItems.append(.button(title: "Archive with Note…", symbol: .archivebox, isEnabled: available) {
-                performInWindow {
+                performFromSource {
+                    let frozenSourceToken = coordinator.workspaceRoomStore.captureSourceToken()
                     pendingArchiveNoteTarget = PendingArchiveNoteTarget(title: tabTitle) { note in
-                        if let hostID, let window = remoteRoomWindows(hostId: hostID, sessionName: target.sessionName).first(where: { $0.stableId == target.windowID }) {
-                            requestCloseRemoteWindow(window, hostId: hostID, skipArchive: false, archiveNote: note)
-                        } else if hostID == nil, let window = windows(forSession: target.sessionName).first(where: { $0.stableId == target.windowID }) {
-                            requestCloseWindow(window, skipArchive: false, archiveNote: note)
-                        }
+                        closeClickedTarget(false, note, frozenSourceToken)
                     }
                 }
             })
             closeItems.append(.destructive(.button(title: "Close without Archiving", symbol: .xmark, isEnabled: available) {
-                performInWindow {
-                    if let hostID, let window = remoteRoomWindows(hostId: hostID, sessionName: target.sessionName).first(where: { $0.stableId == target.windowID }) {
-                        requestCloseRemoteWindow(window, hostId: hostID, skipArchive: true, archiveNote: nil)
-                    } else if hostID == nil, let window = windows(forSession: target.sessionName).first(where: { $0.stableId == target.windowID }) {
-                        requestCloseWindow(window, skipArchive: true, archiveNote: nil)
-                    }
+                performFromSource {
+                    closeClickedTarget(true, nil, nil)
                 }
             }))
         }
         let closeTab = ContextMenuItem.destructive(.button(title: "Close Tab", symbol: .rectangleBadgeMinus, isEnabled: available) {
-            performInWindow {
-                if let hostID, let window = remoteRoomWindows(hostId: hostID, sessionName: target.sessionName).first(where: { $0.stableId == target.windowID }) {
-                    requestCloseRemoteWindow(window, hostId: hostID)
-                } else if hostID == nil, let window = windows(forSession: target.sessionName).first(where: { $0.stableId == target.windowID }) {
-                    requestCloseWindow(window)
-                }
+            performFromSource {
+                closeClickedTarget(false, nil, nil)
             }
         })
         closeItems.append(closeTab)
@@ -6385,29 +7770,29 @@ public struct MainView: View {
         }
     }
 
-    private func moveAgentToProjectMenu(_ pane: PaneState, pairID: String?) -> ContextMenuItem? {
+    private func moveAgentToWorkspaceRoomMenu(_ pane: PaneState, pairID: String?) -> ContextMenuItem? {
         guard let paneID = pane.workspaceIdentity?.paneID else { return nil }
-        let store = coordinator.workspaceProjectStore
-        guard store.allowsProjectHost(pairID: pairID) else { return nil }
+        let store = coordinator.workspaceRoomStore
+        guard store.allowsRoomHost(pairID: pairID) else { return nil }
         let hostID: UUID? = if let pairID {
             coordinator.remoteRoomStore?.workspaceCatalogsByHost[pairID]?.scope.hostID
         } else {
             coordinator.workspaceRecovery?.hostID
         }
         guard let hostID else { return nil }
-        let projects = store.projects
+        let rooms = MacWorkspaceRoomRouteResolver.orderedRooms(store.rooms)
         let agentID = AgentID(hostID: hostID, paneID: paneID)
-        let currentProject = store.project(containing: agentID)
+        let currentRoom = store.room(containing: agentID)
         let enabled = store.canMutate
 
-        var items: [ContextMenuItem] = projects.map { project in
-            if project.id == currentProject?.id {
-                return .button(title: project.name, symbol: .checkmark, isEnabled: false) { }
+        var items: [ContextMenuItem] = rooms.map { room in
+            if room.id == currentRoom?.id {
+                return .button(title: room.name, symbol: .checkmark, isEnabled: false) { }
             }
-            return .button(title: project.name, isEnabled: enabled) {
+            return .button(title: room.name, isEnabled: enabled) {
                 Task {
                     do {
-                        try await store.assignMember(hostID: hostID, paneID: paneID, to: project.id)
+                        try await store.assignMember(hostID: hostID, paneID: paneID, to: room.id)
                     } catch {
                         attachError = error.localizedDescription
                     }
@@ -6417,13 +7802,13 @@ public struct MainView: View {
         if !items.isEmpty {
             items.append(.divider)
         }
-        items.append(.button(title: "New Project…", symbol: .plus, isEnabled: enabled) {
-            newProjectMemberName = ""
-            pendingNewProjectMember = (hostID: hostID, paneID: paneID)
+        items.append(.button(title: "New Room…", symbol: .plus, isEnabled: enabled) {
+            newWorkspaceRoomMemberName = ""
+            pendingNewWorkspaceRoomMember = (hostID: hostID, paneID: paneID)
         })
-        if currentProject != nil {
+        if currentRoom != nil {
             items.append(.divider)
-            items.append(.destructive(.button(title: "Remove from Project", symbol: .xmark, isEnabled: enabled) {
+            items.append(.destructive(.button(title: "Remove from Room", symbol: .xmark, isEnabled: enabled) {
                 Task {
                     do {
                         try await store.assignMember(hostID: hostID, paneID: paneID, to: nil)
@@ -6433,55 +7818,162 @@ public struct MainView: View {
                 }
             }))
         }
-        return .submenu(title: "Move to Project…", isEnabled: enabled, items: items)
+        return .submenu(title: "Move to Room…", isEnabled: enabled, items: items)
     }
 
-    private func activeProjectRoute(for projectID: UUID) -> ProjectPaneRoute? {
-        guard let project = coordinator.workspaceProjectStore.project(id: projectID) else { return nil }
-        let routes = MacProjectRouteResolver.routes(
-            for: project,
+    private func activeWorkspaceRoomRoute(for roomID: UUID) -> WorkspaceRoomPaneRoute? {
+        guard let room = coordinator.workspaceRoomStore.room(id: roomID) else { return nil }
+        let routes = MacWorkspaceRoomRouteResolver.routes(
+            for: room,
             coordinator: coordinator,
             tmuxService: tmuxService,
             windowManager: windowManager,
             settings: settings
         )
-        return projectWorkbenchRegistry.state(for: projectID).activeRoute(in: routes)
+        return roomWorkbenchRegistry.state(for: roomID).activeRoute(in: routes)
     }
 
-    private func forkProjectRoute(_ route: ProjectPaneRoute, projectID: UUID) {
-        guard route.isOnline, let tmuxPaneID = route.tmuxPaneID else { return }
+    /// Resolves ONLY the exact physical pane matching `route`'s durable `AgentID` and live tmux
+    /// pane ID so unified-Room Fork operations never bleed onto a sibling Room's pane sharing the
+    /// same tmux window.
+    private func workspaceRoomMemberPane(for route: WorkspaceRoomPaneRoute) -> PaneState? {
+        guard route.isOnline, let tmuxPaneID = route.tmuxPaneID else { return nil }
+        let candidate: PaneState?
         if route.host == .local {
-            guard
-                let window = tmuxService.windows.first(where: { $0.panes.contains { $0.paneId == tmuxPaneID } }) else { return }
-            let panes = window.panes.compactMap { windowManager.paneStates[$0.paneId] }
-            pendingAgentFork = agentForkConfiguration(
-                panes: panes,
-                hostID: nil,
-                focusedPaneID: tmuxPaneID,
-                bindToProjectID: projectID
-            )
-        } else if
-            let pairID = route.pairID,
-            let window = coordinator.remoteRoomStore?.windows(for: pairID).first(where: { $0.panes.contains { $0.paneId == tmuxPaneID } }) {
-            pendingAgentFork = agentForkConfiguration(
-                panes: window.panes,
-                hostID: pairID,
-                focusedPaneID: tmuxPaneID,
-                bindToProjectID: projectID
-            )
+            candidate = windowManager.paneStates[tmuxPaneID]
+        } else if let pairID = route.pairID {
+            candidate = coordinator.remoteRoomStore?.paneState(for: tmuxPaneID, hostId: pairID)
+        } else {
+            candidate = nil
         }
+        guard
+            let candidate,
+            candidate.paneId == tmuxPaneID,
+            candidate.workspaceIdentity?.paneID == route.agentID.paneID else {
+            return nil
+        }
+        return candidate
     }
 
-    private func projectForkShortcutAction(for projectID: UUID) -> (@MainActor () -> Void)? {
+    private func forkWorkspaceRoomRoute(_ route: WorkspaceRoomPaneRoute, roomID: UUID) {
+        guard let memberPane = workspaceRoomMemberPane(for: route) else { return }
+        let hostID: String? = route.host == .local ? nil : route.pairID
+        let supportsHandoff = hostSupportsAgentHandoff(hostID: hostID)
+        guard !AgentForkConfiguration.orderedSources(
+            panes: [memberPane],
+            focusedPaneID: memberPane.paneId,
+            hostSupportsHandoff: supportsHandoff
+        ).isEmpty else {
+            return
+        }
+        pendingAgentFork = agentForkConfiguration(
+            panes: [memberPane],
+            hostID: hostID,
+            focusedPaneID: memberPane.paneId,
+            bindToWorkspaceRoomID: roomID
+        )
+    }
+
+    private func workspaceRoomForkShortcutTarget(for roomID: UUID) -> AgentForkShortcut.Target? {
         guard
             !isPresentingRoomPicker, pendingAgentFork == nil, !isCreatingAgentTab, !isQuickForkPending,
-            let route = activeProjectRoute(for: projectID), route.isOnline else { return nil }
-        return { @MainActor in
-            forkProjectRoute(route, projectID: projectID)
+            let route = activeWorkspaceRoomRoute(for: roomID),
+            let memberPane = workspaceRoomMemberPane(for: route) else { return nil }
+        let hostID: String? = route.host == .local ? nil : route.pairID
+        if let hostID {
+            guard
+                agentForkUnavailableReason(hostID: hostID) == nil,
+                coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsAgentForkInheritance == true else {
+                return nil
+            }
+        }
+        guard
+            let source = AgentForkConfiguration.orderedSources(panes: [memberPane], focusedPaneID: memberPane.paneId).first,
+            source.paneID == memberPane.paneId else { return nil }
+        let name = windowTabLabel(windowName: memberPane.windowName, windowIndex: memberPane.windowIndex)
+        let inputState = hostID.flatMap { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.workspaceInputState }
+        let state = roomWorkbenchRegistry.state(for: roomID)
+        return .init(
+            source: source,
+            tabName: name,
+            hostID: hostID,
+            inputState: inputState,
+            sourceOnRight: state.isSplit && state.focusedSide == .right,
+            wasSplit: state.isSplit,
+            opensInSplit: settings.openQuickForkInSplit,
+            focusedPaneID: memberPane.paneId
+        )
+    }
+
+    private func workspaceRoomForkShortcutAction(for roomID: UUID) -> (@MainActor () -> Void)? {
+        guard workspaceRoomForkShortcutTarget(for: roomID) != nil else { return nil }
+        return AgentForkShortcut.action(resolve: { workspaceRoomForkShortcutTarget(for: roomID) }) { target, request in
+            guard let active = QuickForkProgressState.begin(
+                current: quickForkProgress,
+                sourceTabName: target.tabName,
+                opensInSplit: target.opensInSplit
+            ) else { return }
+            recordUserTabSelection()
+            let origin = target.origin
+            let scope = quickForkScope(hostID: origin.hostID, source: target.source)
+            coordinator.detachedWindows.quickForkWindowGuard.begin(
+                requestID: active.id,
+                hostID: scope.hostID,
+                sessionName: scope.sessionName,
+                serverID: scope.serverID,
+                sessionID: scope.sessionID,
+                expectedWindowName: request.windowName
+            )
+            quickForkTracking = QuickForkTracking(
+                requestID: active.id,
+                origin: origin,
+                initialSnapshot: currentQuickForkInteractionSnapshot()
+            )
+            quickForkProgress = active
+            Task {
+                defer {
+                    coordinator.detachedWindows.quickForkWindowGuard.end(requestID: active.id)
+                }
+                do {
+                    let outcome = try await createAgentFork(
+                        request,
+                        hostID: target.hostID,
+                        inputState: target.inputState,
+                        quickForkOrigin: origin,
+                        quickForkRequestID: active.id,
+                        bindToWorkspaceRoomID: roomID
+                    )
+                    if quickForkTracking?.requestID == active.id {
+                        quickForkTracking?.isInFlight = false
+                    }
+                    quickForkProgress = QuickForkProgressState.finish(
+                        current: quickForkProgress,
+                        requestID: active.id,
+                        outcome: outcome
+                    )
+                } catch is CancellationError {
+                    if quickForkTracking?.requestID == active.id {
+                        quickForkTracking = nil
+                    }
+                    quickForkProgress = QuickForkProgressState.fail(
+                        current: quickForkProgress,
+                        requestID: active.id
+                    )
+                } catch {
+                    if quickForkTracking?.requestID == active.id {
+                        quickForkTracking = nil
+                    }
+                    quickForkProgress = QuickForkProgressState.fail(
+                        current: quickForkProgress,
+                        requestID: active.id
+                    )
+                    attachError = error.localizedDescription
+                }
+            }
         }
     }
 
-    private func projectRoomTabsState(for route: ProjectPaneRoute) -> RoomFileTabsState? {
+    private func workspaceRoomTabsState(for route: WorkspaceRoomPaneRoute) -> RoomFileTabsState? {
         guard let sessionName = route.sessionName else { return nil }
         if route.host == .local {
             return roomFileTabsStates[sessionName]
@@ -6490,9 +7982,9 @@ public struct MainView: View {
         return remoteRoomTabsStates[remoteTabsKey(hostId: pairID, sessionName: sessionName)]
     }
 
-    private func projectCompanionTabs(for route: ProjectPaneRoute) -> [ProjectCompanionTabItem] {
-        guard let tabs = projectRoomTabsState(for: route) else { return [] }
-        var items: [ProjectCompanionTabItem] = []
+    private func workspaceRoomCompanionTabs(for route: WorkspaceRoomPaneRoute) -> [WorkspaceRoomCompanionTabItem] {
+        guard let tabs = workspaceRoomTabsState(for: route) else { return [] }
+        var items: [WorkspaceRoomCompanionTabItem] = []
         let matchesPane: (String?, String?) -> Bool = { sourcePaneID, originWindowID in
             if let sourcePaneID, let routePane = route.tmuxPaneID {
                 return sourcePaneID == routePane
@@ -6504,7 +7996,7 @@ public struct MainView: View {
         }
         for (_, tab) in tabs.directoryTabs.sorted(by: { $0.key.uuidString < $1.key.uuidString })
             where matchesPane(tab.sourcePaneID, nil) {
-            items.append(ProjectCompanionTabItem(
+            items.append(WorkspaceRoomCompanionTabItem(
                 selection: .file(tab.id),
                 title: tab.title.isEmpty ? "Files" : tab.title,
                 kind: .files
@@ -6519,7 +8011,7 @@ public struct MainView: View {
                 nil
             }
             guard matchesPane(nil, originWindowID) else { continue }
-            items.append(ProjectCompanionTabItem(
+            items.append(WorkspaceRoomCompanionTabItem(
                 selection: .file(tab.id),
                 title: tab.name.isEmpty ? "File" : tab.name,
                 kind: .files
@@ -6527,7 +8019,7 @@ public struct MainView: View {
         }
         for tab in tabs.openBrowserTabs where matchesPane(tab.sourcePaneID, tab.originWindowId) {
             let isSim = tab.isSimulator || tabs.simulatorStates[tab.id] != nil || tabs.remoteSimulatorTabs[tab.id] != nil
-            items.append(ProjectCompanionTabItem(
+            items.append(WorkspaceRoomCompanionTabItem(
                 selection: isSim ? .simulator(tab.id) : .browser(tab.id),
                 title: tab.tabLabel.isEmpty ? (isSim ? "Simulator" : "Browser") : tab.tabLabel,
                 kind: isSim ? .simulator : .browser
@@ -6536,8 +8028,8 @@ public struct MainView: View {
         return items
     }
 
-    private func latestProjectCompanion(for route: ProjectPaneRoute) -> ProjectCompanionSelection? {
-        guard let tabs = projectRoomTabsState(for: route) else { return nil }
+    private func latestWorkspaceRoomCompanion(for route: WorkspaceRoomPaneRoute) -> WorkspaceRoomCompanionSelection? {
+        guard let tabs = workspaceRoomTabsState(for: route) else { return nil }
         if let fileID = tabs.selectedFileTabId {
             return .file(fileID)
         }
@@ -6548,10 +8040,10 @@ public struct MainView: View {
         return nil
     }
 
-    private func openProjectCompanion(
-        for route: ProjectPaneRoute,
-        kind: ProjectCompanionTabKind
-    ) -> ProjectCompanionSelection? {
+    private func openWorkspaceRoomCompanion(
+        for route: WorkspaceRoomPaneRoute,
+        kind: WorkspaceRoomCompanionTabKind
+    ) -> WorkspaceRoomCompanionSelection? {
         guard let sessionName = route.sessionName else { return nil }
         let resourceKind: ResourceTabKind = switch kind {
         case .files: .files
@@ -6562,14 +8054,14 @@ public struct MainView: View {
             resourceKind,
             hostID: route.pairID,
             sessionName: sessionName,
-            expectedSessionID: route.roomID
+            expectedSessionID: route.directorySessionID
         )
-        return latestProjectCompanion(for: route)
+        return latestWorkspaceRoomCompanion(for: route)
     }
 
-    private func closeProjectCompanion(
-        for route: ProjectPaneRoute,
-        selection: ProjectCompanionSelection
+    private func closeWorkspaceRoomCompanion(
+        for route: WorkspaceRoomPaneRoute,
+        selection: WorkspaceRoomCompanionSelection
     ) {
         guard let sessionName = route.sessionName else { return }
         switch selection {
@@ -6591,11 +8083,11 @@ public struct MainView: View {
         }
     }
 
-    private func projectCompanionContent(
-        for route: ProjectPaneRoute,
-        selection: ProjectCompanionSelection
+    private func workspaceRoomCompanionContent(
+        for route: WorkspaceRoomPaneRoute,
+        selection: WorkspaceRoomCompanionSelection
     ) -> AnyView {
-        guard let sessionName = route.sessionName, let tabs = projectRoomTabsState(for: route) else {
+        guard let sessionName = route.sessionName, let tabs = workspaceRoomTabsState(for: route) else {
             return AnyView(EmptyView())
         }
         if route.host == .local {
@@ -6705,7 +8197,7 @@ public struct MainView: View {
                             },
                             onRequestClose: { closeRemoteBrowserTab(id, hostId: pairID, sessionName: sessionName) }
                         )
-                        .id("project-remote-\(id)")
+                        .id("room-remote-\(id)")
                     )
                 }
             }
@@ -6713,30 +8205,8 @@ public struct MainView: View {
         return AnyView(ContentUnavailableView("Resource Unavailable", symbol: .exclamationmarkTriangle, description: "This linked resource is no longer open."))
     }
 
-    private func openProjectRouteInRoom(_ route: ProjectPaneRoute) {
-        coordinator.activeWorkspaceMode = .room
-        if route.host == .local {
-            guard let sessionName = route.sessionName, let room = tmuxService.room(named: sessionName) else { return }
-            selectLocalRoom(room)
-            if
-                let tmuxPaneID = route.tmuxPaneID,
-                let window = tmuxService.windows.first(where: { $0.panes.contains { $0.paneId == tmuxPaneID } }) {
-                selectedWindow = window
-            }
-        } else if let pairID = route.pairID, let sessionName = route.sessionName {
-            let hostName = settings.pairedHosts.first(where: { $0.id == pairID })?.displayName ?? route.hostDisplayName
-            selectRemoteRoom(.init(hostId: pairID, hostName: hostName, sessionName: sessionName))
-            selectedWindow = nil
-            if
-                let tmuxPaneID = route.tmuxPaneID,
-                let window = coordinator.remoteRoomStore?.windows(for: pairID).first(where: { $0.panes.contains { $0.paneId == tmuxPaneID } }) {
-                selectedRemoteWindowId = window.id
-            }
-        }
-    }
-
     @ViewBuilder
-    private func projectNewAgentSheetContent(target: ProjectAgentCreationTarget) -> some View {
+    private func workspaceRoomNewAgentSheetContent(target: WorkspaceRoomAgentCreationTarget) -> some View {
         if let remoteHost = target.remoteHost {
             let store = coordinator.remoteRoomStore
             let connection = coordinator.viewerConnectionManager?.connection(for: remoteHost.id)
@@ -6746,9 +8216,9 @@ public struct MainView: View {
                 isLoadingProjects: false,
                 creatingSelection: creatingSelection,
                 onCreate: { request in
-                    projectAgentCreationTarget = nil
+                    roomAgentCreationTarget = nil
                     Task {
-                        await createRemoteRoom(on: remoteHost, request: request, bindToProjectID: target.projectID)
+                        await createRemoteRoom(on: remoteHost, request: request, bindToWorkspaceRoomID: target.roomID)
                     }
                 },
                 launchAgents: store?.launchAgents(for: remoteHost.id) ?? [],
@@ -6768,8 +8238,8 @@ public struct MainView: View {
                 isLoadingProjects: isLoadingProjects,
                 creatingSelection: creatingSelection,
                 onCreate: { request in
-                    projectAgentCreationTarget = nil
-                    createNewRoom(request: request, bindToProjectID: target.projectID)
+                    roomAgentCreationTarget = nil
+                    createNewRoom(request: request, bindToWorkspaceRoomID: target.roomID)
                 },
                 launchAgents: localLaunchAgents,
                 directorySource: localDirectorySource,
@@ -6778,40 +8248,79 @@ public struct MainView: View {
         }
     }
 
-    private func bindCreatedAgentToProject(
+    @discardableResult
+    private func bindCreatedAgentToWorkspaceRoom(
         hostID: UUID,
         paneID: UUID,
         displayName: String,
-        projectID: UUID
-    ) async {
-        let store = coordinator.workspaceProjectStore
-        let projectName = store.project(id: projectID)?.name ?? "Project"
+        roomID: UUID,
+        openInRightSplit: Bool = false,
+        shouldPreserveUserFocus: (() -> Bool)? = nil
+    ) async -> Bool {
+        let store = coordinator.workspaceRoomStore
+        let roomName = store.room(id: roomID)?.name ?? "Room"
         do {
             try await store.assignMember(
                 hostID: hostID,
                 paneID: paneID,
-                to: projectID,
+                to: roomID,
                 enforceCurrentSource: false
             )
-            projectWorkbenchRegistry.state(for: projectID).select(AgentID(hostID: hostID, paneID: paneID))
-            coordinator.activeWorkspaceMode = .project(projectID)
+            let preserveUserFocus = shouldPreserveUserFocus?() == true
+            if !preserveUserFocus {
+                let state = roomWorkbenchRegistry.state(for: roomID)
+                let agentID = AgentID(hostID: hostID, paneID: paneID)
+                state.select(agentID, on: openInRightSplit ? .right : nil)
+                coordinator.activeWorkspaceMode = .room(roomID)
+            }
+            return preserveUserFocus
         } catch {
-            // Non-destructive bind failure handling (#5): Agent stays live in Rooms and can retry bind.
             store.recordPendingBind(
-                projectID: projectID,
-                projectName: projectName,
+                roomID: roomID,
+                roomName: roomName,
                 hostID: hostID,
                 paneID: paneID,
                 agentDisplayName: displayName,
                 error: error
             )
-            coordinator.activeWorkspaceMode = .project(projectID)
+            let preserveUserFocus = shouldPreserveUserFocus?() == true
+            if !preserveUserFocus {
+                coordinator.activeWorkspaceMode = .room(roomID)
+            }
+            return preserveUserFocus
         }
     }
 
     private func moveAgentTabMenu(_ pane: PaneState, pairID: String?) -> ContextMenuItem? {
         guard let options = agentTabMoveOptions(pane, pairID: pairID) else { return nil }
-        var items: [ContextMenuItem] = options.rooms.map { room in
+        let eligibleRooms: [ResourceRoom]
+        if pairID == nil {
+            let rawSourceDir = tmuxService.panes.first(where: { $0.paneId == pane.paneId })?.directoryPath ?? pane.currentPath
+            let sourceCanonical: String? = rawSourceDir
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { $0.isEmpty ? nil : HostDirectoryPath.canonicalize($0) }
+            eligibleRooms = options.rooms.filter { room in
+                if room.id == options.source.sessionID { return true }
+                guard let sourceCanonical else { return false }
+                let trimmed = room.directory.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return false }
+                return HostDirectoryPath.canonicalize(trimmed) == sourceCanonical
+            }
+        } else {
+            let rawSourceDir = options.rooms
+                .first(where: { $0.id == options.source.sessionID })?
+                .directory
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedSource = rawSourceDir.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).standardizedFileURL.path }
+            eligibleRooms = options.rooms.filter { room in
+                if room.id == options.source.sessionID { return true }
+                guard let normalizedSource else { return false }
+                let trimmed = room.directory.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return false }
+                return URL(fileURLWithPath: trimmed).standardizedFileURL.path == normalizedSource
+            }
+        }
+        var items: [ContextMenuItem] = eligibleRooms.map { room in
             if room.id == options.source.sessionID {
                 return .button(title: room.name, symbol: .checkmark, isEnabled: false) { }
             }
@@ -6996,16 +8505,25 @@ public struct MainView: View {
             defer { isCreatingTerminal = false }
             do {
                 let newWindowID: String
+                var routedSessionName: String?
                 if let hostID, let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient {
                     let response = try await client.sendCommand(CreateTmuxWindow(sessionName: sessionName, workingDirectory: directory, resourceSessionID: client.resourceRooms.first { $0.name == sessionName }?.id), paneId: "", inputBinding: remoteBinding).get()
                     guard let paneID = response.paneId else { throw ViewerRelayClientError.commandFailed("The Host did not return the new terminal.") }
+                    let actualSessionName = response.sessionName ?? sessionName
+                    let routedToDirectorySession = actualSessionName != sessionName
+                    if routedToDirectorySession {
+                        routedSessionName = actualSessionName
+                    }
                     await client.requestSessionState()
                     var found: String?
                     for _ in 0..<20 {
-                        if client.resourceRooms.first(where: { $0.name == sessionName }) == nil {
+                        if !routedToDirectorySession, client.resourceRooms.first(where: { $0.name == sessionName }) == nil {
                             _ = try remoteBinding.expectedPane(current: client.workspaceInputState.sessionBinding(name: sessionName))
                         }
-                        found = coordinator.remoteRoomStore?.windows(for: hostID).first { $0.panes.contains { $0.paneId == paneID } }?.stableId
+                        found = coordinator.remoteRoomStore?.windows(for: hostID).first {
+                            (!routedToDirectorySession || $0.sessionName == actualSessionName)
+                                && $0.panes.contains { $0.paneId == paneID }
+                        }?.stableId
                         if found != nil {
                             break
                         }
@@ -7016,25 +8534,82 @@ public struct MainView: View {
                 } else if hostID == nil {
                     let resourceID = coordinator.resourceRooms.sessions.first { $0.name == sessionName }?.id
                     guard localIdentity != nil || resourceID != nil else { throw ViewerRelayClientError.commandFailed("Room identity is not available yet. Try again after discovery.") }
-                    let paneID = try await tmuxService.newWindow(sessionName: sessionName, workingDirectory: directory, expectedWorkspacePane: localIdentity, resourceSessionID: resourceID)
+                    let routesToDistinctDirectory = TmuxWindowCreation.routesToDistinctDirectory(
+                        sessionName: sessionName,
+                        workingDirectory: directory,
+                        resourceSessionID: resourceID,
+                        tmux: tmuxService
+                    )
+                    let paneID: String
+                    let expectedRoutedSession: String?
+                    let expectedRoutedServerID: String?
+                    if routesToDistinctDirectory, let directory {
+                        let created = try await tmuxService.createOrReuseDirectoryPane(
+                            workingDirectory: directory,
+                            preferredBaseName: nil,
+                            width: 120,
+                            height: 40
+                        )
+                        paneID = created.paneId
+                        expectedRoutedSession = created.sessionName
+                        expectedRoutedServerID = created.serverID.isEmpty ? nil : created.serverID
+                        if created.sessionName != sessionName {
+                            routedSessionName = created.sessionName
+                        }
+                    } else {
+                        paneID = try await tmuxService.newWindow(
+                            sessionName: sessionName,
+                            workingDirectory: directory,
+                            expectedWorkspacePane: localIdentity,
+                            resourceSessionID: resourceID
+                        )
+                        expectedRoutedSession = nil
+                        expectedRoutedServerID = nil
+                    }
                     guard let window = await PaneSurfaceRetry.localWindow(containing: paneID, windows: { tmuxService.windows }, refresh: { _ = await tmuxService.refreshPanes() }) else {
                         throw ViewerRelayClientError.commandFailed("Terminal created but not visible yet. Select it from the tab bar.")
                     }
-                    guard
-                        window.panes.contains(where: { pane in
-                            if let localIdentity {
-                                return pane.workspaceIdentity?.isSameSession(as: localIdentity) == true
-                            }
-                            return pane.workspaceIdentity?.sessionID == resourceID
-                        }) else {
-                        throw ViewerRelayClientError.commandFailed("The room changed while creating the terminal. Select the restored room.")
+                    if let expectedRoutedSession {
+                        guard
+                            window.sessionName == expectedRoutedSession,
+                            window.panes.contains(where: { pane in
+                                pane.paneId == paneID
+                                    && (expectedRoutedServerID == nil || pane.workspaceIdentity?.serverID == expectedRoutedServerID)
+                            }) else {
+                            throw ViewerRelayClientError.commandFailed("The directory changed while creating the terminal. Select the restored directory.")
+                        }
+                    } else {
+                        guard
+                            window.panes.contains(where: { pane in
+                                if let localIdentity {
+                                    return pane.workspaceIdentity?.isSameSession(as: localIdentity) == true
+                                }
+                                return pane.workspaceIdentity?.sessionID == resourceID
+                            }) else {
+                            throw ViewerRelayClientError.commandFailed("The room changed while creating the terminal. Select the restored room.")
+                        }
                     }
                     newWindowID = window.stableId
                 } else {
                     return
                 }
                 adoptCreatedWindow(hostID: hostID, windowID: newWindowID)
-                guard sidebarRoomSelection.wrappedValue == selection, targetsRightPane == onRight else { return }
+                guard sidebarRoomSelection.wrappedValue == selection else { return }
+                if let routedSessionName {
+                    if let hostID, let remoteRoom = coordinator.remoteRoomStore?.room(named: routedSessionName, hostId: hostID) {
+                        selectRemoteRoom(.init(
+                            hostId: hostID,
+                            hostName: selectedRemoteRoom?.hostName ?? hostID,
+                            sessionName: remoteRoom.sessionName
+                        ))
+                        selectTerminalWindow(stableId: newWindowID)
+                    } else if hostID == nil, let targetRoom = tmuxService.sessions.first(where: { $0.sessionName == routedSessionName }) {
+                        selectLocalRoom(targetRoom)
+                        selectTerminalWindow(stableId: newWindowID)
+                    }
+                    return
+                }
+                guard targetsRightPane == onRight else { return }
                 if onRight {
                     if hostID == nil, detachedWorkspace == nil, let tabs, let sessionName = currentLocalRoomName {
                         tabStore.userDidSelectTab(hostID: nil, session: sessionName)
@@ -7498,9 +9073,8 @@ public struct MainView: View {
         case .closeMainWindowTab:
             break
         }
-        // #10: In Project mode, Cmd-W must never close the hidden Room's tabs or the main window.
-        if let projectID = activeProjectID {
-            let state = projectWorkbenchRegistry.state(for: projectID)
+        if let roomID = activeWorkspaceRoomID {
+            let state = roomWorkbenchRegistry.state(for: roomID)
             if state.isSplit {
                 state.closeSplit()
             }
@@ -7551,7 +9125,10 @@ public struct MainView: View {
             return
         }
         // The legacy file explorer has no close action.
-        guard let window = selectedWindow else { return }
+        guard
+            let session = currentLocalRoom(),
+            let selected = selectedWindow,
+            let window = session.windows.first(where: { $0.stableId == selected.stableId }) else { return }
         guard !fileBrowserActiveWindowIds.contains(window.id) else { return }
         requestCloseWindow(window)
     }
@@ -7884,7 +9461,7 @@ public struct MainView: View {
     /// button and session navigation.
     private func selectLocalRoom(_ session: LocalRoom) {
         if detachedWorkspace == nil {
-            coordinator.activeWorkspaceMode = .room
+            coordinator.activeWorkspaceMode = .directorySession
         }
         if selectedRemoteRoom != nil || currentLocalRoomName != session.sessionName {
             noteQuickForkUserNavigation()
@@ -7920,7 +9497,7 @@ public struct MainView: View {
                     || connection?.hostSubscriptionInactive == true
                     || connection?.relayClient.relayAccessRestriction != nil
                 let sorted = RoomSortData.sortedRemoteRooms(
-                    roomStore.rooms(for: host.id),
+                    unassignedRemoteRooms(for: host.id),
                     mode: settings.sidebarSortMode,
                     sidebarFields: settings.sidebarFields,
                     sidebarTerminalFields: settings.sidebarTerminalFields,
@@ -7936,8 +9513,10 @@ public struct MainView: View {
             }
         }
 
+        let workspaceRoomIDs = MacWorkspaceRoomRouteResolver.orderedRooms(coordinator.workspaceRoomStore.rooms).map(\.id)
         let items = SidebarRoomCycling.visibleOrder(
             groupingMode: settings.effectiveSidebarGroupingMode,
+            workspaceRooms: workspaceRoomIDs,
             pinnedRooms: pinnedSelections,
             activeRooms: activeSelections,
             recentRooms: recentSelections,
@@ -7951,6 +9530,8 @@ public struct MainView: View {
 
     private func sidebarSelection(for payload: MacSidebarRoomPayload) -> SidebarRoomSelection {
         switch payload {
+        case let .workspaceRoom(room):
+            .workspaceRoom(id: room.id)
         case let .local(session):
             .local(sessionName: session.sessionName)
         case let .remote(host, room):
@@ -7987,6 +9568,10 @@ public struct MainView: View {
         }
 
         switch next.selection {
+        case let .workspaceRoom(roomID):
+            coordinator.activeWorkspaceMode = .room(roomID)
+            sidebarCycleSession = cycle
+            scrollToWindowId = next.scrollID
         case let .local(sessionName):
             guard let session = tmuxService.room(named: sessionName) else {
                 sidebarCycleSession = nil
@@ -9526,14 +11111,21 @@ public struct MainView: View {
         guard
             let roomStore = coordinator.remoteRoomStore,
             coordinator.viewerWorkspaceRecovery.allowsRendering(hostID: hostId, session: sessionName, store: tabStore) else { return [] }
-        return roomStore.windows(for: hostId)
+        let all = roomStore.windows(for: hostId)
             .filter { $0.sessionName == sessionName }
             .sorted { $0.windowIndex < $1.windowIndex }
+        guard
+            detachedWorkspace == nil,
+            !claimedWorkspaceAgentIDs.isEmpty,
+            let hostUUID = roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID else {
+            return all
+        }
+        return all.compactMap { $0.excludingClaimedPanes(hostID: hostUUID, claimedAgentIDs: claimedWorkspaceAgentIDs) }
     }
 
     private func selectRemoteRoom(_ selection: RemoteRoomSelection) {
         if detachedWorkspace == nil {
-            coordinator.activeWorkspaceMode = .room
+            coordinator.activeWorkspaceMode = .directorySession
         }
         if selectedRemoteRoom != selection {
             noteQuickForkUserNavigation()
@@ -10313,31 +11905,122 @@ public struct MainView: View {
         _ window: TmuxWindow,
         hostId: String,
         skipArchive: Bool = false,
-        archiveNote: String? = nil
+        archiveNote: String? = nil,
+        expectedSourceToken: WorkspaceRoomSourceToken? = nil
     ) {
+        let liveSourceToken = coordinator.workspaceRoomStore.captureSourceToken()
+        if let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
+            expected: expectedSourceToken,
+            current: liveSourceToken
+        ) {
+            attachError = sourceError
+            return
+        }
+        let sourceToken = expectedSourceToken ?? liveSourceToken
         guard ownsTerminal(hostID: hostId, windowID: window.stableId) else { return }
         guard let manager = coordinator.viewerConnectionManager else { return }
+        let effectiveWindow: TmuxWindow
+        if detachedWorkspace == nil {
+            guard
+                let visible = remoteRoomWindows(hostId: hostId, sessionName: window.sessionName).first(where: { $0.stableId == window.stableId }),
+                !visible.panes.isEmpty else {
+                attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                return
+            }
+            effectiveWindow = visible
+        } else {
+            effectiveWindow = window
+        }
+        let unfilteredWindows = coordinator.remoteRoomStore?.windows(for: hostId).filter { $0.sessionName == effectiveWindow.sessionName } ?? []
+        let physicalWindow = unfilteredWindows.first { $0.stableId == effectiveWindow.stableId }
+        let sharesWindowWithOtherPanes = (physicalWindow?.panes.count ?? effectiveWindow.panes.count) > effectiveWindow.panes.count
+            || physicalWindowHasClaimedPanes(hostID: hostId, sessionName: effectiveWindow.sessionName, windowStableID: effectiveWindow.stableId)
+        if sharesWindowWithOtherPanes {
+            guard
+                effectiveWindow.panes.count == 1,
+                let onlyPane = effectiveWindow.panes.first,
+                !isPaneClaimedByWorkspaceRoom(hostID: hostId, paneID: onlyPane.workspaceIdentity?.paneID),
+                let client = manager.connection(for: hostId)?.relayClient,
+                client.hostSupportsWorkspaceRooms else {
+                attachError = "This window is shared with an Agent in another Room and cannot be closed as a whole."
+                return
+            }
+            let paneBinding = client.workspaceInputState.binding(paneID: onlyPane.paneId)
+            guard case .pane = paneBinding else {
+                attachError = "Cannot verify this Agent's pane identity yet. Refresh and try again."
+                return
+            }
+            let target = CloseConfirmation.Target.remotePane(paneID: onlyPane.paneId, window: effectiveWindow, hostId: hostId, binding: paneBinding)
+            Task {
+                let spec = CheckRunningProcesses(target: .window(effectiveWindow.stableId))
+                let result = await manager.sendCommand(spec, paneId: "", hostId: hostId, inputBinding: client.workspaceInputState.windowBinding(target: effectiveWindow.stableId))
+                guard coordinator.workspaceRoomStore.captureSourceToken() == sourceToken else {
+                    attachError = "Active Room storage changed while closing. Verify Room membership and try again."
+                    return
+                }
+                guard ownsTerminal(hostID: hostId, windowID: effectiveWindow.stableId) else { return }
+                guard !isPaneClaimedByWorkspaceRoom(hostID: hostId, paneID: onlyPane.workspaceIdentity?.paneID) else {
+                    attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                    return
+                }
+                switch result {
+                case let .success(response):
+                    let processes = (response.runningProcesses ?? []).filter { $0.paneIndex == onlyPane.paneIndex }
+                    if processes.isEmpty {
+                        performClose(target, skipArchive: skipArchive, archiveNote: archiveNote, expectedSourceToken: sourceToken)
+                    } else {
+                        closeConfirmation = CloseConfirmation(
+                            target: target,
+                            runningProcesses: processes,
+                            closesLastWindow: false,
+                            skipArchive: skipArchive,
+                            archiveNote: archiveNote,
+                            sourceToken: sourceToken
+                        )
+                    }
+                case let .failure(error):
+                    attachError = error.localizedDescription
+                }
+            }
+            return
+        }
         let binding = manager.connection(for: hostId)?.relayClient.workspaceInputState.windowBinding(target: window.stableId) ?? .unavailable
         let sessionBinding = manager.connection(for: hostId)?.relayClient.workspaceInputState.sessionBinding(name: window.sessionName) ?? .unavailable
         let target = CloseConfirmation.Target.remoteWindow(window, hostId: hostId, binding: binding)
         Task {
             let spec = CheckRunningProcesses(target: .window(window.stableId))
             let result = await manager.sendCommand(spec, paneId: "", hostId: hostId, inputBinding: binding)
+            guard coordinator.workspaceRoomStore.captureSourceToken() == sourceToken else {
+                attachError = "Active Room storage changed while closing. Verify Room membership and try again."
+                return
+            }
             guard ownsTerminal(hostID: hostId, windowID: window.stableId) else { return }
             switch result {
             case let .success(response):
                 let processes = response.runningProcesses ?? []
-                let windows = remoteRoomWindows(hostId: hostId, sessionName: window.sessionName)
-                let closesSession = windows.count == 1 && windows.first?.stableId == window.stableId && !hasIndependentResources(hostID: hostId, sessionName: window.sessionName)
+                let liveUnfiltered = coordinator.remoteRoomStore?.windows(for: hostId).filter { $0.sessionName == window.sessionName } ?? []
+                let closesSession = liveUnfiltered.count == 1
+                    && liveUnfiltered.first?.stableId == window.stableId
+                    && !sessionHasClaimedPanes(hostID: hostId, sessionName: window.sessionName)
+                    && !hasIndependentResources(hostID: hostId, sessionName: window.sessionName)
                 if processes.isEmpty, !closesSession {
-                    performClose(target, skipArchive: skipArchive, archiveNote: archiveNote)
+                    performClose(target, skipArchive: skipArchive, archiveNote: archiveNote, expectedSourceToken: sourceToken)
                 } else {
+                    let frozenRemotePaneIDs = Array(Set(window.panes.map(\.paneId))).sorted()
                     closeConfirmation = CloseConfirmation(
-                        target: closesSession ? .remoteSession(sessionName: window.sessionName, hostId: hostId, binding: sessionBinding) : target,
+                        target: closesSession
+                            ? .remoteSession(
+                                sessionName: window.sessionName,
+                                hostId: hostId,
+                                binding: sessionBinding,
+                                confirmedPaneIDs: frozenRemotePaneIDs
+                            )
+                            : target,
                         runningProcesses: processes,
                         closesLastWindow: closesSession,
                         skipArchive: skipArchive,
-                        archiveNote: archiveNote
+                        archiveNote: archiveNote,
+                        sourceToken: sourceToken
                     )
                 }
             case let .failure(error):
@@ -10347,25 +12030,59 @@ public struct MainView: View {
     }
 
     private func requestCloseRemoteRoom(_ sessionName: String, hostId: String) {
-        if let session = coordinator.viewerConnectionManager?.connection(for: hostId)?.relayClient.resourceRooms.first(where: { $0.name == sessionName }) {
-            closeConfirmation = .init(target: .resourceRoom(session, hostID: hostId), runningProcesses: [])
+        let sourceToken = coordinator.workspaceRoomStore.captureSourceToken()
+        let binding = coordinator.viewerConnectionManager?.connection(for: hostId)?.relayClient.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
+        let resolvedResource = coordinator.viewerConnectionManager?.connection(for: hostId)?.relayClient.resourceRooms.first(where: { $0.name == sessionName })
+        let resolvedSessionID = resolvedResource?.id ?? binding.workspaceIdentity?.sessionID
+        if sessionHasClaimedPanes(hostID: hostId, sessionID: resolvedSessionID, sessionName: sessionName) {
+            attachError = "This directory still contains Agents belonging to a Room and cannot be closed as a whole. Close individual unassigned tabs instead."
+            return
+        }
+        let confirmedPaneIDs: [String] = {
+            let panes = coordinator.remoteRoomStore?.panes(for: hostId) ?? []
+            let matched: [PaneState] = if let resolvedSessionID {
+                panes.filter { $0.workspaceIdentity?.sessionID == resolvedSessionID }
+            } else {
+                panes.filter { $0.sessionName == sessionName }
+            }
+            return Array(Set(matched.map(\.paneId))).sorted()
+        }()
+        if let session = resolvedResource {
+            closeConfirmation = .init(
+                target: .resourceRoom(session, hostID: hostId, confirmedPaneIDs: confirmedPaneIDs),
+                runningProcesses: [],
+                sourceToken: sourceToken
+            )
             return
         }
         guard let manager = coordinator.viewerConnectionManager else { return }
-        let binding = manager.connection(for: hostId)?.relayClient.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
-        let target = CloseConfirmation.Target.remoteSession(sessionName: sessionName, hostId: hostId, binding: binding)
+        let target = CloseConfirmation.Target.remoteSession(
+            sessionName: sessionName,
+            hostId: hostId,
+            binding: binding,
+            confirmedPaneIDs: confirmedPaneIDs
+        )
         Task {
             let spec = CheckRunningProcesses(target: .session(sessionName))
             let result = await manager.sendCommand(spec, paneId: "", hostId: hostId, inputBinding: binding)
+            guard coordinator.workspaceRoomStore.captureSourceToken() == sourceToken else {
+                attachError = "Active Room storage changed while closing. Verify Room membership and try again."
+                return
+            }
+            guard !sessionHasClaimedPanes(hostID: hostId, sessionID: binding.workspaceIdentity?.sessionID, sessionName: sessionName) else {
+                attachError = "This directory now contains Agents belonging to a Room and cannot be closed as a whole."
+                return
+            }
             switch result {
             case let .success(response):
                 let processes = response.runningProcesses ?? []
                 if processes.isEmpty {
-                    performClose(target)
+                    performClose(target, expectedSourceToken: sourceToken)
                 } else {
                     closeConfirmation = CloseConfirmation(
                         target: target,
-                        runningProcesses: processes
+                        runningProcesses: processes,
+                        sourceToken: sourceToken
                     )
                 }
             case let .failure(error):
@@ -10377,32 +12094,71 @@ public struct MainView: View {
     private func performClose(
         _ target: CloseConfirmation.Target,
         skipArchive: Bool = false,
-        archiveNote: String? = nil
+        archiveNote: String? = nil,
+        expectedSourceToken: WorkspaceRoomSourceToken? = nil
     ) {
+        let frozenSourceToken = expectedSourceToken ?? coordinator.workspaceRoomStore.captureSourceToken()
         Task {
             do {
+                if let expectedSourceToken, coordinator.workspaceRoomStore.captureSourceToken() != expectedSourceToken {
+                    attachError = "Active Room storage changed while closing. Verify Room membership and try again."
+                    return
+                }
+                let callerSourceKey = frozenSourceToken.sourceKey
                 switch target {
-                case let .resourceRoom(session, hostID):
+                case let .resourceRoom(session, hostID, confirmedPaneIDs):
+                    guard !sessionHasClaimedPanes(hostID: hostID, sessionID: session.id, sessionName: session.name) else {
+                        attachError = "This directory contains Agents belonging to a Room and cannot be closed as a whole."
+                        return
+                    }
                     if let hostID, let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient {
                         let supportsArchive = hostSupportsArchivedAgents(hostID: hostID)
                         _ = try await ResourceTabClient.request(
                             .init(
                                 sessionID: session.id,
                                 operation: .closeSession,
-                                skipArchive: (supportsArchive && skipArchive) ? true : nil
+                                skipArchive: (supportsArchive && skipArchive) ? true : nil,
+                                expectedPaneIDs: confirmedPaneIDs,
+                                workspaceSourceKey: callerSourceKey
                             ),
                             client: client
                         )
                         await client.requestSessionState()
                     } else if hostID == nil {
-                        try await coordinator.closeResourceRoom(session, skipArchive: skipArchive)
+                        try await coordinator.closeResourceRoom(
+                            session,
+                            skipArchive: skipArchive,
+                            expectedPaneIDs: confirmedPaneIDs,
+                            workspaceSourceKey: callerSourceKey,
+                            expectedSourceToken: frozenSourceToken
+                        )
                     }
-                case let .session(sessionName, identity):
+                case let .session(sessionName, identity, confirmedPaneIDs):
+                    guard !sessionHasClaimedPanes(hostID: nil, sessionID: identity.sessionID, sessionName: sessionName) else {
+                        attachError = "This directory contains Agents belonging to a Room and cannot be closed as a whole."
+                        return
+                    }
+                    let guards = coordinator.makeCloseMembershipGuards(
+                        callerSourceKey: callerSourceKey,
+                        expectedSourceToken: frozenSourceToken
+                    ) { [coordinator] authority, snapshot in
+                        try coordinator.verifyLocalSessionUnclaimedForClose(
+                            sessionID: identity.sessionID,
+                            sessionName: sessionName,
+                            authority: authority,
+                            snapshot: snapshot
+                        )
+                    }
+                    try await guards.refresh()
+                    try guards.check()
                     try await tmuxService.killSession(
                         sessionName,
                         expectedWorkspacePane: identity,
                         skipArchive: skipArchive,
-                        archiveNote: archiveNote
+                        archiveNote: archiveNote,
+                        expectedPaneIDs: confirmedPaneIDs.isEmpty ? nil : confirmedPaneIDs,
+                        refreshBeforePhysicalCloseCheck: guards.refresh,
+                        beforePhysicalCloseCheck: guards.check
                     )
                     if selectedRemoteRoom == nil, selectedLocalRoomName == sessionName {
                         selectedWindow = nil
@@ -10410,25 +12166,126 @@ public struct MainView: View {
                     }
                 case let .window(window, identity):
                     guard ownsTerminal(hostID: nil, windowID: window.stableId) else { return }
+                    let liveWindow = tmuxService.windows.first { candidate in
+                        if candidate.panes.contains(where: { $0.workspaceIdentity?.windowID == identity.windowID }) {
+                            return true
+                        }
+                        return candidate.sessionName == window.sessionName && candidate.stableId == window.stableId
+                    }
+                    guard
+                        !physicalWindowHasClaimedPanes(
+                            hostID: nil,
+                            sessionName: window.sessionName,
+                            windowStableID: window.stableId,
+                            windowID: identity.windowID
+                        ),
+                        liveWindow.map({ Set($0.panes.map(\.paneId)) == Set(window.panes.map(\.paneId)) }) ?? false else {
+                        attachError = "This window changed while closing and cannot be closed as a whole. Reopen the close menu and try again."
+                        return
+                    }
+                    let confirmedWindowPaneIDs = Array(Set(window.panes.map(\.paneId))).sorted()
+                    let guards = coordinator.makeCloseMembershipGuards(
+                        callerSourceKey: callerSourceKey,
+                        expectedSourceToken: frozenSourceToken
+                    ) { [coordinator] authority, snapshot in
+                        try coordinator.verifyLocalWindowUnclaimedForClose(
+                            windowID: identity.windowID,
+                            windowTarget: window.stableId,
+                            sessionName: window.sessionName,
+                            authority: authority,
+                            snapshot: snapshot
+                        )
+                    }
+                    try await guards.refresh()
+                    try guards.check()
                     try await tmuxService.killWindow(
                         window.stableId,
                         expectedWorkspacePane: identity,
                         skipArchive: skipArchive,
-                        archiveNote: archiveNote
+                        archiveNote: archiveNote,
+                        expectedPaneCount: window.panes.count,
+                        expectedPaneIDs: confirmedWindowPaneIDs,
+                        refreshBeforePhysicalCloseCheck: guards.refresh,
+                        beforePhysicalCloseCheck: guards.check
                     )
                     // If the closed window was selected, select another window in the session
                     if selectedWindow?.stableId == window.stableId {
                         repairLocalLeftSelection(sessionName: window.sessionName)
                     }
+                case let .pane(paneID, window, identity, workspaceRoomID):
+                    if let workspaceRoomID {
+                        guard
+                            let localHostID = coordinator.workspaceRecovery?.hostID,
+                            coordinator.workspaceRoomStore.room(id: workspaceRoomID)?.contains(hostID: localHostID, paneID: identity.paneID) == true else {
+                            attachError = "This Agent is no longer a member of this Room."
+                            return
+                        }
+                    } else {
+                        guard ownsTerminal(hostID: nil, windowID: window.stableId) else { return }
+                        guard !isPaneClaimedByWorkspaceRoom(hostID: nil, paneID: identity.paneID) else {
+                            attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                            repairLocalLeftSelection(sessionName: window.sessionName)
+                            return
+                        }
+                    }
+                    let guards = coordinator.makeCloseMembershipGuards(
+                        callerSourceKey: callerSourceKey,
+                        expectedSourceToken: frozenSourceToken
+                    ) { [coordinator] authority, snapshot in
+                        try coordinator.verifyLocalPaneMembershipForClose(
+                            paneID: paneID,
+                            paneUUID: identity.paneID,
+                            expectedWorkspaceRoomID: workspaceRoomID,
+                            requireUnclaimedMembership: workspaceRoomID == nil,
+                            authority: authority,
+                            snapshot: snapshot
+                        )
+                    }
+                    try await guards.refresh()
+                    try guards.check()
+                    try await tmuxService.killPane(
+                        paneID,
+                        expectedWorkspacePane: identity,
+                        skipArchive: skipArchive,
+                        archiveNote: archiveNote,
+                        refreshBeforePhysicalCloseCheck: guards.refresh,
+                        beforePhysicalCloseCheck: guards.check
+                    )
+                    if selectedWindow?.stableId == window.stableId {
+                        repairLocalLeftSelection(sessionName: window.sessionName)
+                    }
                 case let .remoteWindow(window, hostId, binding):
                     guard ownsTerminal(hostID: hostId, windowID: window.stableId) else { return }
+                    let liveRemoteWindow = coordinator.remoteRoomStore?.windows(for: hostId).first { candidate in
+                        if
+                            let windowID = binding.workspaceIdentity?.windowID,
+                            candidate.panes.contains(where: { $0.workspaceIdentity?.windowID == windowID }) {
+                            return true
+                        }
+                        return candidate.sessionName == window.sessionName && candidate.stableId == window.stableId
+                    }
+                    guard
+                        !physicalWindowHasClaimedPanes(
+                            hostID: hostId,
+                            sessionName: window.sessionName,
+                            windowStableID: window.stableId,
+                            windowID: binding.workspaceIdentity?.windowID
+                        ),
+                        liveRemoteWindow.map({ Set($0.panes.map(\.paneId)) == Set(window.panes.map(\.paneId)) }) ?? false else {
+                        attachError = "This window changed while closing and cannot be closed as a whole. Reopen the close menu and try again."
+                        return
+                    }
                     guard let manager = coordinator.viewerConnectionManager else { return }
                     let supportsArchive = hostSupportsArchivedAgents(hostID: hostId)
+                    let confirmedRemotePaneIDs = Array(Set(window.panes.map(\.paneId))).sorted()
                     let result = await manager.sendCommand(
                         KillTmuxWindow(
                             windowId: window.stableId,
                             skipArchive: (supportsArchive && skipArchive) ? true : nil,
-                            archiveNote: supportsArchive ? archiveNote : nil
+                            archiveNote: supportsArchive ? archiveNote : nil,
+                            expectedPaneCount: window.panes.count,
+                            expectedPaneIDs: confirmedRemotePaneIDs,
+                            workspaceSourceKey: callerSourceKey
                         ),
                         paneId: "",
                         hostId: hostId,
@@ -10445,19 +12302,82 @@ public struct MainView: View {
                         }
                     } else if case let .failure(error) = result {
                         if !skipArchive, Self.isArchivePersistenceError(error) {
-                            pendingArchiveCloseFailure = PendingArchiveCloseFailure(message: error.localizedDescription, target: target)
+                            pendingArchiveCloseFailure = PendingArchiveCloseFailure(
+                                message: error.localizedDescription,
+                                target: target,
+                                sourceToken: frozenSourceToken
+                            )
                         } else {
                             attachError = error.localizedDescription
                         }
                     }
-                case let .remoteSession(sessionName, hostId, binding):
+                case let .remotePane(paneID, window, hostId, binding, workspaceRoomID):
+                    if let workspaceRoomID {
+                        guard
+                            let remoteHostID = coordinator.remoteRoomStore?.workspaceCatalogsByHost[hostId]?.scope.hostID,
+                            case let .pane(_, _, identity) = binding,
+                            coordinator.workspaceRoomStore.room(id: workspaceRoomID)?.contains(hostID: remoteHostID, paneID: identity.paneID) == true else {
+                            attachError = "This Agent is no longer a member of this Room."
+                            return
+                        }
+                    } else {
+                        guard ownsTerminal(hostID: hostId, windowID: window.stableId) else { return }
+                        if case let .pane(_, _, identity) = binding, isPaneClaimedByWorkspaceRoom(hostID: hostId, paneID: identity.paneID) {
+                            attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                            return
+                        }
+                    }
+                    guard let manager = coordinator.viewerConnectionManager else { return }
+                    let supportsArchive = hostSupportsArchivedAgents(hostID: hostId)
+                    let result = await manager.sendCommand(
+                        CloseTerminalTab(
+                            sessionName: window.sessionName,
+                            windowID: window.stableId,
+                            scope: .pane,
+                            paneID: paneID,
+                            expectedWorkspaceRoomID: workspaceRoomID,
+                            requireUnclaimedMembership: workspaceRoomID == nil ? true : nil,
+                            workspaceSourceKey: callerSourceKey,
+                            skipArchive: (supportsArchive && skipArchive) ? true : nil,
+                            archiveNote: supportsArchive ? archiveNote : nil
+                        ),
+                        paneId: paneID,
+                        hostId: hostId,
+                        inputBinding: binding
+                    )
+                    if case .success = result {
+                        if selectedRemoteRoom?.hostId == hostId, selectedRemoteWindow?.stableId == window.stableId {
+                            let rightIDs = remoteRoomTabsStates[remoteTabsKey(hostId: hostId, sessionName: window.sessionName)]?.rightSideWindowIds ?? []
+                            let remaining = selectedRemoteRoomWindows.filter {
+                                $0.stableId != window.stableId && ownsTerminal(hostID: hostId, windowID: $0.stableId) && !rightIDs.contains($0.stableId)
+                            }
+                            selectedRemoteWindowId = remaining.first?.id
+                        }
+                    } else if case let .failure(error) = result {
+                        if !skipArchive, Self.isArchivePersistenceError(error) {
+                            pendingArchiveCloseFailure = PendingArchiveCloseFailure(
+                                message: error.localizedDescription,
+                                target: target,
+                                sourceToken: frozenSourceToken
+                            )
+                        } else {
+                            attachError = error.localizedDescription
+                        }
+                    }
+                case let .remoteSession(sessionName, hostId, binding, confirmedPaneIDs):
+                    guard !sessionHasClaimedPanes(hostID: hostId, sessionID: binding.workspaceIdentity?.sessionID, sessionName: sessionName) else {
+                        attachError = "This directory contains Agents belonging to a Room and cannot be closed as a whole."
+                        return
+                    }
                     guard let manager = coordinator.viewerConnectionManager else { return }
                     let supportsArchive = hostSupportsArchivedAgents(hostID: hostId)
                     let result = await manager.sendCommand(
                         KillTmuxSession(
                             sessionName: sessionName,
                             skipArchive: (supportsArchive && skipArchive) ? true : nil,
-                            archiveNote: supportsArchive ? archiveNote : nil
+                            archiveNote: supportsArchive ? archiveNote : nil,
+                            expectedPaneIDs: confirmedPaneIDs.isEmpty ? nil : confirmedPaneIDs,
+                            workspaceSourceKey: callerSourceKey
                         ),
                         paneId: "",
                         hostId: hostId,
@@ -10465,7 +12385,11 @@ public struct MainView: View {
                     )
                     if case let .failure(error) = result {
                         if !skipArchive, Self.isArchivePersistenceError(error) {
-                            pendingArchiveCloseFailure = PendingArchiveCloseFailure(message: error.localizedDescription, target: target)
+                            pendingArchiveCloseFailure = PendingArchiveCloseFailure(
+                                message: error.localizedDescription,
+                                target: target,
+                                sourceToken: frozenSourceToken
+                            )
                         } else {
                             attachError = error.localizedDescription
                         }
@@ -10476,7 +12400,11 @@ public struct MainView: View {
                 }
             } catch {
                 if !skipArchive, Self.isArchivePersistenceError(error) {
-                    pendingArchiveCloseFailure = PendingArchiveCloseFailure(message: error.localizedDescription, target: target)
+                    pendingArchiveCloseFailure = PendingArchiveCloseFailure(
+                        message: error.localizedDescription,
+                        target: target,
+                        sourceToken: frozenSourceToken
+                    )
                 } else {
                     attachError = error.localizedDescription
                 }
@@ -10700,9 +12628,9 @@ public struct MainView: View {
         panes: [PaneState],
         hostID: String?,
         focusedPaneID: String? = nil,
-        bindToProjectID: UUID? = nil
+        bindToWorkspaceRoomID: UUID? = nil
     ) -> AgentForkConfiguration {
-        let resolvedProjectID = bindToProjectID ?? activeProjectID
+        let resolvedWorkspaceRoomID = bindToWorkspaceRoomID ?? activeWorkspaceRoomID
         let supportsHandoff = hostSupportsAgentHandoff(hostID: hostID)
         let focused = focusedPaneID ?? terminalQuickActions.active.flatMap { $0.hostID == hostID ? $0.paneID : nil }
         let sources = AgentForkConfiguration.orderedSources(
@@ -10787,7 +12715,7 @@ public struct MainView: View {
                 }
                 return try await coordinator.prepareAgentFork(source, includeHandoffPreview: false, awaitModelCatalog: true)
             },
-            fork: { request in _ = try await createAgentFork(request, hostID: hostID, inputState: inputState, bindToProjectID: resolvedProjectID) }
+            fork: { request in _ = try await createAgentFork(request, hostID: hostID, inputState: inputState, bindToWorkspaceRoomID: resolvedWorkspaceRoomID) }
         )
     }
 
@@ -10799,7 +12727,7 @@ public struct MainView: View {
         besideSource: Bool = false,
         quickForkOrigin: QuickForkOrigin? = nil,
         quickForkRequestID: UUID? = nil,
-        bindToProjectID: UUID? = nil
+        bindToWorkspaceRoomID: UUID? = nil
     ) async throws -> AgentForkPresentationOutcome {
         guard !isCreatingAgentTab else { throw AgentForkError("An Agent tab is already being created. Please wait.") }
         if quickForkOrigin == nil {
@@ -10807,6 +12735,53 @@ public struct MainView: View {
         }
         isCreatingAgentTab = true
         defer { isCreatingAgentTab = false }
+        let isReturningToExistingHandoff = request.returnToHandoffID != nil
+        let initialNavigationRevision = quickForkUserNavigationRevision
+        let initialRoomSelection: (left: AgentID?, right: AgentID?, focused: WorkspaceRoomWorkbenchState.SplitSide)? = bindToWorkspaceRoomID.map { rid in
+            let state = roomWorkbenchRegistry.state(for: rid)
+            return (state.selectedLeftAgentID, state.selectedRightAgentID, state.focusedSide)
+        }
+        func shouldPreserveQuickForkFocus(roomID: UUID, navigatedBeforeBind: Bool) -> Bool {
+            guard quickForkOrigin != nil else { return false }
+            if navigatedBeforeBind || coordinator.activeWorkspaceMode != .room(roomID) {
+                return true
+            }
+            if quickForkUserNavigationRevision != initialNavigationRevision {
+                return true
+            }
+            if let initial = initialRoomSelection {
+                let state = roomWorkbenchRegistry.state(for: roomID)
+                if state.selectedLeftAgentID != initial.left || state.selectedRightAgentID != initial.right || state.focusedSide != initial.focused {
+                    return true
+                }
+            }
+            if let quickForkRequestID, quickForkTracking?.requestID == quickForkRequestID {
+                quickForkTracking?.observe(currentQuickForkInteractionSnapshot())
+                return quickForkTracking?.didUserInterrupt == true
+            }
+            return false
+        }
+        func presentExistingHandoffReturn(paneID: String, hostID: String?) -> AgentForkPresentationOutcome {
+            let pane = hostID.flatMap { coordinator.remoteRoomStore?.paneState(for: paneID, hostId: $0) }
+                ?? (hostID == nil ? windowManager.paneStates[paneID] : nil)
+            if
+                let pane,
+                let paneUUID = pane.workspaceIdentity?.paneID {
+                let hostUUID: UUID? = if let hostID {
+                    coordinator.remoteRoomStore?.workspaceCatalogsByHost[hostID]?.scope.hostID
+                } else {
+                    coordinator.workspaceRecovery?.hostID
+                }
+                if let hostUUID, let ownerRoom = coordinator.workspaceRoomStore.room(containing: AgentID(hostID: hostUUID, paneID: paneUUID)) {
+                    let state = roomWorkbenchRegistry.state(for: ownerRoom.id)
+                    state.select(AgentID(hostID: hostUUID, paneID: paneUUID), on: nil)
+                    coordinator.activeWorkspaceMode = .room(ownerRoom.id)
+                    return .presentedForeground
+                }
+                showSourcePane(pane, hostID: hostID)
+            }
+            return .presentedForeground
+        }
         let paneID: String
         if let hostID {
             if
@@ -10826,6 +12801,10 @@ public struct MainView: View {
             let response = try await connection.sendCommand(request, paneId: "", timeout: ForkAgentSession.commandTimeout, inputBinding: inputState?.binding(paneID: request.source.paneID) ?? .unavailable).get()
             guard let newPane = response.paneId else { throw AgentForkError("Host returned no new pane. Check its tabs before retrying.") }
             paneID = newPane
+            if isReturningToExistingHandoff {
+                await connection.relayClient.requestSessionState()
+                return presentExistingHandoffReturn(paneID: paneID, hostID: hostID)
+            }
             if quickForkOrigin != nil {
                 let scope = quickForkScope(hostID: hostID, source: request.source)
                 coordinator.detachedWindows.quickForkWindowGuard.recordCreatedPane(
@@ -10836,39 +12815,63 @@ public struct MainView: View {
                     paneID: paneID
                 )
             }
+            let actualSessionName = response.sessionName ?? request.source.sessionName
+            let routedToDirectorySession = actualSessionName != request.source.sessionName
+                || request.worktree != nil
+                || request.workingDirectory != nil
             await connection.relayClient.requestSessionState()
-            var disconnectedDuringProjectBind = false
+            var disconnectedDuringRoomBind = false
             for _ in 0..<PaneSurfaceRetry.attempts {
-                if bindToProjectID != nil, !connection.isHostConnected {
-                    disconnectedDuringProjectBind = true
+                if bindToWorkspaceRoomID != nil, !connection.isHostConnected {
+                    disconnectedDuringRoomBind = true
                     break
                 }
-                _ = try sessionBinding.expectedPane(current: connection.relayClient.workspaceInputState.sessionBinding(name: request.source.sessionName))
+                if !routedToDirectorySession {
+                    _ = try sessionBinding.expectedPane(current: connection.relayClient.workspaceInputState.sessionBinding(name: request.source.sessionName))
+                }
                 if
                     let window = coordinator.remoteRoomStore?.windows(for: hostID).first(where: {
-                        $0.sessionName == request.source.sessionName && $0.panes.contains(where: { $0.paneId == paneID })
+                        (response.sessionName != nil ? $0.sessionName == actualSessionName : (routedToDirectorySession || $0.sessionName == request.source.sessionName))
+                            && $0.panes.contains(where: { $0.paneId == paneID })
                     }) {
-                    if let bindToProjectID {
+                    if let bindToWorkspaceRoomID {
                         if
                             let hostUUID = coordinator.remoteRoomStore?.workspaceCatalogsByHost[hostID]?.scope.hostID
                                 ?? response.createdPaneScope?.hostID,
                             let paneState = window.panes.first(where: { $0.paneId == paneID }),
                             let identity = paneState.workspaceIdentity,
-                            request.source.workspaceIdentity.map({ identity.isSameSession(as: $0) && identity.paneID != $0.paneID }) ?? true {
+                            {
+                                if routedToDirectorySession {
+                                    let expectedServer = response.createdPaneScope?.serverID ?? request.source.workspaceIdentity?.serverID
+                                    let serverMatches = expectedServer.map { identity.serverID == $0 } ?? true
+                                    let distinctPane = request.source.workspaceIdentity.map { identity.paneID != $0.paneID } ?? true
+                                    let sessionMatches = response.sessionName.map { paneState.sessionName == $0 } ?? true
+                                    return serverMatches && distinctPane && sessionMatches
+                                }
+                                return request.source.workspaceIdentity.map { identity.isSameSession(as: $0) && identity.paneID != $0.paneID } ?? true
+                            }() {
                             let displayName = paneState.windowName.isEmpty ? paneState.sessionName : paneState.windowName
-                            await bindCreatedAgentToProject(
+                            let navigatedBeforeBind = quickForkOrigin != nil && coordinator.activeWorkspaceMode != .room(bindToWorkspaceRoomID)
+                            let didPreserveFocus = await bindCreatedAgentToWorkspaceRoom(
                                 hostID: hostUUID,
                                 paneID: identity.paneID,
                                 displayName: displayName,
-                                projectID: bindToProjectID
+                                roomID: bindToWorkspaceRoomID,
+                                openInRightSplit: besideSource || (quickForkOrigin != nil && settings.openQuickForkInSplit),
+                                shouldPreserveUserFocus: {
+                                    shouldPreserveQuickForkFocus(roomID: bindToWorkspaceRoomID, navigatedBeforeBind: navigatedBeforeBind)
+                                }
                             )
-                            return .presentedForeground
+                            return didPreserveFocus ? .createdInBackground : .presentedForeground
                         }
-                        // #16: Keep polling until durable `workspaceIdentity.paneID` arrives; never fall
-                        // through silently to a plain Room fork and drop the Project binding.
                         await connection.relayClient.requestSessionState()
                         try await Task.sleep(for: PaneSurfaceRetry.delay)
                         continue
+                    }
+                    let existingPaneForPresentation: String? = if window.sessionName != request.source.sessionName {
+                        paneID
+                    } else {
+                        nil
                     }
                     return presentAgentFork(
                         windowID: window.stableId,
@@ -10877,23 +12880,27 @@ public struct MainView: View {
                         besideSource: besideSource,
                         quickForkOrigin: quickForkOrigin,
                         quickForkRequestID: quickForkRequestID,
-                        existingPaneID: request.returnToHandoffID == nil ? nil : paneID
+                        existingPaneID: existingPaneForPresentation
                     )
                 }
                 try await Task.sleep(for: PaneSurfaceRetry.delay)
             }
-            if disconnectedDuringProjectBind {
-                attachError = "Fork created in Rooms, but connection was interrupted before its pane identity was received. Reconnect and move it into this Project from Rooms."
+            if disconnectedDuringRoomBind {
+                attachError = "Fork created on its Host, but connection was interrupted before its pane identity was received. Reconnect and move it into this Room."
                 return .notVisibleYet
             }
         } else {
-            paneID = try await coordinator.forkAgentSession(request)
+            let (createdPaneID, forkReceipt) = try await coordinator.forkAgentSessionResult(request)
+            paneID = createdPaneID
+            if isReturningToExistingHandoff {
+                return presentExistingHandoffReturn(paneID: paneID, hostID: nil)
+            }
             if quickForkOrigin != nil {
                 let scope = quickForkScope(hostID: nil, source: request.source)
                 coordinator.detachedWindows.quickForkWindowGuard.recordCreatedPane(
                     hostID: scope.hostID,
-                    sessionName: scope.sessionName,
-                    serverID: scope.serverID,
+                    sessionName: forkReceipt?.sessionName ?? scope.sessionName,
+                    serverID: forkReceipt?.serverID ?? scope.serverID,
                     sessionID: scope.sessionID,
                     paneID: paneID
                 )
@@ -10901,9 +12908,14 @@ public struct MainView: View {
             guard let identity = request.source.workspaceIdentity else {
                 throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
             }
+            let routedToDirectorySession = forkReceipt?.routedToDirectorySession == true
+                || (forkReceipt != nil && forkReceipt?.sessionName != request.source.sessionName)
             let identityOutcome = await PaneSurfaceRetry.localPaneIdentity(
                 for: paneID,
-                expectedSession: identity,
+                serverID: forkReceipt?.serverID ?? identity.serverID,
+                expectedSession: routedToDirectorySession ? nil : identity,
+                expectedSessionName: routedToDirectorySession ? forkReceipt?.sessionName : nil,
+                excludedPaneID: identity.paneID,
                 windows: { tmuxService.windows },
                 paneIdentity: { window, targetPaneID in
                     window.panes.first(where: { $0.paneId == targetPaneID })?.workspaceIdentity
@@ -10913,21 +12925,31 @@ public struct MainView: View {
             )
             switch identityOutcome {
             case let .resolved(window, resolvedIdentity):
-                if let bindToProjectID {
+                if let bindToWorkspaceRoomID {
                     guard let hostUUID = coordinator.workspaceRecovery?.hostID else {
-                        attachError = "Fork created in Rooms, but its pane identity was not received in time. Move it into this Project from Rooms."
+                        attachError = "Fork created on this Mac, but its pane identity was not received in time. Move it into this Room."
                         return .notVisibleYet
                     }
                     let paneState = windowManager.paneStates[paneID]
                     let displayName = (paneState?.windowName.isEmpty == false ? paneState?.windowName : nil)
                         ?? (window.windowName.isEmpty ? window.sessionName : window.windowName)
-                    await bindCreatedAgentToProject(
+                    let navigatedBeforeBind = quickForkOrigin != nil && coordinator.activeWorkspaceMode != .room(bindToWorkspaceRoomID)
+                    let didPreserveFocus = await bindCreatedAgentToWorkspaceRoom(
                         hostID: hostUUID,
                         paneID: resolvedIdentity.paneID,
                         displayName: displayName,
-                        projectID: bindToProjectID
+                        roomID: bindToWorkspaceRoomID,
+                        openInRightSplit: besideSource || (quickForkOrigin != nil && settings.openQuickForkInSplit),
+                        shouldPreserveUserFocus: {
+                            shouldPreserveQuickForkFocus(roomID: bindToWorkspaceRoomID, navigatedBeforeBind: navigatedBeforeBind)
+                        }
                     )
-                    return .presentedForeground
+                    return didPreserveFocus ? .createdInBackground : .presentedForeground
+                }
+                let existingPaneForPresentation: String? = if window.sessionName != request.source.sessionName {
+                    paneID
+                } else {
+                    nil
                 }
                 return presentAgentFork(
                     windowID: window.stableId,
@@ -10936,13 +12958,13 @@ public struct MainView: View {
                     besideSource: besideSource,
                     quickForkOrigin: quickForkOrigin,
                     quickForkRequestID: quickForkRequestID,
-                    existingPaneID: request.returnToHandoffID == nil ? nil : paneID
+                    existingPaneID: existingPaneForPresentation
                 )
             case .sessionChanged:
                 throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
             case .identityMissing:
-                if bindToProjectID != nil {
-                    attachError = "Fork created in Rooms, but its pane identity was not received in time. Move it into this Project from Rooms."
+                if bindToWorkspaceRoomID != nil {
+                    attachError = "Fork created on this Mac, but its pane identity was not received in time. Move it into this Room."
                     return .notVisibleYet
                 }
                 throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
@@ -10950,8 +12972,8 @@ public struct MainView: View {
                 break
             }
         }
-        if bindToProjectID != nil {
-            attachError = "Fork created in Rooms, but its pane identity was not received in time. Move it into this Project from Rooms."
+        if bindToWorkspaceRoomID != nil {
+            attachError = "Fork created, but its pane identity was not received in time. Move it into this Room."
         } else {
             attachError = "Fork created but not visible yet. Select its tab when it appears; do not create another Fork."
         }
@@ -11121,14 +13143,20 @@ public struct MainView: View {
                 coordinator.agentModelPreferences.initialize(initialization, hostID: hostID)
             }
             await connection.relayClient.requestSessionState()
+            let targetSessionName = response.sessionName ?? request.sessionName
+            let routedToDirectorySession = targetSessionName != request.sessionName
             for _ in 0..<PaneSurfaceRetry.attempts {
-                if resourceID == nil {
+                if resourceID == nil && !routedToDirectorySession {
                     _ = try remoteBinding.expectedPane(current: connection.relayClient.workspaceInputState.sessionBinding(name: request.sessionName))
                 }
                 let windows = coordinator.remoteRoomStore?.windows(for: hostID) ?? []
-                if let window = windows.first(where: { $0.sessionName == request.sessionName && $0.panes.contains(where: { $0.paneId == paneID }) }) {
+                if let window = windows.first(where: { $0.sessionName == targetSessionName && $0.panes.contains(where: { $0.paneId == paneID }) }) {
                     adoptCreatedWindow(hostID: hostID, windowID: window.stableId)
-                    if selectedRemoteRoom?.hostId == hostID && selectedRemoteRoom?.sessionName == request.sessionName {
+                    if routedToDirectorySession {
+                        let hostName = settings.pairedHosts.first(where: { $0.id == hostID })?.displayName ?? hostID
+                        selectRemoteRoom(.init(hostId: hostID, hostName: hostName, sessionName: targetSessionName))
+                        selectTerminalWindow(stableId: window.stableId)
+                    } else if selectedRemoteRoom?.hostId == hostID && selectedRemoteRoom?.sessionName == request.sessionName {
                         selectTerminalWindow(stableId: window.stableId)
                     }
                     return
@@ -11146,7 +13174,8 @@ public struct MainView: View {
                 providerID: created.resolvedProviderID,
                 workingDirectory: request.workingDirectory
             )
-            if let captured = try? await tmuxService.captureWorkspacePane(target: paneID) {
+            let captured = try? await tmuxService.captureWorkspacePane(target: paneID)
+            if let captured {
                 coordinator.agentModelPreferences.initialize(.init(pane: captured.identity, defaults: shortcutDefaults), hostID: "local")
                 await coordinator.connectedViewerManager?.pushSessionStateToAll()
             }
@@ -11156,18 +13185,28 @@ public struct MainView: View {
                 refresh: { _ = await tmuxService.refreshPanes() }
             )
             if let window {
-                guard
-                    window.panes.contains(where: { pane in
-                        if let localIdentity {
-                            return pane.workspaceIdentity?.isSameSession(as: localIdentity) == true
-                        }
-                        return pane.workspaceIdentity?.sessionID == resourceID
-                    }) else {
-                    throw NewAgentTabConfiguration.LaunchError("The room changed while creating the Agent. Select the restored room.")
+                let routedToDirectorySession = window.sessionName != request.sessionName
+                if !routedToDirectorySession {
+                    guard
+                        window.panes.contains(where: { pane in
+                            if let localIdentity {
+                                return pane.workspaceIdentity?.isSameSession(as: localIdentity) == true
+                            }
+                            return pane.workspaceIdentity?.sessionID == resourceID
+                        }) else {
+                        throw NewAgentTabConfiguration.LaunchError("The room changed while creating the Agent. Select the restored room.")
+                    }
                 }
                 adoptCreatedWindow(hostID: nil, windowID: window.stableId)
-                coordinator.recordRoomUserInteraction(paneID: paneID, sessionName: request.sessionName, sessionID: localIdentity?.sessionID ?? resourceID)
-                if currentLocalRoom()?.sessionName == request.sessionName {
+                coordinator.recordRoomUserInteraction(
+                    paneID: paneID,
+                    sessionName: window.sessionName,
+                    sessionID: captured?.identity.sessionID ?? localIdentity?.sessionID ?? resourceID
+                )
+                if routedToDirectorySession, let targetRoom = tmuxService.sessions.first(where: { $0.sessionName == window.sessionName }) {
+                    selectLocalRoom(targetRoom)
+                    selectTerminalWindow(stableId: window.stableId)
+                } else if currentLocalRoom()?.sessionName == request.sessionName {
                     selectTerminalWindow(stableId: window.stableId)
                 }
                 return
@@ -11811,7 +13850,7 @@ public struct MainView: View {
         )
     }
 
-    private func createNewRoom(request: RoomLaunchRequest, bindToProjectID: UUID? = nil) {
+    private func createNewRoom(request: RoomLaunchRequest, bindToWorkspaceRoomID: UUID? = nil) {
         let project = request.project
         guard creatingSelection == nil else { return }
         tabStore.userDidSelectRoom()
@@ -11887,11 +13926,11 @@ public struct MainView: View {
                 }
                 let created: TmuxService.CreatedRoom
                 do {
-                    created = try await tmuxService.createSession(
-                        baseName: sessionName,
+                    created = try await tmuxService.createOrReuseDirectoryPane(
+                        workingDirectory: workingDirectory,
+                        preferredBaseName: sessionName,
                         width: dimensions.columns,
                         height: dimensions.rows,
-                        workingDirectory: workingDirectory,
                         runCommand: agentLaunch?.command,
                         extraEnvironment: extraEnvironment,
                         launchPayload: agentLaunch?.payload,
@@ -11933,7 +13972,7 @@ public struct MainView: View {
                 // check in roomButton) whenever a remote session was the
                 // last thing the user interacted with, even after that remote
                 // session was closed.
-                if let bindToProjectID {
+                if let bindToWorkspaceRoomID {
                     let identityOutcome = await PaneSurfaceRetry.localPaneIdentity(
                         for: created.paneId,
                         serverID: created.serverID,
@@ -11953,14 +13992,14 @@ public struct MainView: View {
                         settings.recordRoomVisit(host: .local, sessionName: newWindow.sessionName)
                         coordinator.recordRoomUserInteraction(paneID: created.paneId, sessionName: newWindow.sessionName)
                         if let hostID = coordinator.workspaceRecovery?.hostID {
-                            await bindCreatedAgentToProject(
+                            await bindCreatedAgentToWorkspaceRoom(
                                 hostID: hostID,
                                 paneID: resolvedIdentity.paneID,
                                 displayName: newWindow.windowName.isEmpty ? newWindow.sessionName : newWindow.windowName,
-                                projectID: bindToProjectID
+                                roomID: bindToWorkspaceRoomID
                             )
                         } else {
-                            attachError = "Room created in Rooms, but its pane identity was not received in time. Move it into this Project from Rooms."
+                            attachError = "Agent created on this Mac, but its pane identity was not received in time. Move it into this Room."
                         }
                     case let .identityMissing(newWindow),
                          let .sessionChanged(newWindow):
@@ -11969,9 +14008,9 @@ public struct MainView: View {
                         selectedWindow = newWindow
                         settings.recordRoomVisit(host: .local, sessionName: newWindow.sessionName)
                         coordinator.recordRoomUserInteraction(paneID: created.paneId, sessionName: newWindow.sessionName)
-                        attachError = "Room created in Rooms, but its pane identity was not received in time. Move it into this Project from Rooms."
+                        attachError = "Agent created on this Mac, but its pane identity was not received in time. Move it into this Room."
                     case .windowNotFound:
-                        attachError = "Room created but its window didn't appear in time. Try selecting it from the sidebar."
+                        attachError = "Agent created but its window didn't appear in time. Try selecting it from the sidebar."
                     }
                 } else {
                     let newWindow = await PaneSurfaceRetry.localWindow(
@@ -12070,7 +14109,7 @@ public struct MainView: View {
         }
     }
 
-    private func createRemoteRoom(on host: PairedHost, request: RoomLaunchRequest, bindToProjectID: UUID? = nil) async {
+    private func createRemoteRoom(on host: PairedHost, request: RoomLaunchRequest, bindToWorkspaceRoomID: UUID? = nil) async {
         guard creatingSelection == nil else { return }
         tabStore.userDidSelectRoom()
 
@@ -12091,7 +14130,8 @@ public struct MainView: View {
             pluginID: project?.pluginID ?? AgentLaunchDefaults.pluginID,
             requireAgentLaunch: request.requiresAgentLaunch,
             worktree: request.worktree,
-            providerID: request.providerID
+            providerID: request.providerID,
+            reuseDirectorySession: true
         )
 
         guard let manager = coordinator.viewerConnectionManager else {
@@ -12133,16 +14173,16 @@ public struct MainView: View {
                         selectedWindow = nil
                         didSelectWindow = true
                     }
-                    if let bindToProjectID {
+                    if let bindToWorkspaceRoomID {
                         if
                             let hostUUID = coordinator.remoteRoomStore?.workspaceCatalogsByHost[host.id]?.scope.hostID
                                 ?? response.createdPaneScope?.hostID,
                             let paneUUID = paneState.workspaceIdentity?.paneID {
-                            await bindCreatedAgentToProject(
+                            await bindCreatedAgentToWorkspaceRoom(
                                 hostID: hostUUID,
                                 paneID: paneUUID,
                                 displayName: paneState.windowName.isEmpty ? paneState.sessionName : paneState.windowName,
-                                projectID: bindToProjectID
+                                roomID: bindToWorkspaceRoomID
                             )
                             return
                         }
@@ -12154,11 +14194,11 @@ public struct MainView: View {
                 guard attempt + 1 < PaneSurfaceRetry.attempts else { break }
                 try? await Task.sleep(for: PaneSurfaceRetry.delay)
             }
-            if bindToProjectID != nil {
+            if bindToWorkspaceRoomID != nil {
                 if disconnectedDuringPoll {
-                    attachError = "Room created in Rooms on \(host.displayName), but connection was interrupted before its pane identity was received. Reconnect and move it into this Project from Rooms."
+                    attachError = "Agent created on \(host.displayName), but connection was interrupted before its pane identity was received. Reconnect and move it into this Room."
                 } else {
-                    attachError = "Room created on \(host.displayName), but its pane identity was not received in time. Move it into this Project from Rooms."
+                    attachError = "Agent created on \(host.displayName), but its pane identity was not received in time. Move it into this Room."
                 }
             } else {
                 attachError = "Room created but its current window is unavailable. Select it from the sidebar after reconnecting."
@@ -12195,9 +14235,9 @@ private extension MainView {
         SavedFolderRecord.localHost
     }
 
-    /// Windows belonging to `sessionName`, in tmux order.
+    /// Windows belonging to `sessionName`, in tmux order (excluding panes claimed by unified Rooms).
     func windows(forSession sessionName: String) -> [LocalTmuxWindow] {
-        tmuxService.windows.filter { $0.sessionName == sessionName }
+        visibleLocalRoomWindows(sessionName: sessionName)
     }
 
     /// Canonical project folder for a session: the active pane's detected

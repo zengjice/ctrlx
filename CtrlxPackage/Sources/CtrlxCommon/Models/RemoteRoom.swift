@@ -88,6 +88,32 @@ public struct RemoteRoom: Identifiable, Sendable {
         resourceRoom?.isPinned == true || windows.contains(where: \.isPinned)
     }
 
+    /// Filters out panes already claimed by a unified `WorkspaceRoom` so the Host fallback
+    /// directory list never duplicates Agents owned by unified Rooms.
+    public func excludingClaimedPanes(
+        hostID: UUID?,
+        claimedAgentIDs: Set<AgentID>,
+        promotedRoomIDs: Set<UUID> = []
+    ) -> RemoteRoom? {
+        if isOrbie { return self }
+        guard let hostID else { return self }
+        if let resourceID = resourceRoom?.id, promotedRoomIDs.contains(resourceID) {
+            let remaining = windows.compactMap { $0.excludingClaimedPanes(hostID: hostID, claimedAgentIDs: claimedAgentIDs) }
+            guard !remaining.isEmpty else { return nil }
+            return RemoteRoom(sessionName: sessionName, windows: remaining, resourceRoom: nil)
+        }
+        guard !claimedAgentIDs.isEmpty else { return self }
+        let hadWindows = !windows.isEmpty
+        let remaining = windows.compactMap { $0.excludingClaimedPanes(hostID: hostID, claimedAgentIDs: claimedAgentIDs) }
+        if hadWindows && remaining.isEmpty {
+            return nil
+        }
+        guard remaining.count != windows.count || zip(remaining, windows).contains(where: { $0.panes.count != $1.panes.count }) else {
+            return self
+        }
+        return RemoteRoom(sessionName: sessionName, windows: remaining, resourceRoom: resourceRoom)
+    }
+
     /// Latest Host-side user interaction timestamp for this room, if supplied by the Host.
     public var lastUserInteractionAt: Date? {
         let paneInteraction = windows.compactMap(\.lastUserInteractionAt).max()

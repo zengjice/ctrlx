@@ -1021,7 +1021,7 @@ extension RelaySQLite {
             guard
                 let rawVersion = try query("PRAGMA user_version").first?["user_version"],
                 let version = Int(rawVersion),
-                (0...3).contains(version) else {
+                (0...4).contains(version) else {
                 throw Failure(description: "Unsupported Relay database schema")
             }
             try query("CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,enabled INTEGER NOT NULL DEFAULT 1,monthly_bytes INTEGER NOT NULL CHECK(monthly_bytes>=0),revision INTEGER NOT NULL DEFAULT 0)")
@@ -1032,14 +1032,19 @@ extension RelaySQLite {
             if version < 2 {
                 try query("ALTER TABLE accounts ADD COLUMN rate_limit_bps INTEGER NOT NULL DEFAULT 2500000 CHECK(rate_limit_bps>0)")
             }
-            if version < 3 {
-                try query("CREATE TABLE IF NOT EXISTS account_project_meta(account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0))")
-                try query("CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,name TEXT NOT NULL,emoji TEXT,color TEXT,sort_order INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>=1),created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)")
-                try query("CREATE INDEX IF NOT EXISTS idx_projects_account_order ON projects(account_id,sort_order,created_at)")
-                try query("CREATE TABLE IF NOT EXISTS project_members(account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,host_id TEXT NOT NULL,pane_id TEXT NOT NULL,sort_order INTEGER NOT NULL DEFAULT 0,added_at INTEGER NOT NULL,PRIMARY KEY(account_id,host_id,pane_id))")
-                try query("CREATE INDEX IF NOT EXISTS idx_project_members_project ON project_members(project_id,sort_order,added_at)")
+            if version < 4 {
+                // Retired trial Project tables (unreleased) are dropped cleanly without touching
+                // accounts, credentials, access_pairs, usage, or adjustments.
+                try query("DROP TABLE IF EXISTS project_members")
+                try query("DROP TABLE IF EXISTS projects")
+                try query("DROP TABLE IF EXISTS account_project_meta")
+                try query("CREATE TABLE IF NOT EXISTS account_room_meta(account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0))")
+                try query("CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,name TEXT NOT NULL,description TEXT,emoji TEXT,color TEXT,pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),notes_host_id TEXT,sort_order INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>=1),created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)")
+                try query("CREATE INDEX IF NOT EXISTS idx_rooms_account_order ON rooms(account_id,sort_order,created_at)")
+                try query("CREATE TABLE IF NOT EXISTS room_members(account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,host_id TEXT NOT NULL,pane_id TEXT NOT NULL,sort_order INTEGER NOT NULL DEFAULT 0,added_at INTEGER NOT NULL,PRIMARY KEY(account_id,host_id,pane_id))")
+                try query("CREATE INDEX IF NOT EXISTS idx_room_members_room ON room_members(room_id,sort_order,added_at)")
             }
-            try query("PRAGMA user_version=3")
+            try query("PRAGMA user_version=4")
         }
     }
 

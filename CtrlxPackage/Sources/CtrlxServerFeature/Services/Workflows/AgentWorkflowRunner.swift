@@ -98,7 +98,7 @@ actor AgentWorkflowRunner {
     private let store: AgentWorkflowStore
     private let transport: AgentWorkflowTransport
     private let provisionRole: RoleProvisioner
-    private let verifyRemoteCandidate: (@Sendable (_ hostID: UUID, _ projectID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)?
+    private let verifyRemoteCandidate: (@Sendable (_ hostID: UUID, _ roomID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)?
     private let now: @Sendable () -> Date
     private let acceptanceTimeout: Duration
     private let deferredRetryTimeout: Duration
@@ -119,7 +119,7 @@ actor AgentWorkflowRunner {
         provisionRole: @escaping RoleProvisioner = { _, _, _, _, _, _ in
             throw AgentWorkflowError("Runtime Agent auto-creation is unavailable on this Host.")
         },
-        verifyRemoteCandidate: (@Sendable (_ hostID: UUID, _ projectID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)? = nil,
+        verifyRemoteCandidate: (@Sendable (_ hostID: UUID, _ roomID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)? = nil,
         // Native context compaction can precede the submission receipt.
         acceptanceTimeout: Duration = .seconds(5 * 60),
         deferredRetryTimeout: Duration = .seconds(60),

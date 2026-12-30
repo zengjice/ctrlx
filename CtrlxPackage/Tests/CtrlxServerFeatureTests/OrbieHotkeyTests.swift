@@ -2056,12 +2056,12 @@ struct OrbieHotkeyTests {
         }
     }
 
-    @Test("MainView toolbar Orbie button routes Remote Project, Remote Room and Local contexts to their matching Host while shortcut returns local")
-    func mainToolbarOrbieButtonRoutesRemoteProjectRemoteRoomAndLocalContext() async throws {
+    @Test("MainView toolbar Orbie button routes Remote Unified Room, Remote Directory Room and Local contexts to their matching Host while shortcut returns local")
+    func mainToolbarOrbieButtonRoutesRemoteWorkspaceRoomRemoteSessionAndLocalContext() async throws {
         let remoteHostID = UUID()
         let remotePaneUUID = UUID()
-        let remoteProject = WorkspaceProject(
-            name: "Remote Project",
+        let remoteWorkspaceRoom = WorkspaceRoom(
+            name: "Remote Room",
             members: [.init(hostID: remoteHostID, paneID: remotePaneUUID, sortOrder: 0)]
         )
 
@@ -2072,13 +2072,13 @@ struct OrbieHotkeyTests {
             $0[ProcessRunner.self].run = { _, _, _, _ in ProcessResult(exitCode: 0, stdout: Data(), stderr: Data()) }
             $0[SimulatorSystemClient.self] = SimulatorSystemClient()
             $0[DockIconService.self].refreshActivationPolicy = { }
-            $0[RelayProjectsClient.self] = RelayProjectsClient(
-                list: { _ in WorkspaceProjectsSnapshot(revision: 1, projects: [remoteProject]) },
-                create: { _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Unused") },
-                update: { _, _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Unused") },
-                delete: { _, _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Unused") },
-                assignMember: { _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Unused") },
-                reorder: { _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Unused") }
+            $0[RelayRoomsClient.self] = RelayRoomsClient(
+                list: { _ in WorkspaceRoomsSnapshot(revision: 1, rooms: [remoteWorkspaceRoom]) },
+                create: { _, _ in throw WorkspaceRoomError(code: .unavailable, message: "Unused") },
+                update: { _, _, _ in throw WorkspaceRoomError(code: .unavailable, message: "Unused") },
+                delete: { _, _, _ in throw WorkspaceRoomError(code: .unavailable, message: "Unused") },
+                assignMember: { _, _ in throw WorkspaceRoomError(code: .unavailable, message: "Unused") },
+                reorder: { _, _ in throw WorkspaceRoomError(code: .unavailable, message: "Unused") }
             )
         } operation: {
             _ = NSApplication.shared
@@ -2112,15 +2112,15 @@ struct OrbieHotkeyTests {
             #expect(remoteStore.workspaceCatalogsByHost[remoteHost.id]?.scope.hostID == remoteHostID)
             coordinator.remoteRoomStore = remoteStore
             coordinator.viewerConnectionManager = try await ViewerConnectionManager()
-            coordinator.workspaceProjectStore.configureSource(
+            coordinator.workspaceRoomStore.configureSource(
                 .relayAccount(
                     accountID: "acct-toolbar",
-                    auth: RelayProjectsAuthContext(server: "https://relay.example.com")
+                    auth: RelayRoomsAuthContext(server: "https://relay.example.com")
                 ),
                 hostScope: .init(allowsLocalHost: true, allowedRemotePairIDs: [remoteHost.id])
             )
-            await coordinator.workspaceProjectStore.refresh()
-            #expect(coordinator.workspaceProjectStore.project(id: remoteProject.id) != nil)
+            await coordinator.workspaceRoomStore.refresh()
+            #expect(coordinator.workspaceRoomStore.room(id: remoteWorkspaceRoom.id) != nil)
 
             let localPane = PaneState(paneId: "%2", sessionName: "local-work", windowIndex: 0, windowName: "Shell")
             coordinator.tmuxService.resourceRooms = [ResourceRoom(id: UUID(), name: "local-work", directory: "/tmp")]
@@ -2176,9 +2176,9 @@ struct OrbieHotkeyTests {
             }
             let orbieButton = try #require(toolbarButton)
 
-            // 1. Remote Project context -> toolbar Orbie button opens the remote Project's Host;
+            // 1. Remote Unified Room context -> toolbar Orbie button opens the remote Room's Host;
             //    global shortcut immediately switches back to local Orbie.
-            coordinator.activeWorkspaceMode = .project(remoteProject.id)
+            coordinator.activeWorkspaceMode = .room(remoteWorkspaceRoom.id)
             try await Task.sleep(for: .milliseconds(60))
             hostingController.view.layoutSubtreeIfNeeded()
             try pressAccessible(orbieButton)
@@ -2188,9 +2188,9 @@ struct OrbieHotkeyTests {
             #expect(coordinator.orbiePanel.selectedHostID == OrbiePanelController.localHostID)
             #expect(coordinator.orbiePanel.selectedExpectedHostUUID == nil)
 
-            // 2. Remote Room context -> toolbar Orbie button opens the remote Room's Host;
+            // 2. Remote directory session context -> toolbar Orbie button opens the remote session's Host;
             //    global shortcut switches back to local Orbie.
-            coordinator.activeWorkspaceMode = .room
+            coordinator.activeWorkspaceMode = .directorySession
             coordinator.pendingMenuBarSelection = .remote(hostId: remoteHost.id, hostName: remoteHost.displayName, paneId: "%1")
             for _ in 0..<40 where coordinator.pendingMenuBarSelection != nil {
                 hostingController.view.layoutSubtreeIfNeeded()

@@ -17,6 +17,7 @@
         @Environment(ViewerConnectionManager.self) private var connectionManager
         @Environment(IOSSettings.self) private var settings
         @Environment(DashboardStore.self) private var dashboardStore
+        @Environment(WorkspaceRoomStore.self) private var workspaceRoomStore: WorkspaceRoomStore?
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @Environment(\.hidesRootTabBar) private var hidesRootTabBar
         @Environment(\.roomNotesSheetPresenter) private var notesSheetPresenter
@@ -34,6 +35,8 @@
             let target: RoomNavigation
             let inputBinding: ViewerWorkspaceInputBinding
             let resourceSessionID: UUID?
+            let confirmedPaneIDs: [String]
+            let sourceToken: WorkspaceRoomSourceToken?
         }
 
         @State private var closeConfirmation: TerminalCloseConfirmation<RoomNavigation>?
@@ -46,6 +49,72 @@
         @State private var editMode: EditMode = .inactive
         @State private var clockNow = Date()
         @State private var pinFeedbackTrigger = 0
+        @State private var showingCreateWorkspaceRoomSheet = false
+        @State private var renamingWorkspaceRoom: WorkspaceRoom?
+        @State private var workspaceRoomRenameDraft = ""
+        @State private var descriptionEditingWorkspaceRoom: WorkspaceRoom?
+        @State private var workspaceRoomDescriptionDraft = ""
+        @State private var emojiEditingWorkspaceRoom: WorkspaceRoom?
+        @State private var workspaceRoomEmojiDraft = ""
+        @State private var deletingWorkspaceRoom: WorkspaceRoom?
+        @State private var pendingWorkspaceRoomNotesHostChoice: (room: WorkspaceRoom, options: [WorkspaceRoomNotesHostOption], newNote: Bool)?
+
+        private var orderedWorkspaceRooms: [WorkspaceRoom] {
+            IOSWorkspaceRoomRouteResolver.orderedRooms(workspaceRoomStore?.rooms ?? [])
+        }
+
+        private var isWorkspaceRoomsSelfHostedMode: Bool {
+            guard let source = workspaceRoomStore?.source else { return false }
+            if case .relayAccount = source {
+                return false
+            }
+            return true
+        }
+
+        private var claimedWorkspaceAgentIDs: Set<AgentID> {
+            workspaceRoomStore?.claimedAgentIDs ?? []
+        }
+
+        private var promotedWorkspaceRoomIDs: Set<UUID> {
+            Set((workspaceRoomStore?.rooms ?? []).map(\.id))
+        }
+
+        private func unassignedRemoteRooms(for hostID: String) -> [RemoteRoom] {
+            let hostUUID = roomStore.workspaceCatalogsByHost[hostID]?.scope.hostID
+            let claimed = claimedWorkspaceAgentIDs
+            let promoted = promotedWorkspaceRoomIDs
+            return roomStore.rooms(for: hostID).compactMap {
+                $0.excludingClaimedPanes(
+                    hostID: hostUUID,
+                    claimedAgentIDs: claimed,
+                    promotedRoomIDs: promoted
+                )
+            }
+        }
+
+        private func filteredWorkspaceRooms(query: String) -> [WorkspaceRoom] {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return orderedWorkspaceRooms }
+            return orderedWorkspaceRooms.filter { room in
+                if room.name.localizedCaseInsensitiveContains(trimmed) {
+                    return true
+                }
+                if let description = room.description, description.localizedCaseInsensitiveContains(trimmed) {
+                    return true
+                }
+                let routes = IOSWorkspaceRoomRouteResolver.routes(
+                    for: room,
+                    roomStore: roomStore,
+                    connectionManager: connectionManager,
+                    settings: settings,
+                    workspaceRoomStore: workspaceRoomStore
+                )
+                return routes.contains {
+                    $0.title.localizedCaseInsensitiveContains(trimmed)
+                        || $0.hostDisplayName.localizedCaseInsensitiveContains(trimmed)
+                }
+            }
+        }
 
         private var isMultiHost: Bool {
             settings.pairedHosts.count > 1
@@ -55,14 +124,61 @@
             settings.pairedHosts.filter { connectionManager.connection(for: $0.id)?.isHostConnected == true }
         }
 
-        private var crossHostLayout: CrossHostRoomsLayout<(host: PairedHost, room: RemoteRoom)> {
-            var inputs: [CrossHostRoomInput<(host: PairedHost, room: RemoteRoom)>] = []
+        private enum IOSCrossHostRoomPayload {
+            case workspaceRoom(WorkspaceRoom)
+            case remote(host: PairedHost, room: RemoteRoom)
+        }
+
+        private var crossHostLayout: CrossHostRoomsLayout<IOSCrossHostRoomPayload> {
+            var inputs: [CrossHostRoomInput<IOSCrossHostRoomPayload>] = []
+
+            for (index, room) in (workspaceRoomStore?.rooms ?? []).enumerated() {
+                let routes = IOSWorkspaceRoomRouteResolver.routes(
+                    for: room,
+                    roomStore: roomStore,
+                    connectionManager: connectionManager,
+                    settings: settings,
+                    workspaceRoomStore: workspaceRoomStore
+                )
+                let memberPanes: [PaneState] = routes.compactMap { route in
+                    guard route.isOnline, let pairID = route.pairID, let paneID = route.tmuxPaneID else { return nil }
+                    return roomStore.paneState(for: paneID, hostId: pairID)
+                }
+                let aggregate = WorkspaceRoomActivityAggregate.aggregate(
+                    room: room,
+                    routes: routes,
+                    panes: memberPanes
+                )
+                inputs.append(CrossHostRoomInput(
+                    key: WorkspaceRoomActivityAggregate.crossHostKey(for: room.id),
+                    hostDisplayName: aggregate.hostDisplayName,
+                    hostOrderIndex: -1,
+                    roomOrderIndex: index,
+                    isHostOnline: aggregate.isHostOnline,
+                    isOrbie: false,
+                    isPinned: room.isPinned,
+                    displayedState: aggregate.displayedState,
+                    hasPendingQuestions: aggregate.hasPendingQuestions,
+                    hasProgress: aggregate.hasProgress,
+                    hasActiveWorkflow: aggregate.hasActiveWorkflow,
+                    hasWorkflowAttention: aggregate.hasWorkflowAttention,
+                    lastAgentActivityAt: aggregate.lastAgentActivityAt,
+                    lastUserInteractionAt: aggregate.lastUserInteractionAt,
+                    localLastVisitedAt: settings.lastVisitedRoom(
+                        hostID: WorkspaceRoomActivityAggregate.visitHostKey.storageKey,
+                        sessionName: room.id.uuidString
+                    ),
+                    searchableTexts: aggregate.searchableTexts,
+                    payload: .workspaceRoom(room)
+                ))
+            }
+
             for (index, host) in settings.pairedHosts.enumerated() {
                 let connection = connectionManager.connection(for: host.id)
                 let isOnline = connection?.isHostConnected == true
                 let hostName = host.displayName(showUsername: settings.hasDuplicateHostName(for: host))
                 let remoteRoomOrder = RemoteRoomOrder.rankByName(settings.remoteSessionOrder(for: host.id))
-                for room in roomStore.rooms(for: host.id) {
+                for room in unassignedRemoteRooms(for: host.id) {
                     let panes = room.windows.flatMap(\.panes)
                     let workflows = panes.activeWorkflowStatuses
                     let searchable = [
@@ -89,7 +205,7 @@
                         lastUserInteractionAt: room.lastUserInteractionAt,
                         localLastVisitedAt: settings.lastVisitedRoom(hostID: host.id, sessionName: room.sessionName),
                         searchableTexts: searchable,
-                        payload: (host: host, room: room)
+                        payload: .remote(host: host, room: room)
                     ))
                 }
             }
@@ -119,7 +235,7 @@
             let status = dashboardStatus
             let layout = crossHostLayout
             Group {
-                if roomStore.hasRooms || !settings.pairedHosts.isEmpty {
+                if roomStore.hasRooms || !settings.pairedHosts.isEmpty || !orderedWorkspaceRooms.isEmpty {
                     sessionsList(layout: layout)
                 } else {
                     emptyStateView
@@ -136,13 +252,42 @@
             .background {
                 IOSRootTabBarVisibilityBridge(shouldHideTabBar: hidesRootTabBar ?? !navigationPath.isEmpty)
             }
+            .navigationDestination(for: WorkspaceRoomNavigation.self) { destination in
+                IOSWorkspaceRoomView(
+                    roomID: destination.roomID,
+                    initialSelectedAgentID: destination.initialSelectedAgentID,
+                    onNavigateToWorkspaceRoom: { target in
+                        initialSessionFit = nil
+                        navigationPath = NavigationPath([target])
+                    },
+                    onOpenFallbackRoom: { target in
+                        initialSessionFit = nil
+                        navigationPath = NavigationPath([target])
+                    }
+                )
+                .id(destination)
+                .toolbarVisibility(.hidden, for: .tabBar)
+            }
             .navigationDestination(for: RoomNavigation.self) { destination in
                 RoomWorkspaceDestination(
                     destination: destination, initialSessionFit: $initialSessionFit,
                     automaticallyFitOnEntry: destination != createdRoomDestination,
                     onMoved: { target in
                         initialSessionFit = nil
-                        navigationPath = NavigationPath([target])
+                        if
+                            let paneID = target.paneSelection?.paneID,
+                            let hostUUID = roomStore.workspaceCatalogsByHost[target.hostId]?.scope.hostID,
+                            let paneUUID = roomStore.panes(for: target.hostId)
+                                .first(where: { $0.paneId == paneID })?.workspaceIdentity?.paneID,
+                            case let .openWorkspaceRoom(roomID, agentID) = WorkspaceRoomHandoffReturnTarget.resolve(
+                                currentRoomID: nil,
+                                targetAgentID: AgentID(hostID: hostUUID, paneID: paneUUID),
+                                rooms: workspaceRoomStore?.rooms ?? []
+                            ) {
+                            navigationPath = NavigationPath([WorkspaceRoomNavigation(roomID: roomID, initialSelectedAgentID: agentID)])
+                        } else {
+                            navigationPath = NavigationPath([target])
+                        }
                     }
                 )
                 .id(destination)
@@ -272,7 +417,13 @@
             )) {
                 if let confirmation = closeConfirmation {
                     Button("Close Anyway", role: .destructive) {
-                        confirmCloseRoom(confirmation.target, inputBinding: confirmation.inputBinding, resourceSessionID: confirmation.resourceSessionID)
+                        confirmCloseRoom(
+                            confirmation.target,
+                            inputBinding: confirmation.inputBinding,
+                            resourceSessionID: confirmation.resourceSessionID,
+                            confirmedPaneIDs: Array(confirmation.confirmedPaneIDs).sorted(),
+                            expectedSourceToken: confirmation.sourceToken
+                        )
                     }
                 }
                 Button("Cancel", role: .cancel) { closeConfirmation = nil }
@@ -313,7 +464,9 @@
                         failure.target,
                         inputBinding: failure.inputBinding,
                         resourceSessionID: failure.resourceSessionID,
-                        skipArchive: true
+                        confirmedPaneIDs: failure.confirmedPaneIDs,
+                        skipArchive: true,
+                        expectedSourceToken: failure.sourceToken
                     )
                 }
                 Button("Keep Open", role: .cancel) {
@@ -354,6 +507,134 @@
                 .presentationContentInteraction(.scrolls)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
+            .sheet(isPresented: $showingCreateWorkspaceRoomSheet) {
+                IOSWorkspaceRoomCreateSheet { name, description, emoji, color, isPinned in
+                    guard let workspaceRoomStore else { return }
+                    let created = try await workspaceRoomStore.createRoom(
+                        name: name,
+                        description: description,
+                        emoji: emoji,
+                        color: color?.rawValue,
+                        isPinned: isPinned ? true : nil
+                    )
+                    navigationPath.append(WorkspaceRoomNavigation(roomID: created.id))
+                }
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
+            }
+            .alert("Rename Room", isPresented: Binding(
+                get: { renamingWorkspaceRoom != nil },
+                set: {
+                    if !$0 {
+                        renamingWorkspaceRoom = nil
+                    }
+                }
+            )) {
+                TextField("Room name", text: $workspaceRoomRenameDraft)
+                Button("Rename") {
+                    if let room = renamingWorkspaceRoom {
+                        let nextName = workspaceRoomRenameDraft
+                        renamingWorkspaceRoom = nil
+                        Task { await updateWorkspaceRoom(room, name: nextName) }
+                    }
+                }
+                Button("Cancel", role: .cancel) { renamingWorkspaceRoom = nil }
+            }
+            .alert("Edit Room Description", isPresented: Binding(
+                get: { descriptionEditingWorkspaceRoom != nil },
+                set: {
+                    if !$0 {
+                        descriptionEditingWorkspaceRoom = nil
+                    }
+                }
+            )) {
+                TextField("Description", text: $workspaceRoomDescriptionDraft)
+                Button("Save") {
+                    if let room = descriptionEditingWorkspaceRoom {
+                        let trimmed = workspaceRoomDescriptionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        descriptionEditingWorkspaceRoom = nil
+                        Task {
+                            await updateWorkspaceRoom(
+                                room,
+                                description: trimmed.isEmpty ? nil : trimmed,
+                                clearDescription: trimmed.isEmpty ? true : nil
+                            )
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) { descriptionEditingWorkspaceRoom = nil }
+            }
+            .alert("Set Room Emoji", isPresented: Binding(
+                get: { emojiEditingWorkspaceRoom != nil },
+                set: {
+                    if !$0 {
+                        emojiEditingWorkspaceRoom = nil
+                    }
+                }
+            )) {
+                TextField("Emoji", text: $workspaceRoomEmojiDraft)
+                Button("Save") {
+                    if let room = emojiEditingWorkspaceRoom {
+                        let trimmed = workspaceRoomEmojiDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        emojiEditingWorkspaceRoom = nil
+                        Task {
+                            await updateWorkspaceRoom(
+                                room,
+                                emoji: trimmed.isEmpty ? nil : trimmed,
+                                clearEmoji: trimmed.isEmpty ? true : nil
+                            )
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) { emojiEditingWorkspaceRoom = nil }
+            }
+            .confirmationDialog(
+                "Delete Room “\(deletingWorkspaceRoom?.name ?? "")”?",
+                isPresented: Binding(
+                    get: { deletingWorkspaceRoom != nil },
+                    set: {
+                        if !$0 {
+                            deletingWorkspaceRoom = nil
+                        }
+                    }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let room = deletingWorkspaceRoom {
+                    Button("Delete Room", role: .destructive) {
+                        deletingWorkspaceRoom = nil
+                        Task { await deleteWorkspaceRoom(room) }
+                    }
+                }
+                Button("Cancel", role: .cancel) { deletingWorkspaceRoom = nil }
+            } message: {
+                Text("Deleting this Room removes the grouping only. All Agents remain running on their Hosts.")
+            }
+            .confirmationDialog(
+                "Choose Notes Storage Host for “\(pendingWorkspaceRoomNotesHostChoice?.room.name ?? "")”",
+                isPresented: Binding(
+                    get: { pendingWorkspaceRoomNotesHostChoice != nil },
+                    set: {
+                        if !$0 {
+                            pendingWorkspaceRoomNotesHostChoice = nil
+                        }
+                    }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let choice = pendingWorkspaceRoomNotesHostChoice {
+                    ForEach(choice.options) { option in
+                        Button(option.displayName) {
+                            let targetRoom = choice.room
+                            let newNote = choice.newNote
+                            pendingWorkspaceRoomNotesHostChoice = nil
+                            presentDeferredWorkspaceRoomNotes(room: targetRoom, preferredOption: option, newNote: newNote)
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) { pendingWorkspaceRoomNotesHostChoice = nil }
+            } message: {
+                Text("Notes for this Room will be stored permanently on the chosen Mac. You can access them whenever that Mac is online.")
+            }
         }
 
         // MARK: - Toolbar Controls
@@ -361,24 +642,26 @@
         @ViewBuilder
         private var newRoomToolbarButton: some View {
             let online = connectedHosts
-            if online.count == 1, let host = online.first {
-                Button {
-                    roomCreation.cancel()
-                    selectedHostForNewRoom = host
-                } label: {
-                    Symbols.plus.image
-                }
-                .accessibilityLabel("New Room")
-                .accessibilityIdentifier("rooms-new-room-button")
-            } else if online.count > 1 {
+            let canCreateUnifiedRoom = workspaceRoomStore?.canMutate == true
+            if canCreateUnifiedRoom || !online.isEmpty {
                 Menu {
+                    if canCreateUnifiedRoom {
+                        Button {
+                            showingCreateWorkspaceRoomSheet = true
+                        } label: {
+                            Label("New Room…", symbol: .folderBadgePlus)
+                        }
+                        if !online.isEmpty {
+                            Divider()
+                        }
+                    }
                     ForEach(online) { host in
                         Button {
                             roomCreation.cancel()
                             selectedHostForNewRoom = host
                         } label: {
                             Label(
-                                host.displayName(showUsername: settings.hasDuplicateHostName(for: host)),
+                                "New Agent on \(host.displayName(showUsername: settings.hasDuplicateHostName(for: host)))…",
                                 symbol: .laptopcomputer
                             )
                         }
@@ -438,7 +721,31 @@
                         }
                     }
                 }
+                if isWorkspaceRoomsSelfHostedMode, settings.pairedHosts.count > 1 {
+                    Section("Room Storage") {
+                        Menu {
+                            ForEach(settings.pairedHosts) { host in
+                                Button {
+                                    settings.primaryRoomHostPairID = host.id
+                                } label: {
+                                    if settings.primaryRoomHostPairID == host.id {
+                                        Label(host.displayName, symbol: .checkmark)
+                                    } else {
+                                        Text(host.displayName)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("Primary Room Host", symbol: .laptopcomputer)
+                        }
+                    }
+                }
                 Section {
+                    Button {
+                        Task { _ = await workspaceRoomStore?.refresh() }
+                    } label: {
+                        Label("Refresh Rooms", symbol: .arrowClockwise)
+                    }
                     Button {
                         editMode = .active
                     } label: {
@@ -459,12 +766,52 @@
 
         // MARK: - Sessions List
 
-        private func sessionsList(layout: CrossHostRoomsLayout<(host: PairedHost, room: RemoteRoom)>) -> some View {
+        @ViewBuilder
+        private func crossHostPayloadRow(
+            _ entry: CrossHostRoomEntry<IOSCrossHostRoomPayload>,
+            clockNow: Date
+        ) -> some View {
+            switch entry.payload {
+            case let .workspaceRoom(room):
+                workspaceRoomRowLink(
+                    room,
+                    activityTimeLabel: RoomActivityRelativeTime.label(
+                        for: entry.effectiveRecencyTimestamp,
+                        relativeTo: clockNow
+                    )
+                )
+            case let .remote(host, room):
+                crossHostRoomRow(
+                    room,
+                    on: host,
+                    hostBadge: isMultiHost ? entry.hostDisplayName : nil,
+                    activityTimeLabel: RoomActivityRelativeTime.label(
+                        for: entry.effectiveRecencyTimestamp,
+                        relativeTo: clockNow
+                    )
+                )
+            }
+        }
+
+        private func sessionsList(layout: CrossHostRoomsLayout<IOSCrossHostRoomPayload>) -> some View {
             let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             let alerts = settings.pairedHosts.filter(hasHostAlert)
             let isActivityFirst = settings.roomGroupingMode == .activityFirst
 
             return List {
+                if let banner = workspaceRoomStore?.offlineReadOnlyBannerText {
+                    Section {
+                        HStack(alignment: .top, spacing: 8) {
+                            Symbols.wifiSlash.image
+                                .foregroundStyle(.orange)
+                            Text(banner)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .accessibilityIdentifier("ios-rooms-offline-banner")
+                    }
+                }
+
                 if !trimmedQuery.isEmpty {
                     let matches = CrossHostRoomGrouping.search(layout.allEntries, query: trimmedQuery)
                     if matches.isEmpty {
@@ -475,15 +822,7 @@
                     } else {
                         Section("Results · \(matches.count)") {
                             ForEach(matches) { entry in
-                                crossHostRoomRow(
-                                    entry.payload.room,
-                                    on: entry.payload.host,
-                                    hostBadge: isMultiHost ? entry.hostDisplayName : nil,
-                                    activityTimeLabel: RoomActivityRelativeTime.label(
-                                        for: entry.effectiveRecencyTimestamp,
-                                        relativeTo: effectiveClockNow
-                                    )
-                                )
+                                crossHostPayloadRow(entry, clockNow: effectiveClockNow)
                             }
                         }
                     }
@@ -500,15 +839,7 @@
                         if !layout.pinnedRooms.isEmpty {
                             Section("Pinned · \(layout.pinnedRooms.count)") {
                                 ForEach(layout.pinnedRooms) { entry in
-                                    crossHostRoomRow(
-                                        entry.payload.room,
-                                        on: entry.payload.host,
-                                        hostBadge: isMultiHost ? entry.hostDisplayName : nil,
-                                        activityTimeLabel: RoomActivityRelativeTime.label(
-                                            for: entry.effectiveRecencyTimestamp,
-                                            relativeTo: clockNow
-                                        )
-                                    )
+                                    crossHostPayloadRow(entry, clockNow: clockNow)
                                 }
                             }
                         }
@@ -516,15 +847,7 @@
                         if !layout.activeRooms.isEmpty {
                             Section("Active · \(layout.activeRooms.count)") {
                                 ForEach(layout.activeRooms) { entry in
-                                    crossHostRoomRow(
-                                        entry.payload.room,
-                                        on: entry.payload.host,
-                                        hostBadge: isMultiHost ? entry.hostDisplayName : nil,
-                                        activityTimeLabel: RoomActivityRelativeTime.label(
-                                            for: entry.effectiveRecencyTimestamp,
-                                            relativeTo: clockNow
-                                        )
-                                    )
+                                    crossHostPayloadRow(entry, clockNow: clockNow)
                                 }
                             }
                         }
@@ -533,15 +856,7 @@
                             Section {
                                 if !settings.isRecentRoomsSectionCollapsed {
                                     ForEach(layout.recentRooms) { entry in
-                                        crossHostRoomRow(
-                                            entry.payload.room,
-                                            on: entry.payload.host,
-                                            hostBadge: isMultiHost ? entry.hostDisplayName : nil,
-                                            activityTimeLabel: RoomActivityRelativeTime.label(
-                                                for: entry.effectiveRecencyTimestamp,
-                                                relativeTo: clockNow
-                                            )
-                                        )
+                                        crossHostPayloadRow(entry, clockNow: clockNow)
                                     }
                                 }
                             } header: {
@@ -571,11 +886,20 @@
                         }
                     }
 
+                    if !orderedWorkspaceRooms.isEmpty {
+                        Section("Rooms") {
+                            ForEach(orderedWorkspaceRooms) { room in
+                                workspaceRoomRowLink(room)
+                            }
+                            .onMove(perform: moveWorkspaceRooms)
+                        }
+                    }
+
                     ForEach(Array(settings.pairedHosts.enumerated()), id: \.element.id) { index, host in
                         HostRoomsSection(
                             host: host,
                             connection: connectionManager.connection(for: host.id),
-                            sessions: roomStore.rooms(for: host.id),
+                            sessions: unassignedRemoteRooms(for: host.id),
                             summary: layout.summary(for: .remote(hostID: host.id)),
                             showUsername: settings.hasDuplicateHostName(for: host),
                             sectionTitle: isMultiHost && isActivityFirst && index == 0 ? "Hosts" : nil,
@@ -618,7 +942,11 @@
                             },
                             onNewNote: { session in
                                 openNewRoomNote(for: session, on: host)
-                            }
+                            },
+                            onPromoteToRoom: workspaceRoomStore?.canMutate == true
+                                && workspaceRoomStore?.allowsRemoteHost(pairID: host.id) == true
+                                ? { session in promoteRemoteSessionToWorkspaceRoom(session, on: host) }
+                                : nil
                         )
                     }
                 }
@@ -626,11 +954,531 @@
             .listSectionSpacing(.compact)
             .environment(\.editMode, $editMode)
             .refreshable {
+                _ = await workspaceRoomStore?.refresh()
                 guard let serverURL = URL(string: settings.externalServerURL) else { return }
                 await connectionManager.refresh(
                     pairedHosts: settings.pairedHosts, serverURL: serverURL,
                     deviceId: settings.deviceId, deviceName: settings.deviceName
                 )
+            }
+        }
+
+        private func workspaceRoomRowLink(_ room: WorkspaceRoom, activityTimeLabel: String? = nil) -> some View {
+            let routes = IOSWorkspaceRoomRouteResolver.routes(
+                for: room,
+                roomStore: roomStore,
+                connectionManager: connectionManager,
+                settings: settings,
+                workspaceRoomStore: workspaceRoomStore
+            )
+            let summary = WorkspaceRoomLiveSummary(routes: routes)
+            let color = room.color.flatMap(RoomColor.init(rawValue:))
+            return NavigationLink(value: WorkspaceRoomNavigation(roomID: room.id)) {
+                HStack(spacing: 10) {
+                    RoomColorBar(color: color)
+                        .frame(height: 36)
+
+                    Group {
+                        if let emoji = room.emoji, !emoji.isEmpty {
+                            RoomEmojiBadge(emoji: emoji)
+                                .font(.title3)
+                        } else {
+                            Symbols.folderFill.image
+                                .font(.title3)
+                                .foregroundStyle(color?.swiftUIColor ?? Color.accentColor)
+                        }
+                    }
+                    .frame(width: 28)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(room.name)
+                                .font(.headline)
+                                .lineLimit(1)
+                            if room.isPinned {
+                                Symbols.pinFill.image
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
+                            if summary.attentionCount > 0 {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 8, height: 8)
+                            }
+                            if let activityTimeLabel {
+                                Spacer(minLength: 4)
+                                Text(activityTimeLabel)
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+
+                        if let description = room.description, !description.isEmpty {
+                            Text(description)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        HStack(spacing: 6) {
+                            if summary.totalMembers == 0 {
+                                Text("No Agents")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("\(summary.onlineCount)/\(summary.totalMembers) online")
+                                    .font(.caption)
+                                    .foregroundStyle(summary.hasOfflineMembers ? .orange : .secondary)
+                                if summary.hostCount > 1 {
+                                    Text("· \(summary.hostCount) Hosts")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if summary.workingCount > 0 {
+                                    Text("· \(summary.workingCount) working")
+                                        .font(.caption)
+                                        .foregroundStyle(.blue)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .contextMenu {
+                workspaceRoomContextMenu(room)
+            }
+            .accessibilityIdentifier("ios-workspace-room-row-\(room.id.uuidString)")
+        }
+
+        @ViewBuilder
+        private func workspaceRoomContextMenu(_ room: WorkspaceRoom) -> some View {
+            let disabled = workspaceRoomStore?.canMutate != true
+            Button {
+                openWorkspaceRoomNotes(room, newNote: true)
+            } label: {
+                Label("New Note", symbol: .noteTextBadgePlus)
+            }
+            Button {
+                openWorkspaceRoomNotes(room, newNote: false)
+            } label: {
+                Label("Notes", symbol: .noteText)
+            }
+            Divider()
+            Button {
+                Task { await updateWorkspaceRoom(room, isPinned: !room.isPinned) }
+            } label: {
+                Label(room.isPinned ? "Unpin Room" : "Pin Room", symbol: room.isPinned ? .pinSlash : .pin)
+            }
+            .disabled(disabled)
+            Button {
+                workspaceRoomRenameDraft = room.name
+                renamingWorkspaceRoom = room
+            } label: {
+                Label("Rename…", symbol: .pencil)
+            }
+            .disabled(disabled)
+            Button {
+                workspaceRoomDescriptionDraft = room.description ?? ""
+                descriptionEditingWorkspaceRoom = room
+            } label: {
+                Label(room.description == nil ? "Add Description…" : "Edit Description…", symbol: .pencilLine)
+            }
+            .disabled(disabled)
+            if room.description != nil {
+                Button {
+                    Task { await updateWorkspaceRoom(room, clearDescription: true) }
+                } label: {
+                    Label("Remove Description", symbol: .xmark)
+                }
+                .disabled(disabled)
+            }
+            EmojiContextMenuButtons(
+                currentEmoji: room.emoji,
+                isDisabled: disabled,
+                onEdit: {
+                    workspaceRoomEmojiDraft = room.emoji ?? ""
+                    emojiEditingWorkspaceRoom = room
+                },
+                onRemove: {
+                    Task { await updateWorkspaceRoom(room, clearEmoji: true) }
+                }
+            )
+            ColorContextMenuButtons(
+                currentColor: room.color.flatMap(RoomColor.init(rawValue:)),
+                isDisabled: disabled,
+                onSetColor: { nextColor in
+                    Task {
+                        await updateWorkspaceRoom(
+                            room,
+                            color: nextColor?.rawValue,
+                            clearColor: nextColor == nil ? true : nil
+                        )
+                    }
+                }
+            )
+            Divider()
+            Button(role: .destructive) {
+                deletingWorkspaceRoom = room
+            } label: {
+                Label("Delete Room…", symbol: .trash)
+            }
+            .disabled(disabled)
+        }
+
+        private func makeDeferredWorkspaceRoomNotesAccess(
+            roomID: UUID,
+            preferredOption: WorkspaceRoomNotesHostOption? = nil
+        ) -> RoomNotesAccess {
+            var pendingPreferred = preferredOption
+            return RoomNotesAccess.deferredWorkspaceRoom(
+                currentFixedAccess: {
+                    guard
+                        let latest = workspaceRoomStore?.room(id: roomID),
+                        let fixedHostID = latest.notesHostID else {
+                        return nil
+                    }
+                    let available = IOSWorkspaceRoomRouteResolver.availableNotesHosts(
+                        roomStore: roomStore,
+                        connectionManager: connectionManager,
+                        settings: settings,
+                        workspaceRoomStore: workspaceRoomStore,
+                        fixedNotesHostID: fixedHostID
+                    )
+                    guard let match = available.first(where: { $0.hostID == fixedHostID }), let pairID = match.pairID else {
+                        return nil
+                    }
+                    return connectionManager.liveRoomNotesAccess(
+                        hostID: pairID,
+                        roomID: roomID,
+                        workspaceSourceKey: workspaceRoomStore?.notesReconcileSourceKey
+                    )
+                },
+                resolveForFirstWrite: {
+                    guard let store = workspaceRoomStore, let latest = store.room(id: roomID) else {
+                        throw RoomNotesWire.Failure("This Room is no longer available.")
+                    }
+                    let available = IOSWorkspaceRoomRouteResolver.availableNotesHosts(
+                        roomStore: roomStore,
+                        connectionManager: connectionManager,
+                        settings: settings,
+                        workspaceRoomStore: store,
+                        fixedNotesHostID: latest.notesHostID
+                    )
+                    let knownNames = IOSWorkspaceRoomRouteResolver.knownHostNamesByID(
+                        roomStore: roomStore,
+                        settings: settings
+                    )
+                    switch WorkspaceRoomNotesPolicy.resolve(
+                        room: latest,
+                        availableHosts: available,
+                        knownHostNamesByID: knownNames,
+                        canMutate: store.canMutate,
+                        forWrite: true
+                    ) {
+                    case let .ready(match):
+                        guard let pairID = match.pairID else {
+                            throw RoomNotesWire.Failure("Notes storage Host is unavailable on this device.")
+                        }
+                        return connectionManager.liveRoomNotesAccess(
+                            hostID: pairID,
+                            roomID: roomID,
+                            workspaceSourceKey: store.notesReconcileSourceKey
+                        )
+                    case let .autoClaim(option):
+                        let updated = try await store.claimNotesHostIfUnset(roomID: roomID, hostID: option.hostID)
+                        let refreshedAvailable = IOSWorkspaceRoomRouteResolver.availableNotesHosts(
+                            roomStore: roomStore,
+                            connectionManager: connectionManager,
+                            settings: settings,
+                            workspaceRoomStore: store,
+                            fixedNotesHostID: updated.notesHostID
+                        )
+                        let resolved = refreshedAvailable.first(where: { $0.hostID == updated.notesHostID }) ?? option
+                        guard let pairID = resolved.pairID else {
+                            throw RoomNotesWire.Failure("Notes storage Host is unavailable on this device.")
+                        }
+                        return connectionManager.liveRoomNotesAccess(
+                            hostID: pairID,
+                            roomID: updated.id,
+                            workspaceSourceKey: store.notesReconcileSourceKey
+                        )
+                    case let .needsHostSelection(options):
+                        let chosen: WorkspaceRoomNotesHostOption?
+                        if let preferred = pendingPreferred, options.contains(where: { $0.hostID == preferred.hostID }) {
+                            chosen = preferred
+                            pendingPreferred = nil
+                        } else if let presenter = notesSheetPresenter {
+                            chosen = await presenter.chooseHost(roomName: latest.name, options: options)
+                        } else {
+                            chosen = nil
+                        }
+                        guard let chosen else {
+                            throw CancellationError()
+                        }
+                        let updated = try await store.claimNotesHostIfUnset(roomID: roomID, hostID: chosen.hostID)
+                        let refreshedAvailable = IOSWorkspaceRoomRouteResolver.availableNotesHosts(
+                            roomStore: roomStore,
+                            connectionManager: connectionManager,
+                            settings: settings,
+                            workspaceRoomStore: store,
+                            fixedNotesHostID: updated.notesHostID
+                        )
+                        let resolved = refreshedAvailable.first(where: { $0.hostID == updated.notesHostID }) ?? chosen
+                        guard let pairID = resolved.pairID else {
+                            throw RoomNotesWire.Failure("Notes storage Host is unavailable on this device.")
+                        }
+                        return connectionManager.liveRoomNotesAccess(
+                            hostID: pairID,
+                            roomID: updated.id,
+                            workspaceSourceKey: store.notesReconcileSourceKey
+                        )
+                    case let .unavailable(message):
+                        throw RoomNotesWire.Failure(message)
+                    case .unclaimedEmpty:
+                        throw RoomNotesWire.Failure("Unable to determine Notes storage Host for “\(latest.name)”.")
+                    }
+                }
+            )
+        }
+
+        private func openWorkspaceRoomNotes(_ room: WorkspaceRoom, newNote: Bool) {
+            let availableHosts = IOSWorkspaceRoomRouteResolver.availableNotesHosts(
+                roomStore: roomStore,
+                connectionManager: connectionManager,
+                settings: settings,
+                workspaceRoomStore: workspaceRoomStore,
+                fixedNotesHostID: room.notesHostID
+            )
+            let knownNames = IOSWorkspaceRoomRouteResolver.knownHostNamesByID(
+                roomStore: roomStore,
+                settings: settings
+            )
+            switch WorkspaceRoomNotesPolicy.resolve(
+                room: room,
+                availableHosts: availableHosts,
+                knownHostNamesByID: knownNames,
+                canMutate: workspaceRoomStore?.canMutate == true,
+                forWrite: newNote
+            ) {
+            case let .ready(option):
+                presentWorkspaceRoomNotes(room: room, option: option, newNote: newNote)
+            case .unclaimedEmpty:
+                presentDeferredWorkspaceRoomNotes(room: room, preferredOption: nil, newNote: false)
+            case let .autoClaim(option):
+                presentDeferredWorkspaceRoomNotes(room: room, preferredOption: option, newNote: true)
+            case let .needsHostSelection(options):
+                pendingWorkspaceRoomNotesHostChoice = (room: room, options: options, newNote: newNote)
+            case let .unavailable(message):
+                roomActionError = message
+            }
+        }
+
+        private func presentDeferredWorkspaceRoomNotes(
+            room: WorkspaceRoom,
+            preferredOption: WorkspaceRoomNotesHostOption?,
+            newNote: Bool
+        ) {
+            let presentation = RoomNotesSheetPresenter.Presentation(
+                access: makeDeferredWorkspaceRoomNotesAccess(roomID: room.id, preferredOption: preferredOption),
+                title: room.name,
+                newNote: newNote,
+                autoEnterNewWhenEmpty: newNote,
+                terminalSender: nil
+            )
+            presentRoomNotes(presentation)
+        }
+
+        private func presentWorkspaceRoomNotes(
+            room: WorkspaceRoom,
+            option: WorkspaceRoomNotesHostOption,
+            newNote: Bool
+        ) {
+            guard let pairID = option.pairID else { return }
+            let presentation = RoomNotesSheetPresenter.Presentation(
+                access: connectionManager.liveRoomNotesAccess(
+                    hostID: pairID,
+                    roomID: room.id,
+                    workspaceSourceKey: workspaceRoomStore?.notesReconcileSourceKey
+                ),
+                title: room.name,
+                newNote: newNote,
+                autoEnterNewWhenEmpty: newNote,
+                terminalSender: nil
+            )
+            presentRoomNotes(presentation)
+        }
+
+        private func promoteRemoteSessionToWorkspaceRoom(_ session: RemoteRoom, on host: PairedHost) {
+            guard
+                let workspaceRoomStore,
+                let remoteHostID = roomStore.workspaceCatalogsByHost[host.id]?.scope.hostID,
+                let sessionID = session.resourceRoom?.id ?? session.windows.lazy.flatMap(\.panes).compactMap({ $0.workspaceIdentity?.sessionID }).first
+            else { return }
+            let paneIDs = session.windows.flatMap(\.panes).compactMap { $0.workspaceIdentity?.paneID }
+            Task {
+                let sourceToken = workspaceRoomStore.captureSourceToken()
+                var pinnedSourceKey: String?
+                var attemptPinID: UUID?
+                var didCreatePin = false
+                do {
+                    // Always pre-protect Notes on the target Host before committing promotion in
+                    // both hosted Relay mode and self-hosted Primary Host mode (including when
+                    // promoting a session on the Primary Host itself) (#11).
+                    let requiresRemotePin: Bool = switch workspaceRoomStore.source {
+                    case .relayAccount,
+                         .primaryRemoteHost:
+                        true
+                    case .localHost,
+                         .unconfigured:
+                        false
+                    }
+                    if requiresRemotePin {
+                        guard
+                            let sourceKey = sourceToken.sourceKey,
+                            !sourceKey.isEmpty,
+                            let client = connectionManager.connection(for: host.id)?.relayClient,
+                            client.isHostConnected else {
+                            throw WorkspaceRoomError(
+                                code: .unavailable,
+                                message: "\(host.displayName) disconnected before its Notes could be protected. Reconnect and try promoting again."
+                            )
+                        }
+                        guard client.hostSupportsWorkspaceRooms else {
+                            throw WorkspaceRoomError(
+                                code: .unavailable,
+                                message: "Update \(host.displayName) to protect Notes when promoting a Room."
+                            )
+                        }
+                        let pinID = UUID()
+                        let pin = ManageRoomNotes(
+                            roomID: sessionID,
+                            operation: .pinPromotionSource(sourceKey: sourceKey, pinID: pinID),
+                            workspaceSourceKey: sourceKey
+                        )
+                        let pendingRollback = PendingRemoteNoteUnpin(
+                            pairID: host.id,
+                            roomID: sessionID,
+                            sourceKey: sourceKey,
+                            pinID: pinID
+                        )
+                        let response: CommandResponseMessage
+                        do {
+                            response = try await client.sendCommand(pin, paneId: "", timeout: 15).get()
+                        } catch {
+                            // Host may have persisted `pinID` before disconnecting/timing out while
+                            // promotion has NOT been sent yet. Queue idempotent per-`pinID` rollback (#11).
+                            workspaceRoomStore.enqueuePendingRemoteNoteUnpin(pendingRollback)
+                            throw error
+                        }
+                        guard response.success, case let .promotionPin(created) = response.roomNotes else {
+                            workspaceRoomStore.enqueuePendingRemoteNoteUnpin(pendingRollback)
+                            throw WorkspaceRoomError(
+                                code: .unavailable,
+                                message: response.error ?? "\(host.displayName) could not confirm Notes protection before promotion."
+                            )
+                        }
+                        pinnedSourceKey = sourceKey
+                        attemptPinID = pinID
+                        didCreatePin = created
+                    }
+                    let promoted = try await workspaceRoomStore.promoteUnassignedSession(
+                        sessionID: sessionID,
+                        hostID: remoteHostID,
+                        name: session.sessionName,
+                        description: session.customDescription,
+                        emoji: session.customEmoji,
+                        color: session.customColor?.rawValue,
+                        isPinned: session.isPinned,
+                        sessionPaneIDs: paneIDs,
+                        expectedSourceGeneration: sourceToken.generation
+                    )
+                    navigationPath.append(WorkspaceRoomNavigation(roomID: promoted.id))
+                } catch {
+                    if
+                        didCreatePin,
+                        let sourceKey = pinnedSourceKey,
+                        WorkspaceRoomStore.isDefinitiveNonCommitPromotionError(error) {
+                        let entry = PendingRemoteNoteUnpin(
+                            pairID: host.id,
+                            roomID: sessionID,
+                            sourceKey: sourceKey,
+                            pinID: attemptPinID
+                        )
+                        let delivered: Bool = if
+                            let client = connectionManager.connection(for: host.id)?.relayClient,
+                            client.isHostConnected,
+                            client.hostSupportsWorkspaceRooms {
+                            (try? await client.sendCommand(
+                                ManageRoomNotes(
+                                    roomID: sessionID,
+                                    operation: .unpinPromotionSource(sourceKey: sourceKey, pinID: attemptPinID),
+                                    workspaceSourceKey: sourceKey
+                                ),
+                                paneId: "",
+                                timeout: 10
+                            ).get().success) == true
+                        } else {
+                            false
+                        }
+                        if !delivered {
+                            workspaceRoomStore.enqueuePendingRemoteNoteUnpin(entry)
+                        }
+                    }
+                    roomActionError = error.localizedDescription
+                }
+            }
+        }
+
+        private func updateWorkspaceRoom(
+            _ room: WorkspaceRoom,
+            name: String? = nil,
+            description: String? = nil,
+            clearDescription: Bool? = nil,
+            emoji: String? = nil,
+            clearEmoji: Bool? = nil,
+            color: String? = nil,
+            clearColor: Bool? = nil,
+            isPinned: Bool? = nil
+        ) async {
+            guard let workspaceRoomStore else { return }
+            do {
+                _ = try await workspaceRoomStore.updateRoom(
+                    id: room.id,
+                    name: name,
+                    description: description,
+                    clearDescription: clearDescription,
+                    emoji: emoji,
+                    clearEmoji: clearEmoji,
+                    color: color,
+                    clearColor: clearColor,
+                    isPinned: isPinned,
+                    expectedRevision: room.revision
+                )
+            } catch {
+                roomActionError = error.localizedDescription
+            }
+        }
+
+        private func deleteWorkspaceRoom(_ room: WorkspaceRoom) async {
+            guard let workspaceRoomStore else { return }
+            do {
+                try await workspaceRoomStore.deleteRoom(id: room.id, expectedRevision: room.revision)
+            } catch {
+                roomActionError = error.localizedDescription
+            }
+        }
+
+        private func moveWorkspaceRooms(from source: IndexSet, to destination: Int) {
+            guard let workspaceRoomStore, workspaceRoomStore.canMutate, searchText.isEmpty else { return }
+            var ids = orderedWorkspaceRooms.map(\.id)
+            ids.move(fromOffsets: source, toOffset: destination)
+            Task {
+                do {
+                    try await workspaceRoomStore.reorderRooms(ids)
+                } catch {
+                    roomActionError = error.localizedDescription
+                }
             }
         }
 
@@ -696,6 +1544,10 @@
                 onNewNote: noteTarget(for: session, on: host, newNote: true).map { target in
                     { presentRoomNotes(target) }
                 },
+                onPromoteToRoom: workspaceRoomStore?.canMutate == true
+                    && workspaceRoomStore?.allowsRemoteHost(pairID: host.id) == true
+                    ? { promoteRemoteSessionToWorkspaceRoom(session, on: host) }
+                    : nil,
                 onClose: { sessionName in
                     requestCloseRoom(RoomNavigation(sessionName: sessionName, hostId: host.id))
                 }
@@ -826,11 +1678,45 @@
 
         // MARK: - Close Session
 
+        private func sessionHasClaimedPanes(hostID: String, sessionID: UUID? = nil, sessionName: String) -> Bool {
+            WorkspaceRoomCloseGuard.sessionHasClaimedPanes(
+                windows: roomStore.windows(for: hostID),
+                hostUUID: roomStore.workspaceCatalogsByHost[hostID]?.scope.hostID,
+                sessionID: sessionID,
+                sessionName: sessionName,
+                claimedAgentIDs: claimedWorkspaceAgentIDs
+            )
+        }
+
         private func requestCloseRoom(_ target: RoomNavigation) {
             guard !isClosingRoom else { return }
+            let sourceToken = workspaceRoomStore?.captureSourceToken()
             let binding = connectionManager.connection(for: target.hostId)?.relayClient.workspaceInputState.sessionBinding(name: target.sessionName) ?? .unavailable
-            if let session = connectionManager.connection(for: target.hostId)?.relayClient.resourceRooms.first(where: { $0.name == target.sessionName }) {
-                closeConfirmation = .init(target: target, runningProcesses: [], inputBinding: binding, closesSession: true, resourceSessionID: session.id)
+            let resolvedResource = connectionManager.connection(for: target.hostId)?.relayClient.resourceRooms.first(where: { $0.name == target.sessionName })
+            let resolvedSessionID = resolvedResource?.id ?? binding.workspaceIdentity?.sessionID
+            if sessionHasClaimedPanes(hostID: target.hostId, sessionID: resolvedSessionID, sessionName: target.sessionName) {
+                closeError = "This directory still contains Agents belonging to a Room. Open it and close individual unassigned tabs instead."
+                return
+            }
+            let confirmedPaneIDs: [String] = {
+                let panes = roomStore.panes(for: target.hostId)
+                let matched: [PaneState] = if let resolvedSessionID {
+                    panes.filter { $0.workspaceIdentity?.sessionID == resolvedSessionID }
+                } else {
+                    panes.filter { $0.sessionName == target.sessionName }
+                }
+                return Array(Set(matched.map(\.paneId))).sorted()
+            }()
+            if let session = resolvedResource {
+                closeConfirmation = .init(
+                    target: target,
+                    runningProcesses: [],
+                    inputBinding: binding,
+                    closesSession: true,
+                    resourceSessionID: session.id,
+                    confirmedPaneIDs: Set(confirmedPaneIDs),
+                    sourceToken: sourceToken
+                )
                 return
             }
             isClosingRoom = true
@@ -842,13 +1728,32 @@
                     hostId: target.hostId,
                     inputBinding: binding
                 )
+                if let sourceToken, workspaceRoomStore?.captureSourceToken() != sourceToken {
+                    closeError = "Active Room storage changed while closing. Verify Room membership and try again."
+                    return
+                }
+                guard !sessionHasClaimedPanes(hostID: target.hostId, sessionID: binding.workspaceIdentity?.sessionID, sessionName: target.sessionName) else {
+                    closeError = "This directory now contains Agents belonging to a Room. Close individual unassigned tabs instead."
+                    return
+                }
                 switch result {
                 case let .success(response):
                     let processes = response.runningProcesses ?? []
                     if processes.isEmpty {
-                        await performCloseRoom(target, inputBinding: binding)
+                        await performCloseRoom(
+                            target,
+                            inputBinding: binding,
+                            confirmedPaneIDs: confirmedPaneIDs,
+                            expectedSourceToken: sourceToken
+                        )
                     } else {
-                        closeConfirmation = TerminalCloseConfirmation(target: target, runningProcesses: processes, inputBinding: binding)
+                        closeConfirmation = TerminalCloseConfirmation(
+                            target: target,
+                            runningProcesses: processes,
+                            inputBinding: binding,
+                            confirmedPaneIDs: Set(confirmedPaneIDs),
+                            sourceToken: sourceToken
+                        )
                     }
                 case let .failure(error):
                     closeError = error.localizedDescription
@@ -860,13 +1765,28 @@
             _ target: RoomNavigation,
             inputBinding: ViewerWorkspaceInputBinding,
             resourceSessionID: UUID? = nil,
-            skipArchive: Bool = false
+            confirmedPaneIDs: [String] = [],
+            skipArchive: Bool = false,
+            expectedSourceToken: WorkspaceRoomSourceToken? = nil
         ) {
             guard !isClosingRoom else { return }
+            if let expectedSourceToken, workspaceRoomStore?.captureSourceToken() != expectedSourceToken {
+                closeConfirmation = nil
+                closeError = "Active Room storage changed while closing. Verify Room membership and try again."
+                return
+            }
+            let resolvedSessionID = resourceSessionID ?? inputBinding.workspaceIdentity?.sessionID
+            if sessionHasClaimedPanes(hostID: target.hostId, sessionID: resolvedSessionID, sessionName: target.sessionName) {
+                closeConfirmation = nil
+                closeError = "This directory contains Agents belonging to a Room and cannot be closed as a whole."
+                return
+            }
+            let frozenSourceToken = expectedSourceToken ?? workspaceRoomStore?.captureSourceToken()
             isClosingRoom = true
             closeConfirmation = nil
             Task {
                 defer { isClosingRoom = false }
+                let callerSourceKey = frozenSourceToken?.sourceKey ?? workspaceRoomStore?.notesReconcileSourceKey
                 if let resourceSessionID, let client = connectionManager.connection(for: target.hostId)?.relayClient {
                     let supportsArchive = client.hostSupportsArchivedAgents
                     do {
@@ -874,7 +1794,9 @@
                             .init(
                                 sessionID: resourceSessionID,
                                 operation: .closeSession,
-                                skipArchive: (supportsArchive && skipArchive) ? true : nil
+                                skipArchive: (supportsArchive && skipArchive) ? true : nil,
+                                expectedPaneIDs: confirmedPaneIDs,
+                                workspaceSourceKey: callerSourceKey
                             ),
                             client: client
                         )
@@ -884,14 +1806,22 @@
                                 message: error.localizedDescription,
                                 target: target,
                                 inputBinding: inputBinding,
-                                resourceSessionID: resourceSessionID
+                                resourceSessionID: resourceSessionID,
+                                confirmedPaneIDs: confirmedPaneIDs,
+                                sourceToken: frozenSourceToken
                             )
                         } else {
                             closeError = error.localizedDescription
                         }
                     }
                 } else {
-                    await performCloseRoom(target, inputBinding: inputBinding, skipArchive: skipArchive)
+                    await performCloseRoom(
+                        target,
+                        inputBinding: inputBinding,
+                        confirmedPaneIDs: confirmedPaneIDs,
+                        skipArchive: skipArchive,
+                        expectedSourceToken: frozenSourceToken
+                    )
                 }
             }
         }
@@ -899,13 +1829,26 @@
         private func performCloseRoom(
             _ target: RoomNavigation,
             inputBinding: ViewerWorkspaceInputBinding,
-            skipArchive: Bool = false
+            confirmedPaneIDs: [String],
+            skipArchive: Bool = false,
+            expectedSourceToken: WorkspaceRoomSourceToken? = nil
         ) async {
+            if let expectedSourceToken, workspaceRoomStore?.captureSourceToken() != expectedSourceToken {
+                closeError = "Active Room storage changed while closing. Verify Room membership and try again."
+                return
+            }
+            if sessionHasClaimedPanes(hostID: target.hostId, sessionID: inputBinding.workspaceIdentity?.sessionID, sessionName: target.sessionName) {
+                closeError = "This directory contains Agents belonging to a Room and cannot be closed as a whole."
+                return
+            }
+            let frozenSourceToken = expectedSourceToken ?? workspaceRoomStore?.captureSourceToken()
             let supportsArchive = connectionManager.connection(for: target.hostId)?.relayClient.hostSupportsArchivedAgents == true
             let result = await connectionManager.sendCommand(
                 KillTmuxSession(
                     sessionName: target.sessionName,
-                    skipArchive: (supportsArchive && skipArchive) ? true : nil
+                    skipArchive: (supportsArchive && skipArchive) ? true : nil,
+                    expectedPaneIDs: confirmedPaneIDs.isEmpty ? nil : confirmedPaneIDs,
+                    workspaceSourceKey: frozenSourceToken?.sourceKey ?? workspaceRoomStore?.notesReconcileSourceKey
                 ),
                 paneId: "",
                 hostId: target.hostId,
@@ -917,7 +1860,9 @@
                         message: error.localizedDescription,
                         target: target,
                         inputBinding: inputBinding,
-                        resourceSessionID: nil
+                        resourceSessionID: nil,
+                        confirmedPaneIDs: confirmedPaneIDs,
+                        sourceToken: frozenSourceToken
                     )
                 } else {
                     closeError = error.localizedDescription
@@ -1028,7 +1973,8 @@
                 pluginID: project?.pluginID ?? AgentLaunchDefaults.pluginID,
                 requireAgentLaunch: request.requiresAgentLaunch,
                 worktree: request.worktree,
-                providerID: request.providerID
+                providerID: request.providerID,
+                reuseDirectorySession: true
             )
 
             // paneId is not used for session creation, pass empty string
@@ -1075,6 +2021,7 @@
         let onSetPinned: (RemoteRoomPinTarget, Bool) -> Void
         var onShowNotes: (() -> Void)?
         var onNewNote: (() -> Void)?
+        var onPromoteToRoom: (() -> Void)?
         let onClose: (String) -> Void
 
         @Environment(RoomStore.self) private var roomStore
@@ -1224,6 +2171,7 @@
                 onSetColor: onSetColor,
                 onSetState: onSetState,
                 onSetPinned: onSetPinned,
+                onPromoteToRoom: onPromoteToRoom,
                 onClose: onClose
             ))
             .listRowInsets(
@@ -1298,6 +2246,7 @@
         var onSetPinned: (RemoteRoomPinTarget, Bool) -> Void = { _, _ in }
         var onShowNotes: ((RemoteRoom) -> Void)?
         var onNewNote: ((RemoteRoom) -> Void)?
+        var onPromoteToRoom: ((RemoteRoom) -> Void)?
 
         @Environment(RoomStore.self) private var roomStore
         @Environment(IOSSettings.self) private var settings
@@ -1384,6 +2333,7 @@
                                 onSetPinned: onSetPinned,
                                 onShowNotes: canShowNotes ? { onShowNotes?(session) } : nil,
                                 onNewNote: canCreateNote ? { onNewNote?(session) } : nil,
+                                onPromoteToRoom: !session.isOrbie ? onPromoteToRoom.map { action in { action(session) } } : nil,
                                 onClose: onClose
                             )
                             .moveDisabled(session.isOrbie)

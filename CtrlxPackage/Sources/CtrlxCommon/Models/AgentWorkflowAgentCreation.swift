@@ -97,7 +97,8 @@ public struct AgentWorkflowAgentCreation {
                 response = try await connection.sendCommand(CreateTmuxSession(
                     sessionName: request.sessionName, width: 120, height: 40,
                     workingDirectory: request.workingDirectory, pluginID: pluginID,
-                    requireAgentLaunch: true, providerID: request.providerID
+                    requireAgentLaunch: true, providerID: request.providerID,
+                    reuseDirectorySession: true
                 ), paneId: "").get()
             }
             guard response.success, let paneID = response.paneId else {

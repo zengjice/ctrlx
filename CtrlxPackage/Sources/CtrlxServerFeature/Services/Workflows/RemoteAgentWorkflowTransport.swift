@@ -5,19 +5,19 @@ import Foundation
 /// over encrypted `.manageAgentWorkflows(.remoteWorkflow(...))` commands in production,
 /// or directly in-memory during multi-Host unit tests.
 struct RemoteWorkflowPeerClient: Sendable {
-    var catalog: @Sendable (_ hostID: UUID, _ projectID: UUID, _ runID: UUID?) async throws -> RemoteWorkflowResponse
-    var reserve: @Sendable (_ hostID: UUID, _ projectID: UUID, _ runID: UUID, _ agentIDs: [AgentID], _ authorizationExpiresAt: Date) async throws -> Void
+    var catalog: @Sendable (_ hostID: UUID, _ roomID: UUID, _ runID: UUID?) async throws -> RemoteWorkflowResponse
+    var reserve: @Sendable (_ hostID: UUID, _ roomID: UUID, _ runID: UUID, _ agentIDs: [AgentID], _ authorizationExpiresAt: Date) async throws -> Void
     var releaseReservation: @Sendable (_ hostID: UUID, _ runID: UUID) async throws -> Void
     var stageAttachmentChunk: @Sendable (_ hostID: UUID, _ request: RemoteWorkflowAttachmentChunkRequest) async throws -> Bool = { _, _ in true }
     var dispatchInvocation: @Sendable (_ hostID: UUID, _ request: RemoteWorkflowDispatchRequest) async throws -> RemoteWorkflowInvocationSnapshot
     var invocationStatus: @Sendable (_ hostID: UUID, _ runID: UUID, _ invocationID: UUID) async throws -> RemoteWorkflowInvocationSnapshot
     var invocationResultText: @Sendable (_ hostID: UUID, _ runID: UUID, _ invocationID: UUID, _ offset: Int) async throws -> AgentWorkflowTextPage
-    var controlInvocation: @Sendable (_ hostID: UUID, _ projectID: UUID, _ runID: UUID, _ invocationID: UUID, _ action: RemoteWorkflowControlAction) async throws -> RemoteWorkflowInvocationSnapshot
+    var controlInvocation: @Sendable (_ hostID: UUID, _ roomID: UUID, _ runID: UUID, _ invocationID: UUID, _ action: RemoteWorkflowControlAction) async throws -> RemoteWorkflowInvocationSnapshot
     var provisionRole: @Sendable (_ hostID: UUID, _ request: RemoteWorkflowProvisionRequest) async throws -> AgentWorkflowProvisionedResult
-    var verifyCandidate: @Sendable (_ hostID: UUID, _ projectID: UUID, _ directory: String, _ manifestText: String) async throws -> Void
+    var verifyCandidate: @Sendable (_ hostID: UUID, _ roomID: UUID, _ directory: String, _ manifestText: String) async throws -> Void
     var launchModelCatalog: @Sendable (
         _ hostID: UUID,
-        _ projectID: UUID,
+        _ roomID: UUID,
         _ pluginID: String,
         _ providerID: String?,
         _ refresh: Bool,
@@ -27,7 +27,7 @@ struct RemoteWorkflowPeerClient: Sendable {
     }
     var instanceModels: @Sendable (
         _ hostID: UUID,
-        _ projectID: UUID,
+        _ roomID: UUID,
         _ instance: AgentWorkflowInstance,
         _ refresh: Bool
     ) async throws -> AgentModelSnapshot = { _, _, _, _ in
@@ -73,14 +73,14 @@ enum RemoteAgentWorkflowTransport {
                     let run = archive.runs.first(where: {
                         !$0.status.isTerminal && $0.instances.contains { $0.agentID == instance.agentID }
                     }),
-                    let projectID = run.definition.projectID else {
+                    let roomID = run.definition.roomID else {
                     throw AgentWorkflowInspectionUnavailable()
                 }
                 let response: RemoteWorkflowResponse
                 do {
-                    // #1/#9: Use run-scoped catalog lookup so moving a member mid-run never stalls
+                    // Use run-scoped catalog lookup so moving a member mid-run never stalls
                     // an already-started Run waiting to dispatch to that snapshotted Agent.
-                    response = try await remote.catalog(instance.hostID, projectID, run.id)
+                    response = try await remote.catalog(instance.hostID, roomID, run.id)
                 } catch {
                     throw AgentWorkflowInspectionUnavailable()
                 }
@@ -88,7 +88,7 @@ enum RemoteAgentWorkflowTransport {
                 let scopedIDs = Set(run.instances.filter { $0.hostID == instance.hostID }.map(\.agentID))
                 _ = try? await store.reconcileRemote(
                     hostID: instance.hostID,
-                    projectID: projectID,
+                    roomID: roomID,
                     instances: instances,
                     scopedAgentIDs: scopedIDs
                 )
@@ -105,8 +105,8 @@ enum RemoteAgentWorkflowTransport {
                 let archive = try await store.snapshot()
                 guard
                     let run = archive.runs.first(where: { $0.id == invocation.delivery.runID }),
-                    run.definition.projectID != nil else {
-                    throw AgentWorkflowError("Cross-Host workflow dispatch requires a Project-bound workflow.")
+                    run.definition.roomID != nil else {
+                    throw AgentWorkflowError("Cross-Host workflow dispatch requires a Room-bound workflow.")
                 }
                 guard run.definition.nodes.contains(where: { $0.id == invocation.nodeID }) else {
                     throw AgentWorkflowError("The workflow step could not be found.")
@@ -148,7 +148,7 @@ enum RemoteAgentWorkflowTransport {
         let archive = try await store.snapshot()
         guard
             let run = archive.runs.first(where: { $0.id == invocation.delivery.runID }),
-            let projectID = run.definition.projectID,
+            let roomID = run.definition.roomID,
             let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }) else {
             throw AgentWorkflowInputNotWritten(reason: "The cross-Host workflow run or step no longer exists.")
         }
@@ -203,7 +203,7 @@ enum RemoteAgentWorkflowTransport {
                         _ = try await remote.stageAttachmentChunk(
                             instance.hostID,
                             RemoteWorkflowAttachmentChunkRequest(
-                                projectID: projectID,
+                                roomID: roomID,
                                 runID: run.id,
                                 invocationID: invocation.id,
                                 attachment: file.attachment,
@@ -226,7 +226,7 @@ enum RemoteAgentWorkflowTransport {
         // so pausing or cancelling during multi-chunk attachment upload never sends a remote task.
         try await verifyStillActiveBeforeSend()
         let request = RemoteWorkflowDispatchRequest(
-            projectID: projectID,
+            roomID: roomID,
             runID: run.id,
             invocation: invocation,
             instance: instance,

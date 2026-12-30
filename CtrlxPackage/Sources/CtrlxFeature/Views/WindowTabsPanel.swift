@@ -33,12 +33,12 @@
         var onEditSharedTabs: ((RoomTabLayout.Edit) async throws -> Void)?
         var moveOptions: ((TmuxWindow) -> AgentTabMoveOptions?)?
         var resolvedHostUUID: UUID?
-        @Environment(WorkspaceProjectStore.self) private var projectStore: WorkspaceProjectStore?
+        @Environment(WorkspaceRoomStore.self) private var workspaceRoomStore: WorkspaceRoomStore?
         @State private var creatingRoomFor: AgentTabMoveOptions?
         @State private var newRoomName = ""
-        @State private var creatingProjectFor: (hostID: UUID, paneID: UUID)?
-        @State private var newProjectName = ""
-        @State private var projectMoveError: String?
+        @State private var creatingWorkspaceRoomFor: (hostID: UUID, paneID: UUID)?
+        @State private var newWorkspaceRoomName = ""
+        @State private var workspaceRoomMoveError: String?
         @Environment(\.dismiss) private var dismiss
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @State private var pendingWindowOrder: [String]?
@@ -126,47 +126,47 @@
             } message: {
                 Text(reorderError ?? "")
             }
-            .alert("Move to New Project", isPresented: .init(
-                get: { creatingProjectFor != nil },
+            .alert("Move to New Room", isPresented: .init(
+                get: { creatingWorkspaceRoomFor != nil },
                 set: {
                     if !$0 {
-                        creatingProjectFor = nil
+                        creatingWorkspaceRoomFor = nil
                     }
                 }
             )) {
-                TextField("Project Name", text: $newProjectName)
+                TextField("Room Name", text: $newWorkspaceRoomName)
                 Button("Create & Move") {
-                    let trimmed = newProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if let target = creatingProjectFor, let store = projectStore, !trimmed.isEmpty {
-                        creatingProjectFor = nil
-                        newProjectName = ""
+                    let trimmed = newWorkspaceRoomName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let target = creatingWorkspaceRoomFor, let store = workspaceRoomStore, !trimmed.isEmpty {
+                        creatingWorkspaceRoomFor = nil
+                        newWorkspaceRoomName = ""
                         Task {
                             do {
-                                let created = try await store.createProject(name: trimmed)
+                                let created = try await store.createRoom(name: trimmed)
                                 try await store.assignMember(hostID: target.hostID, paneID: target.paneID, to: created.id)
                             } catch {
-                                projectMoveError = error.localizedDescription
+                                workspaceRoomMoveError = error.localizedDescription
                             }
                         }
                     }
                 }
-                .disabled(newProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(newWorkspaceRoomName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Button("Cancel", role: .cancel) {
-                    creatingProjectFor = nil
-                    newProjectName = ""
+                    creatingWorkspaceRoomFor = nil
+                    newWorkspaceRoomName = ""
                 }
             }
-            .alert("Could Not Move to Project", isPresented: .init(
-                get: { projectMoveError != nil },
+            .alert("Could Not Move to Room", isPresented: .init(
+                get: { workspaceRoomMoveError != nil },
                 set: {
                     if !$0 {
-                        projectMoveError = nil
+                        workspaceRoomMoveError = nil
                     }
                 }
             )) {
-                Button("OK") { projectMoveError = nil }
+                Button("OK") { workspaceRoomMoveError = nil }
             } message: {
-                Text(projectMoveError ?? "")
+                Text(workspaceRoomMoveError ?? "")
             }
         }
 
@@ -304,15 +304,14 @@
                                         let paneID = group.paneID, let window = tabs.compactMap({ windows[$0] }).first(where: {
                                             $0.panes.contains { $0.paneId == paneID }
                                         }) {
-                                        if let options = moveOptions?(window) {
-                                            moveMenu(options)
-                                        }
                                         if
                                             let hostUUID = resolvedHostUUID,
                                             let paneUUID = window.panes.first(where: { $0.paneId == paneID })?.workspaceIdentity?.paneID ?? window.activePane?.workspaceIdentity?.paneID,
-                                            let projectStore,
-                                            projectStore.allowsRemoteHost(pairID: hostID) {
-                                            projectMoveMenu(hostUUID: hostUUID, paneUUID: paneUUID, store: projectStore)
+                                            let workspaceRoomStore,
+                                            workspaceRoomStore.allowsRemoteHost(pairID: hostID) {
+                                            workspaceRoomMoveMenu(hostUUID: hostUUID, paneUUID: paneUUID, store: workspaceRoomStore)
+                                        } else if let options = moveOptions?(window) {
+                                            moveMenu(options)
                                         }
                                     }
                                 }
@@ -548,17 +547,16 @@
             let name = window.windowName.isEmpty ? "Window \(window.windowIndex)" : window.windowName
             let options = moveOptions?(window)
             let paneUUID = window.activePane?.workspaceIdentity?.paneID ?? window.panes.first?.workspaceIdentity?.paneID
-            let canMoveProject = resolvedHostUUID != nil
+            let canMoveWorkspaceRoom = resolvedHostUUID != nil
                 && paneUUID != nil
-                && projectStore?.allowsRemoteHost(pairID: hostID) == true
-            if options != nil || canMoveProject {
+                && workspaceRoomStore?.allowsRemoteHost(pairID: hostID) == true
+            if canMoveWorkspaceRoom || options != nil {
                 windowSelection(window, name: name)
                     .contextMenu {
-                        if let options {
+                        if let hostUUID = resolvedHostUUID, let paneUUID, let workspaceRoomStore, workspaceRoomStore.allowsRemoteHost(pairID: hostID) {
+                            workspaceRoomMoveMenu(hostUUID: hostUUID, paneUUID: paneUUID, store: workspaceRoomStore)
+                        } else if let options {
                             moveMenu(options)
-                        }
-                        if let hostUUID = resolvedHostUUID, let paneUUID, let projectStore, projectStore.allowsRemoteHost(pairID: hostID) {
-                            projectMoveMenu(hostUUID: hostUUID, paneUUID: paneUUID, store: projectStore)
                         }
                     }
             } else {
@@ -566,35 +564,35 @@
             }
         }
 
-        private func projectMoveMenu(hostUUID: UUID, paneUUID: UUID, store: WorkspaceProjectStore) -> some View {
-            let current = store.project(containing: AgentID(hostID: hostUUID, paneID: paneUUID))
+        private func workspaceRoomMoveMenu(hostUUID: UUID, paneUUID: UUID, store: WorkspaceRoomStore) -> some View {
+            let current = store.room(containing: AgentID(hostID: hostUUID, paneID: paneUUID))
             let enabled = store.canMutate
             return Menu {
-                ForEach(store.projects) { project in
-                    if project.id == current?.id {
-                        Button { } label: { Label(project.name, symbol: .checkmark) }
+                ForEach(IOSWorkspaceRoomRouteResolver.orderedRooms(store.rooms)) { room in
+                    if room.id == current?.id {
+                        Button { } label: { Label(room.name, symbol: .checkmark) }
                             .disabled(true)
                     } else {
-                        Button(project.name) {
+                        Button(room.name) {
                             Task {
                                 do {
-                                    try await store.assignMember(hostID: hostUUID, paneID: paneUUID, to: project.id)
+                                    try await store.assignMember(hostID: hostUUID, paneID: paneUUID, to: room.id)
                                 } catch {
-                                    projectMoveError = error.localizedDescription
+                                    workspaceRoomMoveError = error.localizedDescription
                                 }
                             }
                         }
                         .disabled(!enabled)
                     }
                 }
-                if !store.projects.isEmpty {
+                if !store.rooms.isEmpty {
                     Divider()
                 }
                 Button {
-                    newProjectName = ""
-                    creatingProjectFor = (hostID: hostUUID, paneID: paneUUID)
+                    newWorkspaceRoomName = ""
+                    creatingWorkspaceRoomFor = (hostID: hostUUID, paneID: paneUUID)
                 } label: {
-                    Label("New Project…", symbol: .plus)
+                    Label("New Room…", symbol: .plus)
                 }
                 .disabled(!enabled)
                 if current != nil {
@@ -604,25 +602,37 @@
                             do {
                                 try await store.assignMember(hostID: hostUUID, paneID: paneUUID, to: nil)
                             } catch {
-                                projectMoveError = error.localizedDescription
+                                workspaceRoomMoveError = error.localizedDescription
                             }
                         }
                     } label: {
-                        Label("Remove from Project", symbol: .xmark)
+                        Label("Remove from Room", symbol: .xmark)
                     }
                     .disabled(!enabled)
                 }
             } label: {
-                Label("Move to Project…", symbol: .folder)
+                Label("Move to Room…", symbol: .arrowRight)
             }
             .disabled(!enabled)
-            .accessibilityIdentifier("move-agent-tab-to-project")
+            .accessibilityIdentifier("move-agent-tab-to-room")
         }
 
         private func moveMenu(_ options: AgentTabMoveOptions) -> some View {
-            Menu {
+            let sourceDir: String? = options.rooms
+                .first(where: { $0.id == options.source.sessionID })?
+                .directory
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedSource = sourceDir.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).standardizedFileURL.path }
+            let eligibleRooms = options.rooms.filter { room in
+                if room.id == options.source.sessionID { return true }
+                guard let normalizedSource else { return false }
+                let trimmed = room.directory.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return false }
+                return URL(fileURLWithPath: trimmed).standardizedFileURL.path == normalizedSource
+            }
+            return Menu {
                 Section {
-                    ForEach(options.rooms) { room in
+                    ForEach(eligibleRooms) { room in
                         if room.id == options.source.sessionID {
                             Button { } label: { Label(room.name, symbol: .checkmark) }
                                 .disabled(true)

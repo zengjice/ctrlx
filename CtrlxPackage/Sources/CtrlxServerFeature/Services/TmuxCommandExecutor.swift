@@ -259,7 +259,7 @@ public actor TmuxCommandExecutor {
                  .checkCtrlXAppUpdate,
                  .installCtrlXAppUpdate,
                  .manageAgentWorkflows,
-                 .manageWorkspaceProjects,
+                 .manageWorkspaceRooms,
                  .manageOrbieChat,
                  .manageAgentChat,
                  .browseFiles,

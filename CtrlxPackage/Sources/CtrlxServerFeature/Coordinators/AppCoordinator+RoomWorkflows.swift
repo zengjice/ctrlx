@@ -5,48 +5,46 @@
     import Foundation
 
     extension AppCoordinator {
-        /// Updates key-bound cross-Host Project Workflow delegation authorization for a paired Viewer.
+        /// Updates key-bound cross-Host Room Workflow delegation authorization for a paired Viewer.
         @discardableResult
-        public func setViewerProjectWorkflowAuthorization(
-            allowsAllProjects: Bool,
-            allowedProjectIDs: Set<UUID> = [],
+        public func setViewerRoomWorkflowAuthorization(
+            allowsAllRooms: Bool,
+            allowedRoomIDs: Set<UUID> = [],
             for viewerID: String
         ) async -> Bool {
-            let updated = settings.setViewerProjectWorkflowAuthorization(
-                allowsAllProjects: allowsAllProjects,
-                allowedProjectIDs: allowedProjectIDs,
+            let updated = settings.setViewerRoomWorkflowAuthorization(
+                allowsAllRooms: allowsAllRooms,
+                allowedRoomIDs: allowedRoomIDs,
                 for: viewerID
             )
-            if updated, !allowsAllProjects {
-                // #2: Immediately revoke reservations and in-flight write permits for any Project
-                // removed by narrowing `[P, Q] -> [Q]` or `allowsAll -> [Q]`.
+            if updated, !allowsAllRooms {
                 try? await agentWorkflowDelegatedStore?.revokeCoordinator(
                     pairID: viewerID,
-                    keepingProjects: allowedProjectIDs
+                    keepingRooms: allowedRoomIDs
                 )
             }
             return updated
         }
 
-        /// Revokes cross-Host Project Workflow delegation authorization and immediately
+        /// Revokes cross-Host Room Workflow delegation authorization and immediately
         /// clears any active reservations held by that paired Coordinator Host.
         @discardableResult
-        public func revokeViewerProjectWorkflowAuthorization(for viewerID: String) async -> Bool {
-            let updated = settings.revokeViewerProjectWorkflowAuthorization(for: viewerID)
+        public func revokeViewerRoomWorkflowAuthorization(for viewerID: String) async -> Bool {
+            let updated = settings.revokeViewerRoomWorkflowAuthorization(for: viewerID)
             try? await agentWorkflowDelegatedStore?.revokeCoordinator(pairID: viewerID)
             return updated
         }
 
         func makeRemoteWorkflowPeerClient() -> RemoteWorkflowPeerClient {
             RemoteWorkflowPeerClient(
-                catalog: { [weak self] hostID, projectID, runID in
+                catalog: { [weak self] hostID, roomID, runID in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-                    return try await sendRemoteWorkflowRequest(.catalog(projectID: projectID, runID: runID), to: hostID)
+                    return try await sendRemoteWorkflowRequest(.catalog(roomID: roomID, runID: runID), to: hostID)
                 },
-                reserve: { [weak self] hostID, projectID, runID, agentIDs, expiresAt in
+                reserve: { [weak self] hostID, roomID, runID, agentIDs, expiresAt in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                     _ = try await sendRemoteWorkflowRequest(
-                        .reserve(projectID: projectID, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: expiresAt),
+                        .reserve(roomID: roomID, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: expiresAt),
                         to: hostID
                     )
                 },
@@ -89,10 +87,10 @@
                     }
                     return page
                 },
-                controlInvocation: { [weak self] hostID, projectID, runID, invocationID, action in
+                controlInvocation: { [weak self] hostID, roomID, runID, invocationID, action in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                     let response = try await sendRemoteWorkflowRequest(
-                        .controlInvocation(projectID: projectID, runID: runID, invocationID: invocationID, action: action),
+                        .controlInvocation(roomID: roomID, runID: runID, invocationID: invocationID, action: action),
                         to: hostID
                     )
                     guard let snapshot = response.invocation else {
@@ -111,23 +109,23 @@
                         launchedModelSelection: response.launchedModelSelection
                     )
                 },
-                verifyCandidate: { [weak self] hostID, projectID, directory, manifestText in
+                verifyCandidate: { [weak self] hostID, roomID, directory, manifestText in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                     let response = try await sendRemoteWorkflowRequest(
-                        .verifyCandidate(projectID: projectID, directory: directory, manifestText: manifestText),
+                        .verifyCandidate(roomID: roomID, directory: directory, manifestText: manifestText),
                         to: hostID
                     )
                     guard response.verifiedCandidate == true else {
                         throw AgentWorkflowError("Participant Host rejected the candidate release manifest.")
                     }
                 },
-                launchModelCatalog: { [weak self] hostID, projectID, pluginID, providerID, refresh, workingDirectory in
+                launchModelCatalog: { [weak self] hostID, roomID, pluginID, providerID, refresh, workingDirectory in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                     let response: RemoteWorkflowResponse
                     do {
                         response = try await sendRemoteWorkflowRequest(
                             .launchModelCatalog(
-                                projectID: projectID,
+                                roomID: roomID,
                                 pluginID: pluginID,
                                 providerID: providerID,
                                 refresh: refresh,
@@ -148,12 +146,12 @@
                     }
                     return catalog
                 },
-                instanceModels: { [weak self] hostID, projectID, instance, refresh in
+                instanceModels: { [weak self] hostID, roomID, instance, refresh in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                     let response: RemoteWorkflowResponse
                     do {
                         response = try await sendRemoteWorkflowRequest(
-                            .instanceModels(projectID: projectID, instance: instance, refresh: refresh),
+                            .instanceModels(roomID: roomID, instance: instance, refresh: refresh),
                             to: hostID
                         )
                     } catch {
@@ -184,15 +182,15 @@
         nonisolated static func validateRemoteWorkflowPeerCapabilities(
             request: RemoteWorkflowRequest,
             isConnected: Bool,
-            hostProjectWorkflowVersion: Int?,
+            hostRoomWorkflowVersion: Int?,
             hostSupportsRemoteModels: Bool,
             hostName: String
         ) throws {
             guard isConnected else {
                 throw AgentWorkflowError("\(hostName) is offline or not paired with this Coordinator Host.")
             }
-            guard hostProjectWorkflowVersion == AgentWorkflowWire.projectWorkflowVersion else {
-                throw AgentWorkflowError("Update CtrlX on \(hostName) to participate in cross-Host Project workflows.")
+            guard hostRoomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion else {
+                throw AgentWorkflowError("Update CtrlX on \(hostName) to participate in cross-Host Room workflows.")
             }
             if request.requiresRemoteModelsCapability, !hostSupportsRemoteModels {
                 throw AgentWorkflowError("Update CtrlX on \(hostName) to load remote models and effort options.")
@@ -208,7 +206,7 @@
             try Self.validateRemoteWorkflowPeerCapabilities(
                 request: request,
                 isConnected: connection?.isHostConnected == true,
-                hostProjectWorkflowVersion: connection?.relayClient.hostProjectWorkflowVersion,
+                hostRoomWorkflowVersion: connection?.relayClient.hostRoomWorkflowVersion,
                 hostSupportsRemoteModels: connection?.relayClient.hostSupportsRemoteWorkflowModels == true,
                 hostName: name
             )
@@ -218,7 +216,7 @@
             let spec = ManageAgentWorkflows(
                 .remoteWorkflow(request),
                 expectedHostID: targetHostID,
-                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
             )
             let reply = try await connection.sendCommand(spec, paneId: "").get()
             guard reply.success, let workflow = reply.agentWorkflow, let remote = workflow.remoteWorkflow else {
@@ -230,21 +228,21 @@
         func pairID(forRemoteHostID hostID: UUID) -> String? {
             guard let catalogs = remoteRoomStore?.workspaceCatalogsByHost else { return nil }
             for (pairID, catalog) in catalogs where catalog.scope.hostID == hostID {
-                guard workspaceProjectStore.allowsRemoteHost(pairID: pairID) else { continue }
+                guard workspaceRoomStore.allowsRemoteHost(pairID: pairID) else { continue }
                 return pairID
             }
             return nil
         }
 
-        func projectWorkflowHostDisplayNames() -> [UUID: String] {
+        func roomWorkflowHostDisplayNames() -> [UUID: String] {
             var names: [UUID: String] = [:]
-            if let localHostID = workspaceRecovery?.hostID, workspaceProjectStore.allowsLocalHostForProjects() {
+            if let localHostID = workspaceRecovery?.hostID, workspaceRoomStore.allowsLocalHostForRooms() {
                 @Dependency(DeviceNameClient.self) var deviceName
                 let name = deviceName.current().trimmingCharacters(in: .whitespacesAndNewlines)
                 names[localHostID] = name.isEmpty ? "This Mac" : name
             }
             if let catalogs = remoteRoomStore?.workspaceCatalogsByHost {
-                for host in settings.pairedHosts where workspaceProjectStore.allowsRemoteHost(pairID: host.id) {
+                for host in settings.pairedHosts where workspaceRoomStore.allowsRemoteHost(pairID: host.id) {
                     if let remoteHostID = catalogs[host.id]?.scope.hostID {
                         names[remoteHostID] = host.displayName
                     }
@@ -254,55 +252,55 @@
         }
 
         private func hostDisplayName(for hostID: UUID) -> String {
-            projectWorkflowHostDisplayNames()[hostID] ?? "Host \(hostID.uuidString.prefix(8))"
+            roomWorkflowHostDisplayNames()[hostID] ?? "Host \(hostID.uuidString.prefix(8))"
         }
 
-        /// Verifies authoritative Project membership for all participating Agents right before
-        /// starting a cross-Host Project workflow (blocks offline cache and moved-out Agents).
-        func verifyProjectWorkflowMembership(
-            projectID: UUID,
-            members: [WorkspaceProjectMember]
+        /// Verifies authoritative Room membership for all participating Agents right before
+        /// starting a cross-Host Room workflow (blocks offline cache and moved-out Agents).
+        func verifyRoomWorkflowMembership(
+            roomID: UUID,
+            members: [WorkspaceRoomMember]
         ) async throws {
             do {
                 let agentIDs = members.map { AgentID(hostID: $0.hostID, paneID: $0.paneID) }
-                _ = try await workspaceProjectStore.verifyFreshMembership(projectID: projectID, requiredAgents: agentIDs)
+                _ = try await workspaceRoomStore.verifyFreshMembership(roomID: roomID, requiredAgents: agentIDs)
             } catch {
                 throw AgentWorkflowError(error.localizedDescription)
             }
         }
 
-        /// Aggregates Coordinator + authorized paired Participant Host instances belonging to `projectID`.
+        /// Aggregates Coordinator + authorized paired Participant Host instances belonging to `roomID`.
         /// Enables mobile Viewers paired only to this Coordinator Host to inspect & start cross-Host workflows.
-        func buildProjectWorkflowCatalog(
-            projectID: UUID,
+        func buildRoomWorkflowCatalog(
+            roomID: UUID,
             localHostID: UUID,
             peerClient: RemoteWorkflowPeerClient
-        ) async throws -> AgentWorkflowProjectCatalog {
-            let project: WorkspaceProject
-            if let fresh = try? await workspaceProjectStore.verifyFreshMembership(projectID: projectID, requiredAgents: []) {
-                project = fresh
-            } else if let cached = workspaceProjectStore.project(id: projectID) {
-                project = cached
+        ) async throws -> AgentWorkflowRoomCatalog {
+            let room: WorkspaceRoom
+            if let fresh = try? await workspaceRoomStore.verifyFreshMembership(roomID: roomID, requiredAgents: []) {
+                room = fresh
+            } else if let cached = workspaceRoomStore.room(id: roomID) {
+                room = cached
             } else {
-                throw AgentWorkflowError("This Project could not be found. Refresh Projects and try again.")
+                throw AgentWorkflowError("This Room could not be found. Refresh Rooms and try again.")
             }
 
-            let memberKeys = Set(project.members.map { "\($0.hostID.uuidString.lowercased()):\($0.paneID.uuidString.lowercased())" })
+            let memberKeys = Set(room.members.map { "\($0.hostID.uuidString.lowercased()):\($0.paneID.uuidString.lowercased())" })
             func isMember(_ instance: AgentWorkflowInstance) -> Bool {
                 memberKeys.contains("\(instance.hostID.uuidString.lowercased()):\(instance.workspacePane.paneID.uuidString.lowercased())")
             }
 
             var collectedInstances: [AgentWorkflowInstance] = []
-            var hostStatuses: [AgentWorkflowProjectCatalog.HostStatus] = []
-            let names = projectWorkflowHostDisplayNames()
+            var hostStatuses: [AgentWorkflowRoomCatalog.HostStatus] = []
+            let names = roomWorkflowHostDisplayNames()
 
             // Local Coordinator Host
-            if workspaceProjectStore.allowsLocalHostForProjects() {
+            if workspaceRoomStore.allowsLocalHostForRooms() {
                 let localInstances = (try? await agentWorkflowService?.refreshInstancesCatalog()) ?? []
                 let localLaunch = try? await workflowLaunchCatalog(pluginID: nil, providerID: nil, refresh: false)
                 collectedInstances.append(contentsOf: localInstances.filter(isMember))
                 hostStatuses.append(
-                    AgentWorkflowProjectCatalog.HostStatus(
+                    AgentWorkflowRoomCatalog.HostStatus(
                         hostID: localHostID,
                         hostName: names[localHostID] ?? "This Mac",
                         homeDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
@@ -314,12 +312,10 @@
                 )
             }
 
-            // Participating remote Hosts (those with members in this Project, plus connected
-            // paired Hosts belonging to the active account #12)
-            var candidateRemoteHosts = Set(project.members.map(\.hostID))
+            var candidateRemoteHosts = Set(room.members.map(\.hostID))
             candidateRemoteHosts.remove(localHostID)
             if let catalogs = remoteRoomStore?.workspaceCatalogsByHost {
-                for host in settings.pairedHosts where workspaceProjectStore.allowsRemoteHost(pairID: host.id) {
+                for host in settings.pairedHosts where workspaceRoomStore.allowsRemoteHost(pairID: host.id) {
                     if let remoteID = catalogs[host.id]?.scope.hostID, remoteID != localHostID {
                         candidateRemoteHosts.insert(remoteID)
                     }
@@ -333,7 +329,7 @@
                     let connection = viewerConnectionManager?.connection(for: pairID),
                     connection.isHostConnected else {
                     hostStatuses.append(
-                        AgentWorkflowProjectCatalog.HostStatus(
+                        AgentWorkflowRoomCatalog.HostStatus(
                             hostID: remoteHostID,
                             hostName: hostName,
                             isConnected: false,
@@ -345,11 +341,11 @@
                     continue
                 }
                 do {
-                    let remote = try await peerClient.catalog(remoteHostID, projectID, nil)
+                    let remote = try await peerClient.catalog(remoteHostID, roomID, nil)
                     let matching = (remote.instances ?? []).filter(isMember)
                     collectedInstances.append(contentsOf: matching)
                     hostStatuses.append(
-                        AgentWorkflowProjectCatalog.HostStatus(
+                        AgentWorkflowRoomCatalog.HostStatus(
                             hostID: remoteHostID,
                             hostName: hostName,
                             homeDirectory: remote.homeDirectory,
@@ -361,7 +357,7 @@
                     )
                 } catch {
                     hostStatuses.append(
-                        AgentWorkflowProjectCatalog.HostStatus(
+                        AgentWorkflowRoomCatalog.HostStatus(
                             hostID: remoteHostID,
                             hostName: hostName,
                             isConnected: true,
@@ -373,8 +369,8 @@
                 }
             }
 
-            return AgentWorkflowProjectCatalog(
-                projectID: projectID,
+            return AgentWorkflowRoomCatalog(
+                roomID: roomID,
                 instances: collectedInstances,
                 hosts: hostStatuses
             )

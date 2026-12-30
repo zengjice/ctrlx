@@ -209,6 +209,13 @@ struct PendingArchiveCloseFailure: Identifiable {
     let id = UUID()
     let message: String
     let target: CloseConfirmation.Target
+    let sourceToken: WorkspaceRoomSourceToken?
+
+    init(message: String, target: CloseConfirmation.Target, sourceToken: WorkspaceRoomSourceToken? = nil) {
+        self.message = message
+        self.target = target
+        self.sourceToken = sourceToken
+    }
 }
 
 struct AlertsModifier: ViewModifier {
@@ -219,7 +226,7 @@ struct AlertsModifier: ViewModifier {
     @Binding var pendingArchiveNoteTarget: PendingArchiveNoteTarget?
     @Binding var pendingArchiveCloseFailure: PendingArchiveCloseFailure?
     let onPerformClose: (CloseConfirmation) -> Void
-    let onCloseWithoutArchiving: (CloseConfirmation.Target) -> Void
+    let onCloseWithoutArchiving: (PendingArchiveCloseFailure) -> Void
 
     init(
         attachError: Binding<String?>,
@@ -229,7 +236,7 @@ struct AlertsModifier: ViewModifier {
         pendingArchiveNoteTarget: Binding<PendingArchiveNoteTarget?> = .constant(nil),
         pendingArchiveCloseFailure: Binding<PendingArchiveCloseFailure?> = .constant(nil),
         onPerformClose: @escaping (CloseConfirmation) -> Void,
-        onCloseWithoutArchiving: @escaping (CloseConfirmation.Target) -> Void = { _ in }
+        onCloseWithoutArchiving: @escaping (PendingArchiveCloseFailure) -> Void = { _ in }
     ) {
         self._attachError = attachError
         self._hookTrustMessage = hookTrustMessage
@@ -305,7 +312,7 @@ struct AlertsModifier: ViewModifier {
             ) { failure in
                 Button("Close without Archiving", role: .destructive) {
                     pendingArchiveCloseFailure = nil
-                    onCloseWithoutArchiving(failure.target)
+                    onCloseWithoutArchiving(failure)
                 }
                 Button("Keep Open", role: .cancel) {
                     pendingArchiveCloseFailure = nil

@@ -194,12 +194,12 @@ public struct SessionStateMessage: Codable, Sendable {
     public let unreadCompletedWorkflowWatermark: UInt64?
     public let supportsArchivedAgents: Bool?
     public let archivedAgentsRevision: UUID?
-    /// Host supports self-hosted Primary Host `ManageWorkspaceProjects` E2EE storage.
-    public let supportsWorkspaceProjects: Bool?
-    /// Monotonic revision of Host-local Projects (self-hosted open mode invalidation).
-    public let workspaceProjectsRevision: Int?
-    /// Independent Project / cross-Host workflow capability version (preserving v16 single-Host wire).
-    public let projectWorkflowProtocolVersion: Int?
+    /// Host supports self-hosted Primary Host `ManageWorkspaceRooms` E2EE storage.
+    public let supportsWorkspaceRooms: Bool?
+    /// Monotonic revision of Host-local Rooms (self-hosted open mode invalidation).
+    public let workspaceRoomsRevision: Int?
+    /// Independent Room / cross-Host workflow capability version (preserving v16 single-Host wire).
+    public let roomWorkflowProtocolVersion: Int?
     /// Host supports cross-Host read-only remote workflow model & effort lookup.
     public let supportsRemoteWorkflowModels: Bool?
 
@@ -314,9 +314,9 @@ public struct SessionStateMessage: Codable, Sendable {
         case unreadCompletedWorkflowWatermark
         case supportsArchivedAgents
         case archivedAgentsRevision
-        case supportsWorkspaceProjects
-        case workspaceProjectsRevision
-        case projectWorkflowProtocolVersion
+        case supportsWorkspaceRooms
+        case workspaceRoomsRevision
+        case roomWorkflowProtocolVersion
         case supportsRemoteWorkflowModels
     }
 
@@ -415,9 +415,9 @@ public struct SessionStateMessage: Codable, Sendable {
         unreadCompletedWorkflowWatermark: UInt64? = nil,
         supportsArchivedAgents: Bool? = nil,
         archivedAgentsRevision: UUID? = nil,
-        supportsWorkspaceProjects: Bool? = nil,
-        workspaceProjectsRevision: Int? = nil,
-        projectWorkflowProtocolVersion: Int? = nil,
+        supportsWorkspaceRooms: Bool? = nil,
+        workspaceRoomsRevision: Int? = nil,
+        roomWorkflowProtocolVersion: Int? = nil,
         supportsRemoteWorkflowModels: Bool? = nil
     ) {
         self.independentResources = independentResources
@@ -515,9 +515,9 @@ public struct SessionStateMessage: Codable, Sendable {
         self.unreadCompletedWorkflowWatermark = unreadCompletedWorkflowWatermark
         self.supportsArchivedAgents = supportsArchivedAgents
         self.archivedAgentsRevision = archivedAgentsRevision
-        self.supportsWorkspaceProjects = supportsWorkspaceProjects
-        self.workspaceProjectsRevision = workspaceProjectsRevision
-        self.projectWorkflowProtocolVersion = projectWorkflowProtocolVersion
+        self.supportsWorkspaceRooms = supportsWorkspaceRooms
+        self.workspaceRoomsRevision = workspaceRoomsRevision
+        self.roomWorkflowProtocolVersion = roomWorkflowProtocolVersion
         self.supportsRemoteWorkflowModels = supportsRemoteWorkflowModels
     }
 
@@ -777,9 +777,9 @@ public struct SessionStateMessage: Codable, Sendable {
             unreadCompletedWorkflowWatermark: unreadCompletedWorkflowWatermark,
             supportsArchivedAgents: supportsArchivedAgents,
             archivedAgentsRevision: archivedAgentsRevision,
-            supportsWorkspaceProjects: supportsWorkspaceProjects,
-            workspaceProjectsRevision: workspaceProjectsRevision,
-            projectWorkflowProtocolVersion: projectWorkflowProtocolVersion,
+            supportsWorkspaceRooms: supportsWorkspaceRooms,
+            workspaceRoomsRevision: workspaceRoomsRevision,
+            roomWorkflowProtocolVersion: roomWorkflowProtocolVersion,
             supportsRemoteWorkflowModels: supportsRemoteWorkflowModels
         )
     }

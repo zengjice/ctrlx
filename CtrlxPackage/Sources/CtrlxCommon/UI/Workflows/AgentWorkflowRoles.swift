@@ -157,7 +157,7 @@ struct AgentWorkflowRoles: View {
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(.quaternary, in: .capsule)
                     if
-                        definition.projectID != nil || hostNamesByHostID.count > 1,
+                        definition.roomID != nil || hostNamesByHostID.count > 1,
                         let hostName = hostNamesByHostID[instance.hostID] {
                         HStack(spacing: 3) {
                             Symbols.laptopcomputer.image
@@ -347,7 +347,7 @@ struct AgentWorkflowRoles: View {
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(.quaternary, in: .capsule)
                     if
-                        definition.projectID != nil || hostNamesByHostID.count > 1,
+                        definition.roomID != nil || hostNamesByHostID.count > 1,
                         let hostName = hostNamesByHostID[instance.hostID] {
                         HStack(spacing: 3) {
                             Symbols.laptopcomputer.image

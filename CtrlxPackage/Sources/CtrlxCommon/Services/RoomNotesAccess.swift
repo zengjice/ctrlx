@@ -76,6 +76,7 @@ public extension RoomNotesAccess {
         supportsPinning: @escaping () -> Bool = { false },
         supportsSync: @escaping () -> Bool = { false },
         supportsCatalog: @escaping () -> Bool = { false },
+        workspaceSourceKey: String? = nil,
         cache: RoomNotesMemoryCache? = nil,
         request: @escaping (ManageRoomNotes) async throws -> RoomNotesReply
     ) -> Self {
@@ -83,7 +84,12 @@ public extension RoomNotesAccess {
         @Dependency(RoomNoteThumbnailClient.self) var thumbnails
         let send: @MainActor (ManageRoomNotes.Operation, Bool?) async throws -> RoomNotesReply = { operation, returnCatalog in
             try Task.checkCancellation()
-            let command = ManageRoomNotes(roomID: roomID, operation: operation, returnCatalog: returnCatalog)
+            let command = ManageRoomNotes(
+                roomID: roomID,
+                operation: operation,
+                returnCatalog: returnCatalog,
+                workspaceSourceKey: workspaceSourceKey
+            )
             try RoomNotesWire.validate(command)
             return try await request(command)
         }
@@ -150,7 +156,9 @@ public extension RoomNotesAccess {
                 throw RoomNotesWire.Failure("Update the Host Mac to complete Room notes.")
             }
             switch operation {
-            case .list: return nil
+            case .list,
+                 .pinPromotionSource,
+                 .unpinPromotionSource: return nil
             case .saveContent:
                 guard supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
                 let incremental = supportsSync()
@@ -331,8 +339,8 @@ public extension RoomNotesAccess {
 }
 
 public extension ViewerRelayClient {
-    func roomNotesAccess(roomID: UUID) -> RoomNotesAccess {
-        .remote(roomID: roomID, revision: { self.roomNotesRevision }, supportsImages: { self.hostSupportsRoomNoteImages }, supportsCompletion: { self.hostSupportsRoomNoteCompletion }, supportsStatus: { self.hostSupportsRoomNoteStatus }, supportsDates: { self.hostSupportsRoomNoteDates }, supportsPinning: { self.hostSupportsRoomNotePinning }, supportsSync: { self.hostSupportsRoomNoteSync }, supportsCatalog: { self.hostSupportsRoomNoteCatalog }, cache: roomNotesCache) { request in
+    func roomNotesAccess(roomID: UUID, workspaceSourceKey: String? = nil) -> RoomNotesAccess {
+        .remote(roomID: roomID, revision: { self.roomNotesRevision }, supportsImages: { self.hostSupportsRoomNoteImages }, supportsCompletion: { self.hostSupportsRoomNoteCompletion }, supportsStatus: { self.hostSupportsRoomNoteStatus }, supportsDates: { self.hostSupportsRoomNoteDates }, supportsPinning: { self.hostSupportsRoomNotePinning }, supportsSync: { self.hostSupportsRoomNoteSync }, supportsCatalog: { self.hostSupportsRoomNoteCatalog }, workspaceSourceKey: workspaceSourceKey, cache: roomNotesCache) { request in
             let timeout: TimeInterval = if case .thumbnail = request.operation {
                 20
             } else {
@@ -352,13 +360,13 @@ public extension ViewerConnectionManager {
     /// structural `if/else` branch around the Host connection: if the Host is
     /// unpaired while editing, the sheet stays mounted, preserves the draft,
     /// rejects submissions, and leaves Copy/Discard available.
-    func liveRoomNotesAccess(hostID: String, roomID: UUID) -> RoomNotesAccess {
+    func liveRoomNotesAccess(hostID: String, roomID: UUID, workspaceSourceKey: String? = nil) -> RoomNotesAccess {
         let unpairedMessage = "This Host is no longer paired. Copy your note before discarding or closing."
         let current: @MainActor () throws -> RoomNotesAccess = { [weak self] in
             guard let client = self?.connection(for: hostID)?.relayClient else {
                 throw RoomNotesWire.Failure(unpairedMessage)
             }
-            return client.roomNotesAccess(roomID: roomID)
+            return client.roomNotesAccess(roomID: roomID, workspaceSourceKey: workspaceSourceKey)
         }
         return RoomNotesAccess(
             revision: { [weak self] in self?.connection(for: hostID)?.relayClient.roomNotesRevision },
@@ -367,8 +375,8 @@ public extension ViewerConnectionManager {
             supportsStatus: { [weak self] in self?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteStatus ?? false },
             supportsDates: { [weak self] in self?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteDates ?? false },
             supportsPinning: { [weak self] in self?.connection(for: hostID)?.relayClient.hostSupportsRoomNotePinning ?? false },
-            cachedCatalog: { [weak self] in self?.connection(for: hostID)?.relayClient.roomNotesAccess(roomID: roomID).cachedCatalog() },
-            invalidateCatalog: { [weak self] in self?.connection(for: hostID)?.relayClient.roomNotesAccess(roomID: roomID).invalidateCatalog() },
+            cachedCatalog: { [weak self] in self?.connection(for: hostID)?.relayClient.roomNotesAccess(roomID: roomID, workspaceSourceKey: workspaceSourceKey).cachedCatalog() },
+            invalidateCatalog: { [weak self] in self?.connection(for: hostID)?.relayClient.roomNotesAccess(roomID: roomID, workspaceSourceKey: workspaceSourceKey).invalidateCatalog() },
             update: { operation, known in try await current().update(operation, known) },
             load: { operation in try await current().load(operation) },
             content: { summary in try await current().content(summary) },
@@ -407,7 +415,29 @@ final public class RoomNotesSheetPresenter {
         }
     }
 
+    public struct PendingHostChoice: Identifiable {
+        public let id = UUID()
+        public let roomName: String
+        public let options: [WorkspaceRoomNotesHostOption]
+        private let finish: (WorkspaceRoomNotesHostOption?) -> Void
+
+        public init(
+            roomName: String,
+            options: [WorkspaceRoomNotesHostOption],
+            finish: @escaping (WorkspaceRoomNotesHostOption?) -> Void
+        ) {
+            self.roomName = roomName
+            self.options = options
+            self.finish = finish
+        }
+
+        public func resolve(_ option: WorkspaceRoomNotesHostOption?) {
+            finish(option)
+        }
+    }
+
     public var presentation: Presentation?
+    public var pendingHostChoice: PendingHostChoice?
 
     public var isPresented: Bool {
         presentation != nil
@@ -420,7 +450,133 @@ final public class RoomNotesSheetPresenter {
     }
 
     public func dismiss() {
+        let choice = pendingHostChoice
+        pendingHostChoice = nil
+        choice?.resolve(nil)
         presentation = nil
+    }
+
+    public func chooseHost(
+        roomName: String,
+        options: [WorkspaceRoomNotesHostOption]
+    ) async -> WorkspaceRoomNotesHostOption? {
+        await withCheckedContinuation { continuation in
+            var resumed = false
+            pendingHostChoice = PendingHostChoice(roomName: roomName, options: options) { [weak self] selected in
+                guard !resumed else { return }
+                resumed = true
+                self?.pendingHostChoice = nil
+                continuation.resume(returning: selected)
+            }
+        }
+    }
+}
+
+public extension RoomNotesAccess {
+    static func isWriteOperation(_ operation: ManageRoomNotes.Operation) -> Bool {
+        switch operation {
+        case .save,
+             .saveContent,
+             .savePatch,
+             .writeChunk,
+             .setCompleted,
+             .setStatus,
+             .setReminderDate,
+             .setPinned,
+             .delete,
+             .importChunk,
+             .importLegacy:
+            true
+        case .list,
+             .catalog,
+             .content,
+             .thumbnail,
+             .synchronize,
+             .readChanges,
+             .read,
+             .pinPromotionSource,
+             .unpinPromotionSource:
+            false
+        }
+    }
+
+    /// Wraps a unified `WorkspaceRoom` whose `notesHostID` may still be `nil`.
+    /// Read operations return empty immediately without claiming or locking any Host;
+    /// `resolveForFirstWrite` runs ONLY when the first real write mutation executes.
+    static func deferredWorkspaceRoom(
+        currentFixedAccess: @escaping @MainActor () -> RoomNotesAccess?,
+        resolveForFirstWrite: @escaping @MainActor () async throws -> RoomNotesAccess
+    ) -> Self {
+        let emptyRevision = UUID()
+        func resolve(for operation: ManageRoomNotes.Operation) async throws -> RoomNotesAccess? {
+            if let existing = currentFixedAccess() {
+                return existing
+            }
+            guard isWriteOperation(operation) else {
+                return nil
+            }
+            return try await resolveForFirstWrite()
+        }
+        return RoomNotesAccess(
+            revision: { currentFixedAccess()?.revision() ?? emptyRevision },
+            isAvailable: { currentFixedAccess()?.isAvailable() ?? true },
+            supportsImages: { currentFixedAccess()?.supportsImages() ?? true },
+            supportsCompletion: { currentFixedAccess()?.supportsCompletion() ?? true },
+            supportsStatus: { currentFixedAccess()?.supportsStatus() ?? true },
+            supportsDates: { currentFixedAccess()?.supportsDates() ?? true },
+            supportsPinning: { currentFixedAccess()?.supportsPinning() ?? true },
+            cachedCatalog: { currentFixedAccess()?.cachedCatalog() },
+            invalidateCatalog: { currentFixedAccess()?.invalidateCatalog() },
+            update: { operation, known in
+                guard let access = try await resolve(for: operation) else {
+                    return ([], emptyRevision)
+                }
+                return try await access.update(operation, known)
+            },
+            load: { operation in
+                guard let access = try await resolve(for: operation) else {
+                    return ([], emptyRevision)
+                }
+                return try await access.load(operation)
+            },
+            loadBatch: { operations in
+                let needsWrite = operations.contains(where: isWriteOperation)
+                let access: RoomNotesAccess? = if let existing = currentFixedAccess() {
+                    existing
+                } else if needsWrite {
+                    try await resolveForFirstWrite()
+                } else {
+                    nil
+                }
+                guard let access else {
+                    return ([], emptyRevision)
+                }
+                if let batch = access.loadBatch {
+                    return try await batch(operations)
+                }
+                var latest: LoadedCatalog = ([], nil)
+                for op in operations {
+                    latest = try await access.load(op)
+                }
+                return latest
+            },
+            content: { summary in
+                guard let access = currentFixedAccess() else {
+                    throw RoomNotesWire.Failure("This note is no longer available.")
+                }
+                return try await access.content(summary)
+            },
+            thumbnail: { summary in
+                guard let access = currentFixedAccess() else { return nil }
+                return try await access.thumbnail(summary)
+            },
+            perform: { operation in
+                guard let access = try await resolve(for: operation) else {
+                    return []
+                }
+                return try await access.perform(operation)
+            }
+        )
     }
 }
 

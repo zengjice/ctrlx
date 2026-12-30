@@ -420,7 +420,7 @@ extension AppCoordinator {
             edges: [],
             entryNodeID: syntheticNode.id,
             participants: [AgentWorkflowParticipant(agentInstanceID: provision.roleID, name: provision.roleName)],
-            projectID: provision.projectID
+            roomID: provision.roomID
         )
         syntheticDef.usesRoles = true
         syntheticDef.agentLaunchSpecs = [provision.roleID: localSpec]
@@ -446,8 +446,8 @@ extension AppCoordinator {
     }
 
     /// Provisions an auto-created workflow role on this Participant Host for a delegated
-    /// cross-Host Project workflow, reusing `provisionWorkflowRole` with a tracked revocable
-    /// write permit (#2) and Coordinator-resolved directory context (#6a).
+    /// cross-Host Room workflow, reusing `provisionWorkflowRole` with a tracked revocable
+    /// write permit and Coordinator-resolved directory context.
     func provisionDelegatedWorkflowRole(
         _ provision: RemoteWorkflowProvisionRequest,
         localHostID: UUID,
@@ -468,28 +468,28 @@ extension AppCoordinator {
         )
     }
 
-    func bindAutoCreatedAgentToProject(projectID: UUID, instance: AgentWorkflowInstance) async throws {
-        let projectName = workspaceProjectStore.project(id: projectID)?.name ?? "Project"
+    func bindAutoCreatedAgentToRoom(roomID: UUID, instance: AgentWorkflowInstance) async throws {
+        let roomName = workspaceRoomStore.room(id: roomID)?.name ?? "Room"
         do {
-            try await workspaceProjectStore.assignMember(
+            try await workspaceRoomStore.assignMember(
                 hostID: instance.hostID,
                 paneID: instance.workspacePane.paneID,
-                to: projectID,
+                to: roomID,
                 enforceCurrentSource: false
             )
         } catch {
-            workspaceProjectStore.recordPendingBind(
-                projectID: projectID,
-                projectName: projectName,
+            workspaceRoomStore.recordPendingBind(
+                roomID: roomID,
+                roomName: roomName,
                 hostID: instance.hostID,
                 paneID: instance.workspacePane.paneID,
                 agentDisplayName: instance.displayName,
                 error: error
             )
-            // #6b: Keep the live Agent in Rooms with a pending-bind retry notice, but throw so
-            // the Workflow pauses instead of executing an unbound Agent outside the Project.
+            // Keep the live Agent in its Host Directory with a pending-bind retry notice, but throw
+            // so the Workflow pauses instead of executing an unbound Agent outside the Room.
             throw AgentWorkflowError(
-                "Created '\(instance.displayName)' in Rooms, but adding it to Project '\(projectName)' failed (\(error.localizedDescription)). Bind it into the Project before continuing."
+                "Created '\(instance.displayName)', but adding it to Room '\(roomName)' failed (\(error.localizedDescription)). Bind it into the Room before continuing."
             )
         }
     }
@@ -683,11 +683,11 @@ extension AppCoordinator {
                 } else {
                     nil
                 }
-                let created = try await tmuxService.createSession(
-                    baseName: resolved.roomName,
+                let created = try await tmuxService.createOrReuseDirectoryPane(
+                    workingDirectory: prepared.workingDirectory,
+                    preferredBaseName: resolved.roomName,
                     width: 120,
                     height: 40,
-                    workingDirectory: prepared.workingDirectory,
                     runCommand: launch?.command,
                     launchPayload: launch?.payload,
                     firstWindowName: roleName,
@@ -827,19 +827,35 @@ extension AppCoordinator {
         let explicitDir = pinnedDir
             ?? spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
             ?? run.definition.normalizedWorkingDirectoryInput
+        func sessionIfSameDirectory(
+            pane: PaneInfo,
+            identity: WorkspacePaneIdentity,
+            targetDirectory: String
+        ) -> (sessionName: String, identity: WorkspacePaneIdentity)? {
+            let trimmedTarget = targetDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sessionAnchor = (pane.directoryPath ?? pane.currentPath).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedTarget.isEmpty, !sessionAnchor.isEmpty else {
+                return (pane.sessionName, identity)
+            }
+            if HostDirectoryPath.canonicalize(trimmedTarget) != HostDirectoryPath.canonicalize(sessionAnchor) {
+                return nil
+            }
+            return (pane.sessionName, identity)
+        }
         switch spec.destination {
         case .followBoundRole:
             switch run.definition.followDestinationSource(for: roleID, in: run.instances) {
             case let .boundInstance(bound):
+                let targetDir = explicitDir ?? bound.workingDirectory
                 if
                     let pane = livePanes.first(where: {
                         $0.workspaceIdentity?.serverID == bound.workspacePane.serverID
                             && $0.workspaceIdentity?.sessionID == bound.workspacePane.sessionID
                     }),
                     let identity = pane.workspaceIdentity {
-                    return ((pane.sessionName, identity), explicitDir ?? bound.workingDirectory, defaultRoomName)
+                    return (sessionIfSameDirectory(pane: pane, identity: identity, targetDirectory: targetDir), targetDir, defaultRoomName)
                 }
-                return (nil, explicitDir ?? bound.workingDirectory, defaultRoomName)
+                return (nil, targetDir, defaultRoomName)
             case let .existingRoom(sessionRef, otherDir):
                 if
                     let pane = livePanes.first(where: {
@@ -847,7 +863,9 @@ extension AppCoordinator {
                             && $0.workspaceIdentity?.sessionID == sessionRef.sessionID
                     }),
                     let identity = pane.workspaceIdentity {
-                    return ((pane.sessionName, identity), explicitDir ?? otherDir ?? pane.currentPath, pane.sessionName)
+                    let targetDir = explicitDir ?? otherDir ?? pane.currentPath
+                    let resolvedSession = sessionIfSameDirectory(pane: pane, identity: identity, targetDirectory: targetDir)
+                    return (resolvedSession, targetDir, resolvedSession == nil ? defaultRoomName : pane.sessionName)
                 }
                 if let dir = explicitDir ?? otherDir {
                     return (nil, dir, defaultRoomName)
@@ -870,7 +888,9 @@ extension AppCoordinator {
                 let identity = pane.workspaceIdentity else {
                 throw AgentWorkflowError("\(roleName): The configured Room is no longer available.")
             }
-            return ((pane.sessionName, identity), explicitDir ?? pane.currentPath, pane.sessionName)
+            let effectiveDir = explicitDir ?? pane.currentPath
+            let resolvedSession = sessionIfSameDirectory(pane: pane, identity: identity, targetDirectory: effectiveDir)
+            return (resolvedSession, effectiveDir, resolvedSession == nil ? defaultRoomName : pane.sessionName)
         case .newRoom:
             guard let dir = explicitDir else {
                 throw AgentWorkflowError("\(roleName): A working directory is required for a new Room.")

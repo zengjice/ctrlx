@@ -14,6 +14,7 @@ struct RoomSwitcherItem: Identifiable, Equatable {
 
     var accessibilityID: String {
         switch id {
+        case let .workspaceRoom(id): "session-switcher-result-room-\(id.uuidString)"
         case let .local(name): "session-switcher-result-local-\(name)"
         case let .remote(hostID, name): "session-switcher-result-remote-\(hostID)-\(name)"
         }

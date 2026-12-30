@@ -30,7 +30,7 @@ struct AgentWorkflowExecution: Sendable {
         }
         for instance in instances {
             guard
-                instance.hostID == definition.hostID || definition.projectID != nil,
+                instance.hostID == definition.hostID || definition.roomID != nil,
                 instance.processID > 1,
                 !instance.processRuntimeID.isEmpty, !instance.conversationID.isEmpty || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID) else {
                 throw AgentWorkflowStartRejection("\(instance.displayName): The Agent's process or conversation could not be verified. Edit the workflow and select a live Agent.")
@@ -123,7 +123,7 @@ struct AgentWorkflowExecution: Sendable {
             if let approval = invocation.approval {
                 guard
                     let action = run.definition.approvalAction(for: node.id), action.id == approval.actionID,
-                    approval.target.hostID == run.definition.hostID || run.definition.projectID != nil,
+                    approval.target.hostID == run.definition.hostID || run.definition.roomID != nil,
                     invocation.nativeTurnID == nil, invocation.stepTurn == nil, invocation.delivery.input.attachmentIDs.isEmpty,
                     (approval.approved == nil) == (approval.decidedAt == nil),
                     (approval.approved == nil) == (approval.decidedBy == nil),
@@ -1522,7 +1522,7 @@ struct AgentWorkflowExecution: Sendable {
             homeDirectory: homeDirectory
         )
         guard
-            instance.hostID == run.definition.hostID || run.definition.projectID != nil,
+            instance.hostID == run.definition.hostID || run.definition.roomID != nil,
             !run.instances.contains(where: { $0.agentID == instance.agentID }),
             instance.processID > 1, !instance.processRuntimeID.isEmpty,
             !instance.conversationID.isEmpty || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID) else {

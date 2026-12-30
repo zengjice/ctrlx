@@ -137,7 +137,7 @@ struct ViewerRelayClientLivenessTests {
             homeDirectory: "/Users/remote-host",
             agentWorkflowVersion: AgentWorkflowWire.version,
             supportsWorkflowDirectoryGuard: true,
-            projectWorkflowProtocolVersion: AgentWorkflowWire.projectWorkflowVersion,
+            roomWorkflowProtocolVersion: AgentWorkflowWire.roomWorkflowVersion,
             supportsRemoteWorkflowModels: true
         )))
         try #require(await waitUntil {
@@ -146,7 +146,7 @@ struct ViewerRelayClientLivenessTests {
                 && client.hostSupportsRemoteWorkflowModels
         })
 
-        // Disconnect resets remote-model capability; reconnecting to an older v1 Host omitting
+        // Disconnect resets remote-model capability; reconnecting to an older Host omitting
         // `supportsRemoteWorkflowModels` must fail closed before sending any remote model RPC (#5).
         try await upgrades.send(.hostDisconnected)
         try #require(await waitUntil { !client.isHostConnected })
@@ -159,22 +159,22 @@ struct ViewerRelayClientLivenessTests {
             pairId: "workflow-pair",
             paneStates: [:],
             agentWorkflowVersion: AgentWorkflowWire.version,
-            projectWorkflowProtocolVersion: AgentWorkflowWire.projectWorkflowVersion
+            roomWorkflowProtocolVersion: AgentWorkflowWire.roomWorkflowVersion
         )))
-        try #require(await waitUntil { client.hasReceivedSessionState && client.hostProjectWorkflowVersion == AgentWorkflowWire.projectWorkflowVersion })
+        try #require(await waitUntil { client.hasReceivedSessionState && client.hostRoomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion })
         #expect(!client.hostSupportsRemoteWorkflowModels)
 
         let oldLaunchResult = await client.sendCommand(
             ManageAgentWorkflows(
                 .remoteLaunchModelCatalog(
-                    projectID: UUID(),
+                    roomID: UUID(),
                     targetHostID: UUID(),
                     pluginID: "codex",
                     providerID: nil,
                     refresh: false,
                     workingDirectory: "/work/shared"
                 ),
-                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
             ),
             paneId: ""
         )
@@ -187,13 +187,13 @@ struct ViewerRelayClientLivenessTests {
         let oldDelegatedResult = await client.sendCommand(
             ManageAgentWorkflows(
                 .remoteWorkflow(.launchModelCatalog(
-                    projectID: UUID(),
+                    roomID: UUID(),
                     pluginID: "codex",
                     providerID: nil,
                     refresh: false,
                     workingDirectory: "/work/shared"
                 )),
-                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+                roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
             ),
             paneId: ""
         )

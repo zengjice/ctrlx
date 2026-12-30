@@ -12,6 +12,8 @@ struct SidebarTabDrag {
     func accepts(_ room: SidebarRoomSelection, id: UUID) -> Bool {
         guard id != options.source.sessionID else { return false }
         switch room {
+        case .workspaceRoom:
+            return false
         case let .local(name):
             return drag.hostID == nil && options.rooms.contains { $0.id == id && $0.name == name }
         case let .remote(pairID, name):
@@ -34,6 +36,11 @@ struct SidebarTabDrag {
 struct SidebarAgentTabDrop: NSViewRepresentable {
     let currentOptions: (WorkbenchTabDrag) -> AgentTabMoveOptions?
     let move: (AgentTabMoveOptions, String?, UUID?) -> Void
+    var canAssignWorkspaceRoom: ((WorkbenchTabDrag, UUID) -> Bool)?
+    var assignWorkspaceRoom: ((WorkbenchTabDrag, UUID) -> Void)?
+    var canPromoteFallbackRoom: ((WorkbenchTabDrag, SidebarRoomSelection, UUID) -> Bool)?
+    var promoteFallbackRoom: ((WorkbenchTabDrag, SidebarRoomSelection, UUID) -> Void)?
+    var canPhysicallyMoveTab: ((WorkbenchTabDrag, SidebarRoomSelection, UUID) -> Bool)?
 
     func makeNSView(context: Context) -> DropView {
         let view = DropView()
@@ -59,6 +66,9 @@ struct SidebarAgentTabDrop: NSViewRepresentable {
         struct Highlight: Equatable {
             let frame: CGRect
             let roomID: UUID?
+            let selection: SidebarRoomSelection?
+            let isWorkspaceRoom: Bool
+            let isFallbackPromotion: Bool
             let allowed: Bool
         }
 
@@ -88,24 +98,76 @@ struct SidebarAgentTabDrop: NSViewRepresentable {
             return nil
         }
 
-        private func target(at point: CGPoint, source: SidebarTabDrag?) -> Highlight? {
+        private func target(at point: CGPoint, source: SidebarTabDrag?, workbenchDrag: WorkbenchTabDrag?) -> Highlight? {
             guard
                 let table, table.window === window,
                 table.numberOfRows > 0, bounds.contains(point) else { return nil }
+            let effectiveDrag = workbenchDrag ?? source?.drag
             let y = table.convert(point, from: self).y
             let index = table.row(at: CGPoint(x: table.bounds.midX, y: y))
             if index < 0 {
                 let bottom = table.rect(ofRow: table.numberOfRows - 1).maxY
                 guard y >= bottom, source != nil else { return nil }
                 let top = convert(CGPoint(x: 0, y: bottom), from: table).y
-                return Highlight(frame: CGRect(x: 0, y: top, width: bounds.width, height: bounds.maxY - top), roomID: nil, allowed: true)
+                return Highlight(
+                    frame: CGRect(x: 0, y: top, width: bounds.width, height: bounds.maxY - top),
+                    roomID: nil,
+                    selection: nil,
+                    isWorkspaceRoom: false,
+                    isFallbackPromotion: false,
+                    allowed: true
+                )
             }
             guard
                 let view = table.rowView(atRow: index, makeIfNecessary: false),
                 let marker = marker(in: view), let room = marker.room else { return nil }
             let frame = convert(table.rect(ofRow: index), from: table)
-            let allowed = marker.roomID.map { source?.accepts(room, id: $0) == true } ?? false
-            return Highlight(frame: frame, roomID: marker.roomID, allowed: allowed)
+            if case let .workspaceRoom(workspaceRoomID) = room {
+                let allowed = effectiveDrag.flatMap { destination?.canAssignWorkspaceRoom?($0, workspaceRoomID) } ?? false
+                return Highlight(
+                    frame: frame,
+                    roomID: workspaceRoomID,
+                    selection: room,
+                    isWorkspaceRoom: true,
+                    isFallbackPromotion: false,
+                    allowed: allowed
+                )
+            }
+            if
+                let targetRoomID = marker.roomID,
+                let effectiveDrag,
+                destination?.canPromoteFallbackRoom?(effectiveDrag, room, targetRoomID) == true {
+                return Highlight(
+                    frame: frame,
+                    roomID: targetRoomID,
+                    selection: room,
+                    isWorkspaceRoom: false,
+                    isFallbackPromotion: true,
+                    allowed: true
+                )
+            }
+            let allowed: Bool = if
+                let targetRoomID = marker.roomID,
+                let source,
+                source.accepts(room, id: targetRoomID) {
+                destination?.canPhysicallyMoveTab?(source.drag, room, targetRoomID) ?? true
+            } else {
+                false
+            }
+            return Highlight(
+                frame: frame,
+                roomID: marker.roomID,
+                selection: room,
+                isWorkspaceRoom: false,
+                isFallbackPromotion: false,
+                allowed: allowed
+            )
+        }
+
+        private func decodePasteboardDrag(from sender: any NSDraggingInfo) -> WorkbenchTabDrag? {
+            let type = NSPasteboard.PasteboardType(UTType.ctrlxWorkbenchTab.identifier)
+            guard let data = sender.draggingPasteboard.data(forType: type) else { return nil }
+            return try? JSONDecoder().decode(WorkbenchTabDrag.self, from: data)
         }
 
         override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
@@ -113,8 +175,12 @@ struct SidebarAgentTabDrop: NSViewRepresentable {
         }
 
         override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-            guard let source = sender.draggingSource as? WindowTabDragSource.DragView else { return [] }
-            return updateTarget(at: convert(sender.draggingLocation, from: nil), source: source)
+            let point = convert(sender.draggingLocation, from: nil)
+            if let source = sender.draggingSource as? WindowTabDragSource.DragView {
+                return updateTarget(at: point, source: source)
+            }
+            guard let drag = decodePasteboardDrag(from: sender) else { return [] }
+            return updateTarget(at: point, workbenchDrag: drag)
         }
 
         override func wantsPeriodicDraggingUpdates() -> Bool {
@@ -123,16 +189,24 @@ struct SidebarAgentTabDrop: NSViewRepresentable {
 
         func updateTarget(at point: CGPoint, source: WindowTabDragSource.DragView) -> NSDragOperation {
             source.sidebar = self
+            return updateTarget(at: point, roomDrag: source.roomDrag, workbenchDrag: source.workbenchDrag)
+        }
+
+        func updateTarget(at point: CGPoint, workbenchDrag: WorkbenchTabDrag) -> NSDragOperation {
+            updateTarget(at: point, roomDrag: nil, workbenchDrag: workbenchDrag)
+        }
+
+        private func updateTarget(at point: CGPoint, roomDrag: SidebarTabDrag?, workbenchDrag: WorkbenchTabDrag?) -> NSDragOperation {
             // The first screen can contain only Host status rows. Resolve the List
             // independently of lazy Room cells and cache it for this drag.
             if table?.window !== window {
                 table = ListScrollViewLocator.find(near: self)?.documentView as? NSTableView
             }
-            if source.roomDrag != nil, let table, bounds.contains(point) {
+            if roomDrag != nil || workbenchDrag != nil, let table, bounds.contains(point) {
                 let y = table.convert(point, from: self).y
                 table.scrollToVisible(CGRect(x: table.bounds.midX, y: y - 16, width: 1, height: 32))
             }
-            highlight = target(at: point, source: source.roomDrag)
+            highlight = target(at: point, source: roomDrag, workbenchDrag: workbenchDrag)
             return highlight?.allowed == true ? .move : []
         }
 
@@ -146,19 +220,51 @@ struct SidebarAgentTabDrop: NSViewRepresentable {
         }
 
         override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-            guard let source = sender.draggingSource as? WindowTabDragSource.DragView else { return false }
-            return performDrop(at: convert(sender.draggingLocation, from: nil), source: source)
+            let point = convert(sender.draggingLocation, from: nil)
+            if let source = sender.draggingSource as? WindowTabDragSource.DragView {
+                return performDrop(at: point, source: source)
+            }
+            guard let drag = decodePasteboardDrag(from: sender) else { return false }
+            return performDrop(at: point, workbenchDrag: drag)
         }
 
         func performDrop(at point: CGPoint, source: WindowTabDragSource.DragView) -> Bool {
             defer { clear() }
+            guard WindowTabDragSource.DragView.activeTab === source else { return false }
+            return performResolvedDrop(at: point, roomDrag: source.roomDrag, workbenchDrag: source.workbenchDrag)
+        }
+
+        func performDrop(at point: CGPoint, workbenchDrag: WorkbenchTabDrag) -> Bool {
+            defer { clear() }
+            return performResolvedDrop(at: point, roomDrag: nil, workbenchDrag: workbenchDrag)
+        }
+
+        private func performResolvedDrop(at point: CGPoint, roomDrag: SidebarTabDrag?, workbenchDrag: WorkbenchTabDrag?) -> Bool {
             guard
-                WindowTabDragSource.DragView.activeTab === source,
-                let destination, let drag = source.roomDrag,
-                let target = target(at: point, source: drag),
-                target.allowed, highlight?.allowed == true, target.roomID == highlight?.roomID,
-                drag.isCurrent(destination.currentOptions(drag.drag), roomID: target.roomID) else { return false }
-            destination.move(drag.options, drag.drag.hostID, target.roomID)
+                let destination,
+                let effectiveDrag = workbenchDrag ?? roomDrag?.drag,
+                let target = target(at: point, source: roomDrag, workbenchDrag: workbenchDrag),
+                target.allowed, highlight?.allowed == true,
+                target.roomID == highlight?.roomID,
+                target.selection == highlight?.selection,
+                target.isWorkspaceRoom == highlight?.isWorkspaceRoom,
+                target.isFallbackPromotion == highlight?.isFallbackPromotion else { return false }
+            if target.isWorkspaceRoom, let workspaceRoomID = target.roomID {
+                guard destination.canAssignWorkspaceRoom?(effectiveDrag, workspaceRoomID) == true else { return false }
+                destination.assignWorkspaceRoom?(effectiveDrag, workspaceRoomID)
+                return true
+            }
+            if target.isFallbackPromotion, let selection = target.selection, let targetRoomID = target.roomID {
+                guard destination.canPromoteFallbackRoom?(effectiveDrag, selection, targetRoomID) == true else { return false }
+                destination.promoteFallbackRoom?(effectiveDrag, selection, targetRoomID)
+                return true
+            }
+            guard let roomDrag else { return false }
+            if let selection = target.selection, let targetRoomID = target.roomID {
+                guard destination.canPhysicallyMoveTab?(roomDrag.drag, selection, targetRoomID) ?? true else { return false }
+            }
+            guard roomDrag.isCurrent(destination.currentOptions(roomDrag.drag), roomID: target.roomID) else { return false }
+            destination.move(roomDrag.options, roomDrag.drag.hostID, target.roomID)
             return true
         }
 

@@ -91,6 +91,7 @@ extension AppCoordinator {
         switch request.destination {
         case let .room(id):
             room = try resourceRooms.resolve(id)
+            try validateSameDirectoryForPhysicalTabMove(paneID: request.paneID, source: request.source, destination: room)
             createSession = !tmuxService.layoutPanes.contains { $0.workspaceIdentity?.sessionID == id }
         case let .newRoom(name):
             let name = try TmuxService.validatedSessionName(name)
@@ -144,5 +145,53 @@ extension AppCoordinator {
         }
         try sessionTabLayouts.recordMove(from: sourceID, to: room.id, window: identity.windowID, catalogs: roomTabCatalogs)
         recordRoomUserInteraction(paneID: moved.paneId, sessionName: moved.sessionName, sessionID: room.id)
+    }
+
+    /// Host-authoritative single-Directory guard for physical `move-window` operations (`#8b`).
+    /// Rejects cross-directory or unknown-directory physical moves from any client (Mac or iOS,
+    /// drag or context menu) so two distinct directories can never be mixed into one tmux session.
+    private func validateSameDirectoryForPhysicalTabMove(
+        paneID: String,
+        source: WorkspacePaneIdentity,
+        destination room: ResourceRoom
+    ) throws {
+        let mismatch = TmuxError.commandFailed(
+            message: "Cannot physically move an Agent into a directory with a different working path. Use Move to Room instead."
+        )
+        guard
+            let sourcePane = tmuxService.layoutPanes.first(where: { $0.paneId == paneID && $0.workspaceIdentity == source }) else {
+            throw mismatch
+        }
+        let sourceRaw = (sourcePane.directoryPath ?? sourcePane.currentPath).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sourceRaw.isEmpty else {
+            throw mismatch
+        }
+        let sourceCanonical = HostDirectoryPath.canonicalize(sourceRaw)
+
+        let targetPanes = tmuxService.layoutPanes.filter { $0.workspaceIdentity?.sessionID == room.id }
+        let targetCanonical: String
+        if !targetPanes.isEmpty {
+            let anchors = Set(targetPanes.compactMap(\.directoryPath).compactMap { raw -> String? in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : HostDirectoryPath.canonicalize(trimmed)
+            })
+            if !anchors.isEmpty {
+                guard anchors == [sourceCanonical] else { throw mismatch }
+                return
+            }
+            let livePaths = Set(targetPanes.compactMap { pane -> String? in
+                let trimmed = pane.currentPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : HostDirectoryPath.canonicalize(trimmed)
+            })
+            guard livePaths == [sourceCanonical] else { throw mismatch }
+            return
+        } else {
+            let targetRaw = room.directory.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !targetRaw.isEmpty else { throw mismatch }
+            targetCanonical = HostDirectoryPath.canonicalize(targetRaw)
+        }
+        guard sourceCanonical == targetCanonical else {
+            throw mismatch
+        }
     }
 }

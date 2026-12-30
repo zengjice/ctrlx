@@ -21,7 +21,7 @@ struct RoomPinAndActivityTests {
                 "%1", "dev", "0", "0", "zsh", "/tmp", "120", "40", "1",
                 "shell", "", "main", "1", "", "", "", "@0", "100:200",
                 sessionID.uuidString, windowID.uuidString, paneID.uuidString, "$0", "",
-                pinned,
+                pinned, "", "", "",
             ]
             fields.append(contentsOf: trailing)
             return fields.joined(separator: sep)
@@ -953,6 +953,7 @@ struct RoomPinAndActivityTests {
                 switch current {
                 case let .local(name): visits.record(host: .local, sessionName: name, at: now)
                 case let .remote(hostID, name): visits.record(host: .remote(hostID: hostID), sessionName: name, at: now)
+                case .workspaceRoom: break
                 }
                 forwardPath.append(current)
             }
@@ -973,6 +974,7 @@ struct RoomPinAndActivityTests {
                 switch current {
                 case let .local(name): visits.record(host: .local, sessionName: name, at: now)
                 case let .remote(hostID, name): visits.record(host: .remote(hostID: hostID), sessionName: name, at: now)
+                case .workspaceRoom: break
                 }
                 reversePath.append(current)
             }
@@ -1019,6 +1021,7 @@ struct RoomPinAndActivityTests {
                 switch current {
                 case let .local(name): visits.record(host: .local, sessionName: name, at: now)
                 case let .remote(hostID, name): visits.record(host: .remote(hostID: hostID), sessionName: name, at: now)
+                case .workspaceRoom: break
                 }
                 forwardPath.append(current)
             }
@@ -1421,6 +1424,7 @@ struct RoomPinAndActivityTests {
                 switch selection {
                 case let .local(name): .init(selection: selection, scrollID: name)
                 case let .remote(hostID, name): .init(selection: selection, scrollID: SidebarRoomCycling.remoteScrollID(hostID: hostID, sessionName: name))
+                case let .workspaceRoom(id): .init(selection: selection, scrollID: SidebarRoomCycling.workspaceRoomScrollID(id: id))
                 }
             }
         }

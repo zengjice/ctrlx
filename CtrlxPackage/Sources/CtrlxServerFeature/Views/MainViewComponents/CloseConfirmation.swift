@@ -5,11 +5,13 @@ import Foundation
 struct CloseConfirmation: Identifiable {
     let id = UUID()
     enum Target {
-        case resourceRoom(ResourceRoom, hostID: String?)
-        case session(String, identity: WorkspacePaneIdentity)
+        case resourceRoom(ResourceRoom, hostID: String?, confirmedPaneIDs: [String])
+        case session(String, identity: WorkspacePaneIdentity, confirmedPaneIDs: [String])
         case window(LocalTmuxWindow, identity: WorkspacePaneIdentity)
+        case pane(paneID: String, window: LocalTmuxWindow, identity: WorkspacePaneIdentity, workspaceRoomID: UUID? = nil)
         case remoteWindow(TmuxWindow, hostId: String, binding: ViewerWorkspaceInputBinding)
-        case remoteSession(sessionName: String, hostId: String, binding: ViewerWorkspaceInputBinding)
+        case remotePane(paneID: String, window: TmuxWindow, hostId: String, binding: ViewerWorkspaceInputBinding, workspaceRoomID: UUID? = nil)
+        case remoteSession(sessionName: String, hostId: String, binding: ViewerWorkspaceInputBinding, confirmedPaneIDs: [String])
     }
 
     let target: Target
@@ -17,6 +19,7 @@ struct CloseConfirmation: Identifiable {
     let closesLastWindow: Bool
     let skipArchive: Bool
     let archiveNote: String?
+    let sourceToken: WorkspaceRoomSourceToken?
 
     /// Create from local TmuxService processes
     init(
@@ -24,12 +27,14 @@ struct CloseConfirmation: Identifiable {
         localProcesses: [TmuxService.RunningProcess],
         closesLastWindow: Bool = false,
         skipArchive: Bool = false,
-        archiveNote: String? = nil
+        archiveNote: String? = nil,
+        sourceToken: WorkspaceRoomSourceToken? = nil
     ) {
         self.target = target
         self.closesLastWindow = closesLastWindow
         self.skipArchive = skipArchive
         self.archiveNote = archiveNote
+        self.sourceToken = sourceToken
         self.runningProcesses = localProcesses.map {
             RunningProcessInfo(paneIndex: $0.paneIndex, name: $0.name, isForeground: $0.isForeground)
         }
@@ -41,12 +46,14 @@ struct CloseConfirmation: Identifiable {
         runningProcesses: [RunningProcessInfo],
         closesLastWindow: Bool = false,
         skipArchive: Bool = false,
-        archiveNote: String? = nil
+        archiveNote: String? = nil,
+        sourceToken: WorkspaceRoomSourceToken? = nil
     ) {
         self.target = target
         self.closesLastWindow = closesLastWindow
         self.skipArchive = skipArchive
         self.archiveNote = archiveNote
+        self.sourceToken = sourceToken
         self.runningProcesses = runningProcesses
     }
 
@@ -56,17 +63,21 @@ struct CloseConfirmation: Identifiable {
              .session,
              .remoteSession: "Close Room?"
         case .window,
-             .remoteWindow: "Close Tab?"
+             .pane,
+             .remoteWindow,
+             .remotePane: "Close Tab?"
         }
     }
 
     var targetName: String {
         switch target {
-        case let .resourceRoom(session, _): session.name
-        case let .session(name, _): name
+        case let .resourceRoom(session, _, _): session.name
+        case let .session(name, _, _): name
         case let .window(window, _): windowTabLabel(windowName: window.windowName, windowIndex: window.windowIndex)
+        case let .pane(_, window, _, _): windowTabLabel(windowName: window.windowName, windowIndex: window.windowIndex)
         case let .remoteWindow(window, _, _): windowTabLabel(windowName: window.windowName, windowIndex: window.windowIndex)
-        case let .remoteSession(name, _, _): name
+        case let .remotePane(_, window, _, _, _): windowTabLabel(windowName: window.windowName, windowIndex: window.windowIndex)
+        case let .remoteSession(name, _, _, _): name
         }
     }
 

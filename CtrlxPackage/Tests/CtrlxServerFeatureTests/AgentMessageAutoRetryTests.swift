@@ -80,6 +80,7 @@ struct AgentMessageAutoRetryTests {
         let ordinaryFailed = try await makeFailedMessage(in: f, instance: ordinaryInstance)
 
         let resendCount = LockIsolated(0)
+        let sleepGate = LockIsolated<(gateFirstAttempt: Bool, release: CheckedContinuation<Void, any Error>?)>((true, nil))
         let config = LockIsolated(AgentWorkflowRetryConfiguration(limitsByRule: [AgentWorkflowRetryRule.connection.rawValue: 2]))
         let retry = AgentMessageAutoRetry(
             store: await f.interaction.store,
@@ -90,10 +91,28 @@ struct AgentMessageAutoRetryTests {
             },
             resend: { msg, _, retryID, claim, validate in
                 try await validate()
-                resendCount.withValue { $0 += 1 }
                 try await main.send(text: msg.text, id: retryID, expected: orbieInstance, automaticRetryOf: msg.id, inputClaim: claim, validate: validate)
+                resendCount.withValue { $0 += 1 }
             },
             delayForAttempt: { _ in .milliseconds(10) },
+            sleep: { _ in
+                let shouldGate = sleepGate.withValue { state -> Bool in
+                    guard state.gateFirstAttempt else { return false }
+                    state.gateFirstAttempt = false
+                    return true
+                }
+                guard shouldGate else { return }
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { cont in
+                        sleepGate.withValue { $0.release = cont }
+                    }
+                } onCancel: {
+                    sleepGate.withValue {
+                        $0.release?.resume(throwing: CancellationError())
+                        $0.release = nil
+                    }
+                }
+            },
             onFailure: { Issue.record(Comment(rawValue: $0)) }
         )
 
@@ -112,6 +131,7 @@ struct AgentMessageAutoRetryTests {
         let failedFirst = try #require(try await f.interaction.store.message(first.id))
 
         await retry.completed(failedFirst)
+        try await waitUntil { sleepGate.value.release != nil }
         // Synchronously persisted `.resending` with risk notice before returning (D3, D8).
         let reserved = try #require(try await f.interaction.store.message(first.id))
         #expect(reserved.recovery?.phase == .resending)
@@ -121,6 +141,11 @@ struct AgentMessageAutoRetryTests {
         // Stop Waiting button is offered during `.resending` (D2).
         let presentation = AgentMessagePresentation.make(reserved, agentTitles: [:], offersGiveToOrbie: false)
         #expect(presentation.actions.contains { $0.id == "stop" })
+
+        sleepGate.withValue {
+            $0.release?.resume()
+            $0.release = nil
+        }
 
         try await waitUntil {
             try await f.interaction.store.message(first.id)?.recovery?.phase == .completed
@@ -2396,6 +2421,7 @@ struct AgentMessageAutoRetryTests {
         let ordinaryFailed = try await makeFailedMessage(in: f, instance: ordinaryInstance, issue: target404)
 
         let resendCount = LockIsolated(0)
+        let releaseSleep = LockIsolated<CheckedContinuation<Void, any Error>?>(nil)
         let config = LockIsolated(AgentWorkflowRetryConfiguration(limitsByRule: [AgentWorkflowRetryRule.antigravityNotFound.rawValue: 1]))
         let retry = AgentMessageAutoRetry(
             store: await f.interaction.store,
@@ -2406,10 +2432,22 @@ struct AgentMessageAutoRetryTests {
             },
             resend: { msg, _, retryID, claim, validate in
                 try await validate()
-                resendCount.withValue { $0 += 1 }
                 try await main.send(text: msg.text, id: retryID, expected: orbieInstance, automaticRetryOf: msg.id, inputClaim: claim, validate: validate)
+                resendCount.withValue { $0 += 1 }
             },
             delayForAttempt: { _ in .milliseconds(10) },
+            sleep: { _ in
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { cont in
+                        releaseSleep.setValue(cont)
+                    }
+                } onCancel: {
+                    releaseSleep.withValue {
+                        $0?.resume(throwing: CancellationError())
+                        $0 = nil
+                    }
+                }
+            },
             onFailure: { Issue.record(Comment(rawValue: $0)) }
         )
 
@@ -2450,14 +2488,23 @@ struct AgentMessageAutoRetryTests {
         let failedFirst = try #require(await f.interaction.store.message(first.id))
 
         await retry.completed(failedFirst)
+        try await waitUntil { releaseSleep.value != nil }
         let reserved = try #require(await f.interaction.store.message(first.id))
         #expect(reserved.recovery?.phase == .resending)
         #expect(reserved.recovery?.detail?.contains("Entity not found") == true)
         #expect(reserved.recovery?.detail?.contains("1/1") == true)
-        try await waitUntil { resendCount.value == 1 }
+
+        releaseSleep.withValue {
+            $0?.resume()
+            $0 = nil
+        }
+        try await waitUntil {
+            try await f.interaction.store.message(first.id)?.recovery?.phase == .completed
+        }
+        #expect(resendCount.value == 1)
 
         // Second failure in the same retry chain hits the per-rule limit (1) and skips cleanly.
-        let secondID = try #require(reserved.recovery?.retryMessageID)
+        let secondID = try #require(try await f.interaction.store.message(first.id)?.recovery?.retryMessageID)
         let second = try #require(await f.interaction.store.message(secondID))
         try await f.complete(second, answer: target404, failure: true)
         try await f.interaction.store.update(second.id) { $0.needsFailureActivity = nil }
@@ -2468,5 +2515,6 @@ struct AgentMessageAutoRetryTests {
         #expect(skipped.recovery?.phase == .failed)
         #expect(skipped.recovery?.detail?.contains("Automatic retry limit reached for Entity not found") == true)
         #expect(resendCount.value == 1)
+        await retry.shutdown()
     }
 }

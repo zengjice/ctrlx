@@ -463,7 +463,7 @@ struct AgentWorkflowAgentPicker: View {
         let shortenedDir = AgentWorkflowRoomGroup.shortenedDisplayPath(instance.workingDirectory, homeDirectory: homeDirectory) ?? instance.workingDirectory
         let showDir = showRoomName || shortenedDir != roomDirectory
         let statusLabel = statusAccessibilityLabel(for: instance, occupied: occupied)
-        let hostName = (definition.projectID != nil || hostNamesByHostID.count > 1)
+        let hostName = (definition.roomID != nil || hostNamesByHostID.count > 1)
             ? hostNamesByHostID[instance.hostID]
             : nil
         var accessibilityParts = [

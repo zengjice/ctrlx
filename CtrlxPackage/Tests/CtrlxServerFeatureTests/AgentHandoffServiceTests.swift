@@ -1,5 +1,6 @@
 import ClaudeCodePluginCore
 import CtrlxCommon
+import CtrlxEncryption
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
@@ -1891,5 +1892,149 @@ struct AgentHandoffServiceTests {
         #expect(inspectCount == 2)
         #expect(full.preview?.totalItemCount == 1)
         await service.shutdown()
+    }
+
+    @Test("Handoff execute sends zero messages when server generation changes before capture and %N is reused by a ready same-plugin Agent (#7b-1/#12a)")
+    func executeFailsClosedWithZeroDeliveryWhenServerGenerationChangesBeforeCapture() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-handoff-gen-e2e-\(UUID().uuidString)")
+        let dirA = dir.appendingPathComponent("dir-a", isDirectory: true)
+        let dirB = dir.appendingPathComponent("dir-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sourceIdentity = WorkspacePaneIdentity(serverID: "100:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let recycledIdentity = WorkspacePaneIdentity(serverID: "999:2", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let sep = String(PaneInfo.fieldSeparator)
+        let sourceLine = [
+            "%0", "dir-a", "0", "0", "codex", dirA.path, "120", "40", "1", "", "", "dir-a", "1",
+            "", "", "", "@0", sourceIdentity.serverID,
+            sourceIdentity.sessionID.uuidString, sourceIdentity.windowID.uuidString, sourceIdentity.paneID.uuidString,
+            "$0", "", "", "", "", dirA.path,
+        ].joined(separator: sep)
+        let recycledLine = [
+            "%1", "dir-b", "0", "0", "claude", dirB.path, "120", "40", "1", "", "", "dir-b", "1",
+            "", "", "", "@1", recycledIdentity.serverID,
+            recycledIdentity.sessionID.uuidString, recycledIdentity.windowID.uuidString, recycledIdentity.paneID.uuidString,
+            "$1", "", "", "", "", dirB.path,
+        ].joined(separator: sep)
+        let recycledInstance = makeTargetInstance(
+            pluginID: "claude-code",
+            paneID: "%1",
+            workspacePane: recycledIdentity,
+            processID: 777,
+            runtimeID: "rt-777",
+            conversationID: "conv-recycled",
+            readiness: .ready
+        )
+
+        let store = AgentHandoffStore(directory: dir)
+        let sourceCore = FakeHandoffCore(pluginID: "codex", items: [
+            AgentHandoffItem(id: "u1", sequence: 1, kind: .userMessage, role: .user, text: "Secret context"),
+        ])
+        let targetCore = FakeHandoffCore(pluginID: "claude-code")
+        let box = TestMessageBox()
+        let createdNewSession = LockIsolated(false)
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[LayoutStore.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[DockIconService.self].refreshActivationPolicy = { }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+            $0[ProcessRunner.self].run = { _, args, _, _ in
+                let joined = args.joined(separator: " ")
+                if joined.contains("new-session") {
+                    createdNewSession.setValue(true)
+                    return ProcessResult(exitCode: 0, stdout: Data("100:1\u{1f}%1\n".utf8), stderr: Data())
+                }
+                if joined.contains("list-panes") {
+                    let out = createdNewSession.value ? recycledLine : sourceLine
+                    return ProcessResult(exitCode: 0, stdout: Data((out + "\n").utf8), stderr: Data())
+                }
+                if joined.contains("display-message") {
+                    return ProcessResult(exitCode: 0, stdout: Data((recycledLine + "\n").utf8), stderr: Data())
+                }
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            _ = await coordinator.tmuxService.refreshPanes()
+            let source = try #require(AgentForkSource(pane: PaneState(
+                paneId: "%0",
+                sessionName: "dir-a",
+                tmuxWindowId: "@0",
+                currentPath: dirA.path,
+                agentSession: .init(paneId: "%0", pluginID: "codex"),
+                claudeSessionID: UUID().uuidString,
+                workspaceIdentity: sourceIdentity
+            )))
+
+            let service = AgentHandoffService(
+                store: store,
+                inspectSource: { expected, _, _ in
+                    .init(identity: .init(source: expected, processID: "100", runtimeID: "rt-100"), exporter: sourceCore, invocation: nil, displayName: "Codex", unavailableReason: nil)
+                },
+                targetPlugins: {
+                    [.init(pluginID: "claude-code", displayName: "Claude Code", core: targetCore, providers: [], defaultProviderID: nil)]
+                },
+                launchTarget: { src, name, prep, pluginID, providerID in
+                    try await coordinator.launchHandoffTarget(
+                        source: src,
+                        windowName: name,
+                        titleOrigin: .automaticDefault,
+                        prepared: prep,
+                        targetPluginID: pluginID,
+                        targetProviderID: providerID,
+                        trustLease: nil
+                    )
+                },
+                paneExists: { paneID, expected in
+                    guard let expected else { return false }
+                    return paneID == recycledInstance.paneID && expected.isSamePane(as: recycledIdentity)
+                },
+                discoverTarget: { paneID, expected, pluginID in
+                    guard
+                        let expected,
+                        paneID == recycledInstance.paneID,
+                        pluginID == recycledInstance.pluginID,
+                        expected.isSamePane(as: recycledInstance.workspacePane) else {
+                        return .init(instance: nil, issue: "Identity mismatch")
+                    }
+                    return .init(instance: recycledInstance, issue: nil)
+                },
+                sendMessage: { message, _ in
+                    await box.recordSendAttempt()
+                    await box.store(message)
+                    return message
+                },
+                lookupMessage: { await box.message($0) },
+                authorizeReader: { _, _ in true },
+                readinessTimeout: .milliseconds(50),
+                readinessPollInterval: .milliseconds(5),
+                readyComposerSettleDelay: .zero
+            )
+
+            let req = ForkAgentSession(
+                requestID: UUID(),
+                source: source,
+                workingDirectory: dirB.path,
+                targetPluginID: "claude-code",
+                continuationPrompt: "Continue in dirB"
+            )
+            do {
+                _ = try await service.execute(req, expectedWorkspacePane: sourceIdentity)
+                Issue.record("Expected AgentForkError when server generation changes before capture")
+            } catch let error as AgentForkError {
+                #expect(error.localizedDescription.contains("changed"), "Unexpected error: \(error.localizedDescription)")
+            }
+            try await Task.sleep(for: .milliseconds(30))
+            #expect(createdNewSession.value)
+            #expect(await box.sendAttempts == 0)
+            let record = try #require(await store.record(forRequestID: req.requestID))
+            #expect(record.stage == .failed)
+            await service.shutdown()
+        }
     }
 }

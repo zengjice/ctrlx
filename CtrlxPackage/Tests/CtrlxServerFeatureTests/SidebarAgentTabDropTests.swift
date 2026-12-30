@@ -184,5 +184,116 @@
                 #expect(moves[1].0 == "HK" && moves[1].1 == nil)
             }
         }
+
+        @Test("Unified Room tab drags promote fallback rows (#8a) and offline/distinct-dir same-Host drops reject physical move (#8b)")
+        func unifiedRoomDragPromotesFallbackAndRejectsCrossDirPhysicalMove() async throws {
+            _ = NSApplication.shared
+            let remote = try drag(pairID: "HK")
+            var physicalMoves: [(String?, UUID?)] = []
+            var promotions: [(WorkbenchTabDrag, SidebarRoomSelection, UUID)] = []
+            var allowPromotion = false
+            var allowPhysicalMove = false
+
+            let list = List {
+                Text("Host")
+                RoomReorderableRows(
+                    sessions: remote.options.rooms,
+                    sessionName: \.name,
+                    selection: { .remote(hostID: "HK", sessionName: $0.name) },
+                    roomID: { $0.id },
+                    onMove: { _, _ in Issue.record("Unexpected reorder") },
+                    rowBackground: { _ in nil }
+                ) { room in
+                    Text(room.name)
+                }
+            }
+            .listStyle(.sidebar)
+            .overlay {
+                SidebarAgentTabDrop(
+                    currentOptions: { _ in remote.options },
+                    move: { _, pairID, roomID in
+                        physicalMoves.append((pairID, roomID))
+                    },
+                    canPromoteFallbackRoom: { _, _, _ in allowPromotion },
+                    promoteFallbackRoom: { drag, selection, roomID in
+                        promotions.append((drag, selection, roomID))
+                    },
+                    canPhysicallyMoveTab: { _, _, _ in allowPhysicalMove }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityHidden(true)
+            }
+            .frame(width: 260, height: 240)
+
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 260, height: 240), styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            let hosting = NSHostingView(rootView: list)
+            window.contentView = hosting
+
+            func descendant<ViewType: NSView>(_ type: ViewType.Type, in view: NSView) -> ViewType? {
+                if let result = view as? ViewType { return result }
+                for child in view.subviews {
+                    if let result = descendant(type, in: child) { return result }
+                }
+                return nil
+            }
+            for _ in 0..<100 {
+                hosting.layoutSubtreeIfNeeded()
+                if let table = descendant(NSTableView.self, in: hosting), table.numberOfRows == 3, table.rowView(atRow: 2, makeIfNecessary: false) != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let view = try #require(descendant(SidebarAgentTabDrop.DropView.self, in: hosting))
+            let table = try #require(descendant(NSTableView.self, in: hosting))
+            let targetRowPoint = CGPoint(x: 12, y: view.convert(table.rect(ofRow: 2), from: table).midY)
+
+            // 1. #8b: Offline or distinct/unknown directory cannot promote AND cannot fall back to physical move.
+            let fallbackTab = WindowTabDragSource.DragView()
+            fallbackTab.tab = remote.drag.tab
+            fallbackTab.dragContext = WorkbenchTabContext(
+                workspaceID: nil, hostID: "HK", sessionName: "from", onRejected: { },
+                roomMoveOptions: { _ in remote.options }, receive: { _, _, _ in false }
+            )
+            fallbackTab.beginTabDrag(remote.drag)
+            #expect(view.updateTarget(at: targetRowPoint, source: fallbackTab).isEmpty)
+            #expect(!view.performDrop(at: targetRowPoint, source: fallbackTab))
+            #expect(physicalMoves.isEmpty)
+            #expect(promotions.isEmpty)
+
+            // 2. Preserved path (#8b): confirmed same-directory physical move succeeds even when promotion is off.
+            allowPhysicalMove = true
+            #expect(view.updateTarget(at: targetRowPoint, source: fallbackTab) == .move)
+            #expect(view.performDrop(at: targetRowPoint, source: fallbackTab))
+            #expect(physicalMoves.count == 1)
+            fallbackTab.finishDrag(at: .zero, operation: .move, mouseReleased: true)
+
+            // 3. #8a: Unified Room tab drag (explicitDrag, roomDrag == nil) promotes fallback row via both DragView & pasteboard path.
+            allowPhysicalMove = false
+            allowPromotion = true
+            let roomDragPayload = WorkbenchTabDrag(
+                workspaceID: nil,
+                hostID: "OFFICE",
+                sessionName: "other-host",
+                tab: .window("@9"),
+                agentID: AgentID(hostID: UUID(), paneID: UUID())
+            )
+            let roomTab = WindowTabDragSource.DragView()
+            roomTab.explicitDrag = roomDragPayload
+            roomTab.allowsDetach = false
+            roomTab.beginTabDrag(roomDragPayload)
+            #expect(roomTab.roomDrag == nil)
+            #expect(view.updateTarget(at: targetRowPoint, source: roomTab) == .move)
+            #expect(view.performDrop(at: targetRowPoint, source: roomTab))
+            roomTab.finishDrag(at: .zero, operation: .move, mouseReleased: true)
+
+            // Also verify direct pasteboard WorkbenchTabDrag entry point.
+            #expect(view.updateTarget(at: targetRowPoint, workbenchDrag: roomDragPayload) == .move)
+            #expect(view.performDrop(at: targetRowPoint, workbenchDrag: roomDragPayload))
+            #expect(promotions.count == 2)
+            #expect(promotions[0].2 == target)
+            #expect(physicalMoves.count == 1)
+        }
     }
 #endif

@@ -80,6 +80,11 @@ public struct ResourceTabRequest: CommandSpec, Equatable {
     public let sessionID: UUID
     public let operation: Operation
     public let skipArchive: Bool?
+    /// Optional frozen set of confirmed pane runtime IDs when closing a session via `.closeSession`
+    /// so panes created while the confirmation alert was open are never killed (#3). Optional for older peers.
+    public let expectedPaneIDs: [String]?
+    /// Optional Room source key identifying the caller's authoritative Room catalog (#2/#3).
+    public let workspaceSourceKey: String?
 
     public enum Operation: Codable, Sendable, Equatable {
         case open(kind: ResourceTabKind, location: String?)
@@ -91,10 +96,18 @@ public struct ResourceTabRequest: CommandSpec, Equatable {
         case closeSession
     }
 
-    public init(sessionID: UUID, operation: Operation, skipArchive: Bool? = nil) {
+    public init(
+        sessionID: UUID,
+        operation: Operation,
+        skipArchive: Bool? = nil,
+        expectedPaneIDs: [String]? = nil,
+        workspaceSourceKey: String? = nil
+    ) {
         self.sessionID = sessionID
         self.operation = operation
         self.skipArchive = skipArchive
+        self.expectedPaneIDs = expectedPaneIDs
+        self.workspaceSourceKey = workspaceSourceKey
     }
 
     public var commandType: CommandType {

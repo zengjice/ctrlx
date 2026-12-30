@@ -272,8 +272,8 @@ actor ConnectionHub {
     }
 
     /// Broadcasts a lightweight, zero-payload revision hint to all connected peers
-    /// belonging to `accountID` whenever Relay-stored Project metadata changes.
-    func publishProjectsChanged(revision: Int, forAccount accountID: String) async {
+    /// belonging to `accountID` whenever Relay-stored Room metadata changes.
+    func publishRoomsChanged(revision: Int, forAccount accountID: String) async {
         var targets: [(pairId: String, deviceType: DeviceType, webSocket: WebSocket)] = []
         for (pairId, pairConnections) in connections {
             for (deviceType, connection) in pairConnections {
@@ -286,9 +286,9 @@ actor ConnectionHub {
         do {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
-            data = try encoder.encode(WebSocketMessage.projectsChanged(.init(revision: revision)))
+            data = try encoder.encode(WebSocketMessage.roomsChanged(.init(revision: revision)))
         } catch {
-            logger.error("Failed to encode projectsChanged update: \(error)")
+            logger.error("Failed to encode roomsChanged update: \(error)")
             return
         }
         for target in targets {
@@ -299,7 +299,7 @@ actor ConnectionHub {
                 data,
                 to: target.pairId,
                 deviceType: target.deviceType,
-                messageType: "projectsChanged"
+                messageType: "roomsChanged"
             )
         }
     }

@@ -71,7 +71,11 @@
                         close = .init(target: .remoteWindow(terminal, hostId: "host", binding: .unavailable), runningProcesses: [.init(paneIndex: 0, name: "codex", isForeground: true)])
                     }.accessibilityIdentifier("close-running")
                     Button("Close last tab") {
-                        close = .init(target: .remoteSession(sessionName: "project", hostId: "host", binding: .unavailable), runningProcesses: [], closesLastWindow: true)
+                        close = .init(
+                            target: .remoteSession(sessionName: "project", hostId: "host", binding: .unavailable, confirmedPaneIDs: [pane.paneId]),
+                            runningProcesses: [],
+                            closesLastWindow: true
+                        )
                     }.accessibilityIdentifier("close-last")
                     AgentRestartMenu(panes: [pane], logoutBeforeResume: true) { request in
                         logout = .init(request: request, confirm: loggedOut)

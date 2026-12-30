@@ -839,11 +839,11 @@ struct AgentWorkflowWireTests {
     func crossHostRemoteModelsWireCompatibilityAndCapabilityDefaults() throws {
         let hostA = UUID()
         let hostB = UUID()
-        let projectID = UUID()
+        let roomID = UUID()
         let instanceID = UUID()
 
         let launchOp = ManageAgentWorkflows.Operation.remoteLaunchModelCatalog(
-            projectID: projectID,
+            roomID: roomID,
             targetHostID: hostB,
             pluginID: "codex",
             providerID: nil,
@@ -851,7 +851,7 @@ struct AgentWorkflowWireTests {
             workingDirectory: "/work/shared"
         )
         let instanceOp = ManageAgentWorkflows.Operation.remoteInstanceModels(
-            projectID: projectID,
+            roomID: roomID,
             targetHostID: hostB,
             instanceID: instanceID,
             refresh: false,
@@ -859,17 +859,17 @@ struct AgentWorkflowWireTests {
         )
         #expect(!launchOp.isMutation)
         #expect(!instanceOp.isMutation)
-        #expect(launchOp.requiresProjectWorkflowCapability)
-        #expect(instanceOp.requiresProjectWorkflowCapability)
+        #expect(launchOp.requiresRoomWorkflowCapability)
+        #expect(instanceOp.requiresRoomWorkflowCapability)
         #expect(launchOp.requiresRemoteWorkflowModelsCapability)
         #expect(instanceOp.requiresRemoteWorkflowModelsCapability)
-        #expect(!ManageAgentWorkflows.Operation.models(instanceID: instanceID, refresh: false).requiresProjectWorkflowCapability)
+        #expect(!ManageAgentWorkflows.Operation.models(instanceID: instanceID, refresh: false).requiresRoomWorkflowCapability)
         #expect(!ManageAgentWorkflows.Operation.models(instanceID: instanceID, refresh: false).requiresRemoteWorkflowModelsCapability)
-        #expect(!ManageAgentWorkflows.Operation.launchCatalog(pluginID: "codex", providerID: nil, refresh: false).requiresProjectWorkflowCapability)
-        #expect(!ManageAgentWorkflows.Operation.projectCatalog(projectID: projectID).requiresRemoteWorkflowModelsCapability)
+        #expect(!ManageAgentWorkflows.Operation.launchCatalog(pluginID: "codex", providerID: nil, refresh: false).requiresRoomWorkflowCapability)
+        #expect(!ManageAgentWorkflows.Operation.roomCatalog(roomID: roomID).requiresRemoteWorkflowModelsCapability)
 
-        let launchCmd = ManageAgentWorkflows(launchOp, expectedHostID: hostA, projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion)
-        let instanceCmd = ManageAgentWorkflows(instanceOp, expectedHostID: hostA, projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion)
+        let launchCmd = ManageAgentWorkflows(launchOp, expectedHostID: hostA, roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion)
+        let instanceCmd = ManageAgentWorkflows(instanceOp, expectedHostID: hostA, roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion)
         #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(launchCmd)) == launchCmd)
         #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(instanceCmd)) == instanceCmd)
 
@@ -889,7 +889,7 @@ struct AgentWorkflowWireTests {
         }
 
         let remoteLaunchReq = RemoteWorkflowRequest.launchModelCatalog(
-            projectID: projectID,
+            roomID: roomID,
             pluginID: "codex",
             providerID: "custom",
             refresh: false,
@@ -909,29 +909,29 @@ struct AgentWorkflowWireTests {
             capabilities: .init(maximumInputBytes: 100_000),
             readiness: .ready
         )
-        let remoteInstanceReq = RemoteWorkflowRequest.instanceModels(projectID: projectID, instance: instB, refresh: true)
+        let remoteInstanceReq = RemoteWorkflowRequest.instanceModels(roomID: roomID, instance: instB, refresh: true)
         #expect(!remoteLaunchReq.isMutation)
         #expect(!remoteInstanceReq.isMutation)
         #expect(remoteLaunchReq.requiresRemoteModelsCapability)
         #expect(remoteInstanceReq.requiresRemoteModelsCapability)
-        #expect(!RemoteWorkflowRequest.catalog(projectID: projectID, runID: nil).requiresRemoteModelsCapability)
+        #expect(!RemoteWorkflowRequest.catalog(roomID: roomID, runID: nil).requiresRemoteModelsCapability)
         #expect(ManageAgentWorkflows.Operation.remoteWorkflow(remoteLaunchReq).requiresRemoteWorkflowModelsCapability)
         #expect(ManageAgentWorkflows.Operation.remoteWorkflow(remoteInstanceReq).requiresRemoteWorkflowModelsCapability)
-        #expect(!ManageAgentWorkflows.Operation.remoteWorkflow(.catalog(projectID: projectID, runID: nil)).requiresRemoteWorkflowModelsCapability)
+        #expect(!ManageAgentWorkflows.Operation.remoteWorkflow(.catalog(roomID: roomID, runID: nil)).requiresRemoteWorkflowModelsCapability)
         #expect(try JSONDecoder().decode(RemoteWorkflowRequest.self, from: JSONEncoder().encode(remoteLaunchReq)) == remoteLaunchReq)
         #expect(try JSONDecoder().decode(RemoteWorkflowRequest.self, from: JSONEncoder().encode(remoteInstanceReq)) == remoteInstanceReq)
 
-        // SessionStateMessage `supportsRemoteWorkflowModels` defaults to nil on legacy v1 Host and round-trips through `withPairId`.
+        // SessionStateMessage `supportsRemoteWorkflowModels` defaults to nil on legacy Host and round-trips through `withPairId`.
         let legacyState = try JSONDecoder().decode(
             SessionStateMessage.self,
-            from: JSONEncoder().encode(SessionStateMessage(pairId: "p", paneStates: [:], projectWorkflowProtocolVersion: 1))
+            from: JSONEncoder().encode(SessionStateMessage(pairId: "p", paneStates: [:], roomWorkflowProtocolVersion: 1))
         )
-        #expect(legacyState.projectWorkflowProtocolVersion == 1)
+        #expect(legacyState.roomWorkflowProtocolVersion == 1)
         #expect(legacyState.supportsRemoteWorkflowModels == nil)
         let modernState = SessionStateMessage(
             pairId: "",
             paneStates: [:],
-            projectWorkflowProtocolVersion: 1,
+            roomWorkflowProtocolVersion: 1,
             supportsRemoteWorkflowModels: true
         ).withPairId("pair-b")
         let decodedModernState = try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(modernState))
@@ -943,7 +943,7 @@ struct AgentWorkflowWireTests {
         {"hostID":"\(hostB.uuidString)","hostName":"Mac B","isConnected":true,"isAuthorized":true}
         """
         let decodedLegacyHost = try JSONDecoder().decode(
-            AgentWorkflowProjectCatalog.HostStatus.self,
+            AgentWorkflowRoomCatalog.HostStatus.self,
             from: Data(legacyHostJSON.utf8)
         )
         #expect(decodedLegacyHost.supportsRemoteModels == nil)
@@ -968,5 +968,137 @@ struct AgentWorkflowWireTests {
             supportsRemoteModels: true
         )
         #expect(try JSONDecoder().decode(RemoteWorkflowResponse.self, from: JSONEncoder().encode(newResp)) == newResp)
+    }
+
+    @Test("AgentWorkflowDefinition fails closed when decoding retired trial projectID instead of silently downgrading to single-Host")
+    func workflowDefinitionFailsClosedOnRetiredLegacyProjectID() throws {
+        let node = AgentWorkflowNode(name: "Step", content: .init(text: "Hello"))
+        let valid = AgentWorkflowDefinition(
+            name: "Single Host",
+            hostID: UUID(),
+            nodes: [node],
+            edges: [],
+            entryNodeID: node.id
+        )
+        let encoded = try JSONEncoder().encode(valid)
+        var raw = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        raw["projectID"] = UUID().uuidString
+        let legacyProjectData = try JSONSerialization.data(withJSONObject: raw)
+
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: legacyProjectData)
+        }
+
+        // Single-Host definition without legacy projectID continues to decode cleanly.
+        let decodedValid = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: encoded)
+        #expect(decodedValid.id == valid.id)
+        #expect(decodedValid.roomID == nil)
+    }
+
+    @Test("ManageRoomNotes.workspaceSourceKey/pinExternalWorkspaceSource (#11) and close guard fields (#2/#3) round-trip and stay backwards-compatible")
+    func roomNotesSourceKeyAndKillWindowPaneCountWireCompat() throws {
+        let roomID = UUID()
+        let notesWithPin = ManageRoomNotes(
+            roomID: roomID,
+            operation: .list,
+            workspaceSourceKey: "local:\(UUID().uuidString)",
+            pinExternalWorkspaceSource: true
+        )
+        let decodedNotes = try JSONDecoder().decode(ManageRoomNotes.self, from: JSONEncoder().encode(notesWithPin))
+        #expect(decodedNotes == notesWithPin)
+        #expect(decodedNotes.pinExternalWorkspaceSource == true)
+
+        let legacyNotesJSON = #"{"roomID":"\#(roomID.uuidString)","operation":{"list":{}}}"#
+        let decodedLegacyNotes = try JSONDecoder().decode(ManageRoomNotes.self, from: Data(legacyNotesJSON.utf8))
+        #expect(decodedLegacyNotes.roomID == roomID)
+        #expect(decodedLegacyNotes.workspaceSourceKey == nil)
+        #expect(decodedLegacyNotes.pinExternalWorkspaceSource == nil)
+
+        let killWithPanes = KillTmuxWindow(
+            windowId: "@1",
+            skipArchive: false,
+            archiveNote: nil,
+            expectedPaneCount: 2,
+            expectedPaneIDs: ["%1", "%2"]
+        )
+        let decodedKill = try JSONDecoder().decode(KillTmuxWindow.self, from: JSONEncoder().encode(killWithPanes))
+        #expect(decodedKill == killWithPanes)
+
+        let legacyKillJSON = #"{"windowId":"@1"}"#
+        let decodedLegacyKill = try JSONDecoder().decode(KillTmuxWindow.self, from: Data(legacyKillJSON.utf8))
+        #expect(decodedLegacyKill.windowId == "@1")
+        #expect(decodedLegacyKill.expectedPaneCount == nil)
+        #expect(decodedLegacyKill.expectedPaneIDs == nil)
+
+        let killSession = KillTmuxSession(sessionName: "work", skipArchive: false, expectedPaneIDs: ["%0", "%1"])
+        let decodedKillSession = try JSONDecoder().decode(KillTmuxSession.self, from: JSONEncoder().encode(killSession))
+        #expect(decodedKillSession == killSession)
+
+        let legacyKillSessionJSON = #"{"sessionName":"work"}"#
+        let decodedLegacySession = try JSONDecoder().decode(KillTmuxSession.self, from: Data(legacyKillSessionJSON.utf8))
+        #expect(decodedLegacySession.expectedPaneIDs == nil)
+
+        let closeTab = CloseTerminalTab(
+            sessionName: "work",
+            windowID: "@1",
+            scope: .window,
+            requireSinglePane: nil,
+            expectedPaneIDs: ["%1", "%2"],
+            expectedWorkspaceRoomID: roomID,
+            requireUnclaimedMembership: true
+        )
+        let decodedCloseTab = try JSONDecoder().decode(CloseTerminalTab.self, from: JSONEncoder().encode(closeTab))
+        #expect(decodedCloseTab == closeTab)
+
+        let legacyCloseTabJSON = #"{"sessionName":"work","windowID":"@1","scope":"window"}"#
+        let decodedLegacyTab = try JSONDecoder().decode(CloseTerminalTab.self, from: Data(legacyCloseTabJSON.utf8))
+        #expect(decodedLegacyTab.expectedPaneIDs == nil)
+        #expect(decodedLegacyTab.expectedWorkspaceRoomID == nil)
+        #expect(decodedLegacyTab.requireUnclaimedMembership == nil)
+        #expect(decodedLegacyTab.workspaceSourceKey == nil)
+
+        // Round 6 wire contracts: explicit promotion pin/unpin operations & reply,
+        // ResourceTabRequest frozen pane set, and close command workspaceSourceKey (#2/#3/#11).
+        let sourceKey = "local:\(UUID().uuidString)"
+        let pinID = UUID()
+        let pinReq = ManageRoomNotes(roomID: roomID, operation: .pinPromotionSource(sourceKey: sourceKey, pinID: pinID), workspaceSourceKey: sourceKey)
+        #expect(try JSONDecoder().decode(ManageRoomNotes.self, from: JSONEncoder().encode(pinReq)) == pinReq)
+        #expect(pinReq.operation.isMutation)
+
+        let unpinReq = ManageRoomNotes(roomID: roomID, operation: .unpinPromotionSource(sourceKey: sourceKey, pinID: pinID), workspaceSourceKey: sourceKey)
+        #expect(try JSONDecoder().decode(ManageRoomNotes.self, from: JSONEncoder().encode(unpinReq)) == unpinReq)
+        #expect(unpinReq.operation.isMutation)
+
+        let legacyPinJSON = #"{"roomID":"\#(roomID.uuidString)","operation":{"pinPromotionSource":{"sourceKey":"\#(sourceKey)"}}}"#
+        let decodedLegacyPin = try JSONDecoder().decode(ManageRoomNotes.self, from: Data(legacyPinJSON.utf8))
+        #expect(decodedLegacyPin.operation == .pinPromotionSource(sourceKey: sourceKey, pinID: nil))
+
+        let pinReplyCreated = RoomNotesReply.promotionPin(created: true)
+        let pinReplyExisting = RoomNotesReply.promotionPin(created: false)
+        #expect(try JSONDecoder().decode(RoomNotesReply.self, from: JSONEncoder().encode(pinReplyCreated)) == pinReplyCreated)
+        #expect(try JSONDecoder().decode(RoomNotesReply.self, from: JSONEncoder().encode(pinReplyExisting)) == pinReplyExisting)
+
+        let resourceClose = ResourceTabRequest(
+            sessionID: roomID,
+            operation: .closeSession,
+            skipArchive: true,
+            expectedPaneIDs: ["%0", "%1"],
+            workspaceSourceKey: sourceKey
+        )
+        #expect(try JSONDecoder().decode(ResourceTabRequest.self, from: JSONEncoder().encode(resourceClose)) == resourceClose)
+        let legacyResourceJSON = #"{"sessionID":"\#(roomID.uuidString)","operation":{"closeSession":{}}}"#
+        let decodedLegacyResource = try JSONDecoder().decode(ResourceTabRequest.self, from: Data(legacyResourceJSON.utf8))
+        #expect(decodedLegacyResource.expectedPaneIDs == nil)
+        #expect(decodedLegacyResource.workspaceSourceKey == nil)
+
+        let closeTabWithSource = CloseTerminalTab(
+            sessionName: "work",
+            windowID: "@1",
+            scope: .pane,
+            paneID: "%0",
+            expectedWorkspaceRoomID: roomID,
+            workspaceSourceKey: sourceKey
+        )
+        #expect(try JSONDecoder().decode(CloseTerminalTab.self, from: JSONEncoder().encode(closeTabWithSource)) == closeTabWithSource)
     }
 }

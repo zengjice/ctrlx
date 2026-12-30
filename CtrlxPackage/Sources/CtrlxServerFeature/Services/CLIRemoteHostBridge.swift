@@ -806,7 +806,8 @@
                     worktree: worktree,
                     providerID: providerID,
                     windowName: windowName,
-                    extraArgs: extraArgs?.isEmpty == false ? extraArgs : nil
+                    extraArgs: extraArgs?.isEmpty == false ? extraArgs : nil,
+                    reuseDirectorySession: true
                 )
                 let resp = try await send(spec, timeout: 60)
                 let resolvedName = resp.sessionName ?? resp.paneId.flatMap { transport.paneState($0)?.sessionName } ?? spec.sessionName
