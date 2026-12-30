@@ -990,6 +990,17 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                         )
                     }
                 },
+                voiceContextSnapshot: { inputDraft in
+                    let verifiedSnapshot = verified ? snapshot : nil
+                    let messages = verifiedSnapshot.map { presentedMessages($0) } ?? []
+                    return AgentChatVoiceContext.snapshot(
+                        title: displayTitle,
+                        workingDirectory: verifiedSnapshot?.instance?.workingDirectory,
+                        messages: messages,
+                        isVerified: verifiedSnapshot != nil,
+                        inputDraft: inputDraft
+                    )
+                },
                 isEditing: composerFocused,
                 isComposing: composerComposing,
                 editor: { composerEditor },

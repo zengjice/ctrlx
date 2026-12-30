@@ -20,6 +20,29 @@
             case let .unavailable(reason): reason
             }
         }
+
+        var reasonCode: String {
+            switch self {
+            case .available:
+                "available"
+            case let .unavailable(reason):
+                switch reason {
+                case "Current language is not supported":
+                    "unsupported_locale"
+                case "Apple Intelligence is not supported on this device",
+                     "Device not supported":
+                    "device_not_supported"
+                case "Apple Intelligence is not enabled":
+                    "apple_intelligence_disabled"
+                case "Apple Intelligence model is not ready":
+                    "model_not_ready"
+                case "Requires iOS 26 or macOS 26 and Apple Intelligence":
+                    "unsupported_os"
+                default:
+                    "unavailable"
+                }
+            }
+        }
     }
 
     @DependencyClient

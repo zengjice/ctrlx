@@ -467,6 +467,60 @@
             #expect(resolved == stateRoot.appendingPathComponent("voice-input-diagnostics", isDirectory: true))
         }
 
+        @Test("Export file helper uses fixed filename in unique directories, cleans failed protection, prunes stale copies and redacts unavailableReason")
+        func debugLogFileExporterAndReasonRedaction() throws {
+            let base = FileManager.default.temporaryDirectory.appendingPathComponent("voice-export-test-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: base) }
+
+            let first = try VoiceInputDebugLogFileExporter.writeExportFile(
+                data: Data("{\"id\":1}\n".utf8),
+                baseTemporaryDirectory: base
+            )
+            let second = try VoiceInputDebugLogFileExporter.writeExportFile(
+                data: Data("{\"id\":2}\n".utf8),
+                baseTemporaryDirectory: base
+            )
+            #expect(first.fileURL.lastPathComponent == "ctrlx-voice-debug.jsonl")
+            #expect(second.fileURL.lastPathComponent == "ctrlx-voice-debug.jsonl")
+            #expect(first.directoryURL != second.directoryURL)
+            #expect(try Data(contentsOf: first.fileURL) == Data("{\"id\":1}\n".utf8))
+            #expect(try Data(contentsOf: second.fileURL) == Data("{\"id\":2}\n".utf8))
+
+            // Failed protection removes its export directory so unprotected data never lingers.
+            let container = base.appendingPathComponent(VoiceInputDebugLogFileExporter.containerDirectoryName, isDirectory: true)
+            let countBeforeFailure = try FileManager.default.contentsOfDirectory(atPath: container.path).count
+            #expect(throws: VoiceInputDebugLogError.writeFailed) {
+                _ = try VoiceInputDebugLogFileExporter.writeExportFile(
+                    data: Data("secret".utf8),
+                    baseTemporaryDirectory: base,
+                    protectFile: { _ in throw VoiceInputDebugLogError.writeFailed }
+                )
+            }
+            let countAfterFailure = try FileManager.default.contentsOfDirectory(atPath: container.path).count
+            #expect(countAfterFailure == countBeforeFailure)
+
+            // Stale export pruning deletes old directories while keeping fresh ones.
+            let oldDate = Date().addingTimeInterval(-7_200)
+            try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: first.directoryURL.path)
+            VoiceInputDebugLogFileExporter.pruneStaleExports(in: base, olderThan: 3_600)
+            #expect(!FileManager.default.fileExists(atPath: first.directoryURL.path))
+            #expect(FileManager.default.fileExists(atPath: second.fileURL.path))
+
+            VoiceInputDebugLogFileExporter.pruneStaleExports(in: base, olderThan: 0)
+            #expect(!FileManager.default.fileExists(atPath: second.directoryURL.path))
+
+            // Redactor also masks credential-shaped text if it ever enters unavailableReason.
+            let redactedCorrection = VoiceInputDebugRedactor.redact(
+                VoiceCorrectionResult(
+                    text: "ok",
+                    outcome: .unavailable,
+                    unavailableReason: "provider=request_failed token=sk-live-1234567890abcdefghij"
+                )
+            )
+            #expect(redactedCorrection.unavailableReason?.contains("sk-live-1234567890abcdefghij") == false)
+            #expect(redactedCorrection.unavailableReason?.contains("[REDACTED]") == true)
+        }
+
         #if os(macOS)
             @MainActor
             @Test("Settings Debug Diagnostics gates copy-banner toggle on Debug Mode while keeping Copy Path and Clear Logs accessible")

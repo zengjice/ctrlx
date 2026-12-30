@@ -46,6 +46,7 @@ struct VoiceRecordingEvaluationReport: Codable, Sendable {
     let correctionOutcome: String
     let correctionDidFallback: Bool
     let correctionRejectionReason: VoiceTranscriptCorrectionPolicy.Rejection?
+    let correctionUnavailableReason: String?
     let usedLiveFallback: Bool
     let stages: [Stage]
 
@@ -121,12 +122,23 @@ struct VoiceRecordingEvaluationReport: Codable, Sendable {
             start = clock.now
             let accurate = try await recognize(file, localeIdentifier, vocabulary, true, live.bestAvailableTranscript)
             try Task.checkCancellation()
-            let recognition = VoiceRecognitionResult(
-                primaryTranscript: accurate.primaryTranscript,
-                alternativeTranscripts: accurate.alternativeTranscripts,
-                liveTranscript: live.bestAvailableTranscript,
-                localeIdentifier: localeIdentifier
-            )
+            let recognition: VoiceRecognitionResult
+            if accurate.liveTranscript == live.bestAvailableTranscript {
+                recognition = accurate.withLocale(localeIdentifier)
+            } else {
+                let corroboration = !accurate.prefersLiveTranscript
+                    && accurate.bestAvailableTranscript != accurate.primaryTranscript
+                    ? [accurate.bestAvailableTranscript]
+                    : []
+                recognition = VoiceRecognitionResult(
+                    primaryTranscript: accurate.primaryTranscript,
+                    alternativeTranscripts: corroboration + accurate.alternativeTranscripts,
+                    liveTranscript: live.bestAvailableTranscript,
+                    diagnosticID: accurate.diagnosticID,
+                    localeIdentifier: localeIdentifier,
+                    accurateFallbackError: accurate.accurateFallbackError
+                )
+            }
             stages.append(.init(
                 name: "Accurate transcription",
                 transcript: recognition.primaryTranscript,
@@ -147,6 +159,7 @@ struct VoiceRecordingEvaluationReport: Codable, Sendable {
             var correctionModel: String?
             var correctionDidFallback = false
             var rejectionReason: VoiceTranscriptCorrectionPolicy.Rejection?
+            var unavailableReason: String?
             if includeCorrection {
                 onStage("Correcting transcription…")
                 start = clock.now
@@ -156,6 +169,7 @@ struct VoiceRecordingEvaluationReport: Codable, Sendable {
                 correctionModel = corrected.modelID
                 correctionDidFallback = corrected.didFallback
                 rejectionReason = corrected.rejectionReason
+                unavailableReason = corrected.unavailableReason
                 stages.append(.init(
                     name: "Correction",
                     transcript: corrected.text,
@@ -176,6 +190,7 @@ struct VoiceRecordingEvaluationReport: Codable, Sendable {
                 correctionOutcome: outcome,
                 correctionDidFallback: correctionDidFallback,
                 correctionRejectionReason: rejectionReason,
+                correctionUnavailableReason: unavailableReason,
                 usedLiveFallback: recognition.prefersLiveTranscript,
                 stages: stages
             )

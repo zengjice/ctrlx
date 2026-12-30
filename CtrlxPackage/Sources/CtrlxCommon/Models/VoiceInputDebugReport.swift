@@ -211,7 +211,8 @@ enum VoiceInputDebugRedactor {
             outcome: correction.outcome,
             modelID: correction.modelID,
             didFallback: correction.didFallback,
-            rejectionReason: correction.rejectionReason
+            rejectionReason: correction.rejectionReason,
+            unavailableReason: redact(correction.unavailableReason)
         )
     }
 }

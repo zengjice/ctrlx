@@ -61,6 +61,21 @@
             return VoiceCorrectionSelection(provider: provider, modelID: modelID)
         }
 
+        static func providerSkipReason(preferences: PreferencesService) -> String {
+            let provider = VoiceCorrectionProvider(
+                rawValue: preferences.string("voiceCorrectionProvider") ?? ""
+            ) ?? .volcengineArk
+            guard preferences.string(providerConsentKey) == provider.rawValue else {
+                return "consent_disabled"
+            }
+            let modelID = (preferences.string("voiceCorrectionModelID") ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !modelID.isEmpty else {
+                return "missing_model"
+            }
+            return "not_configured"
+        }
+
         func modelIDs(for provider: VoiceCorrectionProvider) -> [String] {
             guard let tested = testedModelIDsByProvider[provider.rawValue], !tested.isEmpty else {
                 return provider.recommendedModelIDs

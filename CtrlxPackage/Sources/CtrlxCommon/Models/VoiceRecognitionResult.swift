@@ -5,6 +5,7 @@ struct VoiceRecognitionResult: Sendable {
     let primaryTranscript: String
     let alternativeTranscripts: [String]
     let liveTranscript: String
+    let bestAvailableTranscript: String
     let prefersLiveTranscript: Bool
     let mainBranchEvidence: VoiceMainBranchEvidence?
     let diagnosticID: String
@@ -19,29 +20,68 @@ struct VoiceRecognitionResult: Sendable {
         localeIdentifier: String = VoiceInputLanguage.system.localeIdentifier,
         accurateFallbackError: String? = nil
     ) {
-        self.primaryTranscript = primaryTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrimary = primaryTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLive = liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawAlternatives = alternativeTranscripts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        self.primaryTranscript = trimmedPrimary
         self.alternativeTranscripts = Self.uniqueNonempty(
-            alternativeTranscripts,
-            excluding: self.primaryTranscript
+            rawAlternatives,
+            excluding: trimmedPrimary
         )
-        self.liveTranscript = liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.liveTranscript = trimmedLive
+
+        // Inspect raw alternatives before punctuation-insensitive deduplication so a
+        // punctuation-only variant can still corroborate mid-word intent punctuation repair.
+        let repairedPrimary = VoiceTranscriptFidelity.repairCorroboratedIntentPunctuation(
+            trimmedPrimary,
+            corroboratedBy: [trimmedLive] + rawAlternatives
+        )
+        let repairedLive = VoiceTranscriptFidelity.repairCorroboratedIntentPunctuation(
+            trimmedLive,
+            corroboratedBy: [trimmedPrimary] + rawAlternatives
+        )
+
         let liveEvidence = VoiceMainBranchEvidence(
-            source: self.liveTranscript, drafts: [self.primaryTranscript] + self.alternativeTranscripts
+            source: repairedLive,
+            drafts: [repairedPrimary, trimmedPrimary] + rawAlternatives
         )
-        let confirmedMain = liveEvidence?.matchesMain(self.primaryTranscript) == true
-        self.prefersLiveTranscript = !confirmedMain && VoiceTranscriptFidelity.shouldPreferLive(self.liveTranscript, over: self.primaryTranscript)
+        let confirmedMain = liveEvidence?.matchesMain(repairedPrimary) == true
+        let prefersLive = !confirmedMain && VoiceTranscriptFidelity.shouldPreferLive(repairedLive, over: repairedPrimary)
+        self.prefersLiveTranscript = prefersLive
+        self.bestAvailableTranscript = prefersLive ? repairedLive : repairedPrimary
         // Retain the proof after selecting an exact "main", so a later model
         // cannot silently change the branch or reverse the original decision.
-        self.mainBranchEvidence = confirmedMain || prefersLiveTranscript ? liveEvidence : VoiceMainBranchEvidence(
-            source: self.primaryTranscript, drafts: [self.liveTranscript] + self.alternativeTranscripts
+        self.mainBranchEvidence = confirmedMain || prefersLive ? liveEvidence : VoiceMainBranchEvidence(
+            source: repairedPrimary,
+            drafts: [repairedLive, trimmedLive] + rawAlternatives
         )
         self.diagnosticID = diagnosticID
         self.localeIdentifier = localeIdentifier
         self.accurateFallbackError = accurateFallbackError
     }
 
-    var bestAvailableTranscript: String {
-        prefersLiveTranscript ? liveTranscript : primaryTranscript
+    private init(
+        primaryTranscript: String,
+        alternativeTranscripts: [String],
+        liveTranscript: String,
+        bestAvailableTranscript: String,
+        prefersLiveTranscript: Bool,
+        mainBranchEvidence: VoiceMainBranchEvidence?,
+        diagnosticID: String,
+        localeIdentifier: String,
+        accurateFallbackError: String?
+    ) {
+        self.primaryTranscript = primaryTranscript
+        self.alternativeTranscripts = alternativeTranscripts
+        self.liveTranscript = liveTranscript
+        self.bestAvailableTranscript = bestAvailableTranscript
+        self.prefersLiveTranscript = prefersLiveTranscript
+        self.mainBranchEvidence = mainBranchEvidence
+        self.diagnosticID = diagnosticID
+        self.localeIdentifier = localeIdentifier
+        self.accurateFallbackError = accurateFallbackError
     }
 
     func withLocale(_ identifier: String) -> Self {
@@ -49,6 +89,9 @@ struct VoiceRecognitionResult: Sendable {
             primaryTranscript: primaryTranscript,
             alternativeTranscripts: alternativeTranscripts,
             liveTranscript: liveTranscript,
+            bestAvailableTranscript: bestAvailableTranscript,
+            prefersLiveTranscript: prefersLiveTranscript,
+            mainBranchEvidence: mainBranchEvidence,
             diagnosticID: diagnosticID,
             localeIdentifier: identifier,
             accurateFallbackError: accurateFallbackError
@@ -60,6 +103,9 @@ struct VoiceRecognitionResult: Sendable {
             primaryTranscript: primaryTranscript,
             alternativeTranscripts: alternativeTranscripts,
             liveTranscript: liveTranscript,
+            bestAvailableTranscript: bestAvailableTranscript,
+            prefersLiveTranscript: prefersLiveTranscript,
+            mainBranchEvidence: mainBranchEvidence,
             diagnosticID: diagnosticID,
             localeIdentifier: localeIdentifier,
             accurateFallbackError: message
@@ -152,13 +198,14 @@ struct VoiceRecognitionCandidateAccumulator {
     }
 
     func makeResult(liveTranscript: String, diagnosticID: String) -> VoiceRecognitionResult {
-        let transcripts = candidates
-            .compactMap { $0.spellings.first }
-            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let primary = candidates.first?.spellings.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let alternatives = candidates.enumerated().flatMap { index, candidate in
+            index == 0 ? Array(candidate.spellings.dropFirst()) : candidate.spellings
+        }.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
         return VoiceRecognitionResult(
-            primaryTranscript: transcripts.first ?? "",
-            alternativeTranscripts: Array(transcripts.dropFirst()),
+            primaryTranscript: primary,
+            alternativeTranscripts: alternatives,
             liveTranscript: liveTranscript,
             diagnosticID: diagnosticID
         )

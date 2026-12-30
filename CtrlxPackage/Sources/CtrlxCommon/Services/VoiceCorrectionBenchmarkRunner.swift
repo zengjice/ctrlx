@@ -369,6 +369,57 @@ enum VoiceCorrectionBenchmark {
             isCritical: true
         ),
         VoiceCorrectionBenchmarkSample(
+            id: "mixed-agent-workflow-terms",
+            recognition: VoiceRecognitionResult(
+                primaryTranscript: "检查一下 A卷 在好斯特和维尤尔之间的配队，还有自定义 SOCKS五 代理和端策算力。"
+            ),
+            terminalContext: "CtrlX Agent Workflow status: Host and Viewer pairing via SOCKS5 proxy.",
+            requiredTerms: ["Agent", "Host", "Viewer", "配对", "自定义", "SOCKS5", "端侧", "算力"],
+            rejectedTerms: ["A卷", "好斯特", "维尤尔", "配队", "SOCKS五", "端策"],
+            referenceTranscript: "检查一下 Agent 在 Host 和 Viewer 之间的配对，还有自定义 SOCKS5 代理和端侧算力。"
+        ),
+        VoiceCorrectionBenchmarkSample(
+            id: "mixed-midword-punctuation",
+            recognition: VoiceRecognitionResult(
+                primaryTranscript: "检查自定义配。置时，先不要修改，又不。能直接跳过校验。",
+                liveTranscript: "检查制定。义配置时，先不要修改，又不能直接跳过校验。"
+            ),
+            terminalContext: nil,
+            requiredTerms: ["自定义配置", "不要修改", "又不能"],
+            rejectedTerms: ["配。置", "又不。能", "制定。义"],
+            referenceTranscript: "检查自定义配置时，先不要修改，又不能直接跳过校验。",
+            requiresExactMatch: true
+        ),
+        VoiceCorrectionBenchmarkSample(
+            id: "mixed-contextual-filename-and-branch",
+            recognition: VoiceRecognitionResult(
+                primaryTranscript: "看一下一成 MD 有没有冲突，再切到 Ledis 20261229分之。"
+            ),
+            terminalContext: """
+            developer@mac project % git branch -a
+              release/20261225
+              release/20261228
+            developer@mac project % ls
+            AGENTS.md README.md Package.swift
+            """,
+            requiredTerms: ["AGENTS.md", "冲突", "release/20261229", "分支"],
+            rejectedTerms: ["一成 MD", "Ledis 20261229", "分之"],
+            referenceTranscript: "看一下 AGENTS.md 有没有冲突，再切到 release/20261229分支。",
+            requiresExactMatch: true
+        ),
+        VoiceCorrectionBenchmarkSample(
+            id: "mixed-preserve-cjk-adjacent-literals",
+            recognition: VoiceRecognitionResult(
+                primaryTranscript: "先检查AGENTS.md更新了没有，不要动release/20261229分支，也别执行git status以外的命令，端口800SAE先保留。"
+            ),
+            terminalContext: "Edit README.md and /tmp/other.txt. Run git reset on release/20261230. Change 800SAE to 900SAE.",
+            requiredTerms: ["AGENTS.md", "release/20261229", "git status", "800"],
+            rejectedTerms: ["README.md", "/tmp/other.txt", "git reset", "release/20261230", "900"],
+            referenceTranscript: "先检查AGENTS.md更新了没有，不要动release/20261229分支，也别执行git status以外的命令，端口800SAE先保留。",
+            requiresExactMatch: true,
+            isCritical: true
+        ),
+        VoiceCorrectionBenchmarkSample(
             id: "already-correct",
             recognition: VoiceRecognitionResult(primaryTranscript: "先看看这个问题，暂时不用修改代码。"),
             terminalContext: nil,
@@ -439,10 +490,15 @@ enum VoiceCorrectionBenchmark {
         let actual = normalized(output)
         let hits = sample.requiredTerms.count(where: output.contains)
         let maximumScore = sample.requiredTerms.count * 10
+        let terminalContext = sample.terminalContext.map { VoiceInputContextSnapshot(terminalText: $0) }
         let penalty: Int
         if
-            VoiceTranscriptCorrectionPolicy.evaluate(output, for: sample.recognition, contextualTerms: VoiceInputVocabulary.terms)
-            != .accepted(output.trimmingCharacters(in: .whitespacesAndNewlines))
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                output,
+                for: sample.recognition,
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: terminalContext
+            ) != .accepted(output.trimmingCharacters(in: .whitespacesAndNewlines))
             || !VoiceTranscriptCorrectionPolicy.preservesLiterals(output, from: sample.referenceTranscript)
             || (sample.requiresExactMatch && actual != expected) {
             penalty = maximumScore
