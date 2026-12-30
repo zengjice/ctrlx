@@ -7,6 +7,17 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.68 — Room workspaces and Agent interaction
+
+- Unify the top-level Room workspace and organize working directories through
+  lightweight Directories.
+- Improve voice input fidelity, literal transcription and custom vocabulary.
+- Expand rich chat cards into a modal and keep their inline scrollbars hidden.
+- Improve account and model selection, remote Agent presence and Antigravity
+  Workflow recovery.
+- Open the local Orbie with the global shortcut and bundle the visual explainer
+  skill for supported Agents.
+
 ## 3.1.67 — Mac sidebar layout
 
 - Keep the Mac window at its current height when the Projects sidebar displays
