@@ -245,4 +245,16 @@ public struct ClaudeCodeSettings: Codable, Sendable, Equatable {
         guard !data.isEmpty else { return ClaudeCodeSettings() }
         return (try? JSONDecoder().decode(ClaudeCodeSettings.self, from: data)) ?? ClaudeCodeSettings()
     }
+
+    /// Strict decoder used on launch/save boundaries so malformed on-disk
+    /// settings fail closed instead of silently resetting to Official defaults.
+    /// Empty `Data` represents a genuinely absent `settings.json` (`ENOENT`).
+    public static func decodeStrict(from data: Data) throws -> ClaudeCodeSettings {
+        guard !data.isEmpty else { return ClaudeCodeSettings() }
+        let object = try JSONSerialization.jsonObject(with: data)
+        guard object is [String: Any] else {
+            throw AgentProviderError("Claude Code settings must be a valid JSON object.")
+        }
+        return try JSONDecoder().decode(ClaudeCodeSettings.self, from: data)
+    }
 }

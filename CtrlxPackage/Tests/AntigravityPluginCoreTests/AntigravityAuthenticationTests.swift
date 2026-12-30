@@ -255,9 +255,16 @@ struct AntigravityAuthenticationTests {
             // R04: Explicit legacy "cli" maps to Default Google and forces modelProvider="" to override persisted Gemini API config.
             #expect(native.args.contains(#"{"altScreenMode":"always","modelProvider":"","showFeedbackSurvey":false}"#))
             #expect(native.args.suffix(2) == ["--mode", "plan"])
-            // Unconfigured implicit launch (providerID == nil) preserves untouched native CLI args without modelProvider.
-            let implicit = try #require(try await core.commandForLaunch(projectPath: "/project", providerID: nil))
-            #expect(implicit.args == AntigravityPluginCore.terminalLaunchArguments + ["--mode", "plan"])
+            // AC-4: Unconfigured Auto launch (providerID == nil) falls back to Official Google default:
+            // scrubs conflicting API/ADC env, tags google marker, and pins modelProvider="".
+            let officialDefault = try #require(try await core.commandForLaunch(projectPath: "/project", providerID: nil))
+            #expect(officialDefault.env[AgentProviderEnvironment.markerKey] == AntigravitySettings.builtInProviderID)
+            #expect(officialDefault.unsetEnvironment.contains("GEMINI_API_KEY"))
+            #expect(officialDefault.unsetEnvironment.contains("GOOGLE_API_KEY"))
+            #expect(officialDefault.unsetEnvironment.contains("GOOGLE_GEMINI_BASE_URL"))
+            #expect(officialDefault.unsetEnvironment.contains("AGY_ADC_AUTH"))
+            #expect(officialDefault.args.contains(#"{"altScreenMode":"always","modelProvider":"","showFeedbackSurvey":false}"#))
+            #expect(officialDefault.args.suffix(2) == ["--mode", "plan"])
             await #expect(throws: AgentProviderError.self) {
                 try await core.commandForLaunch(projectPath: "/project", providerID: "arbitrary-endpoint")
             }

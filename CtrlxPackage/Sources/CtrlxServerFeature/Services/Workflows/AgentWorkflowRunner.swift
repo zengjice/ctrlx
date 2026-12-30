@@ -98,6 +98,7 @@ actor AgentWorkflowRunner {
     private let store: AgentWorkflowStore
     private let transport: AgentWorkflowTransport
     private let provisionRole: RoleProvisioner
+    private let verifyRemoteCandidate: (@Sendable (_ hostID: UUID, _ projectID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)?
     private let now: @Sendable () -> Date
     private let acceptanceTimeout: Duration
     private let deferredRetryTimeout: Duration
@@ -118,6 +119,7 @@ actor AgentWorkflowRunner {
         provisionRole: @escaping RoleProvisioner = { _, _, _, _, _, _ in
             throw AgentWorkflowError("Runtime Agent auto-creation is unavailable on this Host.")
         },
+        verifyRemoteCandidate: (@Sendable (_ hostID: UUID, _ projectID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)? = nil,
         // Native context compaction can precede the submission receipt.
         acceptanceTimeout: Duration = .seconds(5 * 60),
         deferredRetryTimeout: Duration = .seconds(60),
@@ -128,6 +130,7 @@ actor AgentWorkflowRunner {
         self.store = store
         self.transport = transport
         self.provisionRole = provisionRole
+        self.verifyRemoteCandidate = verifyRemoteCandidate
         self.acceptanceTimeout = acceptanceTimeout
         self.deferredRetryTimeout = deferredRetryTimeout
         self.clock = clock
@@ -158,7 +161,7 @@ actor AgentWorkflowRunner {
             let run = try await store.snapshot().runs.first(where: { $0.id == runID }),
             let call = run.invocations.first(where: { $0.id == result.invocationID }) {
             do {
-                if try await run.verifyCandidateResult(result.text, fromNode: call.nodeID, invocationID: call.id) {
+                if try await run.verifyCandidateResult(result.text, fromNode: call.nodeID, invocationID: call.id, verifyRemote: verifyRemoteCandidate) {
                     verifiedResult.candidateVerified = true
                 }
             } catch {
@@ -596,7 +599,7 @@ actor AgentWorkflowRunner {
                 if let request = run.approvalRequest(for: invocation.nodeID) {
                     do {
                         try run.validateApprovedAction(invocation, instance: live, now: now())
-                        try await run.verifyCandidate(for: request)
+                        try await run.verifyCandidate(for: request, verifyRemote: verifyRemoteCandidate)
                     } catch {
                         clearDeferredRetry(invocationID: invocationID)
                         guard !halted, !Task.isCancelled else { return }

@@ -760,13 +760,15 @@ import Testing
                     _ = try await core.commandForResume(mismatchedDescriptor)
                 }
 
-                // R04: Explicit "google" and "cli" emit modelProvider:"", while unconfigured nil omits modelProvider.
-                for selector in ["google", "cli"] {
+                // AC-4: Explicit "google", legacy "cli", and unconfigured nil all resolve to Official Google default
+                // with modelProvider:"", API/ADC env scrub, and "google" marker.
+                for selector in ["google", "cli", nil] as [String?] {
                     let launch = try #require(try await core.commandForLaunch(projectPath: "/tmp/proj", providerID: selector))
                     #expect(launch.args.contains(where: { $0.contains(#""modelProvider":"""#) }))
+                    #expect(launch.env[AgentProviderEnvironment.markerKey] == AntigravitySettings.builtInProviderID)
+                    #expect(launch.unsetEnvironment.contains("GEMINI_API_KEY"))
+                    #expect(launch.unsetEnvironment.contains("AGY_ADC_AUTH"))
                 }
-                let unconfigured = try #require(try await core.commandForLaunch(projectPath: "/tmp/proj", providerID: nil))
-                #expect(!unconfigured.args.contains(where: { $0.contains("modelProvider") }))
 
                 // R05: Existing Vault binding for "gemini" (with empty providers[]) MUST use CtrlXVault and NEVER read legacy Keychain!
                 let gemLaunch = try #require(try await core.commandForLaunch(projectPath: "/tmp/proj", providerID: "gemini"))
@@ -1353,11 +1355,38 @@ import Testing
                 $0[AntigravityACPClient.self].fork = { _, _, _, _ in child }
             } operation: {
                 let core = AntigravityPluginCore(sidecar: VaultFixtureSidecar())
-                let implicitLaunch = try #require(try await core.commandForLaunch(projectPath: "/tmp/proj", providerID: nil))
-                #expect(implicitLaunch.env[AgentProviderEnvironment.markerKey] == nil)
-                #expect(implicitLaunch.unsetEnvironment.contains(AgentProviderEnvironment.markerKey))
-                #expect(!implicitLaunch.args.contains(where: { $0.contains("modelProvider") }))
-                #expect(!implicitLaunch.unsetEnvironment.contains("GEMINI_API_KEY"))
+                // AC-4: Fresh unconfigured Auto launch uses Official Google default, while historical
+                // providerID == nil Resume and external-source Native Fork preserve untouched native CLI args.
+                let officialLaunch = try #require(try await core.commandForLaunch(projectPath: "/tmp/proj", providerID: nil))
+                #expect(officialLaunch.env[AgentProviderEnvironment.markerKey] == AntigravitySettings.builtInProviderID)
+                #expect(officialLaunch.args.contains(where: { $0.contains(#""modelProvider":"""#) }))
+                #expect(officialLaunch.unsetEnvironment.contains("GEMINI_API_KEY"))
+                #expect(officialLaunch.unsetEnvironment.contains("GOOGLE_API_KEY"))
+                #expect(officialLaunch.unsetEnvironment.contains("GOOGLE_GEMINI_BASE_URL"))
+                #expect(officialLaunch.unsetEnvironment.contains("AGY_ADC_AUTH"))
+
+                // Preserved legacy native_authentication priority (adc / gemini) and fail-closed on deleted default / corrupt registry.
+                _ = await core.applySettings(try JSONEncoder().encode(AntigravitySettings(nativeAuthentication: "adc")))
+                let adcLaunch = try #require(try await core.commandForLaunch(projectPath: "/tmp/proj", providerID: nil))
+                #expect(adcLaunch.env[AgentProviderEnvironment.markerKey] == AntigravitySettings.adcProviderID)
+                #expect(adcLaunch.env["AGY_ADC_AUTH"] == "true")
+
+                _ = await core.applySettings(try JSONEncoder().encode(AntigravitySettings(defaultProviderID: "removed-custom")))
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await core.commandForLaunch(projectPath: "/tmp/proj", providerID: nil)
+                }
+
+                _ = await core.applySettings(try JSONEncoder().encode(AntigravitySettings()))
+                let savedAccountsBytes = try? Data(contentsOf: registry.accountsFileURL)
+                try Data("{ corrupt json".utf8).write(to: registry.accountsFileURL, options: .atomic)
+                await #expect(throws: Error.self) {
+                    _ = try await core.commandForLaunch(projectPath: "/tmp/proj", providerID: nil)
+                }
+                if let savedAccountsBytes {
+                    try savedAccountsBytes.write(to: registry.accountsFileURL, options: .atomic)
+                } else {
+                    try? FileManager.default.removeItem(at: registry.accountsFileURL)
+                }
 
                 let implicitDescriptor = AgentResumeDescriptor(
                     pluginID: "antigravity",
@@ -1570,6 +1599,171 @@ import Testing
                 let withRemoteVaultBinding = await core.providerOptions()
                 let remoteVaultOpt = try #require(withRemoteVaultBinding.first(where: { $0.id == "gemini" }))
                 #expect(remoteVaultOpt.storageBadge == "Vault · Remote")
+            }
+        }
+
+        @Test("R01 (Round 2): Antigravity external reload corruption blocks launch until valid reload while GUI save rejection preserves valid state")
+        func r01Round2AntigravityExternalReloadCorruptionBlocksLaunch() async throws {
+            let root = try makeTempDir("cx-r01-agy")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            try await withDependencies {
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[AgentResumeExecutableClient.self].resolve = { _, fallback in fallback }
+                $0[ProcessRunner.self].run = { _, args, _, _ in
+                    if args == ["--version"] {
+                        return .init(exitCode: 0, stdout: Data("1.6.4\n".utf8), stderr: Data())
+                    }
+                    return .init(exitCode: 0, stdout: Data(), stderr: Data())
+                }
+                $0[ProcessRunner.self].runWithExactEnvironment = { _, args, _, _, _, _ in
+                    if args == ["--version"] {
+                        return .init(exitCode: 0, stdout: Data("1.6.4\n".utf8), stderr: Data())
+                    }
+                    return .init(exitCode: 0, stdout: Data(), stderr: Data())
+                }
+            } operation: {
+                let core = AntigravityPluginCore(sidecar: VaultFixtureSidecar())
+                try await core.initialize(
+                    PluginEnv(
+                        pluginRoot: root,
+                        stateDir: root,
+                        appVersion: "1.0.0",
+                        settings: Data(),
+                        marketplaceSource: root
+                    ),
+                    host: DummyAntigravityTestHost()
+                )
+                let initialLaunch = try #require(try await core.commandForLaunch(projectPath: root.path, providerID: nil))
+                #expect(initialLaunch.env[AgentProviderEnvironment.markerKey] == AntigravitySettings.builtInProviderID)
+
+                // GUI save rejection preserves active valid settings and does NOT block launch.
+                let badGUISave = await core.applySettings(Data(#"{"default_provider_id":"team","providers":{}}"#.utf8))
+                if case .error = badGUISave {
+                    // Expected
+                } else {
+                    Issue.record("Expected GUI applySettings to reject malformed settings")
+                }
+                let afterGUIRollback = try #require(try await core.commandForLaunch(projectPath: root.path, providerID: nil))
+                #expect(afterGUIRollback.env[AgentProviderEnvironment.markerKey] == AntigravitySettings.builtInProviderID)
+
+                // External disk reload corruption marks Antigravity fail-closed until repaired.
+                let badDiskReload = await core.reloadSettingsFromDisk(Data(#"{"default_provider_id":"team","providers":{}}"#.utf8))
+                if case .error = badDiskReload {
+                    // Expected
+                } else {
+                    Issue.record("Expected reloadSettingsFromDisk to reject malformed settings")
+                }
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await core.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+
+                // External 0-byte sentinel also stays fail-closed.
+                let emptyDiskReload = await core.reloadSettingsFromDisk(Data(" ".utf8))
+                if case .error = emptyDiskReload {
+                    // Expected
+                } else {
+                    Issue.record("Expected reloadSettingsFromDisk to reject 0-byte sentinel")
+                }
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await core.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+
+                // Valid reload clears error and restores launch.
+                let goodDiskReload = await core.reloadSettingsFromDisk(Data("{}".utf8))
+                if case .applied = goodDiskReload {
+                    // Expected
+                } else {
+                    Issue.record("Expected valid reloadSettingsFromDisk to recover launch")
+                }
+                let recovered = try #require(try await core.commandForLaunch(projectPath: root.path, providerID: nil))
+                #expect(recovered.env[AgentProviderEnvironment.markerKey] == AntigravitySettings.builtInProviderID)
+            }
+        }
+
+        private actor ControlledSettingsSidecar: PluginCore {
+            func initialize(_: PluginEnv, host _: any PluginHost) { }
+            func handleIngress(_: IngressFrame) -> PluginEvent? { nil }
+            func deliverResponse(sessionID _: String, requestID _: String, _: AgentResponse) { }
+            func refreshProjects() { }
+            func commandForLaunch(projectPath _: String) -> LaunchCommand? {
+                LaunchCommand(command: "/fixture/agy", args: AntigravityPluginCore.terminalLaunchArguments, env: [:])
+            }
+            func install(configRoot _: String?) -> InstallResult { .alreadyInstalled }
+            func uninstall(configRoot _: String?) { }
+            func installStatus(configRoot _: String?) -> PluginInstallStatus { .installed(version: "0.2.17") }
+            func applySettings(_ raw: Data) -> SettingsResult {
+                if let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+                   obj["native_mode"] as? String == "unsupported" {
+                    return .error(field: "native_mode", message: "Unsupported native_mode 'unsupported'.")
+                }
+                return .applied
+            }
+            func shutdown() { }
+        }
+
+        @Test("R01 (Round 3): Antigravity external reload sidecar error blocks launch until valid reload while GUI save failure preserves valid state")
+        func r01Round3AntigravityExternalReloadSidecarErrorBlocksLaunchAndPreservesGUIRollback() async throws {
+            let root = try makeTempDir("cx-r01-r3-agy")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let unsupportedNativeMode = Data(#"{"native_mode":"unsupported"}"#.utf8)
+
+            try await withDependencies {
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[AgentResumeExecutableClient.self].resolve = { _, fallback in fallback }
+                $0[ProcessRunner.self].run = { _, args, _, _ in
+                    args == ["--version"]
+                        ? .init(exitCode: 0, stdout: Data("1.6.4\n".utf8), stderr: Data())
+                        : .init(exitCode: 0, stdout: Data(), stderr: Data())
+                }
+                $0[ProcessRunner.self].runWithExactEnvironment = { _, args, _, _, _, _ in
+                    args == ["--version"]
+                        ? .init(exitCode: 0, stdout: Data("1.6.4\n".utf8), stderr: Data())
+                        : .init(exitCode: 0, stdout: Data(), stderr: Data())
+                }
+            } operation: {
+                let core = AntigravityPluginCore(sidecar: ControlledSettingsSidecar())
+                try await core.initialize(
+                    PluginEnv(
+                        pluginRoot: root,
+                        stateDir: root,
+                        appVersion: "1.0.0",
+                        settings: Data(),
+                        marketplaceSource: root
+                    ),
+                    host: DummyAntigravityTestHost()
+                )
+                #expect(try await core.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "google")
+
+                // Preserved path: GUI `applySettings` rejection preserves active settings.
+                let guiRejected = await core.applySettings(unsupportedNativeMode)
+                if case let .error(field, _) = guiRejected {
+                    #expect(field == "native_mode")
+                } else {
+                    Issue.record("Expected native_mode error from sidecar applySettings")
+                }
+                #expect(try await core.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "google")
+
+                // External disk reload with sidecar rejection MUST fail closed.
+                let reloadRejected = await core.reloadSettingsFromDisk(unsupportedNativeMode)
+                if case let .error(field, _) = reloadRejected {
+                    #expect(field == "native_mode")
+                } else {
+                    Issue.record("Expected native_mode error from reloadSettingsFromDisk")
+                }
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await core.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+
+                // Valid reload clears error and restores launch.
+                let recovered = await core.reloadSettingsFromDisk(Data("{}".utf8))
+                if case .applied = recovered {
+                    // Expected
+                } else {
+                    Issue.record("Expected valid reload to recover Antigravity launch")
+                }
+                #expect(try await core.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "google")
             }
         }
     }

@@ -158,6 +158,69 @@ extension AppCoordinator {
             == rhsURL.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
+    /// Resolves the effective Provider ID that a fresh launch would use for
+    /// pre-launch model discovery and validation (Workflow catalog, Orbie
+    /// engines, and launch-time model checks).
+    ///
+    /// Distinguishes genuinely unconfigured defaults (which fall back to
+    /// built-in Official for Codex, Claude Code, and Antigravity) from corrupt
+    /// account registry files or deleted custom defaults (which fail closed).
+    func resolvedPrelaunchModelProviderID(
+        pluginID: String,
+        requestedProviderID: String?,
+        workingDirectory: String? = nil
+    ) throws -> String? {
+        if let requested = requestedProviderID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !requested.isEmpty {
+            return requested
+        }
+        #if os(macOS)
+            if let managedPlugin = ManagedAccountPlugin(rawValue: pluginID) {
+                let cwd: String?
+                if let trimmed = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                    cwd = RoomDirectoryPath.expanded(
+                        trimmed,
+                        hostHome: FileManager.default.homeDirectoryForCurrentUser.path
+                    ) ?? trimmed
+                } else {
+                    cwd = nil
+                }
+                let resolved = try accountRegistryClient.resolveLaunchTarget(pluginID, nil, cwd)
+                if let resolved, resolved.matchedProjectBinding {
+                    return resolved.providerID
+                }
+                let rawSettingsData = try readPluginSettingsDataStrictIfConfigured(id: pluginID)
+                let settingsDefault: String?
+                if let rawSettingsData {
+                    guard !rawSettingsData.isEmpty else {
+                        throw AgentProviderError("Could not parse \(pluginID) plugin settings: file is empty.")
+                    }
+                    settingsDefault = switch pluginID {
+                    case CodexPluginCore.pluginID:
+                        try CodexSettings.decodeStrict(from: rawSettingsData).defaultProviderID?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    case ClaudeCodePluginCore.pluginID:
+                        try ClaudeCodeSettings.decodeStrict(from: rawSettingsData).defaultProviderID?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    case AntigravityPluginCore.pluginID:
+                        try AntigravitySettings.decodeStrict(from: rawSettingsData).effectiveSettingsDefaultProviderID()?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    default:
+                        nil
+                    }
+                } else {
+                    settingsDefault = nil
+                }
+                if let settingsDefault, !settingsDefault.isEmpty,
+                   !ManagedSubscriptionProviderID.isOfficialSubscription(settingsDefault, pluginID: pluginID) {
+                    return settingsDefault
+                }
+                if let resolved {
+                    return resolved.providerID
+                }
+                return managedPlugin.builtInProviderID
+            }
+        #endif
+        return agentProviderPresentation(id: pluginID).defaultProviderID
+    }
+
     /// Export only metadata through the same native catalog reader as the status bar.
     func agentProviderModels(pluginID: String, providerID: String?, refresh: Bool = false) async throws -> [AgentModelOption] {
         try await agentProviderModelResolution(pluginID: pluginID, providerID: providerID, refresh: refresh).models

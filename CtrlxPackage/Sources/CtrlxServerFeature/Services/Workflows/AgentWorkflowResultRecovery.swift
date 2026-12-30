@@ -267,6 +267,7 @@ struct AgentWorkflowResultRecovery: Sendable {
         bound: AgentWorkflowInstance,
         archive: AgentWorkflowArchive
     ) async -> BackgroundReplyStatus {
+        guard bound.hostID == store.hostID else { return .unavailableOrIncomplete }
         let resolved = receipt.resolvedCompletionEvidence(for: turn)
         let owner = resolved?.writer ?? bound
         let exited = originalProcessHasExited(bound) && originalProcessHasExited(owner)
@@ -440,7 +441,8 @@ struct AgentWorkflowResultRecovery: Sendable {
                 let turn = archive.unresolvedBackgroundTurn(for: call),
                 turn.nativeTurnID == call.resultTurnID,
                 turn.transcriptPath == call.resultTranscriptPath,
-                let bound = run.instance(for: call) else { continue }
+                let bound = run.instance(for: call),
+                bound.hostID == store.hostID else { continue }
             statuses[call.id] = await backgroundReplyStatus(
                 for: call, in: run, receipt: receipt, turn: turn, bound: bound, archive: archive
             )
@@ -458,7 +460,8 @@ struct AgentWorkflowResultRecovery: Sendable {
             let turn = archive.unresolvedBackgroundTurn(for: invocation),
             turn.nativeTurnID == invocation.resultTurnID,
             turn.transcriptPath == invocation.resultTranscriptPath,
-            let bound = run.instance(for: invocation) else {
+            let bound = run.instance(for: invocation),
+            bound.hostID == store.hostID else {
             return false
         }
         return await backgroundReplyStatus(
@@ -491,6 +494,7 @@ struct AgentWorkflowResultRecovery: Sendable {
             !latestArchive.hasPendingFinalCompletion(for: latestCall),
             latestArchive.unresolvedBackgroundTurn(for: latestCall) == turn,
             let latestBound = latestRun.instance(for: latestCall),
+            latestBound.hostID == store.hostID,
             latestBound.matchesBinding(bound),
             let resolved = receipt.resolvedCompletionEvidence(for: turn),
             resolved.event.kind == .stopCandidate,
@@ -597,6 +601,7 @@ struct AgentWorkflowResultRecovery: Sendable {
                 receipt?.continuations?.contains(where: { $0.isRetired != true }) != true,
                 [.uncertain, .running].contains(invocation.status) || (invocation.status == .awaitingAcceptance && receipt != nil),
                 var bound = reconciled.instance(for: invocation),
+                bound.hostID == store.hostID,
                 let node = original.definition.nodes.first(where: { $0.id == invocation.nodeID }) else { continue }
             let turn: PluginWorkflowTurn
             var discovered: AgentWorkflowTranscriptFile.VerifiedSubmission?

@@ -65,7 +65,15 @@ public struct AgentLaunchProviderPicker: View {
     /// default account's quota or billing badge on the Auto item.
     public static func autoMenuLabel(for agent: RoomLaunchAgent) -> String {
         if let defaultProvider = agent.defaultProvider {
+            if agent.defaultsToOfficialProvider,
+               defaultProvider.kind == .officialSubscription,
+               !defaultProvider.id.contains(":") {
+                return "Auto (Project binding / Official default)"
+            }
             return "Auto (Project binding or \(defaultProvider.name))"
+        }
+        if agent.defaultsToOfficialProvider {
+            return "Auto (Project binding / Official default)"
         }
         return "Auto (Project binding / CLI default)"
     }

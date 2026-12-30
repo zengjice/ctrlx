@@ -55,7 +55,7 @@ Host B (算力机，运行 Surge):
     ──▶ LocalEgressProxy (actor, 127.0.0.1:<fixedPort>, 强制鉴权 + 防环熔断)
           ├─ 首字节 == 0x05 → SOCKS5 (RFC 1928/1929, 仅 CONNECT + ATYP=0x03)
           └─ 其余           → HTTP/1.1 CONNECT <host>:443
-    ──▶ ViewerEgressMux (actor, 单流 256 KiB 信用窗口, 全局 ≤ 1 MiB / ≤ 16 流)
+    ──▶ ViewerEgressMux (actor, 单流 256 KiB 信用窗口, 全局 ≤ 1 MiB / ≤ 256 流)
     ──▶ ViewerRelayClient → RelayPeerTransport (CXP3 原始附件, 优先级 2)
     ──▶ [现有 CtrlX Relay v2 · 零改动 · E2EE 盲转发]
     ──▶ HostTerminalConnection (Host A 非 MainActor 快路径直派)
@@ -96,9 +96,11 @@ Host B (算力机，运行 Surge):
 | 单块读取上限 | `16 KiB`（自适应大窗口下至多 `32 KiB`） | 贴合 `CXR2` 分块大小，降低延迟抖动与内存占用 |
 | 单流初始信用窗口 | `256 KiB`（受统一 1 MiB 配对预算封顶） | 窗口归零立即暂停该流 `NWConnection.receive()`，由内核 TCP 窗口反压对端 |
 | 窗口回补合并阈值 | 累计写完 `≥ 64 KiB` 发送一次 `windowUpdate` | 避免小包回窗放大 Relay ACK 计数 |
-| 单配对最大并发流 | `16` 条 | 超限直接拒新连接（HTTP `503` / SOCKS5 `0x01`），保护配对资源 |
-| 单配对统一字节与条数预算 | 总未确认发送字节 `≤ 1 MiB` 且在途消息数 `≤ 64` | 消除 16×256 KiB = 4 MiB 超预算风险与小包拥塞；耗尽时暂停所有流读取并按轮询恢复 |
-| 握手超时 | 客户端协议头 `10 s`；远端 `openAck` `15 s` | 防止半开扫描或僵尸连接占满 16 流名额 |
+| 单配对最大并发流 | `256` 条 | 支撑多并发编码 Agent（`agy` / Codex / Claude）与 Surge 连接池；超限直接拒新连接（HTTP `503` / SOCKS5 `0x01`） |
+| 单配对统一字节与条数预算 | 总未确认发送字节 `≤ 1 MiB` 且在途消息数 `≤ 64` | 消除多流合计超配对预算与小包拥塞；空闲流不占预算，耗尽时暂停读取并按轮询恢复 |
+| 入站与单流队列上限 | 配对入站 `2048` 条；单流写队列 `256` 条 | 吸收 256 流并发开关/回窗突发且限制单流写缓冲内存 |
+| 建连与控制消息并发背压 | `.open` / `.openAck` 门控 `32` 路；跨流控制消息 `16` 路轮询并发刷写 | 将稳态主路径门控预算控制在 `112`（`64` `.data` + `32` `.open`/`.openAck` + `16` 路常规控制批），低于 `RelayPeerTransport` `224` 队列上限并为阈值直发 `windowUpdate`、重启过渡期后台关闭及非出口流量预留余量 |
+| 握手超时与保活 | 客户端协议头 `10 s`；远端 `openAck` `15 s`；OS 级 TCP Keepalive（60s/15s×4） | 防止半开扫描与静默僵尸连接长期占槽，同时不误杀长思考静默 SSE/gRPC 流 |
 | 断连 / 撤权 / `epoch` 变化 | 各端观察到事件后 `< 200 ms` 取消全部待拨号任务与活跃 `NWConnection` 并校验 `epoch` + 授权态 | 防止迟到拨号或排队数据继续生效；物理断网检测与 Surge 策略切换另行独立测量 |
 | 收包循环防死锁 | Host/Viewer 收包循环仅做有界顺序投递，绝不等待出口拨号或转发 ACK；拨号与 TCP 写入在独立任务执行 | 保证出口拥塞绝不阻塞键盘输入与控制面 |
 
@@ -172,7 +174,7 @@ Host B (算力机，运行 Surge):
    - `RelayTrafficClass.egress.priority == 2` 且不同 `streamID` 具有独立 `transportOrderingKey`。
 2. **背压、并发与断连**：
    - 256 KiB 信用窗口耗尽时暂停读取，对端回补 `windowUpdate` 后恢复传输，无丢字节、无乱序（大流往返 SHA-256 校验通过）。
-   - 超 16 并发流或全局在途超限触发明确拒绝，不溢出 `RelayPeerTransport` 队列。
+   - 超 `256` 并发流触发明确拒绝（HTTP `503` / SOCKS5 `0x01`）；全局 `1 MiB` 字节或 `64` 条消息预算耗尽时暂停读取背压并在回窗后按轮询恢复，不溢出 `RelayPeerTransport` 队列。
    - 模拟 WebSocket 断连 / `epoch` 变化 / `policyUpdate(authorized: false)` 时，双端在 `< 200 ms` 内关闭全部活跃流且无泄漏。
 3. **同端口双协议与鉴权（Host B `LocalEgressProxy`）**：
    - 同一监听端口同时通过 **HTTP `CONNECT`** 与 **SOCKS5 (`ATYP=0x03`)** 端到端转发测试。

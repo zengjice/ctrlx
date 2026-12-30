@@ -13,6 +13,8 @@ public struct RelayAccessSettingsSection: View {
     let hostRestriction: (String) -> RelayAccessFailure?
     let reconnectHost: @MainActor (String) async -> Void
     let onMeteredChange: (Bool) -> Void
+    let onWillChangeAccountCredential: @MainActor () -> Void
+    let onDidChangeAccountCredential: @MainActor (_ validatedAccountID: String?, _ server: String) async -> Void
     let reconnect: @MainActor () async -> Void
 
     @Dependency(RelayCredentials.self) private var credentials
@@ -35,6 +37,8 @@ public struct RelayAccessSettingsSection: View {
         hostRestriction: @escaping (String) -> RelayAccessFailure? = { _ in nil },
         reconnectHost: @escaping @MainActor (String) async -> Void = { _ in },
         onMeteredChange: @escaping (Bool) -> Void = { _ in },
+        onWillChangeAccountCredential: @escaping @MainActor () -> Void = { },
+        onDidChangeAccountCredential: @escaping @MainActor (_ validatedAccountID: String?, _ server: String) async -> Void = { _, _ in },
         reconnect: @escaping @MainActor () async -> Void
     ) {
         self.server = server
@@ -46,6 +50,8 @@ public struct RelayAccessSettingsSection: View {
         self.hostRestriction = hostRestriction
         self.reconnectHost = reconnectHost
         self.onMeteredChange = onMeteredChange
+        self.onWillChangeAccountCredential = onWillChangeAccountCredential
+        self.onDidChangeAccountCredential = onDidChangeAccountCredential
         self.reconnect = reconnect
     }
 
@@ -135,6 +141,30 @@ public struct RelayAccessSettingsSection: View {
         .init(server: server, hosts: hosts, responses: responses, primaryQuota: access?.quota ?? access?.failure?.quota)
     }
 
+    @MainActor
+    static func persistValidatedAccountKey(
+        _ key: String,
+        server: String,
+        client: RelayAccessClient,
+        credentials: RelayCredentials,
+        shouldCommit: @MainActor () -> Bool = { true },
+        onWillChange: @MainActor () -> Void,
+        onDidChange: @MainActor (_ validatedAccountID: String?, _ server: String) async -> Void
+    ) async throws -> RelayAccessStatus? {
+        let result = try await client.validateKey(server, key)
+        guard shouldCommit() else { return nil }
+        onWillChange()
+        do {
+            try await credentials.save(key, server, nil, nil)
+        } catch {
+            await onDidChange(nil, server)
+            throw error
+        }
+        let validatedAccountID = result.metered ? (result.quota?.accountID ?? result.failure?.quota?.accountID) : nil
+        await onDidChange(validatedAccountID, server)
+        return result
+    }
+
     private func saveKey() async {
         guard keyServer == server else { return }
         let id = UUID()
@@ -147,9 +177,17 @@ public struct RelayAccessSettingsSection: View {
         }
         do {
             let key = keyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-            let result = try await client.validateKey(server, key)
-            guard !Task.isCancelled, requestID == id else { return }
-            try await credentials.save(key, server, nil, nil)
+            guard let result = try await Self.persistValidatedAccountKey(
+                key,
+                server: server,
+                client: client,
+                credentials: credentials,
+                shouldCommit: { !Task.isCancelled && requestID == id },
+                onWillChange: onWillChangeAccountCredential,
+                onDidChange: onDidChangeAccountCredential
+            ) else {
+                return
+            }
             guard !Task.isCancelled, requestID == id else { return }
             access = result
             error = nil

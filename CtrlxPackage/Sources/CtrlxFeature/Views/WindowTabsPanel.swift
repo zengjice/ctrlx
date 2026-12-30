@@ -32,8 +32,13 @@
         var sharedTabLayout: RoomTabLayout?
         var onEditSharedTabs: ((RoomTabLayout.Edit) async throws -> Void)?
         var moveOptions: ((TmuxWindow) -> AgentTabMoveOptions?)?
+        var resolvedHostUUID: UUID?
+        @Environment(WorkspaceProjectStore.self) private var projectStore: WorkspaceProjectStore?
         @State private var creatingRoomFor: AgentTabMoveOptions?
         @State private var newRoomName = ""
+        @State private var creatingProjectFor: (hostID: UUID, paneID: UUID)?
+        @State private var newProjectName = ""
+        @State private var projectMoveError: String?
         @Environment(\.dismiss) private var dismiss
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @State private var pendingWindowOrder: [String]?
@@ -120,6 +125,48 @@
                 Button("OK") { reorderError = nil }
             } message: {
                 Text(reorderError ?? "")
+            }
+            .alert("Move to New Project", isPresented: .init(
+                get: { creatingProjectFor != nil },
+                set: {
+                    if !$0 {
+                        creatingProjectFor = nil
+                    }
+                }
+            )) {
+                TextField("Project Name", text: $newProjectName)
+                Button("Create & Move") {
+                    let trimmed = newProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let target = creatingProjectFor, let store = projectStore, !trimmed.isEmpty {
+                        creatingProjectFor = nil
+                        newProjectName = ""
+                        Task {
+                            do {
+                                let created = try await store.createProject(name: trimmed)
+                                try await store.assignMember(hostID: target.hostID, paneID: target.paneID, to: created.id)
+                            } catch {
+                                projectMoveError = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+                .disabled(newProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Cancel", role: .cancel) {
+                    creatingProjectFor = nil
+                    newProjectName = ""
+                }
+            }
+            .alert("Could Not Move to Project", isPresented: .init(
+                get: { projectMoveError != nil },
+                set: {
+                    if !$0 {
+                        projectMoveError = nil
+                    }
+                }
+            )) {
+                Button("OK") { projectMoveError = nil }
+            } message: {
+                Text(projectMoveError ?? "")
             }
         }
 
@@ -256,8 +303,17 @@
                                     if
                                         let paneID = group.paneID, let window = tabs.compactMap({ windows[$0] }).first(where: {
                                             $0.panes.contains { $0.paneId == paneID }
-                                        }), let options = moveOptions?(window) {
-                                        moveMenu(options)
+                                        }) {
+                                        if let options = moveOptions?(window) {
+                                            moveMenu(options)
+                                        }
+                                        if
+                                            let hostUUID = resolvedHostUUID,
+                                            let paneUUID = window.panes.first(where: { $0.paneId == paneID })?.workspaceIdentity?.paneID ?? window.activePane?.workspaceIdentity?.paneID,
+                                            let projectStore,
+                                            projectStore.allowsRemoteHost(pairID: hostID) {
+                                            projectMoveMenu(hostUUID: hostUUID, paneUUID: paneUUID, store: projectStore)
+                                        }
                                     }
                                 }
                                 .onDrag {
@@ -490,12 +546,77 @@
         @ViewBuilder
         private func windowRow(_ window: TmuxWindow) -> some View {
             let name = window.windowName.isEmpty ? "Window \(window.windowIndex)" : window.windowName
-            if let options = moveOptions?(window) {
+            let options = moveOptions?(window)
+            let paneUUID = window.activePane?.workspaceIdentity?.paneID ?? window.panes.first?.workspaceIdentity?.paneID
+            let canMoveProject = resolvedHostUUID != nil
+                && paneUUID != nil
+                && projectStore?.allowsRemoteHost(pairID: hostID) == true
+            if options != nil || canMoveProject {
                 windowSelection(window, name: name)
-                    .contextMenu { moveMenu(options) }
+                    .contextMenu {
+                        if let options {
+                            moveMenu(options)
+                        }
+                        if let hostUUID = resolvedHostUUID, let paneUUID, let projectStore, projectStore.allowsRemoteHost(pairID: hostID) {
+                            projectMoveMenu(hostUUID: hostUUID, paneUUID: paneUUID, store: projectStore)
+                        }
+                    }
             } else {
                 windowSelection(window, name: name)
             }
+        }
+
+        private func projectMoveMenu(hostUUID: UUID, paneUUID: UUID, store: WorkspaceProjectStore) -> some View {
+            let current = store.project(containing: AgentID(hostID: hostUUID, paneID: paneUUID))
+            let enabled = store.canMutate
+            return Menu {
+                ForEach(store.projects) { project in
+                    if project.id == current?.id {
+                        Button { } label: { Label(project.name, symbol: .checkmark) }
+                            .disabled(true)
+                    } else {
+                        Button(project.name) {
+                            Task {
+                                do {
+                                    try await store.assignMember(hostID: hostUUID, paneID: paneUUID, to: project.id)
+                                } catch {
+                                    projectMoveError = error.localizedDescription
+                                }
+                            }
+                        }
+                        .disabled(!enabled)
+                    }
+                }
+                if !store.projects.isEmpty {
+                    Divider()
+                }
+                Button {
+                    newProjectName = ""
+                    creatingProjectFor = (hostID: hostUUID, paneID: paneUUID)
+                } label: {
+                    Label("New Project…", symbol: .plus)
+                }
+                .disabled(!enabled)
+                if current != nil {
+                    Divider()
+                    Button(role: .destructive) {
+                        Task {
+                            do {
+                                try await store.assignMember(hostID: hostUUID, paneID: paneUUID, to: nil)
+                            } catch {
+                                projectMoveError = error.localizedDescription
+                            }
+                        }
+                    } label: {
+                        Label("Remove from Project", symbol: .xmark)
+                    }
+                    .disabled(!enabled)
+                }
+            } label: {
+                Label("Move to Project…", symbol: .folder)
+            }
+            .disabled(!enabled)
+            .accessibilityIdentifier("move-agent-tab-to-project")
         }
 
         private func moveMenu(_ options: AgentTabMoveOptions) -> some View {

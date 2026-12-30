@@ -8,6 +8,7 @@
         @Binding var initialSessionFit: NewRoomSizing.InitialFit?
         let automaticallyFitOnEntry: Bool
         let onMoved: (RoomNavigation) -> Void
+        var onAgentForked: ((String, WorkspacePaneIdentity?) -> Void)?
         @Environment(RoomStore.self) private var roomStore
         @State private var pendingMove: MoveAgentTab?
         private var moving: Bool {
@@ -22,9 +23,16 @@
         @State private var observedReference: ViewerWorkspaceReference?
         @State private var initialPaneSelection: InitialPaneSelection
 
-        init(destination: RoomNavigation, initialSessionFit: Binding<NewRoomSizing.InitialFit?>, automaticallyFitOnEntry: Bool, onMoved: @escaping (RoomNavigation) -> Void) {
+        init(
+            destination: RoomNavigation,
+            initialSessionFit: Binding<NewRoomSizing.InitialFit?>,
+            automaticallyFitOnEntry: Bool,
+            onMoved: @escaping (RoomNavigation) -> Void,
+            onAgentForked: ((String, WorkspacePaneIdentity?) -> Void)? = nil
+        ) {
             self.destination = destination
             self.onMoved = onMoved
+            self.onAgentForked = onAgentForked
             self._initialSessionFit = initialSessionFit
             self.automaticallyFitOnEntry = automaticallyFitOnEntry
             self._initialPaneSelection = State(initialValue: .init(paneID: destination.paneSelection?.paneID))
@@ -78,7 +86,8 @@
                                 pendingMove = request
                             }
                         },
-                        onOpenRoom: onMoved
+                        onOpenRoom: onMoved,
+                        onAgentForked: onAgentForked
                     )
                     .id(workspace.recoveryID)
                 } else {

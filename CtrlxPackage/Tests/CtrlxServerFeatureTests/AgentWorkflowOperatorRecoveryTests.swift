@@ -3145,7 +3145,7 @@ struct AgentWorkflowOperatorRecoveryTests {
             #expect(resumed.invocations.first { $0.id == f.call.id }?.status == .running)
 
             // 2. Active background work stays .running well past 60s completionGrace (even with readiness == .ready).
-            for offset in [0.0, 30.0, 75.0, 150.0] {
+            for offset: TimeInterval in [0, 30, 75, 150] {
                 clockNow.setValue(now.addingTimeInterval(offset))
                 try await service.checkActiveRuns(completionGrace: 60)
                 let current = try #require(await f.store.snapshot().runs.first { $0.id == f.run.id })

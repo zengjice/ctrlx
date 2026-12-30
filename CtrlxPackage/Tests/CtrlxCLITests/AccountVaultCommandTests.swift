@@ -1123,7 +1123,7 @@ struct AccountVaultCommandTests {
         #expect(try await keychain.load("claude-code", "fresh-lock-conflict", "v").secret == "sk-independent-B")
     }
 
-    // MARK: - R58: Offline Codex Subscription Pins `model_provider="openai"` When Selected/Bound/Configured & Preserves Native Config When Untouched
+    // MARK: - AC-5 / D2: Offline `ctrlx agent run` Official Default Fallback, Codex Explicit Override Exception & Fail-Closed Resolution
 
     @Test
     func codexSubscriptionLaunchPinsOpenAIProviderOnlyWhenExplicitBoundOrDefaultAndNeverAffectsClaude() throws {
@@ -1138,7 +1138,8 @@ struct AccountVaultCommandTests {
         let k1 = try registry.allocateAccount(pluginID: "claude-code", alias: "work")
         try registry.registerAccount(k1)
 
-        // 1. Untouched bare `ctrlx agent run codex` (no selector, no binding, no default) -> preserves native CLI config!
+        // 1. AC-5: Untouched bare `ctrlx agent run codex` (no selector, no binding, no default) -> Official default ("openai"):
+        //    pins `-c model_provider="openai"`, scrubs conflicting API env & CODEX_HOME, and sets CTRLX_AGENT_PROVIDER_ID="openai".
         let bareSel = try AgentRunCommand.resolveLaunchSelection(
             plugin: .codex, explicitAccount: nil, explicitProvider: nil,
             workingDirectory: root.path, pluginSettings: nil, registry: registry
@@ -1150,10 +1151,108 @@ struct AccountVaultCommandTests {
         #expect(!bareSub.isExplicitOrConfigured)
         let barePlan = try AgentRunCommand.planSubscriptionLaunch(
             plugin: .codex, resolved: bareSub, cliExecutable: "codex", extraArgs: [],
-            inheritedEnv: ["OPENAI_API_KEY": "native-key"]
+            inheritedEnv: [
+                "OPENAI_API_KEY": "native-key",
+                "OPENAI_BASE_URL": "https://external.example/v1",
+                "CODEX_API_KEY": "codex-key",
+                "CODEX_HOME": "/tmp/external-codex",
+            ]
         )
-        #expect(barePlan.arguments.isEmpty)
-        #expect(barePlan.environment["OPENAI_API_KEY"] == "native-key")
+        #expect(barePlan.arguments == ["-c", #"model_provider="openai""#])
+        #expect(barePlan.environment["OPENAI_API_KEY"] == nil)
+        #expect(barePlan.environment["OPENAI_BASE_URL"] == nil)
+        #expect(barePlan.environment["CODEX_API_KEY"] == nil)
+        #expect(barePlan.environment["CODEX_HOME"] == nil)
+        #expect(barePlan.environment["CTRLX_AGENT_PROVIDER_ID"] == "openai")
+
+        // Decision 2: Untouched bare `ctrlx agent run codex -- -c model_provider="custom"` preserves the user override,
+        // scrubs conflicting official env vars, and leaves CTRLX_AGENT_PROVIDER_ID unset (removing any stale inherited marker).
+        let bareOverridePlan = try AgentRunCommand.planSubscriptionLaunch(
+            plugin: .codex, resolved: bareSub, cliExecutable: "codex",
+            extraArgs: ["-c", #"model_provider="custom""#, "--search"],
+            inheritedEnv: [
+                "OPENAI_API_KEY": "should-scrub",
+                "CODEX_HOME": "/tmp/stale-home",
+                "CTRLX_AGENT_PROVIDER_ID": "openai:c1",
+            ]
+        )
+        #expect(bareOverridePlan.arguments == ["-c", #"model_provider="custom""#, "--search"])
+        #expect(bareOverridePlan.environment["OPENAI_API_KEY"] == nil)
+        #expect(bareOverridePlan.environment["CODEX_HOME"] == nil)
+        #expect(bareOverridePlan.environment["CTRLX_AGENT_PROVIDER_ID"] == nil)
+
+        // AC-5: Untouched bare `ctrlx agent run claude-code` and `antigravity` ALSO use Official defaults.
+        let bareClaudeSel = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .claudeCode, explicitAccount: nil, explicitProvider: nil,
+            workingDirectory: root.path, pluginSettings: nil, registry: registry
+        )
+        if case let .subscription(claudeSub) = bareClaudeSel {
+            let claudePlan = try AgentRunCommand.planSubscriptionLaunch(
+                plugin: .claudeCode, resolved: claudeSub, cliExecutable: "claude", extraArgs: [],
+                inheritedEnv: [
+                    "ANTHROPIC_API_KEY": "external-key",
+                    "ANTHROPIC_BASE_URL": "https://proxy.example",
+                    "CLAUDE_CONFIG_DIR": "/tmp/external-claude",
+                ]
+            )
+            #expect(claudePlan.arguments.isEmpty)
+            #expect(claudePlan.environment["ANTHROPIC_API_KEY"] == nil)
+            #expect(claudePlan.environment["ANTHROPIC_BASE_URL"] == nil)
+            #expect(claudePlan.environment["CLAUDE_CONFIG_DIR"] == nil)
+            #expect(claudePlan.environment["CTRLX_AGENT_PROVIDER_ID"] == "anthropic")
+        } else {
+            Issue.record("Expected Claude subscription fallback")
+        }
+
+        let bareAgySel = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .antigravity, explicitAccount: nil, explicitProvider: nil,
+            workingDirectory: root.path, pluginSettings: nil, registry: registry
+        )
+        if case let .subscription(agySub) = bareAgySel {
+            let agyPlan = try AgentRunCommand.planSubscriptionLaunch(
+                plugin: .antigravity, resolved: agySub, cliExecutable: "agy", extraArgs: [],
+                inheritedEnv: [
+                    "GEMINI_API_KEY": "external-gemini",
+                    "GOOGLE_GEMINI_BASE_URL": "https://gemini-proxy.example",
+                    "AGY_ADC_AUTH": "true",
+                    "ANTIGRAVITY_GEMINI_DIR": "/tmp/stale-agy",
+                ]
+            )
+            #expect(agyPlan.arguments.contains(where: { $0.contains(#""modelProvider":"""#) }))
+            #expect(agyPlan.environment["GEMINI_API_KEY"] == nil)
+            #expect(agyPlan.environment["GOOGLE_GEMINI_BASE_URL"] == nil)
+            #expect(agyPlan.environment["AGY_ADC_AUTH"] == nil)
+            #expect(agyPlan.environment["ANTIGRAVITY_GEMINI_DIR"] == nil)
+            #expect(agyPlan.environment["CTRLX_AGENT_PROVIDER_ID"] == "google")
+        } else {
+            Issue.record("Expected Antigravity subscription fallback")
+        }
+
+        // Preserved legacy Antigravity native_authentication ("adc" / "gemini") still outranks Official fallback.
+        let legacyADCSel = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .antigravity, explicitAccount: nil, explicitProvider: nil,
+            workingDirectory: root.path, pluginSettings: ["native_authentication": "adc"], registry: registry
+        )
+        #expect(legacyADCSel == .customProvider("adc"))
+
+        // Fail-closed: Deleted custom default_provider_id in plugin settings throws instead of silently using Official.
+        #expect(throws: VaultError.self) {
+            _ = try AgentRunCommand.resolveLaunchSelection(
+                plugin: .codex, explicitAccount: nil, explicitProvider: nil,
+                workingDirectory: root.path,
+                pluginSettings: ["default_provider_id": "removed-custom", "providers": []],
+                registry: registry
+            )
+        }
+
+        // Fail-closed: Corrupt plugin settings.json throws VaultError.ioError, while missing file returns nil.
+        let missingSettingsURL = root.appendingPathComponent("missing-settings.json")
+        #expect(try AgentRunCommand.loadPluginSettingsJSONThrowing(pluginID: "codex", settingsURL: missingSettingsURL) == nil)
+        let corruptSettingsURL = root.appendingPathComponent("corrupt-settings.json")
+        try Data("{ invalid json".utf8).write(to: corruptSettingsURL)
+        #expect(throws: VaultError.self) {
+            _ = try AgentRunCommand.loadPluginSettingsJSONThrowing(pluginID: "codex", settingsURL: corruptSettingsURL)
+        }
 
         // 2. Explicit `-a default`, `-a work`, `--provider openai`, `--provider openai:c1` ALL pin `-c model_provider="openai"`!
         for (acc, prov) in [("default", nil as String?), ("work", nil), (nil, "openai"), (nil, "openai:c1")] {
@@ -2646,11 +2745,14 @@ struct AccountVaultCommandTests {
             ],
             antigravityStandalone16Mode: true
         )
-        #expect(implicitAgyPlan.environment["CTRLX_AGENT_PROVIDER_ID"] == nil)
+        // AC-5: Untouched bare `ctrlx agent run antigravity` now falls back to Official Google default:
+        // scrubs stale managed isolation & conflicting API/ADC env, pins modelProvider:"", and sets google marker.
+        #expect(implicitAgyPlan.environment["CTRLX_AGENT_PROVIDER_ID"] == "google")
         #expect(implicitAgyPlan.environment["ANTIGRAVITY_GEMINI_DIR"] == nil)
         #expect(implicitAgyPlan.environment[ManagedAccountPlugin.antigravityForceFileTokenStorageKey] == nil)
-        #expect(implicitAgyPlan.environment["GEMINI_API_KEY"] == "native-key")
-        #expect(implicitAgyPlan.environment["AGY_ADC_AUTH"] == "true")
+        #expect(implicitAgyPlan.environment["GEMINI_API_KEY"] == nil)
+        #expect(implicitAgyPlan.environment["AGY_ADC_AUTH"] == nil)
+        #expect(implicitAgyPlan.arguments.contains(where: { $0.contains(#""modelProvider":"""#) }))
 
         // R06 (CLI): Stale storage_mode="direct_loopback" with a non-loopback HTTP URL MUST be rejected!
         let staleLoopbackSettings: [String: Any] = [
@@ -4912,5 +5014,98 @@ struct AccountVaultCommandTests {
         ))
         #expect(withoutRevSummary.contains("ctrlx vault ls"))
         #expect(!withoutRevSummary.contains("ctrlx vault rm"))
+    }
+
+    @Test("R01 / R03: CLI settings loader rejects 0-byte and malformed schema while missing file returns nil; workflow launch-catalog forwards --working-directory")
+    func r01AndR03CLISettingsStrictAndWorkflowLaunchCatalogDir() throws {
+        let root = try makeTempDir("cx-cli-r01-r03")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. Missing settings.json (ENOENT) -> nil -> Official default.
+        let missingURL = root.appendingPathComponent("missing.json")
+        #expect(try AgentRunCommand.loadPluginSettingsJSONThrowing(pluginID: "codex", settingsURL: missingURL) == nil)
+        let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+        let freshSelection = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .codex,
+            explicitAccount: nil,
+            explicitProvider: nil,
+            workingDirectory: root.path,
+            pluginSettings: nil,
+            registry: registry
+        )
+        if case let .subscription(sub) = freshSelection {
+            #expect(sub.providerID == "openai")
+            #expect(!sub.isExplicitOrConfigured)
+        } else {
+            Issue.record("Expected built-in Official default subscription for fresh install")
+        }
+
+        // 2. Existing 0-byte file -> throws VaultError.processFailure (must NOT treat as unconfigured).
+        let zeroByteURL = root.appendingPathComponent("empty.json")
+        try Data().write(to: zeroByteURL)
+        #expect(throws: VaultError.self) {
+            _ = try AgentRunCommand.loadPluginSettingsJSONThrowing(pluginID: "codex", settingsURL: zeroByteURL)
+        }
+
+        // 3. Malformed `providers: {}`, malformed provider array elements (`{"providers":[{"id":123}]}`),
+        //    non-string `default_provider_id` / `native_authentication` / `command_path` -> fail closed across all 3 plugins.
+        let badPayloads: [(plugin: String, body: String)] = [
+            ("codex", #"{"default_provider_id":"team","providers":{}}"#),
+            ("codex", #"{"providers":[{"id":123}]}"#),
+            ("claude-code", #"{"providers":[{"id":123}]}"#),
+            ("antigravity", #"{"providers":[{"id":123}]}"#),
+            ("codex", #"{"providers":[{"id":"p1","name":123,"base_url":"https://api.example","model":"m","environment_key":"OPENAI_API_KEY"}]}"#),
+            ("codex", #"{"providers":[{"id":"p1","name":"Team","base_url":"https://api.example","model":"m","models":"bad","environment_key":"OPENAI_API_KEY"}]}"#),
+            ("claude-code", #"{"providers":[{"id":"p1","name":"Team","base_url":"https://api.example","model":"m","auth_kind":"bad","environment_key":"ANTHROPIC_API_KEY"}]}"#),
+            ("antigravity", #"{"providers":[{"id":"p1","name":"Team","base_url":42}]}"#),
+            ("codex", #"{"default_provider_id":123}"#),
+            ("antigravity", #"{"native_authentication":false}"#),
+            ("codex", #"{"command_path":123}"#),
+            ("codex", #"[]"#),
+        ]
+        for (idx, item) in badPayloads.enumerated() {
+            let url = root.appendingPathComponent("bad-\(idx).json")
+            try Data(item.body.utf8).write(to: url)
+            #expect(throws: VaultError.self) {
+                _ = try AgentRunCommand.loadPluginSettingsJSONThrowing(pluginID: item.plugin, settingsURL: url)
+            }
+        }
+
+        // 4. Valid settings.json parses cleanly for all 3 plugins (preserved path).
+        let validCodexURL = root.appendingPathComponent("valid-codex.json")
+        try Data(#"{"default_provider_id":"team","providers":[{"id":"team","name":"Team","base_url":"https://api.example","model":"gpt-5.4","environment_key":"OPENAI_API_KEY"}]}"#.utf8)
+            .write(to: validCodexURL)
+        let parsedCodex = try #require(try AgentRunCommand.loadPluginSettingsJSONThrowing(pluginID: "codex", settingsURL: validCodexURL))
+        #expect(parsedCodex["default_provider_id"] as? String == "team")
+
+        let validClaudeURL = root.appendingPathComponent("valid-claude.json")
+        try Data(#"{"default_provider_id":"team","providers":[{"id":"team","name":"Team","base_url":"https://api.example","model":"claude-sonnet-4","auth_kind":"api_key","environment_key":"ANTHROPIC_API_KEY"}]}"#.utf8)
+            .write(to: validClaudeURL)
+        let parsedClaude = try #require(try AgentRunCommand.loadPluginSettingsJSONThrowing(pluginID: "claude-code", settingsURL: validClaudeURL))
+        #expect(parsedClaude["default_provider_id"] as? String == "team")
+
+        let validAgyURL = root.appendingPathComponent("valid-agy.json")
+        try Data(#"{"native_authentication":"gemini","providers":[{"id":"gw","name":"Gateway","base_url":"https://api.example"}]}"#.utf8)
+            .write(to: validAgyURL)
+        let parsedAgy = try #require(try AgentRunCommand.loadPluginSettingsJSONThrowing(pluginID: "antigravity", settingsURL: validAgyURL))
+        #expect(parsedAgy["native_authentication"] as? String == "gemini")
+
+        // 5. R03: `workflow launch-catalog --working-directory` forwards directory and rejects blank string.
+        let cmd = try #require(
+            CtrlxCLI.parseNormalized(["workflow", "launch-catalog", "--plugin-id", "codex", "--working-directory", "/work/bound", "--refresh"])
+                as? WorkflowLaunchCatalogCommand
+        )
+        let params = try cmd.parameters()
+        #expect(params["plugin_id"] == .string("codex"))
+        #expect(params["working_directory"] == .string("/work/bound"))
+        #expect(params["refresh"] == .bool(true))
+
+        let blankCmd = try #require(
+            CtrlxCLI.parseNormalized(["workflow", "launch-catalog", "--plugin-id", "codex", "--working-directory", "   "])
+                as? WorkflowLaunchCatalogCommand
+        )
+        #expect(throws: ValidationError.self) {
+            _ = try blankCmd.parameters()
+        }
     }
 }

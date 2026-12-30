@@ -271,6 +271,39 @@ actor ConnectionHub {
         }
     }
 
+    /// Broadcasts a lightweight, zero-payload revision hint to all connected peers
+    /// belonging to `accountID` whenever Relay-stored Project metadata changes.
+    func publishProjectsChanged(revision: Int, forAccount accountID: String) async {
+        var targets: [(pairId: String, deviceType: DeviceType, webSocket: WebSocket)] = []
+        for (pairId, pairConnections) in connections {
+            for (deviceType, connection) in pairConnections {
+                guard connection.principal?.accountID == accountID else { continue }
+                targets.append((pairId: pairId, deviceType: deviceType, webSocket: connection.webSocket))
+            }
+        }
+        guard !targets.isEmpty else { return }
+        let data: Data
+        do {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            data = try encoder.encode(WebSocketMessage.projectsChanged(.init(revision: revision)))
+        } catch {
+            logger.error("Failed to encode projectsChanged update: \(error)")
+            return
+        }
+        for target in targets {
+            guard isCurrent(pairId: target.pairId, deviceType: target.deviceType, webSocket: target.webSocket) else {
+                continue
+            }
+            _ = await sendEncoded(
+                data,
+                to: target.pairId,
+                deviceType: target.deviceType,
+                messageType: "projectsChanged"
+            )
+        }
+    }
+
     func supportsTransport(pairId: String, deviceType: DeviceType) -> Bool {
         connections[pairId]?[deviceType]?.relayTransportVersion == RelayTransportFrame.version
     }

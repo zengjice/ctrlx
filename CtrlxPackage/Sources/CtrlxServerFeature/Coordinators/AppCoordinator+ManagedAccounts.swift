@@ -1059,8 +1059,17 @@
                 // `default_provider_id` take effect immediately without restart.
                 if let registry = pluginRegistry, let core = registry.core(pluginID) {
                     await registry.withPluginOperation(pluginID) {
-                        let freshData = self.pluginSettingsData(id: pluginID)
-                        _ = await core.applySettings(freshData)
+                        let freshData = self.ctrlxPaths.map { self.pluginSettingsPayloadForRuntime(id: pluginID, paths: $0) }
+                            ?? self.pluginSettingsData(id: pluginID)
+                        if let codex = core as? CodexPluginCore {
+                            _ = await codex.reloadSettingsFromDisk(freshData)
+                        } else if let claude = core as? ClaudeCodePluginCore {
+                            _ = await claude.reloadSettingsFromDisk(freshData)
+                        } else if let agy = core as? AntigravityPluginCore {
+                            _ = await agy.reloadSettingsFromDisk(freshData)
+                        } else {
+                            _ = await core.applySettings(freshData)
+                        }
                     }
                 }
                 if let codex = pluginRegistry?.core(pluginID) as? CodexPluginCore {

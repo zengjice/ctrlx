@@ -814,7 +814,7 @@ struct OrbieDelegationTests {
     @Test
     func delegationPlumbsValidatedLaunchModelAndRejectsInvalidOrChangedRetries() async throws {
         var validated: [(String, String?, AgentModelSelection)] = []
-        let x = try await Fixture(validateLaunchModel: { pluginID, providerID, selection in
+        let x = try await Fixture(validateLaunchModel: { pluginID, providerID, _, selection in
             validated.append((pluginID, providerID, selection))
             guard selection.model == "gpt-5.4" else {
                 throw AgentWorkflowError("Model '\(selection.model)' is unavailable for \(pluginID).")
@@ -862,7 +862,7 @@ struct OrbieDelegationTests {
     @Test
     func newDelegationRejectsRealOrbieDirectoryVariantsWithZeroLaunchesAndPreservesLostReceiptRetry() async throws {
         var modelValidationCount = 0
-        let x = try await Fixture(validateLaunchModel: { _, _, selection in
+        let x = try await Fixture(validateLaunchModel: { _, _, _, selection in
             modelValidationCount += 1
             return selection
         })
@@ -935,6 +935,47 @@ struct OrbieDelegationTests {
         let resumed = try await delegate(x, lostReq)
         #expect(resumed.instance.displayName == "Lost Receipt")
         #expect(x.f.launches.count == 3)
+
+        try await finish(x, parent)
+        try await x.f.cleanup()
+    }
+
+    @Test("R02: orbie.agents.delegate passes workingDirectory into validateLaunchModel for project-bound accounts")
+    func r02AgentsDelegatePassesWorkingDirectoryToValidateLaunchModel() async throws {
+        var observed: [(pluginID: String, providerID: String?, workingDirectory: String?, model: String)] = []
+        let boundDir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r02-delegate-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: boundDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: boundDir) }
+
+        let x = try await Fixture(validateLaunchModel: { pluginID, providerID, workingDirectory, selection in
+            observed.append((pluginID, providerID, workingDirectory, selection.model))
+            let isBoundAccount = providerID == nil && workingDirectory == boundDir.path
+            let allowedModel = isBoundAccount ? "bound-only" : "global-only"
+            guard selection.model == allowedModel else {
+                throw AgentModelError("Model '\(selection.model)' is unavailable.")
+            }
+            return selection
+        })
+        let parent = try await start(x)
+
+        // 1. Omitting providerID in bound directory rejects global-only model before spawning any pane.
+        var bad = request(x, parent, title: "Bound Reject")
+        bad["directory"] = .string(boundDir.path)
+        bad["model"] = .string("global-only")
+        let failed = await x.call("agents.delegate", bad)
+        #expect(!failed.ok)
+        #expect(x.f.launches.count == 1)
+        #expect(observed.last?.workingDirectory == boundDir.path)
+        #expect(observed.last?.providerID == nil)
+
+        // 2. Omitting providerID in bound directory accepts bound-only model.
+        var good = request(x, parent, title: "Bound Accept")
+        good["directory"] = .string(boundDir.path)
+        good["model"] = .string("bound-only")
+        let delegated = try await delegate(x, good)
+        #expect(delegated.instance.displayName == "Bound Accept")
+        #expect(observed.last?.workingDirectory == boundDir.path)
+        #expect(x.f.launches.count == 2)
 
         try await finish(x, parent)
         try await x.f.cleanup()

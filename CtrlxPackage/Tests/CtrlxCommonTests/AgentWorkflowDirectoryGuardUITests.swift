@@ -983,7 +983,7 @@
                     response.definition = def
                 case .catalog:
                     response.instances = .init(items: [dev], nextOffset: nil)
-                case let .launchCatalog(_, _, refresh):
+                case let .launchCatalog(_, _, refresh, _):
                     launchCatalogRefreshFlags.append(refresh)
                     response.launchCatalog = .init(
                         engines: [],

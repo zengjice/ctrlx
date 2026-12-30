@@ -22,8 +22,13 @@ public struct PluginPresentation: Codable, Sendable, Equatable, Identifiable {
     /// keep their launch UI unchanged instead of sending an unsupported ID.
     public let providers: [AgentProviderOption]?
     /// The Host's configured Provider for new sessions. `nil` follows the
-    /// agent's current CLI configuration.
+    /// Host's default (Official default on Hosts that advertise
+    /// `defaultsToOfficialProvider == true`, or CLI configuration otherwise).
     public let defaultProviderID: String?
+    /// Advertises that unconfigured `Auto` launches for this plugin fall back
+    /// to CtrlX's built-in official login rather than ambient native CLI config.
+    /// Older Hosts omit this field (`nil`), so Viewers keep displaying CLI default.
+    public let defaultsToOfficialProvider: Bool?
 
     public init(
         id: String,
@@ -33,7 +38,8 @@ public struct PluginPresentation: Codable, Sendable, Equatable, Identifiable {
         color: String,
         iconB64: String? = nil,
         providers: [AgentProviderOption]? = nil,
-        defaultProviderID: String? = nil
+        defaultProviderID: String? = nil,
+        defaultsToOfficialProvider: Bool? = nil
     ) {
         self.id = id
         self.version = version
@@ -43,10 +49,15 @@ public struct PluginPresentation: Codable, Sendable, Equatable, Identifiable {
         self.iconB64 = iconB64
         self.providers = providers
         self.defaultProviderID = defaultProviderID
+        self.defaultsToOfficialProvider = defaultsToOfficialProvider
     }
 
     /// Copies the manifest-owned presentation while attaching Host settings.
-    public func withProviders(_ providers: [AgentProviderOption], defaultProviderID: String?) -> Self {
+    public func withProviders(
+        _ providers: [AgentProviderOption],
+        defaultProviderID: String?,
+        defaultsToOfficialProvider: Bool? = nil
+    ) -> Self {
         Self(
             id: id,
             version: version,
@@ -55,7 +66,8 @@ public struct PluginPresentation: Codable, Sendable, Equatable, Identifiable {
             color: color,
             iconB64: iconB64,
             providers: providers,
-            defaultProviderID: defaultProviderID
+            defaultProviderID: defaultProviderID,
+            defaultsToOfficialProvider: defaultsToOfficialProvider
         )
     }
 }

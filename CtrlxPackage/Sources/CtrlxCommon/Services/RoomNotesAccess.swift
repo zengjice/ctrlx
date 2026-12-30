@@ -13,6 +13,7 @@ public struct RoomNotesAccess {
     public let supportsCompletion: () -> Bool
     public let supportsStatus: () -> Bool
     public let supportsDates: () -> Bool
+    public let supportsPinning: () -> Bool
     public typealias LoadedNotes = (notes: [RoomNote], revision: UUID?)
     public typealias LoadedCatalog = (notes: [RoomNoteSummary], revision: UUID?)
     public let cachedCatalog: () -> LoadedCatalog?
@@ -24,7 +25,7 @@ public struct RoomNotesAccess {
     public let perform: (ManageRoomNotes.Operation) async throws -> [RoomNote]
     public let update: (ManageRoomNotes.Operation, [RoomNote]) async throws -> LoadedNotes
 
-    public init(revision: @escaping () -> UUID?, isAvailable: @escaping () -> Bool = { true }, supportsImages: @escaping () -> Bool = { true }, supportsCompletion: @escaping () -> Bool = { true }, supportsStatus: @escaping () -> Bool = { true }, supportsDates: @escaping () -> Bool = { true }, cachedCatalog: @escaping () -> LoadedCatalog? = { nil }, invalidateCatalog: @escaping () -> Void = { }, update: ((ManageRoomNotes.Operation, [RoomNote]) async throws -> LoadedNotes)? = nil, load: ((ManageRoomNotes.Operation) async throws -> LoadedCatalog)? = nil, loadBatch: (([ManageRoomNotes.Operation]) async throws -> LoadedCatalog)? = nil, content: ((RoomNoteSummary) async throws -> RoomNote)? = nil, thumbnail: ((RoomNoteSummary) async throws -> RoomNoteImage?)? = nil, perform: @escaping (ManageRoomNotes.Operation) async throws -> [RoomNote]) {
+    public init(revision: @escaping () -> UUID?, isAvailable: @escaping () -> Bool = { true }, supportsImages: @escaping () -> Bool = { true }, supportsCompletion: @escaping () -> Bool = { true }, supportsStatus: @escaping () -> Bool = { true }, supportsDates: @escaping () -> Bool = { true }, supportsPinning: @escaping () -> Bool = { true }, cachedCatalog: @escaping () -> LoadedCatalog? = { nil }, invalidateCatalog: @escaping () -> Void = { }, update: ((ManageRoomNotes.Operation, [RoomNote]) async throws -> LoadedNotes)? = nil, load: ((ManageRoomNotes.Operation) async throws -> LoadedCatalog)? = nil, loadBatch: (([ManageRoomNotes.Operation]) async throws -> LoadedCatalog)? = nil, content: ((RoomNoteSummary) async throws -> RoomNote)? = nil, thumbnail: ((RoomNoteSummary) async throws -> RoomNoteImage?)? = nil, perform: @escaping (ManageRoomNotes.Operation) async throws -> [RoomNote]) {
         self.isAvailable = isAvailable
         self.revision = revision
         self.cachedCatalog = cachedCatalog
@@ -60,6 +61,7 @@ public struct RoomNotesAccess {
         self.supportsCompletion = supportsCompletion
         self.supportsStatus = supportsStatus
         self.supportsDates = supportsDates
+        self.supportsPinning = supportsPinning
     }
 }
 
@@ -71,6 +73,7 @@ public extension RoomNotesAccess {
         supportsCompletion: @escaping () -> Bool = { true },
         supportsStatus: @escaping () -> Bool = { false },
         supportsDates: @escaping () -> Bool = { false },
+        supportsPinning: @escaping () -> Bool = { false },
         supportsSync: @escaping () -> Bool = { false },
         supportsCatalog: @escaping () -> Bool = { false },
         cache: RoomNotesMemoryCache? = nil,
@@ -140,6 +143,9 @@ public extension RoomNotesAccess {
             if case .setReminderDate = operation, !supportsDates() {
                 throw RoomNotesWire.Failure("Update the Host Mac to set Room note reminder dates.")
             }
+            if case .setPinned = operation, !supportsPinning() {
+                throw RoomNotesWire.Failure("Update the Host Mac to pin Room notes.")
+            }
             if case .setCompleted = operation, !supportsCompletion() {
                 throw RoomNotesWire.Failure("Update the Host Mac to complete Room notes.")
             }
@@ -172,6 +178,9 @@ public extension RoomNotesAccess {
                 guard supportsStatus() || notes.allSatisfy({ $0.pendingAcceptanceAt == nil }) else {
                     throw RoomNotesWire.Failure("Update the Host Mac to import notes pending acceptance. Local notes have been kept.")
                 }
+                guard supportsPinning() || notes.allSatisfy({ $0.pinnedAt == nil }) else {
+                    throw RoomNotesWire.Failure("Update the Host Mac to import pinned Room notes. Local notes have been kept.")
+                }
                 let data = try await RoomNotesCoding.encodeImport(notes)
                 let transferID = UUID()
                 var offset = 0
@@ -191,6 +200,7 @@ public extension RoomNotesAccess {
                  .setCompleted,
                  .setStatus,
                  .setReminderDate,
+                 .setPinned,
                  .delete:
                 let reply = try await writeSend(operation, returnCatalog ? true : nil)
                 return try extractWriteReply(reply, returnCatalog, "The Host did not confirm the note change.")
@@ -314,7 +324,7 @@ public extension RoomNotesAccess {
                 return image
             }
         }
-        return .init(revision: revision, supportsImages: supportsImages, supportsCompletion: supportsCompletion, supportsStatus: supportsStatus, supportsDates: supportsDates, cachedCatalog: cachedCatalog, invalidateCatalog: invalidateCatalog, update: process, load: load, content: content, thumbnail: thumbnail) { operation in
+        return .init(revision: revision, supportsImages: supportsImages, supportsCompletion: supportsCompletion, supportsStatus: supportsStatus, supportsDates: supportsDates, supportsPinning: supportsPinning, cachedCatalog: cachedCatalog, invalidateCatalog: invalidateCatalog, update: process, load: load, content: content, thumbnail: thumbnail) { operation in
             try await process(operation, []).notes
         }
     }
@@ -322,7 +332,7 @@ public extension RoomNotesAccess {
 
 public extension ViewerRelayClient {
     func roomNotesAccess(roomID: UUID) -> RoomNotesAccess {
-        .remote(roomID: roomID, revision: { self.roomNotesRevision }, supportsImages: { self.hostSupportsRoomNoteImages }, supportsCompletion: { self.hostSupportsRoomNoteCompletion }, supportsStatus: { self.hostSupportsRoomNoteStatus }, supportsDates: { self.hostSupportsRoomNoteDates }, supportsSync: { self.hostSupportsRoomNoteSync }, supportsCatalog: { self.hostSupportsRoomNoteCatalog }, cache: roomNotesCache) { request in
+        .remote(roomID: roomID, revision: { self.roomNotesRevision }, supportsImages: { self.hostSupportsRoomNoteImages }, supportsCompletion: { self.hostSupportsRoomNoteCompletion }, supportsStatus: { self.hostSupportsRoomNoteStatus }, supportsDates: { self.hostSupportsRoomNoteDates }, supportsPinning: { self.hostSupportsRoomNotePinning }, supportsSync: { self.hostSupportsRoomNoteSync }, supportsCatalog: { self.hostSupportsRoomNoteCatalog }, cache: roomNotesCache) { request in
             let timeout: TimeInterval = if case .thumbnail = request.operation {
                 20
             } else {
@@ -356,6 +366,7 @@ public extension ViewerConnectionManager {
             supportsCompletion: { [weak self] in self?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteCompletion ?? false },
             supportsStatus: { [weak self] in self?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteStatus ?? false },
             supportsDates: { [weak self] in self?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteDates ?? false },
+            supportsPinning: { [weak self] in self?.connection(for: hostID)?.relayClient.hostSupportsRoomNotePinning ?? false },
             cachedCatalog: { [weak self] in self?.connection(for: hostID)?.relayClient.roomNotesAccess(roomID: roomID).cachedCatalog() },
             invalidateCatalog: { [weak self] in self?.connection(for: hostID)?.relayClient.roomNotesAccess(roomID: roomID).invalidateCatalog() },
             update: { operation, known in try await current().update(operation, known) },
@@ -378,17 +389,20 @@ final public class RoomNotesSheetPresenter {
         public let access: RoomNotesAccess
         public let title: String
         public let newNote: Bool
+        public let autoEnterNewWhenEmpty: Bool
         public let terminalSender: RoomNoteTerminalSender?
 
         public init(
             access: RoomNotesAccess,
             title: String,
             newNote: Bool,
+            autoEnterNewWhenEmpty: Bool = true,
             terminalSender: RoomNoteTerminalSender? = nil
         ) {
             self.access = access
             self.title = title
             self.newNote = newNote
+            self.autoEnterNewWhenEmpty = autoEnterNewWhenEmpty
             self.terminalSender = terminalSender
         }
     }

@@ -42,11 +42,11 @@ def emit_session_context(payload):
     except (OSError, UnicodeError):
         return
     contexts = []
-    for name in ("file-links", "agent-ios", "agent-browser"):
+    for name in ("file-links", "swift-build", "agent-ios", "agent-browser"):
         skill = skills / name / "SKILL.md"
         body = read_skill_body(skill)
         if body:
-            if name != "file-links":
+            if name not in ("file-links", "swift-build"):
                 body = (f"Skill source: `{skill}`. Resolve relative references from this file.\n\n"
                         + body)
             contexts.append(body)

@@ -125,7 +125,9 @@
             let disconnectTask = Task.detached { [weak self] in
                 var pfd = pollfd(fd: fdCopy, events: Int16(POLLHUP | POLLERR | POLLIN), revents: 0)
                 while !Task.isCancelled {
-                    let rc = poll(&pfd, 1, 25)
+                    // Use non-blocking `poll(..., 0)` + `Task.sleep` so streaming disconnect
+                    // monitoring never pins a Swift Concurrency cooperative executor thread.
+                    let rc = poll(&pfd, 1, 0)
                     if rc > 0 {
                         if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
                             await self?.markPeerDisconnected()
@@ -143,6 +145,7 @@
                         await self?.markPeerDisconnected()
                         return
                     }
+                    try? await Task.sleep(for: .milliseconds(25))
                 }
             }
             await withCheckedContinuation { continuation in
@@ -271,6 +274,7 @@
             "terminal.stream",
             "plugin.logs.stream",
             "files.upload.stream",
+            "build.acquire",
         ]
 
         private let logger = Logger(label: "com.jicezeng.ctrlx.apisocket")

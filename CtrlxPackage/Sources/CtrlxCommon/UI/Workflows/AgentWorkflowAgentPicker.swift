@@ -30,6 +30,7 @@ struct AgentWorkflowAgentPicker: View {
     var savedDefinition: AgentWorkflowDefinition?
     var historyAnchorAgentID: AgentID?
     var recentRuns: [AgentWorkflowRecentRun] = []
+    var hostNamesByHostID: [UUID: String] = [:]
     var isPopover = false
     let refreshing: Bool
     let error: String?
@@ -64,7 +65,8 @@ struct AgentWorkflowAgentPicker: View {
             searchQuery: search,
             availableOnly: availableOnly,
             sameDirectoryOnly: sameDirectoryOnly,
-            selectedPluginID: selectedPluginID
+            selectedPluginID: selectedPluginID,
+            hostNamesByHostID: hostNamesByHostID
         )
     }
 
@@ -461,6 +463,9 @@ struct AgentWorkflowAgentPicker: View {
         let shortenedDir = AgentWorkflowRoomGroup.shortenedDisplayPath(instance.workingDirectory, homeDirectory: homeDirectory) ?? instance.workingDirectory
         let showDir = showRoomName || shortenedDir != roomDirectory
         let statusLabel = statusAccessibilityLabel(for: instance, occupied: occupied)
+        let hostName = (definition.projectID != nil || hostNamesByHostID.count > 1)
+            ? hostNamesByHostID[instance.hostID]
+            : nil
         var accessibilityParts = [
             instance.displayName,
             instance.workingDirectory,
@@ -468,6 +473,9 @@ struct AgentWorkflowAgentPicker: View {
             instance.pluginID,
             statusLabel,
         ]
+        if let hostName {
+            accessibilityParts.append(hostName)
+        }
         if let reason {
             accessibilityParts.append(reason.badgeTitle)
         }
@@ -490,6 +498,19 @@ struct AgentWorkflowAgentPicker: View {
                     Text(instance.paneID)
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
+                    if let hostName {
+                        HStack(spacing: 3) {
+                            Symbols.laptopcomputer.image
+                                .font(.caption2)
+                            Text(hostName)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(.quaternary, in: .capsule)
+                    }
                     Spacer(minLength: 4)
                     Text(instance.pluginID)
                         .font(.caption2.weight(.medium))

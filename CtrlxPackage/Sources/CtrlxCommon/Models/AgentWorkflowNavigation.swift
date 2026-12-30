@@ -1554,10 +1554,11 @@ final public class AgentWorkflowNavigation {
     }
 }
 
-/// Cross-platform pure state coordinator for iOS root `Rooms` / `Workflows` tab
-/// routing, per-Agent Workflows sheet transitions, notifications, and deep links.
+/// Cross-platform pure state coordinator for iOS root `Rooms` / `Projects` / `Workflows`
+/// tab routing, per-Agent Workflows sheet transitions, notifications, and deep links.
 public enum IOSRootTab: Hashable, Sendable {
     case rooms
+    case projects
     case workflows
 }
 

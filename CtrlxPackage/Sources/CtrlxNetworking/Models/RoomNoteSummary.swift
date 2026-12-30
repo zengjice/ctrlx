@@ -9,6 +9,7 @@ public struct RoomNoteSummary: Codable, Equatable, Identifiable, Sendable {
     public let completedAt: Date?
     public let pendingAcceptanceAt: Date?
     public let reminderDate: RoomNoteDate?
+    public let pinnedAt: Date?
     public let contentID: String
     public let imageID: String?
 
@@ -25,12 +26,17 @@ public struct RoomNoteSummary: Codable, Equatable, Identifiable, Sendable {
         self.completedAt = note.completedAt
         self.pendingAcceptanceAt = note.pendingAcceptanceAt
         self.reminderDate = note.reminderDate
+        self.pinnedAt = note.pinnedAt
         self.contentID = contentID
         self.imageID = imageID
     }
 
     public var isCompleted: Bool {
         completedAt != nil
+    }
+
+    public var isPinned: Bool {
+        !isCompleted && pinnedAt != nil
     }
 
     public var status: RoomNoteStatus {
@@ -51,7 +57,8 @@ public struct RoomNoteSummary: Codable, Equatable, Identifiable, Sendable {
             richContent: content == RoomNoteContent(text: text) ? nil : content,
             completedAt: completedAt,
             pendingAcceptanceAt: pendingAcceptanceAt,
-            reminderDate: reminderDate
+            reminderDate: reminderDate,
+            pinnedAt: pinnedAt
         )
     }
 }

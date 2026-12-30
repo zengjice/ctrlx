@@ -27,6 +27,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
 
     private var host: (any PluginHost)?
     private var settings = CodexSettings()
+    private var settingsLoadError: String?
 
     private let scanner: CodexScanner
     private var correlation: CodexSessionCorrelation
@@ -144,6 +145,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
     /// Returns static model options for a configured custom API Provider so
     /// Settings → Model Shortcuts never invokes `CtrlXVault` or triggers Touch ID.
     public func customProviderModelOptions(providerID: String) -> [AgentModelOption]? {
+        guard settingsLoadError == nil else { return nil }
         guard let profile = settings.providers.first(where: { $0.id == providerID }) else { return nil }
         let efforts = CodexReasoningEffort.allCases.map(\.rawValue)
         let defaultEffort = profile.reasoningEffort?.rawValue
@@ -158,7 +160,13 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         }
         self.host = host
         // `env.settings` is the authoritative initial settings value (spec §11).
-        settings = distribution.settings(from: env.settings)
+        do {
+            settings = try distribution.settingsStrict(from: env.settings)
+            settingsLoadError = nil
+        } catch {
+            settings = distribution.settings(from: Data())
+            settingsLoadError = "Could not load \(distribution.displayName) settings: \(error.localizedDescription)"
+        }
         marketplaceSource = env.marketplaceSource
         stateDirectory = env.stateDir
         otlpReceiverEndpoint = env.otlpReceiverEndpoint
@@ -627,37 +635,80 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         #endif
     }
 
-    private func resolvedLaunchProviderID(requested: String?, projectPath: String) -> String? {
+    private struct ResolvedLaunchProvider {
+        let providerID: String?
+        let isImplicitOfficialFallback: Bool
+    }
+
+    private static func hasModelProviderConfigOverride(in arguments: [String]) -> Bool {
+        #if os(macOS)
+            return CodexPassthroughArguments.hasConfigOverride("model_provider", in: arguments)
+        #else
+            var idx = 0
+            while idx < arguments.count {
+                let arg = arguments[idx]
+                if arg == "--" { break }
+                if arg == "-c" || arg == "--config" {
+                    if idx + 1 < arguments.count {
+                        let key = arguments[idx + 1].split(separator: "=", maxSplits: 1).first?
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if key == "model_provider" { return true }
+                    }
+                    idx += 2
+                    continue
+                }
+                if arg.hasPrefix("--config=") {
+                    let key = String(arg.dropFirst("--config=".count)).split(separator: "=", maxSplits: 1).first?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if key == "model_provider" { return true }
+                } else if arg.hasPrefix("-c") && arg.count > 2 {
+                    let key = String(arg.dropFirst(2)).split(separator: "=", maxSplits: 1).first?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if key == "model_provider" { return true }
+                }
+                idx += 1
+            }
+            return false
+        #endif
+    }
+
+    private func resolvedLaunchProviderID(requested: String?, projectPath: String) throws -> ResolvedLaunchProvider {
         if let requested {
-            return requested
+            return ResolvedLaunchProvider(providerID: requested, isImplicitOfficialFallback: false)
         }
         #if os(macOS)
             if distribution == .codex {
                 let cwd = projectPath.isEmpty ? nil : projectPath
-                let resolved = try? accountRegistry.resolveLaunchTarget(CodexPluginCore.pluginID, nil, cwd)
+                let resolved = try accountRegistry.resolveLaunchTarget(CodexPluginCore.pluginID, nil, cwd)
                 // Longest-prefix project binding wins over any global default
                 // (including a custom API Provider default).
                 if let resolved, resolved.matchedProjectBinding {
-                    return resolved.providerID
+                    return ResolvedLaunchProvider(providerID: resolved.providerID, isImplicitOfficialFallback: false)
                 }
                 if let defaultID = settings.defaultProviderID,
                    !Self.isOfficialSubscriptionProviderID(defaultID) {
-                    return defaultID
+                    return ResolvedLaunchProvider(providerID: defaultID, isImplicitOfficialFallback: false)
                 }
                 if let resolved {
-                    return resolved.providerID
+                    return ResolvedLaunchProvider(providerID: resolved.providerID, isImplicitOfficialFallback: false)
                 }
             }
         #endif
         if let defaultID = settings.defaultProviderID {
             #if os(macOS)
                 if case .managed = ManagedSubscriptionProviderID.parse(defaultID, pluginID: CodexPluginCore.pluginID) {
-                    return nil
+                    return ResolvedLaunchProvider(
+                        providerID: distribution == .codex ? CodexSettings.builtInProviderID : nil,
+                        isImplicitOfficialFallback: distribution == .codex
+                    )
                 }
             #endif
-            return defaultID
+            return ResolvedLaunchProvider(providerID: defaultID, isImplicitOfficialFallback: false)
         }
-        return nil
+        if distribution == .codex {
+            return ResolvedLaunchProvider(providerID: CodexSettings.builtInProviderID, isImplicitOfficialFallback: true)
+        }
+        return ResolvedLaunchProvider(providerID: nil, isImplicitOfficialFallback: false)
     }
 
     public func commandForLaunch(projectPath: String, providerID: String?) async throws -> LaunchCommand? {
@@ -669,13 +720,31 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         providerID: String?,
         overridingArguments: [String]?
     ) async throws -> LaunchCommand? {
+        if let settingsLoadError {
+            throw AgentProviderError(settingsLoadError)
+        }
         guard settings.autoRun else { return nil }
         let overrides = (overridingArguments?.isEmpty == false) ? overridingArguments! : nil
-        let effectiveProviderID = resolvedLaunchProviderID(requested: providerID, projectPath: projectPath)
-        let provider = try await providerConfiguration(
-            effectiveProviderID,
-            overridingArguments: overrides ?? []
-        )
+        let resolution = try resolvedLaunchProviderID(requested: providerID, projectPath: projectPath)
+        let provider: CodexProviderLaunch
+        if distribution == .codex,
+           resolution.isImplicitOfficialFallback,
+           let overrides,
+           Self.hasModelProviderConfigOverride(in: overrides) {
+            // Preserve explicit `-c model_provider=...` overrides when no binding
+            // or global default applies, scrub conflicting official env vars, and
+            // leave CTRLX_AGENT_PROVIDER_ID unset so recovery keeps the override.
+            provider = CodexProviderLaunch(
+                arguments: [],
+                environment: [:],
+                unsetEnvironment: Self.officialSubscriptionUnsetKeys + [distribution.homeVariable, AgentProviderEnvironment.markerKey]
+            )
+        } else {
+            provider = try await providerConfiguration(
+                resolution.providerID,
+                overridingArguments: overrides ?? []
+            )
+        }
         let userArgs = overrides ?? terminalLaunchArguments()
         return try terminalCommand(LaunchCommand(
             command: settings.commandPath,
@@ -1848,7 +1917,12 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
     // MARK: - Settings
 
     public func applySettings(_ raw: Data) async -> SettingsResult {
-        let decoded = distribution.settings(from: raw)
+        let decoded: CodexSettings
+        do {
+            decoded = try distribution.settingsStrict(from: raw)
+        } catch {
+            return .error(field: "settings", message: "Invalid \(distribution.displayName) settings: \(error.localizedDescription)")
+        }
         do {
             try await synchronizeProviders(decoded)
         } catch {
@@ -1856,6 +1930,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         }
         let foldersChanged = decoded.additionalConfigFolders != settings.additionalConfigFolders
         settings = decoded
+        settingsLoadError = nil
         command = decoded.commandPath
         #if os(macOS)
             if foldersChanged {
@@ -1864,6 +1939,18 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
             }
         #endif
         return .applied
+    }
+
+    /// Applies an external on-disk `settings.json` reload. Unlike GUI saves
+    /// (which roll back disk on rejection), a corrupt or unreadable file on
+    /// disk marks the plugin fail-closed for new launches until valid settings
+    /// are loaded again.
+    public func reloadSettingsFromDisk(_ raw: Data) async -> SettingsResult {
+        let result = await applySettings(raw)
+        if case let .error(_, message) = result {
+            settingsLoadError = message
+        }
+        return result
     }
 
     private func synchronizeProviders(_ settings: CodexSettings) async throws {

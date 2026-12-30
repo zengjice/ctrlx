@@ -513,7 +513,8 @@ struct CodexPluginCoreTests {
 
         let launch = await core.commandForLaunch(projectPath: "/Users/test/Proj")
         #expect(launch?.nativeCodexInvocation.command == "codex")
-        #expect(launch?.nativeCodexInvocation.args == ["--dangerously-bypass-hook-trust", "--no-daemon"])
+        #expect(launch?.nativeCodexInvocation.args == ["-c", #"model_provider="openai""#, "--dangerously-bypass-hook-trust", "--no-daemon"])
+        #expect(launch?.env[AgentProviderEnvironment.markerKey] == CodexSettings.builtInProviderID)
     }
 
     @Test("commandForLaunch omits otel overrides when no receiver endpoint is available")
@@ -524,7 +525,8 @@ struct CodexPluginCoreTests {
         try await core.initialize(makeEnv(settings: settings), host: host) // no endpoint
 
         let launch = await core.commandForLaunch(projectPath: "/Users/test/Proj")
-        #expect(launch?.nativeCodexInvocation.args == ["--dangerously-bypass-hook-trust", "--no-daemon"])
+        #expect(launch?.nativeCodexInvocation.args == ["-c", #"model_provider="openai""#, "--dangerously-bypass-hook-trust", "--no-daemon"])
+        #expect(launch?.env[AgentProviderEnvironment.markerKey] == CodexSettings.builtInProviderID)
     }
 
     @Test("commandForLaunch declines when autoRun is off")
@@ -546,10 +548,10 @@ struct CodexPluginCoreTests {
         let endpoint = URL(string: "http://127.0.0.1:54321")
         try await core.initialize(makeEnv(otlpEndpoint: endpoint), host: MockPluginHost())
         let automatic = await core.commandForLaunch(projectPath: "/fixture")
-        #expect(await core.terminalLaunchArguments() == automatic?.args)
+        #expect(["-c", #"model_provider="openai""#] + (await core.terminalLaunchArguments()) == automatic?.args)
         _ = try await core.applySettings(JSONEncoder().encode(CodexSettings(autoRun: false)))
         #expect(await core.commandForLaunch(projectPath: "/fixture") == nil)
-        #expect(await core.terminalLaunchArguments() == automatic?.args)
+        #expect(["-c", #"model_provider="openai""#] + (await core.terminalLaunchArguments()) == automatic?.args)
         _ = try await core.applySettings(JSONEncoder().encode(CodexSettings(exportTelemetry: false)))
         #expect(await core.terminalTelemetryArguments().isEmpty)
         #expect(await core.terminalLaunchArguments() == ["--dangerously-bypass-hook-trust", "--no-daemon"])

@@ -32,9 +32,14 @@ extension AgentWorkflowRun {
 
     /// Validates an upstream Agent reply before committing success when it feeds
     /// an artifact-verified approval gate, so malformed manifests remain retryable.
-    /// Returns true only when local artifact verification actually ran and passed.
+    /// Returns true only when local or delegated remote artifact verification actually ran and passed.
     @discardableResult
-    func verifyCandidateResult(_ text: String, fromNode nodeID: UUID, invocationID: UUID) async throws -> Bool {
+    func verifyCandidateResult(
+        _ text: String,
+        fromNode nodeID: UUID,
+        invocationID: UUID,
+        verifyRemote: (@Sendable (_ hostID: UUID, _ projectID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)? = nil
+    ) async throws -> Bool {
         guard let gate = definition.approvalRequiringArtifacts(fedBy: nodeID) else { return false }
         if definition.loopExit?.target == gate.id {
             guard loopExitRequest?.invocationID == invocationID else { return false }
@@ -50,11 +55,21 @@ extension AgentWorkflowRun {
             throw AgentWorkflowError("The approved publisher Agent is unavailable.")
         }
         let candidate = try AgentWorkflowCandidate.parse(from: text)
+        if publisher.hostID != definition.hostID {
+            guard let projectID = definition.projectID, let verifyRemote else {
+                throw AgentWorkflowError("Remote candidate verification is unavailable for this publisher Host.")
+            }
+            try await verifyRemote(publisher.hostID, projectID, publisher.workingDirectory, text)
+            return true
+        }
         try await candidate.verify(in: publisher.workingDirectory)
         return true
     }
 
-    func verifyCandidate(for request: AgentWorkflowInvocation) async throws {
+    func verifyCandidate(
+        for request: AgentWorkflowInvocation,
+        verifyRemote: (@Sendable (_ hostID: UUID, _ projectID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)? = nil
+    ) async throws {
         guard definition.nodes.first(where: { $0.id == request.nodeID })?.requiresArtifacts == true else { return }
         guard
             let approval = request.approval, let source = request.delivery.sources.first,
@@ -63,6 +78,13 @@ extension AgentWorkflowRun {
             throw AgentWorkflowError("A verified JSON release manifest is required. Reject this proposal and prepare a new candidate.")
         }
         let candidate = try AgentWorkflowCandidate.parse(from: evidence.text)
+        if approval.target.hostID != definition.hostID {
+            guard let projectID = definition.projectID, let verifyRemote else {
+                throw AgentWorkflowError("Remote candidate verification is unavailable for this publisher Host.")
+            }
+            try await verifyRemote(approval.target.hostID, projectID, approval.target.workingDirectory, evidence.text)
+            return
+        }
         try await candidate.verify(in: approval.target.workingDirectory)
     }
 }

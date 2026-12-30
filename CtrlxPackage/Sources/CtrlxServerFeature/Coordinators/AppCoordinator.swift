@@ -41,12 +41,27 @@
         /// Host-owned desktop app update status and installer.
         let ctrlXAppUpdateService = CtrlXAppUpdateService()
 
+        /// Unified Workspace Projects client store (Relay account or self-hosted Primary Host).
+        /// Cache directory is configured from `ctrlxPaths.stateRoot` in `setupWorkspaceProjects()`
+        /// so isolated E2E instances and unit tests never touch the live user's cache on `init`.
+        public let workspaceProjectStore = WorkspaceProjectStore()
+
+        /// Local Primary Host durable Workspace Projects store (`<stateRoot>/projects.json`).
+        @ObservationIgnored var hostWorkspaceProjects: HostWorkspaceProjectStore?
+
         public enum MainSidebarTab: String, Equatable, Hashable, Sendable {
             case rooms
+            case projects
             case workflows
         }
 
+        public enum ActiveWorkspaceMode: Equatable, Hashable, Sendable {
+            case room
+            case project(UUID)
+        }
+
         public var mainSidebarTab: MainSidebarTab = .rooms
+        public var activeWorkspaceMode: ActiveWorkspaceMode = .room
         /// Incremented when an action requires the main window's sidebar to be expanded
         /// (e.g. `⌘⇧W`, notifications, `Open Run`, or `Show Rooms` while collapsed).
         public var revealMainSidebarRequest = 0
@@ -189,6 +204,12 @@
         /// Host B local fixed-port HTTP CONNECT / SOCKS5 proxy manager for Surge.
         public let localEgressProxyManager = LocalEgressProxyManager()
 
+        /// Observable snapshot of the local Host Swift build queue for Settings UI.
+        public let swiftBuildQueueMonitor: SwiftBuildQueueMonitor
+
+        /// Local Host actor managing queued Swift compilations and bounded parallelism.
+        public let swiftBuildQueue: SwiftBuildQueueService
+
         /// Session store for remote host sessions (viewer mode)
         public internal(set) var remoteRoomStore: RoomStore?
 
@@ -265,7 +286,7 @@
             }
         }
 
-        @ObservationIgnored private var pendingPluginSettings: [String: Data] = [:]
+        @ObservationIgnored private var pendingPluginSettings: [String: Data?] = [:]
         @ObservationIgnored var agentModelCatalogs: [String: AgentModelRuntimeCache] = [:]
         @ObservationIgnored var agentModelCatalogCache = AgentModelCatalogCache()
         @ObservationIgnored var agentHookTrustRequests: Set<String> = []
@@ -340,6 +361,8 @@
         @ObservationIgnored var agentChatIndex: AgentChatIndex?
         @ObservationIgnored var agentWorkflowNotifications: AgentWorkflowNotificationDelivery?
         @ObservationIgnored var agentWorkflowStore: AgentWorkflowStore?
+        @ObservationIgnored var agentWorkflowDelegatedStore: AgentWorkflowDelegatedStore?
+        @ObservationIgnored var agentWorkflowDelegatedRuntime: AgentWorkflowDelegatedRuntime?
         @ObservationIgnored var agentWorkflowPresentationTask: Task<Void, Never>?
 
         var agentWorkflowService: AgentWorkflowService?
@@ -779,7 +802,7 @@
         @ObservationIgnored
         private var auxiliaryWorkflowNavigations: [ObjectIdentifier: WeakAuxiliaryWorkflowNavigation] = [:]
 
-        private final class WeakAuxiliaryWorkflowNavigation {
+        final private class WeakAuxiliaryWorkflowNavigation {
             weak var value: AgentWorkflowNavigation?
             init(_ value: AgentWorkflowNavigation) {
                 self.value = value
@@ -804,6 +827,19 @@
             self.settings = settings
             self.agentBrowser = agentBrowser
             self.licenseManager = LicenseManager(settings: settings)
+            let initialBuildConfig = SwiftBuildQueueConfiguration(
+                maxConcurrentJobs: settings.swiftBuildQueueMaxParallel,
+                configuredCompilerJobs: settings.swiftBuildQueueCompilerJobs
+            )
+            let buildQueueMonitor = SwiftBuildQueueMonitor(configuration: initialBuildConfig)
+            self.swiftBuildQueueMonitor = buildQueueMonitor
+            self.swiftBuildQueue = SwiftBuildQueueService(
+                maxConcurrentJobs: settings.swiftBuildQueueMaxParallel,
+                configuredCompilerJobs: settings.swiftBuildQueueCompilerJobs,
+                onSnapshotChanged: { [weak buildQueueMonitor] snapshot in
+                    buildQueueMonitor?.apply(snapshot)
+                }
+            )
 
             #if canImport(AppKit) && DEBUG
                 // Expose live settings to the E2E test server so a scenario can
@@ -903,6 +939,22 @@
             // Disable macOS automatic window restoration to prevent duplicate windows on launch
             preferences.setBool(false, "NSQuitAlwaysKeepsWindows")
             AppKitDiagnostics.shared.bind(to: settings)
+            settings.onSwiftBuildQueueConfigurationChanged = { [weak self] in
+                self?.syncSwiftBuildQueueConfiguration()
+            }
+        }
+
+        /// Pushes updated Settings queue configuration into the live build queue actor.
+        public func syncSwiftBuildQueueConfiguration() {
+            let maxParallel = settings.swiftBuildQueueMaxParallel
+            let compilerJobs = settings.swiftBuildQueueCompilerJobs
+            let queue = swiftBuildQueue
+            Task {
+                _ = await queue.updateConfiguration(
+                    maxConcurrentJobs: maxParallel,
+                    configuredCompilerJobs: compilerJobs
+                )
+            }
         }
 
         // MARK: - Public API
@@ -1009,6 +1061,7 @@
             setupAgentTabAutoTitle()
             await setupAPIServer()
             await setupWorkspaceRecovery()
+            await setupWorkspaceProjects()
             await setupConnectedViewerManager()
             reconcilePendingArchivesAfterStartup()
             workspaceAgentDiscoveryComplete = true
@@ -1077,6 +1130,7 @@
         /// doesn't reparent them to launchd. See `AppShutdownDelegate` for
         /// how this is invoked.
         public func shutdown() async {
+            swiftBuildQueue.beginShutdownAdmissionStop()
             stopSleepPrevention()
             stopAgentTabAutoTitle()
             orbiePanel.stop()
@@ -1095,6 +1149,7 @@
             await shutdownStage("agent-cli-installations") { await agentCLIInstallations?.stop() }
             await shutdownStage("agent-plugin-installations") { await agentPluginInstallations?.stop() }
             agentPluginCheckTask = nil
+            await shutdownStage("swift-build-queue") { await swiftBuildQueue.shutdown() }
             await shutdownStage("api-socket") { await apiSocketServer.stop() }
             // Simulator commands must not consume the quit deadline before independent cleanup runs.
             async let simulatorShutdown: Void = shutdownStage("simulator") { await agentSimulator.shutdown() }
@@ -1691,13 +1746,42 @@
         /// `plugins/<id>` directory; falls back to the state dir when a plugin
         /// (e.g. echo) ships no manifest so `enable` can still construct the core
         /// via the factory table.
+        /// Reads raw plugin `settings.json` bytes for plugin initialization / reload.
+        /// Returns empty `Data()` ONLY when the file genuinely does not exist (`ENOENT`);
+        /// an existing 0-byte or unreadable file returns a non-empty invalid JSON payload
+        /// so strict plugin decoders fail closed instead of treating corruption as fresh install.
+        func pluginSettingsPayloadForRuntime(id: String, paths: CtrlxPaths) -> Data {
+            if let committed = pendingPluginSettings[id] {
+                guard let data = committed else { return Data() }
+                return data.isEmpty ? Data(" ".utf8) : data
+            }
+            let url = paths.pluginSettingsPath(id)
+            do {
+                let data = try Data(contentsOf: url)
+                return data.isEmpty ? Data(" ".utf8) : data
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                return Data()
+            } catch let error as POSIXError where error.code == .ENOENT {
+                return Data()
+            } catch {
+                let nsError = error as NSError
+                if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+                    return Data()
+                }
+                if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+                    return Data()
+                }
+                return Data(" ".utf8)
+            }
+        }
+
         private func makePluginEnv(
             id: String,
             registry: PluginRegistry,
             paths: CtrlxPaths
         ) -> PluginEnv {
             let pluginRoot = registry.pluginRoot(id) ?? paths.pluginStateDir(id)
-            let settingsData = (try? Data(contentsOf: paths.pluginSettingsPath(id))) ?? Data()
+            let settingsData = pluginSettingsPayloadForRuntime(id: id, paths: paths)
             // Marketplace source resolution:
             //   • Sidecar (folder-drop): check for a `marketplace/` subdir inside the
             //     plugin root; fall back to the root itself when absent.
@@ -2127,6 +2211,12 @@
                 }
         }
 
+        static func defaultsToOfficialProvider(for pluginID: String) -> Bool {
+            pluginID == CodexPluginCore.pluginID
+                || pluginID == ClaudeCodePluginCore.pluginID
+                || pluginID == AntigravityPluginCore.pluginID
+        }
+
         /// Launch choices for this Mac. Provider metadata comes from the same
         /// settings the remote presentation uses, so local and Viewer pickers
         /// cannot drift.
@@ -2140,7 +2230,8 @@
                     id: id,
                     name: manifest.displayName,
                     providers: providers.options,
-                    defaultProviderID: providers.defaultProviderID
+                    defaultProviderID: providers.defaultProviderID,
+                    defaultsToOfficialProvider: Self.defaultsToOfficialProvider(for: id)
                 )
             }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         }
@@ -2163,7 +2254,7 @@
         /// Raw settings.json bytes for a plugin (empty Data if none yet).
         public func pluginSettingsData(id: String) -> Data {
             if let committed = pendingPluginSettings[id] {
-                return committed
+                return committed ?? Data()
             }
             guard let paths = ctrlxPaths else { return Data() }
             return (try? Data(contentsOf: paths.pluginSettingsPath(id))) ?? Data()
@@ -2180,6 +2271,22 @@
             guard let paths = ctrlxPaths else {
                 throw AgentProviderError("Plugin state not initialised")
             }
+            return try readPluginSettingsDataStrict(id: id, paths: paths)
+        }
+
+        /// Same strict semantics as `readPluginSettingsDataStrict(id:)`, returning
+        /// `nil` before `ctrlxPaths` is configured (e.g., isolated unit-test harnesses).
+        func readPluginSettingsDataStrictIfConfigured(id: String) throws -> Data? {
+            if let committed = pendingPluginSettings[id] {
+                return committed
+            }
+            guard let paths = ctrlxPaths else {
+                return nil
+            }
+            return try readPluginSettingsDataStrict(id: id, paths: paths)
+        }
+
+        private func readPluginSettingsDataStrict(id: String, paths: CtrlxPaths) throws -> Data? {
             let url = paths.pluginSettingsPath(id)
             do {
                 return try Data(contentsOf: url)
@@ -2189,7 +2296,8 @@
                 return nil
             } catch {
                 let nsError = error as NSError
-                if (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError)
+                if
+                    (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError)
                     || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT)) {
                     return nil
                 }
@@ -2253,7 +2361,7 @@
             }
             // Menus and Viewer presentations must not read the unconfirmed file
             // while the core is validating/synchronizing its native configuration.
-            pendingPluginSettings[id] = previous ?? Data()
+            pendingPluginSettings[id] = previous
             defer { pendingPluginSettings.removeValue(forKey: id) }
             if let core = pluginRegistry?.core(id) {
                 let result: SettingsResult
@@ -2298,7 +2406,8 @@
                 guard !providers.options.isEmpty else { return presentation }
                 return presentation.withProviders(
                     providers.options,
-                    defaultProviderID: providers.defaultProviderID
+                    defaultProviderID: providers.defaultProviderID,
+                    defaultsToOfficialProvider: Self.defaultsToOfficialProvider(for: presentation.id)
                 )
             }
         }
@@ -2630,7 +2739,8 @@
             await connectedViewerManager?.pushSessionStateToAll()
             if let paneID = tmuxPane, !paneID.isEmpty {
                 let shouldTriggerAutoTitle: Bool = switch state {
-                case .doneWorking, .idle:
+                case .doneWorking,
+                     .idle:
                     true
                 default:
                     previousSessionID != sessionID
@@ -4651,6 +4761,20 @@
                     guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
                     return await HostOpsCLIService.handle(request, peer: peer, coordinator: self)
                 }
+                if SwiftBuildQueueCLIService.methods.contains(request.method) {
+                    guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
+                    let authorizer = await MainActor.run { self.makeCLICallerAuthorizer() }
+                    let queue = self.swiftBuildQueue
+                    return await SwiftBuildQueueCLIService.handle(
+                        request,
+                        peer: peer,
+                        service: queue,
+                        authorizer: authorizer,
+                        persistConfiguration: { [weak self] updated in
+                            self?.settings.applySwiftBuildQueueConfiguration(updated)
+                        }
+                    )
+                }
                 if AgentCLIService.methods.contains(request.method) {
                     guard let service = await self?.agentCLI else { return .internalError(id: request.id, "Agent commands are starting.") }
                     return await service.handle(request, peer: peer)
@@ -4681,6 +4805,22 @@
                     } else {
                         await FilesCLIService.handleStreamingUpload(request, peer: peer, writer: writer, coordinator: self)
                     }
+                    return
+                }
+                if SwiftBuildQueueCLIService.streamMethods.contains(request.method) {
+                    if CLIRemoteHostBridge.remoteHostID(in: request) != nil {
+                        _ = await writer.sendHandshake(.invalidParams(id: request.id, "Swift build queue streams are local-Host only."))
+                        await writer.finish(id: request.id, reason: "invalid_params")
+                        return
+                    }
+                    let authorizer = await MainActor.run { self.makeCLICallerAuthorizer() }
+                    await SwiftBuildQueueCLIService.handleStream(
+                        request,
+                        peer: peer,
+                        writer: writer,
+                        service: self.swiftBuildQueue,
+                        authorizer: authorizer
+                    )
                     return
                 }
                 await APISubscriptionHub.handle(request, peer: peer, writer: writer, coordinator: self)
@@ -4766,6 +4906,7 @@
                 for deviceID in deviceIDs {
                     await self.connectedViewerManager?.disconnect(from: deviceID)
                     await self.hostEgressGateway.resetViewer(viewerID: deviceID)
+                    try? await self.agentWorkflowDelegatedStore?.revokeCoordinator(pairID: deviceID)
                 }
             }
         }
@@ -5047,9 +5188,28 @@
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case let .manageAgentWorkflows(spec) = command.command {
-                    guard let self, let senderKeyID = connectionManager?.connection(for: viewerId)?.e2eeService.keyId else { return .failure(for: command.id, error: "Host unavailable.") }
+                    guard let self, let conn = connectionManager?.connection(for: viewerId) else { return .failure(for: command.id, error: "Host unavailable.") }
+                    let senderKeyID = conn.e2eeService.keyId
+                    let caller = conn.livePartnerIdentity.map {
+                        DelegatedWorkflowCaller(pairID: viewerId, publicKey: $0.publicKey, keyID: $0.keyID)
+                    }
                     do {
-                        return try await CommandResponseMessage(commandId: command.id, success: true, agentWorkflow: handleAgentWorkflowRequest(spec, operatorName: "Viewer \(senderKeyID.prefix(8))"))
+                        return try await CommandResponseMessage(
+                            commandId: command.id,
+                            success: true,
+                            agentWorkflow: handleAgentWorkflowRequest(
+                                spec,
+                                operatorName: "Viewer \(senderKeyID.prefix(8))",
+                                delegatedCaller: caller
+                            )
+                        )
+                    } catch { return .failure(for: command.id, error: error.localizedDescription) }
+                }
+                if case let .manageWorkspaceProjects(spec) = command.command {
+                    guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
+                    do {
+                        let response = try await self.handleManageWorkspaceProjects(spec)
+                        return CommandResponseMessage(commandId: command.id, success: true, workspaceProjects: response)
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case let .trustAgentHooks(spec) = command.command {
@@ -5855,6 +6015,7 @@
                     supportsRoomNoteCompletion: true,
                     supportsRoomNoteStatus: true,
                     supportsRoomNoteDates: true,
+                    supportsRoomNotePinning: true,
                     supportsRoomNoteSync: true,
                     supportsRoomNoteCatalog: true,
                     supportsRemotePaneCapture: true,
@@ -5868,7 +6029,11 @@
                     supportsAcknowledgeCompletedWorkflows: true,
                     supportsWorkflowDirectoryGuard: true,
                     supportsArchivedAgents: true,
-                    archivedAgentsRevision: await self?.archivedAgents.revision
+                    archivedAgentsRevision: await self?.archivedAgents.revision,
+                    supportsWorkspaceProjects: true,
+                    workspaceProjectsRevision: await self?.hostWorkspaceProjectsRevision(),
+                    projectWorkflowProtocolVersion: AgentWorkflowWire.projectWorkflowVersion,
+                    supportsRemoteWorkflowModels: true
                 ).fittingUnreadCompletedWorkflows(unreadCompletedWorkflows, watermark: unreadCompletedWorkflowWatermark)
             }
 
@@ -5896,7 +6061,12 @@
                 guard let self else { return }
                 self.logger.info("Viewer unpaired remotely", metadata: ["pairId": "\(pairId)"])
                 self.settings.removePairing(id: pairId)
+                try? await self.agentWorkflowDelegatedStore?.revokeCoordinator(pairID: pairId)
                 await self.hostEgressGateway.resetViewer(viewerID: pairId)
+            }
+
+            connectionManager.onProjectsChanged = { [weak self] revision in
+                self?.workspaceProjectStore.handleRevisionHint(revision, fromPairID: nil)
             }
 
             Self.wirePaneRefresh(tmuxService: tmuxService, windowManager: windowManager, agentSimulator: agentSimulator, files: hostFileTabs, browser: agentBrowser, editors: editorSessionManager, updateResources: { [weak self] panes in
@@ -7075,6 +7245,25 @@
                         self.viewerWorkspaceRecovery.update(state, windows: self.detachedWindows)
                     }
                     store?.handleStateUpdate(state)
+                    if let self {
+                        let hostName = self.settings.getHostPairing(id: state.pairId)?.displayName ?? state.pairId
+                        self.workspaceProjectStore.handleRemoteHostSessionState(
+                            pairID: state.pairId,
+                            hostID: state.workspaceIdentity?.hostID,
+                            hostName: hostName,
+                            supportsWorkspaceProjects: state.supportsWorkspaceProjects == true,
+                            revision: state.workspaceProjectsRevision
+                        )
+                        let needsScopeProbe = self.workspaceProjectStore.needsRemoteScopeProbe(pairID: state.pairId)
+                        if
+                            needsScopeProbe
+                                || !self.workspaceProjectStore.isAuthoritativeOnline
+                                || (self.settings.primaryProjectHostPairID == state.pairId && self.workspaceProjectStore.source != .primaryRemoteHost(pairID: state.pairId, hostID: state.workspaceIdentity?.hostID ?? UUID(), hostName: hostName)) {
+                            Task { [weak self] in
+                                await self?.refreshWorkspaceProjectSource()
+                            }
+                        }
+                    }
                     guard let remoteEditorContentStore else { return }
                     let activeIds = Set(state.paneStates.values.compactMap { pane in
                         pane.editorSession.map { RemoteEditorContentStore.Key(hostID: state.pairId, sessionID: $0.sessionId) }
@@ -7132,6 +7321,7 @@
                     if let self {
                         self.viewerWorkspaceRecovery.suspend(hostId, windows: self.detachedWindows)
                         self.recoveredWorkspaceDrafts.suspendRemote(hostId, editors: self.remoteEditorContentStore)
+                        self.workspaceProjectStore.handleRemoteHostDisconnected(pairID: hostId)
                     }
                     store?.clearRooms(for: hostId)
                 }
@@ -7143,6 +7333,7 @@
                     if let self {
                         self.viewerWorkspaceRecovery.suspend(hostId, windows: self.detachedWindows)
                         self.recoveredWorkspaceDrafts.suspendRemote(hostId, editors: self.remoteEditorContentStore)
+                        self.workspaceProjectStore.handleRemoteHostDisconnected(pairID: hostId)
                     }
                     store?.clearRooms(for: hostId)
                 }
@@ -7178,6 +7369,9 @@
                 manager.onEgressAuthorizationChanged = { [weak self] hostId, authorized in
                     self?.localEgressProxyManager.handleAuthorizationChanged(hostID: hostId, authorized: authorized)
                 }
+                manager.onProjectsChanged = { [weak self] pairID, revision in
+                    self?.workspaceProjectStore.handleRevisionHint(revision, fromPairID: pairID)
+                }
                 await localEgressProxyManager.reconcileAll()
 
                 logger.info("ViewerConnectionManager set up successfully")
@@ -7192,8 +7386,19 @@
             reconcileRemovedWorkflowHosts(availableRoutes: remainingRoutes, fallbackRoute: "local")
             viewerWorkspaceRecovery.suspend(hostId, windows: detachedWindows)
             recoveredWorkspaceDrafts.suspendRemote(hostId, editors: remoteEditorContentStore)
+            workspaceProjectStore.handleRemoteHostDisconnected(pairID: hostId)
+            workspaceProjectStore.clearProbedRemotePairID(hostId)
+            let clearedPrimary = settings.primaryProjectHostPairID == hostId
+            if clearedPrimary {
+                settings.primaryProjectHostPairID = nil
+            }
             remoteRoomStore?.clearRooms(for: hostId)
             settings.removeHostPairing(id: hostId)
+            if workspaceProjectStore.source != .unconfigured || clearedPrimary {
+                Task { [weak self] in
+                    await self?.refreshWorkspaceProjectSource()
+                }
+            }
             Task { await self.localEgressProxyManager.handleHostUnpaired(hostId) }
         }
 
@@ -7319,6 +7524,8 @@
                 deviceId: settings.deviceId,
                 deviceName: deviceNameClient.current()
             )
+            // #12: Recompute the active Relay account Host scope immediately when a new Host is paired.
+            await refreshWorkspaceProjectSource()
         }
 
         private func autoConnectIfConfigured() async {

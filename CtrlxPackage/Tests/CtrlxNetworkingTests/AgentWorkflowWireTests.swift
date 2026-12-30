@@ -796,4 +796,177 @@ struct AgentWorkflowWireTests {
         #expect(!ManageAgentWorkflows.Operation.terminal(pane).isFixedSizeRead)
         #expect(!ManageAgentWorkflows.Operation.pause(runID, expectedRevision: 1).isFixedSizeRead)
     }
+
+    @Test
+    func r03LaunchCatalogWorkingDirectoryWireCompatibility() throws {
+        let hostID = UUID()
+        let withDir = ManageAgentWorkflows(
+            .launchCatalog(pluginID: "codex", providerID: nil, refresh: true, workingDirectory: "/work/bound"),
+            expectedHostID: hostID
+        )
+        let encoded = try JSONEncoder().encode(withDir)
+        let decoded = try JSONDecoder().decode(ManageAgentWorkflows.self, from: encoded)
+        #expect(decoded == withDir)
+        if case let .launchCatalog(pluginID, providerID, refresh, workingDirectory) = decoded.operation {
+            #expect(pluginID == "codex")
+            #expect(providerID == nil)
+            #expect(refresh == true)
+            #expect(workingDirectory == "/work/bound")
+        } else {
+            Issue.record("Expected launchCatalog operation")
+        }
+
+        // Legacy Viewer wire payload omitting `workingDirectory` must decode cleanly with `nil`.
+        var raw = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var op = try #require(raw["operation"] as? [String: Any])
+        var payload = try #require(op["launchCatalog"] as? [String: Any])
+        payload.removeValue(forKey: "workingDirectory")
+        op["launchCatalog"] = payload
+        raw["operation"] = op
+        let legacyData = try JSONSerialization.data(withJSONObject: raw)
+        let decodedLegacy = try JSONDecoder().decode(ManageAgentWorkflows.self, from: legacyData)
+        if case let .launchCatalog(pluginID, providerID, refresh, workingDirectory) = decodedLegacy.operation {
+            #expect(pluginID == "codex")
+            #expect(providerID == nil)
+            #expect(refresh == true)
+            #expect(workingDirectory == nil)
+        } else {
+            Issue.record("Expected legacy launchCatalog operation to decode cleanly")
+        }
+    }
+
+    @Test
+    func crossHostRemoteModelsWireCompatibilityAndCapabilityDefaults() throws {
+        let hostA = UUID()
+        let hostB = UUID()
+        let projectID = UUID()
+        let instanceID = UUID()
+
+        let launchOp = ManageAgentWorkflows.Operation.remoteLaunchModelCatalog(
+            projectID: projectID,
+            targetHostID: hostB,
+            pluginID: "codex",
+            providerID: nil,
+            refresh: true,
+            workingDirectory: "/work/shared"
+        )
+        let instanceOp = ManageAgentWorkflows.Operation.remoteInstanceModels(
+            projectID: projectID,
+            targetHostID: hostB,
+            instanceID: instanceID,
+            refresh: false,
+            expectedConversationID: "conv-x"
+        )
+        #expect(!launchOp.isMutation)
+        #expect(!instanceOp.isMutation)
+        #expect(launchOp.requiresProjectWorkflowCapability)
+        #expect(instanceOp.requiresProjectWorkflowCapability)
+        #expect(launchOp.requiresRemoteWorkflowModelsCapability)
+        #expect(instanceOp.requiresRemoteWorkflowModelsCapability)
+        #expect(!ManageAgentWorkflows.Operation.models(instanceID: instanceID, refresh: false).requiresProjectWorkflowCapability)
+        #expect(!ManageAgentWorkflows.Operation.models(instanceID: instanceID, refresh: false).requiresRemoteWorkflowModelsCapability)
+        #expect(!ManageAgentWorkflows.Operation.launchCatalog(pluginID: "codex", providerID: nil, refresh: false).requiresProjectWorkflowCapability)
+        #expect(!ManageAgentWorkflows.Operation.projectCatalog(projectID: projectID).requiresRemoteWorkflowModelsCapability)
+
+        let launchCmd = ManageAgentWorkflows(launchOp, expectedHostID: hostA, projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion)
+        let instanceCmd = ManageAgentWorkflows(instanceOp, expectedHostID: hostA, projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion)
+        #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(launchCmd)) == launchCmd)
+        #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(instanceCmd)) == instanceCmd)
+
+        // Legacy remoteInstanceModels omitting `expectedConversationID` decodes cleanly as nil.
+        let encodedInstance = try JSONEncoder().encode(instanceCmd)
+        var rawInstance = try #require(try JSONSerialization.jsonObject(with: encodedInstance) as? [String: Any])
+        var rawOp = try #require(rawInstance["operation"] as? [String: Any])
+        var rawPayload = try #require(rawOp["remoteInstanceModels"] as? [String: Any])
+        rawPayload.removeValue(forKey: "expectedConversationID")
+        rawOp["remoteInstanceModels"] = rawPayload
+        rawInstance["operation"] = rawOp
+        let decodedLegacyInstance = try JSONDecoder().decode(ManageAgentWorkflows.self, from: try JSONSerialization.data(withJSONObject: rawInstance))
+        if case let .remoteInstanceModels(_, _, _, _, expectedConv) = decodedLegacyInstance.operation {
+            #expect(expectedConv == nil)
+        } else {
+            Issue.record("Expected remoteInstanceModels operation")
+        }
+
+        let remoteLaunchReq = RemoteWorkflowRequest.launchModelCatalog(
+            projectID: projectID,
+            pluginID: "codex",
+            providerID: "custom",
+            refresh: false,
+            workingDirectory: "/work/shared"
+        )
+        let pane = WorkspacePaneIdentity(serverID: "srv-b", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let instB = AgentWorkflowInstance(
+            hostID: hostB,
+            pluginID: "codex",
+            processID: 123,
+            processRuntimeID: "rt-b",
+            workspacePane: pane,
+            paneID: "%2",
+            conversationID: "conv-b",
+            displayName: "Agent B",
+            workingDirectory: "/work/shared",
+            capabilities: .init(maximumInputBytes: 100_000),
+            readiness: .ready
+        )
+        let remoteInstanceReq = RemoteWorkflowRequest.instanceModels(projectID: projectID, instance: instB, refresh: true)
+        #expect(!remoteLaunchReq.isMutation)
+        #expect(!remoteInstanceReq.isMutation)
+        #expect(remoteLaunchReq.requiresRemoteModelsCapability)
+        #expect(remoteInstanceReq.requiresRemoteModelsCapability)
+        #expect(!RemoteWorkflowRequest.catalog(projectID: projectID, runID: nil).requiresRemoteModelsCapability)
+        #expect(ManageAgentWorkflows.Operation.remoteWorkflow(remoteLaunchReq).requiresRemoteWorkflowModelsCapability)
+        #expect(ManageAgentWorkflows.Operation.remoteWorkflow(remoteInstanceReq).requiresRemoteWorkflowModelsCapability)
+        #expect(!ManageAgentWorkflows.Operation.remoteWorkflow(.catalog(projectID: projectID, runID: nil)).requiresRemoteWorkflowModelsCapability)
+        #expect(try JSONDecoder().decode(RemoteWorkflowRequest.self, from: JSONEncoder().encode(remoteLaunchReq)) == remoteLaunchReq)
+        #expect(try JSONDecoder().decode(RemoteWorkflowRequest.self, from: JSONEncoder().encode(remoteInstanceReq)) == remoteInstanceReq)
+
+        // SessionStateMessage `supportsRemoteWorkflowModels` defaults to nil on legacy v1 Host and round-trips through `withPairId`.
+        let legacyState = try JSONDecoder().decode(
+            SessionStateMessage.self,
+            from: JSONEncoder().encode(SessionStateMessage(pairId: "p", paneStates: [:], projectWorkflowProtocolVersion: 1))
+        )
+        #expect(legacyState.projectWorkflowProtocolVersion == 1)
+        #expect(legacyState.supportsRemoteWorkflowModels == nil)
+        let modernState = SessionStateMessage(
+            pairId: "",
+            paneStates: [:],
+            projectWorkflowProtocolVersion: 1,
+            supportsRemoteWorkflowModels: true
+        ).withPairId("pair-b")
+        let decodedModernState = try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(modernState))
+        #expect(decodedModernState.pairId == "pair-b")
+        #expect(decodedModernState.supportsRemoteWorkflowModels == true)
+
+        // Legacy HostStatus / RemoteWorkflowResponse JSON omitting `supportsRemoteModels` decodes cleanly with `nil`.
+        let legacyHostJSON = """
+        {"hostID":"\(hostB.uuidString)","hostName":"Mac B","isConnected":true,"isAuthorized":true}
+        """
+        let decodedLegacyHost = try JSONDecoder().decode(
+            AgentWorkflowProjectCatalog.HostStatus.self,
+            from: Data(legacyHostJSON.utf8)
+        )
+        #expect(decodedLegacyHost.supportsRemoteModels == nil)
+
+        let legacyRemoteRespJSON = """
+        {"homeDirectory":"/Users/bob"}
+        """
+        let decodedLegacyRemoteResp = try JSONDecoder().decode(
+            RemoteWorkflowResponse.self,
+            from: Data(legacyRemoteRespJSON.utf8)
+        )
+        #expect(decodedLegacyRemoteResp.supportsRemoteModels == nil)
+        #expect(decodedLegacyRemoteResp.modelSnapshot == nil)
+
+        let newResp = RemoteWorkflowResponse(
+            modelSnapshot: .init(
+                runtimeID: "rt-b",
+                models: [.init(id: "model-b", name: "Model B", efforts: ["high"], defaultEffort: "high")],
+                selection: .init(model: "model-b", effort: "high"),
+                unavailableReason: nil
+            ),
+            supportsRemoteModels: true
+        )
+        #expect(try JSONDecoder().decode(RemoteWorkflowResponse.self, from: JSONEncoder().encode(newResp)) == newResp)
+    }
 }

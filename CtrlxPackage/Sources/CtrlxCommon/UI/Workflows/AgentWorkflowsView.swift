@@ -898,6 +898,7 @@ private struct AgentWorkflowHostView: View {
     let openAgent: (AgentWorkflowInstance) -> Void
     var selectionMode: SelectionMode = .stack
     var hostSwitcher: HostSwitcher?
+    @Environment(WorkspaceProjectStore.self) private var projectStore: WorkspaceProjectStore?
     var isActive: () -> Bool = { true }
     private static let featuredScenarios: [AgentWorkflowScenario] = [.bugfix, .feature, .codeReview]
 
@@ -965,12 +966,32 @@ private struct AgentWorkflowHostView: View {
 
     private func definitionLabel(_ definition: AgentWorkflowDefinitionSummary) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(definition.name)
+            HStack(spacing: 6) {
+                Text(definition.name)
+                if let projectID = definition.projectID {
+                    projectBadge(for: projectID)
+                }
+            }
             Text("\(definition.nodeCount) steps").font(.caption).foregroundStyle(.secondary)
             if let tags = definition.tags, !tags.isEmpty {
                 Text(tags.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func projectBadge(for projectID: UUID) -> some View {
+        let name = projectStore?.project(id: projectID)?.name ?? "Project"
+        return HStack(spacing: 3) {
+            Symbols.folderFill.image
+                .font(.caption2)
+            Text(name)
+                .font(.caption2.weight(.medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(Color.accentColor)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 1)
+        .background(Color.accentColor.opacity(0.12), in: .capsule)
     }
 
     private func runStatusLabel(_ run: AgentWorkflowRunSummary) -> some View {
@@ -1025,7 +1046,12 @@ private struct AgentWorkflowHostView: View {
                 Group {
                     if selectionMode.isSplit {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(run.name)
+                            HStack(spacing: 6) {
+                                Text(run.name)
+                                if let projectID = run.projectID {
+                                    projectBadge(for: projectID)
+                                }
+                            }
                             runStatusLabel(run)
                             runAgentsLabel(run)
                             if endpoint.isConnected, let retry = run.automaticRetry {
@@ -1046,7 +1072,12 @@ private struct AgentWorkflowHostView: View {
                     } else {
                         HStack(alignment: .top, spacing: 16) {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(run.name)
+                                HStack(spacing: 6) {
+                                    Text(run.name)
+                                    if let projectID = run.projectID {
+                                        projectBadge(for: projectID)
+                                    }
+                                }
                                 runStatusLabel(run)
                                 runAgentsLabel(run)
                                 if endpoint.isConnected, let retry = run.automaticRetry {
@@ -1698,6 +1729,7 @@ struct AgentWorkflowConfigurationView: View {
     var onBackToQuickStart: (() -> Void)?
     var onDeleted: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
+    @Environment(WorkspaceProjectStore.self) private var projectStore: WorkspaceProjectStore?
     @State private var definition: AgentWorkflowDefinition?
     @State private var definitionReload = 0
     @State private var detailVisible = false
@@ -1706,6 +1738,7 @@ struct AgentWorkflowConfigurationView: View {
     @State private var editing: AgentWorkflowDefinition?
     @State private var editorSheetID = UUID()
     @State private var instances: [AgentWorkflowInstance]?
+    @State private var projectCatalog: AgentWorkflowProjectCatalog?
     @State private var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     @State private var instanceRead: (selection: CatalogSelection, task: Task<[AgentWorkflowInstance], Error>)?
     @State private var catalogSelection = CatalogSelection()
@@ -1743,9 +1776,13 @@ struct AgentWorkflowConfigurationView: View {
                     definition: definition,
                     instances: instances ?? [],
                     sessionDirectories: sessionDirectories,
-                    homeDirectory: endpoint.hostHomeDirectory
+                    homeDirectory: endpoint.hostHomeDirectory,
+                    homeDirectoriesByHostID: projectCatalog?.homeDirectoriesByHostID ?? [:]
                 )
                 Section("Initial task") {
+                    if let projectID = definition.projectID {
+                        LabeledContent("Project", value: projectStore?.project(id: projectID)?.name ?? "Project")
+                    }
                     Text(verbatim: definition.initialInput.text).textSelection(.enabled)
                     if let targetDir = definition.normalizedWorkingDirectoryInput {
                         LabeledContent("Target directory", value: targetDir)
@@ -1770,7 +1807,21 @@ struct AgentWorkflowConfigurationView: View {
                         VStack(alignment: .leading) {
                             Text(participant.name).font(.headline)
                             if let instance {
-                                Text(instance.displayName).font(.caption).foregroundStyle(.secondary)
+                                HStack(spacing: 6) {
+                                    Text(instance.displayName).font(.caption).foregroundStyle(.secondary)
+                                    if
+                                        definition.projectID != nil,
+                                        let hostName = projectCatalog?.hostNamesByHostID[instance.hostID] {
+                                        HStack(spacing: 3) {
+                                            Symbols.laptopcomputer.image.font(.caption2)
+                                            Text(hostName).font(.caption2.weight(.medium))
+                                        }
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(.quaternary, in: .capsule)
+                                    }
+                                }
                                 Text(instance.workingDirectory)
                                     .font(.caption)
                                     .foregroundStyle(differs ? Color.orange : Color.secondary)
@@ -2090,8 +2141,20 @@ struct AgentWorkflowConfigurationView: View {
                 }
             }
             do {
-                let values = try await endpoint.instances(hostID: hostID)
+                let requestedProjectID = definition?.projectID
+                let values: [AgentWorkflowInstance]
+                if let projectID = requestedProjectID {
+                    let response = try await endpoint.request(.projectCatalog(projectID: projectID), hostID: hostID)
+                    try Task.checkCancellation()
+                    guard definition?.projectID == requestedProjectID else { return instances ?? [] }
+                    projectCatalog = response.projectCatalog
+                    values = response.projectCatalog?.instances ?? response.instances?.items ?? []
+                } else {
+                    projectCatalog = nil
+                    values = try await endpoint.instances(hostID: hostID)
+                }
                 try Task.checkCancellation()
+                guard definition?.projectID == requestedProjectID else { return instances ?? [] }
                 instances = values
                 definition = definition?.resolvingAgents(in: values)
                 agentError = nil

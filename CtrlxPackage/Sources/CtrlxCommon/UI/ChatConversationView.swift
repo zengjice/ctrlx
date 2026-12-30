@@ -814,7 +814,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                         ForEach(draft.attachments) { attachment in
                             let previewData: Data? = if
                                 ChatStagedAttachmentParser.isImageFilename(attachment.name)
-                                    || ChatStagedAttachmentParser.isImageFilename(attachment.path) {
+                                || ChatStagedAttachmentParser.isImageFilename(attachment.path) {
                                 stagedAttachmentCache.data(for: .init(
                                     hostScope: adapter.draftScopeHost,
                                     conversationScope: scope,
@@ -1146,7 +1146,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         #if os(macOS)
             .popover(isPresented: $showsModels, arrowEdge: .top) {
                 modelPickerContent
-                    .frame(minWidth: 320, idealWidth: 360, minHeight: 280, maxHeight: 460)
+                    .frame(width: 360, height: 420)
             }
         #endif
     }

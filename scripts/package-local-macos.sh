@@ -78,7 +78,7 @@ CTRLX_DEVICE_INSTALLER_SIGN_IDENTITY="$SIGNING_IDENTITY" bash "$SCRIPT_DIR/build
 CTRLX_FEISHU_SIGN_IDENTITY="$SIGNING_IDENTITY" bash "$SCRIPT_DIR/build-feishu-channel.sh"
 
 log_info "Building CtrlX $VERSION from $PROJECT_ROOT"
-/usr/bin/xcodebuild \
+run_queued_build --label "package-local-macos" -- /usr/bin/xcodebuild \
     -workspace "$PROJECT_ROOT/Ctrlx.xcworkspace" \
     -scheme CtrlxServer \
     -configuration Release \

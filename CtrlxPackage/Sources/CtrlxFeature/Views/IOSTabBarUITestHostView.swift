@@ -185,6 +185,7 @@
             IOSRootTabShell(
                 selectedTab: $model.selectedTab,
                 roomsNavigationPath: $model.roomsNavigationPath,
+                projectsNavigationPath: $model.projectsNavigationPath,
                 workflowNavigation: model.workflowNavigation,
                 workflowBadgeCount: model.workflowBadgeCount,
                 onOpenSettings: { },
@@ -192,6 +193,7 @@
             )
             .environment(model.settings)
             .environment(model.roomStore)
+            .environment(model.projectStore)
             .environment(model.dashboardStore)
             .environment(model.fileWorkspaces)
             .environment(model.connectionManager)
@@ -205,8 +207,10 @@
     final private class IOSTabBarUITestModel {
         var selectedTab: IOSRootTab = .rooms
         var roomsNavigationPath = NavigationPath()
+        var projectsNavigationPath = NavigationPath()
         let settings = IOSSettings()
         let roomStore = RoomStore()
+        let projectStore = WorkspaceProjectStore()
         let dashboardStore = DashboardStore()
         let fileWorkspaces = IOSFileBrowserWorkspaceStore()
         let shareInbox = IOSShareInbox()

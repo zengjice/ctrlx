@@ -52,6 +52,11 @@ struct SettingsSearchTests {
         ("最近房间", .sidebarLayout, .sidebarRecentRooms),
         ("最近分区", .sidebarLayout, .sidebarRecentRooms),
         ("最近 保留", .sidebarLayout, .sidebarRecentRooms),
+        ("Swift Build Queue", .general, .swiftBuildQueue),
+        ("编译队列", .general, .swiftBuildQueue),
+        ("并行度", .general, .swiftBuildQueue),
+        ("编译线程", .general, .swiftBuildQueue),
+        ("xcodebuild", .general, .swiftBuildQueue),
     ])
     func destinations(query: String, tab: SettingsTab, section: SettingsSection) throws {
         let result = try #require(SettingsSearchItem.matching(query).first)

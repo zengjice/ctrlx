@@ -15,6 +15,10 @@ CONFIG="${CTRLX_VAULT_CONFIGURATION:-release}"
 
 mkdir -p "$BUILD" "$SCRATCH"
 
+python3 "$ROOT/scripts/local_build.py" queued-build \
+  --project-root "$ROOT" \
+  --cwd "$PWD" \
+  --label "build-ctrlx-vault" -- \
 swift build \
   --package-path "$ROOT/CtrlxPackage" \
   --scratch-path "$SCRATCH" \

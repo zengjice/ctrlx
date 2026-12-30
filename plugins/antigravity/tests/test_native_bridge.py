@@ -238,11 +238,12 @@ class NativeAntigravityTests(unittest.TestCase):
                 else:
                     first,result=run('First private task')
                 self.assertEqual(first.returncode,0,first.stderr)
-                skill=ROOT.parents[1]/'plugin/ctrlx/skills/file-links/SKILL.md'
-                rule=skill.read_text().split('\n---\n',1)[1].strip()
-                # The real native loader must send the always-on rule to the
-                # model, without a skill invocation or a CtrlX prompt reminder.
-                self.assertIn(json.dumps(rule,ensure_ascii=False)[1:-1],json.dumps(request_bodies,ensure_ascii=False))
+                for skill_name in ('file-links', 'swift-build'):
+                    skill=ROOT.parents[1]/'plugin/ctrlx/skills'/skill_name/'SKILL.md'
+                    rule=skill.read_text().split('\n---\n',1)[1].strip()
+                    # The real native loader must send the always-on rules to the
+                    # model, without a skill invocation or a CtrlX prompt reminder.
+                    self.assertIn(json.dumps(rule,ensure_ascii=False)[1:-1],json.dumps(request_bodies,ensure_ascii=False))
                 conversation=result['conversation_id']
                 first_answer='Same answer' if continue_count else 'Fixture answer '+str(2 if recover_error or question or permission else 1)
                 if permission:

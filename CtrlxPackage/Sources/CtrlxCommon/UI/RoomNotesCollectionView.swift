@@ -19,6 +19,7 @@
             let isEnabled: Bool
             let canChangeStatus: Bool
             let supportsStatus: Bool
+            let supportsPinning: Bool
             let hasTerminalSender: Bool
             let terminalAvailable: Bool
             let terminalCanSendImages: Bool
@@ -35,6 +36,7 @@
                     || isEnabled != other.isEnabled
                     || canChangeStatus != other.canChangeStatus
                     || supportsStatus != other.supportsStatus
+                    || supportsPinning != other.supportsPinning
                     || hasTerminalSender != other.hasTerminalSender
                     || terminalAvailable != other.terminalAvailable
                     || terminalCanSendImages != other.terminalCanSendImages
@@ -51,6 +53,7 @@
             let onSendToTerminal: (RoomNoteSummary) -> Void
             let onAdvance: (RoomNoteSummary) -> Void
             let onRevert: (RoomNoteSummary) -> Void
+            let onTogglePin: (RoomNoteSummary) -> Void
             let onDelete: (RoomNoteSummary) -> Void
         }
 
@@ -322,6 +325,17 @@
                 return true
             }
 
+            func performPinnedAccessibilityTogglePin(noteID: UUID, expectedPinned: Bool) -> Bool {
+                guard
+                    configuration.isEnabled,
+                    configuration.supportsPinning,
+                    let live = configuration.notes.first(where: { $0.id == noteID }),
+                    !live.isCompleted,
+                    live.isPinned == expectedPinned else { return false }
+                callbacks.onTogglePin(live)
+                return true
+            }
+
             @objc
             func handleContextMenuOpen(_ sender: NSMenuItem) {
                 guard let captured = sender.representedObject as? RoomNoteSummary, let live = resolveLiveNote(from: captured) else { return }
@@ -362,6 +376,17 @@
                     live.status == captured.status,
                     previousStatus(for: live) != nil else { return }
                 callbacks.onRevert(live)
+            }
+
+            @objc
+            func handleContextMenuTogglePin(_ sender: NSMenuItem) {
+                guard
+                    configuration.supportsPinning,
+                    let captured = sender.representedObject as? RoomNoteSummary,
+                    let live = resolveLiveNote(from: captured),
+                    !live.isCompleted,
+                    live.isPinned == captured.isPinned else { return }
+                callbacks.onTogglePin(live)
             }
 
             @objc
@@ -494,6 +519,8 @@
                     nextStatusTitle: next.actionTitle,
                     previousStatus: previous,
                     canChangeStatus: configuration.isEnabled && configuration.canChangeStatus,
+                    canPin: configuration.isEnabled && configuration.supportsPinning && !note.isCompleted,
+                    supportsPinning: configuration.supportsPinning,
                     hasTerminalSender: configuration.hasTerminalSender,
                     canSendToTerminal: configuration.isEnabled && canSendTerminal
                 )
@@ -506,7 +533,16 @@
                     actions: .init(
                         onOpen: { [weak self] in self?.callbacks.onOpen(note) },
                         onAdvance: { [weak self] in self?.callbacks.onAdvance(note) },
-                        onRevert: { [weak self] in self?.callbacks.onRevert(note) }
+                        onRevert: { [weak self] in self?.callbacks.onRevert(note) },
+                        onTogglePin: { [weak self] in
+                            guard
+                                let self,
+                                self.configuration.supportsPinning,
+                                let live = self.resolveLiveNote(from: note),
+                                !live.isCompleted,
+                                live.isPinned == note.isPinned else { return }
+                            self.callbacks.onTogglePin(live)
+                        }
                     )
                 )
             }
@@ -695,6 +731,8 @@
             let nextStatusTitle: String
             let previousStatus: RoomNoteStatus?
             let canChangeStatus: Bool
+            let canPin: Bool
+            let supportsPinning: Bool
             let hasTerminalSender: Bool
             let canSendToTerminal: Bool
         }
@@ -703,6 +741,7 @@
             let onOpen: () -> Void
             let onAdvance: () -> Void
             let onRevert: () -> Void
+            let onTogglePin: () -> Void
         }
 
         private static let palette: [NSColor] = [
@@ -722,7 +761,12 @@
         private static let caption2MediumFont = NSFont.systemFont(ofSize: 10, weight: .medium)
         private static let caption2SemiboldFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
         private static let statusSymbolConfig = NSImage.SymbolConfiguration(pointSize: 22, weight: .medium)
+        private static let pinSymbolConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
         private static let photoSymbolImage = NSImage(systemSymbolName: Symbols.photo.rawValue, accessibilityDescription: nil)
+        private static let pinSymbolImage = NSImage(systemSymbolName: Symbols.pin.rawValue, accessibilityDescription: nil)?
+            .withSymbolConfiguration(pinSymbolConfig)
+        private static let pinFillSymbolImage = NSImage(systemSymbolName: Symbols.pinFill.rawValue, accessibilityDescription: nil)?
+            .withSymbolConfiguration(pinSymbolConfig)
         private static let calendarSymbolImage = NSImage(systemSymbolName: Symbols.calendar.rawValue, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 10, weight: .regular))
         private static let revertSymbolImage = NSImage(systemSymbolName: Symbols.arrowUturnBackwardCircle.rawValue, accessibilityDescription: nil)?
@@ -736,6 +780,7 @@
 
         private let cardView = RoomNoteCardContainerView()
         private let accentBar = NSView()
+        private let pinButton = RoomNoteOverlayButton()
         private let pendingPill = NSView()
         private let pendingLabel = NSTextField(labelWithString: "Pending Acceptance")
         private let thumbSlot = NSView()
@@ -770,6 +815,11 @@
             accentBar.layer?.cornerRadius = 2
             accentBar.translatesAutoresizingMaskIntoConstraints = false
             cardView.addSubview(accentBar)
+
+            pinButton.translatesAutoresizingMaskIntoConstraints = false
+            pinButton.target = self
+            pinButton.action = #selector(handleTogglePin)
+            cardView.addSubview(pinButton)
 
             pendingPill.wantsLayer = true
             pendingPill.layer?.cornerRadius = 8
@@ -832,7 +882,7 @@
             thumbHeightConstraint = thumbHeight
             let previewToThumb = previewLabel.topAnchor.constraint(equalTo: thumbSlot.bottomAnchor, constant: 10)
             previewTopToThumbConstraint = previewToThumb
-            let previewToHeader = previewLabel.topAnchor.constraint(equalTo: accentBar.bottomAnchor, constant: 12)
+            let previewToHeader = previewLabel.topAnchor.constraint(equalTo: accentBar.bottomAnchor, constant: 16)
             previewTopToHeaderConstraint = previewToHeader
             let footerTrailing = footerRow.trailingAnchor.constraint(lessThanOrEqualTo: cardView.trailingAnchor, constant: -54)
             footerTrailingConstraint = footerTrailing
@@ -848,7 +898,13 @@
                 accentBar.widthAnchor.constraint(equalToConstant: 28),
                 accentBar.heightAnchor.constraint(equalToConstant: 4),
 
-                pendingPill.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -14),
+                pinButton.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -4),
+                pinButton.centerYAnchor.constraint(equalTo: accentBar.centerYAnchor),
+                pinButton.widthAnchor.constraint(equalToConstant: 32),
+                pinButton.heightAnchor.constraint(equalToConstant: 32),
+
+                pendingPill.trailingAnchor.constraint(equalTo: pinButton.leadingAnchor, constant: -4),
+                pendingPill.leadingAnchor.constraint(greaterThanOrEqualTo: accentBar.trailingAnchor, constant: 8),
                 pendingPill.centerYAnchor.constraint(equalTo: accentBar.centerYAnchor),
                 pendingLabel.leadingAnchor.constraint(equalTo: pendingPill.leadingAnchor, constant: 6),
                 pendingLabel.trailingAnchor.constraint(equalTo: pendingPill.trailingAnchor, constant: -6),
@@ -857,7 +913,7 @@
 
                 thumbSlot.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 14),
                 thumbSlot.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -14),
-                thumbSlot.topAnchor.constraint(equalTo: accentBar.bottomAnchor, constant: 12),
+                thumbSlot.topAnchor.constraint(equalTo: accentBar.bottomAnchor, constant: 16),
                 thumbHeight,
 
                 thumbImageView.leadingAnchor.constraint(equalTo: thumbSlot.leadingAnchor),
@@ -891,6 +947,9 @@
             cardView.interactiveChildrenProvider = { [weak self] in
                 guard let self else { return [] }
                 var children: [Any] = []
+                if !self.pinButton.isHidden {
+                    children.append(self.pinButton)
+                }
                 if !self.reminderBadge.isHidden {
                     children.append(self.reminderBadge)
                 }
@@ -933,6 +992,8 @@
             cardView.resetHover()
             cardView.resetPointerTracking()
             cardView.configureAccessibility(id: "", label: "", value: "", customActions: [])
+            pinButton.setAccessibilityIdentifier("")
+            pinButton.setAccessibilityValue("")
             revertButton.setAccessibilityIdentifier("")
             doneButton.setAccessibilityIdentifier("")
             reminderBadge.clearAccessibility()
@@ -949,6 +1010,8 @@
             cardView.resetPointerTracking()
             cardView.configureAccessibility(id: "", label: "", value: "", customActions: [])
             cardView.configureHandlers(onOpen: nil, menuProvider: nil)
+            pinButton.setAccessibilityIdentifier("")
+            pinButton.setAccessibilityValue("")
             revertButton.setAccessibilityIdentifier("")
             doneButton.setAccessibilityIdentifier("")
             reminderBadge.clearAccessibility()
@@ -976,6 +1039,24 @@
             }
 
             pendingPill.isHidden = note.status != .pendingAcceptance
+
+            if note.isCompleted {
+                pinButton.isHidden = true
+                pinButton.setAccessibilityIdentifier("")
+                pinButton.setAccessibilityValue("")
+            } else {
+                pinButton.isHidden = false
+                pinButton.image = note.isPinned ? Self.pinFillSymbolImage : Self.pinSymbolImage
+                pinButton.contentTintColor = note.isPinned ? .systemOrange : .secondaryLabelColor
+                pinButton.isEnabled = model.canPin
+                let pinTitle = note.isPinned ? "Unpin Note" : "Pin Note"
+                let pinHelp = model.supportsPinning ? pinTitle : "Update the Host Mac to pin Room notes."
+                pinButton.toolTip = pinHelp
+                pinButton.setAccessibilityIdentifier(model.isActive ? "agent-note-pin-\(note.id)" : "")
+                pinButton.setAccessibilityLabel(model.isActive ? pinTitle : "")
+                pinButton.setAccessibilityValue(model.isActive ? (note.isPinned ? "Pinned" : "Not pinned") : "")
+                pinButton.setAccessibilityHelp(model.isActive ? pinHelp : "")
+            }
 
             previewLabel.attributedStringValue = NSAttributedString(
                 string: note.preview,
@@ -1062,6 +1143,8 @@
                 nextStatusTitle: model.nextStatusTitle,
                 previousStatus: model.previousStatus,
                 canChangeStatus: model.canChangeStatus,
+                canPin: model.canPin,
+                supportsPinning: model.supportsPinning,
                 hasTerminalSender: model.hasTerminalSender,
                 canSendToTerminal: model.canSendToTerminal
             )
@@ -1077,6 +1160,9 @@
             }
             let note = model.note
             var value = note.status.title
+            if note.isPinned {
+                value += ", Pinned"
+            }
             if let date = note.reminderDate {
                 value += ", Reminder date: \(date.description)"
             }
@@ -1088,6 +1174,12 @@
             let pinnedNoteID = note.id
             let pinnedStatus = note.status
             let pinnedContentID = note.contentID
+            let pinnedState = note.isPinned
+            if !note.isCompleted, model.canPin {
+                customActions.append(NSAccessibilityCustomAction(name: note.isPinned ? "Unpin Note" : "Pin Note") { [weak coordinator] in
+                    coordinator?.performPinnedAccessibilityTogglePin(noteID: pinnedNoteID, expectedPinned: pinnedState) ?? false
+                })
+            }
             if let previous = model.previousStatus {
                 customActions.append(NSAccessibilityCustomAction(name: previous.revertActionTitle) { [weak coordinator] in
                     coordinator?.performPinnedAccessibilityRevert(noteID: pinnedNoteID, expectedStatus: pinnedStatus) ?? false
@@ -1231,6 +1323,7 @@
                     cardView.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.1).cgColor
                     cardView.layer?.borderWidth = 0.5
                 }
+                pinButton.updateBackdropColor()
                 revertButton.updateBackdropColor()
                 doneButton.updateBackdropColor()
             }
@@ -1275,6 +1368,22 @@
 
             menu.addItem(.separator())
 
+            if !capturedNote.isCompleted {
+                let pinItem = NSMenuItem(
+                    title: capturedNote.isPinned ? "Unpin Note" : "Pin Note",
+                    action: #selector(RoomNotesCollectionView.Coordinator.handleContextMenuTogglePin(_:)),
+                    keyEquivalent: ""
+                )
+                pinItem.target = coordinator
+                pinItem.representedObject = capturedNote
+                pinItem.image = NSImage(
+                    systemSymbolName: (capturedNote.isPinned ? Symbols.pinSlash : Symbols.pin).rawValue,
+                    accessibilityDescription: nil
+                )
+                pinItem.isEnabled = model.canPin
+                menu.addItem(pinItem)
+            }
+
             let advanceItem = NSMenuItem(
                 title: model.nextStatusTitle,
                 action: #selector(RoomNotesCollectionView.Coordinator.handleContextMenuAdvance(_:)),
@@ -1307,6 +1416,11 @@
             menu.addItem(deleteItem)
 
             return menu
+        }
+
+        @objc
+        private func handleTogglePin() {
+            currentActions?.onTogglePin()
         }
 
         @objc

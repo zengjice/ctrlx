@@ -11,6 +11,7 @@ enum SettingsSection: String {
     case behavior
     case recovery
     case cli
+    case swiftBuildQueue
     case tmux
     case diagnostics
     case appAppearance
@@ -85,6 +86,7 @@ struct SettingsSearchItem: Identifiable {
         .init(title: "Open rooms window on launch", tab: .general, section: .behavior),
         .init(title: "Show status bar", tab: .general, section: .behavior),
         .init(title: "Allow external CLI write commands", tab: .general, section: .cli, keywords: "cli socket operator script write automation 命令行 脚本 写入"),
+        .init(title: "Swift Build Queue", tab: .general, section: .swiftBuildQueue, keywords: "swift build xcodebuild swiftc compile queue parallel concurrency jobs threads 编译队列 编译 队列 并行 并行度 并发 线程 编译线程"),
         .init(title: "Auto-copy selected text", tab: .general, section: .behavior, keywords: "clipboard 复制"),
         .init(title: "Auto-sync tab titles from Agent sessions", tab: .general, section: .behavior, keywords: "auto rename tab title session name agent 自动 重命名 标题 会话 名称 标签页"),
         .init(title: "Open Quick Fork in split tab", tab: .general, section: .behavior, keywords: "quick fork in place split tab side by side 快速 分屏 分栏"),

@@ -1141,6 +1141,149 @@ struct AgentForkConfigurationTests {
         #expect(reusedADC?.providerID == "adc")
     }
 
+    @Test("AC-1 / D1 / D3: Mixed-version Host PluginPresentation controls Official vs CLI Auto label while Auto still submits nil")
+    func mixedVersionHostAutoMenuLabelCompatibility() throws {
+        // 1. Older Host JSON omits `defaultsToOfficialProvider` -> Viewer keeps "CLI default" wording.
+        let legacyJSON = Data("""
+        {
+          "pairId": "old-host",
+          "presentations": [
+            {
+              "id": "codex",
+              "version": "1.0.0",
+              "displayName": "Codex",
+              "shortName": "Codex",
+              "color": "#10a37f",
+              "providers": [
+                { "id": "openai", "name": "OpenAI (official login)", "kind": "official_subscription" },
+                { "id": "openai:c1", "name": "OpenAI · Work", "kind": "official_subscription" },
+                { "id": "gw", "name": "Gateway", "kind": "custom_api" }
+              ]
+            },
+            {
+              "id": "claude-code",
+              "version": "1.0.0",
+              "displayName": "Claude Code",
+              "shortName": "Claude",
+              "color": "#cb6f3a",
+              "providers": [
+                { "id": "anthropic", "name": "Anthropic (official login)", "kind": "official_subscription" }
+              ],
+              "defaultProviderID": "anthropic"
+            }
+          ]
+        }
+        """.utf8)
+        let legacyMsg = try JSONDecoder().decode(PluginPresentationsMessage.self, from: legacyJSON)
+        let store = RoomStore()
+        store.handlePluginPresentations(legacyMsg)
+        let oldCodex = try #require(store.launchAgents(for: "old-host").first { $0.id == "codex" })
+        #expect(!oldCodex.defaultsToOfficialProvider)
+        #expect(AgentLaunchProviderPicker.autoMenuLabel(for: oldCodex) == "Auto (Project binding / CLI default)")
+        #expect(oldCodex.initialProviderID == nil)
+        #expect(oldCodex.providerID(for: nil) == nil)
+        let oldClaude = try #require(store.launchAgents(for: "old-host").first { $0.id == "claude-code" })
+        #expect(!oldClaude.defaultsToOfficialProvider)
+        #expect(AgentLaunchProviderPicker.autoMenuLabel(for: oldClaude) == "Auto (Project binding or Anthropic (official login))")
+
+        // 2. New Host advertises `defaultsToOfficialProvider: true` for built-in Official agents and `false` for Traex.
+        let newPresentations = PluginPresentationsMessage(
+            pairId: "new-host",
+            presentations: [
+                PluginPresentation(
+                    id: "codex",
+                    version: "1.0.0",
+                    displayName: "Codex",
+                    shortName: "Codex",
+                    color: "#10a37f",
+                    providers: [
+                        .init(id: "openai", name: "OpenAI (official login)", kind: .officialSubscription, subtitle: "98% left (7d)"),
+                        .init(id: "openai:c1", name: "OpenAI · Gravtice", kind: .officialSubscription, subtitle: "100% left (7d)"),
+                        .init(id: "ark", name: "volcengine ark", kind: .customAPI, storageBadge: "Vault · Touch ID"),
+                    ],
+                    defaultProviderID: nil,
+                    defaultsToOfficialProvider: true
+                ),
+                PluginPresentation(
+                    id: "claude-code",
+                    version: "1.0.0",
+                    displayName: "Claude Code",
+                    shortName: "Claude",
+                    color: "#cb6f3a",
+                    providers: [
+                        .init(id: "anthropic", name: "Anthropic (official login)", kind: .officialSubscription),
+                    ],
+                    defaultProviderID: "anthropic",
+                    defaultsToOfficialProvider: true
+                ),
+                PluginPresentation(
+                    id: "antigravity",
+                    version: "1.0.0",
+                    displayName: "Antigravity",
+                    shortName: "Antigravity",
+                    color: "#4285f4",
+                    providers: [
+                        .init(id: "google", name: "Google (official login)", kind: .officialSubscription),
+                        .init(id: "google:g1", name: "Google · Work", kind: .officialSubscription),
+                        .init(id: "adc", name: "Application Default Credentials (ADC)"),
+                    ],
+                    defaultProviderID: "google:g1",
+                    defaultsToOfficialProvider: true
+                ),
+                PluginPresentation(
+                    id: "traex",
+                    version: "1.0.0",
+                    displayName: "Traex",
+                    shortName: "Traex",
+                    color: "#666666",
+                    providers: [
+                        .init(id: "team", name: "Team", kind: .customAPI),
+                    ],
+                    defaultProviderID: nil,
+                    defaultsToOfficialProvider: false
+                ),
+            ]
+        )
+        let encodedNew = try JSONEncoder().encode(newPresentations)
+        let decodedNew = try JSONDecoder().decode(PluginPresentationsMessage.self, from: encodedNew)
+        store.handlePluginPresentations(decodedNew)
+
+        let newCodex = try #require(store.launchAgents(for: "new-host").first { $0.id == "codex" })
+        #expect(newCodex.defaultsToOfficialProvider)
+        #expect(AgentLaunchProviderPicker.autoMenuLabel(for: newCodex) == "Auto (Project binding / Official default)")
+        #expect(newCodex.initialProviderID == nil)
+
+        // D3=A: Explicitly saved built-in Official default also displays the concise "Official default" label.
+        let newClaude = try #require(store.launchAgents(for: "new-host").first { $0.id == "claude-code" })
+        #expect(newClaude.defaultsToOfficialProvider)
+        #expect(AgentLaunchProviderPicker.autoMenuLabel(for: newClaude) == "Auto (Project binding / Official default)")
+
+        // Managed sub-account, custom API, and ADC defaults still name the concrete default provider.
+        let newAgy = try #require(store.launchAgents(for: "new-host").first { $0.id == "antigravity" })
+        #expect(AgentLaunchProviderPicker.autoMenuLabel(for: newAgy) == "Auto (Project binding or Google · Work)")
+        let agyADC = RoomLaunchAgent(
+            id: "antigravity",
+            name: "Antigravity",
+            providers: newAgy.providers,
+            defaultProviderID: "adc",
+            defaultsToOfficialProvider: true
+        )
+        #expect(AgentLaunchProviderPicker.autoMenuLabel(for: agyADC) == "Auto (Project binding or Application Default Credentials (ADC))")
+        let codexCustom = RoomLaunchAgent(
+            id: "codex",
+            name: "Codex",
+            providers: newCodex.providers,
+            defaultProviderID: "ark",
+            defaultsToOfficialProvider: true
+        )
+        #expect(AgentLaunchProviderPicker.autoMenuLabel(for: codexCustom) == "Auto (Project binding or volcengine ark)")
+
+        // Traex (no built-in Official login) keeps "CLI default".
+        let newTraex = try #require(store.launchAgents(for: "new-host").first { $0.id == "traex" })
+        #expect(!newTraex.defaultsToOfficialProvider)
+        #expect(AgentLaunchProviderPicker.autoMenuLabel(for: newTraex) == "Auto (Project binding / CLI default)")
+    }
+
     #if os(macOS)
         @Test("AgentHandoffDeliveryBanner renders cleanly across all delivery statuses")
         func deliveryBannerRendersAllStatuses() {

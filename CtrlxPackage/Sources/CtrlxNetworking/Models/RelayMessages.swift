@@ -91,6 +91,7 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsRoomNoteCompletion: Bool?
     public let supportsRoomNoteStatus: Bool?
     public let supportsRoomNoteDates: Bool?
+    public let supportsRoomNotePinning: Bool?
     public let supportsRoomNoteSync: Bool?
     public let supportsRoomNoteCatalog: Bool?
     /// nil on older Hosts; published once per repository, rather than per pane.
@@ -193,6 +194,14 @@ public struct SessionStateMessage: Codable, Sendable {
     public let unreadCompletedWorkflowWatermark: UInt64?
     public let supportsArchivedAgents: Bool?
     public let archivedAgentsRevision: UUID?
+    /// Host supports self-hosted Primary Host `ManageWorkspaceProjects` E2EE storage.
+    public let supportsWorkspaceProjects: Bool?
+    /// Monotonic revision of Host-local Projects (self-hosted open mode invalidation).
+    public let workspaceProjectsRevision: Int?
+    /// Independent Project / cross-Host workflow capability version (preserving v16 single-Host wire).
+    public let projectWorkflowProtocolVersion: Int?
+    /// Host supports cross-Host read-only remote workflow model & effort lookup.
+    public let supportsRemoteWorkflowModels: Bool?
 
     public var fileTabs: [HostFileTab]? {
         guard legacyFileTabs != nil || independentResources != nil else { return nil }
@@ -232,6 +241,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsRoomNoteCompletion
         case supportsRoomNoteStatus
         case supportsRoomNoteDates
+        case supportsRoomNotePinning
         case supportsRoomNoteSync
         case supportsRoomNoteCatalog
         case worktreeRepositories
@@ -304,6 +314,10 @@ public struct SessionStateMessage: Codable, Sendable {
         case unreadCompletedWorkflowWatermark
         case supportsArchivedAgents
         case archivedAgentsRevision
+        case supportsWorkspaceProjects
+        case workspaceProjectsRevision
+        case projectWorkflowProtocolVersion
+        case supportsRemoteWorkflowModels
     }
 
     public init(
@@ -383,6 +397,7 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsRoomNoteCompletion: Bool? = nil,
         supportsRoomNoteStatus: Bool? = nil,
         supportsRoomNoteDates: Bool? = nil,
+        supportsRoomNotePinning: Bool? = nil,
         supportsRoomNoteSync: Bool? = nil,
         supportsRoomNoteCatalog: Bool? = nil,
         supportsRemotePaneCapture: Bool? = nil,
@@ -399,7 +414,11 @@ public struct SessionStateMessage: Codable, Sendable {
         unreadCompletedWorkflowCount: Int? = nil,
         unreadCompletedWorkflowWatermark: UInt64? = nil,
         supportsArchivedAgents: Bool? = nil,
-        archivedAgentsRevision: UUID? = nil
+        archivedAgentsRevision: UUID? = nil,
+        supportsWorkspaceProjects: Bool? = nil,
+        workspaceProjectsRevision: Int? = nil,
+        projectWorkflowProtocolVersion: Int? = nil,
+        supportsRemoteWorkflowModels: Bool? = nil
     ) {
         self.independentResources = independentResources
         self.supportsResourceAuthorization = supportsResourceAuthorization
@@ -421,6 +440,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsRoomNoteCompletion = supportsRoomNoteCompletion
         self.supportsRoomNoteStatus = supportsRoomNoteStatus
         self.supportsRoomNoteDates = supportsRoomNoteDates
+        self.supportsRoomNotePinning = supportsRoomNotePinning
         self.supportsRoomNoteSync = supportsRoomNoteSync
         self.supportsRoomNoteCatalog = supportsRoomNoteCatalog
         self.agentTabMoves = agentTabMoves
@@ -495,6 +515,10 @@ public struct SessionStateMessage: Codable, Sendable {
         self.unreadCompletedWorkflowWatermark = unreadCompletedWorkflowWatermark
         self.supportsArchivedAgents = supportsArchivedAgents
         self.archivedAgentsRevision = archivedAgentsRevision
+        self.supportsWorkspaceProjects = supportsWorkspaceProjects
+        self.workspaceProjectsRevision = workspaceProjectsRevision
+        self.projectWorkflowProtocolVersion = projectWorkflowProtocolVersion
+        self.supportsRemoteWorkflowModels = supportsRemoteWorkflowModels
     }
 
     /// Returns a copy with the `pairId` replaced. Centralises the per-connection
@@ -735,6 +759,7 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsRoomNoteCompletion: supportsRoomNoteCompletion,
             supportsRoomNoteStatus: supportsRoomNoteStatus,
             supportsRoomNoteDates: supportsRoomNoteDates,
+            supportsRoomNotePinning: supportsRoomNotePinning,
             supportsRoomNoteSync: supportsRoomNoteSync,
             supportsRoomNoteCatalog: supportsRoomNoteCatalog,
             supportsRemotePaneCapture: supportsRemotePaneCapture,
@@ -751,7 +776,11 @@ public struct SessionStateMessage: Codable, Sendable {
             unreadCompletedWorkflowCount: unreadCompletedWorkflowCount,
             unreadCompletedWorkflowWatermark: unreadCompletedWorkflowWatermark,
             supportsArchivedAgents: supportsArchivedAgents,
-            archivedAgentsRevision: archivedAgentsRevision
+            archivedAgentsRevision: archivedAgentsRevision,
+            supportsWorkspaceProjects: supportsWorkspaceProjects,
+            workspaceProjectsRevision: workspaceProjectsRevision,
+            projectWorkflowProtocolVersion: projectWorkflowProtocolVersion,
+            supportsRemoteWorkflowModels: supportsRemoteWorkflowModels
         )
     }
 }

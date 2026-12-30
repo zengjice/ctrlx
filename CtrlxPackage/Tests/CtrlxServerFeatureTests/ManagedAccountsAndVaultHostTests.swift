@@ -2,7 +2,7 @@
     import AntigravityPluginCore
     import AppKit
     import ClaudeCodePluginCore
-    import CodexPluginCore
+    @testable import CodexPluginCore
     @testable import CtrlxCommon
     import CtrlxEncryption
     import CtrlxNetworking
@@ -2056,26 +2056,49 @@
 
         @Test
         func agentLaunchProviderPickerAutoLabelDoesNotShowGlobalDefaultQuota() {
-            let withDefault = RoomLaunchAgent(
+            let providers: [AgentProviderOption] = [
+                .init(id: "openai", name: "OpenAI (official login)", kind: .officialSubscription, subtitle: "98% left (7d)"),
+                .init(id: "openai:c1", name: "OpenAI · Work", kind: .officialSubscription, subtitle: "84% left (7d)"),
+                .init(id: "openrouter", name: "OpenRouter", kind: .customAPI, storageBadge: "Vault · Touch ID"),
+            ]
+            let withManagedDefault = RoomLaunchAgent(
                 id: "codex",
                 name: "Codex",
-                providers: [
-                    .init(id: "openai:c1", name: "OpenAI · Work", kind: .officialSubscription, subtitle: "84% left (7d)"),
-                    .init(id: "openrouter", name: "OpenRouter", kind: .customAPI, storageBadge: "Vault · Touch ID"),
-                ],
-                defaultProviderID: "openai:c1"
+                providers: providers,
+                defaultProviderID: "openai:c1",
+                defaultsToOfficialProvider: true
             )
-            let autoWithDefault = AgentLaunchProviderPicker.autoMenuLabel(for: withDefault)
+            let autoWithDefault = AgentLaunchProviderPicker.autoMenuLabel(for: withManagedDefault)
             #expect(autoWithDefault == "Auto (Project binding or OpenAI · Work)")
             #expect(!autoWithDefault.contains("84% left"))
 
-            let withoutDefault = RoomLaunchAgent(
+            // New Host (defaultsToOfficialProvider: true): both nil and built-in official use "Official default".
+            let unconfiguredNewHost = RoomLaunchAgent(
                 id: "codex",
                 name: "Codex",
-                providers: withDefault.providers,
-                defaultProviderID: nil
+                providers: providers,
+                defaultProviderID: nil,
+                defaultsToOfficialProvider: true
             )
-            #expect(AgentLaunchProviderPicker.autoMenuLabel(for: withoutDefault) == "Auto (Project binding / CLI default)")
+            #expect(AgentLaunchProviderPicker.autoMenuLabel(for: unconfiguredNewHost) == "Auto (Project binding / Official default)")
+            let explicitOfficialNewHost = RoomLaunchAgent(
+                id: "codex",
+                name: "Codex",
+                providers: providers,
+                defaultProviderID: "openai",
+                defaultsToOfficialProvider: true
+            )
+            #expect(AgentLaunchProviderPicker.autoMenuLabel(for: explicitOfficialNewHost) == "Auto (Project binding / Official default)")
+
+            // Older Host (defaultsToOfficialProvider: false) preserves "CLI default" wording.
+            let unconfiguredOldHost = RoomLaunchAgent(
+                id: "codex",
+                name: "Codex",
+                providers: providers,
+                defaultProviderID: nil,
+                defaultsToOfficialProvider: false
+            )
+            #expect(AgentLaunchProviderPicker.autoMenuLabel(for: unconfiguredOldHost) == "Auto (Project binding / CLI default)")
         }
 
         // MARK: - R05c: Open Settings Form Ordinary Edit Preserves Externally Cleared CLI Default
@@ -5231,7 +5254,7 @@
 
                 // 2. Open AgentsSettingsView on untouched Antigravity (defaultProviderID == nil):
                 //    zero disk writes on open, Picker hides "Current CLI configuration" & "ADC",
-                //    shows implicit-native notice + explicit "Use Google (official login)" button,
+                //    shows Official login directly without redundant native-CLI notice/button,
                 //    and hides "Current CLI configuration" Model Shortcuts row.
                 let drafts = SettingsDrafts()
                 drafts.selectedPluginID = "antigravity"
@@ -5244,7 +5267,11 @@
                 defer { window.close() }
 
                 for _ in 0..<80 {
-                    if allNodes(host).contains(where: { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity" }) {
+                    host.layoutSubtreeIfNeeded()
+                    host.window?.layoutIfNeeded()
+                    let values = allTextValues(host)
+                    if allNodes(host).contains(where: { attr("accessibilityIdentifier", $0) == "agentDefaultProvider-antigravity" })
+                        && (values.contains("Available") || values.contains("Not found")) {
                         break
                     }
                     try await Task.sleep(for: .milliseconds(25))
@@ -5318,92 +5345,51 @@
                 })
 
                 let textsBefore = allTextValues(host)
-                #expect(textsBefore.contains { $0.contains("Not explicitly configured") })
+                #expect(!textsBefore.contains { $0.contains("Not explicitly configured") })
+                #expect(!accessibilityNodes(host).contains { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity" })
                 #expect(!textsBefore.contains { $0.contains("Application Default Credentials (ADC)") })
                 #expect(!textsBefore.contains("Default model shortcuts for Current CLI configuration"))
                 #expect(textsBefore.contains("Default model shortcuts for Google (official login)"))
 
-                // 3. Wait for loadSettings() to finish (`isLoaded == true`, shown by CLI status text),
-                //    then test failure rollback: clicking explicit official button while registry throws
-                //    restores implicit-native UI & shows error.
-                for _ in 0..<120 {
-                    host.layoutSubtreeIfNeeded()
-                    host.window?.layoutIfNeeded()
-                    let values = allTextValues(host)
-                    if values.contains("Available") || values.contains("Not found") {
-                        break
-                    }
-                    try await Task.sleep(for: .milliseconds(25))
+                // 3. Failure rollback when persisting a default provider switch keeps prior committed default untouched.
+                await #expect(throws: Error.self) {
+                    try await coordinator.setDefaultProviderSelection(pluginID: "antigravity", providerID: "google")
                 }
-                let useOfficialBtn = try #require(
-                    accessibilityNodes(host).first {
-                        attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity"
-                            && attr("accessibilityRole", $0) == NSAccessibility.Role.button.rawValue
-                    } ?? accessibilityNodes(host).first {
-                        attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity"
-                    }
-                )
-                #expect(press(useOfficialBtn))
-                for _ in 0..<120 {
-                    host.layoutSubtreeIfNeeded()
-                    if allTextValues(host).contains(where: { $0.contains("Injected registry write failure") }) {
-                        break
-                    }
-                    try await Task.sleep(for: .milliseconds(25))
-                }
-                #expect(allTextValues(host).contains { $0.contains("Injected registry write failure") })
-                #expect(accessibilityNodes(host).contains { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity" })
                 #expect(coordinator.enrichedProviderPresentation(id: "antigravity").defaultProviderID == nil)
 
-                // 4. Success: clicking explicit official button persists default == "google" and hides implicit-native notice/button.
+                // 4. Success: persisting default == "google" succeeds cleanly once registry is writable.
                 failSetDefault.setValue(false)
-                let retryBtn = try #require(
-                    accessibilityNodes(host).first {
-                        attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity"
-                            && attr("accessibilityRole", $0) == NSAccessibility.Role.button.rawValue
-                    } ?? accessibilityNodes(host).first {
-                        attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity"
-                    }
-                )
-                #expect(press(retryBtn))
-                for _ in 0..<120 {
-                    host.layoutSubtreeIfNeeded()
-                    host.window?.layoutIfNeeded()
-                    if coordinator.enrichedProviderPresentation(id: "antigravity").defaultProviderID == "google"
-                        && !accessibilityNodes(host).contains(where: { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity" }) {
-                        break
-                    }
-                    try await Task.sleep(for: .milliseconds(25))
-                }
+                try await coordinator.setDefaultProviderSelection(pluginID: "antigravity", providerID: "google")
                 #expect(coordinator.enrichedProviderPresentation(id: "antigravity").defaultProviderID == "google")
-                #expect(!accessibilityNodes(host).contains { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-antigravity" })
 
-                // 5. R04: Codex and Claude Code also show implicit-native notice & explicit Official button when unconfigured,
-                //    with zero disk writes on open, persist on click, and accurate delete-provider confirmation copy.
+                // 5. AC-6: Delete-default-provider confirmation copy references Official login for built-in Official
+                //    agents and keeps "the current CLI configuration" for Traex.
                 #expect(AgentsSettingsView.deleteProviderConfirmationMessage(
                     providerName: "OpenRouter",
                     pluginID: "codex",
                     builtInProvider: CodexSettings.builtInProvider
-                ).contains("your native codex CLI environment"))
+                ).contains("OpenAI (official login)"))
                 #expect(AgentsSettingsView.deleteProviderConfirmationMessage(
                     providerName: "DeepSeek",
                     pluginID: "claude-code",
                     builtInProvider: ClaudeCodeSettings.builtInProvider
-                ).contains("your native claude CLI environment"))
+                ).contains("Anthropic (official login)"))
                 #expect(AgentsSettingsView.deleteProviderConfirmationMessage(
                     providerName: "Gateway",
                     pluginID: "antigravity",
                     builtInProvider: AntigravitySettings.builtInProvider
-                ).contains("your native agy CLI environment"))
+                ).contains("Google (official login)"))
                 #expect(AgentsSettingsView.deleteProviderConfirmationMessage(
                     providerName: "Team",
                     pluginID: "traex",
                     builtInProvider: nil
                 ).contains("the current CLI configuration"))
 
-                for (targetPluginID, cliName, officialID) in [
-                    ("codex", "codex", "openai"),
-                    ("claude-code", "claude", "anthropic"),
+                // Codex and Claude Code open with zero disk writes, display Official login directly,
+                // and do not render the removed native-CLI notice or redundant Official button.
+                for (targetPluginID, expectedTitle) in [
+                    ("codex", "OpenAI (official login)"),
+                    ("claude-code", "Anthropic (official login)"),
                 ] {
                     let pluginSettingsURL = root.appendingPathComponent("plugins/\(targetPluginID)/settings.json")
                     #expect(!fm.fileExists(atPath: pluginSettingsURL.path))
@@ -5412,40 +5398,22 @@
                         host.layoutSubtreeIfNeeded()
                         host.window?.layoutIfNeeded()
                         let values = allTextValues(host)
-                        if accessibilityNodes(host).contains(where: { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-\(targetPluginID)" })
+                        if accessibilityNodes(host).contains(where: { attr("accessibilityIdentifier", $0) == "agentDefaultProvider-\(targetPluginID)" })
                             && (values.contains("Available") || values.contains("Not found")) {
                             break
                         }
                         try await Task.sleep(for: .milliseconds(25))
                     }
                     #expect(!fm.fileExists(atPath: pluginSettingsURL.path))
-                    #expect(allTextValues(host).contains { $0.contains("follow your native \(cliName) CLI environment") })
-                    #expect(coordinator.enrichedProviderPresentation(id: targetPluginID).defaultProviderID == nil)
-
-                    let officialBtn = try #require(
-                        accessibilityNodes(host).first {
-                            attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-\(targetPluginID)"
-                                && attr("accessibilityRole", $0) == NSAccessibility.Role.button.rawValue
-                        } ?? accessibilityNodes(host).first {
-                            attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-\(targetPluginID)"
-                        }
-                    )
-                    #expect(press(officialBtn))
-                    for _ in 0..<120 {
-                        host.layoutSubtreeIfNeeded()
-                        host.window?.layoutIfNeeded()
-                        if coordinator.enrichedProviderPresentation(id: targetPluginID).defaultProviderID == officialID
-                            && !accessibilityNodes(host).contains(where: { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-\(targetPluginID)" }) {
-                            break
-                        }
-                        try await Task.sleep(for: .milliseconds(25))
-                    }
-                    #expect(coordinator.enrichedProviderPresentation(id: targetPluginID).defaultProviderID == officialID)
+                    let picker = try #require(accessibilityNodes(host).first { attr("accessibilityIdentifier", $0) == "agentDefaultProvider-\(targetPluginID)" })
+                    #expect(attr("accessibilityValue", picker) == expectedTitle)
+                    #expect(!allTextValues(host).contains { $0.contains("Not explicitly configured") })
                     #expect(!accessibilityNodes(host).contains { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-\(targetPluginID)" })
+                    #expect(coordinator.enrichedProviderPresentation(id: targetPluginID).defaultProviderID == nil)
                 }
 
                 // 6. Traex (no built-in Official) retains "Current CLI configuration" in both Launch Default Provider and Model Shortcuts
-                //    and does NOT show the implicit-native Official button.
+                //    and does NOT show the Official default button.
                 drafts.selectedPluginID = "traex"
                 for _ in 0..<60 {
                     host.layoutSubtreeIfNeeded()
@@ -5458,6 +5426,544 @@
                 #expect(attr("accessibilityValue", traexPickerNode) == "Current CLI configuration")
                 #expect(!accessibilityNodes(host).contains { attr("accessibilityIdentifier", $0) == "agentUseOfficialDefault-traex" })
                 #expect(allTextValues(host).contains("Default model shortcuts for Current CLI configuration"))
+            }
+        }
+
+        @Test("D1 / D3 / Model catalog: Host advertises official-default capability, non-POSIX shells report offline CLI hint, and pre-launch model queries match actual launch account")
+        func officialDefaultHostCapabilityNonPosixShellAndPrelaunchModels() async throws {
+            let root = URL(fileURLWithPath: "/tmp/cx-offdef-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            let boundDir = root.appendingPathComponent("bound", isDirectory: true)
+            try FileManager.default.createDirectory(at: boundDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let c1 = try registry.allocateAccount(pluginID: "codex", alias: "Work")
+            try registry.registerAccount(c1)
+            try registry.bindProject(pluginID: "codex", directory: boundDir.path, identifier: c1.id)
+
+            let seenCodexDiscoveryArgs = LockIsolated<[[String]]>([])
+            let seenCodexDiscoveryEnv = LockIsolated<[[String: String]]>([])
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[RoomDirectoryClient.self].resolve = { $0 }
+                $0[LoginShellPath.self] = .testValue
+                $0[WorkspaceAgentProcessClient.self].version = { path in
+                    path.contains("codex") ? "codex-cli 0.165.1" : "1.6.4"
+                }
+                $0[AgentResumeExecutableClient.self].resolve = { _, configured in "/fixture/\(configured)" }
+                $0[AgentCLIClient.self].inspect = { agent, _ in
+                    .available(
+                        path: "/fixture/\(agent.rawValue)",
+                        version: agent == .codex ? "codex-cli 0.165.1" : "1.6.4"
+                    )
+                }
+                $0[ProcessRunner.self].run = { _, args, _, _ in
+                    if args == ["--version"] {
+                        return ProcessResult(exitCode: 0, stdout: Data("1.6.4\n".utf8), stderr: Data())
+                    }
+                    return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                }
+                $0[ProcessRunner.self].runWithExactEnvironment = { _, arguments, environment, _, _, _ in
+                    if arguments.contains("/fixture/codex") {
+                        seenCodexDiscoveryArgs.withValue { $0.append(arguments) }
+                        seenCodexDiscoveryEnv.withValue { $0.append(environment) }
+                        return ProcessResult(
+                            exitCode: 0,
+                            stdout: Data(#"{"models":[{"slug":"gpt-5.4","display_name":"GPT-5.4","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}"#.utf8),
+                            stderr: Data()
+                        )
+                    }
+                    return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                }
+            } operation: {
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state"))
+                let pluginReg = PluginRegistry()
+                pluginReg.installCoreForTesting("antigravity", core: AntigravityPluginCore(sidecar: StubAntigravitySidecar()))
+                for id in ["codex", "claude-code", "traex"] {
+                    await pluginReg.enable(id, host: MockPluginHost(), env: PluginEnv(
+                        pluginRoot: root.appendingPathComponent("plugin-\(id)"),
+                        stateDir: root.appendingPathComponent("state-\(id)"),
+                        appVersion: "test",
+                        settings: Data("{}".utf8),
+                        marketplaceSource: root
+                    ))
+                }
+                coordinator.pluginRegistry = pluginReg
+                defer {
+                    Task {
+                        for id in ["codex", "claude-code", "antigravity", "traex"] {
+                            await pluginReg.disable(id)
+                        }
+                    }
+                }
+
+                // 1. Decision 1: Host advertises `defaultsToOfficialProvider` strictly for built-in Official plugins.
+                let agents = coordinator.localAgentLaunchAgents()
+                #expect(agents.first { $0.id == "codex" }?.defaultsToOfficialProvider == true)
+                #expect(agents.first { $0.id == "claude-code" }?.defaultsToOfficialProvider == true)
+                #expect(agents.first { $0.id == "antigravity" }?.defaultsToOfficialProvider == true)
+                #expect(agents.first { $0.id == "traex" }?.defaultsToOfficialProvider == false)
+
+                // 2. Decision 3: Non-POSIX shells (fish, nu) fail before launch on Official default with offline `ctrlx agent run` hint.
+                let codexCore = try #require(pluginReg.core("codex"))
+                let codexPrep = try await RoomLaunchPreparation.prepare(
+                    path: root.path,
+                    pluginID: "codex",
+                    requireAgentLaunch: true,
+                    core: codexCore,
+                    providerID: nil
+                )
+                for shell in ["/opt/homebrew/bin/fish", "/opt/homebrew/bin/nu"] {
+                    do {
+                        _ = try codexPrep.agentLaunch(shell: shell, tmuxExecutable: "/opt/homebrew/bin/tmux")
+                        Issue.record("Expected unsupportedShell error for \(shell)")
+                    } catch let error as RoomLaunchPreparation.LaunchError {
+                        let message = error.localizedDescription
+                        #expect(message.contains(shell))
+                        #expect(message.contains("ctrlx agent run"))
+                    }
+                }
+
+                // 3. Model catalog consistency: unconfigured pre-launch resolution maps Codex/Claude/Antigravity to
+                //    built-in Official ("openai"/"anthropic"/"google"), honors `--here` bindings, leaves Traex at nil,
+                //    and fails closed on deleted custom default or corrupt accounts.json.
+                #expect(try coordinator.resolvedPrelaunchModelProviderID(pluginID: "codex", requestedProviderID: nil) == "openai")
+                #expect(try coordinator.resolvedPrelaunchModelProviderID(pluginID: "claude-code", requestedProviderID: nil) == "anthropic")
+                #expect(try coordinator.resolvedPrelaunchModelProviderID(pluginID: "antigravity", requestedProviderID: nil) == "google")
+                #expect(try coordinator.resolvedPrelaunchModelProviderID(pluginID: "traex", requestedProviderID: nil) == nil)
+                #expect(try coordinator.resolvedPrelaunchModelProviderID(
+                    pluginID: "codex",
+                    requestedProviderID: nil,
+                    workingDirectory: boundDir.path
+                ) == c1.providerID)
+
+                // Verify workflowLaunchCatalog & validateOrbieLaunchModel actually query Codex Official (`-c model_provider="openai"`).
+                let catalog = try await coordinator.workflowLaunchCatalog(pluginID: "codex", providerID: nil, refresh: true)
+                #expect(catalog.models?.map(\.id) == ["gpt-5.4"])
+                let lastArgs = try #require(seenCodexDiscoveryArgs.value.last)
+                #expect(lastArgs.contains(#"model_provider="openai""#))
+                let validated = try await coordinator.validateOrbieLaunchModel(
+                    pluginID: "codex",
+                    providerID: nil,
+                    workingDirectory: boundDir.path,
+                    selection: .init(model: "gpt-5.4", effort: "high")
+                )
+                #expect(validated == .init(model: "gpt-5.4", effort: "high"))
+                #expect(seenCodexDiscoveryEnv.value.last?["CODEX_HOME"] == c1.path)
+
+                // Fail-closed: Deleted custom defaultProviderID fails validation instead of silently querying Official.
+                #expect(await coordinator.setPluginSettings(
+                    id: "codex",
+                    try JSONEncoder().encode(CodexSettings(defaultProviderID: "removed-custom"))
+                ) == nil)
+                await #expect(throws: Error.self) {
+                    _ = try await coordinator.validateOrbieLaunchModel(
+                        pluginID: "codex",
+                        providerID: nil,
+                        selection: .init(model: "gpt-5.4", effort: "high")
+                    )
+                }
+
+                // Fail-closed: Corrupt accounts.json fails pre-launch model resolution.
+                #expect(await coordinator.setPluginSettings(id: "codex", Data("{}".utf8)) == nil)
+                try Data("{ bad json".utf8).write(to: registry.accountsFileURL, options: .atomic)
+                #expect(throws: Error.self) {
+                    _ = try coordinator.resolvedPrelaunchModelProviderID(
+                        pluginID: "codex",
+                        requestedProviderID: nil,
+                        workingDirectory: boundDir.path
+                    )
+                }
+            }
+        }
+
+        @Test("R01 / R03 / R04: Host fails closed on 0-byte/corrupt settings, workflow launch catalog honors bound workingDirectory, and Traex warms nil-provider cache")
+        func r01R03R04HostCorruptSettingsWorkflowBoundCatalogAndTraexCacheWarming() async throws {
+            let root = URL(fileURLWithPath: "/tmp/cx-r0134-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            let boundDir = root.appendingPathComponent("bound", isDirectory: true)
+            try FileManager.default.createDirectory(at: boundDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let c1 = try registry.allocateAccount(pluginID: "codex", alias: "BoundWork")
+            try registry.registerAccount(c1)
+            try registry.bindProject(pluginID: "codex", directory: boundDir.path, identifier: c1.id)
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[RoomDirectoryClient.self].resolve = { $0 }
+                $0[LoginShellPath.self] = .testValue
+                $0[WorkspaceAgentProcessClient.self].version = { path in
+                    (path.contains("codex") || path.contains("traex")) ? "codex-cli 0.165.1" : "1.6.4"
+                }
+                $0[AgentResumeExecutableClient.self].resolve = { _, configured in "/fixture/\(configured)" }
+                $0[AgentCLIClient.self].inspect = { agent, _ in
+                    .available(
+                        path: "/fixture/\(agent.rawValue)",
+                        version: agent == .codex ? "codex-cli 0.165.1" : "1.6.4"
+                    )
+                }
+                $0[ProcessRunner.self].run = { _, args, _, _ in
+                    if args == ["--version"] {
+                        return ProcessResult(exitCode: 0, stdout: Data("1.6.4\n".utf8), stderr: Data())
+                    }
+                    return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                }
+                $0[ProcessRunner.self].runWithExactEnvironment = { _, arguments, environment, _, _, _ in
+                    if arguments.contains("/fixture/codex") {
+                        let slug = (environment["CODEX_HOME"] == c1.path) ? "bound-c1-model" : "official-model"
+                        return ProcessResult(
+                            exitCode: 0,
+                            stdout: Data(#"{"models":[{"slug":"\#(slug)","display_name":"\#(slug)","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}"#.utf8),
+                            stderr: Data()
+                        )
+                    }
+                    if arguments.contains("/fixture/traex") {
+                        return ProcessResult(
+                            exitCode: 0,
+                            stdout: Data(#"{"models":[{"slug":"traex-model-1","display_name":"Traex Model","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}"#.utf8),
+                            stderr: Data()
+                        )
+                    }
+                    return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                }
+            } operation: {
+                let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state"))
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = paths
+                let pluginReg = PluginRegistry()
+                pluginReg.installCoreForTesting("antigravity", core: AntigravityPluginCore(sidecar: StubAntigravitySidecar()))
+                for id in ["codex", "claude-code", "traex"] {
+                    await pluginReg.enable(id, host: MockPluginHost(), env: PluginEnv(
+                        pluginRoot: root.appendingPathComponent("plugin-\(id)"),
+                        stateDir: root.appendingPathComponent("state-\(id)"),
+                        appVersion: "test",
+                        settings: Data(),
+                        marketplaceSource: root
+                    ))
+                }
+                coordinator.pluginRegistry = pluginReg
+                defer {
+                    Task {
+                        for id in ["codex", "claude-code", "antigravity", "traex"] {
+                            await pluginReg.disable(id)
+                        }
+                    }
+                }
+
+                // --- R03: workflowLaunchCatalog honors bound workingDirectory ---
+                let boundCatalog = try await coordinator.workflowLaunchCatalog(
+                    pluginID: "codex",
+                    providerID: nil,
+                    workingDirectory: boundDir.path,
+                    refresh: true
+                )
+                #expect(boundCatalog.models?.map(\.id) == ["bound-c1-model"])
+
+                let unboundCatalog = try await coordinator.workflowLaunchCatalog(
+                    pluginID: "codex",
+                    providerID: nil,
+                    workingDirectory: nil,
+                    refresh: true
+                )
+                #expect(unboundCatalog.models?.map(\.id) == ["official-model"])
+
+                // Explicit providerID still overrides project binding.
+                let explicitCatalog = try await coordinator.workflowLaunchCatalog(
+                    pluginID: "codex",
+                    providerID: "openai",
+                    workingDirectory: boundDir.path,
+                    refresh: true
+                )
+                #expect(explicitCatalog.models?.map(\.id) == ["official-model"])
+
+                // Operator CLI `workflow.launch_catalog` forwards `working_directory` and validates non-empty string.
+                let hostID = UUID()
+                let operatorPeer = try #require(PluginIngressPeer.capture(peerPID: 991, userID: 501) { pid in
+                    pid == 991 ? .init(processID: 991, parentProcessID: 1, userID: 501, startSeconds: 10, startMicroseconds: 0) : nil
+                })
+                let authorizer = CLICallerAuthorizer(
+                    isOperatorCLIEnabled: { true },
+                    managedAgents: { ManagedAgentProcessSnapshot(agents: []) },
+                    confirmOperator: { _, _, _ in .approved }
+                )
+                var capturedCommandDir: String?
+                let rpcResp = await WorkflowOperatorCLIService.handle(
+                    JSONRPCRequest(id: "r03-cat", method: "workflow.launch_catalog", params: [
+                        "plugin_id": .string("codex"),
+                        "working_directory": .string(boundDir.path),
+                        "refresh": .bool(true),
+                    ]),
+                    peer: operatorPeer,
+                    authorizer: authorizer,
+                    hostLabel: nil,
+                    resolveHostID: { hostID },
+                    perform: { command, _ in
+                        if case let .launchCatalog(pluginID, providerID, refresh, workingDirectory) = command.operation {
+                            capturedCommandDir = workingDirectory
+                            var resp = AgentWorkflowResponse(hostID: hostID)
+                            resp.launchCatalog = try await coordinator.workflowLaunchCatalog(
+                                pluginID: pluginID,
+                                providerID: providerID,
+                                workingDirectory: workingDirectory,
+                                refresh: refresh
+                            )
+                            return resp
+                        }
+                        throw AgentWorkflowError("Unexpected operation")
+                    }
+                )
+                #expect(rpcResp.error == nil)
+                #expect(capturedCommandDir == boundDir.path)
+                let decodedRPC = try rpcResp.result?["launchCatalog"]?.decode(AgentWorkflowLaunchCatalog.self)
+                #expect(decodedRPC?.models?.map(\.id) == ["bound-c1-model"])
+
+                let badDirType = await WorkflowOperatorCLIService.handle(
+                    JSONRPCRequest(id: "r03-bad", method: "workflow.launch_catalog", params: [
+                        "plugin_id": .string("codex"),
+                        "working_directory": .int(42),
+                    ]),
+                    peer: operatorPeer,
+                    authorizer: authorizer,
+                    hostLabel: nil,
+                    resolveHostID: { hostID },
+                    perform: { _, _ in throw AgentWorkflowError("Should not run") }
+                )
+                #expect(badDirType.error != nil)
+
+                let emptyDirResp = await WorkflowOperatorCLIService.handle(
+                    JSONRPCRequest(id: "r03-empty", method: "workflow.launch_catalog", params: [
+                        "plugin_id": .string("codex"),
+                        "working_directory": .string("   "),
+                    ]),
+                    peer: operatorPeer,
+                    authorizer: authorizer,
+                    hostLabel: nil,
+                    resolveHostID: { hostID },
+                    perform: { _, _ in throw AgentWorkflowError("Should not run") }
+                )
+                #expect(emptyDirResp.error != nil)
+
+                // --- R04: Traex unconfigured nil provider warms orbieEnginesPayload(includeModels: false) ---
+                #expect(try coordinator.resolvedPrelaunchModelProviderID(pluginID: "traex", requestedProviderID: nil) == nil)
+                let now = Date()
+                let traexWarmModels = [AgentModelOption(id: "traex-model-1", name: "Traex Model", efforts: ["high"], defaultEffort: "high")]
+                coordinator.orbieModelCatalogCache["traex|"] = OrbieModelCatalogCacheEntry(
+                    settingsRevision: coordinator.pluginSettingsRevision,
+                    fetchedAt: now,
+                    models: traexWarmModels
+                )
+                let traexPayload = await coordinator.orbieEnginesPayload(
+                    .init(includeModels: false, pluginID: "traex", providerID: nil, refresh: false),
+                    at: now
+                )
+                let traexEntry = try #require(traexPayload.arrayValue?.first?.objectValue)
+                #expect(traexEntry["id"] == .string("traex"))
+                let returnedTraexIDs = traexEntry["models"]?.arrayValue?.compactMap { $0.objectValue?["id"]?.stringValue }
+                #expect(returnedTraexIDs == ["traex-model-1"])
+
+                // --- R01: Host distinguishes absent settings (ENOENT) from existing 0-byte or corrupt settings.json ---
+                for (pluginID, expectedOfficial) in [
+                    ("codex", "openai"),
+                    ("claude-code", "anthropic"),
+                    ("antigravity", "google"),
+                ] {
+                    let settingsURL = paths.pluginSettingsPath(pluginID)
+                    try? FileManager.default.removeItem(at: settingsURL)
+
+                    // Absent file -> empty Data() runtime payload & Official default.
+                    #expect(coordinator.pluginSettingsPayloadForRuntime(id: pluginID, paths: paths).isEmpty)
+                    #expect(try coordinator.resolvedPrelaunchModelProviderID(pluginID: pluginID, requestedProviderID: nil) == expectedOfficial)
+
+                    // Existing 0-byte file -> non-empty sentinel payload & strict resolution throws!
+                    try FileManager.default.createDirectory(at: settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Data().write(to: settingsURL)
+                    #expect(!coordinator.pluginSettingsPayloadForRuntime(id: pluginID, paths: paths).isEmpty)
+                    #expect(throws: Error.self) {
+                        _ = try coordinator.resolvedPrelaunchModelProviderID(pluginID: pluginID, requestedProviderID: nil)
+                    }
+
+                    // Malformed schema `{"default_provider_id":"team","providers":{}}` -> throws!
+                    try Data(#"{"default_provider_id":"team","providers":{}}"#.utf8).write(to: settingsURL)
+                    #expect(throws: Error.self) {
+                        _ = try coordinator.resolvedPrelaunchModelProviderID(pluginID: pluginID, requestedProviderID: nil)
+                    }
+                }
+
+                // Corrupt codex settings must also prevent leaking stale warm cache in orbieEnginesPayload(includeModels: false).
+                coordinator.orbieModelCatalogCache["codex|openai"] = OrbieModelCatalogCacheEntry(
+                    settingsRevision: coordinator.pluginSettingsRevision,
+                    fetchedAt: now,
+                    models: [.init(id: "stale-official", name: "Stale", efforts: [], defaultEffort: nil)]
+                )
+                let corruptCodexPayload = await coordinator.orbieEnginesPayload(
+                    .init(includeModels: false, pluginID: "codex", providerID: nil, refresh: false),
+                    at: now
+                )
+                let corruptCodexEntry = try #require(corruptCodexPayload.arrayValue?.first?.objectValue)
+                #expect(corruptCodexEntry["models"] == nil)
+
+                // AntigravityPluginCore.initialize also fails closed on the 0-byte runtime sentinel.
+                let agyCore = AntigravityPluginCore(sidecar: StubAntigravitySidecar())
+                await #expect(throws: AgentProviderError.self) {
+                    try await agyCore.initialize(
+                        PluginEnv(
+                            pluginRoot: root,
+                            stateDir: root,
+                            appVersion: "test",
+                            settings: Data(" ".utf8),
+                            marketplaceSource: root
+                        ),
+                        host: MockPluginHost()
+                    )
+                }
+            }
+        }
+
+        @Test("R01 (Round 2): External settings.json corruption during runtime reload blocks launch across Codex, Claude, and Antigravity while GUI save rollback keeps active settings working")
+        func r01Round2HostExternalVaultMutationCorruptionBlocksLaunchAcrossAllManagedPlugins() async throws {
+            let root = URL(fileURLWithPath: "/tmp/cx-r01-r2-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[AgentResumeExecutableClient.self].resolve = { _, configured in "/fixture/\(configured)" }
+                $0[CodexProviderConfigurationClient.self].synchronize = { _, _, profiles in
+                    if profiles.contains(where: { $0.baseURL.hasPrefix("ftp://") }) {
+                        throw AgentProviderError("Invalid Codex provider base_url scheme.")
+                    }
+                }
+                $0[ProcessRunner.self].run = { _, args, _, _ in
+                    if args == ["--version"] {
+                        return ProcessResult(exitCode: 0, stdout: Data("1.6.4\n".utf8), stderr: Data())
+                    }
+                    return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                }
+                $0[ProcessRunner.self].runWithExactEnvironment = { _, args, _, _, _, _ in
+                    if args == ["--version"] {
+                        return ProcessResult(exitCode: 0, stdout: Data("1.6.4\n".utf8), stderr: Data())
+                    }
+                    return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                }
+            } operation: {
+                let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state"))
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = paths
+                let pluginReg = PluginRegistry()
+                pluginReg.installCoreForTesting("antigravity", core: AntigravityPluginCore(sidecar: ControlledAntigravitySidecar { raw in
+                    if let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+                       obj["native_mode"] as? String == "unsupported" {
+                        return .error(field: "native_mode", message: "Unsupported native_mode")
+                    }
+                    return .applied
+                }))
+                for id in ["codex", "claude-code", "antigravity"] {
+                    await pluginReg.enable(id, host: MockPluginHost(), env: PluginEnv(
+                        pluginRoot: root.appendingPathComponent("plugin-\(id)"),
+                        stateDir: root.appendingPathComponent("state-\(id)"),
+                        appVersion: "test",
+                        settings: Data(),
+                        marketplaceSource: root
+                    ))
+                }
+                coordinator.pluginRegistry = pluginReg
+                defer {
+                    Task {
+                        for id in ["codex", "claude-code", "antigravity"] {
+                            await pluginReg.disable(id)
+                        }
+                    }
+                }
+
+                let codexCore = try #require(pluginReg.core("codex") as? CodexPluginCore)
+                let claudeCore = try #require(pluginReg.core("claude-code") as? ClaudeCodePluginCore)
+                let agyCore = try #require(pluginReg.core("antigravity") as? AntigravityPluginCore)
+
+                // 1. Clean baseline: all three launch Official default.
+                #expect(try await codexCore.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "openai")
+                #expect(try await claudeCore.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "anthropic")
+                #expect(try await agyCore.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "google")
+
+                // 2. Preserved path: GUI `setPluginSettings` rejects invalid payload (decode, provider-sync, and sidecar errors),
+                //    rolls back disk, and does NOT block launch.
+                let badCodexSyncPayload = try JSONEncoder().encode(CodexSettings(
+                    commandPath: "codex",
+                    exportTelemetry: false,
+                    providers: [.init(id: "bad-sync", name: "Bad Sync", baseURL: "ftp://bad.example", model: "gpt-5.4", environmentKey: "OPENAI_API_KEY")],
+                    defaultProviderID: "bad-sync"
+                ))
+                let badAgySidecarPayload = Data(#"{"native_mode":"unsupported"}"#.utf8)
+                #expect(await coordinator.setPluginSettings(id: "codex", Data(#"{"default_provider_id":"team","providers":{}}"#.utf8)) != nil)
+                #expect(await coordinator.setPluginSettings(id: "codex", badCodexSyncPayload) != nil)
+                #expect(await coordinator.setPluginSettings(id: "antigravity", badAgySidecarPayload) != nil)
+                #expect(try await codexCore.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "openai")
+                #expect(try await agyCore.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "google")
+
+                // 3. External corruption on disk + reload -> all three plugins immediately fail closed!
+                for (id, badPayload) in [
+                    ("codex", Data(#"{"default_provider_id":"team","providers":{}}"#.utf8)),
+                    ("claude-code", Data()),
+                    ("antigravity", Data(#"{"default_provider_id":"team","providers":{}}"#.utf8)),
+                ] {
+                    let url = paths.pluginSettingsPath(id)
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try badPayload.write(to: url, options: .atomic)
+                }
+                await coordinator.handleExternalVaultDirectoryMutation()
+
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await codexCore.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await claudeCore.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await agyCore.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+
+                // 4. Repair disk files + external reload -> all three recover cleanly!
+                for id in ["codex", "claude-code", "antigravity"] {
+                    let url = paths.pluginSettingsPath(id)
+                    try Data("{}".utf8).write(to: url, options: .atomic)
+                }
+                await coordinator.handleExternalVaultDirectoryMutation()
+
+                #expect(try await codexCore.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "openai")
+                #expect(try await claudeCore.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "anthropic")
+                #expect(try await agyCore.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "google")
+
+                // 5. R01 (Round 3): External reload passing decode but failing apply (Codex provider sync & Antigravity sidecar)
+                //    MUST also fail closed until valid settings are reloaded.
+                try badCodexSyncPayload.write(to: paths.pluginSettingsPath("codex"), options: .atomic)
+                try badAgySidecarPayload.write(to: paths.pluginSettingsPath("antigravity"), options: .atomic)
+                await coordinator.handleExternalVaultDirectoryMutation()
+
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await codexCore.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+                await #expect(throws: AgentProviderError.self) {
+                    _ = try await agyCore.commandForLaunch(projectPath: root.path, providerID: nil)
+                }
+
+                try Data("{}".utf8).write(to: paths.pluginSettingsPath("codex"), options: .atomic)
+                try Data("{}".utf8).write(to: paths.pluginSettingsPath("antigravity"), options: .atomic)
+                await coordinator.handleExternalVaultDirectoryMutation()
+
+                #expect(try await codexCore.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "openai")
+                #expect(try await agyCore.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "google")
             }
         }
     }

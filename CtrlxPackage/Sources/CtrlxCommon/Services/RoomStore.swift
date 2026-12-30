@@ -1069,7 +1069,8 @@ final public class RoomStore {
                     id: $0.id,
                     name: $0.displayName,
                     providers: $0.providers ?? [],
-                    defaultProviderID: $0.defaultProviderID
+                    defaultProviderID: $0.defaultProviderID,
+                    defaultsToOfficialProvider: $0.defaultsToOfficialProvider == true
                 )
             }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }

@@ -149,6 +149,68 @@ enum PaneSurfaceRetry {
         }
         return nil
     }
+
+    /// Outcome when polling for a newly created or forked local pane's durable
+    /// `WorkspacePaneIdentity` (#16). Distinguishes transient frame-1 `nil` identity
+    /// from an explicit session change so callers retry instead of throwing prematurely.
+    enum LocalPaneIdentityOutcome {
+        case resolved(window: LocalTmuxWindow, identity: WorkspacePaneIdentity)
+        case sessionChanged(window: LocalTmuxWindow)
+        case identityMissing(window: LocalTmuxWindow)
+        case windowNotFound
+    }
+
+    @MainActor
+    static func localPaneIdentity(
+        for paneId: String,
+        serverID: String? = nil,
+        expectedSession: WorkspacePaneIdentity? = nil,
+        attempts: Int = PaneSurfaceRetry.attempts,
+        delay: Duration = PaneSurfaceRetry.delay,
+        windows: @escaping @MainActor () -> [LocalTmuxWindow],
+        paneIdentity: @escaping @MainActor (LocalTmuxWindow, String) -> WorkspacePaneIdentity? = { window, targetPaneID in
+            window.panes.first(where: { $0.paneId == targetPaneID })?.workspaceIdentity
+        },
+        refresh: @escaping @MainActor () async -> Void
+    ) async -> LocalPaneIdentityOutcome {
+        guard attempts > 0 else { return .windowNotFound }
+        var lastWindow: LocalTmuxWindow?
+
+        for attempt in 0..<attempts {
+            if
+                let window = windows().first(where: { window in
+                    window.panes.contains(where: { $0.paneId == paneId && (serverID == nil || $0.tmuxServerID == serverID) })
+                }) {
+                lastWindow = window
+                let resolvedIdentity = paneIdentity(window, paneId)
+                    ?? window.panes.first(where: { $0.paneId == paneId })?.workspaceIdentity
+                if let expectedSession {
+                    if let resolvedIdentity {
+                        if resolvedIdentity.isSameSession(as: expectedSession) {
+                            return .resolved(window: window, identity: resolvedIdentity)
+                        }
+                        return .sessionChanged(window: window)
+                    }
+                    if window.panes.compactMap(\.workspaceIdentity).contains(where: { !$0.isSameSession(as: expectedSession) }) {
+                        return .sessionChanged(window: window)
+                    }
+                } else if let resolvedIdentity {
+                    return .resolved(window: window, identity: resolvedIdentity)
+                }
+            }
+            guard attempt < attempts - 1 else { break }
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else {
+                return lastWindow.map(LocalPaneIdentityOutcome.identityMissing) ?? .windowNotFound
+            }
+            await refresh()
+        }
+
+        if let lastWindow {
+            return .identityMissing(window: lastWindow)
+        }
+        return .windowNotFound
+    }
 }
 
 /// Service for interacting with tmux via CLI

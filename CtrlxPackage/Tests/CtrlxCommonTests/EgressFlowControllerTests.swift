@@ -414,6 +414,110 @@ struct EgressFlowControllerTests {
         #expect(granted16 == 32 * 1_024)
     }
 
+    @Test("Default EgressLimits allow 256 concurrent streams, reject the 257th, and preserve the 1 MiB pair budget")
+    func defaultLimitsSupport256ConcurrentStreamsWithinOneMiBBudget() async {
+        #expect(EgressLimits.maxConcurrentStreams == 256)
+        #expect(EgressLimits.maxInboundQueuedMessages == 2_048)
+        #expect(EgressLimits.maxStreamWriteQueuedMessages == 256)
+
+        let flow = EgressFlowController()
+        let epoch = await flow.epoch
+
+        for streamID in UInt32(1)...256 {
+            #expect(await flow.openStream(streamID, initialPeerWindow: EgressLimits.defaultStreamWindowBytes, expectedEpoch: epoch))
+        }
+        #expect(await flow.diagnostics.activeStreamCount == 256)
+        #expect(await flow.openStream(257, initialPeerWindow: EgressLimits.defaultStreamWindowBytes, expectedEpoch: epoch) == false)
+
+        // All 256 idle streams waiting to read MUST reserve 0 pair bytes and 0 in-flight messages.
+        for streamID in UInt32(1)...256 {
+            let readLimit = await flow.waitForReadWindow(streamID: streamID, maxBytes: EgressLimits.defaultChunkBytes, expectedEpoch: epoch)
+            #expect(readLimit == EgressLimits.defaultChunkBytes)
+        }
+        #expect(await flow.diagnostics.pairUnackedPeerBytes == 0)
+        #expect(await flow.diagnostics.pairInFlightMessages == 0)
+
+        // Unified 1 MiB pair-wide budget still caps active streams across all 256 slots.
+        for streamID in UInt32(1)...4 {
+            let granted = await flow.acquireSendPermit(streamID: streamID, maxBytes: 256 * 1_024, expectedEpoch: epoch)
+            #expect(granted == 256 * 1_024)
+            await flow.didCompleteForwarding(streamID: streamID, bytes: granted, succeeded: true, expectedEpoch: epoch)
+        }
+        #expect(await flow.diagnostics.pairUnackedPeerBytes == EgressLimits.maxPairInFlightBytes)
+
+        let blockedStream256 = Task {
+            await flow.acquireSendPermit(streamID: 256, maxBytes: 16 * 1_024, expectedEpoch: epoch)
+        }
+        try? await Task.sleep(for: .milliseconds(25))
+        #expect(await flow.diagnostics.waitingReaderCount == 1)
+
+        await flow.receiveWindowUpdate(streamID: 1, deltaBytes: 64 * 1_024, expectedEpoch: epoch)
+        #expect(await blockedStream256.value == 16 * 1_024)
+    }
+
+    @Test("EgressConcurrencyGate bounds concurrent permits and never leaks slots when queued waiters cancel")
+    func concurrencyGateBoundsAndHandlesCancellation() async {
+        let gate = EgressConcurrencyGate(limit: 4)
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var active = 0
+            var peak = 0
+            func enter() {
+                lock.withLock {
+                    active += 1
+                    peak = max(peak, active)
+                }
+            }
+
+            func leave() {
+                lock.withLock { active -= 1 }
+            }
+        }
+        let counter = Counter()
+
+        // Run 20 tasks concurrently against limit 4 -> peak must never exceed 4.
+        await withTaskGroup(of: Int?.self) { group in
+            for i in 0..<20 {
+                group.addTask {
+                    await gate.withPermit {
+                        counter.enter()
+                        try? await Task.sleep(for: .milliseconds(5))
+                        counter.leave()
+                        return i
+                    }
+                }
+            }
+            var completed = 0
+            for await value in group where value != nil {
+                completed += 1
+            }
+            #expect(completed == 20)
+        }
+        #expect(counter.peak <= 4)
+        #expect(counter.peak >= 2)
+
+        // Acquire all 4 slots, queue a waiter, cancel it, release all 4 -> next acquire MUST succeed immediately.
+        for _ in 0..<4 {
+            #expect(await gate.acquire() == true)
+        }
+        let cancelledWaiter = Task {
+            await gate.withPermit { true }
+        }
+        try? await Task.sleep(for: .milliseconds(15))
+        cancelledWaiter.cancel()
+        #expect(await cancelledWaiter.value == nil)
+
+        for _ in 0..<4 {
+            await gate.release()
+        }
+        for _ in 0..<4 {
+            #expect(await gate.acquire() == true)
+        }
+        for _ in 0..<4 {
+            await gate.release()
+        }
+    }
+
     @Test("ViewerRelayClient refuses egressTunnel frames without negotiated v2 + CXP3 + egress capability (no legacy downgrade)")
     @MainActor
     func viewerRelayClientRefusesDowngradedEgressSend() async {
@@ -424,5 +528,98 @@ struct EgressFlowControllerTests {
             expectedHostConnectionEpoch: client.currentHostConnectionEpoch
         )
         #expect(sent == false)
+    }
+
+    @Test("Review #3② & #3①: Round-robin control scheduler prevents high-stream starvation and tryRegisterOpeningStream distinguishes remote drain from hard limit")
+    func roundRobinControlSchedulerAndDrainAwareRegistration() async {
+        // 17 continuously active streams across 32 rounds of batch size 16:
+        // fixed ascending order gives stream 17 zero turns; round-robin cursor services every stream fairly.
+        let allStreamIDs = Array(UInt32(1)...17)
+        var counts: [UInt32: Int] = [:]
+        var cursor: UInt32 = 0
+        for _ in 0..<32 {
+            let ordered = EgressControlScheduler.roundRobinStreamIDs(allStreamIDs, after: cursor)
+            let batch = Array(ordered.prefix(16))
+            for id in batch {
+                counts[id, default: 0] += 1
+                cursor = id
+            }
+        }
+        for id in allStreamIDs {
+            #expect((counts[id] ?? 0) >= 30)
+        }
+
+        // Drain-aware registration enforces the local concurrent cap even while waiting for
+        // remote closes to drain (Review #3①-B), and distinguishes drain waiting from hard overflow.
+        let flow = EgressFlowController(limits: EgressFlowLimits(maxConcurrentStreams: 4))
+        let epoch = await flow.epoch
+        for id in UInt32(1)...4 {
+            #expect(await flow.tryRegisterOpeningStream(id, expectedEpoch: epoch, pendingRemoteCloses: 4) == .waitingForRemoteSlotDrain)
+        }
+        #expect(await flow.pendingDrainAdmissionCount == 4)
+        #expect(await flow.diagnostics.rejectedStreams == 0)
+
+        // A 5th request while 4 requests are already queued for drain MUST immediately fail with `.streamLimitExceeded`.
+        #expect(await flow.tryRegisterOpeningStream(5, expectedEpoch: epoch, pendingRemoteCloses: 4) == .streamLimitExceeded)
+        #expect(await flow.diagnostics.rejectedStreams == 1)
+
+        // Retrying an already-queued stream ID does not double-count its slot.
+        #expect(await flow.tryRegisterOpeningStream(1, expectedEpoch: epoch, pendingRemoteCloses: 4) == .waitingForRemoteSlotDrain)
+        #expect(await flow.pendingDrainAdmissionCount == 4)
+
+        // Cancelling a queued waiter frees its slot for another waiter.
+        await flow.cancelPendingDrainAdmission(4, expectedEpoch: epoch)
+        #expect(await flow.pendingDrainAdmissionCount == 3)
+        #expect(await flow.tryRegisterOpeningStream(6, expectedEpoch: epoch, pendingRemoteCloses: 4) == .waitingForRemoteSlotDrain)
+        #expect(await flow.pendingDrainAdmissionCount == 4)
+
+        // Once 1 remote close completes, stream 1 promotes from `pendingDrainAdmissions` into `streams`.
+        #expect(await flow.tryRegisterOpeningStream(1, expectedEpoch: epoch, pendingRemoteCloses: 3) == .registered)
+        #expect(await flow.pendingDrainAdmissionCount == 3)
+        #expect(await flow.tryRegisterOpeningStream(2, expectedEpoch: epoch, pendingRemoteCloses: 3) == .waitingForRemoteSlotDrain)
+        #expect(await flow.diagnostics.rejectedStreams == 1)
+
+        // After all remote closes finish, remaining queued streams promote and a 5th stream fails immediately.
+        for id in [UInt32(2), 3, 6] {
+            #expect(await flow.tryRegisterOpeningStream(id, expectedEpoch: epoch, pendingRemoteCloses: 0) == .registered)
+        }
+        #expect(await flow.pendingDrainAdmissionCount == 0)
+        #expect(await flow.tryRegisterOpeningStream(7, expectedEpoch: epoch, pendingRemoteCloses: 0) == .streamLimitExceeded)
+        #expect(await flow.diagnostics.rejectedStreams == 2)
+    }
+
+    @Test("Review #5: closeStream ignores stale epoch and preserves new epoch stream reusing the same numeric ID")
+    func closeStreamIgnoresStaleEpochAndPreservesReusedStreamID() async {
+        let flow = EgressFlowController()
+        let epoch1 = UUID()
+        let epoch2 = UUID()
+
+        _ = await flow.reset(newEpoch: epoch1)
+        #expect(await flow.registerOpeningStream(1, expectedEpoch: epoch1))
+        #expect(await flow.activateOpenedStream(1, initialPeerWindow: 65_536, expectedEpoch: epoch1))
+        #expect(await flow.acquireSendPermit(streamID: 1, maxBytes: 8_192, expectedEpoch: epoch1) == 8_192)
+
+        // Rotate to epoch2 and reuse streamID 1 with an active send permit.
+        _ = await flow.reset(newEpoch: epoch2)
+        #expect(await flow.registerOpeningStream(1, expectedEpoch: epoch2))
+        #expect(await flow.activateOpenedStream(1, initialPeerWindow: 65_536, expectedEpoch: epoch2))
+        #expect(await flow.acquireSendPermit(streamID: 1, maxBytes: 16_384, expectedEpoch: epoch2) == 16_384)
+
+        // Stale epoch1 close MUST be ignored and leave epoch2 stream 1 and its accounting untouched.
+        await flow.closeStream(1, expectedEpoch: epoch1)
+        #expect(await flow.isStreamActive(1, expectedEpoch: epoch2) == true)
+        let diagAfterStale = await flow.diagnostics
+        #expect(diagAfterStale.activeStreamCount == 1)
+        #expect(diagAfterStale.pairUnackedPeerBytes == 16_384)
+        #expect(diagAfterStale.pairInFlightMessages == 1)
+        #expect(await flow.acquireSendPermit(streamID: 1, maxBytes: 4_096, expectedEpoch: epoch2) == 4_096)
+
+        // Current epoch2 close releases stream 1 and zeroes pair budgets.
+        await flow.closeStream(1, expectedEpoch: epoch2)
+        #expect(await flow.isStreamActive(1, expectedEpoch: epoch2) == false)
+        let diagAfterClose = await flow.diagnostics
+        #expect(diagAfterClose.activeStreamCount == 0)
+        #expect(diagAfterClose.pairUnackedPeerBytes == 0)
+        #expect(diagAfterClose.pairInFlightMessages == 0)
     }
 }

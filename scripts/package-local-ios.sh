@@ -128,7 +128,7 @@ EXTENSION_ENTITLEMENTS="$PROFILE_ROOT/extension-entitlements.plist"
 
 invalidate_local_app ios "$CONFIGURATION"
 log_info "Building CtrlX $VERSION ($CONFIGURATION) from $PROJECT_ROOT"
-/usr/bin/xcodebuild \
+run_queued_build --label "package-local-ios ($CONFIGURATION)" -- /usr/bin/xcodebuild \
     -workspace "$PROJECT_ROOT/Ctrlx.xcworkspace" \
     -scheme Ctrlx \
     -configuration "$CONFIGURATION" \

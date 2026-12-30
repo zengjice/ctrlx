@@ -135,6 +135,9 @@ final public class ConnectedViewerManager {
     /// Called when one viewer becomes unavailable. Other viewers remain active.
     public var onViewerUnavailable: (@MainActor @Sendable (String) async -> Void)?
 
+    /// Called when the Relay pushes a `projectsChanged` revision update for this account.
+    public var onProjectsChanged: (@MainActor @Sendable (Int) -> Void)?
+
     // MARK: - Computed Properties
 
     /// All active connections
@@ -641,6 +644,10 @@ final public class ConnectedViewerManager {
 
         connection.onPendingSessionCount = { [weak self] in
             await self?.pendingSessionCountProvider?() ?? 0
+        }
+
+        connection.onProjectsChanged = { [weak self] revision in
+            self?.onProjectsChanged?(revision)
         }
 
         connection.onAgentResponseSubmission = { [weak self] submission in

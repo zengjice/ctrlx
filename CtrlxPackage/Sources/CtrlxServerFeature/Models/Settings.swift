@@ -252,6 +252,32 @@ public struct ViewerEgressAuthorization: Codable, Sendable, Hashable {
     }
 }
 
+/// Public-key-bound authorization allowing a paired Coordinator Host (connected as a
+/// paired Viewer) to orchestrate cross-Host Project Workflows on this Participant Host.
+/// Default is OFF (`nil`). Key rotation, unpair, or explicit revocation immediately
+/// invalidates authorization for new delegated writes.
+public struct ViewerProjectWorkflowAuthorization: Codable, Sendable, Hashable {
+    public let partnerPublicKey: String
+    public let partnerPublicKeyId: String
+    public let allowsAllProjects: Bool
+    public let allowedProjectIDs: Set<UUID>
+    public let authorizedAt: Date
+
+    public init(
+        partnerPublicKey: String,
+        partnerPublicKeyId: String,
+        allowsAllProjects: Bool,
+        allowedProjectIDs: Set<UUID> = [],
+        authorizedAt: Date = Date()
+    ) {
+        self.partnerPublicKey = partnerPublicKey
+        self.partnerPublicKeyId = partnerPublicKeyId
+        self.allowsAllProjects = allowsAllProjects
+        self.allowedProjectIDs = allowsAllProjects ? [] : allowedProjectIDs
+        self.authorizedAt = authorizedAt
+    }
+}
+
 ///
 /// Each viewer paired with the host app has its own unique `pairId`,
 /// cryptographic keys for E2EE, and connection state.
@@ -295,6 +321,10 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
 
     /// Explicit egress authorization bound to this viewer's E2EE public key.
     public var egressAuthorization: ViewerEgressAuthorization?
+
+    /// Explicit cross-Host Project Workflow delegation authorization bound to this
+    /// viewer's E2EE public key. Default is `nil` (disabled).
+    public var projectWorkflowAuthorization: ViewerProjectWorkflowAuthorization?
 
     // MARK: - Computed Properties
 
@@ -364,6 +394,46 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
             && auth.partnerPublicKeyId == partnerPublicKeyId
     }
 
+    /// Review invitations and pairings without a verified E2EE key cannot be delegated
+    /// cross-Host Project Workflow execution.
+    public var isEligibleForProjectWorkflowAuthorization: Bool {
+        pairingOrigin != .reviewInvitation
+            && !partnerPublicKey.isEmpty
+            && !partnerPublicKeyId.isEmpty
+    }
+
+    /// True when this viewer holds a valid, key-bound Project Workflow authorization
+    /// covering all Projects or at least one explicit Project ID.
+    public var isProjectWorkflowAuthorizedForAnyProject: Bool {
+        guard
+            isEligibleForProjectWorkflowAuthorization,
+            let auth = projectWorkflowAuthorization,
+            auth.partnerPublicKey == partnerPublicKey,
+            auth.partnerPublicKeyId == partnerPublicKeyId
+        else { return false }
+        return auth.allowsAllProjects || !auth.allowedProjectIDs.isEmpty
+    }
+
+    /// Verifies that this viewer is explicitly authorized for `projectID` under the exact
+    /// live E2EE public key and key ID from the active connection.
+    public func isProjectWorkflowAuthorized(
+        for projectID: UUID,
+        livePublicKey: String,
+        liveKeyID: String
+    ) -> Bool {
+        guard
+            isEligibleForProjectWorkflowAuthorization,
+            !livePublicKey.isEmpty,
+            !liveKeyID.isEmpty,
+            livePublicKey == partnerPublicKey,
+            liveKeyID == partnerPublicKeyId,
+            let auth = projectWorkflowAuthorization,
+            auth.partnerPublicKey == livePublicKey,
+            auth.partnerPublicKeyId == liveKeyID
+        else { return false }
+        return auth.allowsAllProjects || auth.allowedProjectIDs.contains(projectID)
+    }
+
     // MARK: - Initialization
 
     public init(
@@ -377,7 +447,8 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
         supportsEgressClient: Bool? = nil,
         pairingOrigin: PairingOrigin? = nil,
         legacyPairingConfirmation: LegacyPairingConfirmation? = nil,
-        egressAuthorization: ViewerEgressAuthorization? = nil
+        egressAuthorization: ViewerEgressAuthorization? = nil,
+        projectWorkflowAuthorization: ViewerProjectWorkflowAuthorization? = nil
     ) {
         self.id = id
         self.deviceName = deviceName
@@ -390,6 +461,7 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
         self.pairingOrigin = pairingOrigin
         self.legacyPairingConfirmation = legacyPairingConfirmation
         self.egressAuthorization = egressAuthorization
+        self.projectWorkflowAuthorization = projectWorkflowAuthorization
     }
 }
 
@@ -621,6 +693,54 @@ final public class AppSettings {
         }
     }
 
+    /// Maximum number of concurrent queued Swift compilation jobs (1...host CPU cores).
+    public var swiftBuildQueueMaxParallel: Int = Defaults.swiftBuildQueueMaxParallel {
+        didSet {
+            let clamped = Self.clampSwiftBuildQueueMaxParallel(swiftBuildQueueMaxParallel)
+            if swiftBuildQueueMaxParallel != clamped {
+                swiftBuildQueueMaxParallel = clamped
+                return
+            }
+            preferences.setInt(clamped, Keys.swiftBuildQueueMaxParallel)
+            if !isSyncingSwiftBuildQueueFromService {
+                onSwiftBuildQueueConfigurationChanged?()
+            }
+        }
+    }
+
+    /// Configured per-build compiler jobs (`0` = Auto = `max(1, cores / maxParallel)`, or `1...cores`).
+    public var swiftBuildQueueCompilerJobs: Int = Defaults.swiftBuildQueueCompilerJobs {
+        didSet {
+            let clamped = Self.clampSwiftBuildQueueCompilerJobs(swiftBuildQueueCompilerJobs)
+            if swiftBuildQueueCompilerJobs != clamped {
+                swiftBuildQueueCompilerJobs = clamped
+                return
+            }
+            preferences.setInt(clamped, Keys.swiftBuildQueueCompilerJobs)
+            if !isSyncingSwiftBuildQueueFromService {
+                onSwiftBuildQueueConfigurationChanged?()
+            }
+        }
+    }
+
+    @ObservationIgnored var onSwiftBuildQueueConfigurationChanged: (@MainActor () -> Void)?
+    @ObservationIgnored private var isSyncingSwiftBuildQueueFromService = false
+
+    func applySwiftBuildQueueConfiguration(_ configuration: SwiftBuildQueueConfiguration) {
+        isSyncingSwiftBuildQueueFromService = true
+        defer { isSyncingSwiftBuildQueueFromService = false }
+        swiftBuildQueueMaxParallel = configuration.maxConcurrentJobs
+        swiftBuildQueueCompilerJobs = configuration.configuredCompilerJobs
+    }
+
+    public static func clampSwiftBuildQueueMaxParallel(_ value: Int, hostProcessorCount: Int = SwiftBuildCommandPlanner.defaultHostProcessorCount()) -> Int {
+        min(max(1, value), max(1, hostProcessorCount))
+    }
+
+    public static func clampSwiftBuildQueueCompilerJobs(_ value: Int, hostProcessorCount: Int = SwiftBuildCommandPlanner.defaultHostProcessorCount()) -> Int {
+        min(max(0, value), max(1, hostProcessorCount))
+    }
+
     /// Host-owned defaults for newly detected Agent sessions; live pane overrides stay independent.
     var yoloModeDefaultPluginIDs: Set<String> = [] {
         didSet {
@@ -836,6 +956,12 @@ final public class AppSettings {
                 preferences.setData(data, Keys.localEgressProxyConfigs)
             }
         }
+    }
+
+    /// Designated Primary Mac Host pair ID for Workspace Projects in self-hosted `open` Relay mode.
+    /// When `nil`, this Mac acts as its own Primary Project Host.
+    public var primaryProjectHostPairID: String? {
+        didSet { preferences.setString(primaryProjectHostPairID, Keys.primaryProjectHostPairID) }
     }
 
     // MARK: - Sidebar Layout Settings
@@ -1079,6 +1205,7 @@ final public class AppSettings {
             let decoded = try? JSONDecoder().decode([String: LocalEgressProxyConfig].self, from: data) {
             self.localEgressProxyConfigs = decoded
         }
+        self.primaryProjectHostPairID = preferences.string(Keys.primaryProjectHostPairID)
 
         // Sidebar Layout
         self.sidebarFields = Self.loadSidebarFields(
@@ -1121,6 +1248,12 @@ final public class AppSettings {
         self.askToHandleIPAFiles = preferences.optionalBool(Keys.askToHandleIPAFiles) ?? true
         self.hasShownFullDiskAccessPrompt = preferences.optionalBool(Keys.hasShownFullDiskAccessPrompt) ?? false
         self.operatorCLIEnabled = preferences.optionalBool(Keys.operatorCLIEnabled) ?? Defaults.operatorCLIEnabled
+        self.swiftBuildQueueMaxParallel = Self.clampSwiftBuildQueueMaxParallel(
+            preferences.optionalInt(Keys.swiftBuildQueueMaxParallel) ?? Defaults.swiftBuildQueueMaxParallel
+        )
+        self.swiftBuildQueueCompilerJobs = Self.clampSwiftBuildQueueCompilerJobs(
+            preferences.optionalInt(Keys.swiftBuildQueueCompilerJobs) ?? Defaults.swiftBuildQueueCompilerJobs
+        )
         self.quickPhrasePairingsLoaded = true
         updateQuickPhraseSyncPairings()
     }
@@ -1200,6 +1333,7 @@ final public class AppSettings {
         case trialAlertsFired
         case egressGatewayPolicy
         case localEgressProxyConfigs
+        case primaryProjectHostPairID
         // Sidebar Layout
         case sidebarFields
         case sidebarTerminalFields
@@ -1221,6 +1355,8 @@ final public class AppSettings {
         case askToHandleIPAFiles
         case hasShownFullDiskAccessPrompt
         case operatorCLIEnabled
+        case swiftBuildQueueMaxParallel
+        case swiftBuildQueueCompilerJobs
     }
 
     // MARK: - Defaults
@@ -1260,6 +1396,8 @@ final public class AppSettings {
         static let launchAtLogin = false
         static let hasAskedAboutLaunchAtLogin = false
         static let operatorCLIEnabled = true
+        static let swiftBuildQueueMaxParallel = 1
+        static let swiftBuildQueueCompilerJobs = 0
     }
 
     // MARK: - Computed Properties
@@ -1498,6 +1636,56 @@ final public class AppSettings {
         }
         updatePairing(viewer)
         return true
+    }
+
+    /// Updates public-key-bound cross-Host Project Workflow delegation authorization
+    /// for a paired viewer. Returns `false` if the viewer is missing or ineligible.
+    @discardableResult
+    public func setViewerProjectWorkflowAuthorization(
+        allowsAllProjects: Bool,
+        allowedProjectIDs: Set<UUID> = [],
+        for viewerID: String
+    ) -> Bool {
+        guard var viewer = getPairing(id: viewerID) else { return false }
+        if !allowsAllProjects, allowedProjectIDs.isEmpty {
+            viewer.projectWorkflowAuthorization = nil
+            updatePairing(viewer)
+            return true
+        }
+        guard viewer.isEligibleForProjectWorkflowAuthorization else { return false }
+        viewer.projectWorkflowAuthorization = ViewerProjectWorkflowAuthorization(
+            partnerPublicKey: viewer.partnerPublicKey,
+            partnerPublicKeyId: viewer.partnerPublicKeyId,
+            allowsAllProjects: allowsAllProjects,
+            allowedProjectIDs: allowedProjectIDs
+        )
+        updatePairing(viewer)
+        return true
+    }
+
+    /// Revokes cross-Host Project Workflow delegation authorization for a paired viewer.
+    @discardableResult
+    public func revokeViewerProjectWorkflowAuthorization(for viewerID: String) -> Bool {
+        guard var viewer = getPairing(id: viewerID) else { return false }
+        viewer.projectWorkflowAuthorization = nil
+        updatePairing(viewer)
+        return true
+    }
+
+    /// Authoritative live check for whether a paired viewer is currently allowed to
+    /// orchestrate delegated cross-Host Project Workflows on this Host.
+    public func isViewerProjectWorkflowAuthorized(
+        pairID: String,
+        projectID: UUID,
+        livePublicKey: String,
+        liveKeyID: String
+    ) -> Bool {
+        guard let viewer = getPairing(id: pairID) else { return false }
+        return viewer.isProjectWorkflowAuthorized(
+            for: projectID,
+            livePublicKey: livePublicKey,
+            liveKeyID: liveKeyID
+        )
     }
 
     /// Atomically verifies an immutable legacy-pairing confirmation snapshot against both
