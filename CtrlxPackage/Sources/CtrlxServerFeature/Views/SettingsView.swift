@@ -273,6 +273,9 @@ struct GeneralSettingsView: View {
             }
             .settingsAnchor(.cli)
 
+            SwiftBuildQueueSettingsSection()
+                .settingsAnchor(.swiftBuildQueue)
+
             AdvancedSettingsSection(drafts: drafts)
         }
         .formStyle(.grouped)

@@ -92,6 +92,7 @@ struct CtrlxCLI: AsyncParsableCommand {
             CompletionCommand.self,
             BrowserCommand.self,
             SimulatorCommand.self,
+            BuildCommand.self,
         ]
     )
 
@@ -276,6 +277,7 @@ func isLocalOnlyRPCMethod(_ method: String) -> Bool {
         || method.hasPrefix("orbie.")
         || method.hasPrefix("plugin.")
         || method.hasPrefix("agent.plugin.")
+        || method.hasPrefix("build.")
 }
 
 func rejectRemoteHost(_ options: GlobalOptions, command: String) throws {

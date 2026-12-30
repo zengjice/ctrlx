@@ -130,14 +130,16 @@ underlined targets. Explicit reinstall refreshes same-version native skills.
   plugin shutdown ends it. Native completion/answer evidence can retire the
   watcher when a completion hook is lost. Unavailable process/native evidence
   is preserved as unknown. The existing question-notification fallback is unchanged.
-- The installed native plugin includes CtrlX CLI, file-link, browser and iOS
-  skills from the application's bundled skill source.
+- The installed native plugin includes CtrlX CLI, file-link, Swift build queue,
+  browser and iOS skills from the application's bundled skill source.
   Version 0.1.2 also generates an always-on `rules/AGENTS.md` from the shared
-  file-links skill body, using the Host's `session-skills-root` pointer beside
+  file-links skill body (and version 0.2.20 adds the shared `swift-build` skill
+  body alongside it), using the Host's `session-skills-root` pointer beside
   its ingress socket. The sidecar's own marketplace directory is not the shared
-  skill source. Local-file and image/QR output guidance therefore loads
-  without the model having to choose a skill. Temporary preview images must be
-  copied into the active workspace before emitting a `repo:` reference.
+  skill source. Local-file, image/QR output, and default queued Swift build
+  guidance therefore load without the model having to choose a skill. Temporary
+  preview images must be copied into the active workspace before emitting a
+  `repo:` reference.
 
 The main Swift adapter is `AntigravityPluginCore`; the sidecar owns installation
 and event translation. Mac and iOS use the existing shared Host protocols.
@@ -235,6 +237,29 @@ Update the target **Host Mac** and open a new terminal to use this integration.
 Existing shells are not rewritten; other shells and custom split commands keep
 their original behavior. Recovery accepts the display-only inline settings and managed Gemini selector,
 but still refuses arbitrary inline settings or settings files that may hold secrets.
+
+### Startup folder-trust confirmation
+
+When CtrlX initiates an `agy` launch or resume (New Room, New Agent, Handoff,
+Native Fork, Workflow runtime role creation, Orbie/Orbiter creation, Role
+Recovery, or manual/automatic Exit and Resume), the Host can automatically
+confirm Antigravity's complete `Do you trust the contents of this project?`
+prompt by sending a single `Enter` in the alternate screen when `> Yes, I trust
+this folder` is already selected. CtrlX never edits `settings.json` directly and
+never sends arrow keys to change selection.
+
+Safety boundaries:
+- Requires standalone process verification (`--no-server` and final inline
+  `agentViewOnStart: false` on `agy 1.6.x`, or process-bound version proof on
+  `agy 1.5.x`) and exact launch/fork/resume conversation UUID matching.
+- Pins the intended launch directory's `(device, inode)` before starting and
+  rechecks owner-only permissions, `O_NOFOLLOW`, absence of non-owner writable
+  ACLs, and exclusion of the user's home directory itself before sending `Enter`.
+- Revokes confirmation permanently for that launch on any screen/resize/copy-mode/
+  process/directory mismatch, human terminal input, or caller timeout/cancellation
+  (e.g. 20s Handoff deadline or 45s Workflow provisioning deadline).
+- Manual `agy` launches in ordinary shells, first-run theme/terms onboarding,
+  login prompts and tool permissions remain manual.
 
 ## Expanded native support (plugin 0.2.0)
 
