@@ -100,7 +100,8 @@ struct AgentModelCatalogScopeKey: Hashable, Sendable {
 
         let (modelArgs, argsDiskEligible) = relevantArguments(
             pluginID: pluginID,
-            arguments: context.invocation.arguments
+            arguments: context.invocation.arguments,
+            liveSession: context.liveSession
         )
         if !argsDiskEligible {
             diskEligible = false
@@ -236,7 +237,11 @@ struct AgentModelCatalogScopeKey: Hashable, Sendable {
         return Array(Set(candidates)).sorted()
     }
 
-    private static func relevantArguments(pluginID: String, arguments: [String]) -> ([String], Bool) {
+    private static func relevantArguments(
+        pluginID: String,
+        arguments: [String],
+        liveSession: AgentModelContext.LiveSession?
+    ) -> ([String], Bool) {
         switch pluginID {
         case "codex",
              "traex":
@@ -281,6 +286,28 @@ struct AgentModelCatalogScopeKey: Hashable, Sendable {
                 }
             }
             return (extracted, diskEligible)
+        case "antigravity":
+            switch AntigravityPluginCore.effectiveModelSettings(from: arguments) {
+            case .none:
+                return ([], true)
+            case let .inline(modelProvider, canonicalCustomModelsJSON, _):
+                var extracted: [String] = []
+                if let modelProvider {
+                    extracted.append("--settings:modelProvider=\(modelProvider)")
+                }
+                if let canonicalCustomModelsJSON {
+                    extracted.append("--settings:customModelsConfig=\(canonicalCustomModelsJSON)")
+                }
+                return (extracted, true)
+            case let .unreplayable(rawValue):
+                // R02: Unverified/file-backed `--settings` (e.g. relative `./agy.json`
+                // across directories or mutated files) cannot safely share RAM caches
+                // across processes; isolate by `runtimeID` when live and disable
+                // cross-call reuse when `liveSession` is absent.
+                let isolationToken = liveSession.map { "runtime=\($0.runtimeID)" }
+                    ?? "ephemeral=\(UUID().uuidString)"
+                return (["--settings:\(rawValue)", "--settings:isolation=\(isolationToken)"], false)
+            }
         default:
             return ([], true)
         }
@@ -571,6 +598,15 @@ final class AgentModelCatalogCache {
         let globalGeneration: UInt64
         let pluginGeneration: UInt64
         let forced: Bool
+        /// Optional in-flight lane separating process-specific live LS reads
+        /// (e.g. distinct Antigravity `runtimeID`s vs cold CLI probes) while
+        /// still sharing cached `entries[digest]` across all callers (R01).
+        let lane: String?
+    }
+
+    private struct CooldownKey: Hashable {
+        let digest: String
+        let lane: String?
     }
 
     @MainActor
@@ -614,7 +650,7 @@ final class AgentModelCatalogCache {
     private var nextEntryVersion: UInt64 = 0
     private var latestPublishedSequence: [String: UInt64] = [:]
     private var inFlight: [FlightKey: InFlight] = [:]
-    private var backgroundRetryAfter: [String: CooldownEntry] = [:]
+    private var backgroundRetryAfter: [CooldownKey: CooldownEntry] = [:]
     private var loadedDiskPath: String?
     private var diskSaveTask: Task<Void, Never>?
 
@@ -627,11 +663,18 @@ final class AgentModelCatalogCache {
 
     /// O(1) non-blocking inspection used by pane polls (R03) to promote a
     /// freshly completed background SWR catalog without re-running `modelContext`.
-    func currentEntry(forDigest digest: String, nowMono: ContinuousClock.Instant = .now) -> EntrySnapshot? {
+    func currentEntry(
+        forDigest digest: String,
+        flightLane: String? = nil,
+        nowMono: ContinuousClock.Instant = .now
+    ) -> EntrySnapshot? {
         guard let entry = entries[digest] else { return nil }
         let isFresh = entry.monotonicUpdatedAt.map { nowMono - $0 < freshTTL } ?? false
-        let isCoolingDown = backgroundRetryAfter[digest].map { nowMono < $0.retryAfter } ?? false
-        let hasActiveFlight = inFlight.values.contains { $0.key.digest == digest && !$0.isCancelled }
+        let cooldownKey = CooldownKey(digest: digest, lane: flightLane)
+        let isCoolingDown = backgroundRetryAfter[cooldownKey].map { nowMono < $0.retryAfter } ?? false
+        let hasActiveFlight = inFlight.values.contains {
+            $0.key.digest == digest && $0.key.lane == flightLane && !$0.isCancelled
+        }
         return EntrySnapshot(
             models: entry.models,
             version: entry.version,
@@ -644,6 +687,7 @@ final class AgentModelCatalogCache {
         key: AgentModelCatalogScopeKey,
         forceRefresh: Bool,
         diskURL: URL?,
+        flightLane: String? = nil,
         fetch: @escaping @Sendable () async throws -> [AgentModelOption]
     ) async throws -> Resolution {
         loadDiskCacheIfNeeded(from: diskURL)
@@ -666,6 +710,7 @@ final class AgentModelCatalogCache {
                     key: key,
                     globalGen: startGlobal,
                     pluginGen: startPlugin,
+                    flightLane: flightLane,
                     diskURL: diskURL,
                     nowMono: nowMono,
                     fetch: fetch
@@ -685,6 +730,7 @@ final class AgentModelCatalogCache {
             globalGen: startGlobal,
             pluginGen: startPlugin,
             forced: forceRefresh,
+            flightLane: flightLane,
             diskURL: diskURL,
             fetch: fetch
         )
@@ -699,6 +745,7 @@ final class AgentModelCatalogCache {
     func resolveCachedOrWarm(
         key: AgentModelCatalogScopeKey,
         diskURL: URL?,
+        flightLane: String? = nil,
         fetch: @escaping @Sendable () async throws -> [AgentModelOption]
     ) -> CachedOrWarmingResolution {
         loadDiskCacheIfNeeded(from: diskURL)
@@ -721,6 +768,7 @@ final class AgentModelCatalogCache {
                     key: key,
                     globalGen: startGlobal,
                     pluginGen: startPlugin,
+                    flightLane: flightLane,
                     diskURL: diskURL,
                     nowMono: nowMono,
                     fetch: fetch
@@ -739,6 +787,7 @@ final class AgentModelCatalogCache {
             key: key,
             globalGen: startGlobal,
             pluginGen: startPlugin,
+            flightLane: flightLane,
             diskURL: diskURL,
             nowMono: nowMono,
             fetch: fetch
@@ -798,15 +847,17 @@ final class AgentModelCatalogCache {
         key: AgentModelCatalogScopeKey,
         globalGen: UInt64,
         pluginGen: UInt64,
+        flightLane: String?,
         diskURL: URL?,
         nowMono: ContinuousClock.Instant,
         fetch: @escaping @Sendable () async throws -> [AgentModelOption]
     ) {
-        if let cooldown = backgroundRetryAfter[key.digest], nowMono < cooldown.retryAfter {
+        let cooldownKey = CooldownKey(digest: key.digest, lane: flightLane)
+        if let cooldown = backgroundRetryAfter[cooldownKey], nowMono < cooldown.retryAfter {
             return
         }
-        let unforcedKey = FlightKey(digest: key.digest, globalGeneration: globalGen, pluginGeneration: pluginGen, forced: false)
-        let forcedKey = FlightKey(digest: key.digest, globalGeneration: globalGen, pluginGeneration: pluginGen, forced: true)
+        let unforcedKey = FlightKey(digest: key.digest, globalGeneration: globalGen, pluginGeneration: pluginGen, forced: false, lane: flightLane)
+        let forcedKey = FlightKey(digest: key.digest, globalGeneration: globalGen, pluginGeneration: pluginGen, forced: true, lane: flightLane)
         guard inFlight[unforcedKey] == nil, inFlight[forcedKey] == nil else {
             return
         }
@@ -846,24 +897,31 @@ final class AgentModelCatalogCache {
         globalGen: UInt64,
         pluginGen: UInt64,
         forced: Bool,
+        flightLane: String?,
         diskURL: URL?,
         fetch: @escaping @Sendable () async throws -> [AgentModelOption]
     ) async throws -> Resolution {
         try Task.checkCancellation()
         if forced {
-            // R04: Supersede any older in-flight background refresh for the same scope.
-            for (existingKey, existingFlight) in inFlight where existingKey.digest == key.digest && existingFlight.isBackgroundRefresh {
+            // R04/R01: Supersede only older in-flight background refreshes on the
+            // same flight lane so a forced refresh on one Antigravity pane never
+            // cancels another pane's in-flight warm-up or fails its waiters.
+            for (existingKey, existingFlight) in inFlight
+                where existingKey.digest == key.digest
+                && existingKey.lane == flightLane
+                && existingFlight.isBackgroundRefresh
+            {
                 existingFlight.isCancelled = true
                 existingFlight.task?.cancel()
                 inFlight.removeValue(forKey: existingKey)
             }
         }
 
-        let flightKey = FlightKey(digest: key.digest, globalGeneration: globalGen, pluginGeneration: pluginGen, forced: forced)
+        let flightKey = FlightKey(digest: key.digest, globalGeneration: globalGen, pluginGeneration: pluginGen, forced: forced, lane: flightLane)
         let existing: InFlight? = if forced {
             inFlight[flightKey]
         } else {
-            inFlight[FlightKey(digest: key.digest, globalGeneration: globalGen, pluginGeneration: pluginGen, forced: true)]
+            inFlight[FlightKey(digest: key.digest, globalGeneration: globalGen, pluginGeneration: pluginGen, forced: true, lane: flightLane)]
                 ?? inFlight[flightKey]
         }
         let flight: InFlight
@@ -974,7 +1032,7 @@ final class AgentModelCatalogCache {
                 }
             } else if !models.isEmpty {
                 latestPublishedSequence[flight.key.digest] = flight.sequence
-                backgroundRetryAfter.removeValue(forKey: key.digest)
+                backgroundRetryAfter = backgroundRetryAfter.filter { $0.key.digest != key.digest }
                 let version = storeEntry(
                     key: key,
                     models: models,
@@ -996,8 +1054,8 @@ final class AgentModelCatalogCache {
                 )))
             }
         case let .failure(error):
-            if flight.isBackgroundRefresh, !flight.isCancelled, generationMatches {
-                backgroundRetryAfter[key.digest] = CooldownEntry(
+            if flight.isBackgroundRefresh, canPublish {
+                backgroundRetryAfter[CooldownKey(digest: key.digest, lane: flight.key.lane)] = CooldownEntry(
                     pluginID: flight.pluginID,
                     retryAfter: ContinuousClock.now + backgroundRetryCooldown
                 )

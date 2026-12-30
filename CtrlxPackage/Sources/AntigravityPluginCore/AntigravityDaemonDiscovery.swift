@@ -16,6 +16,16 @@ public enum AntigravityDaemonEndpointLookupResult: Sendable, Equatable {
     case unavailable(reason: String)
 }
 
+public enum AntigravityProcessEndpointLookupResult: Sendable, Equatable {
+    case found(AntigravityLSEndpoint)
+    /// Process identity changed or exited; callers must fail closed without
+    /// falling back to a cold subprocess or caching stale catalog data.
+    case processMismatch(reason: String)
+    /// Process loopback LS metadata is unavailable (e.g. shared server mode,
+    /// non-macOS, or daemon file not yet written). Subprocess fallback is safe.
+    case unavailable(reason: String)
+}
+
 public enum AntigravityPresenceOwnershipState: Sendable, Equatable {
     case verified(String)
     /// Process exited/changed, holds multiple/ambiguous presence files,
@@ -54,6 +64,25 @@ public struct AntigravityLSEndpointDiscoveryClient: Sendable {
     ) async -> AntigravityPresenceOwnershipState = { _, _, _ in
         .unknown
     }
+
+    /// Process-scoped read-only loopback LS discovery (does not require an
+    /// active conversation presence lock, so freshly started tabs before their
+    /// first message can still read models from their embedded Language Server).
+    public var discoverProcess: @Sendable (
+        _ processID: String,
+        _ runtimeID: String,
+        _ configurationRoot: String
+    ) async -> AntigravityProcessEndpointLookupResult = { _, _, _ in
+        .unavailable(reason: "Antigravity LanguageServer endpoint is unavailable for this process instance.")
+    }
+
+    /// Checks whether the target PID still matches its original `runtimeID`.
+    public var isProcessAlive: @Sendable (
+        _ processID: String,
+        _ runtimeID: String
+    ) -> Bool = { _, _ in
+        true
+    }
 }
 
 extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
@@ -66,6 +95,12 @@ extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
         },
         livePresence: { _, _, _ in
             .unknown
+        },
+        discoverProcess: { _, _, _ in
+            .unavailable(reason: "Antigravity LanguageServer endpoint is unavailable for this process instance.")
+        },
+        isProcessAlive: { _, _ in
+            true
         }
     )
 
@@ -108,6 +143,27 @@ extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
                 }.value
             #else
                 return .unknown
+            #endif
+        },
+        discoverProcess: { processID, runtimeID, configurationRoot in
+            #if os(macOS)
+                await Task.detached(priority: .userInitiated) {
+                    AntigravityDaemonDiscovery.discoverForProcess(
+                        processID: processID,
+                        runtimeID: runtimeID,
+                        configurationRoot: configurationRoot
+                    )
+                }.value
+            #else
+                return .unavailable(reason: "Antigravity loopback discovery is only available on macOS.")
+            #endif
+        },
+        isProcessAlive: { processID, runtimeID in
+            #if os(macOS)
+                guard let pid = Int32(processID), pid > 1 else { return false }
+                return AntigravityDaemonDiscovery.processRuntimeID(pid: pid) == runtimeID
+            #else
+                return true
             #endif
         }
     )
@@ -367,6 +423,83 @@ extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
                 return .unavailable(reason: unavailableReason)
             }
             return .found(endpoint)
+        }
+
+        /// Verifies that `processID`/`runtimeID` owns a matching `daemon/cli_<port>.json`
+        /// file and actively listens on that loopback TCP port, without requiring a
+        /// conversation presence lock. Intended strictly for read-only process-level
+        /// queries such as `GetAvailableModels`.
+        static func discoverForProcess(
+            processID: String,
+            runtimeID: String,
+            configurationRoot: String
+        ) -> AntigravityProcessEndpointLookupResult {
+            guard
+                !Task.isCancelled,
+                let pid = Int32(processID), pid > 1,
+                configurationRoot.hasPrefix("/"),
+                !configurationRoot.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                return .unavailable(reason: unavailableReason)
+            }
+            guard processRuntimeID(pid: pid) == runtimeID else {
+                return .processMismatch(reason: "The Agent process changed.")
+            }
+
+            let resolvedRoot = URL(fileURLWithPath: configurationRoot).resolvingSymlinksInPath()
+            let daemonDir = resolvedRoot.appendingPathComponent("antigravity-cli/daemon")
+            guard let candidate = readMatchingDiscoveryFile(pid: pid, daemonDirectory: daemonDir) else {
+                guard !Task.isCancelled, processRuntimeID(pid: pid) == runtimeID else {
+                    return .processMismatch(reason: "The Agent process changed.")
+                }
+                return .unavailable(reason: unavailableReason)
+            }
+            let expectedPort = UInt16(candidate.httpPort)
+            guard
+                let beforeHosts = inspectProcessLoopbackListenHosts(pid: pid, expectedPort: expectedPort),
+                !beforeHosts.isEmpty else {
+                guard !Task.isCancelled, processRuntimeID(pid: pid) == runtimeID else {
+                    return .processMismatch(reason: "The Agent process changed.")
+                }
+                return .unavailable(reason: unavailableReason)
+            }
+            guard
+                !Task.isCancelled,
+                processRuntimeID(pid: pid) == runtimeID,
+                let afterHosts = inspectProcessLoopbackListenHosts(pid: pid, expectedPort: expectedPort),
+                afterHosts == beforeHosts else {
+                return .processMismatch(reason: "The Agent process changed.")
+            }
+            let host = beforeHosts.contains("127.0.0.1") ? "127.0.0.1" : "[::1]"
+            guard let endpoint = AntigravityLSEndpoint(address: "\(host):\(candidate.httpPort)", csrfToken: candidate.csrfToken) else {
+                return .unavailable(reason: unavailableReason)
+            }
+            return .found(endpoint)
+        }
+
+        private static func inspectProcessLoopbackListenHosts(pid: Int32, expectedPort: UInt16) -> Set<String>? {
+            let stride = MemoryLayout<proc_fdinfo>.stride
+            let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            guard needed > 0 else { return nil }
+            let slotCount = min(max(Int(needed) / stride * 2, 4_096), maxFileDescriptors)
+            var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: slotCount)
+            let capacity = descriptors.count * stride
+            let size = descriptors.withUnsafeMutableBytes {
+                proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
+            }
+            guard size > 0, size < capacity, Int(size) % stride == 0 else { return nil }
+            let count = Int(size) / stride
+            var loopbackHosts = Set<String>()
+            for descriptor in descriptors.prefix(count) where descriptor.proc_fdtype == PROX_FDTYPE_SOCKET {
+                var sock = socket_fdinfo()
+                let sockSize = Int32(MemoryLayout<socket_fdinfo>.size)
+                guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDSOCKETINFO, &sock, sockSize) == sockSize else {
+                    continue
+                }
+                if let host = matchingLoopbackListenHost(sock, expectedPort: expectedPort) {
+                    loopbackHosts.insert(host)
+                }
+            }
+            return loopbackHosts
         }
 
         static func verifyAtLaunch(

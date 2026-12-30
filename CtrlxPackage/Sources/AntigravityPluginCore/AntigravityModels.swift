@@ -187,6 +187,10 @@ extension AntigravityPluginCore: AgentModelProviding {
             throw AgentModelError(issue)
         }
         try await validateModelDiscoveryPrerequisites(context)
+        if let liveSession = context.liveSession,
+           let liveModels = try await liveAvailableModels(for: liveSession, context: context) {
+            return liveModels
+        }
         @Dependency(ProcessRunner.self) var process
         var environment = context.environment
         environment["TMUX_PANE"] = ""
@@ -211,14 +215,38 @@ extension AntigravityPluginCore: AgentModelProviding {
         }
         let providerID = context.invocation.providerID
         let isCustomAPIProvider = isCustomAPIProviderID(providerID)
+        let liveSettingsOverride: EffectiveModelSettings? = context.liveSession != nil
+            ? Self.effectiveModelSettings(from: context.invocation.arguments)
+            : nil
+        if case .unreplayable = liveSettingsOverride {
+            throw AgentModelError("Antigravity could not verify models for this custom --settings configuration. Use /model in the terminal.")
+        }
         if isCustomAPIProvider {
-            let profile = settings.providers.first(where: { $0.id == providerID })
-            var settingsPayload: [String: Any] = ["modelProvider": "gemini"]
-            if let profile, profile.customModelsEnabled == true, !profile.modelIDs.isEmpty {
-                settingsPayload["customModelsConfig"] = Self.customModelsConfigObject(modelIDs: profile.modelIDs)
+            if case let .inline(modelProvider, _, replayJSON) = liveSettingsOverride {
+                // R03: Live custom API sessions must replay their verified launch
+                // model settings (`customModelsConfig` / `modelProvider`) instead of
+                // rebuilding from mutated plugin Settings after launch.
+                if modelProvider != nil {
+                    arguments += ["--settings", replayJSON, "models"]
+                } else {
+                    var mergedPayload: [String: Any] = ["modelProvider": "gemini"]
+                    if let rawData = replayJSON.data(using: .utf8),
+                       let parsed = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+                       let custom = parsed["customModelsConfig"] {
+                        mergedPayload["customModelsConfig"] = custom
+                    }
+                    let encoded = (try? Self.encodeInlineSettings(mergedPayload)) ?? #"{"modelProvider":"gemini"}"#
+                    arguments += ["--settings", encoded, "models"]
+                }
+            } else {
+                let profile = settings.providers.first(where: { $0.id == providerID })
+                var settingsPayload: [String: Any] = ["modelProvider": "gemini"]
+                if let profile, profile.customModelsEnabled == true, !profile.modelIDs.isEmpty {
+                    settingsPayload["customModelsConfig"] = Self.customModelsConfigObject(modelIDs: profile.modelIDs)
+                }
+                let encoded = (try? Self.encodeInlineSettings(settingsPayload)) ?? #"{"modelProvider":"gemini"}"#
+                arguments += ["--settings", encoded, "models"]
             }
-            let encoded = (try? Self.encodeInlineSettings(settingsPayload)) ?? #"{"modelProvider":"gemini"}"#
-            arguments += ["--settings", encoded, "models"]
         } else if providerID == AntigravitySettings.adcProviderID {
             environment["AGY_ADC_AUTH"] = "true"
             environment.removeValue(forKey: "GEMINI_API_KEY")
@@ -242,37 +270,275 @@ extension AntigravityPluginCore: AgentModelProviding {
                     // while implicit native queries (`providerID == nil`) stay untouched.
                     arguments += ["--settings", #"{"modelProvider":""}"#]
                 }
+            } else {
+                // R03: Preserve the effective last `--settings` model override on
+                // untagged external `agy` sessions when falling back to CLI discovery;
+                // fail closed on unreplayable file paths or malformed values instead
+                // of publishing the wrong disk provider's catalog.
+                switch liveSettingsOverride ?? Self.effectiveModelSettings(from: context.invocation.arguments) {
+                case .none:
+                    break
+                case let .inline(_, _, replayJSON):
+                    arguments += ["--settings", replayJSON]
+                case .unreplayable:
+                    throw AgentModelError("Antigravity could not verify models for this custom --settings configuration. Use /model in the terminal.")
+                }
             }
             arguments.append("models")
         }
-        let result = try await process.runWithExactEnvironment(context.discoveryExecutable, arguments, environment, 15, 2 * 1_024 * 1_024, nil)
-        guard result.isSuccess, !result.outputTruncated else { throw AgentModelError("Antigravity could not list its models. Check its login in the terminal.") }
+        let result: ProcessResult
+        do {
+            result = try await process.runWithExactEnvironment(context.discoveryExecutable, arguments, environment, 15, 2 * 1_024 * 1_024, nil)
+        } catch ProcessRunnerError.timeout {
+            throw AgentModelError("Antigravity timed out while listing models. Retry shortly or check network connectivity in the terminal.")
+        }
+        if result.outputTruncated {
+            throw AgentModelError("Antigravity returned too much model output. Use /model in the terminal.")
+        }
+        guard result.isSuccess else {
+            if Self.isSubprocessTimeoutFailure(stderr: result.stderrString, stdout: result.stdoutString) {
+                throw AgentModelError("Antigravity timed out while listing models. Retry shortly or check network connectivity in the terminal.")
+            }
+            throw AgentModelError("Antigravity could not list its models. Check its login in the terminal.")
+        }
         return try Self.parseModels(result.stdoutString)
     }
 
+    private func liveAvailableModels(
+        for liveSession: AgentModelContext.LiveSession,
+        context: AgentModelContext
+    ) async throws -> [AgentModelOption]? {
+        @Dependency(AntigravityLSEndpointDiscoveryClient.self) var discovery
+        @Dependency(AntigravityLSModelClient.self) var lsModels
+
+        var candidates: [AntigravityLSEndpoint] = []
+        if
+            let conversationID = liveSession.conversationID,
+            let hookEndpoint = resolvedLSEndpoint(
+                paneID: liveSession.paneID,
+                processID: liveSession.processID,
+                runtimeID: liveSession.runtimeID,
+                conversationID: conversationID
+            ) {
+            candidates.append(hookEndpoint)
+        }
+        if let root = Self.verifiedConfigurationRoot(from: context.invocation) {
+            switch await discovery.discoverProcess(liveSession.processID, liveSession.runtimeID, root) {
+            case let .found(discovered):
+                if !candidates.contains(discovered) {
+                    candidates.append(discovered)
+                }
+            case let .processMismatch(reason):
+                throw AgentModelError(reason)
+            case .unavailable:
+                break
+            }
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        for endpoint in candidates {
+            try Task.checkCancellation()
+            guard discovery.isProcessAlive(liveSession.processID, liveSession.runtimeID) else {
+                throw AgentModelError("The Agent process changed while reading its models.")
+            }
+            do {
+                let data = try await lsModels.availableModels(endpoint, 3.5)
+                try Task.checkCancellation()
+                guard discovery.isProcessAlive(liveSession.processID, liveSession.runtimeID) else {
+                    throw AgentModelError("The Agent process changed while reading its models.")
+                }
+                let parsed = try Self.parseLiveAvailableModels(data)
+                if !parsed.isEmpty {
+                    return parsed
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                guard discovery.isProcessAlive(liveSession.processID, liveSession.runtimeID) else {
+                    throw AgentModelError("The Agent process changed while reading its models.")
+                }
+                continue
+            }
+        }
+        return nil
+    }
+
+    private static func isSubprocessTimeoutFailure(stderr: String, stdout: String) -> Bool {
+        stderr.localizedCaseInsensitiveContains("timed out")
+            || stdout.localizedCaseInsensitiveContains("timed out")
+    }
+
+    /// Canonical model-affecting settings extracted from the final `--settings`
+    /// argument on an `agy` invocation (native `agy` applies last-wins semantics).
+    /// Shared by `AgentModelCatalogScopeKey` (R02) and CLI fallback replay (R03).
+    public enum EffectiveModelSettings: Equatable, Sendable {
+        case none
+        case inline(modelProvider: String?, canonicalCustomModelsJSON: String?, replayJSON: String)
+        case unreplayable(rawValue: String)
+    }
+
+    public nonisolated static func effectiveModelSettings(from arguments: [String]) -> EffectiveModelSettings {
+        var lastRawSettings: String?
+        var idx = 0
+        while idx < arguments.count {
+            let value = arguments[idx]
+            if value == "--" { break }
+            if value == "--settings" {
+                guard idx + 1 < arguments.count else {
+                    return .unreplayable(rawValue: "--settings")
+                }
+                lastRawSettings = arguments[idx + 1]
+                idx += 2
+            } else if value.hasPrefix("--settings=") {
+                lastRawSettings = String(value.dropFirst("--settings=".count))
+                idx += 1
+            } else {
+                idx += 1
+            }
+        }
+        guard let lastRawSettings else { return .none }
+        guard
+            let data = lastRawSettings.data(using: .utf8),
+            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .unreplayable(rawValue: lastRawSettings)
+        }
+        // R02: Treat inline JSON containing keys outside the verified Antigravity
+        // UI/model schema as unreplayable so unknown endpoint/auth overrides never
+        // collide with bare cache scopes or get dropped on CLI fallback.
+        let knownInlineKeys: Set<String> = [
+            "altScreenMode",
+            "modelProvider",
+            "agentViewOnStart",
+            "showFeedbackSurvey",
+            "customModelsConfig",
+        ]
+        guard Set(object.keys).isSubset(of: knownInlineKeys) else {
+            return .unreplayable(rawValue: lastRawSettings)
+        }
+
+        var modelProvider: String?
+        if let rawProvider = object["modelProvider"] {
+            guard
+                let provider = rawProvider as? String,
+                !provider.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                return .unreplayable(rawValue: lastRawSettings)
+            }
+            modelProvider = provider
+        }
+
+        var canonicalCustomJSON: String?
+        var validatedCustomObject: Any?
+        if let rawCustom = object["customModelsConfig"] {
+            guard
+                isValidCustomModelsConfig(rawCustom),
+                let canonicalData = try? JSONSerialization.data(withJSONObject: rawCustom, options: [.sortedKeys]),
+                let canonicalText = String(data: canonicalData, encoding: .utf8) else {
+                return .unreplayable(rawValue: lastRawSettings)
+            }
+            canonicalCustomJSON = canonicalText
+            validatedCustomObject = rawCustom
+        }
+
+        if modelProvider == nil, validatedCustomObject == nil {
+            return .none
+        }
+
+        var replayPayload: [String: Any] = [:]
+        if let modelProvider {
+            replayPayload["modelProvider"] = modelProvider
+        }
+        if let validatedCustomObject {
+            replayPayload["customModelsConfig"] = validatedCustomObject
+        }
+        guard let replayJSON = try? encodeInlineSettings(replayPayload) else {
+            return .unreplayable(rawValue: lastRawSettings)
+        }
+        return .inline(
+            modelProvider: modelProvider,
+            canonicalCustomModelsJSON: canonicalCustomJSON,
+            replayJSON: replayJSON
+        )
+    }
+
+    static func parseLiveAvailableModels(_ data: Data) throws -> [AgentModelOption] {
+        struct ModelMetadata: Decodable {
+            let displayName: String?
+            let maxTokens: Int?
+        }
+        struct SortGroup: Decodable {
+            let modelIds: [String]?
+        }
+        struct SortSection: Decodable {
+            let groups: [SortGroup]?
+        }
+        struct Payload: Decodable {
+            let models: [String: ModelMetadata]?
+            let agentModelSorts: [SortSection]?
+        }
+        struct Envelope: Decodable {
+            let response: Payload?
+            let models: [String: ModelMetadata]?
+            let agentModelSorts: [SortSection]?
+        }
+
+        let envelope: Envelope
+        do {
+            envelope = try JSONDecoder().decode(Envelope.self, from: data)
+        } catch {
+            throw AgentModelError("Antigravity returned an unrecognized model list.")
+        }
+        let modelsMap = envelope.response?.models ?? envelope.models ?? [:]
+        let sorts = envelope.response?.agentModelSorts ?? envelope.agentModelSorts ?? []
+
+        // Strictly follow `agentModelSorts` ordering so internal/image/tab-only
+        // models present in `models` are never exposed in user model controls.
+        var ordered: [(id: String, name: String, maxTokens: Int?)] = []
+        var seen: Set<String> = []
+        for section in sorts {
+            for group in section.groups ?? [] {
+                for id in group.modelIds ?? [] where seen.insert(id).inserted {
+                    guard let meta = modelsMap[id], let name = meta.displayName, !name.isEmpty else {
+                        continue
+                    }
+                    ordered.append((id: id, name: name, maxTokens: meta.maxTokens))
+                }
+            }
+        }
+        return try groupModelEntries(ordered)
+    }
+
     static func parseModels(_ text: String) throws -> [AgentModelOption] {
+        let raw = text.components(separatedBy: .newlines).compactMap { line -> (id: String, name: String, maxTokens: Int?)? in
+            let parts = line.split(separator: "\t", maxSplits: 1).map(String.init)
+            guard parts.count == 2 else { return nil }
+            return (id: parts[0], name: parts[1], maxTokens: nil)
+        }
+        return try groupModelEntries(raw)
+    }
+
+    private static func groupModelEntries(_ raw: [(id: String, name: String, maxTokens: Int?)]) throws -> [AgentModelOption] {
         struct Entry {
             let id, name, family, label: String
             let effort: String?
+            let maxTokens: Int?
         }
         var seen: Set<String> = []
-        let entries = text.components(separatedBy: .newlines).compactMap { line -> Entry? in
-            let parts = line.split(separator: "\t", maxSplits: 1).map(String.init)
+        let entries = raw.compactMap { item -> Entry? in
             guard
-                parts.count == 2, !parts[0].isEmpty, parts[0].utf8.count <= 256,
-                !parts[0].contains(where: \.isWhitespace), !parts[0].hasPrefix("-"),
-                !parts[0].unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-                !parts[1].isEmpty, !parts[1].unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-                seen.insert(parts[0]).inserted else { return nil }
-            if let start = parts[1].range(of: " (", options: .backwards), parts[1].hasSuffix(")") {
-                let effort = String(parts[1][start.upperBound...].dropLast()).lowercased()
-                let family = String(parts[0].dropLast(effort.count + 1))
-                let label = String(parts[1][..<start.lowerBound])
-                if effortOrder.contains(effort), parts[0].hasSuffix("-" + effort), !family.isEmpty, !label.isEmpty {
-                    return Entry(id: parts[0], name: parts[1], family: family, label: label, effort: effort)
+                !item.id.isEmpty, item.id.utf8.count <= 256,
+                !item.id.contains(where: \.isWhitespace), !item.id.hasPrefix("-"),
+                !item.id.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                !item.name.isEmpty, !item.name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                seen.insert(item.id).inserted else { return nil }
+            if let start = item.name.range(of: " (", options: .backwards), item.name.hasSuffix(")") {
+                let effort = String(item.name[start.upperBound...].dropLast()).lowercased()
+                let family = String(item.id.dropLast(effort.count + 1))
+                let label = String(item.name[..<start.lowerBound])
+                if effortOrder.contains(effort), item.id.hasSuffix("-" + effort), !family.isEmpty, !label.isEmpty {
+                    return Entry(id: item.id, name: item.name, family: family, label: label, effort: effort, maxTokens: item.maxTokens)
                 }
             }
-            return Entry(id: parts[0], name: parts[1], family: parts[0], label: parts[1], effort: nil)
+            return Entry(id: item.id, name: item.name, family: item.id, label: item.name, effort: nil, maxTokens: item.maxTokens)
         }
         let groups = Dictionary(grouping: entries, by: \.family)
         var emitted: Set<String> = []
@@ -285,7 +551,15 @@ extension AntigravityPluginCore: AgentModelProviding {
             // Keep an actual catalog ID as the family identity, independent of
             // the native list's preferred-variant ordering.
             let canonical = group.first { $0.effort == efforts.first } ?? entry
-            models.append(.init(id: canonical.id, name: entry.label, efforts: efforts, defaultEffort: entry.effort, screenNames: group.map(\.name)))
+            let contextWindow = group.compactMap(\.maxTokens).filter { $0 > 0 }.min()
+            models.append(.init(
+                id: canonical.id,
+                name: entry.label,
+                efforts: efforts,
+                defaultEffort: entry.effort,
+                screenNames: group.map(\.name),
+                contextWindowTokens: contextWindow
+            ))
         }
         guard !models.isEmpty else { throw AgentModelError("Antigravity returned no recognized models.") }
         return models

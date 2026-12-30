@@ -29,6 +29,14 @@ extension AppCoordinator {
         ctrlxPaths?.stateRoot.appendingPathComponent("agent-model-catalogs-v1.json")
     }
 
+    /// Isolates per-process in-flight reads for Antigravity live panes so a slow
+    /// cold CLI fallback on an unready pane never blocks a sibling pane whose
+    /// loopback Language Server is already ready, while preserving shared cached
+    /// entries across all panes and same-pane deduplication (R01).
+    private static func modelCatalogFlightLane(pluginID: String, context: AgentModelContext) -> String? {
+        pluginID == "antigravity" ? context.liveSession?.runtimeID : nil
+    }
+
     func resolveModelCatalog(
         pluginID: String,
         provider: any AgentModelProviding,
@@ -44,7 +52,8 @@ extension AppCoordinator {
         return try await agentModelCatalogCache.resolve(
             key: key,
             forceRefresh: forceRefresh,
-            diskURL: agentModelCatalogDiskURL
+            diskURL: agentModelCatalogDiskURL,
+            flightLane: Self.modelCatalogFlightLane(pluginID: pluginID, context: context)
         ) {
             try await provider.modelOptions(context)
         }
@@ -434,8 +443,9 @@ extension AppCoordinator {
         // polls in O(1), or trigger non-blocking SWR refresh once the shared
         // entry becomes stale (after TTL or retry cooldown) or is evicted.
         var needsStaleCatalogRefresh = false
+        let pollFlightLane = candidate.pluginID == "antigravity" ? runtime : nil
         if !request.refresh, var existing = cache, existing.runtimeID == runtime, let digest = existing.catalogScopeDigest {
-            if let latest = agentModelCatalogCache.currentEntry(forDigest: digest) {
+            if let latest = agentModelCatalogCache.currentEntry(forDigest: digest, flightLane: pollFlightLane) {
                 if latest.version > (existing.catalogVersion ?? 0) {
                     existing.models = latest.models
                     existing.catalogVersion = latest.version
@@ -453,7 +463,14 @@ extension AppCoordinator {
         if cache?.runtimeID != runtime || request.refresh || needsStaleCatalogRefresh {
             let catalogStart = ContinuousClock.now
             do {
-                let context = try await processes.modelContext(pid, runtime, resolved.info.currentPath, provider.modelDiscoveryCommand)
+                let context = try await processes
+                    .modelContext(pid, runtime, resolved.info.currentPath, provider.modelDiscoveryCommand)
+                    .withLiveSession(.init(
+                        paneID: paneID,
+                        processID: pid,
+                        runtimeID: runtime,
+                        conversationID: verifiedConversationID
+                    ))
                 if let issue = await provider.resolveModelRuntimeIssue(context) {
                     guard context.discoveryVersion?.isEmpty == false else {
                         throw AgentModelError(issue)
@@ -475,6 +492,7 @@ extension AppCoordinator {
                     switch agentModelCatalogCache.resolveCachedOrWarm(
                         key: key,
                         diskURL: agentModelCatalogDiskURL,
+                        flightLane: Self.modelCatalogFlightLane(pluginID: candidate.pluginID, context: context),
                         fetch: {
                             try await provider.modelOptions(context)
                         }

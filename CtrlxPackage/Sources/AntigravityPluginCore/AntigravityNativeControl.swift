@@ -35,6 +35,197 @@ public struct AntigravityLSEndpoint: Sendable, Equatable {
     func url(method: String) -> URL? {
         URL(string: "http://\(address)/product.v1.ConversationService/\(method)")
     }
+
+    func languageServerURL(method: String) -> URL? {
+        URL(string: "http://\(address)/exa.language_server_pb.LanguageServerService/\(method)")
+    }
+}
+
+public enum AntigravityLSModelError: Error, Sendable, Equatable {
+    case unavailable
+    case httpStatus(Int)
+    case responseTooLarge
+}
+
+/// Read-only loopback client for Antigravity's embedded LanguageServerService
+/// model catalog (`GetAvailableModels`). Keeps tests isolated by defaulting
+/// `testValue` to `.unavailable` unless explicitly configured.
+@DependencyClient
+public struct AntigravityLSModelClient: Sendable {
+    public var availableModels: @Sendable (
+        _ endpoint: AntigravityLSEndpoint,
+        _ timeout: TimeInterval
+    ) async throws -> Data = { _, _ in
+        throw AntigravityLSModelError.unavailable
+    }
+}
+
+extension AntigravityLSModelClient: DependencyKey {
+    public static let maxResponseBytes = 4 * 1_024 * 1_024
+
+    public static let testValue = Self()
+
+    public static let liveValue = Self(availableModels: { endpoint, timeout in
+        try await fetchBounded(endpoint: endpoint, timeout: timeout, maxBytes: maxResponseBytes)
+    })
+
+    /// Bounded chunk-streaming HTTP reader that cancels the `URLSessionDataTask`
+    /// as soon as `expectedContentLength` or accumulated bytes exceed `maxBytes`
+    /// (R04), preventing unbounded memory growth on oversized loopback replies.
+    static func fetchBounded(
+        endpoint: AntigravityLSEndpoint,
+        timeout: TimeInterval,
+        maxBytes: Int = maxResponseBytes
+    ) async throws -> Data {
+        guard let url = endpoint.languageServerURL(method: "GetAvailableModels") else {
+            throw AntigravityLSModelError.unavailable
+        }
+        let clampedTimeout = max(0.5, timeout)
+        var request = URLRequest(url: url, timeoutInterval: clampedTimeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+        request.setValue(endpoint.csrfToken, forHTTPHeaderField: "x-antigravity-csrf-token")
+        request.httpBody = Data("{}".utf8)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForRequest = clampedTimeout
+        config.timeoutIntervalForResource = clampedTimeout
+        let delegate = BoundedLoopbackModelDelegate(maxBytes: max(1, maxBytes))
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        let taskHolder = OSAllocatedUnfairLock<URLSessionDataTask?>(initialState: nil)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.dataTask(with: request)
+                let cancelledBeforeStart = delegate.attach(continuation: continuation, task: task)
+                taskHolder.withLock { $0 = task }
+                if cancelledBeforeStart {
+                    task.cancel()
+                } else {
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            delegate.markTaskCancelled()
+            taskHolder.withLock { $0 }?.cancel()
+        }
+    }
+}
+
+private final class BoundedLoopbackModelDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct State {
+        var continuation: CheckedContinuation<Data, Error>?
+        var buffer = Data()
+        var failure: Error?
+        var cancelledByCaller = false
+        var finished = false
+    }
+
+    private let maxBytes: Int
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(maxBytes: Int) {
+        self.maxBytes = maxBytes
+    }
+
+    func attach(continuation: CheckedContinuation<Data, Error>, task _: URLSessionDataTask) -> Bool {
+        state.withLock { s in
+            if s.cancelledByCaller {
+                s.finished = true
+                continuation.resume(throwing: CancellationError())
+                return true
+            }
+            s.continuation = continuation
+            return false
+        }
+    }
+
+    func markTaskCancelled() {
+        let cont = state.withLock { s -> CheckedContinuation<Data, Error>? in
+            s.cancelledByCaller = true
+            guard !s.finished, let pending = s.continuation else { return nil }
+            s.finished = true
+            s.continuation = nil
+            s.buffer = Data()
+            return pending
+        }
+        cont?.resume(throwing: CancellationError())
+    }
+
+    func urlSession(
+        _: URLSession,
+        dataTask _: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            state.withLock { $0.failure = AntigravityLSModelError.unavailable }
+            completionHandler(.cancel)
+            return
+        }
+        guard (200...299).contains(http.statusCode) else {
+            state.withLock { $0.failure = AntigravityLSModelError.httpStatus(http.statusCode) }
+            completionHandler(.cancel)
+            return
+        }
+        if http.expectedContentLength > Int64(maxBytes) {
+            state.withLock { $0.failure = AntigravityLSModelError.responseTooLarge }
+            completionHandler(.cancel)
+            return
+        }
+        if http.expectedContentLength > 0 {
+            let reserve = min(maxBytes, Int(http.expectedContentLength))
+            state.withLock { $0.buffer.reserveCapacity(reserve) }
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let exceeded = state.withLock { s -> Bool in
+            if s.finished || s.failure != nil || s.cancelledByCaller {
+                return true
+            }
+            if s.buffer.count + data.count > maxBytes {
+                s.failure = AntigravityLSModelError.responseTooLarge
+                s.buffer = Data()
+                return true
+            }
+            s.buffer.append(data)
+            return false
+        }
+        if exceeded {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_: URLSession, task _: URLSessionTask, didCompleteWithError error: Error?) {
+        let outcome = state.withLock { s -> (CheckedContinuation<Data, Error>?, Result<Data, Error>) in
+            guard !s.finished, let cont = s.continuation else {
+                return (nil, .failure(CancellationError()))
+            }
+            s.finished = true
+            s.continuation = nil
+            if let failure = s.failure {
+                s.buffer = Data()
+                return (cont, .failure(failure))
+            }
+            if s.cancelledByCaller {
+                s.buffer = Data()
+                return (cont, .failure(CancellationError()))
+            }
+            if let error {
+                s.buffer = Data()
+                return (cont, .failure(error))
+            }
+            let payload = s.buffer
+            s.buffer = Data()
+            return (cont, .success(payload))
+        }
+        outcome.0?.resume(with: outcome.1)
+    }
 }
 
 private struct AntigravityConversationEnvelope: Decodable {
