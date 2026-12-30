@@ -93,7 +93,11 @@
                     ))
                 }
             }
-            return CrossHostRoomGrouping.layout(inputs, now: effectiveClockNow)
+            return CrossHostRoomGrouping.layout(
+                inputs,
+                now: effectiveClockNow,
+                recentWindow: settings.recentRoomsRetention.window
+            )
         }
 
         private var isSearching: Bool {
@@ -199,6 +203,9 @@
                 if mode == .activityFirst {
                     clockNow = Date()
                 }
+            }
+            .onChange(of: settings.recentRoomsRetention) {
+                clockNow = Date()
             }
             .onChange(of: navigationPath.count) {
                 attemptedNavigationRecovery = true
@@ -338,6 +345,7 @@
                     access: presentation.access,
                     title: presentation.title,
                     newNote: presentation.newNote,
+                    autoEnterNewWhenEmpty: presentation.autoEnterNewWhenEmpty,
                     terminalSender: presentation.terminalSender,
                     close: { fallbackNotesPresentation = nil }
                 )
@@ -605,6 +613,9 @@
                             onSetPinned: { target, pinned in
                                 sendPinned(pinned, target: target, on: host)
                             },
+                            onShowNotes: { session in
+                                openRoomNotesList(for: session, on: host)
+                            },
                             onNewNote: { session in
                                 openNewRoomNote(for: session, on: host)
                             }
@@ -679,7 +690,10 @@
                 onSetPinned: { target, pinned in
                     sendPinned(pinned, target: target, on: host)
                 },
-                onNewNote: noteTarget(for: session, on: host).map { target in
+                onShowNotes: noteTarget(for: session, on: host, newNote: false).map { target in
+                    { presentRoomNotes(target) }
+                },
+                onNewNote: noteTarget(for: session, on: host, newNote: true).map { target in
                     { presentRoomNotes(target) }
                 },
                 onClose: { sessionName in
@@ -690,7 +704,11 @@
 
         // MARK: - Room Notes
 
-        private func noteTarget(for session: RemoteRoom, on host: PairedHost) -> RoomNotesSheetPresenter.Presentation? {
+        private func noteTarget(
+            for session: RemoteRoom,
+            on host: PairedHost,
+            newNote: Bool
+        ) -> RoomNotesSheetPresenter.Presentation? {
             guard
                 let connection = connectionManager.connection(for: host.id),
                 connection.isHostConnected,
@@ -700,7 +718,8 @@
             return RoomNotesSheetPresenter.Presentation(
                 access: connectionManager.liveRoomNotesAccess(hostID: host.id, roomID: roomID),
                 title: session.sessionName,
-                newNote: true,
+                newNote: newNote,
+                autoEnterNewWhenEmpty: newNote,
                 terminalSender: nil
             )
         }
@@ -713,8 +732,13 @@
             }
         }
 
+        private func openRoomNotesList(for session: RemoteRoom, on host: PairedHost) {
+            guard let target = noteTarget(for: session, on: host, newNote: false) else { return }
+            presentRoomNotes(target)
+        }
+
         private func openNewRoomNote(for session: RemoteRoom, on host: PairedHost) {
-            guard let target = noteTarget(for: session, on: host) else { return }
+            guard let target = noteTarget(for: session, on: host, newNote: true) else { return }
             presentRoomNotes(target)
         }
 
@@ -1049,10 +1073,24 @@
         let onSetColor: (String, RoomColor?) -> Void
         let onSetState: (String, CLIRoomState?) -> Void
         let onSetPinned: (RemoteRoomPinTarget, Bool) -> Void
+        var onShowNotes: (() -> Void)?
         var onNewNote: (() -> Void)?
         let onClose: (String) -> Void
 
         @Environment(RoomStore.self) private var roomStore
+
+        private var roomID: UUID? {
+            session.resourceRoom?.id ?? session.windows.lazy.flatMap(\.panes).compactMap { $0.workspaceIdentity?.sessionID }.first
+        }
+
+        private var notesBadge: RoomNotesBadge? {
+            guard
+                let connection,
+                connection.isHostConnected,
+                connection.relayClient.hostSupportsRoomNotes,
+                let roomID else { return nil }
+            return connection.relayClient.cachedRoomNotesBadge(roomID: roomID)
+        }
 
         var body: some View {
             let activeWindow = session.activeWindow
@@ -1065,7 +1103,7 @@
             // Real terminal progress wins across the session; a working agent
             // supplies an indeterminate fallback when no pane reports progress.
             let sessionProgress = panes.effectiveProgress
-            let workflows = RoomWorkflowPresentation.displayedStatuses(for: panes)
+            let workflows = RoomWorkflowPresentation.displayedStatuses(for: panes, roomName: session.sessionName)
 
             HStack(spacing: 4) {
                 NavigationLink(value: RoomNavigation(
@@ -1109,7 +1147,7 @@
                             )
                         }
                         ForEach(workflows, id: \.runID) { workflow in
-                            WorkflowPaneStatusLabel(status: workflow)
+                            WorkflowPaneStatusLabel(status: workflow, roomName: session.sessionName)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.leading, 32)
                                 .padding(.top, 4)
@@ -1133,19 +1171,29 @@
                 .accessibilityIdentifier("room-row-\(host.id)-\(session.sessionName)")
                 .accessibilityValue(status?.label ?? "")
 
-                Button {
-                    onNewNote?()
-                } label: {
-                    Symbols.noteTextBadgePlus.image
-                        .font(.body)
-                        .foregroundStyle(onNewNote != nil ? Color.accentColor : Color.secondary.opacity(0.4))
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+                VStack(spacing: 2) {
+                    IOSRoomRowNotesListButton(
+                        sessionName: session.sessionName,
+                        hostID: host.id,
+                        badge: notesBadge,
+                        enabled: onShowNotes != nil,
+                        action: { onShowNotes?() }
+                    )
+
+                    Button {
+                        onNewNote?()
+                    } label: {
+                        Symbols.noteTextBadgePlus.image
+                            .font(.body)
+                            .foregroundStyle(onNewNote != nil ? Color.accentColor : Color.secondary.opacity(0.4))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(onNewNote == nil)
+                    .accessibilityLabel("New Note for \(session.sessionName)")
+                    .accessibilityIdentifier("room-row-new-note-\(host.id)-\(session.sessionName)")
                 }
-                .buttonStyle(.borderless)
-                .disabled(onNewNote == nil)
-                .accessibilityLabel("New Note for \(session.sessionName)")
-                .accessibilityIdentifier("room-row-new-note-\(host.id)-\(session.sessionName)")
             }
             .modifier(RoomWorktreeStatusModifier(
                 repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [],
@@ -1186,6 +1234,47 @@
 
     // MARK: - Host Sessions Section
 
+    private struct IOSRoomRowNotesListButton: View {
+        let sessionName: String
+        let hostID: String
+        let badge: RoomNotesBadge?
+        let enabled: Bool
+        let action: () -> Void
+        @Environment(\.calendar) private var calendar
+        @Environment(\.timeZone) private var timeZone
+
+        private var localCalendar: Calendar {
+            var resolved = calendar
+            resolved.timeZone = timeZone
+            return resolved
+        }
+
+        var body: some View {
+            if let badge, badge.earliestReminderDate != nil {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    button(badge: badge.resolved(at: context.date, calendar: localCalendar))
+                }
+            } else {
+                button(badge: badge)
+            }
+        }
+
+        private func button(badge: RoomNotesBadge?) -> some View {
+            Button(action: action) {
+                RoomNotesBadgeIcon(badge: enabled ? badge : nil)
+                    .font(.body)
+                    .foregroundStyle(enabled ? Color.accentColor : Color.secondary.opacity(0.4))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .disabled(!enabled)
+            .accessibilityLabel("Show Notes for \(sessionName)")
+            .accessibilityValue(enabled ? (badge?.accessibilitySummary ?? "") : "")
+            .accessibilityIdentifier("room-row-notes-\(hostID)-\(sessionName)")
+        }
+    }
+
     /// A collapsible section displaying sessions and terminals from a single host
     struct HostRoomsSection: View {
         let host: PairedHost
@@ -1207,6 +1296,7 @@
         var onSetEmoji: (String, String?) -> Void = { _, _ in }
         var onSetState: (String, CLIRoomState?) -> Void = { _, _ in }
         var onSetPinned: (RemoteRoomPinTarget, Bool) -> Void = { _, _ in }
+        var onShowNotes: ((RemoteRoom) -> Void)?
         var onNewNote: ((RemoteRoom) -> Void)?
 
         @Environment(RoomStore.self) private var roomStore
@@ -1276,10 +1366,11 @@
                         }
 
                         ForEach(sortedSessions) { session in
-                            let canCreateNote = onNewNote != nil
-                                && connection?.isHostConnected == true
+                            let hasRoomNotesTarget = connection?.isHostConnected == true
                                 && connection?.relayClient.hostSupportsRoomNotes == true
                                 && (session.resourceRoom?.id ?? session.windows.lazy.flatMap(\.panes).compactMap { $0.workspaceIdentity?.sessionID }.first) != nil
+                            let canShowNotes = onShowNotes != nil && hasRoomNotesTarget
+                            let canCreateNote = onNewNote != nil && hasRoomNotesTarget
                             IOSRoomRowCell(
                                 host: host,
                                 connection: connection,
@@ -1291,6 +1382,7 @@
                                 onSetColor: onSetColor,
                                 onSetState: onSetState,
                                 onSetPinned: onSetPinned,
+                                onShowNotes: canShowNotes ? { onShowNotes?(session) } : nil,
                                 onNewNote: canCreateNote ? { onNewNote?(session) } : nil,
                                 onClose: onClose
                             )

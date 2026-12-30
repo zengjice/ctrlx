@@ -404,7 +404,8 @@ if [ "${#TARGETS[@]}" -gt 0 ]; then
     else
         for target in "${TARGETS[@]}"; do
             echo "${_CYAN}>>> Building target: $target${_RESET}"
-            swift build --target "$target" --build-system swiftbuild --disable-index-store \
+            run_queued_build --label "unit-tests ($target)" -- \
+                swift build --target "$target" --build-system swiftbuild --disable-index-store \
                 -Xswiftc -target -Xswiftc "${HOST_ARCH}-apple-macos15.0" \
                 "${BUILD_ARGS[@]}" || EXIT_CODE=$?
             if [ "$EXIT_CODE" -ne 0 ]; then
@@ -551,9 +552,16 @@ else
         fi
     fi
 
-    swift test --parallel --build-system swiftbuild --disable-index-store \
-        -Xswiftc -target -Xswiftc "${HOST_ARCH}-apple-macos15.0" \
-        "${SWIFT_TEST_ARGS[@]}" || EXIT_CODE=$?
+    if [ "$SKIP_BUILD" = true ]; then
+        swift test --parallel --build-system swiftbuild --disable-index-store \
+            -Xswiftc -target -Xswiftc "${HOST_ARCH}-apple-macos15.0" \
+            "${SWIFT_TEST_ARGS[@]}" || EXIT_CODE=$?
+    else
+        run_queued_build --label "unit-tests" -- \
+            swift test --parallel --build-system swiftbuild --disable-index-store \
+            -Xswiftc -target -Xswiftc "${HOST_ARCH}-apple-macos15.0" \
+            "${SWIFT_TEST_ARGS[@]}" || EXIT_CODE=$?
+    fi
 fi
 
 echo ""

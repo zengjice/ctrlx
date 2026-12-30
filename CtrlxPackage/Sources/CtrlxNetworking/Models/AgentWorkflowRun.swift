@@ -217,6 +217,8 @@ public struct AgentWorkflowProvisionedRole: Codable, Equatable, Sendable {
     public var boundProcessRuntimeID: String?
     /// Confirmed model/effort supplied at launch time for this freshly spawned Agent.
     public var launchedModelSelection: AgentModelSelection?
+    /// Owning Host UUID for this provisioned role (defaults to Coordinator Host when `nil`).
+    public var hostID: UUID?
 
     public init(
         roleID: UUID,
@@ -229,7 +231,8 @@ public struct AgentWorkflowProvisionedRole: Codable, Equatable, Sendable {
         startedAt: Date,
         boundAgentID: AgentID? = nil,
         boundProcessRuntimeID: String? = nil,
-        launchedModelSelection: AgentModelSelection? = nil
+        launchedModelSelection: AgentModelSelection? = nil,
+        hostID: UUID? = nil
     ) {
         self.roleID = roleID
         self.creationID = creationID
@@ -242,6 +245,7 @@ public struct AgentWorkflowProvisionedRole: Codable, Equatable, Sendable {
         self.boundAgentID = boundAgentID
         self.boundProcessRuntimeID = boundProcessRuntimeID
         self.launchedModelSelection = launchedModelSelection
+        self.hostID = hostID
     }
 }
 

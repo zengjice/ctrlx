@@ -1,3 +1,4 @@
+import CoreGraphics
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -209,8 +210,16 @@ final public class MirrorWindowManager {
     public private(set) var worktreeRepositories: [RepositoryWorktreeStatus] = []
     private(set) var gitWorktreePathsByDirectory: [String: String] = [:]
 
+    struct LocalAttentionRegistration: Equatable, Sendable {
+        let paneId: String
+        let screenNumber: CGDirectDisplayID?
+    }
+
     @ObservationIgnored private var visibleGitDirectories: [UUID: String] = [:]
-    @ObservationIgnored private var visibleLocalAttentionPanes: [UUID: String] = [:]
+    @ObservationIgnored private var visibleLocalAttentionPanes: [UUID: LocalAttentionRegistration] = [:]
+
+    @ObservationIgnored
+    @Dependency(LocalUserPresenceClient.self) private var userPresence
 
     @ObservationIgnored
     @Dependency(WorktreeStatusClient.self) private var worktreeStatus
@@ -2303,14 +2312,25 @@ final public class MirrorWindowManager {
         paneStates[paneId]?.lastAgentActivityAt
     }
 
-    /// Tracks local terminal tiles that are actively rendered on the Mac Host so
-    /// completion events can acknowledge synchronously before notification fan-out.
-    func setVisibleLocalAttentionPane(_ paneId: String?, for token: UUID) {
-        visibleLocalAttentionPanes[token] = paneId
+    /// Tracks local terminal tiles that are actively focused and visible on the Mac
+    /// Host so completion events can acknowledge synchronously before notification fan-out.
+    func setVisibleLocalAttentionPane(
+        _ paneId: String?,
+        for token: UUID,
+        screenNumber: CGDirectDisplayID? = nil
+    ) {
+        if let paneId {
+            visibleLocalAttentionPanes[token] = LocalAttentionRegistration(paneId: paneId, screenNumber: screenNumber)
+        } else {
+            visibleLocalAttentionPanes.removeValue(forKey: token)
+        }
     }
 
     func isLocalPaneActivelyViewed(_ paneId: String, isAppActive: Bool) -> Bool {
-        isAppActive && visibleLocalAttentionPanes.values.contains(paneId)
+        guard isAppActive else { return false }
+        let registrations = visibleLocalAttentionPanes.values.filter { $0.paneId == paneId }
+        guard !registrations.isEmpty else { return false }
+        return registrations.contains { userPresence.isUserPresent(screenNumber: $0.screenNumber) }
     }
 
     /// Synchronously acknowledges a freshly completed turn when its terminal is

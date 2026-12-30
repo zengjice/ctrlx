@@ -136,13 +136,72 @@ struct ViewerRelayClientLivenessTests {
             paneStates: [:],
             homeDirectory: "/Users/remote-host",
             agentWorkflowVersion: AgentWorkflowWire.version,
-            supportsWorkflowDirectoryGuard: true
+            supportsWorkflowDirectoryGuard: true,
+            projectWorkflowProtocolVersion: AgentWorkflowWire.projectWorkflowVersion,
+            supportsRemoteWorkflowModels: true
         )))
-        try #require(await waitUntil { client.hostSupportsWorkflowDirectoryGuard && client.hostHomeDirectory == "/Users/remote-host" })
+        try #require(await waitUntil {
+            client.hostSupportsWorkflowDirectoryGuard
+                && client.hostHomeDirectory == "/Users/remote-host"
+                && client.hostSupportsRemoteWorkflowModels
+        })
 
+        // Disconnect resets remote-model capability; reconnecting to an older v1 Host omitting
+        // `supportsRemoteWorkflowModels` must fail closed before sending any remote model RPC (#5).
         try await upgrades.send(.hostDisconnected)
         try #require(await waitUntil { !client.isHostConnected })
         #expect(!client.hostSupportsWorkflowDirectoryGuard)
+        #expect(!client.hostSupportsRemoteWorkflowModels)
+
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "")))
+        try #require(await waitUntil { client.isHostConnected })
+        try await upgrades.send(.sessionState(.init(
+            pairId: "workflow-pair",
+            paneStates: [:],
+            agentWorkflowVersion: AgentWorkflowWire.version,
+            projectWorkflowProtocolVersion: AgentWorkflowWire.projectWorkflowVersion
+        )))
+        try #require(await waitUntil { client.hasReceivedSessionState && client.hostProjectWorkflowVersion == AgentWorkflowWire.projectWorkflowVersion })
+        #expect(!client.hostSupportsRemoteWorkflowModels)
+
+        let oldLaunchResult = await client.sendCommand(
+            ManageAgentWorkflows(
+                .remoteLaunchModelCatalog(
+                    projectID: UUID(),
+                    targetHostID: UUID(),
+                    pluginID: "codex",
+                    providerID: nil,
+                    refresh: false,
+                    workingDirectory: "/work/shared"
+                ),
+                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+            ),
+            paneId: ""
+        )
+        if case let .failure(error) = oldLaunchResult {
+            #expect(error.localizedDescription.contains("Update the Host Mac"))
+        } else {
+            Issue.record("Expected downgraded v1 Host without supportsRemoteWorkflowModels to reject remoteLaunchModelCatalog before sending")
+        }
+
+        let oldDelegatedResult = await client.sendCommand(
+            ManageAgentWorkflows(
+                .remoteWorkflow(.launchModelCatalog(
+                    projectID: UUID(),
+                    pluginID: "codex",
+                    providerID: nil,
+                    refresh: false,
+                    workingDirectory: "/work/shared"
+                )),
+                projectWorkflowVersion: AgentWorkflowWire.projectWorkflowVersion
+            ),
+            paneId: ""
+        )
+        if case let .failure(error) = oldDelegatedResult {
+            #expect(error.localizedDescription.contains("Update the Host Mac"))
+        } else {
+            Issue.record("Expected downgraded v1 Host without supportsRemoteWorkflowModels to reject delegated launchModelCatalog before sending")
+        }
         #expect(client.hostHomeDirectory == nil)
     }
 
@@ -178,11 +237,27 @@ struct ViewerRelayClientLivenessTests {
         #expect(client.roomNotesAccess(roomID: request.roomID).revision() == revision)
         #expect(!client.hostSupportsRoomNoteStatus)
         #expect(!client.hostSupportsRoomNoteDates && !client.roomNotesAccess(roomID: request.roomID).supportsDates())
+        #expect(!client.hostSupportsRoomNotePinning && !client.roomNotesAccess(roomID: request.roomID).supportsPinning())
         let reminderRequest = ManageRoomNotes(roomID: request.roomID, operation: .setReminderDate(id: UUID(), date: RoomNoteDate(year: 2_026, month: 12, day: 12), expectedDate: nil))
         let beforeReminder = upgrades.inboundFrames
         if case .failure(ViewerRelayClientError.commandFailed) = await client.sendCommand(reminderRequest, paneId: "", timeout: 0.2) { }
         else {
             Issue.record("Reminder writes must not reach an old Host")
+        }
+        let pinRequest = ManageRoomNotes(roomID: request.roomID, operation: .setPinned(id: UUID(), pinned: true))
+        if case .failure(ViewerRelayClientError.commandFailed) = await client.sendCommand(pinRequest, paneId: "", timeout: 0.2) {
+            // Expected capability rejection on old Host.
+        } else {
+            Issue.record("Pin writes must not reach an old Host")
+        }
+        let pinnedImport = ManageRoomNotes(
+            roomID: request.roomID,
+            operation: .importLegacy([.init(id: UUID(), text: "Pinned", createdAt: .distantPast, updatedAt: .distantPast, pinnedAt: .distantPast)])
+        )
+        if case .failure(ViewerRelayClientError.commandFailed) = await client.sendCommand(pinnedImport, paneId: "", timeout: 0.2) {
+            // Expected capability rejection on old Host.
+        } else {
+            Issue.record("Pinned legacy imports must not reach an old Host")
         }
         #expect(upgrades.inboundFrames == beforeReminder)
         let statusRequest = ManageRoomNotes(roomID: request.roomID, operation: .setStatus(id: UUID(), status: .pendingAcceptance))
@@ -206,12 +281,18 @@ struct ViewerRelayClientLivenessTests {
             Issue.record("Lazy reads must not reach an old Host")
         }
         #expect(upgrades.inboundFrames == beforeStatus)
-        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], roomNotesRevision: revision, supportsRoomNoteCompletion: true, supportsRoomNoteStatus: true, supportsRoomNoteDates: true)))
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], roomNotesRevision: revision, supportsRoomNoteCompletion: true, supportsRoomNoteStatus: true, supportsRoomNoteDates: true, supportsRoomNotePinning: true)))
         try #require(await waitUntil { client.hostSupportsRoomNoteStatus })
         #expect(client.hostSupportsRoomNoteDates && client.roomNotesAccess(roomID: request.roomID).supportsDates())
+        #expect(client.hostSupportsRoomNotePinning && client.roomNotesAccess(roomID: request.roomID).supportsPinning())
         if case .failure(ViewerRelayClientError.timeout) = await client.sendCommand(reminderRequest, paneId: "", timeout: 0.2) { }
         else {
             Issue.record("Capable Hosts should receive reminder writes")
+        }
+        if case .failure(ViewerRelayClientError.timeout) = await client.sendCommand(pinRequest, paneId: "", timeout: 0.2) {
+            // Expected timeout while waiting for capable Host reply.
+        } else {
+            Issue.record("Capable Hosts should receive pin writes")
         }
         if case .failure(ViewerRelayClientError.timeout) = await client.sendCommand(statusRequest, paneId: "", timeout: 0.2) { }
         else {
@@ -237,6 +318,7 @@ struct ViewerRelayClientLivenessTests {
         try #require(await waitUntil { !client.isHostConnected })
         #expect(!client.hostSupportsRoomNotes)
         #expect(!client.hostSupportsRoomNoteDates)
+        #expect(!client.hostSupportsRoomNotePinning)
         #expect(!client.hostSupportsRoomNoteStatus)
         #expect(!client.hostSupportsRoomNoteSync)
         #expect(!client.hostSupportsRoomNoteCatalog && client.roomNotesCache.epoch != cacheEpoch)

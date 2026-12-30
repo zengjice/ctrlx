@@ -322,6 +322,7 @@ struct AgentWorkflowRunView: View {
             }
         })) {
             Button("OK") { controlNotice = nil }
+                .accessibilityIdentifier("workflow-control-notice-ok")
         } message: { Text(controlNotice ?? "") }
         .sheet(isPresented: $showingRunAgain, onDismiss: {
             navigation?.flushQueuedExternalNavigationIfClean()
@@ -748,7 +749,22 @@ struct AgentWorkflowRunView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let instance = node.instance {
-                Text(instance.displayName).font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text(instance.displayName).font(.caption).foregroundStyle(.secondary)
+                    if let hostName = state.hostNamesByHostID?[instance.hostID] {
+                        HStack(spacing: 3) {
+                            Symbols.laptopcomputer.image
+                                .font(.caption2)
+                            Text(hostName)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(.quaternary, in: .capsule)
+                    }
+                }
             } else if let autoCreate = node.autoCreateSummary {
                 Label(autoCreate, symbol: .sparkles).font(.caption).foregroundStyle(.blue)
             } else if node.kind == .approval, let id = node.invocation?.id, let approval = state.approvals?[id] {
@@ -1022,7 +1038,7 @@ struct AgentWorkflowRunView: View {
                             freshRetry != confirmedRetry {
                             pendingContinueRetry = freshRetry
                         } else {
-                            error = continueError.localizedDescription
+                            controlNotice = continueError.localizedDescription
                         }
                     }
                 case let .workflowChanged(latest, message):
@@ -1036,7 +1052,7 @@ struct AgentWorkflowRunView: View {
                     if let activePrompt = fromPrompt {
                         continuePrompt = activePrompt.withError(message, keptRoundLimit: requestedRoundLimit)
                     } else {
-                        error = message
+                        controlNotice = message
                     }
                 }
             } catch {
@@ -1044,7 +1060,7 @@ struct AgentWorkflowRunView: View {
                     if let activePrompt = fromPrompt {
                         continuePrompt = activePrompt.withError(error.localizedDescription, keptRoundLimit: requestedRoundLimit)
                     } else {
-                        self.error = error.localizedDescription
+                        controlNotice = error.localizedDescription
                     }
                 }
             }
@@ -1082,11 +1098,11 @@ struct AgentWorkflowRunView: View {
                 if backgroundResultIDs.contains(invocation.id) {
                     reviewingBackgroundResult = response.run?.nodes.compactMap(\.invocation).first(where: { $0.id == invocation.id }) ?? invocation
                 } else {
-                    error = "Workflow paused. This step's saved background reply is not ready to review yet; wait for the Agent to become idle and refresh."
+                    controlNotice = "Workflow paused. This step's saved background reply is not ready to review yet; wait for the Agent to become idle and refresh."
                 }
             } catch {
                 if !Task.isCancelled {
-                    self.error = error.localizedDescription
+                    controlNotice = error.localizedDescription
                 }
             }
         }
@@ -1110,7 +1126,7 @@ struct AgentWorkflowRunView: View {
                 error = nil
             } catch {
                 if !Task.isCancelled {
-                    self.error = error.localizedDescription
+                    controlNotice = error.localizedDescription
                 }
             }
         }

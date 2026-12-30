@@ -30,7 +30,8 @@ struct AgentWorkflowExecution: Sendable {
         }
         for instance in instances {
             guard
-                instance.hostID == definition.hostID, instance.processID > 1,
+                instance.hostID == definition.hostID || definition.projectID != nil,
+                instance.processID > 1,
                 !instance.processRuntimeID.isEmpty, !instance.conversationID.isEmpty || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID) else {
                 throw AgentWorkflowStartRejection("\(instance.displayName): The Agent's process or conversation could not be verified. Edit the workflow and select a live Agent.")
             }
@@ -122,7 +123,7 @@ struct AgentWorkflowExecution: Sendable {
             if let approval = invocation.approval {
                 guard
                     let action = run.definition.approvalAction(for: node.id), action.id == approval.actionID,
-                    approval.target.hostID == run.definition.hostID,
+                    approval.target.hostID == run.definition.hostID || run.definition.projectID != nil,
                     invocation.nativeTurnID == nil, invocation.stepTurn == nil, invocation.delivery.input.attachmentIDs.isEmpty,
                     (approval.approved == nil) == (approval.decidedAt == nil),
                     (approval.approved == nil) == (approval.decidedBy == nil),
@@ -911,6 +912,11 @@ struct AgentWorkflowExecution: Sendable {
     ) throws {
         let index = try index(of: invocationID)
         guard run.invocations[index].stepTurn?.id == turnID else { return }
+        let alreadyStopped = run.invocations[index].stepTurn?.stopped == true
+        let clearsPendingCheckIn = !preservingPendingCheckIn
+            && (run.invocations[index].checkInPending != nil || run.invocations[index].pendingCheckInPrompt != nil)
+        let clearsStall = run.invocations[index].stalledSince != nil || run.invocations[index].stallReason != nil
+        guard !alreadyStopped || clearsPendingCheckIn || clearsStall else { return }
         run.invocations[index].stepTurn?.stopped = true
         if !preservingPendingCheckIn {
             run.invocations[index].checkInPending = nil
@@ -1176,7 +1182,7 @@ struct AgentWorkflowExecution: Sendable {
     }
 
     @discardableResult
-    mutating func refreshBindings(instances: [AgentWorkflowInstance]) throws -> String? {
+    mutating func refreshBindings(instances: [AgentWorkflowInstance], scopedHostIDs: Set<UUID>? = nil) throws -> String? {
         var replacements: [AgentWorkflowInstance] = []
         var waiting: [String] = []
         var busyWaiting: [String] = []
@@ -1190,17 +1196,22 @@ struct AgentWorkflowExecution: Sendable {
             if run.definition.agentLaunchSpecs?[id] != nil, run.definition.instance(for: id, in: run.instances) == nil {
                 continue
             }
-            guard var live = run.definition.instance(for: id, in: instances) ?? run.definition.instance(for: id, in: run.instances) else {
+            let saved = run.definition.instance(for: id, in: run.instances)
+            let matchedLive = run.definition.instance(for: id, in: instances)
+            guard var live = matchedLive ?? saved else {
                 throw AgentWorkflowError("The workflow has no saved Agent tab.")
             }
-            let isPresent = run.definition.instance(for: id, in: instances) != nil
-            if !isPresent {
+            let isInScope = scopedHostIDs.map { $0.contains(live.hostID) } ?? true
+            let isPresent = matchedLive != nil
+            if isInScope, !isPresent {
                 live.readiness = .unavailable
+            } else if !isInScope, let saved {
+                live = saved
             }
-            if isPresent, let issue = live.capabilityIssue {
+            if isInScope, isPresent, let issue = live.capabilityIssue {
                 throw AgentWorkflowError("\(live.displayName): \(issue)")
             }
-            if isPresent, (live.capabilities?.maximumInputBytes ?? 0) <= 0 {
+            if isInScope, isPresent, (live.capabilities?.maximumInputBytes ?? 0) <= 0 {
                 throw AgentWorkflowError("\(live.displayName): Workflow support is unavailable. Check the Agent's CtrlX plugin.")
             }
             if live.readiness == .unavailable {
@@ -1437,7 +1448,8 @@ struct AgentWorkflowExecution: Sendable {
             pluginID: pluginID,
             workingDirectory: workingDirectory,
             status: .launching,
-            startedAt: now
+            startedAt: now,
+            hostID: run.definition.agentLaunchSpecs?[roleID]?.hostID
         )
         var provisioned = run.provisionedRoles ?? [:]
         provisioned[roleID] = record
@@ -1510,7 +1522,7 @@ struct AgentWorkflowExecution: Sendable {
             homeDirectory: homeDirectory
         )
         guard
-            instance.hostID == run.definition.hostID,
+            instance.hostID == run.definition.hostID || run.definition.projectID != nil,
             !run.instances.contains(where: { $0.agentID == instance.agentID }),
             instance.processID > 1, !instance.processRuntimeID.isEmpty,
             !instance.conversationID.isEmpty || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID) else {
@@ -1564,13 +1576,24 @@ struct AgentWorkflowExecution: Sendable {
         instances: [AgentWorkflowInstance],
         roundLimit: Int? = nil,
         now: Date,
-        reboundInterrupted: [UUID: AgentWorkflowInstance] = [:]
+        reboundInterrupted: [UUID: AgentWorkflowInstance] = [:],
+        resumedBackgroundMonitoringIDs: Set<UUID> = []
     ) throws {
         try run.checkApprovalBeforeResume()
         guard run.status == .paused, now < run.authorizationExpiresAt else {
             throw AgentWorkflowError("Only a paused workflow with valid authorization can continue.")
         }
-        guard !run.invocations.contains(where: { $0.status == .uncertain }) else {
+        for id in resumedBackgroundMonitoringIDs {
+            guard
+                let call = run.invocations.first(where: { $0.id == id }),
+                call.round == run.round,
+                call.status == .uncertain,
+                call.nativeTurnID != nil,
+                run.definition.nodes.first(where: { $0.id == call.nodeID })?.kind == .agent else {
+                throw AgentWorkflowError("The workflow changed. Reload before continuing.")
+            }
+        }
+        guard !run.invocations.contains(where: { $0.status == .uncertain && !resumedBackgroundMonitoringIDs.contains($0.id) }) else {
             throw AgentWorkflowError("Verify uncertain tasks before continuing. They will not be resent.")
         }
         let limit = roundLimit ?? run.roundLimit
@@ -1610,6 +1633,10 @@ struct AgentWorkflowExecution: Sendable {
                 run.invocations[index].instance = current
                 run.invocations[index].delivery.toAgentID = current.id
             }
+        }
+        for index in run.invocations.indices where resumedBackgroundMonitoringIDs.contains(run.invocations[index].id) {
+            run.invocations[index].status = .running
+            run.invocations[index].issue = nil
         }
         run.status = run.finishRequest == nil ? .running : .finishing
         run.automaticRetrySuppressed = nil

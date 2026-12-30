@@ -216,9 +216,26 @@ public struct RemoteAccessSettingsView: View {
             ViewerRow(
                 viewer: viewer,
                 connection: coordinator.connectedViewerManager?.connection(for: viewer.id),
+                projects: coordinator.workspaceProjectStore.projects,
                 onToggleEgressAuthorization: { enabled in
                     Task {
                         _ = await coordinator.setViewerEgressAuthorized(enabled, for: viewer.id)
+                    }
+                },
+                onConfirmLegacyEgressUpgrade: { request in
+                    await coordinator.confirmLegacyViewerEgressAuthorization(request)
+                },
+                onUpdateProjectWorkflowAuthorization: { allowsAll, projectIDs in
+                    Task {
+                        if allowsAll || !projectIDs.isEmpty {
+                            _ = await coordinator.setViewerProjectWorkflowAuthorization(
+                                allowsAllProjects: allowsAll,
+                                allowedProjectIDs: projectIDs,
+                                for: viewer.id
+                            )
+                        } else {
+                            _ = await coordinator.revokeViewerProjectWorkflowAuthorization(for: viewer.id)
+                        }
                     }
                 },
                 onReconnect: {
@@ -353,10 +370,23 @@ public struct RemoteAccessSettingsView: View {
 private struct ViewerRow: View {
     let viewer: PairedViewer
     let connection: ConnectedViewer?
+    let projects: [WorkspaceProject]
     let onToggleEgressAuthorization: (Bool) -> Void
+    let onConfirmLegacyEgressUpgrade: @MainActor (LegacyPairingConfirmationRequest) async -> LegacyEgressUpgradeResult
+    let onUpdateProjectWorkflowAuthorization: (Bool, Set<UUID>) -> Void
     let onReconnect: () -> Void
     let onUnpair: () -> Void
     @State private var showUnpairConfirmation = false
+    @State private var pendingLegacyConfirmation: LegacyPairingConfirmationRequest?
+    @State private var legacyConfirmationError: String?
+
+    private var liveEgressState: LiveEgressClientState {
+        connection?.liveEgressClientState ?? .disconnected
+    }
+
+    private var canConfirmLegacyUpgrade: Bool {
+        viewer.canConfirmLegacyEgressUpgrade(liveState: liveEgressState)
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -372,6 +402,14 @@ private struct ViewerRow: View {
                     .foregroundStyle(.secondary)
 
                 egressCaption
+
+                projectWorkflowCaption
+
+                if let legacyConfirmationError {
+                    Text(legacyConfirmationError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             }
 
             Spacer()
@@ -383,12 +421,67 @@ private struct ViewerRow: View {
             Menu {
                 if viewer.isEgressAuthorized || viewer.egressAuthorization != nil {
                     Button("Revoke Network Egress") {
+                        legacyConfirmationError = nil
                         onToggleEgressAuthorization(false)
                     }
                     Divider()
                 } else if viewer.isEligibleForEgressAuthorization {
                     Button("Allow Network Egress") {
+                        legacyConfirmationError = nil
                         onToggleEgressAuthorization(true)
+                    }
+                    Divider()
+                } else if canConfirmLegacyUpgrade {
+                    Button("Allow Network Egress…") {
+                        legacyConfirmationError = nil
+                        pendingLegacyConfirmation = LegacyPairingConfirmationRequest(viewer: viewer, liveState: liveEgressState)
+                    }
+                    Divider()
+                }
+                if viewer.isEligibleForProjectWorkflowAuthorization {
+                    Menu("Project Workflow Delegation") {
+                        let auth = viewer.projectWorkflowAuthorization
+                        let isAll = viewer.isProjectWorkflowAuthorizedForAnyProject && auth?.allowsAllProjects == true
+                        Button {
+                            onUpdateProjectWorkflowAuthorization(true, [])
+                        } label: {
+                            if isAll {
+                                Label("Allow All Projects", symbol: .checkmark)
+                            } else {
+                                Text("Allow All Projects")
+                            }
+                        }
+                        if !projects.isEmpty {
+                            Divider()
+                            ForEach(projects) { project in
+                                let allowed = !isAll
+                                    && viewer.isProjectWorkflowAuthorizedForAnyProject
+                                    && auth?.allowedProjectIDs.contains(project.id) == true
+                                Button {
+                                    var next = (viewer.isProjectWorkflowAuthorizedForAnyProject && auth?.allowsAllProjects == false)
+                                        ? (auth?.allowedProjectIDs ?? [])
+                                        : Set<UUID>()
+                                    if next.contains(project.id) {
+                                        next.remove(project.id)
+                                    } else {
+                                        next.insert(project.id)
+                                    }
+                                    onUpdateProjectWorkflowAuthorization(false, next)
+                                } label: {
+                                    if allowed {
+                                        Label(project.name, symbol: .checkmark)
+                                    } else {
+                                        Text(project.name)
+                                    }
+                                }
+                            }
+                        }
+                        if viewer.projectWorkflowAuthorization != nil {
+                            Divider()
+                            Button("Revoke Delegation", role: .destructive) {
+                                onUpdateProjectWorkflowAuthorization(false, [])
+                            }
+                        }
                     }
                     Divider()
                 }
@@ -403,11 +496,60 @@ private struct ViewerRow: View {
             .fixedSize()
         }
         .padding(.vertical, 4)
+        .onChange(of: viewer.isEgressAuthorized) { _, authorized in
+            if authorized {
+                legacyConfirmationError = nil
+            }
+        }
+        .onChange(of: liveEgressState) { _, updated in
+            guard let pending = pendingLegacyConfirmation else { return }
+            guard
+                case let .connected(liveKey, liveKeyID, supportsEgressClient, liveEpoch) = updated,
+                supportsEgressClient,
+                viewer.canConfirmLegacyEgressUpgrade(liveState: updated),
+                liveKey == pending.partnerPublicKey,
+                liveKeyID == pending.partnerPublicKeyId,
+                liveEpoch == pending.connectionEpoch
+            else {
+                pendingLegacyConfirmation = nil
+                return
+            }
+        }
         .confirmationDialog("Unpair \(viewer.displayName)?", isPresented: $showUnpairConfirmation, titleVisibility: .visible) {
             Button("Unpair \(viewer.displayName)", role: .destructive, action: onUnpair)
             Button("Cancel", role: .cancel) { }
         } message: {
             Text("This disconnects \(viewer.displayName) and removes its pairing. A new pairing code will be needed to connect again.")
+        }
+        .confirmationDialog(
+            "Allow Network Egress for \(pendingLegacyConfirmation?.displayName ?? viewer.displayName)?",
+            isPresented: Binding(
+                get: { pendingLegacyConfirmation != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        pendingLegacyConfirmation = nil
+                    }
+                }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingLegacyConfirmation
+        ) { request in
+            Button("Confirm & Allow Network Egress") {
+                Task {
+                    let result = await onConfirmLegacyEgressUpgrade(request)
+                    switch result {
+                    case .authorized:
+                        legacyConfirmationError = nil
+                    case let .rejected(rejection):
+                        legacyConfirmationError = rejection.localizedMessage
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: { request in
+            Text(
+                "This pairing was created in an earlier version of CtrlX (paired \(request.pairedAt.formatted(date: .abbreviated, time: .omitted)), key ID \(request.partnerPublicKeyId)), so its origin cannot be verified automatically. Confirm that \"\(request.displayName)\" is your own Mac and not an App Review invitation before allowing it to tunnel HTTPS traffic through this Mac. This confirmation stays bound to its current key and resets if the key changes."
+            )
         }
     }
 
@@ -420,18 +562,48 @@ private struct ViewerRow: View {
             Text("Review invitation · Egress unavailable")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-        } else if viewer.pairingOrigin == nil {
-            Text("Legacy pairing · Re-pair with a standard code to enable egress")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         } else if viewer.supportsEgressClient == false {
             Text("This device does not support network egress")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        } else if canConfirmLegacyUpgrade {
+            Text("Legacy pairing · Confirmation required to enable network egress")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if viewer.pairingOrigin == nil, !viewer.isLegacyPairingConfirmed {
+            if viewer.supportsEgressClient == true {
+                Text("Legacy pairing · Connect from this Mac to confirm network egress")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Legacy pairing · Connect from an updated Mac viewer to enable network egress")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         } else if viewer.supportsEgressClient == nil {
             Text("Connect from a Mac viewer to enable network egress")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var projectWorkflowCaption: some View {
+        if viewer.isProjectWorkflowAuthorizedForAnyProject, let auth = viewer.projectWorkflowAuthorization {
+            if auth.allowsAllProjects {
+                Label("Project Workflows Authorized (All Projects)", symbol: .shield)
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            } else {
+                let names = auth.allowedProjectIDs.compactMap { id in
+                    projects.first(where: { $0.id == id })?.name
+                }.sorted()
+                let summary = names.isEmpty
+                    ? "\(auth.allowedProjectIDs.count) project(s)"
+                    : names.joined(separator: ", ")
+                Label("Project Workflows Authorized (\(summary))", symbol: .shield)
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
         }
     }
 

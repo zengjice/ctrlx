@@ -65,7 +65,7 @@ class SkillResources(unittest.TestCase):
     def test_entrypoints_stay_small(self):
         skills = list(SKILLS.glob("*/SKILL.md"))
         self.assertEqual({path.parent.name for path in skills},
-                         {"agent-browser", "agent-ios", "ctrlx-cli", "create-agent-plugin", "file-links"})
+                         {"agent-browser", "agent-ios", "ctrlx-cli", "create-agent-plugin", "file-links", "swift-build"})
         for path in skills:
             with self.subTest(skill=path.parent.name):
                 text = path.read_text()
@@ -138,7 +138,7 @@ class SkillResources(unittest.TestCase):
 @unittest.skipUnless(shutil.which("rsync"), "rsync required for bundle sync")
 class PluginSessionContext(unittest.TestCase):
     sources = ("startup", "resume", "clear", "compact", "fork")
-    entrypoints = ("file-links", "agent-ios", "agent-browser")
+    entrypoints = ("file-links", "swift-build", "agent-ios", "agent-browser")
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="cx-hooks-", dir="/tmp")
@@ -236,7 +236,7 @@ class PluginSessionContext(unittest.TestCase):
     def skill_context(self, plugin, name):
         skill = (self.skills[plugin] / "skills" / name / "SKILL.md").resolve()
         body = skill.read_text().split("---", 2)[2].strip()
-        if name != "file-links":
+        if name not in ("file-links", "swift-build"):
             return f"Skill source: `{skill}`. Resolve relative references from this file.\n\n{body}"
         return body
 
@@ -275,6 +275,7 @@ class PluginSessionContext(unittest.TestCase):
 
     def test_reads_current_bundled_skill_not_a_second_copy(self):
         bodies = {"file-links": "# Repository references\n\nFixture: `<repo:报告.md>` (line 12).",
+                  "swift-build": "# Queued Swift builds\n\nUse `ctrlx build run -- swift build`.",
                   "agent-ios": "# Simulator fixture\n\nRead [workflow](references/workflow.md).",
                   "agent-browser": "# Browser fixture\n\nRead [workflow](references/workflow.md)."}
         for plugin, path in self.plugins.items():
@@ -429,12 +430,18 @@ class CLIExamples(unittest.TestCase):
         """Serve exactly one fake API request, never the running app's socket."""
         with tempfile.TemporaryDirectory(prefix="cx-sk-", dir="/tmp") as tmp:
             path = str(Path(tmp) / "api.sock")
+            extra = ["--socket", path, "--json"]
+            if "--" in args:
+                sep = args.index("--")
+                cmd = [CLI, *args[:sep], *extra, *args[sep:]]
+            else:
+                cmd = [CLI, *args, *extra]
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
                 listener.bind(path)
                 listener.listen(1)
                 listener.settimeout(5)
                 env = dict(os.environ, TMUX_PANE="%999", CTRLX_SOCKET=path)
-                with subprocess.Popen([CLI, *args, "--socket", path, "--json"],
+                with subprocess.Popen(cmd,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, env=env) as process:
                     try:
@@ -500,6 +507,108 @@ class CLIExamples(unittest.TestCase):
         self.assertEqual(request["method"], "layout.apply")
         self.assertIs(request["params"]["dry_run"], True)
         self.assertIs(request["params"]["rebuild"], False)
+
+    def test_build_status_and_config_wire_contract(self):
+        status_req, _ = self.request(["build", "status"], {"running": [], "queued": [], "completed": []})
+        self.assertEqual(status_req["method"], "build.status")
+        list_req, _ = self.request(["build", "list", "--active-only"], {"running": [], "queued": [], "completed": []})
+        self.assertEqual(list_req["method"], "build.list")
+        self.assertIs(list_req["params"]["include_completed"], False)
+        cfg_req, _ = self.request(["build", "config"], {"max_parallel": 2, "compiler_jobs": "auto", "compiler_jobs_mode": "auto", "effective_compiler_jobs": 4, "host_processor_count": 8})
+        self.assertEqual(cfg_req["method"], "build.config.get")
+
+    def test_build_run_rejects_json_and_acquires_lease_for_local_execution(self):
+        # 1. `build run` rejects `--json` without contacting any socket.
+        rejected = subprocess.run(
+            [CLI, "build", "run", "--json", "--", "swift", "build"],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertNotEqual(rejected.returncode, 0)
+        rejected_payload = json.loads(rejected.stdout)
+        self.assertIs(rejected_payload["ok"], False)
+        self.assertIn("--json", rejected_payload["error"]["message"])
+
+        # 2. `build run` acquires a Host slot lease (sending only safe tool/label metadata,
+        #    never raw command arguments), runs locally with native stdio, reports `build.release`,
+        #    and exits with the exact child exit code.
+        with tempfile.TemporaryDirectory(prefix="cx-sk-", dir="/tmp") as tmp:
+            path = str(Path(tmp) / "api.sock")
+            job_id = "00000000-0000-0000-0000-000000000002"
+            recorded = []
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(path)
+                listener.listen(4)
+                listener.settimeout(5)
+                env = dict(os.environ, TMUX_PANE="%999", CTRLX_SOCKET=path)
+                env.pop("CTRLX_BUILD_LEASE_ID", None)
+                with subprocess.Popen(
+                    [
+                        CLI, "build", "run", "--socket", path, "--cwd", tmp, "--",
+                        "/bin/sh", "-c",
+                        'data=$(cat); printf "OUT:%s:%s" "$data" "$CTRLX_BUILD_JOBS"; printf "ERR:diag" >&2; exit 7',
+                    ],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                ) as process:
+                    try:
+                        process.stdin.write(b"stdin-payload")
+                        process.stdin.close()
+                        process.stdin = None
+                        # Connection 1: `build.acquire` stream held until child exits.
+                        acquire_conn, _ = listener.accept()
+                        with acquire_conn:
+                            buf = bytearray()
+                            while not buf.endswith(b"\n"):
+                                chunk = acquire_conn.recv(1)
+                                if not chunk:
+                                    break
+                                buf.extend(chunk)
+                            req = json.loads(buf.decode())
+                            recorded.append(req)
+                            self.assertEqual(req["method"], "build.acquire")
+                            self.assertNotIn("command", req["params"])
+                            self.assertEqual(req["params"]["tool"], "sh")
+                            self.assertEqual(req["params"]["label"], "sh")
+                            handshake = {
+                                "id": req["id"], "ok": True, "stream": True,
+                                "result": {
+                                    "job": {
+                                        "id": job_id,
+                                        "state": "running",
+                                        "effective_compiler_jobs": 3,
+                                        "compiler_jobs_source": "configured",
+                                    },
+                                    "config": {"max_parallel": 2},
+                                },
+                            }
+                            acquire_conn.sendall(json.dumps(handshake).encode() + b"\n")
+
+                            # Connection 2: `build.release` after child completes.
+                            release_conn, _ = listener.accept()
+                            with release_conn:
+                                rbuf = bytearray()
+                                while not rbuf.endswith(b"\n"):
+                                    chunk = release_conn.recv(1)
+                                    if not chunk:
+                                        break
+                                    rbuf.extend(chunk)
+                                rel_req = json.loads(rbuf.decode())
+                                recorded.append(rel_req)
+                                self.assertEqual(rel_req["method"], "build.release")
+                                self.assertEqual(rel_req["params"]["job_id"], job_id)
+                                self.assertEqual(rel_req["params"]["exit_code"], 7)
+                                self.assertEqual(rel_req["params"]["state"], "failed")
+                                release_conn.sendall(json.dumps({
+                                    "id": rel_req["id"], "ok": True,
+                                    "result": {"job": {"id": job_id, "state": "failed"}, "already_terminal": False},
+                                }).encode() + b"\n")
+                        stdout, stderr = process.communicate(timeout=5)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
+                    self.assertEqual(process.returncode, 7)
+                    self.assertEqual(stdout, b"OUT:stdin-payload:3")
+                    self.assertEqual(stderr, b"ERR:diag")
 
 
 if __name__ == "__main__":

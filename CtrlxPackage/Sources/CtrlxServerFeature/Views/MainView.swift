@@ -32,6 +32,8 @@ public struct MainView: View {
     @State private var pendingArchiveNoteTarget: PendingArchiveNoteTarget?
     @State private var pendingArchiveCloseFailure: PendingArchiveCloseFailure?
     @State private var pendingSwitcherArchivedPreview: RoomSwitcherArchivedResult?
+    @State private var projectWorkbenchRegistry = MacProjectWorkbenchRegistry()
+    @State private var projectAgentCreationTarget: ProjectAgentCreationTarget?
 
     public init() {
         self.detachedWorkspace = nil
@@ -441,6 +443,8 @@ public struct MainView: View {
     @State private var movingAgentTab = false
     @State private var pendingRoomMove: (options: AgentTabMoveOptions, pairID: String?)?
     @State private var moveRoomName = ""
+    @State private var pendingNewProjectMember: (hostID: UUID, paneID: UUID)?
+    @State private var newProjectMemberName = ""
     @State private var pendingAgentFork: AgentForkConfiguration?
     @State private var quickForkProgress: QuickForkProgressState?
     @State private var quickForkTracking: QuickForkTracking?
@@ -672,9 +676,21 @@ public struct MainView: View {
     }
 
     private var isRoomWorkspaceVisible: Bool {
-        // `allowsRoomWorkspaceActions` is invariant across sidebar tabs; avoid
-        // observing `coordinator.mainSidebarTab` in `MainView.body`.
+        // Environment key `.isRoomWorkspaceVisible` MUST stay `true` in Project mode too,
+        // because `AgentChatPane`, `TerminalContainerView`, `RemoteTerminalContainerView`,
+        // and `VisiblePaneAttentionModifier` use it to enable hit-testing & attention clearing (#10).
         true
+    }
+
+    private var activeProjectID: UUID? {
+        guard detachedWorkspace == nil, case let .project(id) = coordinator.activeWorkspaceMode else {
+            return nil
+        }
+        return id
+    }
+
+    private var isRoomDetailActive: Bool {
+        activeProjectID == nil
     }
 
     private var workflowDetailSyncSnapshot: WorkflowDetailSyncSnapshot {
@@ -727,6 +743,7 @@ public struct MainView: View {
                     createAgent: createWorkflowAgent,
                     navigation: coordinator.workflowNavigation
                 )
+                .environment(coordinator.workspaceProjectStore)
                 .environment(\.agentChatVoiceCorrection, settings.voiceCorrection)
             )
         }
@@ -774,6 +791,7 @@ public struct MainView: View {
                         }
                     },
                     rooms: { sidebarContent },
+                    projects: { MacProjectsSidebarView() },
                     workflows: {
                         AgentWorkflowSidebarListView(
                             endpoints: workflowEndpoints,
@@ -856,19 +874,40 @@ public struct MainView: View {
         Task {
             defer { openingWorkflowAgent = false }
             do {
-                let current = try await endpoint.currentInstance(instance)
-                let pane: PaneState? = if host == "local" {
+                let targetRoute: String
+                if instance.hostID == coordinator.workspaceRecovery?.hostID {
+                    targetRoute = "local"
+                } else if
+                    let matchedRemote = settings.pairedHosts.first(where: {
+                        coordinator.remoteRoomStore?.workspaceCatalogsByHost[$0.id]?.scope.hostID == instance.hostID
+                    }) {
+                    targetRoute = matchedRemote.id
+                } else if host != "local" {
+                    throw AgentWorkflowError("This Agent runs on another Host that is not paired with this Mac. Pair directly with that Host to open its terminal, or view its outputs in this workflow run.")
+                } else {
+                    targetRoute = host
+                }
+
+                let current: AgentWorkflowInstance = if targetRoute == host {
+                    try await endpoint.currentInstance(instance)
+                } else if let targetEndpoint = workflowEndpoints().first(where: { $0.id == targetRoute }), targetEndpoint.isReady {
+                    (try? await targetEndpoint.currentInstance(instance)) ?? instance
+                } else {
+                    instance
+                }
+
+                let pane: PaneState? = if targetRoute == "local" {
                     windowManager.paneStates[current.paneID]
                 } else {
-                    coordinator.remoteRoomStore?.paneState(for: current.paneID, hostId: host)
+                    coordinator.remoteRoomStore?.paneState(for: current.paneID, hostId: targetRoute)
                 }
                 guard
                     let pane, current.workspacePane.isSamePane(as: pane.workspaceIdentity),
-                    host == "local" || coordinator.remoteRoomStore?.workspaceCatalogsByHost[host]?.scope.hostID == current.hostID else {
+                    targetRoute == "local" || coordinator.remoteRoomStore?.workspaceCatalogsByHost[targetRoute]?.scope.hostID == current.hostID else {
                     throw AgentWorkflowError("Waiting for the Host’s current terminal layout. Try again.")
                 }
                 coordinator.routeToWorkflowAgentPane(
-                    host: host,
+                    host: targetRoute,
                     pane: pane,
                     openPanesWindow: { openWindow(id: "panes") },
                     openDetachedWindow: { openWindow(id: "detached-terminal", value: $0) }
@@ -900,6 +939,7 @@ public struct MainView: View {
                     fileTabCount: tabs?.openFileTabs.count ?? 0
                 )
             ))
+            .environment(coordinator.workspaceProjectStore)
             .environment(\.workbenchWindowID, detachedWorkspace?.id)
             .environment(\.terminalQuickActions, terminalQuickActions)
             .environment(\.remoteTerminalViewCache, remoteTerminalViews)
@@ -1058,12 +1098,27 @@ public struct MainView: View {
         .onChange(of: settings.isRecentRoomsSectionCollapsed) {
             sidebarCycleSession = nil
         }
+        .onChange(of: settings.recentRoomsRetention) {
+            sidebarCycleSession = nil
+            sidebarClockNow = Date()
+        }
         .sheet(isPresented: $showingNewLocalRoom) {
             VStack(spacing: 0) {
                 localNewRoomPopover
                 HStack {
                     Spacer()
                     Button("Cancel") { showingNewLocalRoom = false }
+                        .keyboardShortcut(.cancelAction)
+                }
+                .padding()
+            }
+        }
+        .sheet(item: $projectAgentCreationTarget) { target in
+            VStack(spacing: 0) {
+                projectNewAgentSheetContent(target: target)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { projectAgentCreationTarget = nil }
                         .keyboardShortcut(.cancelAction)
                 }
                 .padding()
@@ -1290,6 +1345,38 @@ public struct MainView: View {
                 onSave: { name in
                     guard let pendingRoomMove else { return }
                     moveAgentTab(pendingRoomMove.options.request(.newRoom(name)), pairID: pendingRoomMove.pairID)
+                }
+            ))
+            .modifier(TextEntryPresentation(
+                isPresented: Binding(
+                    get: { pendingNewProjectMember != nil },
+                    set: {
+                        if !$0 {
+                            pendingNewProjectMember = nil
+                        }
+                    }
+                ),
+                title: "Move to New Project",
+                message: "Create a new Project and move this Agent into it without restarting the Agent.",
+                placeholder: "Project Name",
+                text: $newProjectMemberName,
+                onSave: { name in
+                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard let target = pendingNewProjectMember, !trimmed.isEmpty else { return }
+                    pendingNewProjectMember = nil
+                    newProjectMemberName = ""
+                    Task {
+                        do {
+                            let created = try await coordinator.workspaceProjectStore.createProject(name: trimmed)
+                            try await coordinator.workspaceProjectStore.assignMember(
+                                hostID: target.hostID,
+                                paneID: target.paneID,
+                                to: created.id
+                            )
+                        } catch {
+                            attachError = error.localizedDescription
+                        }
+                    }
                 }
             ))
             .sheet(item: $pendingAgentFork) { configuration in
@@ -1697,13 +1784,23 @@ public struct MainView: View {
 
     private var menuCommands: MenuCommandsModifier {
         let panelFocused = detachedWorkspace == nil && workflowDetailPanel.state.isPanelOrSheetKey
-        let roomActive = isRoomWorkspaceVisible && !panelFocused
-        let switchRoom: (@MainActor () -> Void)? = detachedWorkspace == nil && roomActive && !isPresentingRoomPicker ? openRoomSwitcher : nil
-        let voice: (@MainActor () -> Void)? = roomActive && settings.showStatusBar && terminalQuickActions.active?.isAvailable == true && !isPresentingRoomPicker
+        // #10: Gate Room shortcuts on `isRoomDetailActive` so shortcuts in Project mode never hit
+        // the hidden Room, while keeping Voice Input active and routing ⌘F to the active Project pane.
+        let roomActive = isRoomDetailActive && !panelFocused
+        let projectID = activeProjectID
+        let switchRoom: (@MainActor () -> Void)? = detachedWorkspace == nil && !panelFocused && !isPresentingRoomPicker ? openRoomSwitcher : nil
+        let voice: (@MainActor () -> Void)? = !panelFocused && settings.showStatusBar && terminalQuickActions.active?.isAvailable == true && !isPresentingRoomPicker
             ? terminalQuickActions.toggleVoiceInput : nil
         let notesSupported = roomActive && roomNoteTarget != nil && hostSupportsRoomNotes
         let newNote: (@MainActor () -> Void)? = !notesSupported || isPresentingRoomPicker ? nil : { @MainActor in showRoomNotes(newNote: true) }
         let showNotes: (@MainActor () -> Void)? = !notesSupported || isPresentingRoomPicker ? nil : { @MainActor in showRoomNotes(newNote: false, toggle: true) }
+        let activeForkAction: (@MainActor () -> Void)? = if roomActive {
+            forkShortcutAction
+        } else if let projectID, !panelFocused {
+            projectForkShortcutAction(for: projectID)
+        } else {
+            nil
+        }
         return MenuCommandsModifier(
             onOpenContentSearch: {
                 if roomActive {
@@ -1742,7 +1839,7 @@ public struct MainView: View {
             },
             onNewTab: roomActive ? newTabShortcutAction : nil,
             onNewTerminal: roomActive ? newTerminalShortcutAction : nil,
-            onFork: roomActive ? forkShortcutAction : nil,
+            onFork: activeForkAction,
             onSwitchRoom: switchRoom,
             onToggleVoiceInput: voice,
             allowsRoomNavigation: detachedWorkspace == nil && roomActive && !isPresentingRoomPicker,
@@ -1916,7 +2013,11 @@ public struct MainView: View {
                 }
             }
         }
-        return CrossHostRoomGrouping.layout(inputs, now: now ?? sidebarClockNow)
+        return CrossHostRoomGrouping.layout(
+            inputs,
+            now: now ?? sidebarClockNow,
+            recentWindow: settings.recentRoomsRetention.window
+        )
     }
 
     private var windowList: some View {
@@ -2672,6 +2773,48 @@ public struct MainView: View {
 
     @ViewBuilder private var detailContent: some View {
         if
+            detachedWorkspace == nil,
+            case let .project(projectID) = coordinator.activeWorkspaceMode {
+            MacProjectWorkbenchView(
+                projectID: projectID,
+                workbenchState: projectWorkbenchRegistry.state(for: projectID),
+                onOpenInRoom: openProjectRouteInRoom,
+                onForkRoute: { route in
+                    forkProjectRoute(route, projectID: projectID)
+                },
+                onCreateLocalAgent: { pid in
+                    projectAgentCreationTarget = ProjectAgentCreationTarget(projectID: pid, remoteHost: nil)
+                },
+                onCreateRemoteAgent: { host, pid in
+                    projectAgentCreationTarget = ProjectAgentCreationTarget(projectID: pid, remoteHost: host)
+                },
+                onOpenLocalURL: { url, dirPath, session, window, paneID, behavior in
+                    handleTerminalURLClick(
+                        url,
+                        directoryPath: dirPath,
+                        session: session,
+                        window: window,
+                        paneID: paneID,
+                        behaviorOverride: behavior
+                    )
+                },
+                onOpenRemoteURL: { url, hostId, sessionName, windowId, paneID, behavior in
+                    handleRemoteTerminalURLClick(
+                        url,
+                        hostId: hostId,
+                        sessionName: sessionName,
+                        windowId: windowId,
+                        paneID: paneID,
+                        behaviorOverride: behavior
+                    )
+                },
+                companionTabs: projectCompanionTabs(for:),
+                onOpenCompanion: openProjectCompanion(for:kind:),
+                onCloseCompanion: closeProjectCompanion(for:selection:),
+                companionContent: projectCompanionContent(for:selection:),
+                latestOpenedCompanion: latestProjectCompanion(for:)
+            )
+        } else if
             let remote = selectedRemoteRoom,
             let connection = coordinator.viewerConnectionManager?.connection(for: remote.hostId) {
             let window = selectedRemoteWindow
@@ -3777,6 +3920,9 @@ public struct MainView: View {
     }
 
     private var workspaceTitle: String {
+        if let projectID = activeProjectID, let project = coordinator.workspaceProjectStore.project(id: projectID) {
+            return project.name
+        }
         let title = selectedRoomTitle ?? "CtrlX"
         return detachedWorkspace == nil ? title : "\(title) — Workspace"
     }
@@ -3785,7 +3931,21 @@ public struct MainView: View {
         if detachedWorkspace == nil {
             ToolbarItem(id: "ctrlx.toolbar.orbie", placement: .automatic) {
                 Button {
-                    if let remote = selectedRemoteRoom {
+                    if let projectID = activeProjectID, let route = activeProjectRoute(for: projectID) {
+                        if let pairID = route.pairID {
+                            coordinator.presentOrbiePanel(
+                                openWindow: openWindow,
+                                hostID: pairID,
+                                expectedHostUUID: route.hostID
+                            )
+                        } else {
+                            coordinator.presentOrbiePanel(
+                                openWindow: openWindow,
+                                hostID: OrbiePanelController.localHostID,
+                                source: nil
+                            )
+                        }
+                    } else if let remote = selectedRemoteRoom {
                         coordinator.presentOrbiePanel(
                             openWindow: openWindow,
                             hostID: remote.hostId,
@@ -3868,12 +4028,12 @@ public struct MainView: View {
 
         ToolbarItemGroup(placement: .primaryAction) {
             ObservationScope {
-                if isRoomWorkspaceVisible, selectedRemoteRoom != nil || currentLocalRoomName != nil {
+                if isRoomDetailActive, selectedRemoteRoom != nil || currentLocalRoomName != nil {
                     activeWorkflowControl
                 }
             }
             ObservationScope {
-                if isRoomWorkspaceVisible, let sessionName = selectedRemoteRoom?.sessionName ?? currentLocalRoomName {
+                if isRoomDetailActive, let sessionName = selectedRemoteRoom?.sessionName ?? currentLocalRoomName {
                     makeTabToolbar(sessionName: sessionName)
                 }
             }
@@ -5423,6 +5583,7 @@ public struct MainView: View {
 
     private var detailPaneWithOverlays: some View {
         ObservationScope { detailContent }
+            .macAgentReplyReadWindowGate()
             .overlay(alignment: .top) {
                 QuickForkProgressOverlay(progress: $quickForkProgress)
             }
@@ -5719,6 +5880,9 @@ public struct MainView: View {
             coordinator.detachedWindows.sourcePaneRequest = .init(hostID: hostID, pane: pane)
             coordinator.detachedWindows.focusNativeWindow(workspaceID: coordinator.detachedWindows.owner(hostID: hostID, windowID: pane.stableWindowId))
             return
+        }
+        if detachedWorkspace == nil {
+            coordinator.activeWorkspaceMode = .room
         }
         if let hostID {
             if selectedRemoteRoom?.hostId != hostID || selectedRemoteRoom?.sessionName != pane.sessionName {
@@ -6126,6 +6290,9 @@ public struct MainView: View {
         if available, panes.count == 1, let move = moveAgentTabMenu(pane, pairID: hostID) {
             sessionItems.append(move)
         }
+        if available, panes.count == 1, let projectMove = moveAgentToProjectMenu(pane, pairID: hostID) {
+            sessionItems.append(projectMove)
+        }
         if pane.agentSession != nil {
             let enabled = hostID.map { store?.isYoloModeEnabled(paneId: pane.paneId, hostId: $0) == true }
                 ?? windowManager.isYoloModeEnabled(for: pane.paneId)
@@ -6215,6 +6382,430 @@ public struct MainView: View {
         } else {
             moveRoomName = ""
             pendingRoomMove = (options, pairID)
+        }
+    }
+
+    private func moveAgentToProjectMenu(_ pane: PaneState, pairID: String?) -> ContextMenuItem? {
+        guard let paneID = pane.workspaceIdentity?.paneID else { return nil }
+        let store = coordinator.workspaceProjectStore
+        guard store.allowsProjectHost(pairID: pairID) else { return nil }
+        let hostID: UUID? = if let pairID {
+            coordinator.remoteRoomStore?.workspaceCatalogsByHost[pairID]?.scope.hostID
+        } else {
+            coordinator.workspaceRecovery?.hostID
+        }
+        guard let hostID else { return nil }
+        let projects = store.projects
+        let agentID = AgentID(hostID: hostID, paneID: paneID)
+        let currentProject = store.project(containing: agentID)
+        let enabled = store.canMutate
+
+        var items: [ContextMenuItem] = projects.map { project in
+            if project.id == currentProject?.id {
+                return .button(title: project.name, symbol: .checkmark, isEnabled: false) { }
+            }
+            return .button(title: project.name, isEnabled: enabled) {
+                Task {
+                    do {
+                        try await store.assignMember(hostID: hostID, paneID: paneID, to: project.id)
+                    } catch {
+                        attachError = error.localizedDescription
+                    }
+                }
+            }
+        }
+        if !items.isEmpty {
+            items.append(.divider)
+        }
+        items.append(.button(title: "New Project…", symbol: .plus, isEnabled: enabled) {
+            newProjectMemberName = ""
+            pendingNewProjectMember = (hostID: hostID, paneID: paneID)
+        })
+        if currentProject != nil {
+            items.append(.divider)
+            items.append(.destructive(.button(title: "Remove from Project", symbol: .xmark, isEnabled: enabled) {
+                Task {
+                    do {
+                        try await store.assignMember(hostID: hostID, paneID: paneID, to: nil)
+                    } catch {
+                        attachError = error.localizedDescription
+                    }
+                }
+            }))
+        }
+        return .submenu(title: "Move to Project…", isEnabled: enabled, items: items)
+    }
+
+    private func activeProjectRoute(for projectID: UUID) -> ProjectPaneRoute? {
+        guard let project = coordinator.workspaceProjectStore.project(id: projectID) else { return nil }
+        let routes = MacProjectRouteResolver.routes(
+            for: project,
+            coordinator: coordinator,
+            tmuxService: tmuxService,
+            windowManager: windowManager,
+            settings: settings
+        )
+        return projectWorkbenchRegistry.state(for: projectID).activeRoute(in: routes)
+    }
+
+    private func forkProjectRoute(_ route: ProjectPaneRoute, projectID: UUID) {
+        guard route.isOnline, let tmuxPaneID = route.tmuxPaneID else { return }
+        if route.host == .local {
+            guard
+                let window = tmuxService.windows.first(where: { $0.panes.contains { $0.paneId == tmuxPaneID } }) else { return }
+            let panes = window.panes.compactMap { windowManager.paneStates[$0.paneId] }
+            pendingAgentFork = agentForkConfiguration(
+                panes: panes,
+                hostID: nil,
+                focusedPaneID: tmuxPaneID,
+                bindToProjectID: projectID
+            )
+        } else if
+            let pairID = route.pairID,
+            let window = coordinator.remoteRoomStore?.windows(for: pairID).first(where: { $0.panes.contains { $0.paneId == tmuxPaneID } }) {
+            pendingAgentFork = agentForkConfiguration(
+                panes: window.panes,
+                hostID: pairID,
+                focusedPaneID: tmuxPaneID,
+                bindToProjectID: projectID
+            )
+        }
+    }
+
+    private func projectForkShortcutAction(for projectID: UUID) -> (@MainActor () -> Void)? {
+        guard
+            !isPresentingRoomPicker, pendingAgentFork == nil, !isCreatingAgentTab, !isQuickForkPending,
+            let route = activeProjectRoute(for: projectID), route.isOnline else { return nil }
+        return { @MainActor in
+            forkProjectRoute(route, projectID: projectID)
+        }
+    }
+
+    private func projectRoomTabsState(for route: ProjectPaneRoute) -> RoomFileTabsState? {
+        guard let sessionName = route.sessionName else { return nil }
+        if route.host == .local {
+            return roomFileTabsStates[sessionName]
+        }
+        guard let pairID = route.pairID else { return nil }
+        return remoteRoomTabsStates[remoteTabsKey(hostId: pairID, sessionName: sessionName)]
+    }
+
+    private func projectCompanionTabs(for route: ProjectPaneRoute) -> [ProjectCompanionTabItem] {
+        guard let tabs = projectRoomTabsState(for: route) else { return [] }
+        var items: [ProjectCompanionTabItem] = []
+        let matchesPane: (String?, String?) -> Bool = { sourcePaneID, originWindowID in
+            if let sourcePaneID, let routePane = route.tmuxPaneID {
+                return sourcePaneID == routePane
+            }
+            if let originWindowID, let routeWindow = route.windowStableID {
+                return originWindowID == routeWindow
+            }
+            return true
+        }
+        for (_, tab) in tabs.directoryTabs.sorted(by: { $0.key.uuidString < $1.key.uuidString })
+            where matchesPane(tab.sourcePaneID, nil) {
+            items.append(ProjectCompanionTabItem(
+                selection: .file(tab.id),
+                title: tab.title.isEmpty ? "Files" : tab.title,
+                kind: .files
+            ))
+        }
+        for tab in tabs.openFileTabs {
+            let originWindowID: String? = switch tab.origin {
+            case let .terminalWindow(windowID),
+                 let .gitTab(windowId: windowID):
+                windowID
+            case nil:
+                nil
+            }
+            guard matchesPane(nil, originWindowID) else { continue }
+            items.append(ProjectCompanionTabItem(
+                selection: .file(tab.id),
+                title: tab.name.isEmpty ? "File" : tab.name,
+                kind: .files
+            ))
+        }
+        for tab in tabs.openBrowserTabs where matchesPane(tab.sourcePaneID, tab.originWindowId) {
+            let isSim = tab.isSimulator || tabs.simulatorStates[tab.id] != nil || tabs.remoteSimulatorTabs[tab.id] != nil
+            items.append(ProjectCompanionTabItem(
+                selection: isSim ? .simulator(tab.id) : .browser(tab.id),
+                title: tab.tabLabel.isEmpty ? (isSim ? "Simulator" : "Browser") : tab.tabLabel,
+                kind: isSim ? .simulator : .browser
+            ))
+        }
+        return items
+    }
+
+    private func latestProjectCompanion(for route: ProjectPaneRoute) -> ProjectCompanionSelection? {
+        guard let tabs = projectRoomTabsState(for: route) else { return nil }
+        if let fileID = tabs.selectedFileTabId {
+            return .file(fileID)
+        }
+        if let browserID = tabs.selectedBrowserTabId {
+            let isSim = tabs.simulatorStates[browserID] != nil || tabs.remoteSimulatorTabs[browserID] != nil
+            return isSim ? .simulator(browserID) : .browser(browserID)
+        }
+        return nil
+    }
+
+    private func openProjectCompanion(
+        for route: ProjectPaneRoute,
+        kind: ProjectCompanionTabKind
+    ) -> ProjectCompanionSelection? {
+        guard let sessionName = route.sessionName else { return nil }
+        let resourceKind: ResourceTabKind = switch kind {
+        case .files: .files
+        case .browser: .browser
+        case .simulator: .simulator
+        }
+        openIndependentResource(
+            resourceKind,
+            hostID: route.pairID,
+            sessionName: sessionName,
+            expectedSessionID: route.roomID
+        )
+        return latestProjectCompanion(for: route)
+    }
+
+    private func closeProjectCompanion(
+        for route: ProjectPaneRoute,
+        selection: ProjectCompanionSelection
+    ) {
+        guard let sessionName = route.sessionName else { return }
+        switch selection {
+        case .terminal:
+            return
+        case let .file(id):
+            if let pairID = route.pairID {
+                closeRemoteFileTab(id, hostID: pairID, sessionName: sessionName)
+            } else {
+                closeOpenFileTab(id, sessionName: sessionName)
+            }
+        case let .browser(id),
+             let .simulator(id):
+            if let pairID = route.pairID {
+                closeRemoteBrowserTab(id, hostId: pairID, sessionName: sessionName)
+            } else {
+                closeBrowserTab(id, sessionName: sessionName)
+            }
+        }
+    }
+
+    private func projectCompanionContent(
+        for route: ProjectPaneRoute,
+        selection: ProjectCompanionSelection
+    ) -> AnyView {
+        guard let sessionName = route.sessionName, let tabs = projectRoomTabsState(for: route) else {
+            return AnyView(EmptyView())
+        }
+        if route.host == .local {
+            let window = route.tmuxPaneID.flatMap { paneID in
+                tmuxService.windows.first { $0.panes.contains { $0.paneId == paneID } }
+            }
+            switch selection {
+            case .terminal:
+                return AnyView(EmptyView())
+            case let .file(id):
+                if let tab = tabs.directoryTabs[id] {
+                    return AnyView(
+                        WorkspaceFileBrowserView(
+                            tab: tab,
+                            source: .local(paneID: tab.sourcePaneID, tmux: tmuxService, windows: windowManager) { operation in
+                                guard AppCoordinator.isFileBrowserUserInteraction(operation) else { return }
+                                coordinator.recordFileBrowserUserInteraction(
+                                    paneID: tab.sourcePaneID,
+                                    resourceSessionID: tab.hostTab?.resourceSessionID
+                                )
+                            }
+                        )
+                        .id(tab.id)
+                    )
+                }
+                if let tab = tabs.openFileTabs.first(where: { $0.id == id }) {
+                    return AnyView(OpenFileTabContentView(tab: tab, sessionTabs: tabs).id(tab.id))
+                }
+            case let .simulator(id):
+                if let state = tabs.simulatorStates[id] {
+                    return AnyView(SimulatorTabContentView(state: state, workspaceID: simulatorWorkspace.id).id(id))
+                }
+            case let .browser(id):
+                if let state = tabs.agentBrowserStates[id] {
+                    return AnyView(AgentBrowserTabContentView(state: state, workspaceID: agentBrowserWorkspace.id).id(id))
+                }
+                if
+                    let tab = tabs.openBrowserTabs.first(where: { $0.id == id }),
+                    let browserState = tabs.browserStates[id] {
+                    return AnyView(
+                        BrowserTabContentView(
+                            state: browserState,
+                            onTitleChange: { updateBrowserTabTitle(tabId: id, sessionName: sessionName, title: $0) },
+                            onURLChange: { updateBrowserTabURL(tabId: id, sessionName: sessionName, url: $0) },
+                            onRequestNewTab: { newURL in
+                                openBrowserTab(
+                                    url: newURL,
+                                    sessionName: sessionName,
+                                    windowId: window?.id ?? "",
+                                    originWindowId: tab.originWindowId,
+                                    parentTabId: tab.id
+                                )
+                            },
+                            onRequestClose: { closeBrowserTab(id, sessionName: sessionName) }
+                        )
+                        .id(id)
+                    )
+                }
+            }
+        } else if
+            let pairID = route.pairID,
+            let connection = coordinator.viewerConnectionManager?.connection(for: pairID) {
+            let remote = RemoteRoomSelection(hostId: pairID, hostName: route.hostDisplayName, sessionName: sessionName)
+            switch selection {
+            case .terminal:
+                return AnyView(EmptyView())
+            case let .file(id):
+                if let tab = tabs.directoryTabs[id] {
+                    return AnyView(remoteFilesContent(tab, remote: remote, connection: connection).id(tab.id))
+                }
+            case let .simulator(id):
+                if let tab = tabs.remoteSimulatorTabs[id] {
+                    return AnyView(RemoteSimulatorView(tab: tab, client: connection.relayClient).id("\(tab.id):\(tab.sessionName)"))
+                }
+            case let .browser(id):
+                if let tab = tabs.remoteBrowserTabs[id] {
+                    return AnyView(
+                        RemoteBrowserView(tab: tab, client: connection.relayClient, onOpenFile: { path in
+                            openIndependentResource(.files, hostID: pairID, sessionName: sessionName, location: (path as NSString).deletingLastPathComponent, selectedFile: path)
+                        }) { opened in
+                            claimBrowser(opened.id, hostID: pairID, session: sessionName, windowID: opened.windowID)
+                            syncHostBrowserTabs(hostId: pairID, sessionName: sessionName, client: connection.relayClient)
+                            selectRemoteBrowserTab(opened.id, hostId: pairID, sessionName: sessionName)
+                        }
+                        .id("\(tab.id):\(tab.sessionName)")
+                    )
+                }
+                if let state = tabs.agentBrowserStates[id] {
+                    return AnyView(AgentBrowserTabContentView(state: state, workspaceID: agentBrowserWorkspace.id).id(id))
+                }
+                if
+                    let tab = tabs.openBrowserTabs.first(where: { $0.id == id }),
+                    let browserState = tabs.browserStates[id] {
+                    return AnyView(
+                        BrowserTabContentView(
+                            state: browserState,
+                            onTitleChange: { updateRemoteBrowserTabTitle(tabId: id, hostId: pairID, sessionName: sessionName, title: $0) },
+                            onURLChange: { updateRemoteBrowserTabURL(tabId: id, hostId: pairID, sessionName: sessionName, url: $0) },
+                            onRequestNewTab: { newURL in
+                                openRemoteBrowserTab(
+                                    url: newURL,
+                                    hostId: pairID,
+                                    sessionName: sessionName,
+                                    originWindowId: tab.originWindowId,
+                                    parentTabId: tab.id
+                                )
+                            },
+                            onRequestClose: { closeRemoteBrowserTab(id, hostId: pairID, sessionName: sessionName) }
+                        )
+                        .id("project-remote-\(id)")
+                    )
+                }
+            }
+        }
+        return AnyView(ContentUnavailableView("Resource Unavailable", symbol: .exclamationmarkTriangle, description: "This linked resource is no longer open."))
+    }
+
+    private func openProjectRouteInRoom(_ route: ProjectPaneRoute) {
+        coordinator.activeWorkspaceMode = .room
+        if route.host == .local {
+            guard let sessionName = route.sessionName, let room = tmuxService.room(named: sessionName) else { return }
+            selectLocalRoom(room)
+            if
+                let tmuxPaneID = route.tmuxPaneID,
+                let window = tmuxService.windows.first(where: { $0.panes.contains { $0.paneId == tmuxPaneID } }) {
+                selectedWindow = window
+            }
+        } else if let pairID = route.pairID, let sessionName = route.sessionName {
+            let hostName = settings.pairedHosts.first(where: { $0.id == pairID })?.displayName ?? route.hostDisplayName
+            selectRemoteRoom(.init(hostId: pairID, hostName: hostName, sessionName: sessionName))
+            selectedWindow = nil
+            if
+                let tmuxPaneID = route.tmuxPaneID,
+                let window = coordinator.remoteRoomStore?.windows(for: pairID).first(where: { $0.panes.contains { $0.paneId == tmuxPaneID } }) {
+                selectedRemoteWindowId = window.id
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func projectNewAgentSheetContent(target: ProjectAgentCreationTarget) -> some View {
+        if let remoteHost = target.remoteHost {
+            let store = coordinator.remoteRoomStore
+            let connection = coordinator.viewerConnectionManager?.connection(for: remoteHost.id)
+            NewRoomContent(
+                title: "New Agent on \(remoteHost.displayName)",
+                projects: store?.projects(for: remoteHost.id) ?? [],
+                isLoadingProjects: false,
+                creatingSelection: creatingSelection,
+                onCreate: { request in
+                    projectAgentCreationTarget = nil
+                    Task {
+                        await createRemoteRoom(on: remoteHost, request: request, bindToProjectID: target.projectID)
+                    }
+                },
+                launchAgents: store?.launchAgents(for: remoteHost.id) ?? [],
+                directorySource: .remote(
+                    hostID: remoteHost.id,
+                    connection: connection,
+                    supportsBrowsing: store?.hostsSupportingDirectoryBrowsing.contains(remoteHost.id) == true,
+                    supportsCreation: store?.hostsSupportingDirectoryCreation.contains(remoteHost.id) == true,
+                    supportsWorktrees: store?.hostsSupportingSessionWorktrees.contains(remoteHost.id) == true
+                ),
+                pluginShortName: { store?.presentation(forPluginID: $0)?.shortName ?? $0 }
+            )
+        } else {
+            NewRoomContent(
+                title: "New Agent on This Mac",
+                projects: projects,
+                isLoadingProjects: isLoadingProjects,
+                creatingSelection: creatingSelection,
+                onCreate: { request in
+                    projectAgentCreationTarget = nil
+                    createNewRoom(request: request, bindToProjectID: target.projectID)
+                },
+                launchAgents: localLaunchAgents,
+                directorySource: localDirectorySource,
+                pluginShortName: { coordinator.pluginRegistry?.manifest($0)?.shortName ?? $0 }
+            )
+        }
+    }
+
+    private func bindCreatedAgentToProject(
+        hostID: UUID,
+        paneID: UUID,
+        displayName: String,
+        projectID: UUID
+    ) async {
+        let store = coordinator.workspaceProjectStore
+        let projectName = store.project(id: projectID)?.name ?? "Project"
+        do {
+            try await store.assignMember(
+                hostID: hostID,
+                paneID: paneID,
+                to: projectID,
+                enforceCurrentSource: false
+            )
+            projectWorkbenchRegistry.state(for: projectID).select(AgentID(hostID: hostID, paneID: paneID))
+            coordinator.activeWorkspaceMode = .project(projectID)
+        } catch {
+            // Non-destructive bind failure handling (#5): Agent stays live in Rooms and can retry bind.
+            store.recordPendingBind(
+                projectID: projectID,
+                projectName: projectName,
+                hostID: hostID,
+                paneID: paneID,
+                agentDisplayName: displayName,
+                error: error
+            )
+            coordinator.activeWorkspaceMode = .project(projectID)
         }
     }
 
@@ -6907,6 +7498,14 @@ public struct MainView: View {
         case .closeMainWindowTab:
             break
         }
+        // #10: In Project mode, Cmd-W must never close the hidden Room's tabs or the main window.
+        if let projectID = activeProjectID {
+            let state = projectWorkbenchRegistry.state(for: projectID)
+            if state.isSplit {
+                state.closeSplit()
+            }
+            return
+        }
         if targetsRightPane {
             closeRightTab()
             return
@@ -7284,6 +7883,9 @@ public struct MainView: View {
     /// same terminal after a session round-trip. Shared by the sidebar row
     /// button and session navigation.
     private func selectLocalRoom(_ session: LocalRoom) {
+        if detachedWorkspace == nil {
+            coordinator.activeWorkspaceMode = .room
+        }
         if selectedRemoteRoom != nil || currentLocalRoomName != session.sessionName {
             noteQuickForkUserNavigation()
         }
@@ -8930,6 +9532,9 @@ public struct MainView: View {
     }
 
     private func selectRemoteRoom(_ selection: RemoteRoomSelection) {
+        if detachedWorkspace == nil {
+            coordinator.activeWorkspaceMode = .room
+        }
         if selectedRemoteRoom != selection {
             noteQuickForkUserNavigation()
         }
@@ -10091,7 +10696,13 @@ public struct MainView: View {
         )
     }
 
-    private func agentForkConfiguration(panes: [PaneState], hostID: String?, focusedPaneID: String? = nil) -> AgentForkConfiguration {
+    private func agentForkConfiguration(
+        panes: [PaneState],
+        hostID: String?,
+        focusedPaneID: String? = nil,
+        bindToProjectID: UUID? = nil
+    ) -> AgentForkConfiguration {
+        let resolvedProjectID = bindToProjectID ?? activeProjectID
         let supportsHandoff = hostSupportsAgentHandoff(hostID: hostID)
         let focused = focusedPaneID ?? terminalQuickActions.active.flatMap { $0.hostID == hostID ? $0.paneID : nil }
         let sources = AgentForkConfiguration.orderedSources(
@@ -10176,7 +10787,7 @@ public struct MainView: View {
                 }
                 return try await coordinator.prepareAgentFork(source, includeHandoffPreview: false, awaitModelCatalog: true)
             },
-            fork: { request in _ = try await createAgentFork(request, hostID: hostID, inputState: inputState) }
+            fork: { request in _ = try await createAgentFork(request, hostID: hostID, inputState: inputState, bindToProjectID: resolvedProjectID) }
         )
     }
 
@@ -10187,7 +10798,8 @@ public struct MainView: View {
         inputState: ViewerWorkspaceInputState?,
         besideSource: Bool = false,
         quickForkOrigin: QuickForkOrigin? = nil,
-        quickForkRequestID: UUID? = nil
+        quickForkRequestID: UUID? = nil,
+        bindToProjectID: UUID? = nil
     ) async throws -> AgentForkPresentationOutcome {
         guard !isCreatingAgentTab else { throw AgentForkError("An Agent tab is already being created. Please wait.") }
         if quickForkOrigin == nil {
@@ -10225,12 +10837,39 @@ public struct MainView: View {
                 )
             }
             await connection.relayClient.requestSessionState()
+            var disconnectedDuringProjectBind = false
             for _ in 0..<PaneSurfaceRetry.attempts {
+                if bindToProjectID != nil, !connection.isHostConnected {
+                    disconnectedDuringProjectBind = true
+                    break
+                }
                 _ = try sessionBinding.expectedPane(current: connection.relayClient.workspaceInputState.sessionBinding(name: request.source.sessionName))
                 if
                     let window = coordinator.remoteRoomStore?.windows(for: hostID).first(where: {
                         $0.sessionName == request.source.sessionName && $0.panes.contains(where: { $0.paneId == paneID })
                     }) {
+                    if let bindToProjectID {
+                        if
+                            let hostUUID = coordinator.remoteRoomStore?.workspaceCatalogsByHost[hostID]?.scope.hostID
+                                ?? response.createdPaneScope?.hostID,
+                            let paneState = window.panes.first(where: { $0.paneId == paneID }),
+                            let identity = paneState.workspaceIdentity,
+                            request.source.workspaceIdentity.map({ identity.isSameSession(as: $0) && identity.paneID != $0.paneID }) ?? true {
+                            let displayName = paneState.windowName.isEmpty ? paneState.sessionName : paneState.windowName
+                            await bindCreatedAgentToProject(
+                                hostID: hostUUID,
+                                paneID: identity.paneID,
+                                displayName: displayName,
+                                projectID: bindToProjectID
+                            )
+                            return .presentedForeground
+                        }
+                        // #16: Keep polling until durable `workspaceIdentity.paneID` arrives; never fall
+                        // through silently to a plain Room fork and drop the Project binding.
+                        await connection.relayClient.requestSessionState()
+                        try await Task.sleep(for: PaneSurfaceRetry.delay)
+                        continue
+                    }
                     return presentAgentFork(
                         windowID: window.stableId,
                         source: request.source,
@@ -10242,6 +10881,10 @@ public struct MainView: View {
                     )
                 }
                 try await Task.sleep(for: PaneSurfaceRetry.delay)
+            }
+            if disconnectedDuringProjectBind {
+                attachError = "Fork created in Rooms, but connection was interrupted before its pane identity was received. Reconnect and move it into this Project from Rooms."
+                return .notVisibleYet
             }
         } else {
             paneID = try await coordinator.forkAgentSession(request)
@@ -10255,11 +10898,36 @@ public struct MainView: View {
                     paneID: paneID
                 )
             }
-            if let window = await PaneSurfaceRetry.localWindow(containing: paneID, windows: { tmuxService.windows }, refresh: { _ = await tmuxService.refreshPanes() }) {
-                guard
-                    let identity = request.source.workspaceIdentity,
-                    window.panes.contains(where: { $0.workspaceIdentity?.isSameSession(as: identity) == true }) else {
-                    throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
+            guard let identity = request.source.workspaceIdentity else {
+                throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
+            }
+            let identityOutcome = await PaneSurfaceRetry.localPaneIdentity(
+                for: paneID,
+                expectedSession: identity,
+                windows: { tmuxService.windows },
+                paneIdentity: { window, targetPaneID in
+                    window.panes.first(where: { $0.paneId == targetPaneID })?.workspaceIdentity
+                        ?? windowManager.paneStates[targetPaneID]?.workspaceIdentity
+                },
+                refresh: { _ = await tmuxService.refreshPanes() }
+            )
+            switch identityOutcome {
+            case let .resolved(window, resolvedIdentity):
+                if let bindToProjectID {
+                    guard let hostUUID = coordinator.workspaceRecovery?.hostID else {
+                        attachError = "Fork created in Rooms, but its pane identity was not received in time. Move it into this Project from Rooms."
+                        return .notVisibleYet
+                    }
+                    let paneState = windowManager.paneStates[paneID]
+                    let displayName = (paneState?.windowName.isEmpty == false ? paneState?.windowName : nil)
+                        ?? (window.windowName.isEmpty ? window.sessionName : window.windowName)
+                    await bindCreatedAgentToProject(
+                        hostID: hostUUID,
+                        paneID: resolvedIdentity.paneID,
+                        displayName: displayName,
+                        projectID: bindToProjectID
+                    )
+                    return .presentedForeground
                 }
                 return presentAgentFork(
                     windowID: window.stableId,
@@ -10270,9 +10938,23 @@ public struct MainView: View {
                     quickForkRequestID: quickForkRequestID,
                     existingPaneID: request.returnToHandoffID == nil ? nil : paneID
                 )
+            case .sessionChanged:
+                throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
+            case .identityMissing:
+                if bindToProjectID != nil {
+                    attachError = "Fork created in Rooms, but its pane identity was not received in time. Move it into this Project from Rooms."
+                    return .notVisibleYet
+                }
+                throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
+            case .windowNotFound:
+                break
             }
         }
-        attachError = "Fork created but not visible yet. Select its tab when it appears; do not create another Fork."
+        if bindToProjectID != nil {
+            attachError = "Fork created in Rooms, but its pane identity was not received in time. Move it into this Project from Rooms."
+        } else {
+            attachError = "Fork created but not visible yet. Select its tab when it appears; do not create another Fork."
+        }
         return .notVisibleYet
     }
 
@@ -11129,7 +11811,7 @@ public struct MainView: View {
         )
     }
 
-    private func createNewRoom(request: RoomLaunchRequest) {
+    private func createNewRoom(request: RoomLaunchRequest, bindToProjectID: UUID? = nil) {
         let project = request.project
         guard creatingSelection == nil else { return }
         tabStore.userDidSelectRoom()
@@ -11251,23 +11933,65 @@ public struct MainView: View {
                 // check in roomButton) whenever a remote session was the
                 // last thing the user interacted with, even after that remote
                 // session was closed.
-                let newWindow = await PaneSurfaceRetry.localWindow(
-                    containing: created.paneId,
-                    serverID: created.serverID,
-                    windows: { tmuxService.windows },
-                    refresh: { _ = await tmuxService.refreshPanes() }
-                )
-                guard !Task.isCancelled else { return }
-                if let newWindow {
-                    selectedRemoteRoom = nil
-                    selectedRemoteWindowId = nil
-                    selectedWindow = newWindow
-                    settings.recordRoomVisit(host: .local, sessionName: newWindow.sessionName)
-                    coordinator.recordRoomUserInteraction(paneID: created.paneId, sessionName: newWindow.sessionName)
+                if let bindToProjectID {
+                    let identityOutcome = await PaneSurfaceRetry.localPaneIdentity(
+                        for: created.paneId,
+                        serverID: created.serverID,
+                        windows: { tmuxService.windows },
+                        paneIdentity: { window, targetPaneID in
+                            windowManager.paneStates[targetPaneID]?.workspaceIdentity
+                                ?? window.panes.first(where: { $0.paneId == targetPaneID })?.workspaceIdentity
+                        },
+                        refresh: { _ = await tmuxService.refreshPanes() }
+                    )
+                    guard !Task.isCancelled else { return }
+                    switch identityOutcome {
+                    case let .resolved(newWindow, resolvedIdentity):
+                        selectedRemoteRoom = nil
+                        selectedRemoteWindowId = nil
+                        selectedWindow = newWindow
+                        settings.recordRoomVisit(host: .local, sessionName: newWindow.sessionName)
+                        coordinator.recordRoomUserInteraction(paneID: created.paneId, sessionName: newWindow.sessionName)
+                        if let hostID = coordinator.workspaceRecovery?.hostID {
+                            await bindCreatedAgentToProject(
+                                hostID: hostID,
+                                paneID: resolvedIdentity.paneID,
+                                displayName: newWindow.windowName.isEmpty ? newWindow.sessionName : newWindow.windowName,
+                                projectID: bindToProjectID
+                            )
+                        } else {
+                            attachError = "Room created in Rooms, but its pane identity was not received in time. Move it into this Project from Rooms."
+                        }
+                    case let .identityMissing(newWindow),
+                         let .sessionChanged(newWindow):
+                        selectedRemoteRoom = nil
+                        selectedRemoteWindowId = nil
+                        selectedWindow = newWindow
+                        settings.recordRoomVisit(host: .local, sessionName: newWindow.sessionName)
+                        coordinator.recordRoomUserInteraction(paneID: created.paneId, sessionName: newWindow.sessionName)
+                        attachError = "Room created in Rooms, but its pane identity was not received in time. Move it into this Project from Rooms."
+                    case .windowNotFound:
+                        attachError = "Room created but its window didn't appear in time. Try selecting it from the sidebar."
+                    }
                 } else {
-                    // The pane never surfaced within the retry budget — surface it
-                    // rather than leaving the user on a silent "Select a Window".
-                    attachError = "Room created but its window didn't appear in time. Try selecting it from the sidebar."
+                    let newWindow = await PaneSurfaceRetry.localWindow(
+                        containing: created.paneId,
+                        serverID: created.serverID,
+                        windows: { tmuxService.windows },
+                        refresh: { _ = await tmuxService.refreshPanes() }
+                    )
+                    guard !Task.isCancelled else { return }
+                    if let newWindow {
+                        selectedRemoteRoom = nil
+                        selectedRemoteWindowId = nil
+                        selectedWindow = newWindow
+                        settings.recordRoomVisit(host: .local, sessionName: newWindow.sessionName)
+                        coordinator.recordRoomUserInteraction(paneID: created.paneId, sessionName: newWindow.sessionName)
+                    } else {
+                        // The pane never surfaced within the retry budget — surface it
+                        // rather than leaving the user on a silent "Select a Window".
+                        attachError = "Room created but its window didn't appear in time. Try selecting it from the sidebar."
+                    }
                 }
             } catch {
                 attachError = "Failed to create room: \(preparation?.failureDescription(error) ?? error.localizedDescription)"
@@ -11346,7 +12070,7 @@ public struct MainView: View {
         }
     }
 
-    private func createRemoteRoom(on host: PairedHost, request: RoomLaunchRequest) async {
+    private func createRemoteRoom(on host: PairedHost, request: RoomLaunchRequest, bindToProjectID: UUID? = nil) async {
         guard creatingSelection == nil else { return }
         tabStore.userDidSelectRoom()
 
@@ -11386,26 +12110,59 @@ public struct MainView: View {
             await manager.requestSessionState(for: host.id)
 
             guard let paneId = response.paneId else { return }
+            var didSelectWindow = false
+            var disconnectedDuringPoll = false
             for attempt in 0..<PaneSurfaceRetry.attempts {
-                guard !Task.isCancelled, manager.connection(for: host.id)?.isHostConnected == true else { return }
+                guard !Task.isCancelled else { return }
+                guard manager.connection(for: host.id)?.isHostConnected == true else {
+                    disconnectedDuringPoll = true
+                    break
+                }
                 if
                     let paneState = coordinator.remoteRoomStore?.paneState(for: paneId, hostId: host.id),
                     manager.connection(for: host.id)?.relayClient.workspaceInputState.createdSessionBinding(
                         pane: paneState, scope: response.createdPaneScope
                     ) != nil {
-                    selectRemoteRoom(.init(
-                        hostId: host.id,
-                        hostName: host.displayName,
-                        sessionName: paneState.sessionName
-                    ))
-                    selectedRemoteWindowId = paneState.windowId
-                    selectedWindow = nil
-                    return
+                    if !didSelectWindow {
+                        selectRemoteRoom(.init(
+                            hostId: host.id,
+                            hostName: host.displayName,
+                            sessionName: paneState.sessionName
+                        ))
+                        selectedRemoteWindowId = paneState.windowId
+                        selectedWindow = nil
+                        didSelectWindow = true
+                    }
+                    if let bindToProjectID {
+                        if
+                            let hostUUID = coordinator.remoteRoomStore?.workspaceCatalogsByHost[host.id]?.scope.hostID
+                                ?? response.createdPaneScope?.hostID,
+                            let paneUUID = paneState.workspaceIdentity?.paneID {
+                            await bindCreatedAgentToProject(
+                                hostID: hostUUID,
+                                paneID: paneUUID,
+                                displayName: paneState.windowName.isEmpty ? paneState.sessionName : paneState.windowName,
+                                projectID: bindToProjectID
+                            )
+                            return
+                        }
+                        await manager.requestSessionState(for: host.id)
+                    } else {
+                        return
+                    }
                 }
                 guard attempt + 1 < PaneSurfaceRetry.attempts else { break }
                 try? await Task.sleep(for: PaneSurfaceRetry.delay)
             }
-            attachError = "Room created but its current window is unavailable. Select it from the sidebar after reconnecting."
+            if bindToProjectID != nil {
+                if disconnectedDuringPoll {
+                    attachError = "Room created in Rooms on \(host.displayName), but connection was interrupted before its pane identity was received. Reconnect and move it into this Project from Rooms."
+                } else {
+                    attachError = "Room created on \(host.displayName), but its pane identity was not received in time. Move it into this Project from Rooms."
+                }
+            } else {
+                attachError = "Room created but its current window is unavailable. Select it from the sidebar after reconnecting."
+            }
         case let .failure(error):
             let projectContext = project?.name ?? "terminal"
             attachError = "Failed to create \(projectContext) on \(host.displayName): \(error.localizedDescription)"

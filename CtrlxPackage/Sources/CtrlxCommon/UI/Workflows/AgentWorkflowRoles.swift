@@ -68,6 +68,7 @@ struct AgentWorkflowRoles: View {
     var savedDefinition: AgentWorkflowDefinition?
     var historyAnchorAgentID: ((UUID) -> AgentID?)?
     var recentRuns: [AgentWorkflowRecentRun] = []
+    var hostNamesByHostID: [UUID: String] = [:]
     var editable = false
     var compact = false
     var unassignedRoleIDs: Set<UUID> = []
@@ -155,6 +156,20 @@ struct AgentWorkflowRoles: View {
                         .font(.caption2.weight(.medium))
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(.quaternary, in: .capsule)
+                    if
+                        definition.projectID != nil || hostNamesByHostID.count > 1,
+                        let hostName = hostNamesByHostID[instance.hostID] {
+                        HStack(spacing: 3) {
+                            Symbols.laptopcomputer.image
+                                .font(.caption2)
+                            Text(hostName)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(.quaternary, in: .capsule)
+                    }
                     statusPill(for: instance, occupied: occupied)
                         .accessibilityIdentifier("workflow-role-status-\(role.id)")
                 } else if let launchSpec {
@@ -164,6 +179,20 @@ struct AgentWorkflowRoles: View {
                         .foregroundStyle(.blue)
                         .background(Color.blue.opacity(0.14), in: .capsule)
                         .accessibilityIdentifier("workflow-role-autocreate-badge-\(role.id)")
+                    if
+                        let specHostID = launchSpec.hostID,
+                        let hostName = hostNamesByHostID[specHostID] {
+                        HStack(spacing: 3) {
+                            Symbols.laptopcomputer.image
+                                .font(.caption2)
+                            Text(hostName)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(.quaternary, in: .capsule)
+                    }
                     Text(launchSpec.summaryText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -241,6 +270,7 @@ struct AgentWorkflowRoles: View {
                         savedDefinition: savedDefinition,
                         historyAnchorAgentID: historyAnchorAgentID?(role.id),
                         recentRuns: recentRuns,
+                        hostNamesByHostID: hostNamesByHostID,
                         isPopover: true,
                         refreshing: refreshingPicker,
                         error: pickerError,
@@ -316,6 +346,20 @@ struct AgentWorkflowRoles: View {
                         .font(.caption2.weight(.medium))
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(.quaternary, in: .capsule)
+                    if
+                        definition.projectID != nil || hostNamesByHostID.count > 1,
+                        let hostName = hostNamesByHostID[instance.hostID] {
+                        HStack(spacing: 3) {
+                            Symbols.laptopcomputer.image
+                                .font(.caption2)
+                            Text(hostName)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(.quaternary, in: .capsule)
+                    }
                     statusPill(for: instance, occupied: occupied)
                         .accessibilityIdentifier("workflow-role-status-\(role.id)")
                 }
@@ -342,6 +386,20 @@ struct AgentWorkflowRoles: View {
                         .foregroundStyle(.blue)
                         .background(Color.blue.opacity(0.14), in: .capsule)
                         .accessibilityIdentifier("workflow-role-autocreate-badge-\(role.id)")
+                    if
+                        let specHostID = launchSpec.hostID,
+                        let hostName = hostNamesByHostID[specHostID] {
+                        HStack(spacing: 3) {
+                            Symbols.laptopcomputer.image
+                                .font(.caption2)
+                            Text(hostName)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(.quaternary, in: .capsule)
+                    }
                     Text(launchSpec.summaryText)
                         .font(.caption).foregroundStyle(.secondary)
                 }

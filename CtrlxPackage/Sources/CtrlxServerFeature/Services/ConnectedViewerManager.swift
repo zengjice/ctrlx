@@ -34,6 +34,18 @@ final public class ConnectedViewerManager {
         }
     }
 
+    /// Returns the live authenticated egress-client handshake state for `viewerID`.
+    public func liveEgressClientState(for viewerID: String) -> LiveEgressClientState {
+        connections[viewerID]?.liveEgressClientState ?? .disconnected
+    }
+
+    /// Verifies the live authenticated egress-client handshake state directly against
+    /// `HostTerminalConnection` for `viewerID` before committing a legacy confirmation.
+    public func verifiedLiveEgressClientState(for viewerID: String) async -> LiveEgressClientState {
+        guard let connection = connections[viewerID] else { return .disconnected }
+        return await connection.verifiedLiveEgressClientState()
+    }
+
     /// Pushes an updated egress authorization decision for `viewerID` without reconnecting.
     public func refreshEgressAuthorization(for viewerID: String) async {
         await connections[viewerID]?.refreshEgressAuthorization()
@@ -122,6 +134,9 @@ final public class ConnectedViewerManager {
 
     /// Called when one viewer becomes unavailable. Other viewers remain active.
     public var onViewerUnavailable: (@MainActor @Sendable (String) async -> Void)?
+
+    /// Called when the Relay pushes a `projectsChanged` revision update for this account.
+    public var onProjectsChanged: (@MainActor @Sendable (Int) -> Void)?
 
     // MARK: - Computed Properties
 
@@ -629,6 +644,10 @@ final public class ConnectedViewerManager {
 
         connection.onPendingSessionCount = { [weak self] in
             await self?.pendingSessionCountProvider?() ?? 0
+        }
+
+        connection.onProjectsChanged = { [weak self] revision in
+            self?.onProjectsChanged?(revision)
         }
 
         connection.onAgentResponseSubmission = { [weak self] submission in

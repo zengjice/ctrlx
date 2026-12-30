@@ -83,6 +83,7 @@ final class AgentNotesStore {
         let status: RoomNoteStatus?
         let pendingAcceptanceAt: Date?
         let reminderDateKey: String?
+        let pinnedAt: Date?
         let hasRichContent: Bool
     }
 
@@ -424,7 +425,8 @@ final class AgentNotesStore {
              3,
              4,
              5,
-             6:
+             6,
+             7:
             archive = try decoder.decode(Archive.self, from: data)
         default:
             throw NoteError("These notes were saved by a newer version of CtrlX.")
@@ -494,12 +496,35 @@ final class AgentNotesStore {
                 byID[note.id] = note
             }
         }
-        return byID.values.sorted {
+        let sorted = byID.values.sorted {
             if $0.updatedAt != $1.updatedAt {
                 return $0.updatedAt > $1.updatedAt
             }
             return $0.id.uuidString < $1.id.uuidString
         }
+        return Self.orderedNotes(sorted)
+    }
+
+    /// Keeps pinned non-completed notes first (most recently pinned first, breaking
+    /// ties by existing order) while preserving the relative order of all other notes.
+    private nonisolated static func orderedNotes(_ notes: [AgentNote]) -> [AgentNote] {
+        guard notes.contains(where: \.isPinned) else { return notes }
+        let indexed = Array(notes.enumerated())
+        let pinned = indexed
+            .filter { $0.element.isPinned }
+            .sorted { lhs, rhs in
+                let lhsPin = lhs.element.pinnedAt ?? .distantPast
+                let rhsPin = rhs.element.pinnedAt ?? .distantPast
+                if lhsPin != rhsPin {
+                    return lhsPin > rhsPin
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+        let rest = indexed
+            .filter { !$0.element.isPinned }
+            .map(\.element)
+        return pinned + rest
     }
 
     func notes(for scope: RoomNoteScope) -> [AgentNote] {
@@ -575,17 +600,24 @@ final class AgentNotesStore {
         let note: AgentNote
         if let id {
             guard let index = notes.firstIndex(where: { $0.id == id }) else { throw NoteError("This note was deleted. Open the notes list again.") }
-            var existing = notes.remove(at: index)
-            guard existing.richContent == nil else { throw NoteError("Update CtrlX to edit notes with images.") }
-            existing.text = text
-            existing.updatedAt = now
-            note = existing
+            guard notes[index].richContent == nil else { throw NoteError("Update CtrlX to edit notes with images.") }
+            if notes[index].isPinned {
+                notes[index].text = text
+                notes[index].updatedAt = now
+                note = notes[index]
+            } else {
+                var existing = notes.remove(at: index)
+                existing.text = text
+                existing.updatedAt = now
+                note = existing
+                notes.insert(note, at: 0)
+            }
         } else {
             note = .init(id: UUID(), text: text, createdAt: now, updatedAt: now)
+            notes.insert(note, at: 0)
         }
-        notes.insert(note, at: 0)
         var updated = collections
-        updated[scope] = notes
+        updated[scope] = Self.orderedNotes(notes)
         try commit(updated)
         return note.id
     }
@@ -1007,6 +1039,7 @@ final class AgentNotesStore {
              .setCompleted,
              .setStatus,
              .setReminderDate,
+             .setPinned,
              .delete,
              .importLegacy:
             pruneTransfers()
@@ -1099,6 +1132,7 @@ final class AgentNotesStore {
              .setCompleted,
              .setStatus,
              .setReminderDate,
+             .setPinned,
              .delete,
              .importLegacy:
             _ = try apply(request.operation, for: scope)
@@ -1351,16 +1385,21 @@ final class AgentNotesStore {
                 }
                 guard notes[index].richContent == nil else { throw NoteError("Update CtrlX to edit notes with images.") }
                 guard notes[index].text == expectedText else { throw NoteError("This note changed on another device. Reopen it from the notes list before editing.") }
-                var note = notes.remove(at: index)
-                note.text = text
-                note.updatedAt = now
-                notes.insert(note, at: 0)
+                if notes[index].isPinned {
+                    notes[index].text = text
+                    notes[index].updatedAt = now
+                } else {
+                    var note = notes.remove(at: index)
+                    note.text = text
+                    note.updatedAt = now
+                    notes.insert(note, at: 0)
+                }
             } else {
                 guard expectedText == nil else { throw NoteError("This note was deleted. Open the notes list again.") }
                 notes.insert(.init(id: id, text: text, createdAt: now, updatedAt: now), at: 0)
             }
             var updated = baseCollections
-            updated[scope] = notes
+            updated[scope] = Self.orderedNotes(notes)
             return MutationPlan(
                 collections: updated,
                 pending: pendingPaneNotes,
@@ -1391,17 +1430,23 @@ final class AgentNotesStore {
                     return nil
                 }
                 guard notes[index].content == expectedContent else { throw NoteError("This note changed on another device. Reopen it from the notes list before editing.") }
-                var note = notes.remove(at: index)
-                note.text = content.plainText
-                note.richContent = richContent
-                note.updatedAt = now
-                notes.insert(note, at: 0)
+                if notes[index].isPinned {
+                    notes[index].text = content.plainText
+                    notes[index].richContent = richContent
+                    notes[index].updatedAt = now
+                } else {
+                    var note = notes.remove(at: index)
+                    note.text = content.plainText
+                    note.richContent = richContent
+                    note.updatedAt = now
+                    notes.insert(note, at: 0)
+                }
             } else {
                 guard expectedContent == nil else { throw NoteError("This note was deleted. Open the notes list again.") }
                 notes.insert(.init(id: id, text: content.plainText, createdAt: now, updatedAt: now, richContent: richContent), at: 0)
             }
             var updated = baseCollections
-            updated[scope] = notes
+            updated[scope] = Self.orderedNotes(notes)
             return MutationPlan(
                 collections: updated,
                 pending: pendingPaneNotes,
@@ -1421,13 +1466,43 @@ final class AgentNotesStore {
             var notes = baseCollections[scope] ?? []
             guard let index = notes.firstIndex(where: { $0.id == id }) else { throw NoteError("This note was deleted. Open the notes list again.") }
             guard notes[index].status != status else { return nil }
+            if status != .done, notes[index].isPinned {
+                notes[index].completedAt = nil
+                notes[index].pendingAcceptanceAt = status == .pendingAcceptance ? now : nil
+                notes[index].updatedAt = now
+            } else {
+                var note = notes.remove(at: index)
+                note.completedAt = status == .done ? now : nil
+                note.pendingAcceptanceAt = status == .pendingAcceptance ? now : nil
+                if status == .done {
+                    note.pinnedAt = nil
+                }
+                note.updatedAt = now
+                notes.insert(note, at: 0)
+            }
+            var updated = baseCollections
+            updated[scope] = Self.orderedNotes(notes)
+            return MutationPlan(
+                collections: updated,
+                pending: pendingPaneNotes,
+                imports: baseImports,
+                changedScopes: [scope],
+                mutatedNoteID: id,
+                contentMutated: false
+            )
+        case let .setPinned(id, pinned):
+            var notes = baseCollections[scope] ?? []
+            guard let index = notes.firstIndex(where: { $0.id == id }) else { throw NoteError("This note was deleted. Open the notes list again.") }
+            if pinned, notes[index].isCompleted {
+                throw NoteError("Restore this note before pinning it.")
+            }
+            guard notes[index].isPinned != pinned || (!pinned && notes[index].pinnedAt != nil) else { return nil }
             var note = notes.remove(at: index)
-            note.completedAt = status == .done ? now : nil
-            note.pendingAcceptanceAt = status == .pendingAcceptance ? now : nil
+            note.pinnedAt = pinned ? now : nil
             note.updatedAt = now
             notes.insert(note, at: 0)
             var updated = baseCollections
-            updated[scope] = notes
+            updated[scope] = Self.orderedNotes(notes)
             return MutationPlan(
                 collections: updated,
                 pending: pendingPaneNotes,
@@ -1483,7 +1558,7 @@ final class AgentNotesStore {
             }
             notes.sort { $0.updatedAt == $1.updatedAt ? $0.id.uuidString < $1.id.uuidString : $0.updatedAt > $1.updatedAt }
             var updated = baseCollections
-            updated[scope] = notes
+            updated[scope] = Self.orderedNotes(notes)
             guard updated[scope] != baseCollections[scope] || imported[scope] != baseImports[scope] else { return nil }
             return MutationPlan(
                 collections: updated,
@@ -1852,8 +1927,10 @@ final class AgentNotesStore {
             || legacy.contains { $0.notes.contains { $0.pendingAcceptanceAt != nil } }
         let hasReminderDates = entries.contains { $0.notes.contains { $0.reminderDate != nil } }
             || legacy.contains { $0.notes.contains { $0.reminderDate != nil } }
+        let hasPinned = entries.contains { $0.notes.contains { $0.pinnedAt != nil } }
+            || legacy.contains { $0.notes.contains { $0.pinnedAt != nil } }
         return Archive(
-            version: hasReminderDates ? 6 : hasPendingAcceptance ? 5 : hasCompleted ? 4 : hasImages ? 3 : 2,
+            version: hasPinned ? 7 : hasReminderDates ? 6 : hasPendingAcceptance ? 5 : hasCompleted ? 4 : hasImages ? 3 : 2,
             collections: entries,
             pendingPaneCollections: legacy.isEmpty ? nil : legacy
         )
@@ -1906,6 +1983,7 @@ private actor RoomNotesPersistenceWriter {
                     status: note.status,
                     pendingAcceptanceAt: note.pendingAcceptanceAt,
                     reminderDateKey: note.reminderDate?.description,
+                    pinnedAt: note.pinnedAt,
                     hasRichContent: true
                 )
                 if noteFragments[key] == nil, let encoded = try? encoder.encode(note) {
@@ -1951,6 +2029,7 @@ private actor RoomNotesPersistenceWriter {
                         status: note.status,
                         pendingAcceptanceAt: note.pendingAcceptanceAt,
                         reminderDateKey: note.reminderDate?.description,
+                        pinnedAt: note.pinnedAt,
                         hasRichContent: note.richContent != nil
                     )
                     usedKeys.insert(key)

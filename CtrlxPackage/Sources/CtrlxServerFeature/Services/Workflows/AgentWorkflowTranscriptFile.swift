@@ -145,6 +145,10 @@
                 revision.isCurrent(at: turn.transcriptPath)
             }
 
+            var snapshot: VerifiedTranscriptSnapshot {
+                VerifiedTranscriptSnapshot(path: turn.transcriptPath, revision: revision)
+            }
+
             func hasSameRevision(as other: Self) -> Bool {
                 revision == other.revision
             }

@@ -105,21 +105,29 @@
         public let agents: [AgentProcess]
         public let agentPaneShellPIDs: Set<Int32>
 
-        public init(agents: [AgentProcess], agentPaneShellPIDs: Set<Int32> = []) {
+        public init(
+            agents: [AgentProcess],
+            agentPaneShellPIDs: Set<Int32> = []
+        ) {
             self.agents = agents
             self.agentPaneShellPIDs = agentPaneShellPIDs
         }
 
-        public func intersects(_ peer: PluginIngressPeer) -> Bool {
+        public func matchingAgent(for peer: PluginIngressPeer) -> AgentProcess? {
             for agent in agents where peer.contains(processID: agent.processID, runtimeID: agent.runtimeID) {
-                return true
+                return agent
             }
-            if !agentPaneShellPIDs.isEmpty {
-                for proc in peer.processes where agentPaneShellPIDs.contains(proc.processID) {
-                    return true
-                }
-            }
-            return false
+            return nil
+        }
+
+        public func matchingAgentPaneShell(for peer: PluginIngressPeer) -> PluginIngressPeer.Process? {
+            guard !agentPaneShellPIDs.isEmpty else { return nil }
+            return peer.processes.first { agentPaneShellPIDs.contains($0.processID) }
+        }
+
+        public func intersects(_ peer: PluginIngressPeer) -> Bool {
+            matchingAgent(for: peer) != nil
+                || matchingAgentPaneShell(for: peer) != nil
         }
     }
 
@@ -144,6 +152,7 @@
             }
             if
                 method.hasPrefix("agent.")
+                || method.hasPrefix("build.")
                 || method.hasPrefix("workflow.")
                 || method.hasPrefix("orbiter.")
                 || method.hasPrefix("files.")

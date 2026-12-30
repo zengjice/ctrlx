@@ -3,7 +3,7 @@ import Foundation
 /// These presets expand into ordinary, editable workflows. No scenario identifier
 /// or installation-specific Agent binding is needed by the scheduler.
 public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, Sendable {
-    public static let currentVersion = 6
+    public static let currentVersion = 7
 
     case feature
     case bugfix
@@ -243,7 +243,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         if group == .development {
             let review = step(
                 "Review",
-                "\(readOnly) Scope to this workflow's changes. \(reviewFocus) Reuse unchanged evidence; run read-only targeted checks (give repro steps if writes are needed). Check reachable edge/concurrency/state/failure bugs and sibling/bypass paths (skip hypotheticals); report numbered P1–P3 findings (location, trigger, evidence). Follow-ups: keep IDs, focus on open items/regressions, never re-block a Rejected item without new evidence, honor user rulings. Approve with no P1/P2 blockers.",
+                "\(readOnly) Scope to this workflow's changes. \(reviewFocus) Reuse unchanged evidence; run read-only targeted checks (give repro steps if writes are needed). Verify context; check reachable edge/concurrency/state/failure bugs and sibling/bypass paths (skip hypotheticals), reporting numbered P1–P3 findings (location, trigger, evidence). Follow-ups: keep IDs, focus on open items/regressions, never re-block a Rejected item without new evidence, honor user rulings. Approve with no P1/P2 blockers.",
                 review: true,
                 task: self == .feature ? .omit : .textAndAttachments,
                 taskScope: self == .feature ? nil : .firstRoundOnly
@@ -253,15 +253,15 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             }
             step(
                 "Judge findings",
-                "Read only; skip heavy runs unless evidence conflicts. Keep IDs, verify findings against evidence/contracts, and judge issue and fix separately. Mark Accept, Reject or Needs context with reasons, sibling paths to close together, focused verification (no unnecessary broad reruns) and a preserved path. If an item stays Reject or Needs context for 2 consecutive rounds or needs a user decision, do not complete—summarize both sides and ask the user to rule; else complete and hand off.",
+                "Read only; skip heavy runs unless evidence conflicts. Keep IDs, verify findings against evidence/contracts, and judge issue and fix separately. Mark Accept, Reject or Needs context with reasons, sibling paths to close together, minimal verification (only touched targets/checks; note reusable prior evidence) and a preserved path. If an item stays Reject or Needs context for 2 consecutive rounds or needs a user decision, do not complete—summarize both sides and ask the user to rule; else complete and hand off.",
                 discuss: true
             )
             let repair = step(
                 "Repair",
-                "Fix accepted items only using minimal root-cause changes; combine shared causes and close sibling paths in one pass. Iterate with focused checks, then run one consolidated affected regression plus a preserved path for shared changes. Report back by ID with fixes, checks and concise reasons for any Reject, Needs context or user ruling (without edits if none accepted). \(localOnly)"
+                "Fix accepted items only via minimal root-cause changes; combine shared causes and close sibling paths in one pass. Run only focused checks for touched targets/paths plus one preserved path for shared changes; reuse prior evidence for untouched suites, platforms and read-only checks. Report by ID with fixes, checks, reused evidence and concise reasons for any Reject, Needs context or user ruling (no edits if none accepted). \(localOnly)"
             )
             let instructions = commit
-                ? "If the diff changed, do not commit or complete; report changes and wait. Else commit reviewed changes locally, complete and report the hash. Do not merge, push, install, publish or deploy."
+                ? "If the diff changed, do not commit or complete; report changes and wait. Else run final read-only hygiene/boundary checks without editing files; if any check fails, do not commit or complete—report the failure and wait. Otherwise commit reviewed changes locally, complete and report the hash. Do not merge, push, install, publish or deploy."
                 : localOnly
             let final = AgentWorkflowNode(
                 name: commit ? "Commit" : "Delivery",

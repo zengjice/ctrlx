@@ -34,6 +34,7 @@ public struct MacRemoteOrbieChatView: View {
         }
         .frame(minWidth: 560, minHeight: 480)
         .background(RemoteWindowVisibilityObserver(isVisible: $isWindowVisible))
+        .macAgentReplyReadWindowGate()
     }
 }
 

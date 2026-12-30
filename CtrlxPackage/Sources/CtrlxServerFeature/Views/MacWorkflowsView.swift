@@ -32,6 +32,7 @@
                     coordinator.openMainWorkflows(route: route, source: .userSelection, openWindow: openWindow)
                 }
             )
+            .environment(coordinator.workspaceProjectStore)
             .environment(\.agentChatVoiceCorrection, coordinator.settings.voiceCorrection)
             .frame(minWidth: isStandalone ? 780 : 560, minHeight: isStandalone ? 520 : 480)
             .alert("Could not open Agent", isPresented: Binding(get: { error != nil }, set: {
@@ -66,20 +67,41 @@
             Task {
                 defer { opening = false }
                 do {
-                    let current = try await endpoint.currentInstance(instance)
+                    let targetRoute: String
+                    if instance.hostID == coordinator.workspaceRecovery?.hostID {
+                        targetRoute = "local"
+                    } else if
+                        let matchedRemote = coordinator.settings.pairedHosts.first(where: {
+                            coordinator.remoteRoomStore?.workspaceCatalogsByHost[$0.id]?.scope.hostID == instance.hostID
+                        }) {
+                        targetRoute = matchedRemote.id
+                    } else if host != "local" {
+                        throw AgentWorkflowError("This Agent runs on another Host that is not paired with this Mac. Pair directly with that Host to open its terminal, or view its outputs in this workflow run.")
+                    } else {
+                        targetRoute = host
+                    }
+
+                    let current: AgentWorkflowInstance = if targetRoute == host {
+                        try await endpoint.currentInstance(instance)
+                    } else if let targetEndpoint = endpoints().first(where: { $0.id == targetRoute }), targetEndpoint.isReady {
+                        (try? await targetEndpoint.currentInstance(instance)) ?? instance
+                    } else {
+                        instance
+                    }
+
                     let pane: PaneState?
-                    if host == "local" {
+                    if targetRoute == "local" {
                         pane = coordinator.windowManager.paneStates[current.paneID]
                     } else {
-                        pane = coordinator.remoteRoomStore?.paneState(for: current.paneID, hostId: host)
+                        pane = coordinator.remoteRoomStore?.paneState(for: current.paneID, hostId: targetRoute)
                     }
                     guard
                         let pane, current.workspacePane.isSamePane(as: pane.workspaceIdentity),
-                        host == "local" || coordinator.remoteRoomStore?.workspaceCatalogsByHost[host]?.scope.hostID == current.hostID else {
+                        targetRoute == "local" || coordinator.remoteRoomStore?.workspaceCatalogsByHost[targetRoute]?.scope.hostID == current.hostID else {
                         throw AgentWorkflowError("Waiting for the Host’s current terminal layout. Try again.")
                     }
                     coordinator.routeToWorkflowAgentPane(
-                        host: host,
+                        host: targetRoute,
                         pane: pane,
                         openPanesWindow: { openWindow(id: "panes") },
                         openDetachedWindow: { openWindow(id: "detached-terminal", value: $0) }

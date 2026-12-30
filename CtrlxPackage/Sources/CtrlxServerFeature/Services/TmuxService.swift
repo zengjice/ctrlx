@@ -14,6 +14,7 @@ import os.lock
 enum TmuxError: Error, LocalizedError {
     case tmuxNotFound
     case invalidPane(target: String)
+    case sessionNotFound(name: String)
     case invalidSessionName(reason: String)
     case sessionAlreadyExists(name: String)
     case invalidWindowOrder(reason: String)
@@ -24,7 +25,15 @@ enum TmuxError: Error, LocalizedError {
         case .tmuxNotFound:
             return "tmux is not installed or not in PATH"
         case let .invalidPane(target):
+            if target.first == "%", target.count > 1, UInt64(target.dropFirst()) != nil {
+                return "Pane '\(target)' not found"
+            }
+            if target.first == "@", target.count > 1, UInt64(target.dropFirst()) != nil {
+                return "Window '\(target)' not found"
+            }
             return "Session '\(target)' not found"
+        case let .sessionNotFound(name):
+            return "Session '\(name)' not found"
         case let .invalidSessionName(reason):
             return "Invalid session name: \(reason)"
         case let .sessionAlreadyExists(name):
@@ -40,7 +49,8 @@ enum TmuxError: Error, LocalizedError {
     /// or changed identity mid-query (distinct from tmux being unavailable or failing).
     var indicatesMissingOrChangedPane: Bool {
         switch self {
-        case .invalidPane:
+        case .invalidPane,
+             .sessionNotFound:
             return true
         case let .commandFailed(message):
             let lower = message.lowercased()
@@ -138,6 +148,68 @@ enum PaneSurfaceRetry {
             await refresh()
         }
         return nil
+    }
+
+    /// Outcome when polling for a newly created or forked local pane's durable
+    /// `WorkspacePaneIdentity` (#16). Distinguishes transient frame-1 `nil` identity
+    /// from an explicit session change so callers retry instead of throwing prematurely.
+    enum LocalPaneIdentityOutcome {
+        case resolved(window: LocalTmuxWindow, identity: WorkspacePaneIdentity)
+        case sessionChanged(window: LocalTmuxWindow)
+        case identityMissing(window: LocalTmuxWindow)
+        case windowNotFound
+    }
+
+    @MainActor
+    static func localPaneIdentity(
+        for paneId: String,
+        serverID: String? = nil,
+        expectedSession: WorkspacePaneIdentity? = nil,
+        attempts: Int = PaneSurfaceRetry.attempts,
+        delay: Duration = PaneSurfaceRetry.delay,
+        windows: @escaping @MainActor () -> [LocalTmuxWindow],
+        paneIdentity: @escaping @MainActor (LocalTmuxWindow, String) -> WorkspacePaneIdentity? = { window, targetPaneID in
+            window.panes.first(where: { $0.paneId == targetPaneID })?.workspaceIdentity
+        },
+        refresh: @escaping @MainActor () async -> Void
+    ) async -> LocalPaneIdentityOutcome {
+        guard attempts > 0 else { return .windowNotFound }
+        var lastWindow: LocalTmuxWindow?
+
+        for attempt in 0..<attempts {
+            if
+                let window = windows().first(where: { window in
+                    window.panes.contains(where: { $0.paneId == paneId && (serverID == nil || $0.tmuxServerID == serverID) })
+                }) {
+                lastWindow = window
+                let resolvedIdentity = paneIdentity(window, paneId)
+                    ?? window.panes.first(where: { $0.paneId == paneId })?.workspaceIdentity
+                if let expectedSession {
+                    if let resolvedIdentity {
+                        if resolvedIdentity.isSameSession(as: expectedSession) {
+                            return .resolved(window: window, identity: resolvedIdentity)
+                        }
+                        return .sessionChanged(window: window)
+                    }
+                    if window.panes.compactMap(\.workspaceIdentity).contains(where: { !$0.isSameSession(as: expectedSession) }) {
+                        return .sessionChanged(window: window)
+                    }
+                } else if let resolvedIdentity {
+                    return .resolved(window: window, identity: resolvedIdentity)
+                }
+            }
+            guard attempt < attempts - 1 else { break }
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else {
+                return lastWindow.map(LocalPaneIdentityOutcome.identityMissing) ?? .windowNotFound
+            }
+            await refresh()
+        }
+
+        if let lastWindow {
+            return .identityMissing(window: lastWindow)
+        }
+        return .windowNotFound
     }
 }
 
@@ -4047,7 +4119,7 @@ final public class TmuxService {
 
         let existingNames = await getExistingSessionNames()
         guard existingNames.contains(currentName) else {
-            throw TmuxError.invalidPane(target: currentName)
+            throw TmuxError.sessionNotFound(name: currentName)
         }
         guard !existingNames.contains(newName) else {
             throw TmuxError.sessionAlreadyExists(name: newName)

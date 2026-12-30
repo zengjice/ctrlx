@@ -1453,6 +1453,7 @@ public enum CommandType: Codable, Sendable, Equatable {
     /// Install the Host's verified CtrlX app update.
     case installCtrlXAppUpdate(InstallCtrlXAppUpdate)
     case manageAgentWorkflows(ManageAgentWorkflows)
+    case manageWorkspaceProjects(ManageWorkspaceProjects)
     case manageOrbieChat(ManageOrbieChat)
     case manageAgentChat(ManageAgentChat)
     /// Send keystrokes to a tmux pane
@@ -1744,6 +1745,7 @@ public extension CommandType {
              .checkCtrlXAppUpdate,
              .installCtrlXAppUpdate,
              .manageAgentWorkflows,
+             .manageWorkspaceProjects,
              .manageRoomNotes,
              .manageArchivedAgents,
              .killTmuxWindow,
@@ -1890,6 +1892,7 @@ public struct CommandResponseMessage: Codable, Sendable {
     /// Host-owned CtrlX app update state, when this command changed it.
     public let ctrlXAppUpdate: CtrlXAppUpdateState?
     public let agentWorkflow: AgentWorkflowResponse?
+    public let workspaceProjects: WorkspaceProjectsResponse?
     public let orbieChat: OrbieChatResponse?
     public let agentChat: AgentChatResponse?
     public let agentModels: AgentModelSnapshot?
@@ -1938,6 +1941,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         dashboard: DashboardSnapshot? = nil,
         ctrlXAppUpdate: CtrlXAppUpdateState? = nil,
         agentWorkflow: AgentWorkflowResponse? = nil,
+        workspaceProjects: WorkspaceProjectsResponse? = nil,
         orbieChat: OrbieChatResponse? = nil,
         agentChat: AgentChatResponse? = nil,
         agentModels: AgentModelSnapshot? = nil,
@@ -1983,6 +1987,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         self.dashboard = dashboard
         self.ctrlXAppUpdate = ctrlXAppUpdate
         self.agentWorkflow = agentWorkflow
+        self.workspaceProjects = workspaceProjects
         self.orbieChat = orbieChat
         self.agentChat = agentChat
         self.agentModels = agentModels

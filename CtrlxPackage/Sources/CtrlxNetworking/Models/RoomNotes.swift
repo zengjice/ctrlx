@@ -32,8 +32,9 @@ public struct RoomNote: Codable, Equatable, Identifiable, Sendable {
     public var completedAt: Date?
     public var pendingAcceptanceAt: Date?
     public var reminderDate: RoomNoteDate?
+    public var pinnedAt: Date?
 
-    public init(id: UUID, text: String, createdAt: Date, updatedAt: Date, richContent: RoomNoteContent? = nil, completedAt: Date? = nil, pendingAcceptanceAt: Date? = nil, reminderDate: RoomNoteDate? = nil) {
+    public init(id: UUID, text: String, createdAt: Date, updatedAt: Date, richContent: RoomNoteContent? = nil, completedAt: Date? = nil, pendingAcceptanceAt: Date? = nil, reminderDate: RoomNoteDate? = nil, pinnedAt: Date? = nil) {
         self.id = id
         self.text = text
         self.createdAt = createdAt
@@ -42,10 +43,15 @@ public struct RoomNote: Codable, Equatable, Identifiable, Sendable {
         self.completedAt = completedAt
         self.pendingAcceptanceAt = pendingAcceptanceAt
         self.reminderDate = reminderDate
+        self.pinnedAt = pinnedAt
     }
 
     public var isCompleted: Bool {
         completedAt != nil
+    }
+
+    public var isPinned: Bool {
+        !isCompleted && pinnedAt != nil
     }
 
     public var status: RoomNoteStatus {
@@ -91,6 +97,7 @@ public struct ManageRoomNotes: CommandSpec, Equatable {
         case setCompleted(id: UUID, completed: Bool)
         case setStatus(id: UUID, status: RoomNoteStatus)
         case setReminderDate(id: UUID, date: RoomNoteDate?, expectedDate: RoomNoteDate?)
+        case setPinned(id: UUID, pinned: Bool)
         case delete(id: UUID)
         case importLegacy([RoomNote])
 
@@ -111,6 +118,7 @@ public struct ManageRoomNotes: CommandSpec, Equatable {
                  .setCompleted,
                  .setStatus,
                  .setReminderDate,
+                 .setPinned,
                  .delete,
                  .importLegacy: true
             }
@@ -179,6 +187,7 @@ public enum RoomNotesWire {
              .setCompleted,
              .setStatus,
              .setReminderDate,
+             .setPinned,
              .delete:
             true
         case let .content(_, contentID, _):
@@ -244,6 +253,7 @@ public extension CommandType {
             case .setCompleted: "setCompleted"
             case .setStatus: "setStatus"
             case .setReminderDate: "setReminderDate"
+            case .setPinned: "setPinned"
             case .delete: "delete"
             case .importLegacy: "importLegacy"
             case .importChunk: "importChunk"

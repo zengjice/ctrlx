@@ -1,6 +1,7 @@
 import AppKit
 import CtrlxCommon
 import CtrlxNetworking
+import Dependencies
 import SwiftUI
 
 /// Installed on each rendered terminal tile, including the right split and
@@ -8,17 +9,25 @@ import SwiftUI
 struct VisiblePaneAttentionModifier: ViewModifier {
     let paneId: String
     var connection: ViewerConnection?
+    var overrideWindowSnapshot: LocalAttentionWindowSnapshot?
+    var isAppActive: @MainActor () -> Bool = { NSApp?.isActive == true }
 
     @Environment(\.agentChatTerminalVisible) private var terminalVisible
     @Environment(\.isRoomWorkspaceVisible) private var isRoomWorkspaceVisible
     @Environment(AppCoordinator.self) private var coordinator
+    @Dependency(LocalUserPresenceClient.self) private var userPresence
 
     private var isEffectivelyVisible: Bool {
         terminalVisible && isRoomWorkspaceVisible
     }
 
     @State private var isVisible = false
+    @State private var windowSnapshot = LocalAttentionWindowSnapshot.inactive
     @State private var visibilityToken = UUID()
+
+    private var effectiveWindowSnapshot: LocalAttentionWindowSnapshot {
+        overrideWindowSnapshot ?? windowSnapshot
+    }
 
     private var target: VisiblePaneAttention {
         if let connection {
@@ -28,18 +37,81 @@ struct VisiblePaneAttentionModifier: ViewModifier {
         }
     }
 
+    private var currentState: AgentState? {
+        target.state(
+            windowManager: coordinator.windowManager,
+            remoteStore: coordinator.remoteRoomStore
+        )
+    }
+
+    private var hasUnreadCompletion: Bool {
+        if case .doneWorking = currentState {
+            return true
+        }
+        return false
+    }
+
     private var canAcknowledge: Bool {
         guard let connection else { return true }
         return connection.isRelayConnected && connection.isHostConnected
     }
 
+    private struct PresenceRecoveryKey: Equatable {
+        let target: VisiblePaneAttention
+        let screenNumber: CGDirectDisplayID?
+    }
+
+    /// Keying the recovery task on the active tile target and display ensures
+    /// switching directly between two unread panes while away restarts the task
+    /// with fresh value captures.
+    private var presenceRecoveryKey: PresenceRecoveryKey? {
+        guard
+            isVisible,
+            isEffectivelyVisible,
+            effectiveWindowSnapshot.isActivelyFocusedAndVisible,
+            canAcknowledge,
+            hasUnreadCompletion else { return nil }
+        return PresenceRecoveryKey(
+            target: target,
+            screenNumber: effectiveWindowSnapshot.screenNumber
+        )
+    }
+
     func body(content: Content) -> some View {
         content
+            .background {
+                if overrideWindowSnapshot == nil {
+                    LocalAttentionWindowObserver(
+                        onImmediate: { snapshot in
+                            updateVisibleLocalRegistration(using: snapshot)
+                        },
+                        onChange: { snapshot in
+                            if windowSnapshot != snapshot {
+                                windowSnapshot = snapshot
+                            }
+                            updateVisibleLocalRegistration(using: snapshot)
+                            markHandledIfActive(using: snapshot)
+                        }
+                    )
+                }
+            }
             .task {
                 guard !Task.isCancelled else { return }
                 isVisible = true
                 updateVisibleLocalRegistration()
                 markHandledIfActive()
+            }
+            .task(id: presenceRecoveryKey) {
+                guard presenceRecoveryKey != nil else { return }
+                if markHandledIfActive() {
+                    return
+                }
+                for await _ in userPresence.presenceRecoveryEvents() {
+                    guard !Task.isCancelled else { return }
+                    if markHandledIfActive() || presenceRecoveryKey == nil {
+                        return
+                    }
+                }
             }
             .onDisappear {
                 isVisible = false
@@ -49,10 +121,7 @@ struct VisiblePaneAttentionModifier: ViewModifier {
                 updateVisibleLocalRegistration()
                 markHandledIfActive()
             }
-            .onChange(of: target.state(
-                windowManager: coordinator.windowManager,
-                remoteStore: coordinator.remoteRoomStore
-            )) { markHandledIfActive() }
+            .onChange(of: currentState) { markHandledIfActive() }
             .onChange(of: isEffectivelyVisible) {
                 updateVisibleLocalRegistration()
                 markHandledIfActive()
@@ -63,19 +132,30 @@ struct VisiblePaneAttentionModifier: ViewModifier {
             }
     }
 
-    private func updateVisibleLocalRegistration() {
-        let localPaneId = connection == nil && isVisible && isEffectivelyVisible ? paneId : nil
-        coordinator.windowManager.setVisibleLocalAttentionPane(localPaneId, for: visibilityToken)
+    private func updateVisibleLocalRegistration(using snapshot: LocalAttentionWindowSnapshot? = nil) {
+        let currentSnapshot = snapshot ?? effectiveWindowSnapshot
+        let activelyFocused = connection == nil && isVisible && isEffectivelyVisible && currentSnapshot.isActivelyFocusedAndVisible
+        coordinator.windowManager.setVisibleLocalAttentionPane(
+            activelyFocused ? paneId : nil,
+            for: visibilityToken,
+            screenNumber: activelyFocused ? currentSnapshot.screenNumber : nil
+        )
     }
 
-    private func markHandledIfActive() {
+    @discardableResult
+    private func markHandledIfActive(using snapshot: LocalAttentionWindowSnapshot? = nil) -> Bool {
+        let currentSnapshot = snapshot ?? effectiveWindowSnapshot
         guard
-            isEffectivelyVisible, canAcknowledge, target.markHandledIfNeeded(
+            isEffectivelyVisible,
+            currentSnapshot.isActivelyFocusedAndVisible,
+            canAcknowledge,
+            userPresence.isUserPresent(screenNumber: currentSnapshot.screenNumber),
+            target.markHandledIfNeeded(
                 isVisible: isVisible,
-                isAppActive: NSApp.isActive,
+                isAppActive: isAppActive(),
                 windowManager: coordinator.windowManager,
                 remoteStore: coordinator.remoteRoomStore
-            ) else { return }
+            ) else { return false }
 
         // The acknowledgement has been accepted. Its synchronization must
         // finish even if the user switches tabs and tears down this tile.
@@ -90,5 +170,6 @@ struct VisiblePaneAttentionModifier: ViewModifier {
                 await coordinator.broadcastBadgeDecreaseIfNeeded()
             }
         }
+        return true
     }
 }

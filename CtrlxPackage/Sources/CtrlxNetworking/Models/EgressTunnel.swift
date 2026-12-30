@@ -18,7 +18,10 @@ public enum EgressLimits {
     public static let windowUpdateThresholdBytes = 64 * 1_024
 
     /// Maximum simultaneous streams per pairing.
-    public static let maxConcurrentStreams = 16
+    /// Sized to accommodate multiple concurrent coding agents (`agy` / Codex / Claude)
+    /// and Surge HTTP/2 + keep-alive connection pools while pair-wide byte/message budgets
+    /// remain tightly bounded.
+    public static let maxConcurrentStreams = 256
 
     /// Unified pair-wide cap on unacknowledged outbound bytes across all streams.
     /// Keeps total buffered tunnel bytes strictly below Relay's 8 MiB account cap.
@@ -28,9 +31,22 @@ public enum EgressLimits {
     /// Prevents small-packet floods from saturating `RelayPeerTransport` or Relay queues.
     public static let maxPairInFlightMessages = 64
 
-    /// Maximum inbound messages queued between the WebSocket receive loop and
-    /// the egress actor before failing closed with a protocol error.
-    public static let maxInboundQueuedMessages = 256
+    /// Maximum concurrent in-flight `.open` / `.openAck` control sends per pairing.
+    /// Keeps the steady-state primary gated egress budget (`64 data + 32 open/openAck + 16 batched control = 112`)
+    /// well below `RelayPeerTransport`'s 224-job normal queue cap, leaving headroom for
+    /// 64 KiB threshold `windowUpdate` sends, transient post-stop detached closes, and non-egress traffic.
+    public static let maxInFlightOpenControls = 32
+
+    /// Maximum concurrent in-flight control flush sends (`.close` / `.windowUpdate` / `.policyUpdate`)
+    /// across distinct streams per pairing.
+    public static let maxInFlightControlFlushes = 16
+
+    /// Maximum pair-wide inbound messages queued between the WebSocket receive loop and
+    /// the egress actor before failing closed with a protocol error (`8× maxConcurrentStreams`).
+    public static let maxInboundQueuedMessages = 2_048
+
+    /// Maximum outbound TCP write chunks queued per individual stream.
+    public static let maxStreamWriteQueuedMessages = 256
 
     /// Maximum HTTP CONNECT request header block accepted by the local proxy.
     public static let maxControlHeaderBytes = 8 * 1_024

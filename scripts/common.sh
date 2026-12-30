@@ -139,6 +139,10 @@ with_worktree_lock() {
     fi
 }
 
+run_queued_build() {
+    python3 "$SCRIPT_DIR/local_build.py" queued-build --project-root "$PROJECT_ROOT" --cwd "$PWD" "$@"
+}
+
 invalidate_local_app() {
     python3 "$SCRIPT_DIR/local_build.py" invalidate-app --platform "$1" --configuration "$2"
 }

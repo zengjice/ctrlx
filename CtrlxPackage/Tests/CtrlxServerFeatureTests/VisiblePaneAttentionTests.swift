@@ -1,4 +1,5 @@
 #if os(macOS)
+    import AppKit
     import ConcurrencyExtras
     import CtrlxCommon
     import CtrlxEncryption
@@ -6,6 +7,7 @@
     import Dependencies
     import Foundation
     import Observation
+    import SwiftUI
     import Testing
     @testable import CtrlxServerFeature
 
@@ -442,6 +444,545 @@
             let manager = makeWindowManager()
             #expect(!acknowledge(.local(paneId: "%missing"), manager: manager))
             #expect(!acknowledge(.remote(hostId: "missing", paneId: "%1"), manager: manager))
+        }
+
+        @Test("Unfocused non-key window tile must not register as actively viewed on Mac")
+        func unfocusedWindowDoesNotRegisterAsActivelyViewed() async throws {
+            _ = NSApplication.shared
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[ProcessRunner.self] = .previewValue
+                $0[LoginItemService.self] = .previewValue
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            } operation: {
+                let coordinator = AppCoordinator()
+                let root = Text("Pane %37")
+                    .modifier(VisiblePaneAttentionModifier(paneId: "%37"))
+                    .environment(coordinator)
+                let hosting = NSHostingView(rootView: root)
+                hosting.sizingOptions = []
+                let window = NSWindow(
+                    contentRect: .init(x: -10_000, y: -10_000, width: 320, height: 200),
+                    styleMask: [.titled, .miniaturizable],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.isReleasedWhenClosed = false
+                window.contentView = hosting
+                window.orderBack(nil)
+                defer {
+                    window.contentView = nil
+                    window.close()
+                }
+                try await Task.sleep(for: .milliseconds(80))
+                #expect(!window.isKeyWindow)
+                #expect(!coordinator.windowManager.isLocalPaneActivelyViewed("%37", isAppActive: true))
+            }
+        }
+
+        @Test("Screen lock, display sleep, and prolonged idle prevent silent local suppression", arguments: [
+            "screen-locked",
+            "display-asleep",
+            "idle-at-threshold",
+            "idle-above-threshold",
+            "active-below-threshold",
+        ])
+        func userPresenceGatesLocalCompletionSuppression(scenario: String) {
+            let expectedActivelyViewed = scenario == "active-below-threshold"
+            let manager = withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[ProcessRunner.self] = .previewValue
+                $0[LoginItemService.self] = .previewValue
+                $0[LocalUserPresenceClient.self] = LocalUserPresenceClient(
+                    isScreenLockedOrOffConsole: { scenario == "screen-locked" },
+                    isDisplayAsleep: { _ in scenario == "display-asleep" },
+                    idleSeconds: {
+                        switch scenario {
+                        case "idle-at-threshold": LocalUserPresenceClient.defaultIdleThreshold
+                        case "idle-above-threshold": LocalUserPresenceClient.defaultIdleThreshold + 120
+                        case "active-below-threshold": LocalUserPresenceClient.defaultIdleThreshold - 1
+                        default: 0
+                        }
+                    },
+                    presenceRecoveryEvents: { AsyncStream { $0.finish() } }
+                )
+            } operation: {
+                let tmux = TmuxService()
+                let streams = PaneStreamManager(
+                    tmuxService: tmux,
+                    controlClientManager: TmuxControlClientManager()
+                )
+                return MirrorWindowManager(
+                    settings: AppSettings(),
+                    tmuxService: tmux,
+                    paneStreamManager: streams,
+                    editorSessionManager: EditorSessionManager()
+                )
+            }
+
+            let token = UUID()
+            manager.setVisibleLocalAttentionPane("%37", for: token, screenNumber: 42)
+            #expect(manager.isLocalPaneActivelyViewed("%37", isAppActive: true) == expectedActivelyViewed)
+
+            let completion = AgentState.doneWorking(summary: "Finished")
+            apply(completion, paneId: "%37", to: manager)
+            let broadcast = manager.preparePluginStatusBroadcast(paneId: "%37", state: completion, isAppActive: true)
+
+            if expectedActivelyViewed {
+                #expect(broadcast.followUpState == .idle)
+                #expect(manager.paneStates["%37"]?.agentSession?.state == .idle)
+                #expect(!manager.shouldDeliverPluginNotification(formState: completion, isQuestion: false, paneId: "%37"))
+            } else {
+                #expect(broadcast.followUpState == nil)
+                #expect(manager.paneStates["%37"]?.agentSession?.state == completion)
+                #expect(manager.shouldDeliverPluginNotification(formState: completion, isQuestion: false, paneId: "%37"))
+            }
+        }
+
+        @Test("Multi-monitor display sleep checks the hosting window's display")
+        func multiMonitorDisplaySleepChecksHostingDisplay() {
+            let manager = withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[ProcessRunner.self] = .previewValue
+                $0[LoginItemService.self] = .previewValue
+                $0[LocalUserPresenceClient.self] = LocalUserPresenceClient(
+                    isScreenLockedOrOffConsole: { false },
+                    isDisplayAsleep: { screenNumber in screenNumber == 1 },
+                    idleSeconds: { 5 },
+                    presenceRecoveryEvents: { AsyncStream { $0.finish() } }
+                )
+            } operation: {
+                let tmux = TmuxService()
+                let streams = PaneStreamManager(
+                    tmuxService: tmux,
+                    controlClientManager: TmuxControlClientManager()
+                )
+                return MirrorWindowManager(
+                    settings: AppSettings(),
+                    tmuxService: tmux,
+                    paneStreamManager: streams,
+                    editorSessionManager: EditorSessionManager()
+                )
+            }
+
+            let asleepWindowToken = UUID()
+            let awakeWindowToken = UUID()
+            manager.setVisibleLocalAttentionPane("%1", for: asleepWindowToken, screenNumber: 1)
+            manager.setVisibleLocalAttentionPane("%2", for: awakeWindowToken, screenNumber: 2)
+
+            #expect(!manager.isLocalPaneActivelyViewed("%1", isAppActive: true))
+            #expect(manager.isLocalPaneActivelyViewed("%2", isAppActive: true))
+
+            // Same pane mirrored in both an asleep-display window and an awake-display window stays viewed on the awake display.
+            let mirroredAwakeToken = UUID()
+            manager.setVisibleLocalAttentionPane("%1", for: mirroredAwakeToken, screenNumber: 2)
+            #expect(manager.isLocalPaneActivelyViewed("%1", isAppActive: true))
+        }
+
+        @Test("Window snapshot requires key focus, visibility, non-miniaturized, active Space, and unoccluded state")
+        func windowSnapshotFocusAndVisibilityRules() {
+            let active = LocalAttentionWindowSnapshot(
+                isAttachedToWindow: true,
+                isKeyWindow: true,
+                isVisible: true,
+                isMiniaturized: false,
+                isOnActiveSpace: true,
+                isOccluded: false,
+                isViewHidden: false,
+                screenNumber: 7
+            )
+            #expect(active.isActivelyFocusedAndVisible)
+            #expect(!LocalAttentionWindowSnapshot.inactive.isActivelyFocusedAndVisible)
+
+            let nonKey = LocalAttentionWindowSnapshot(
+                isAttachedToWindow: true, isKeyWindow: false, isVisible: true,
+                isMiniaturized: false, isOnActiveSpace: true, isOccluded: false, isViewHidden: false, screenNumber: 7
+            )
+            let invisible = LocalAttentionWindowSnapshot(
+                isAttachedToWindow: true, isKeyWindow: true, isVisible: false,
+                isMiniaturized: false, isOnActiveSpace: true, isOccluded: false, isViewHidden: false, screenNumber: 7
+            )
+            let miniaturized = LocalAttentionWindowSnapshot(
+                isAttachedToWindow: true, isKeyWindow: true, isVisible: true,
+                isMiniaturized: true, isOnActiveSpace: true, isOccluded: false, isViewHidden: false, screenNumber: 7
+            )
+            let otherSpace = LocalAttentionWindowSnapshot(
+                isAttachedToWindow: true, isKeyWindow: true, isVisible: true,
+                isMiniaturized: false, isOnActiveSpace: false, isOccluded: false, isViewHidden: false, screenNumber: 7
+            )
+            let occluded = LocalAttentionWindowSnapshot(
+                isAttachedToWindow: true, isKeyWindow: true, isVisible: true,
+                isMiniaturized: false, isOnActiveSpace: true, isOccluded: true, isViewHidden: false, screenNumber: 7
+            )
+            let hiddenView = LocalAttentionWindowSnapshot(
+                isAttachedToWindow: true, isKeyWindow: true, isVisible: true,
+                isMiniaturized: false, isOnActiveSpace: true, isOccluded: false, isViewHidden: true, screenNumber: 7
+            )
+            let detached = LocalAttentionWindowSnapshot(
+                isAttachedToWindow: false, isKeyWindow: true, isVisible: true,
+                isMiniaturized: false, isOnActiveSpace: true, isOccluded: false, isViewHidden: false, screenNumber: 7
+            )
+
+            for snapshot in [nonKey, invisible, miniaturized, otherSpace, occluded, hiddenView, detached] {
+                #expect(!snapshot.isActivelyFocusedAndVisible)
+            }
+        }
+
+        @Test("Returning from idle in an already-focused window clears unread completion for both local and remote terminals", arguments: [false, true])
+        func presenceRecoveryClearsUnreadInContinuouslyFocusedWindow(remote: Bool) async throws {
+            _ = NSApplication.shared
+            let userPresent = LockIsolated(false)
+            let activeSubscriptions = LockIsolated(0)
+            let continuations = LockIsolated<[UUID: AsyncStream<Void>.Continuation]>([:])
+            let remoteMarkHandledCalls = LockIsolated(0)
+            let focusedSnapshot = LocalAttentionWindowSnapshot(
+                isAttachedToWindow: true,
+                isKeyWindow: true,
+                isVisible: true,
+                isMiniaturized: false,
+                isOnActiveSpace: true,
+                isOccluded: false,
+                isViewHidden: false,
+                screenNumber: 7
+            )
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[ProcessRunner.self] = .previewValue
+                $0[LoginItemService.self] = .previewValue
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[LocalUserPresenceClient.self] = LocalUserPresenceClient(
+                    isScreenLockedOrOffConsole: { false },
+                    isDisplayAsleep: { _ in false },
+                    idleSeconds: { userPresent.value ? 0 : LocalUserPresenceClient.defaultIdleThreshold + 30 },
+                    presenceRecoveryEvents: {
+                        let id = UUID()
+                        return AsyncStream { continuation in
+                            continuations.withValue { $0[id] = continuation }
+                            activeSubscriptions.withValue { $0 += 1 }
+                            continuation.onTermination = { _ in
+                                continuations.withValue { _ = $0.removeValue(forKey: id) }
+                                activeSubscriptions.withValue { $0 -= 1 }
+                            }
+                        }
+                    }
+                )
+            } operation: {
+                let coordinator = AppCoordinator()
+                let remoteConnection: ViewerConnection?
+                if remote {
+                    let encryption = try await E2EEService()
+                    let connection = ViewerConnection(
+                        pairedDevice: .init(
+                            id: "remote-host",
+                            hostName: "Remote Mac",
+                            username: "test",
+                            partnerPublicKey: encryption.publicKey.base64EncodedString(),
+                            partnerPublicKeyId: encryption.keyId
+                        ),
+                        e2eeService: encryption
+                    )
+                    let store = RoomStore()
+                    coordinator.remoteRoomStore = store
+                    let completion = AgentState.doneWorking(summary: "Finished remotely")
+                    let remoteState = SessionStateMessage(
+                        pairId: "remote-host",
+                        paneStates: [
+                            "%37": PaneState(
+                                paneId: "%37",
+                                sessionName: "ctrlx",
+                                agentSession: .init(paneId: "%37", pluginID: "codex", state: completion)
+                            ),
+                        ]
+                    )
+                    store.handleStateUpdate(remoteState)
+                    connection.relayClient.simulateConnectedSessionStateForTesting(remoteState)
+                    connection.relayClient.testCommandHandler = { command in
+                        if case .markHandled = command.command {
+                            remoteMarkHandledCalls.withValue { $0 += 1 }
+                        }
+                        return .success(for: command.id)
+                    }
+                    remoteConnection = connection
+                } else {
+                    apply(.doneWorking(summary: "Finished locally"), paneId: "%37", to: coordinator.windowManager)
+                    remoteConnection = nil
+                }
+
+                let root = Text("Pane %37")
+                    .modifier(VisiblePaneAttentionModifier(
+                        paneId: "%37",
+                        connection: remoteConnection,
+                        overrideWindowSnapshot: focusedSnapshot,
+                        isAppActive: { true }
+                    ))
+                    .environment(coordinator)
+                let hosting = NSHostingView(rootView: root)
+                hosting.sizingOptions = []
+                let window = NSWindow(
+                    contentRect: .init(x: -10_000, y: -10_000, width: 320, height: 200),
+                    styleMask: [.titled],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.isReleasedWhenClosed = false
+                window.contentView = hosting
+                window.orderBack(nil)
+                defer {
+                    continuations.withValue { map in
+                        for c in map.values {
+                            c.finish()
+                        }
+                        map.removeAll()
+                    }
+                    window.contentView = nil
+                    window.close()
+                }
+
+                // Wait until the focused modifier subscribes for user presence recovery.
+                let subscribeDeadline = ContinuousClock.now + .seconds(2)
+                while activeSubscriptions.value == 0, ContinuousClock.now < subscribeDeadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(activeSubscriptions.value == 1)
+                if remote {
+                    #expect(coordinator.remoteRoomStore?.paneState(for: "%37", hostId: "remote-host")?.agentSession?.state == .doneWorking(summary: "Finished remotely"))
+                    #expect(remoteMarkHandledCalls.value == 0)
+                } else {
+                    #expect(coordinator.windowManager.paneStates["%37"]?.agentSession?.state == .doneWorking(summary: "Finished locally"))
+                }
+
+                // Keep window state completely unchanged; only user activity recovers.
+                userPresent.setValue(true)
+                for continuation in continuations.value.values {
+                    continuation.yield(())
+                }
+
+                let clearDeadline = ContinuousClock.now + .seconds(2)
+                while ContinuousClock.now < clearDeadline {
+                    if remote {
+                        if coordinator.remoteRoomStore?.paneState(for: "%37", hostId: "remote-host")?.agentSession?.state == .idle,
+                           remoteMarkHandledCalls.value == 1 {
+                            break
+                        }
+                    } else if coordinator.windowManager.paneStates["%37"]?.agentSession?.state == .idle {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+
+                if remote {
+                    #expect(coordinator.remoteRoomStore?.paneState(for: "%37", hostId: "remote-host")?.agentSession?.state == .idle)
+                    #expect(remoteMarkHandledCalls.value == 1)
+                } else {
+                    #expect(coordinator.windowManager.paneStates["%37"]?.agentSession?.state == .idle)
+                }
+
+                let teardownDeadline = ContinuousClock.now + .seconds(2)
+                while activeSubscriptions.value > 0, ContinuousClock.now < teardownDeadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(activeSubscriptions.value == 0)
+            }
+        }
+
+        @Test("Presence recovery does not subscribe or clear blocking forms in a focused window", arguments: [
+            AgentState.idle,
+            .working,
+            .awaitingPermission(PermissionRequest(title: "Bash", description: "ls"), requestID: "p1"),
+            .awaitingReplies(AskUserQuestionRequest(questions: []), requestID: "q1"),
+            .awaitingPlanApproval(ApprovePlanRequest(title: "Plan", plan: "ship"), requestID: "a1"),
+        ])
+        func presenceRecoveryPreservesBlockingFormsWithoutSubscribing(state: AgentState) async throws {
+            _ = NSApplication.shared
+            let subscriptions = LockIsolated(0)
+            let focusedSnapshot = LocalAttentionWindowSnapshot(
+                isAttachedToWindow: true,
+                isKeyWindow: true,
+                isVisible: true,
+                isMiniaturized: false,
+                isOnActiveSpace: true,
+                isOccluded: false,
+                isViewHidden: false,
+                screenNumber: 7
+            )
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[ProcessRunner.self] = .previewValue
+                $0[LoginItemService.self] = .previewValue
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[LocalUserPresenceClient.self] = LocalUserPresenceClient(
+                    isScreenLockedOrOffConsole: { false },
+                    isDisplayAsleep: { _ in false },
+                    idleSeconds: { LocalUserPresenceClient.defaultIdleThreshold + 30 },
+                    presenceRecoveryEvents: {
+                        subscriptions.withValue { $0 += 1 }
+                        return AsyncStream { $0.finish() }
+                    }
+                )
+            } operation: {
+                let coordinator = AppCoordinator()
+                apply(state, paneId: "%37", to: coordinator.windowManager)
+                let root = Text("Pane %37")
+                    .modifier(VisiblePaneAttentionModifier(
+                        paneId: "%37",
+                        overrideWindowSnapshot: focusedSnapshot,
+                        isAppActive: { true }
+                    ))
+                    .environment(coordinator)
+                let hosting = NSHostingView(rootView: root)
+                hosting.sizingOptions = []
+                let window = NSWindow(
+                    contentRect: .init(x: -10_000, y: -10_000, width: 320, height: 200),
+                    styleMask: [.titled],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.isReleasedWhenClosed = false
+                window.contentView = hosting
+                window.orderBack(nil)
+                defer {
+                    window.contentView = nil
+                    window.close()
+                }
+                try await Task.sleep(for: .milliseconds(80))
+                #expect(subscriptions.value == 0)
+                #expect(coordinator.windowManager.paneStates["%37"]?.agentSession?.state == state)
+            }
+        }
+
+        @Observable
+        @MainActor
+        final class SwitchablePaneSelection {
+            var paneId: String
+            init(paneId: String) {
+                self.paneId = paneId
+            }
+        }
+
+        private struct SwitchablePaneTile: View {
+            let selection: SwitchablePaneSelection
+            let snapshot: LocalAttentionWindowSnapshot
+            var body: some View {
+                Text("Pane \(selection.paneId)")
+                    .modifier(VisiblePaneAttentionModifier(
+                        paneId: selection.paneId,
+                        overrideWindowSnapshot: snapshot,
+                        isAppActive: { true }
+                    ))
+            }
+        }
+
+        @Test("Switching directly between two unread panes while away clears only the newly displayed pane on recovery")
+        func presenceRecoveryTracksDirectSwitchBetweenTwoUnreadPanesWhileAway() async throws {
+            _ = NSApplication.shared
+            let userPresent = LockIsolated(false)
+            let activeSubscriptions = LockIsolated(0)
+            let continuations = LockIsolated<[UUID: AsyncStream<Void>.Continuation]>([:])
+            let focusedSnapshot = LocalAttentionWindowSnapshot(
+                isAttachedToWindow: true,
+                isKeyWindow: true,
+                isVisible: true,
+                isMiniaturized: false,
+                isOnActiveSpace: true,
+                isOccluded: false,
+                isViewHidden: false,
+                screenNumber: 7
+            )
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[ProcessRunner.self] = .previewValue
+                $0[LoginItemService.self] = .previewValue
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[LocalUserPresenceClient.self] = LocalUserPresenceClient(
+                    isScreenLockedOrOffConsole: { false },
+                    isDisplayAsleep: { _ in false },
+                    idleSeconds: { userPresent.value ? 0 : LocalUserPresenceClient.defaultIdleThreshold + 30 },
+                    presenceRecoveryEvents: {
+                        let id = UUID()
+                        return AsyncStream { continuation in
+                            continuations.withValue { $0[id] = continuation }
+                            activeSubscriptions.withValue { $0 += 1 }
+                            continuation.onTermination = { _ in
+                                continuations.withValue { _ = $0.removeValue(forKey: id) }
+                                activeSubscriptions.withValue { $0 -= 1 }
+                            }
+                        }
+                    }
+                )
+            } operation: {
+                let coordinator = AppCoordinator()
+                apply(.doneWorking(summary: "Pane 37 done"), paneId: "%37", to: coordinator.windowManager)
+                apply(.doneWorking(summary: "Pane 38 done"), paneId: "%38", to: coordinator.windowManager)
+                let selection = SwitchablePaneSelection(paneId: "%37")
+                let hosting = NSHostingView(rootView: SwitchablePaneTile(selection: selection, snapshot: focusedSnapshot).environment(coordinator))
+                hosting.sizingOptions = []
+                let window = NSWindow(
+                    contentRect: .init(x: -10_000, y: -10_000, width: 320, height: 200),
+                    styleMask: [.titled],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.isReleasedWhenClosed = false
+                window.contentView = hosting
+                window.orderBack(nil)
+                defer {
+                    continuations.withValue { map in
+                        for c in map.values {
+                            c.finish()
+                        }
+                        map.removeAll()
+                    }
+                    window.contentView = nil
+                    window.close()
+                }
+
+                let initialDeadline = ContinuousClock.now + .seconds(2)
+                while activeSubscriptions.value == 0, ContinuousClock.now < initialDeadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(activeSubscriptions.value == 1)
+                let initialIDs = Set(continuations.value.keys)
+
+                // Switch directly from unread %37 to unread %38 while still away.
+                selection.paneId = "%38"
+                let rekeyDeadline = ContinuousClock.now + .seconds(2)
+                while ContinuousClock.now < rekeyDeadline {
+                    let currentIDs = Set(continuations.value.keys)
+                    if activeSubscriptions.value == 1, !currentIDs.isEmpty, currentIDs.isDisjoint(with: initialIDs) {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(activeSubscriptions.value == 1)
+
+                // Recover presence without focus change: only %38 clears; %37 remains unread.
+                userPresent.setValue(true)
+                for continuation in continuations.value.values {
+                    continuation.yield(())
+                }
+                let clearDeadline = ContinuousClock.now + .seconds(2)
+                while ContinuousClock.now < clearDeadline {
+                    if coordinator.windowManager.paneStates["%38"]?.agentSession?.state == .idle {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(coordinator.windowManager.paneStates["%38"]?.agentSession?.state == .idle)
+                #expect(coordinator.windowManager.paneStates["%37"]?.agentSession?.state == .doneWorking(summary: "Pane 37 done"))
+
+                let teardownDeadline = ContinuousClock.now + .seconds(2)
+                while activeSubscriptions.value > 0, ContinuousClock.now < teardownDeadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(activeSubscriptions.value == 0)
+            }
         }
     }
 #endif

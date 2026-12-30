@@ -23,24 +23,113 @@ final class AgentWorkflowInputGate: Sendable {
 
     private struct State {
         var workflowAgents: Set<AgentID> = []
+        var delegatedWorkflowExpiries: [AgentID: Date] = [:]
+        var delegatedActiveInvocationAgents: Set<AgentID> = []
+        var pendingLocalClaims: [UUID: Set<AgentID>] = [:]
+        var pendingDelegatedClaims: [UUID: Set<AgentID>] = [:]
         var generations: [String: UInt64] = [:]
         var tails: [String: Tail] = [:]
         var restarts: [String: RestartPhase] = [:]
         var lastExit: [String: ContinuousClock.Instant] = [:]
         var stepModelDeliveries: [String: UUID] = [:]
+
+        func isLocallyReserved(_ agentID: AgentID) -> Bool {
+            workflowAgents.contains(agentID)
+                || pendingLocalClaims.values.contains { $0.contains(agentID) }
+        }
+
+        func isDelegatedReserved(_ agentID: AgentID, now refTime: Date) -> Bool {
+            delegatedActiveInvocationAgents.contains(agentID)
+                || (delegatedWorkflowExpiries[agentID].map { $0 > refTime } ?? false)
+                || pendingDelegatedClaims.values.contains { $0.contains(agentID) }
+        }
+
+        func isReserved(_ agentID: AgentID, now refTime: Date) -> Bool {
+            isLocallyReserved(agentID) || isDelegatedReserved(agentID, now: refTime)
+        }
     }
 
     static let stepModelDeliveryActiveMessage = "This Workflow step is applying its model and submitting its task. Try again in a moment."
 
+    private let now: @Sendable () -> Date
     private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(now: @escaping @Sendable () -> Date = { Date() }) {
+        self.now = now
+    }
 
     func reserveWorkflowAgents(_ agents: Set<AgentID>) {
         state.withLock { $0.workflowAgents = agents }
     }
 
+    func reserveDelegatedWorkflowAgents(_ agents: Set<AgentID>) {
+        let expiries = Dictionary(uniqueKeysWithValues: agents.map { ($0, Date.distantFuture) })
+        state.withLock {
+            $0.delegatedWorkflowExpiries = expiries
+            $0.delegatedActiveInvocationAgents = []
+        }
+    }
+
+    /// Updates delegated cross-Host reservations with per-Agent expiry timestamps and active
+    /// invocation occupancy so expired idle reservations release local occupancy automatically (#5a).
+    func reserveDelegatedWorkflowAgents(expiries: [AgentID: Date], activeInvocations: Set<AgentID>) {
+        state.withLock {
+            $0.delegatedWorkflowExpiries = expiries
+            $0.delegatedActiveInvocationAgents = activeInvocations
+        }
+    }
+
+    /// Atomically reserves `agents` for an in-flight local workflow start/bind,
+    /// rejecting if any requested Agent is currently reserved by a delegated
+    /// cross-Host workflow or another concurrent start (#3).
+    func tryClaimLocalWorkflowAgents(_ agents: Set<AgentID>, claimID: UUID) -> Bool {
+        guard !agents.isEmpty else { return true }
+        let refTime = now()
+        return state.withLock { state in
+            for agentID in agents {
+                if state.isDelegatedReserved(agentID, now: refTime) {
+                    return false
+                }
+                if state.pendingLocalClaims.contains(where: { $0.key != claimID && $0.value.contains(agentID) }) {
+                    return false
+                }
+            }
+            state.pendingLocalClaims[claimID] = agents
+            return true
+        }
+    }
+
+    func releaseLocalWorkflowClaim(claimID: UUID) {
+        state.withLock { _ = $0.pendingLocalClaims.removeValue(forKey: claimID) }
+    }
+
+    /// Atomically reserves `agents` for an in-flight delegated cross-Host reservation,
+    /// rejecting if any requested Agent is currently reserved by a local workflow
+    /// or another concurrent reservation (#3).
+    func tryClaimDelegatedWorkflowAgents(_ agents: Set<AgentID>, claimID: UUID) -> Bool {
+        guard !agents.isEmpty else { return true }
+        return state.withLock { state in
+            for agentID in agents {
+                if state.isLocallyReserved(agentID) {
+                    return false
+                }
+                if state.pendingDelegatedClaims.contains(where: { $0.key != claimID && $0.value.contains(agentID) }) {
+                    return false
+                }
+            }
+            state.pendingDelegatedClaims[claimID] = agents
+            return true
+        }
+    }
+
+    func releaseDelegatedWorkflowClaim(claimID: UUID) {
+        state.withLock { _ = $0.pendingDelegatedClaims.removeValue(forKey: claimID) }
+    }
+
     func isWorkflowReserved(_ agentID: AgentID?) -> Bool {
         guard let agentID else { return false }
-        return state.withLock { $0.workflowAgents.contains(agentID) }
+        let refTime = now()
+        return state.withLock { $0.isReserved(agentID, now: refTime) }
     }
 
     func beginStepModelDelivery(paneID: String) -> UUID {
@@ -70,8 +159,9 @@ final class AgentWorkflowInputGate: Sendable {
         rejectDuringStepModelDelivery: Bool = false,
         write: () throws -> Void
     ) throws {
+        let refTime = now()
         try state.withLockUnchecked { state in
-            if let agentID, state.workflowAgents.contains(agentID) {
+            if let agentID, state.isReserved(agentID, now: refTime) {
                 throw AgentWorkflowError("A Workflow is using this Agent. Wait for it to finish before changing its settings.")
             }
             if rejectDuringStepModelDelivery, state.stepModelDeliveries[paneID] != nil {
@@ -91,8 +181,9 @@ final class AgentWorkflowInputGate: Sendable {
 
     /// Chat navigation never revokes a Workflow's prepared write.
     func performChatNavigation(_ instance: AgentWorkflowInstance, write: () throws -> Void) throws {
+        let refTime = now()
         try state.withLockUnchecked { state in
-            guard !state.workflowAgents.contains(instance.agentID) else {
+            guard !state.isReserved(instance.agentID, now: refTime) else {
                 throw AgentWorkflowError("A Workflow is using this Agent. Use its Terminal for manual input.")
             }
             guard state.restarts[instance.paneID] == nil else { throw Self.rejectedInput }
@@ -194,11 +285,12 @@ final class AgentWorkflowInputGate: Sendable {
         // This nonescaping callback runs on its caller's executor while the
         // lock keeps the generation check, workflow reservation check, and
         // actual write indivisible inside a single unfair lock acquisition.
+        let refTime = now()
         try state.withLockUnchecked { state in
             guard state.generations[claim.paneID, default: 0] == claim.generation else {
                 throw AgentWorkflowError("Terminal input changed before submission. Nothing was submitted by the workflow.")
             }
-            if let agentID, state.workflowAgents.contains(agentID) {
+            if let agentID, state.isReserved(agentID, now: refTime) {
                 throw AgentWorkflowError("A Workflow is using this Agent. Wait for it to finish before changing its settings.")
             }
             if checkingRestart || agentID != nil {
@@ -223,8 +315,9 @@ final class AgentWorkflowInputGate: Sendable {
             throw AgentPaneConfigWriteLockTimeoutError()
         }
         let id = UUID()
+        let refTime = now()
         let work = try state.withLock { state in
-            if let navigationAgent, state.workflowAgents.contains(navigationAgent) {
+            if let navigationAgent, state.isReserved(navigationAgent, now: refTime) {
                 throw AgentWorkflowError("A Workflow is using this Agent. Use its Terminal for manual input.")
             }
             if let receivedAt {

@@ -89,10 +89,18 @@ extension AgentWorkflowStore {
     }
 
     @discardableResult
-    func acknowledgeCompletedNotifications(upToSequence: UInt64, now: Date = Date()) throws -> Int {
+    func acknowledgeCompletedNotifications(
+        upToSequence: UInt64,
+        includeProjectWorkflows: Bool = true,
+        now: Date = Date()
+    ) throws -> Int {
         var archive = try snapshot()
         guard var notifications = archive.notifications, !notifications.isEmpty else { return 0 }
-        let completedRunIDs = Set(archive.runs.lazy.filter { $0.status == .completed }.map(\.id))
+        let completedRunIDs = Set(
+            archive.runs.lazy
+                .filter { $0.status == .completed && (includeProjectWorkflows || $0.definition.projectID == nil) }
+                .map(\.id)
+        )
         var acknowledged = 0
         for (runID, var event) in notifications {
             guard
@@ -121,7 +129,7 @@ extension AgentWorkflowStore {
         }
 
         var target: AgentWorkflowNotificationTarget {
-            .init(hostID: instance.hostID, runID: run.id, eventID: run.id)
+            .init(hostID: run.definition.hostID, runID: run.id, eventID: run.id)
         }
     }
 

@@ -38,6 +38,18 @@
         /// startup; if `nil` at quit time, AppKit terminates immediately.
         public var onShouldTerminate: (@MainActor () async -> Void)?
 
+        /// Optional synchronous gate checked ONLY for installer-initiated quit
+        /// requests (`cxdl` deadline AppleEvent). Returning a non-nil reason
+        /// rejects the installer quit while keeping builds/artifacts intact;
+        /// returning `nil` may atomically close build-queue admission before
+        /// async shutdown starts.
+        public var installerQuitBusyReason: (@MainActor () -> String?)?
+
+        /// Optional synchronous hook invoked once a non-installer quit is
+        /// accepted so services immediately stop accepting new work before
+        /// async cleanup stages run.
+        public var onAcceptShutdown: (@MainActor () -> Void)?
+
         /// Maximum time to wait for cleanup before forcing termination.
         public let shutdownTimeout: Duration
 
@@ -79,7 +91,7 @@
 
         public func tryToTerminateWithoutModalLoop() -> Bool {
             logger.notice("Quit requested via native event loop; cleanupStarted=\(self.isCleaningUp), replied=\(self.didReply)")
-            if rejectInstallerQuit() {
+            if rejectInstallerQuit(hasCleanup: onShouldTerminate != nil) {
                 return true
             }
             guard !didReply, let cleanup = onShouldTerminate else { return false }
@@ -94,7 +106,7 @@
             _: NSApplication
         ) -> NSApplication.TerminateReply {
             logger.notice("Quit requested via AppKit; cleanupStarted=\(self.isCleaningUp), replied=\(self.didReply)")
-            if rejectInstallerQuit() {
+            if rejectInstallerQuit(hasCleanup: onShouldTerminate != nil) {
                 return .terminateCancel
             }
             guard !didReply else { return .terminateNow }
@@ -106,11 +118,24 @@
             return .terminateLater
         }
 
-        private func rejectInstallerQuit() -> Bool {
+        private func rejectInstallerQuit(hasCleanup: Bool) -> Bool {
             // An accepted request owns cleanup even if its sender later times out.
-            guard !isCleaningUp, !didReply, let reason = installerQuitRequest.rejectionReason() else { return false }
-            logger.notice("Rejected Quit request: \(reason, privacy: .public)")
-            return true
+            guard !isCleaningUp, !didReply else { return false }
+            if let reason = installerQuitRequest.rejectionReason() {
+                logger.notice("Rejected Quit request: \(reason, privacy: .public)")
+                return true
+            }
+            if installerQuitRequest.isInstallerQuitRequest() {
+                if let busyReason = installerQuitBusyReason?() {
+                    logger.notice("Rejected installer Quit request while busy: \(busyReason, privacy: .public)")
+                    return true
+                }
+                return false
+            }
+            if hasCleanup {
+                onAcceptShutdown?()
+            }
+            return false
         }
 
         private func beginCleanup(_ cleanup: @escaping @MainActor () async -> Void) {

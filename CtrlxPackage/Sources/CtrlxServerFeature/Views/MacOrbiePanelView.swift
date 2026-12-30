@@ -259,6 +259,7 @@ public struct MacOrbiePanelView: View {
         .tint(OrbieChatStyle.accent)
         .background(.background)
         .background(OrbiePanelWindowAttachment(controller: coordinator.orbiePanel))
+        .macAgentReplyReadWindowGate()
         .onChange(of: coordinator.orbiePanel.navigationID) {
             if interruptedAttachmentNavigationID != coordinator.orbiePanel.navigationID {
                 clearInterruptedAttachmentNotice()

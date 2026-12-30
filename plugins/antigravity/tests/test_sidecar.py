@@ -397,7 +397,14 @@ class AntigravityTests(unittest.TestCase):
 
     def test_install_generates_an_always_on_rule_from_the_shared_skill(self):
         source = ROOT.parents[1]/'plugin'
-        skill = (source/'ctrlx/skills/file-links/SKILL.md').read_text()
+        file_links_skill = (source/'ctrlx/skills/file-links/SKILL.md').read_text()
+        swift_build_skill = (source/'ctrlx/skills/swift-build/SKILL.md').read_text()
+        expected_rule = (
+            file_links_skill.split('\n---\n', 1)[1].strip()
+            + '\n\n'
+            + swift_build_skill.split('\n---\n', 1)[1].strip()
+            + '\n'
+        )
         for upgrade in (False, True):
             with self.subTest(upgrade=upgrade), tempfile.TemporaryDirectory() as temporary:
                 state = Path(temporary)
@@ -414,13 +421,14 @@ class AntigravityTests(unittest.TestCase):
                     bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'
                     self.assertEqual(version, json.loads((bundled/'plugin.json').read_text())['version'])
                     rule = (stage/'rules/AGENTS.md').read_text()
-                    self.assertEqual(rule, skill.split('\n---\n', 1)[1].strip()+'\n')
+                    self.assertEqual(rule, expected_rule)
                     # Markdown autolinks lose their delimiters in agy's terminal.
                     examples = rule.split('```text\n', 1)[1].split('```', 1)[0].splitlines()
                     self.assertGreaterEqual(len(examples), 2)
                     for line in examples:
                         self.assertRegex(line, r'^- [^`<>]*`<repo:[^\s`<>]+>`$')
-                    self.assertEqual((stage/'skills/file-links/SKILL.md').read_text(), skill)
+                    self.assertEqual((stage/'skills/file-links/SKILL.md').read_text(), file_links_skill)
+                    self.assertEqual((stage/'skills/swift-build/SKILL.md').read_text(), swift_build_skill)
                     self.assertNotIn('__CTRLX_INGRESS_SOCK__', (stage/'scripts/hook.py').read_text())
                     self.assertEqual(set(json.loads((stage/'hooks.json').read_text())['ctrlx']),
                                      {'enabled','SessionStart','PreInvocation','PostInvocation','Stop','PreToolUse','PostToolUse'})
@@ -450,7 +458,7 @@ class AntigravityTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
                     components = json.loads(result.stdout)['components']
                     self.assertEqual(components['rules'], 1)
-                    self.assertEqual(components['skills'], 5)
+                    self.assertEqual(components['skills'], 6)
                     self.assertEqual(components['hooks'], 1)  # The ctrlx hook group.
                 return ''  # Never install into a user's native configuration.
 
@@ -492,19 +500,27 @@ class AntigravityTests(unittest.TestCase):
                         self.assertEqual(self.results[-1], dict(notInstalled={}))
 
     def test_invalid_rule_source_does_not_install_an_incomplete_plugin(self):
-        for content in (None, 'missing frontmatter', '---\nname: file-links\n---\n\n'):
-            with self.subTest(content=content), tempfile.TemporaryDirectory() as temporary:
-                source = Path(temporary)
-                (source/'session-skills-root').write_text(str(source/'ctrlx/skills'))
-                if content is not None:
-                    skill = source/'ctrlx/skills/file-links/SKILL.md'
-                    skill.parent.mkdir(parents=True)
-                    skill.write_text(content)
-                self.sidecar.ENV['marketplaceSource'] = str(source)
-                with patch.dict(os.environ, CTRLX_PLUGIN_ROOT=str(ROOT), CTRLX_INGRESS_SOCK=str(source/'ingress.sock')), patch.object(self.sidecar, 'cli', return_value='[]') as cli:
-                    with self.assertRaises((OSError, ValueError)):
-                        self.sidecar.handle_install(1, {})
-                    self.assertEqual(cli.call_count, 1)  # List only; no native install.
+        valid_body = '---\nname: fixture\n---\nValid body.\n'
+        for bad_skill in ('file-links', 'swift-build'):
+            for content in (None, b'missing frontmatter', b'---\nname: x\n---\n\n',
+                            b'---\nname: x\n---\n' + b'a' * 5001, b'---\nname: x\n---\n\xff'):
+                with self.subTest(bad_skill=bad_skill, content=content), tempfile.TemporaryDirectory() as temporary:
+                    source = Path(temporary)
+                    (source/'session-skills-root').write_text(str(source/'ctrlx/skills'))
+                    for name in ('file-links', 'swift-build'):
+                        skill = source/'ctrlx/skills'/name/'SKILL.md'
+                        if name == bad_skill:
+                            if content is not None:
+                                skill.parent.mkdir(parents=True)
+                                skill.write_bytes(content)
+                        else:
+                            skill.parent.mkdir(parents=True)
+                            skill.write_text(valid_body, encoding='utf-8')
+                    self.sidecar.ENV['marketplaceSource'] = str(source)
+                    with patch.dict(os.environ, CTRLX_PLUGIN_ROOT=str(ROOT), CTRLX_INGRESS_SOCK=str(source/'ingress.sock')), patch.object(self.sidecar, 'cli', return_value='[]') as cli:
+                        with self.assertRaises((OSError, ValueError)):
+                            self.sidecar.handle_install(1, {})
+                        self.assertEqual(cli.call_count, 1)  # List only; no native install.
 
     def test_missing_or_relative_host_pointer_does_not_fall_back_to_marketplace(self):
         for content in (None, '', 'relative/skills'):

@@ -423,6 +423,12 @@ struct TmuxPaneMirrorApp: App {
         // returns .terminateNow when onShouldTerminate is nil; setting it here (in
         // @MainActor init) ensures it is never nil when the delegate is invoked —
         // SwiftUI can call NSApp.terminate during scene setup on .regular-policy apps.
+        shutdownDelegate.installerQuitBusyReason = {
+            coord.swiftBuildQueue.tryBeginInstallerQuitShutdown()
+        }
+        shutdownDelegate.onAcceptShutdown = {
+            coord.swiftBuildQueue.beginShutdownAdmissionStop()
+        }
         shutdownDelegate.onShouldTerminate = {
             statusBar.stop()
             await coord.shutdown()

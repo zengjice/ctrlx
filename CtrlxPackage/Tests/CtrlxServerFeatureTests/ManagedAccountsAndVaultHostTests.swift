@@ -5452,13 +5452,13 @@
                 $0[RoomDirectoryClient.self].resolve = { $0 }
                 $0[LoginShellPath.self] = .testValue
                 $0[WorkspaceAgentProcessClient.self].version = { path in
-                    path.contains("codex") ? "codex-cli 0.165.0" : "1.6.4"
+                    path.contains("codex") ? "codex-cli 0.165.1" : "1.6.4"
                 }
                 $0[AgentResumeExecutableClient.self].resolve = { _, configured in "/fixture/\(configured)" }
                 $0[AgentCLIClient.self].inspect = { agent, _ in
                     .available(
                         path: "/fixture/\(agent.rawValue)",
-                        version: agent == .codex ? "codex-cli 0.165.0" : "1.6.4"
+                        version: agent == .codex ? "codex-cli 0.165.1" : "1.6.4"
                     )
                 }
                 $0[ProcessRunner.self].run = { _, args, _, _ in
@@ -5602,13 +5602,13 @@
                 $0[RoomDirectoryClient.self].resolve = { $0 }
                 $0[LoginShellPath.self] = .testValue
                 $0[WorkspaceAgentProcessClient.self].version = { path in
-                    (path.contains("codex") || path.contains("traex")) ? "codex-cli 0.165.0" : "1.6.4"
+                    (path.contains("codex") || path.contains("traex")) ? "codex-cli 0.165.1" : "1.6.4"
                 }
                 $0[AgentResumeExecutableClient.self].resolve = { _, configured in "/fixture/\(configured)" }
                 $0[AgentCLIClient.self].inspect = { agent, _ in
                     .available(
                         path: "/fixture/\(agent.rawValue)",
-                        version: agent == .codex ? "codex-cli 0.165.0" : "1.6.4"
+                        version: agent == .codex ? "codex-cli 0.165.1" : "1.6.4"
                     )
                 }
                 $0[ProcessRunner.self].run = { _, args, _, _ in

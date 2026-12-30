@@ -86,10 +86,11 @@ which clears Simulator compilation caches after success by default.
 Mac and iOS device packaging/installation retain incremental caches by default.
 Use `--save-space` explicitly when disk space takes priority over the next build.
 
-For code changes also run `bash scripts/check-ctrlx-brand-boundary.sh` and
-`bash scripts/check-ctrlx-technical-boundary.sh`. For Swift files, use
-`swiftformat --lint <changed-file.swift>` (or format the affected files with the
-repository config); do not reformat the entire repository incidentally.
+For code changes, match check timing to the stage instead of repeating heavy or read-only checks on every repair round:
+
+- **First implementation / full handoff**: run the proportional affected tests above (include `--target CtrlxFeatureTests -- --filter <Suite>` on macOS when affected code or behavior is covered by suites outside `#if os(iOS)`; skip it when only `#if os(iOS)` tests or unrelated areas are affected), compile affected platform targets when conditional code/UI changed, and format touched Swift files (`swiftformat --lint <changed-file.swift>` or format only changed files; do not reformat the entire repository incidentally).
+- **Iterative repair rounds**: run only the minimal single-target `--target <AffectedTarget> -- --filter <Suite>` check for touched code plus one lightweight preserved path for shared changes, and keep touched Swift files formatted in place so the final diff stays frozen; reuse prior passing evidence for untouched test targets, heavy AppKit UI suites, iOS device builds and read-only repo checks.
+- **Pre-commit read-only checks**: run read-only repo hygiene and boundary scripts (`git diff --check`, `git diff --cached --check`, `bash scripts/check-ctrlx-brand-boundary.sh`, `bash scripts/check-ctrlx-technical-boundary.sh`) once before committing rather than on every repair round.
 
 The normal suite includes real Apple Intelligence evaluations with device/model
 prerequisites; see [stop-finality evaluation](docs/stop-finality-eval.md). If those

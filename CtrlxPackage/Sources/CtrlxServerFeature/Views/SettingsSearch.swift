@@ -11,6 +11,7 @@ enum SettingsSection: String {
     case behavior
     case recovery
     case cli
+    case swiftBuildQueue
     case tmux
     case diagnostics
     case appAppearance
@@ -21,6 +22,7 @@ enum SettingsSection: String {
     case browserRules
     case cache
     case sidebarFields
+    case sidebarRecentRooms
     case sidebarSort
     case fileOpening
     case editors
@@ -84,6 +86,7 @@ struct SettingsSearchItem: Identifiable {
         .init(title: "Open rooms window on launch", tab: .general, section: .behavior),
         .init(title: "Show status bar", tab: .general, section: .behavior),
         .init(title: "Allow external CLI write commands", tab: .general, section: .cli, keywords: "cli socket operator script write automation 命令行 脚本 写入"),
+        .init(title: "Swift Build Queue", tab: .general, section: .swiftBuildQueue, keywords: "swift build xcodebuild swiftc compile queue parallel concurrency jobs threads 编译队列 编译 队列 并行 并行度 并发 线程 编译线程"),
         .init(title: "Auto-copy selected text", tab: .general, section: .behavior, keywords: "clipboard 复制"),
         .init(title: "Auto-sync tab titles from Agent sessions", tab: .general, section: .behavior, keywords: "auto rename tab title session name agent 自动 重命名 标题 会话 名称 标签页"),
         .init(title: "Open Quick Fork in split tab", tab: .general, section: .behavior, keywords: "quick fork in place split tab side by side 快速 分屏 分栏"),
@@ -101,6 +104,7 @@ struct SettingsSearchItem: Identifiable {
         .init(title: "When clicking web links in terminal", tab: .browser, section: .browserDefault, keywords: "default behavior 浏览器 链接"),
         .init(title: "Per-Domain Rules", tab: .browser, section: .browserRules, keywords: "domain override 域名"),
         .init(title: "Available & Visible Fields", tab: .sidebarLayout, section: .sidebarFields, keywords: "sidebar layout agent terminal 侧边栏 字段"),
+        .init(title: "Recent Rooms", tab: .sidebarLayout, section: .sidebarRecentRooms, keywords: "recent rooms retention duration window time off sidebar activity first 最近 最近房间 最近分区 保留 保留时间 时长 侧边栏"),
         .init(title: "Sort Order", tab: .sidebarLayout, section: .sidebarSort, keywords: "manual automatic 排序"),
         .init(title: "File Opening", tab: .editors, section: .fileOpening, keywords: "clicked links split tab hidden dotfiles 隐藏 文件 分栏"),
         .init(title: "External Editors", tab: .editors, section: .editors, keywords: "add detect remove rename 编辑器"),

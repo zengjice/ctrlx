@@ -7,6 +7,22 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.65 — More concurrent network egress streams
+
+- Allow up to 256 concurrent egress streams per pairing and bound the number
+  of in-flight connection and control messages.
+- Improve tunnel recovery after disconnects and restarts, and preserve buffered
+  data during connection setup and graceful close.
+
+## 3.1.64 — Legacy pairing confirmation and Workflow recovery
+
+- Let Mac hosts explicitly confirm eligible legacy pairings for network egress
+  without pairing again.
+- Retry transient tmux errors during Workflow delivery while respecting manual
+  takeover.
+- Keep alerts for unread replies when the Mac is locked, idle, or the relevant
+  window is hidden, and mark replies read when the user returns to the pane.
+
 ## 3.1.63 — Mac network egress and faster access to everyday tools
 
 - Add opt-in network egress between paired Macs through Relay v2, with a local

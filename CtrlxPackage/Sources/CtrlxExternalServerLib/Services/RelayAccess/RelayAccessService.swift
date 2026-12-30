@@ -1018,17 +1018,28 @@ struct RelayBillingPeriod {
 extension RelaySQLite {
     func installSchema() throws {
         try transaction {
-            let version = try query("PRAGMA user_version").first?["user_version"]
-            guard version == "0" || version == "1" || version == "2" else { throw Failure(description: "Unsupported Relay database schema") }
+            guard
+                let rawVersion = try query("PRAGMA user_version").first?["user_version"],
+                let version = Int(rawVersion),
+                (0...3).contains(version) else {
+                throw Failure(description: "Unsupported Relay database schema")
+            }
             try query("CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,enabled INTEGER NOT NULL DEFAULT 1,monthly_bytes INTEGER NOT NULL CHECK(monthly_bytes>=0),revision INTEGER NOT NULL DEFAULT 0)")
             try query("CREATE TABLE IF NOT EXISTS credentials(hash TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id),pair_id TEXT,role TEXT NOT NULL CHECK(role IN ('account','host','viewer')),device_id TEXT)")
             try query("CREATE TABLE IF NOT EXISTS access_pairs(id TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id),code_hash TEXT UNIQUE,expires_at INTEGER NOT NULL,registration TEXT NOT NULL,pair_json TEXT)")
             try query("CREATE TABLE IF NOT EXISTS usage(account_id TEXT NOT NULL REFERENCES accounts(id),period TEXT NOT NULL,base_bytes INTEGER NOT NULL CHECK(base_bytes>=0),extra_bytes INTEGER NOT NULL DEFAULT 0 CHECK(extra_bytes>=0),used_bytes INTEGER NOT NULL DEFAULT 0 CHECK(used_bytes>=0 AND used_bytes<=base_bytes+extra_bytes),PRIMARY KEY(account_id,period))")
             try query("CREATE TABLE IF NOT EXISTS adjustments(request_id TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id),period TEXT NOT NULL,bytes INTEGER NOT NULL CHECK(bytes>0),reason TEXT NOT NULL,created_at INTEGER NOT NULL)")
-            if version != "2" {
+            if version < 2 {
                 try query("ALTER TABLE accounts ADD COLUMN rate_limit_bps INTEGER NOT NULL DEFAULT 2500000 CHECK(rate_limit_bps>0)")
             }
-            try query("PRAGMA user_version=2")
+            if version < 3 {
+                try query("CREATE TABLE IF NOT EXISTS account_project_meta(account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0))")
+                try query("CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,name TEXT NOT NULL,emoji TEXT,color TEXT,sort_order INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>=1),created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)")
+                try query("CREATE INDEX IF NOT EXISTS idx_projects_account_order ON projects(account_id,sort_order,created_at)")
+                try query("CREATE TABLE IF NOT EXISTS project_members(account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,host_id TEXT NOT NULL,pane_id TEXT NOT NULL,sort_order INTEGER NOT NULL DEFAULT 0,added_at INTEGER NOT NULL,PRIMARY KEY(account_id,host_id,pane_id))")
+                try query("CREATE INDEX IF NOT EXISTS idx_project_members_project ON project_members(project_id,sort_order,added_at)")
+            }
+            try query("PRAGMA user_version=3")
         }
     }
 

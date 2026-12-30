@@ -5,6 +5,7 @@
     struct ConnectionSettingsView: View {
         @Environment(IOSSettings.self) private var settings
         @Environment(ViewerConnectionManager.self) private var connectionManager
+        @Environment(WorkspaceProjectStore.self) private var projectStore: WorkspaceProjectStore?
 
         /// In-flight edit buffer for the device name field. Synced to/from
         /// `settings.deviceName` so the field shows the system name when no
@@ -92,6 +93,9 @@
                     restriction: { connectionManager.connection(for: $0)?.relayClient.relayAccessRestriction }
                 ) { id in
                     await connectionManager.connection(for: id)?.enableReconnectAndRetry()
+                    if projectStore?.source == .unconfigured {
+                        _ = await projectStore?.refresh()
+                    }
                 }
 
                 // Server Section
@@ -157,6 +161,7 @@
     struct SettingsConnectionStatus: View {
         @Environment(IOSSettings.self) private var settings
         @Environment(ViewerConnectionManager.self) private var connectionManager
+        @Environment(WorkspaceProjectStore.self) private var projectStore: WorkspaceProjectStore?
 
         var body: some View {
             HStack(spacing: 6) {

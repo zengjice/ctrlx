@@ -126,10 +126,116 @@ public extension AppearanceMode {
 
 /// Represents a paired viewer with all connection details.
 /// How a viewer pairing was created. Legacy records persisted before this field
-/// existed decode with `nil` and are ineligible for network egress authorization.
+/// existed decode with `nil` and require explicit operator confirmation bound to
+/// a live authenticated Mac handshake before enabling network egress.
 public enum PairingOrigin: String, Codable, Sendable, Hashable {
     case standard
     case reviewInvitation
+}
+
+/// Explicit operator confirmation that a legacy pairing (`pairingOrigin == nil`)
+/// belongs to a trusted personal Mac rather than an unrecorded review invitation.
+/// Bound to the viewer's E2EE public key so key rotation invalidates it automatically.
+public struct LegacyPairingConfirmation: Codable, Sendable, Hashable {
+    public let partnerPublicKey: String
+    public let partnerPublicKeyId: String
+    public let confirmedAt: Date
+
+    public init(partnerPublicKey: String, partnerPublicKeyId: String, confirmedAt: Date = Date()) {
+        self.partnerPublicKey = partnerPublicKey
+        self.partnerPublicKeyId = partnerPublicKeyId
+        self.confirmedAt = confirmedAt
+    }
+}
+
+/// Immutable snapshot captured when presenting the legacy-pairing egress confirmation dialog
+/// so a concurrent disconnect, reconnect (new epoch), key rotation, or unpair cannot authorize
+/// a different session or unverified key.
+public struct LegacyPairingConfirmationRequest: Equatable, Sendable {
+    public let viewerID: String
+    public let displayName: String
+    public let pairedAt: Date
+    public let partnerPublicKey: String
+    public let partnerPublicKeyId: String
+    public let connectionEpoch: UUID
+
+    public init(
+        viewerID: String,
+        displayName: String,
+        pairedAt: Date,
+        partnerPublicKey: String,
+        partnerPublicKeyId: String,
+        connectionEpoch: UUID
+    ) {
+        self.viewerID = viewerID
+        self.displayName = displayName
+        self.pairedAt = pairedAt
+        self.partnerPublicKey = partnerPublicKey
+        self.partnerPublicKeyId = partnerPublicKeyId
+        self.connectionEpoch = connectionEpoch
+    }
+
+    public init?(viewer: PairedViewer, liveState: LiveEgressClientState) {
+        guard
+            case let .connected(liveKey, liveKeyID, supportsEgressClient, connectionEpoch) = liveState,
+            supportsEgressClient,
+            viewer.canConfirmLegacyEgressUpgrade(liveState: liveState),
+            liveKey == viewer.partnerPublicKey,
+            liveKeyID == viewer.partnerPublicKeyId
+        else { return nil }
+        self.init(
+            viewerID: viewer.id,
+            displayName: viewer.displayName,
+            pairedAt: viewer.pairedAt,
+            partnerPublicKey: viewer.partnerPublicKey,
+            partnerPublicKeyId: viewer.partnerPublicKeyId,
+            connectionEpoch: connectionEpoch
+        )
+    }
+}
+
+/// Live encrypted handshake state of a paired viewer used to gate initial legacy-pairing confirmation.
+public enum LiveEgressClientState: Equatable, Sendable {
+    case disconnected
+    case connected(
+        partnerPublicKey: String,
+        partnerPublicKeyId: String,
+        supportsEgressClient: Bool,
+        connectionEpoch: UUID
+    )
+}
+
+/// Result of confirming egress for a legacy pairing against a live handshake and key snapshot.
+public enum LegacyEgressUpgradeResult: Equatable, Sendable {
+    case authorized
+    case rejected(LegacyEgressUpgradeRejection)
+}
+
+/// Structured rejection reason when confirming egress for a legacy pairing fails validation.
+public enum LegacyEgressUpgradeRejection: Equatable, Sendable {
+    case pairingNotFound
+    case notEligible
+    case peerNotConnected
+    case peerCapabilityUnavailable
+    case sessionChanged
+    case keyChanged
+
+    public var localizedMessage: String {
+        switch self {
+        case .pairingNotFound:
+            "This viewer is no longer paired."
+        case .notEligible:
+            "This pairing is not eligible for legacy network egress confirmation."
+        case .peerNotConnected:
+            "This Mac disconnected before confirmation completed. Reconnect from the Mac viewer and try again."
+        case .peerCapabilityUnavailable:
+            "The connected device did not authenticate as an updated Mac egress client."
+        case .sessionChanged:
+            "The connection session changed before confirmation completed. Reopen the dialog and try again."
+        case .keyChanged:
+            "This device's encryption key changed while confirming. Reopen the dialog after verifying the new key."
+        }
+    }
 }
 
 /// Public-key-bound authorization allowing a paired Mac Viewer to use this Host
@@ -142,6 +248,32 @@ public struct ViewerEgressAuthorization: Codable, Sendable, Hashable {
     public init(partnerPublicKey: String, partnerPublicKeyId: String, authorizedAt: Date = Date()) {
         self.partnerPublicKey = partnerPublicKey
         self.partnerPublicKeyId = partnerPublicKeyId
+        self.authorizedAt = authorizedAt
+    }
+}
+
+/// Public-key-bound authorization allowing a paired Coordinator Host (connected as a
+/// paired Viewer) to orchestrate cross-Host Project Workflows on this Participant Host.
+/// Default is OFF (`nil`). Key rotation, unpair, or explicit revocation immediately
+/// invalidates authorization for new delegated writes.
+public struct ViewerProjectWorkflowAuthorization: Codable, Sendable, Hashable {
+    public let partnerPublicKey: String
+    public let partnerPublicKeyId: String
+    public let allowsAllProjects: Bool
+    public let allowedProjectIDs: Set<UUID>
+    public let authorizedAt: Date
+
+    public init(
+        partnerPublicKey: String,
+        partnerPublicKeyId: String,
+        allowsAllProjects: Bool,
+        allowedProjectIDs: Set<UUID> = [],
+        authorizedAt: Date = Date()
+    ) {
+        self.partnerPublicKey = partnerPublicKey
+        self.partnerPublicKeyId = partnerPublicKeyId
+        self.allowsAllProjects = allowsAllProjects
+        self.allowedProjectIDs = allowsAllProjects ? [] : allowedProjectIDs
         self.authorizedAt = authorizedAt
     }
 }
@@ -179,11 +311,20 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
     /// (true only for macOS viewers; false for iOS/iPadOS; nil before first handshake or after key change).
     public var supportsEgressClient: Bool?
 
-    /// Origin of this pairing. Only `.standard` pairings may be authorized for egress.
+    /// Origin of this pairing. `.reviewInvitation` is never eligible for egress;
+    /// `nil` (legacy) requires an explicit key-bound `legacyPairingConfirmation`.
     public let pairingOrigin: PairingOrigin?
+
+    /// Explicit operator confirmation for a legacy pairing (`pairingOrigin == nil`),
+    /// bound to the viewer's E2EE public key. Preserved across egress revoke and cleared on key rotation.
+    public var legacyPairingConfirmation: LegacyPairingConfirmation?
 
     /// Explicit egress authorization bound to this viewer's E2EE public key.
     public var egressAuthorization: ViewerEgressAuthorization?
+
+    /// Explicit cross-Host Project Workflow delegation authorization bound to this
+    /// viewer's E2EE public key. Default is `nil` (disabled).
+    public var projectWorkflowAuthorization: ViewerProjectWorkflowAuthorization?
 
     // MARK: - Computed Properties
 
@@ -192,13 +333,55 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
         customName ?? deviceName
     }
 
-    /// Only newly completed standard Mac pairings (with a verified partner public key
-    /// and authenticated `supportsEgressClient == true`) may be authorized as egress clients.
-    public var isEligibleForEgressAuthorization: Bool {
-        pairingOrigin == .standard
-            && !partnerPublicKey.isEmpty
+    private var hasVerifiedEgressClientKey: Bool {
+        !partnerPublicKey.isEmpty
             && !partnerPublicKeyId.isEmpty
             && supportsEgressClient == true
+    }
+
+    /// True only for a legacy pairing (`pairingOrigin == nil`) whose explicit operator
+    /// confirmation matches the current non-empty partner E2EE public key.
+    public var isLegacyPairingConfirmed: Bool {
+        guard
+            pairingOrigin == nil,
+            !partnerPublicKey.isEmpty,
+            !partnerPublicKeyId.isEmpty,
+            let confirmation = legacyPairingConfirmation
+        else { return false }
+        return confirmation.partnerPublicKey == partnerPublicKey
+            && confirmation.partnerPublicKeyId == partnerPublicKeyId
+    }
+
+    /// True when this viewer may be authorized directly for egress without an additional
+    /// legacy confirmation dialog (either a new `.standard` Mac pairing or a legacy Mac
+    /// pairing already confirmed for its current public key).
+    public var isEligibleForEgressAuthorization: Bool {
+        guard hasVerifiedEgressClientKey else { return false }
+        switch pairingOrigin {
+        case .standard:
+            return true
+        case nil:
+            return isLegacyPairingConfirmed
+        case .reviewInvitation:
+            return false
+        }
+    }
+
+    /// True ONLY when this unconfirmed legacy pairing (`pairingOrigin == nil`, verified
+    /// key, `supportsEgressClient == true`) matches a currently connected, encrypted Mac
+    /// handshake (`liveState`).
+    public func canConfirmLegacyEgressUpgrade(liveState: LiveEgressClientState) -> Bool {
+        guard
+            pairingOrigin == nil,
+            hasVerifiedEgressClientKey,
+            !isLegacyPairingConfirmed
+        else { return false }
+        guard case let .connected(liveKey, liveKeyID, supportsEgressClient, _) = liveState else {
+            return false
+        }
+        return supportsEgressClient
+            && liveKey == partnerPublicKey
+            && liveKeyID == partnerPublicKeyId
     }
 
     /// True only when eligible and authorization matches the current partner public key.
@@ -209,6 +392,46 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
         else { return false }
         return auth.partnerPublicKey == partnerPublicKey
             && auth.partnerPublicKeyId == partnerPublicKeyId
+    }
+
+    /// Review invitations and pairings without a verified E2EE key cannot be delegated
+    /// cross-Host Project Workflow execution.
+    public var isEligibleForProjectWorkflowAuthorization: Bool {
+        pairingOrigin != .reviewInvitation
+            && !partnerPublicKey.isEmpty
+            && !partnerPublicKeyId.isEmpty
+    }
+
+    /// True when this viewer holds a valid, key-bound Project Workflow authorization
+    /// covering all Projects or at least one explicit Project ID.
+    public var isProjectWorkflowAuthorizedForAnyProject: Bool {
+        guard
+            isEligibleForProjectWorkflowAuthorization,
+            let auth = projectWorkflowAuthorization,
+            auth.partnerPublicKey == partnerPublicKey,
+            auth.partnerPublicKeyId == partnerPublicKeyId
+        else { return false }
+        return auth.allowsAllProjects || !auth.allowedProjectIDs.isEmpty
+    }
+
+    /// Verifies that this viewer is explicitly authorized for `projectID` under the exact
+    /// live E2EE public key and key ID from the active connection.
+    public func isProjectWorkflowAuthorized(
+        for projectID: UUID,
+        livePublicKey: String,
+        liveKeyID: String
+    ) -> Bool {
+        guard
+            isEligibleForProjectWorkflowAuthorization,
+            !livePublicKey.isEmpty,
+            !liveKeyID.isEmpty,
+            livePublicKey == partnerPublicKey,
+            liveKeyID == partnerPublicKeyId,
+            let auth = projectWorkflowAuthorization,
+            auth.partnerPublicKey == livePublicKey,
+            auth.partnerPublicKeyId == liveKeyID
+        else { return false }
+        return auth.allowsAllProjects || auth.allowedProjectIDs.contains(projectID)
     }
 
     // MARK: - Initialization
@@ -223,7 +446,9 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
         supportsStableAgentNotifications: Bool? = nil,
         supportsEgressClient: Bool? = nil,
         pairingOrigin: PairingOrigin? = nil,
-        egressAuthorization: ViewerEgressAuthorization? = nil
+        legacyPairingConfirmation: LegacyPairingConfirmation? = nil,
+        egressAuthorization: ViewerEgressAuthorization? = nil,
+        projectWorkflowAuthorization: ViewerProjectWorkflowAuthorization? = nil
     ) {
         self.id = id
         self.deviceName = deviceName
@@ -234,7 +459,9 @@ public struct PairedViewer: Codable, Identifiable, Sendable, Hashable {
         self.supportsStableAgentNotifications = supportsStableAgentNotifications
         self.supportsEgressClient = supportsEgressClient
         self.pairingOrigin = pairingOrigin
+        self.legacyPairingConfirmation = legacyPairingConfirmation
         self.egressAuthorization = egressAuthorization
+        self.projectWorkflowAuthorization = projectWorkflowAuthorization
     }
 }
 
@@ -466,6 +693,54 @@ final public class AppSettings {
         }
     }
 
+    /// Maximum number of concurrent queued Swift compilation jobs (1...host CPU cores).
+    public var swiftBuildQueueMaxParallel: Int = Defaults.swiftBuildQueueMaxParallel {
+        didSet {
+            let clamped = Self.clampSwiftBuildQueueMaxParallel(swiftBuildQueueMaxParallel)
+            if swiftBuildQueueMaxParallel != clamped {
+                swiftBuildQueueMaxParallel = clamped
+                return
+            }
+            preferences.setInt(clamped, Keys.swiftBuildQueueMaxParallel)
+            if !isSyncingSwiftBuildQueueFromService {
+                onSwiftBuildQueueConfigurationChanged?()
+            }
+        }
+    }
+
+    /// Configured per-build compiler jobs (`0` = Auto = `max(1, cores / maxParallel)`, or `1...cores`).
+    public var swiftBuildQueueCompilerJobs: Int = Defaults.swiftBuildQueueCompilerJobs {
+        didSet {
+            let clamped = Self.clampSwiftBuildQueueCompilerJobs(swiftBuildQueueCompilerJobs)
+            if swiftBuildQueueCompilerJobs != clamped {
+                swiftBuildQueueCompilerJobs = clamped
+                return
+            }
+            preferences.setInt(clamped, Keys.swiftBuildQueueCompilerJobs)
+            if !isSyncingSwiftBuildQueueFromService {
+                onSwiftBuildQueueConfigurationChanged?()
+            }
+        }
+    }
+
+    @ObservationIgnored var onSwiftBuildQueueConfigurationChanged: (@MainActor () -> Void)?
+    @ObservationIgnored private var isSyncingSwiftBuildQueueFromService = false
+
+    func applySwiftBuildQueueConfiguration(_ configuration: SwiftBuildQueueConfiguration) {
+        isSyncingSwiftBuildQueueFromService = true
+        defer { isSyncingSwiftBuildQueueFromService = false }
+        swiftBuildQueueMaxParallel = configuration.maxConcurrentJobs
+        swiftBuildQueueCompilerJobs = configuration.configuredCompilerJobs
+    }
+
+    public static func clampSwiftBuildQueueMaxParallel(_ value: Int, hostProcessorCount: Int = SwiftBuildCommandPlanner.defaultHostProcessorCount()) -> Int {
+        min(max(1, value), max(1, hostProcessorCount))
+    }
+
+    public static func clampSwiftBuildQueueCompilerJobs(_ value: Int, hostProcessorCount: Int = SwiftBuildCommandPlanner.defaultHostProcessorCount()) -> Int {
+        min(max(0, value), max(1, hostProcessorCount))
+    }
+
     /// Host-owned defaults for newly detected Agent sessions; live pane overrides stay independent.
     var yoloModeDefaultPluginIDs: Set<String> = [] {
         didSet {
@@ -683,6 +958,12 @@ final public class AppSettings {
         }
     }
 
+    /// Designated Primary Mac Host pair ID for Workspace Projects in self-hosted `open` Relay mode.
+    /// When `nil`, this Mac acts as its own Primary Project Host.
+    public var primaryProjectHostPairID: String? {
+        didSet { preferences.setString(primaryProjectHostPairID, Keys.primaryProjectHostPairID) }
+    }
+
     // MARK: - Sidebar Layout Settings
 
     /// Ordered list of fields to display in sidebar session rows
@@ -729,6 +1010,11 @@ final public class AppSettings {
     /// Whether the collapsible cross-Host Recent section is collapsed in the sidebar.
     public var isRecentRoomsSectionCollapsed = false {
         didSet { preferences.setBool(isRecentRoomsSectionCollapsed, Keys.isRecentRoomsSectionCollapsed) }
+    }
+
+    /// How long inactive rooms stay in the sidebar Recent section on this Mac.
+    public var recentRoomsRetention: RecentRoomsRetention = .defaultValue {
+        didSet { preferences.setString(recentRoomsRetention.rawValue, Keys.recentRoomsRetention) }
     }
 
     /// Device-local visit timestamps used alongside Host activity for the Recent section.
@@ -919,6 +1205,7 @@ final public class AppSettings {
             let decoded = try? JSONDecoder().decode([String: LocalEgressProxyConfig].self, from: data) {
             self.localEgressProxyConfigs = decoded
         }
+        self.primaryProjectHostPairID = preferences.string(Keys.primaryProjectHostPairID)
 
         // Sidebar Layout
         self.sidebarFields = Self.loadSidebarFields(
@@ -940,6 +1227,9 @@ final public class AppSettings {
         self.sidebarGroupingMode = preferences.string(Keys.sidebarGroupingMode).flatMap(RoomGroupingMode.init(rawValue:))
         self.collapsedSidebarHostIDs = Set(Self.loadCodable(from: preferences, key: .collapsedSidebarHostIDs))
         self.isRecentRoomsSectionCollapsed = preferences.optionalBool(Keys.isRecentRoomsSectionCollapsed) ?? false
+        self.recentRoomsRetention = RecentRoomsRetention(
+            rawValue: preferences.string(Keys.recentRoomsRetention) ?? ""
+        ) ?? .defaultValue
         self.roomVisitHistory = RoomVisitHistory.decoded(from: preferences.data(Keys.roomVisitHistory))
 
         // External Editors
@@ -958,6 +1248,12 @@ final public class AppSettings {
         self.askToHandleIPAFiles = preferences.optionalBool(Keys.askToHandleIPAFiles) ?? true
         self.hasShownFullDiskAccessPrompt = preferences.optionalBool(Keys.hasShownFullDiskAccessPrompt) ?? false
         self.operatorCLIEnabled = preferences.optionalBool(Keys.operatorCLIEnabled) ?? Defaults.operatorCLIEnabled
+        self.swiftBuildQueueMaxParallel = Self.clampSwiftBuildQueueMaxParallel(
+            preferences.optionalInt(Keys.swiftBuildQueueMaxParallel) ?? Defaults.swiftBuildQueueMaxParallel
+        )
+        self.swiftBuildQueueCompilerJobs = Self.clampSwiftBuildQueueCompilerJobs(
+            preferences.optionalInt(Keys.swiftBuildQueueCompilerJobs) ?? Defaults.swiftBuildQueueCompilerJobs
+        )
         self.quickPhrasePairingsLoaded = true
         updateQuickPhraseSyncPairings()
     }
@@ -1037,6 +1333,7 @@ final public class AppSettings {
         case trialAlertsFired
         case egressGatewayPolicy
         case localEgressProxyConfigs
+        case primaryProjectHostPairID
         // Sidebar Layout
         case sidebarFields
         case sidebarTerminalFields
@@ -1045,6 +1342,7 @@ final public class AppSettings {
         case sidebarGroupingMode
         case collapsedSidebarHostIDs
         case isRecentRoomsSectionCollapsed
+        case recentRoomsRetention
         case roomVisitHistory
         /// External Editors
         case editors
@@ -1057,6 +1355,8 @@ final public class AppSettings {
         case askToHandleIPAFiles
         case hasShownFullDiskAccessPrompt
         case operatorCLIEnabled
+        case swiftBuildQueueMaxParallel
+        case swiftBuildQueueCompilerJobs
     }
 
     // MARK: - Defaults
@@ -1096,6 +1396,8 @@ final public class AppSettings {
         static let launchAtLogin = false
         static let hasAskedAboutLaunchAtLogin = false
         static let operatorCLIEnabled = true
+        static let swiftBuildQueueMaxParallel = 1
+        static let swiftBuildQueueCompilerJobs = 0
     }
 
     // MARK: - Computed Properties
@@ -1318,7 +1620,8 @@ final public class AppSettings {
     }
 
     /// Updates public-key-bound egress authorization for a paired viewer.
-    /// Returns `false` if the viewer does not exist or is ineligible (legacy / review invitation).
+    /// Returns `false` if the viewer does not exist or is ineligible (unconfirmed legacy / review invitation).
+    /// Revoking (`authorized == false`) clears only `egressAuthorization` and preserves any confirmed legacy origin.
     @discardableResult
     public func setViewerEgressAuthorized(_ authorized: Bool, for viewerID: String) -> Bool {
         guard var viewer = getPairing(id: viewerID) else { return false }
@@ -1333,6 +1636,110 @@ final public class AppSettings {
         }
         updatePairing(viewer)
         return true
+    }
+
+    /// Updates public-key-bound cross-Host Project Workflow delegation authorization
+    /// for a paired viewer. Returns `false` if the viewer is missing or ineligible.
+    @discardableResult
+    public func setViewerProjectWorkflowAuthorization(
+        allowsAllProjects: Bool,
+        allowedProjectIDs: Set<UUID> = [],
+        for viewerID: String
+    ) -> Bool {
+        guard var viewer = getPairing(id: viewerID) else { return false }
+        if !allowsAllProjects, allowedProjectIDs.isEmpty {
+            viewer.projectWorkflowAuthorization = nil
+            updatePairing(viewer)
+            return true
+        }
+        guard viewer.isEligibleForProjectWorkflowAuthorization else { return false }
+        viewer.projectWorkflowAuthorization = ViewerProjectWorkflowAuthorization(
+            partnerPublicKey: viewer.partnerPublicKey,
+            partnerPublicKeyId: viewer.partnerPublicKeyId,
+            allowsAllProjects: allowsAllProjects,
+            allowedProjectIDs: allowedProjectIDs
+        )
+        updatePairing(viewer)
+        return true
+    }
+
+    /// Revokes cross-Host Project Workflow delegation authorization for a paired viewer.
+    @discardableResult
+    public func revokeViewerProjectWorkflowAuthorization(for viewerID: String) -> Bool {
+        guard var viewer = getPairing(id: viewerID) else { return false }
+        viewer.projectWorkflowAuthorization = nil
+        updatePairing(viewer)
+        return true
+    }
+
+    /// Authoritative live check for whether a paired viewer is currently allowed to
+    /// orchestrate delegated cross-Host Project Workflows on this Host.
+    public func isViewerProjectWorkflowAuthorized(
+        pairID: String,
+        projectID: UUID,
+        livePublicKey: String,
+        liveKeyID: String
+    ) -> Bool {
+        guard let viewer = getPairing(id: pairID) else { return false }
+        return viewer.isProjectWorkflowAuthorized(
+            for: projectID,
+            livePublicKey: livePublicKey,
+            liveKeyID: liveKeyID
+        )
+    }
+
+    /// Atomically verifies an immutable legacy-pairing confirmation snapshot against both
+    /// stored pairing state and the viewer's current live authenticated handshake, then
+    /// records both `legacyPairingConfirmation` and `egressAuthorization` bound to that key.
+    @discardableResult
+    public func confirmLegacyPairingAndAuthorizeEgress(
+        _ request: LegacyPairingConfirmationRequest,
+        liveState: LiveEgressClientState
+    ) -> LegacyEgressUpgradeResult {
+        guard var viewer = getPairing(id: request.viewerID) else {
+            return .rejected(.pairingNotFound)
+        }
+        guard viewer.pairingOrigin == nil else {
+            return .rejected(.notEligible)
+        }
+        guard
+            !request.partnerPublicKey.isEmpty,
+            !request.partnerPublicKeyId.isEmpty,
+            !viewer.partnerPublicKey.isEmpty,
+            !viewer.partnerPublicKeyId.isEmpty
+        else {
+            return .rejected(.notEligible)
+        }
+        guard
+            viewer.partnerPublicKey == request.partnerPublicKey,
+            viewer.partnerPublicKeyId == request.partnerPublicKeyId
+        else {
+            return .rejected(.keyChanged)
+        }
+        switch liveState {
+        case .disconnected:
+            return .rejected(.peerNotConnected)
+        case let .connected(liveKey, liveKeyID, supportsEgressClient, liveEpoch):
+            guard liveKey == request.partnerPublicKey, liveKeyID == request.partnerPublicKeyId else {
+                return .rejected(.keyChanged)
+            }
+            guard liveEpoch == request.connectionEpoch else {
+                return .rejected(.sessionChanged)
+            }
+            guard supportsEgressClient, viewer.supportsEgressClient == true else {
+                return .rejected(.peerCapabilityUnavailable)
+            }
+        }
+        viewer.legacyPairingConfirmation = LegacyPairingConfirmation(
+            partnerPublicKey: viewer.partnerPublicKey,
+            partnerPublicKeyId: viewer.partnerPublicKeyId
+        )
+        viewer.egressAuthorization = ViewerEgressAuthorization(
+            partnerPublicKey: viewer.partnerPublicKey,
+            partnerPublicKeyId: viewer.partnerPublicKeyId
+        )
+        updatePairing(viewer)
+        return .authorized
     }
 
     public func localEgressProxyConfig(for hostID: String) -> LocalEgressProxyConfig? {

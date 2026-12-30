@@ -27,7 +27,7 @@
 1. **Host A 目标域名放行策略与上游显式信任**：默认启用 **LLM 预设白名单**（OpenAI / Codex、Google / Antigravity、Anthropic / Claude 及常用 HTTPS 204 测速域名），支持在 Host A 手动追加自定义域名，并提供高级开关 **「允许全部公网域名」**（默认关闭）。当 Host A 通过指定上游代理（如 Host A Surge）转发并希望放开全部域名时，需**显式确认信任该特定上游代理标识**（`scheme://host:port`），更换上游需重新确认，由受信上游负责最终内网拦截。**所有模式下均强制拒绝裸 IP、本地后缀、仅放行 `:443`、防死循环（拒自身 Relay 域名与自身本地出口监听端口）与直连防 SSRF（解析后拦截回环/私网/链路本地及 `198.18.0.0/15` Fake-IP）。**
 2. **Host B 本地代理协议**：**同一固定端口同时支持 HTTP/1.1 `CONNECT` 与 SOCKS5（仅 `CMD=CONNECT` + `ATYP=0x03` 域名）**，通过首字节嗅探分流（`0x05` → SOCKS5，其余 → HTTP `CONNECT`）；两者均强制启用本地用户名/密码鉴权；仅在收到远端成功 `openAck` 后才向本地客户端返回成功响应。
 3. **多远端 Host 端口映射**：**每个启用的远端 Host 绑定独立固定本地端口**（默认从 `17891` 起递增自动分配，支持手改并校验 `1024...65535` 唯一性），直接对应 Surge 多条独立代理节点并原生支持 `fallback` / `url-test` 策略组。
-4. **配对与授权方向（含来源持久化与公钥绑定）**：**沿用现有 Host → Paired Viewer 单向归属模型**——持久化配对来源（`standard` vs `reviewInvitation`），**仅新的普通配对允许授权出口**（历史旧配对 `origin == nil` 保留既有功能，启用出口需重新普通配对，评审邀请永不可授权）；授权显式绑定 `(pairId, partnerPublicKey, partnerPublicKeyId)`，换钥或解除配对时立即自动撤销授权；`peerHello` 仅协商协议能力，握手完成后统一通过 `policyUpdate` 发布单一权威授权状态。
+4. **配对与授权方向（含来源持久化、历史配对二次确认与公钥绑定）**：**沿用现有 Host → Paired Viewer 单向归属模型**——持久化配对来源（`standard` vs `reviewInvitation`），新普通配对在收到对端加密握手声明支持 Mac 出口客户端能力（`supportsEgressClient == true`）后可直接授权，**评审邀请（`reviewInvitation`）永不可授权**；历史旧配对（`pairingOrigin == nil`）默认 Fail-Closed，在当前已认证连接声明支持 Mac 出口客户端能力（`supportsEgressClient == true`）时，历史配对归属由出口机机主在 `Paired Viewers` 通过绑定当前 `(pairId, partnerPublicKey, partnerPublicKeyId, connectionEpoch)` 快照的二次显式确认弹窗显式确认并升级授权（断连、换代、换钥均使未完成确认失效；确认记录独立于 `egressAuthorization` 持久化，不伪造 `pairingOrigin`：撤权后同公钥可免重复弹窗重新启用，换钥或解绑时连同授权与能力一并自动失效）；`peerHello` 仅协商协议能力，握手完成后统一通过 `policyUpdate` 发布单一权威授权状态。
 
 ---
 
@@ -55,7 +55,7 @@ Host B (算力机，运行 Surge):
     ──▶ LocalEgressProxy (actor, 127.0.0.1:<fixedPort>, 强制鉴权 + 防环熔断)
           ├─ 首字节 == 0x05 → SOCKS5 (RFC 1928/1929, 仅 CONNECT + ATYP=0x03)
           └─ 其余           → HTTP/1.1 CONNECT <host>:443
-    ──▶ ViewerEgressMux (actor, 单流 256 KiB 信用窗口, 全局 ≤ 1 MiB / ≤ 16 流)
+    ──▶ ViewerEgressMux (actor, 单流 256 KiB 信用窗口, 全局 ≤ 1 MiB / ≤ 256 流)
     ──▶ ViewerRelayClient → RelayPeerTransport (CXP3 原始附件, 优先级 2)
     ──▶ [现有 CtrlX Relay v2 · 零改动 · E2EE 盲转发]
     ──▶ HostTerminalConnection (Host A 非 MainActor 快路径直派)
@@ -96,9 +96,11 @@ Host B (算力机，运行 Surge):
 | 单块读取上限 | `16 KiB`（自适应大窗口下至多 `32 KiB`） | 贴合 `CXR2` 分块大小，降低延迟抖动与内存占用 |
 | 单流初始信用窗口 | `256 KiB`（受统一 1 MiB 配对预算封顶） | 窗口归零立即暂停该流 `NWConnection.receive()`，由内核 TCP 窗口反压对端 |
 | 窗口回补合并阈值 | 累计写完 `≥ 64 KiB` 发送一次 `windowUpdate` | 避免小包回窗放大 Relay ACK 计数 |
-| 单配对最大并发流 | `16` 条 | 超限直接拒新连接（HTTP `503` / SOCKS5 `0x01`），保护配对资源 |
-| 单配对统一字节与条数预算 | 总未确认发送字节 `≤ 1 MiB` 且在途消息数 `≤ 64` | 消除 16×256 KiB = 4 MiB 超预算风险与小包拥塞；耗尽时暂停所有流读取并按轮询恢复 |
-| 握手超时 | 客户端协议头 `10 s`；远端 `openAck` `15 s` | 防止半开扫描或僵尸连接占满 16 流名额 |
+| 单配对最大并发流 | `256` 条 | 支撑多并发编码 Agent（`agy` / Codex / Claude）与 Surge 连接池；超限直接拒新连接（HTTP `503` / SOCKS5 `0x01`） |
+| 单配对统一字节与条数预算 | 总未确认发送字节 `≤ 1 MiB` 且在途消息数 `≤ 64` | 消除多流合计超配对预算与小包拥塞；空闲流不占预算，耗尽时暂停读取并按轮询恢复 |
+| 入站与单流队列上限 | 配对入站 `2048` 条；单流写队列 `256` 条 | 吸收 256 流并发开关/回窗突发且限制单流写缓冲内存 |
+| 建连与控制消息并发背压 | `.open` / `.openAck` 门控 `32` 路；跨流控制消息 `16` 路轮询并发刷写 | 将稳态主路径门控预算控制在 `112`（`64` `.data` + `32` `.open`/`.openAck` + `16` 路常规控制批），低于 `RelayPeerTransport` `224` 队列上限并为阈值直发 `windowUpdate`、重启过渡期后台关闭及非出口流量预留余量 |
+| 握手超时与保活 | 客户端协议头 `10 s`；远端 `openAck` `15 s`；OS 级 TCP Keepalive（60s/15s×4） | 防止半开扫描与静默僵尸连接长期占槽，同时不误杀长思考静默 SSE/gRPC 流 |
 | 断连 / 撤权 / `epoch` 变化 | 各端观察到事件后 `< 200 ms` 取消全部待拨号任务与活跃 `NWConnection` 并校验 `epoch` + 授权态 | 防止迟到拨号或排队数据继续生效；物理断网检测与 Surge 策略切换另行独立测量 |
 | 收包循环防死锁 | Host/Viewer 收包循环仅做有界顺序投递，绝不等待出口拨号或转发 ACK；拨号与 TCP 写入在独立任务执行 | 保证出口拥塞绝不阻塞键盘输入与控制面 |
 
@@ -172,7 +174,7 @@ Host B (算力机，运行 Surge):
    - `RelayTrafficClass.egress.priority == 2` 且不同 `streamID` 具有独立 `transportOrderingKey`。
 2. **背压、并发与断连**：
    - 256 KiB 信用窗口耗尽时暂停读取，对端回补 `windowUpdate` 后恢复传输，无丢字节、无乱序（大流往返 SHA-256 校验通过）。
-   - 超 16 并发流或全局在途超限触发明确拒绝，不溢出 `RelayPeerTransport` 队列。
+   - 超 `256` 并发流触发明确拒绝（HTTP `503` / SOCKS5 `0x01`）；全局 `1 MiB` 字节或 `64` 条消息预算耗尽时暂停读取背压并在回窗后按轮询恢复，不溢出 `RelayPeerTransport` 队列。
    - 模拟 WebSocket 断连 / `epoch` 变化 / `policyUpdate(authorized: false)` 时，双端在 `< 200 ms` 内关闭全部活跃流且无泄漏。
 3. **同端口双协议与鉴权（Host B `LocalEgressProxy`）**：
    - 同一监听端口同时通过 **HTTP `CONNECT`** 与 **SOCKS5 (`ATYP=0x03`)** 端到端转发测试。

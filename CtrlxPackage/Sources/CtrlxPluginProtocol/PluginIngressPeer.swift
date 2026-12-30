@@ -18,13 +18,25 @@ public struct PluginIngressPeer: Equatable, Sendable {
         public let userID: UInt32
         public let startSeconds: UInt64
         public let startMicroseconds: UInt64
+        public let sessionID: Int32?
+        public let controllingTTY: UInt32?
 
-        public init(processID: Int32, parentProcessID: Int32, userID: UInt32, startSeconds: UInt64, startMicroseconds: UInt64) {
+        public init(
+            processID: Int32,
+            parentProcessID: Int32,
+            userID: UInt32,
+            startSeconds: UInt64,
+            startMicroseconds: UInt64,
+            sessionID: Int32? = nil,
+            controllingTTY: UInt32? = nil
+        ) {
             self.processID = processID
             self.parentProcessID = parentProcessID
             self.userID = userID
             self.startSeconds = startSeconds
             self.startMicroseconds = startMicroseconds
+            self.sessionID = sessionID
+            self.controllingTTY = controllingTTY
         }
 
         public var runtimeID: String {
@@ -45,6 +57,23 @@ public struct PluginIngressPeer: Equatable, Sendable {
 
     public func contains(processID: Int32, runtimeID: String) -> Bool {
         processes.contains { $0.processID == processID && $0.runtimeID == runtimeID }
+    }
+
+    /// Returns the outermost user-owned ancestor in `processes` sharing the caller's
+    /// kernel-verified POSIX session ID and controlling TTY device (e.g. tmux pane shell
+    /// or Terminal tab shell). Returns `nil` when headless/non-TTY so unrelated background
+    /// or GUI processes cannot share terminal ownership.
+    public var controllingTerminalLeader: Process? {
+        guard
+            let caller = processes.first,
+            let tty = caller.controllingTTY,
+            tty != 0,
+            tty != UInt32(bitPattern: -1),
+            let sid = caller.sessionID,
+            sid > 1 else {
+            return nil
+        }
+        return processes.last { $0.sessionID == sid && $0.controllingTTY == tty }
     }
 
     /// Capture while the hook waits for receipt. Recheck the observed chain so

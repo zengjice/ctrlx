@@ -502,14 +502,15 @@
         }
 
         @MainActor
-        private final class DirectoryBox: ObservableObject {
-            @Published var directory: String?
+        @Observable
+        fileprivate final class DirectoryBox {
+            var directory: String?
             init(_ directory: String?) { self.directory = directory }
         }
 
         @MainActor
         private struct DynamicStepModelHost: View {
-            @ObservedObject var box: DirectoryBox
+            let box: DirectoryBox
             let endpoint: AgentWorkflowEndpoint
             let hostID: UUID
             let spec: AgentWorkflowAgentLaunchSpec
@@ -529,7 +530,7 @@
 
         @MainActor
         private struct DynamicAutoCreateHost: View {
-            @ObservedObject var box: DirectoryBox
+            let box: DirectoryBox
             let endpoint: AgentWorkflowEndpoint
             let hostID: UUID
             let role: AgentWorkflowParticipant
@@ -986,11 +987,15 @@
         private final class EffortMenuSelector: NSObject {
             let targetTitle: String
             var selected = false
+            var openedCount = 0
+            var seenTitles: [String] = []
             init(_ targetTitle: String) { self.targetTitle = targetTitle }
 
             @objc
             func opened(_ notification: Notification) {
                 guard let menu = notification.object as? NSMenu else { return }
+                openedCount += 1
+                seenTitles = menu.items.map(\.title)
                 if let index = menu.items.firstIndex(where: { $0.title == targetTitle }) {
                     selected = true
                     menu.performActionForItem(at: index)
@@ -1013,7 +1018,7 @@
                 _ = action("accessibilityPerformShowMenu", on: control)
             }
             try await Task.sleep(for: .milliseconds(50))
-            #expect(selector.selected)
+            #expect(selector.selected, "Expected menu option '\(title)' (opened=\(selector.openedCount), seen=\(selector.seenTitles))")
         }
 
         @Test("R03 (Round 4): Model with empty efforts exposes saved effort for clearing to nil in both Auto-create and Step model sheets while hiding Picker when effort is already nil")
@@ -1168,6 +1173,742 @@
             let hasEffortPicker = element("workflow-autocreate-effort", in: cleanWin) != nil
                 || cleanWin.sheets.contains(where: { element("workflow-autocreate-effort", in: $0) != nil })
             #expect(!hasEffortPicker)
+        }
+
+        @Test("Cross-Host remote Auto-create & bound step models display Host B models, fence rapid A->B->A late responses, and fail closed without Host A fallback")
+        func crossHostRemoteModelsIsolateHostBFenceLateResponsesAndNeverFallBackToHostA() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+
+            let projectID = UUID()
+            let hostA = UUID()
+            let hostB = UUID()
+            let hostOld = UUID()
+            let hostMissing = UUID()
+
+            let engineA = AgentWorkflowLaunchCatalog.Engine(
+                id: "codex",
+                name: "Codex",
+                providers: [.init(id: "openai-a", name: "Account A")],
+                defaultProviderID: nil,
+                supportsLaunchModelSelection: true
+            )
+            let engineB = AgentWorkflowLaunchCatalog.Engine(
+                id: "codex",
+                name: "Codex",
+                providers: [.init(id: "openai-b", name: "Account B")],
+                defaultProviderID: nil,
+                supportsLaunchModelSelection: true
+            )
+            let modelsA: [AgentModelOption] = [
+                .init(id: "gpt-a-only", name: "Model A Only", efforts: ["low"], defaultEffort: "low"),
+            ]
+            let modelsB: [AgentModelOption] = [
+                .init(id: "gpt-b-pro", name: "Model B Pro", efforts: ["medium", "xhigh"], defaultEffort: "xhigh"),
+            ]
+
+            // --- Part 1a: Rapid A -> B switch fences a suspended late Host A response so it never pollutes Host B's models ---
+            var part1aHostAEntered = false
+            var part1aResumeHostA: CheckedContinuation<Void, Never>?
+            var part1aHostBQueries = 0
+            var part1aHostBObservedDir: String?
+            let endpointAB = AgentWorkflowEndpoint(id: "cross-host-ui-a-to-b", name: "Mac A", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostA)
+                switch request.operation {
+                case let .launchCatalog(pluginID, _, _, _):
+                    if pluginID != nil {
+                        part1aHostAEntered = true
+                        await withCheckedContinuation { continuation in
+                            part1aResumeHostA = continuation
+                        }
+                    }
+                    response.launchCatalog = .init(
+                        engines: [engineA],
+                        sessions: [],
+                        models: pluginID == nil ? nil : modelsA
+                    )
+                case let .remoteLaunchModelCatalog(reqProjectID, targetHostID, pluginID, _, _, workingDirectory):
+                    #expect(reqProjectID == projectID)
+                    #expect(targetHostID == hostB)
+                    #expect(pluginID == "codex")
+                    part1aHostBQueries += 1
+                    part1aHostBObservedDir = workingDirectory
+                    response.launchCatalog = .init(engines: [engineB], sessions: [], models: modelsB)
+                default:
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                return response
+            }
+
+            let catalogB = AgentWorkflowLaunchCatalog(engines: [engineB], sessions: [])
+            let statusB = AgentWorkflowProjectCatalog.HostStatus(
+                hostID: hostB,
+                hostName: "Mac B",
+                isConnected: true,
+                isAuthorized: true,
+                launchCatalog: catalogB,
+                supportsRemoteModels: true
+            )
+            let statusOld = AgentWorkflowProjectCatalog.HostStatus(
+                hostID: hostOld,
+                hostName: "Old Mac",
+                isConnected: true,
+                isAuthorized: true,
+                launchCatalog: catalogB,
+                supportsRemoteModels: false
+            )
+            let statusMissing = AgentWorkflowProjectCatalog.HostStatus(
+                hostID: hostMissing,
+                hostName: "Missing Mac",
+                isConnected: true,
+                isAuthorized: false,
+                issue: "Delegation authorization is required on Missing Mac.",
+                launchCatalog: nil,
+                supportsRemoteModels: false
+            )
+
+            let winAB = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            winAB.isReleasedWhenClosed = false
+            winAB.contentView = NSHostingView(rootView: Color.clear.frame(width: 520, height: 560).sheet(isPresented: .constant(true)) {
+                AgentWorkflowAutoCreateRoleView(
+                    endpoint: endpointAB,
+                    hostID: hostA,
+                    role: .init(agentInstanceID: UUID(), name: "Remote Reviewer"),
+                    initial: .init(
+                        pluginID: "codex",
+                        modelSelection: .init(model: "gpt-b-pro", effort: "xhigh"),
+                        destination: .newRoom,
+                        workingDirectory: "/work/shared",
+                        hostID: hostA
+                    ),
+                    workflowWorkingDirectory: "/work/shared",
+                    projectID: projectID,
+                    availableHosts: [
+                        (hostA, "Mac A"),
+                        (hostB, "Mac B"),
+                        (hostOld, "Old Mac"),
+                        (hostMissing, "Missing Mac"),
+                    ],
+                    launchCatalogsByHostID: [hostB: catalogB, hostOld: catalogB],
+                    hostStatusesByID: [hostB: statusB, hostOld: statusOld, hostMissing: statusMissing]
+                ) { _ in }
+            })
+            winAB.orderBack(nil)
+            defer { winAB.close() }
+
+            for _ in 0..<100 where winAB.sheets.isEmpty {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            winAB.sheets.first?.setContentSize(.init(width: 540, height: 920))
+            for _ in 0..<100 where !part1aHostAEntered {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            // Switch from Mac A -> Mac B while Host A's model query is still in-flight!
+            let hostPickerAB = try await waitFor("workflow-autocreate-host", window: winAB, enabled: true)
+            try await selectMenuOption("Mac B", on: hostPickerAB)
+            for _ in 0..<100 where !allTexts(in: winAB).contains("Model B Pro") {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(part1aHostBQueries == 1)
+            #expect(part1aHostBObservedDir == "/work/shared")
+            // Release late Host A response -> must NEVER pollute Host B's displayed model!
+            part1aResumeHostA?.resume()
+            part1aResumeHostA = nil
+            try await Task.sleep(for: .milliseconds(80))
+            let afterLateATexts = allTexts(in: winAB)
+            #expect(afterLateATexts.contains("Model B Pro"))
+            #expect(!afterLateATexts.contains("Model A Only"))
+
+            // --- Part 1b: Rapid B -> A switch fences a suspended late Host B response so it never pollutes Host A's models ---
+            var hostALaunchQueries = 0
+            var hostAModelQueries = 0
+            var hostBEntered = false
+            var resumeHostB: CheckedContinuation<Void, Never>?
+
+            let switchEndpoint = AgentWorkflowEndpoint(id: "cross-host-ui-b-to-a", name: "Mac A", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostA)
+                switch request.operation {
+                case let .launchCatalog(pluginID, _, _, _):
+                    hostALaunchQueries += 1
+                    if pluginID != nil {
+                        hostAModelQueries += 1
+                    }
+                    response.launchCatalog = .init(
+                        engines: [engineA],
+                        sessions: [],
+                        models: pluginID == nil ? nil : modelsA
+                    )
+                case let .remoteLaunchModelCatalog(reqProjectID, targetHostID, pluginID, _, _, _):
+                    #expect(reqProjectID == projectID)
+                    #expect(targetHostID == hostB)
+                    #expect(pluginID == "codex")
+                    hostBEntered = true
+                    await withCheckedContinuation { continuation in
+                        resumeHostB = continuation
+                    }
+                    response.launchCatalog = .init(engines: [engineB], sessions: [], models: modelsB)
+                default:
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                return response
+            }
+
+            let hostView = NSHostingView(rootView: Color.clear.frame(width: 520, height: 560).sheet(isPresented: .constant(true)) {
+                AgentWorkflowAutoCreateRoleView(
+                    endpoint: switchEndpoint,
+                    hostID: hostA,
+                    role: .init(agentInstanceID: UUID(), name: "Remote Reviewer"),
+                    initial: .init(
+                        pluginID: "codex",
+                        modelSelection: .init(model: "gpt-b-pro", effort: "xhigh"),
+                        destination: .newRoom,
+                        workingDirectory: "/work/shared",
+                        hostID: hostB
+                    ),
+                    workflowWorkingDirectory: "/work/shared",
+                    projectID: projectID,
+                    availableHosts: [
+                        (hostA, "Mac A"),
+                        (hostB, "Mac B"),
+                        (hostOld, "Old Mac"),
+                        (hostMissing, "Missing Mac"),
+                    ],
+                    launchCatalogsByHostID: [hostB: catalogB, hostOld: catalogB],
+                    hostStatusesByID: [hostB: statusB, hostOld: statusOld, hostMissing: statusMissing]
+                ) { _ in }
+            })
+            let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = hostView
+            window.orderBack(nil)
+            defer { window.close() }
+
+            for _ in 0..<100 where window.sheets.isEmpty {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            window.sheets.first?.setContentSize(.init(width: 540, height: 920))
+            for _ in 0..<100 where !hostBEntered {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(hostALaunchQueries == 0)
+            // Switch back to Mac A while Host B's remote request is still suspended!
+            let hostPicker = try await waitFor("workflow-autocreate-host", window: window, enabled: true)
+            try await selectMenuOption("Mac A", on: hostPicker)
+            for _ in 0..<100 where hostAModelQueries < 1 {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try await Task.sleep(for: .milliseconds(60))
+            // Now release the late Host B response -> must NEVER pollute Host A's models!
+            resumeHostB?.resume()
+            resumeHostB = nil
+            try await Task.sleep(for: .milliseconds(80))
+            let afterLateBTexts = allTexts(in: window)
+            #expect(afterLateBTexts.contains("Configured · gpt-b-pro"))
+            #expect(!afterLateBTexts.contains("Model B Pro"))
+
+            // --- Part 2: Missing remote base catalog NEVER falls back to Host A's engines/rooms & preserves saved model/effort ---
+            var missingHostAQueries = 0
+            let missingEndpoint = AgentWorkflowEndpoint(id: "missing-remote-cat", name: "Mac A", connected: { true }, supported: { true }) { _ in
+                missingHostAQueries += 1
+                throw AgentWorkflowError("Coordinator A must not be queried when remote Host catalog is missing")
+            }
+            let missingWin = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            missingWin.isReleasedWhenClosed = false
+            missingWin.contentView = NSHostingView(rootView: Color.clear.frame(width: 520, height: 560).sheet(isPresented: .constant(true)) {
+                AgentWorkflowAutoCreateRoleView(
+                    endpoint: missingEndpoint,
+                    hostID: hostA,
+                    role: .init(agentInstanceID: UUID(), name: "Missing Role"),
+                    initial: .init(
+                        pluginID: "codex",
+                        modelSelection: .init(model: "saved-model", effort: "high"),
+                        destination: .newRoom,
+                        workingDirectory: "/work/shared",
+                        hostID: hostMissing
+                    ),
+                    projectID: projectID,
+                    availableHosts: [(hostA, "Mac A"), (hostMissing, "Missing Mac")],
+                    launchCatalogsByHostID: [:],
+                    hostStatusesByID: [hostMissing: statusMissing]
+                ) { _ in }
+            })
+            missingWin.orderBack(nil)
+            defer { missingWin.close() }
+            try await Task.sleep(for: .milliseconds(120))
+            #expect(missingHostAQueries == 0)
+            let missingTexts = allTexts(in: missingWin)
+            #expect(missingTexts.contains { $0.contains("Delegation authorization is required on Missing Mac") })
+            #expect(element("workflow-autocreate-preserved-effort", in: missingWin) != nil
+                || missingWin.sheets.contains(where: { element("workflow-autocreate-preserved-effort", in: $0) != nil }))
+
+            // --- Part 3: Old Participant Host (`supportsRemoteModels == false`) fails closed on step model sheet & preserves saved selection ---
+            var oldHostQueries = 0
+            let oldStepEndpoint = AgentWorkflowEndpoint(id: "old-remote-step", name: "Mac A", connected: { true }, supported: { true }) { _ in
+                oldHostQueries += 1
+                throw AgentWorkflowError("Must not query Host A for unsupported remote Host")
+            }
+            let savedStepOverride = AgentModelSelection(model: "saved-remote-model", effort: "high")
+            var boundStepSelection: AgentModelSelection? = savedStepOverride
+            let remoteInstanceOld = AgentWorkflowInstance(
+                hostID: hostOld,
+                pluginID: "codex",
+                processID: 55,
+                processRuntimeID: "rt-old",
+                workspacePane: .init(serverID: "srv-old", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%5",
+                conversationID: "conv-old",
+                displayName: "Old Agent",
+                workingDirectory: "/work/shared",
+                capabilities: .init(maximumInputBytes: 100_000),
+                readiness: .ready
+            )
+            let oldStepWin = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 420), styleMask: .titled, backing: .buffered, defer: false)
+            oldStepWin.isReleasedWhenClosed = false
+            oldStepWin.contentView = NSHostingView(rootView: AgentWorkflowModelSettings(
+                endpoint: oldStepEndpoint,
+                hostID: hostA,
+                projectID: projectID,
+                instance: remoteInstanceOld,
+                remoteHostStatus: statusOld,
+                selection: Binding(get: { boundStepSelection }, set: { boundStepSelection = $0 })
+            ).padding())
+            oldStepWin.orderBack(nil)
+            defer { oldStepWin.close() }
+
+            #expect(action("accessibilityPerformPress", on: try await waitFor("workflow-model-open", window: oldStepWin, enabled: true)))
+            _ = try await waitFor("workflow-step-preserved-selection", window: oldStepWin)
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(oldHostQueries == 0)
+            #expect(boundStepSelection == savedStepOverride)
+            let oldTexts = allTexts(in: oldStepWin)
+            #expect(oldTexts.contains { $0.contains("Update CtrlX on Old Mac") })
+        }
+
+        @Test("Round 1 Review (#2/#3/#4/#5): Host switch keeps Auto provider without leaking Host A default, same-process conversation switch rejects stale snapshot, same-scope refresh failure disables Apply while preserving draft, and missing status emits zero RPCs")
+        func round1ReviewFixesProviderAutoHostSwitchConversationDriftRefreshFailureAndCapabilityGate() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+
+            let projectID = UUID()
+            let hostA = UUID()
+            let hostB = UUID()
+
+            // --- #2: New role on A (defaultProviderID = "openai:c1") switched to B (dir bound to "openai:c2") keeps providerID == nil ---
+            let engineA = AgentWorkflowLaunchCatalog.Engine(
+                id: "codex",
+                name: "Codex",
+                providers: [.init(id: "openai:c1", name: "Account C1")],
+                defaultProviderID: "openai:c1",
+                supportsLaunchModelSelection: true
+            )
+            let engineB = AgentWorkflowLaunchCatalog.Engine(
+                id: "codex",
+                name: "Codex",
+                providers: [.init(id: "openai:c2", name: "Account C2")],
+                defaultProviderID: "openai:c2",
+                supportsLaunchModelSelection: true
+            )
+            let modelsA: [AgentModelOption] = [.init(id: "model-a-c1", name: "Model A C1", efforts: ["low"], defaultEffort: "low")]
+            let modelsBDir: [AgentModelOption] = [.init(id: "model-b-c2", name: "Model B Dir C2", efforts: ["high"], defaultEffort: "high")]
+            let catalogB = AgentWorkflowLaunchCatalog(engines: [engineB], sessions: [])
+            let statusB = AgentWorkflowProjectCatalog.HostStatus(
+                hostID: hostB,
+                hostName: "Mac B",
+                isConnected: true,
+                isAuthorized: true,
+                launchCatalog: catalogB,
+                supportsRemoteModels: true
+            )
+
+            var observedAProviderIDs: [String?] = []
+            var observedBProviderIDs: [String?] = []
+            var observedBDirs: [String?] = []
+            var savedNewRoleSpec: AgentWorkflowAgentLaunchSpec?
+            let endpointNewRole = AgentWorkflowEndpoint(id: "r1-provider-auto", name: "Mac A", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostA)
+                switch request.operation {
+                case let .launchCatalog(pluginID, providerID, _, _):
+                    if pluginID != nil {
+                        observedAProviderIDs.append(providerID)
+                    }
+                    response.launchCatalog = .init(engines: [engineA], sessions: [], models: pluginID == nil ? nil : modelsA)
+                case let .remoteLaunchModelCatalog(_, targetHostID, _, providerID, _, dir):
+                    #expect(targetHostID == hostB)
+                    observedBProviderIDs.append(providerID)
+                    observedBDirs.append(dir)
+                    response.launchCatalog = .init(
+                        engines: [engineB],
+                        sessions: [],
+                        models: providerID == nil ? modelsBDir : []
+                    )
+                default:
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                return response
+            }
+            let win2 = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            win2.isReleasedWhenClosed = false
+            win2.contentView = NSHostingView(rootView: Color.clear.frame(width: 520, height: 560).sheet(isPresented: .constant(true)) {
+                AgentWorkflowAutoCreateRoleView(
+                    endpoint: endpointNewRole,
+                    hostID: hostA,
+                    role: .init(agentInstanceID: UUID(), name: "Reviewer"),
+                    initial: nil,
+                    workflowWorkingDirectory: "/work/shared",
+                    projectID: projectID,
+                    availableHosts: [(hostA, "Mac A"), (hostB, "Mac B")],
+                    launchCatalogsByHostID: [hostB: catalogB],
+                    hostStatusesByID: [hostB: statusB]
+                ) { savedNewRoleSpec = $0 }
+            })
+            win2.orderBack(nil)
+            defer { win2.close() }
+
+            for _ in 0..<100 where win2.sheets.isEmpty {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            win2.sheets.first?.setContentSize(.init(width: 540, height: 920))
+            for _ in 0..<100 where observedAProviderIDs.isEmpty {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(!observedAProviderIDs.isEmpty && observedAProviderIDs.allSatisfy { $0 == nil })
+
+            let hostPicker2 = try await waitFor("workflow-autocreate-host", window: win2, enabled: true)
+            try await selectMenuOption("Mac B", on: hostPicker2)
+            for _ in 0..<100 where observedBProviderIDs.isEmpty {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(!observedBProviderIDs.isEmpty && observedBProviderIDs.allSatisfy { $0 == nil })
+            #expect(!observedBDirs.isEmpty && observedBDirs.allSatisfy { $0 == "/work/shared" })
+            let saveBtn2 = try await waitFor("workflow-autocreate-save", window: win2, enabled: true)
+            #expect(action("accessibilityPerformPress", on: saveBtn2))
+            for _ in 0..<100 where savedNewRoleSpec == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(savedNewRoleSpec?.hostID == hostB)
+            #expect(savedNewRoleSpec?.providerID == nil)
+
+            // Also verify switching Host on an existing spec with explicit Host A provider clears Host A's providerID,
+            // while saving on Host A without switching preserves the explicit saved providerID.
+            var savedExplicitPreserved: AgentWorkflowAgentLaunchSpec?
+            let win2Preserve = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            win2Preserve.isReleasedWhenClosed = false
+            win2Preserve.contentView = NSHostingView(rootView: Color.clear.frame(width: 520, height: 560).sheet(isPresented: .constant(true)) {
+                AgentWorkflowAutoCreateRoleView(
+                    endpoint: endpointNewRole,
+                    hostID: hostA,
+                    role: .init(agentInstanceID: UUID(), name: "Local Reviewer"),
+                    initial: .init(
+                        pluginID: "codex",
+                        providerID: "openai:c1",
+                        destination: .newRoom,
+                        workingDirectory: "/work/shared",
+                        hostID: hostA
+                    ),
+                    workflowWorkingDirectory: "/work/shared",
+                    projectID: projectID,
+                    availableHosts: [(hostA, "Mac A"), (hostB, "Mac B")],
+                    launchCatalogsByHostID: [hostB: catalogB],
+                    hostStatusesByID: [hostB: statusB]
+                ) { savedExplicitPreserved = $0 }
+            })
+            win2Preserve.orderBack(nil)
+            defer { win2Preserve.close() }
+            let saveBtnPreserve = try await waitFor("workflow-autocreate-save", window: win2Preserve, enabled: true)
+            #expect(action("accessibilityPerformPress", on: saveBtnPreserve))
+            for _ in 0..<100 where savedExplicitPreserved == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(savedExplicitPreserved?.providerID == "openai:c1")
+
+            var switchedExplicitQueryProviders: [String?] = []
+            var savedSwitchedExplicit: AgentWorkflowAgentLaunchSpec?
+            let endpointSwitchExplicit = AgentWorkflowEndpoint(id: "r1-provider-clear", name: "Mac A", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostA)
+                switch request.operation {
+                case let .launchCatalog(pluginID, _, _, _):
+                    response.launchCatalog = .init(engines: [engineA], sessions: [], models: pluginID == nil ? nil : modelsA)
+                case let .remoteLaunchModelCatalog(_, _, _, providerID, _, _):
+                    switchedExplicitQueryProviders.append(providerID)
+                    response.launchCatalog = .init(engines: [engineB], sessions: [], models: modelsBDir)
+                default:
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                return response
+            }
+            let win2Switch = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            win2Switch.isReleasedWhenClosed = false
+            win2Switch.contentView = NSHostingView(rootView: Color.clear.frame(width: 520, height: 560).sheet(isPresented: .constant(true)) {
+                AgentWorkflowAutoCreateRoleView(
+                    endpoint: endpointSwitchExplicit,
+                    hostID: hostA,
+                    role: .init(agentInstanceID: UUID(), name: "Moved Reviewer"),
+                    initial: .init(
+                        pluginID: "codex",
+                        providerID: "openai:c1",
+                        destination: .newRoom,
+                        workingDirectory: "/work/shared",
+                        hostID: hostA
+                    ),
+                    workflowWorkingDirectory: "/work/shared",
+                    projectID: projectID,
+                    availableHosts: [(hostA, "Mac A"), (hostB, "Mac B")],
+                    launchCatalogsByHostID: [hostB: catalogB],
+                    hostStatusesByID: [hostB: statusB]
+                ) { savedSwitchedExplicit = $0 }
+            })
+            win2Switch.orderBack(nil)
+            defer { win2Switch.close() }
+            for _ in 0..<100 where win2Switch.sheets.isEmpty {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            win2Switch.sheets.first?.setContentSize(.init(width: 540, height: 920))
+            let hostPicker2Switch = try await waitFor("workflow-autocreate-host", window: win2Switch, enabled: true)
+            try await selectMenuOption("Mac B", on: hostPicker2Switch)
+            for _ in 0..<100 where switchedExplicitQueryProviders.isEmpty {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(!switchedExplicitQueryProviders.isEmpty && switchedExplicitQueryProviders.allSatisfy { $0 == nil })
+            let saveBtnSwitch = try await waitFor("workflow-autocreate-save", window: win2Switch, enabled: true)
+            #expect(action("accessibilityPerformPress", on: saveBtnSwitch))
+            for _ in 0..<100 where savedSwitchedExplicit == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(savedSwitchedExplicit?.hostID == hostB)
+            #expect(savedSwitchedExplicit?.providerID == nil)
+
+            // --- #3: Same-process conversation switch (same runtimeID, conv-X -> conv-Y) is rejected in step model sheet ---
+            let remoteInstConvX = AgentWorkflowInstance(
+                hostID: hostB,
+                pluginID: "codex",
+                processID: 88,
+                processRuntimeID: "rt-same",
+                workspacePane: .init(serverID: "srv-b", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%8",
+                conversationID: "conv-X",
+                displayName: "Agent B",
+                workingDirectory: "/work/shared",
+                capabilities: .init(maximumInputBytes: 100_000),
+                readiness: .ready
+            )
+            var sentExpectedConversation: String?
+            var convSelection: AgentModelSelection? = .init(model: "saved-x", effort: "high")
+            let convEndpoint = AgentWorkflowEndpoint(id: "r1-conv-drift", name: "Mac A", connected: { true }, supported: { true }) { request in
+                guard case let .remoteInstanceModels(_, _, _, _, expectedConv) = request.operation else {
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                sentExpectedConversation = expectedConv
+                var response = AgentWorkflowResponse(hostID: hostA)
+                response.modelSnapshot = .init(
+                    runtimeID: "rt-same",
+                    models: modelsBDir,
+                    selection: .init(model: "model-b-c2", effort: "high"),
+                    unavailableReason: nil,
+                    conversationID: "conv-Y"
+                )
+                return response
+            }
+            let win3 = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 420), styleMask: .titled, backing: .buffered, defer: false)
+            win3.isReleasedWhenClosed = false
+            win3.contentView = NSHostingView(rootView: AgentWorkflowModelSettings(
+                endpoint: convEndpoint,
+                hostID: hostA,
+                projectID: projectID,
+                instance: remoteInstConvX,
+                remoteHostStatus: statusB,
+                selection: Binding(get: { convSelection }, set: { convSelection = $0 })
+            ).padding())
+            win3.orderBack(nil)
+            defer { win3.close() }
+            #expect(action("accessibilityPerformPress", on: try await waitFor("workflow-model-open", window: win3, enabled: true)))
+            for _ in 0..<100 where sentExpectedConversation == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(sentExpectedConversation == "conv-X")
+            _ = try await waitFor("workflow-step-preserved-selection", window: win3)
+            _ = try await waitFor("workflow-model-apply", window: win3, enabled: false)
+            #expect(allTexts(in: win3).contains { $0.contains("The Agent changed") })
+
+            // --- #4a: Same-scope `Refresh models` failure on bound step model disables Apply & preserves saved selection ---
+            var failNextRefresh = false
+            var refreshCalls = 0
+            var refreshSelection: AgentModelSelection? = .init(model: "model-b-c2", effort: "high")
+            let refreshStepEndpoint = AgentWorkflowEndpoint(id: "r1-refresh-fail-step", name: "Mac A", connected: { true }, supported: { true }) { request in
+                guard case .remoteInstanceModels = request.operation else {
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                refreshCalls += 1
+                if failNextRefresh {
+                    throw AgentWorkflowError("Host B went offline")
+                }
+                var response = AgentWorkflowResponse(hostID: hostA)
+                response.modelSnapshot = .init(
+                    runtimeID: "rt-same",
+                    models: modelsBDir,
+                    selection: .init(model: "model-b-c2", effort: "high"),
+                    unavailableReason: nil,
+                    conversationID: "conv-X"
+                )
+                return response
+            }
+            let win4a = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 420), styleMask: .titled, backing: .buffered, defer: false)
+            win4a.isReleasedWhenClosed = false
+            win4a.contentView = NSHostingView(rootView: AgentWorkflowModelSettings(
+                endpoint: refreshStepEndpoint,
+                hostID: hostA,
+                projectID: projectID,
+                instance: remoteInstConvX,
+                remoteHostStatus: statusB,
+                selection: Binding(get: { refreshSelection }, set: { refreshSelection = $0 })
+            ).padding())
+            win4a.orderBack(nil)
+            defer { win4a.close() }
+            #expect(action("accessibilityPerformPress", on: try await waitFor("workflow-model-open", window: win4a, enabled: true)))
+            _ = try await waitFor("workflow-model-apply", window: win4a, enabled: true)
+            #expect(refreshCalls == 1)
+
+            failNextRefresh = true
+            let stepRefreshBtn = try await waitFor("workflow-step-refresh-models", window: win4a, enabled: true)
+            #expect(action("accessibilityPerformPress", on: stepRefreshBtn))
+            for _ in 0..<100 where refreshCalls < 2 {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            _ = try await waitFor("workflow-model-apply", window: win4a, enabled: false)
+            _ = try await waitFor("workflow-step-preserved-selection", window: win4a)
+            #expect(allTexts(in: win4a).contains { $0.contains("Host B went offline") })
+            #expect(refreshSelection == .init(model: "model-b-c2", effort: "high"))
+
+            // --- #4b (Sibling): Same-scope `Refresh models` failure on Auto-create clears stale models & preserves effort ---
+            var failAutoRefresh = false
+            var autoRefreshCalls = 0
+            let autoRefreshEndpoint = AgentWorkflowEndpoint(id: "r1-refresh-fail-auto", name: "Mac A", connected: { true }, supported: { true }) { request in
+                guard case .remoteLaunchModelCatalog = request.operation else {
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                autoRefreshCalls += 1
+                if failAutoRefresh {
+                    throw AgentWorkflowError("Delegation revoked during refresh")
+                }
+                var response = AgentWorkflowResponse(hostID: hostA)
+                response.launchCatalog = .init(engines: [engineB], sessions: [], models: modelsBDir)
+                return response
+            }
+            let win4b = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            win4b.isReleasedWhenClosed = false
+            win4b.contentView = NSHostingView(rootView: Color.clear.frame(width: 520, height: 560).sheet(isPresented: .constant(true)) {
+                AgentWorkflowAutoCreateRoleView(
+                    endpoint: autoRefreshEndpoint,
+                    hostID: hostA,
+                    role: .init(agentInstanceID: UUID(), name: "Remote Reviewer"),
+                    initial: .init(
+                        pluginID: "codex",
+                        modelSelection: .init(model: "model-b-c2", effort: "high"),
+                        destination: .newRoom,
+                        workingDirectory: "/work/shared",
+                        hostID: hostB
+                    ),
+                    projectID: projectID,
+                    availableHosts: [(hostA, "Mac A"), (hostB, "Mac B")],
+                    launchCatalogsByHostID: [hostB: catalogB],
+                    hostStatusesByID: [hostB: statusB]
+                ) { _ in }
+            })
+            win4b.orderBack(nil)
+            defer { win4b.close() }
+            for _ in 0..<100 where !allTexts(in: win4b).contains("Model B Dir C2") {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(autoRefreshCalls == 1)
+
+            failAutoRefresh = true
+            let autoRefreshBtn = try await waitFor("workflow-autocreate-refresh-models", window: win4b, enabled: true)
+            #expect(action("accessibilityPerformPress", on: autoRefreshBtn))
+            for _ in 0..<100 where autoRefreshCalls < 2 {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            for _ in 0..<100 where allTexts(in: win4b).contains("Model B Dir C2") {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(!allTexts(in: win4b).contains("Model B Dir C2"))
+            #expect(element("workflow-autocreate-preserved-effort", in: win4b) != nil
+                || win4b.sheets.contains(where: { element("workflow-autocreate-preserved-effort", in: $0) != nil }))
+
+            // --- #5: Missing `remoteHostStatus` / `hostStatusesByID` & endpoint lacking `supportsRemoteModels` emit ZERO RPCs ---
+            var missingStatusRPCs = 0
+            let zeroRPCEndpoint = AgentWorkflowEndpoint(id: "r1-zero-rpc", name: "Mac A", connected: { true }, supported: { true }) { _ in
+                missingStatusRPCs += 1
+                throw AgentWorkflowError("Must not send RPC when remote Host status is missing")
+            }
+            var missingStepSelection: AgentModelSelection? = .init(model: "saved-b", effort: "high")
+            let win5a = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 420), styleMask: .titled, backing: .buffered, defer: false)
+            win5a.isReleasedWhenClosed = false
+            win5a.contentView = NSHostingView(rootView: AgentWorkflowModelSettings(
+                endpoint: zeroRPCEndpoint,
+                hostID: hostA,
+                projectID: projectID,
+                instance: remoteInstConvX,
+                remoteHostStatus: nil,
+                selection: Binding(get: { missingStepSelection }, set: { missingStepSelection = $0 })
+            ).padding())
+            win5a.orderBack(nil)
+            defer { win5a.close() }
+            #expect(action("accessibilityPerformPress", on: try await waitFor("workflow-model-open", window: win5a, enabled: true)))
+            _ = try await waitFor("workflow-step-preserved-selection", window: win5a)
+            _ = try await waitFor("workflow-model-apply", window: win5a, enabled: false)
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(missingStatusRPCs == 0)
+
+            let win5b = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 520, height: 560), styleMask: .titled, backing: .buffered, defer: false)
+            win5b.isReleasedWhenClosed = false
+            win5b.contentView = NSHostingView(rootView: Color.clear.frame(width: 520, height: 560).sheet(isPresented: .constant(true)) {
+                AgentWorkflowAutoCreateRoleView(
+                    endpoint: zeroRPCEndpoint,
+                    hostID: hostA,
+                    role: .init(agentInstanceID: UUID(), name: "No Status Role"),
+                    initial: .init(
+                        pluginID: "codex",
+                        modelSelection: .init(model: "saved-b", effort: "high"),
+                        destination: .newRoom,
+                        workingDirectory: "/work/shared",
+                        hostID: hostB
+                    ),
+                    projectID: projectID,
+                    availableHosts: [(hostA, "Mac A"), (hostB, "Mac B")],
+                    launchCatalogsByHostID: [hostB: catalogB],
+                    hostStatusesByID: [:]
+                ) { _ in }
+            })
+            win5b.orderBack(nil)
+            defer { win5b.close() }
+            try await Task.sleep(for: .milliseconds(120))
+            #expect(missingStatusRPCs == 0)
+            #expect(element("workflow-autocreate-preserved-effort", in: win5b) != nil
+                || win5b.sheets.contains(where: { element("workflow-autocreate-preserved-effort", in: $0) != nil }))
+
+            var oldEndpointRPCs = 0
+            let oldCoordinatorEndpoint = AgentWorkflowEndpoint(
+                id: "r1-old-coord",
+                name: "Old Coord",
+                connected: { true },
+                supported: { true },
+                supportsRemoteModels: { false }
+            ) { _ in
+                oldEndpointRPCs += 1
+                return AgentWorkflowResponse(hostID: hostA)
+            }
+            await #expect(throws: AgentWorkflowError.self) {
+                _ = try await oldCoordinatorEndpoint.request(
+                    .remoteLaunchModelCatalog(projectID: projectID, targetHostID: hostB, pluginID: "codex", providerID: nil, refresh: false),
+                    hostID: hostA
+                )
+            }
+            await #expect(throws: AgentWorkflowError.self) {
+                _ = try await oldCoordinatorEndpoint.request(
+                    .remoteInstanceModels(projectID: projectID, targetHostID: hostB, instanceID: remoteInstConvX.id, refresh: false, expectedConversationID: "conv-X"),
+                    hostID: hostA
+                )
+            }
+            #expect(oldEndpointRPCs == 0)
         }
     }
 #endif

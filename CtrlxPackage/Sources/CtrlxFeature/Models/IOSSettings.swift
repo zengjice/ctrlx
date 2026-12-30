@@ -80,7 +80,9 @@
             case expandedHostIDs
             case collapsedByHostIDs
             case isRecentRoomsSectionCollapsed
+            case recentRoomsRetention
             case roomVisitHistory
+            case primaryProjectHostPairID
         }
 
         // MARK: - Dependencies
@@ -118,6 +120,11 @@
                 savePairedHosts()
                 updateQuickPhraseSyncPairings()
             }
+        }
+
+        /// Designated Primary Mac Host pair ID for Workspace Projects in self-hosted `open` Relay mode.
+        public var primaryProjectHostPairID: String? {
+            didSet { preferences.setString(primaryProjectHostPairID, Keys.primaryProjectHostPairID) }
         }
 
         /// Viewer-local session order, isolated by remote host pair ID.
@@ -216,6 +223,11 @@
             didSet { preferences.setBool(isRecentRoomsSectionCollapsed, Keys.isRecentRoomsSectionCollapsed) }
         }
 
+        /// How long inactive rooms stay in the Recent section on this device.
+        public var recentRoomsRetention: RecentRoomsRetention = .defaultValue {
+            didSet { preferences.setString(recentRoomsRetention.rawValue, Keys.recentRoomsRetention) }
+        }
+
         /// Device-local visit timestamps used for anti-jitter in the Recent section.
         public private(set) var roomVisitHistory = RoomVisitHistory() {
             didSet { preferences.setData(roomVisitHistory.encoded(), Keys.roomVisitHistory) }
@@ -293,11 +305,15 @@
 
             // Load paired hosts
             self.pairedHosts = loadPairedHosts()
+            self.primaryProjectHostPairID = preferences.string(Keys.primaryProjectHostPairID)
             self.remoteSessionOrderByHost = loadRemoteSessionOrder()
             self.roomGroupingMode = RoomGroupingMode(rawValue: preferences.string(Keys.roomGroupingMode) ?? "") ?? .activityFirst
             self.expandedHostIDs = loadStringSet(for: Keys.expandedHostIDs)
             self.collapsedByHostIDs = loadStringSet(for: Keys.collapsedByHostIDs)
             self.isRecentRoomsSectionCollapsed = preferences.optionalBool(Keys.isRecentRoomsSectionCollapsed) ?? false
+            self.recentRoomsRetention = RecentRoomsRetention(
+                rawValue: preferences.string(Keys.recentRoomsRetention) ?? ""
+            ) ?? .defaultValue
             self.roomVisitHistory = RoomVisitHistory.decoded(from: preferences.data(Keys.roomVisitHistory))
 
             // didSet doesn't fire during init, so refresh the App Group mirror

@@ -389,7 +389,9 @@ final public class PairingManager {
             supportsStableAgentNotifications: sameKey ? viewer.supportsStableAgentNotifications : nil,
             supportsEgressClient: sameKey ? viewer.supportsEgressClient : nil,
             pairingOrigin: viewer.pairingOrigin,
-            egressAuthorization: sameKey ? viewer.egressAuthorization : nil
+            legacyPairingConfirmation: sameKey ? viewer.legacyPairingConfirmation : nil,
+            egressAuthorization: sameKey ? viewer.egressAuthorization : nil,
+            projectWorkflowAuthorization: sameKey ? viewer.projectWorkflowAuthorization : nil
         )
         settings.updatePairing(viewer)
         logger.info("Partner public key updated for E2EE", metadata: ["deviceId": "\(deviceId)"])

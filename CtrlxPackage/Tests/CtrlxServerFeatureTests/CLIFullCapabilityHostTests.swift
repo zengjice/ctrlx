@@ -1105,8 +1105,13 @@ struct CLIFullCapabilityHostTests {
             "notes.patch", "notes.thumbnail",
             "orbie.workflows.invocations", "orbie.workflows.text", "orbie.workflows.backgroundResult",
             "events.subscribe", "terminal.stream", "plugin.logs.stream",
+            "build.acquire", "build.release", "build.status", "build.list",
+            "build.cancel", "build.config.get", "build.config.set", "build.clear_completed",
         ] {
             #expect(methods.contains(method), "Missing capability: \(method)")
+        }
+        for removed in ["build.submit", "build.wait", "build.logs", "build.logs.stream", "build.run.stdio"] {
+            #expect(!methods.contains(removed), "Legacy build method should be removed: \(removed)")
         }
     }
 

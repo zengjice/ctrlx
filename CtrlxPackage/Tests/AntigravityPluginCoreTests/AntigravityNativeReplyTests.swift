@@ -883,6 +883,230 @@ struct AntigravityNativeReplyTests {
         }
         await core.shutdown()
     }
+
+    @Test(
+        "backgroundReplyStatus positively proves active background work and rejects fake-busy errors, later user turns, truncation, and killed sessions",
+        arguments: [
+            "idleNotFullyIdleWithRunningStep",
+            "idleNotFullyIdleWithWaitingStepsFlag",
+            "idleNotFullyIdleWithActiveChild",
+            "emptySavedReplyWithRunningStep",
+            "nonEmptySavedReplyMismatchRejected",
+            "killedRunningChildRejected",
+            "killedNotFullyIdleChildRejected",
+            "fakeBusyNotFullyIdleChildWithoutActiveStepsRejected",
+            "liveNotFullyIdleChildWithRunningStepAccepted",
+            "liveNotFullyIdleChildWithWaitingStepsAccepted",
+            "runningWithFlushedTranscript",
+            "runningWithInFlightTailStep",
+            "runningWithUnflushedNewUserInput",
+            "fakeBusyOmittedTerminalError",
+            "fakeBusyInlineTerminalError",
+            "fakeBusyNoActiveSteps",
+            "fakeBusyMissingStepsDB",
+            "runningLaterExplicitTurn",
+            "notFullyIdleLaterExplicitTurn",
+            "truncatedTranscript",
+            "killedWhileRunning",
+        ]
+    )
+    func backgroundReplyStatusDistinguishesActiveBackgroundWorkFromFakeBusyAndSuperseded(scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-active-bg-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID().uuidString.lowercased()
+        let log = root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript_full.jsonl")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        var savedReply = "Waiting on background unit tests"
+        var rows: [[String: Any]] = [
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nImplement\n</USER_REQUEST>"],
+            ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": savedReply, "tool_calls": []],
+        ]
+        var summaryStatus = "CASCADE_RUN_STATUS_IDLE"
+        let notFullyIdle = 1
+        var stepCount = 2
+        var killed = 0
+        var hasWaitingSteps = 0
+        var childConfig: (status: String, notFullyIdle: Int, killed: Int, hasWaitingSteps: Int, steps: [(Int, Int, Int)]?)?
+        var createStepsDB = true
+        var nativeSteps: [(Int, Int, Int)] = [(0, 14, 3), (1, 15, 3)]
+        var truncate = false
+
+        switch scenario {
+        case "idleNotFullyIdleWithRunningStep":
+            nativeSteps = [(0, 14, 3), (1, 132, 2), (2, 15, 3)]
+            rows = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nImplement\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "task-1"],
+                ["step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": savedReply, "tool_calls": []],
+            ]
+            stepCount = 3
+        case "idleNotFullyIdleWithWaitingStepsFlag":
+            hasWaitingSteps = 1
+            createStepsDB = false
+        case "idleNotFullyIdleWithActiveChild":
+            childConfig = ("CASCADE_RUN_STATUS_RUNNING", 1, 0, 0, nil)
+            createStepsDB = false
+        case "emptySavedReplyWithRunningStep":
+            savedReply = ""
+            rows = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nImplement\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "task-1"],
+            ]
+            nativeSteps = [(0, 14, 3), (1, 132, 2)]
+            stepCount = 2
+        case "nonEmptySavedReplyMismatchRejected":
+            savedReply = "Different stale reply"
+            nativeSteps = [(0, 14, 3), (1, 132, 2), (2, 15, 3)]
+            rows = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nImplement\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "task-1"],
+                ["step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Waiting on background unit tests", "tool_calls": []],
+            ]
+            stepCount = 3
+        case "killedRunningChildRejected":
+            childConfig = ("CASCADE_RUN_STATUS_RUNNING", 1, 1, 0, nil)
+            createStepsDB = false
+        case "killedNotFullyIdleChildRejected":
+            childConfig = ("CASCADE_RUN_STATUS_IDLE", 1, 1, 1, [(0, 132, 2)])
+            createStepsDB = false
+        case "fakeBusyNotFullyIdleChildWithoutActiveStepsRejected":
+            childConfig = ("CASCADE_RUN_STATUS_IDLE", 1, 0, 0, [(0, 14, 3), (1, 17, 3)])
+            createStepsDB = false
+        case "liveNotFullyIdleChildWithRunningStepAccepted":
+            childConfig = ("CASCADE_RUN_STATUS_IDLE", 1, 0, 0, [(0, 14, 3), (1, 132, 2)])
+            createStepsDB = false
+        case "liveNotFullyIdleChildWithWaitingStepsAccepted":
+            childConfig = ("CASCADE_RUN_STATUS_IDLE", 1, 0, 1, nil)
+            createStepsDB = false
+        case "runningWithFlushedTranscript":
+            summaryStatus = "CASCADE_RUN_STATUS_RUNNING"
+            rows.append(["step_index": 2, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "checking"])
+            stepCount = 3
+        case "runningWithInFlightTailStep":
+            summaryStatus = "CASCADE_RUN_STATUS_RUNNING"
+            stepCount = 3
+            nativeSteps.append((2, 132, 2))
+        case "runningWithUnflushedNewUserInput":
+            summaryStatus = "CASCADE_RUN_STATUS_RUNNING"
+            stepCount = 3
+            nativeSteps.append((2, 14, 2))
+        case "fakeBusyOmittedTerminalError":
+            stepCount = 3
+            nativeSteps.append((2, 17, 3))
+        case "fakeBusyInlineTerminalError":
+            rows.append(["step_index": 2, "type": "ERROR", "source": "MODEL", "status": "DONE", "content": "EOF"])
+            stepCount = 3
+            nativeSteps.append((2, 17, 3))
+        case "fakeBusyNoActiveSteps":
+            nativeSteps = [(0, 14, 3), (1, 15, 3)]
+        case "fakeBusyMissingStepsDB":
+            createStepsDB = false
+        case "runningLaterExplicitTurn":
+            summaryStatus = "CASCADE_RUN_STATUS_RUNNING"
+            rows.append(["step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nContinue manually\n</USER_REQUEST>"])
+            stepCount = 3
+            nativeSteps.append((2, 14, 3))
+        case "notFullyIdleLaterExplicitTurn":
+            rows.append(["step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nContinue manually\n</USER_REQUEST>"])
+            stepCount = 3
+            nativeSteps = [(0, 14, 3), (1, 132, 2), (2, 14, 3)]
+        case "truncatedTranscript":
+            summaryStatus = "CASCADE_RUN_STATUS_RUNNING"
+            truncate = true
+        case "killedWhileRunning":
+            summaryStatus = "CASCADE_RUN_STATUS_RUNNING"
+            killed = 1
+        default:
+            break
+        }
+
+        var data = try rows.reduce(into: Data()) { buf, row in
+            try buf.append(JSONSerialization.data(withJSONObject: row))
+            buf.append(10)
+        }
+        if truncate, !data.isEmpty {
+            data.removeLast()
+        }
+        try data.write(to: log)
+
+        var summaryDB: OpaquePointer?
+        try #require(sqlite3_open(root.appendingPathComponent("conversation_summaries.db").path, &summaryDB) == SQLITE_OK)
+        defer { sqlite3_close(summaryDB) }
+        try #require(sqlite3_exec(
+            summaryDB,
+            """
+            CREATE TABLE conversation_summaries(
+                conversation_id,status,not_fully_idle,step_count,last_modified_time,killed,has_waiting_steps,parent_conversation_id
+            );
+            INSERT INTO conversation_summaries VALUES('\(id)','\(summaryStatus)',\(notFullyIdle),\(stepCount),'rev-1',\(killed),\(hasWaitingSteps),'');
+            """,
+            nil, nil, nil
+        ) == SQLITE_OK)
+        if let childConfig {
+            let childID = UUID().uuidString.lowercased()
+            try #require(sqlite3_exec(
+                summaryDB,
+                "INSERT INTO conversation_summaries VALUES('\(childID)','\(childConfig.status)',\(childConfig.notFullyIdle),1,'rev-c',\(childConfig.killed),\(childConfig.hasWaitingSteps),'\(id)');",
+                nil, nil, nil
+            ) == SQLITE_OK)
+            if let childSteps = childConfig.steps {
+                let childDBPath = root.appendingPathComponent("conversations/\(childID).db")
+                try FileManager.default.createDirectory(at: childDBPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+                var childDB: OpaquePointer?
+                try #require(sqlite3_open(childDBPath.path, &childDB) == SQLITE_OK)
+                defer { sqlite3_close(childDB) }
+                try #require(sqlite3_exec(childDB, "CREATE TABLE steps(idx,step_type,status);", nil, nil, nil) == SQLITE_OK)
+                for (idx, stepType, status) in childSteps {
+                    try #require(sqlite3_exec(childDB, "INSERT INTO steps VALUES(\(idx),\(stepType),\(status));", nil, nil, nil) == SQLITE_OK)
+                }
+            }
+        }
+
+        if createStepsDB {
+            let nativeDBPath = root.appendingPathComponent("conversations/\(id).db")
+            try FileManager.default.createDirectory(at: nativeDBPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var nativeDB: OpaquePointer?
+            try #require(sqlite3_open(nativeDBPath.path, &nativeDB) == SQLITE_OK)
+            defer { sqlite3_close(nativeDB) }
+            try #require(sqlite3_exec(nativeDB, "CREATE TABLE steps(idx,step_type,status);", nil, nil, nil) == SQLITE_OK)
+            for (idx, stepType, status) in nativeSteps {
+                try #require(sqlite3_exec(nativeDB, "INSERT INTO steps VALUES(\(idx),\(stepType),\(status));", nil, nil, nil) == SQLITE_OK)
+            }
+        }
+
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+        } operation: {
+            let status = try await core.backgroundReplyStatus(
+                conversationID: id,
+                nativeTurnID: "step-0",
+                transcriptPath: log.path,
+                savedReplyText: savedReply
+            )
+            let expectedActive = [
+                "idleNotFullyIdleWithRunningStep",
+                "idleNotFullyIdleWithWaitingStepsFlag",
+                "idleNotFullyIdleWithActiveChild",
+                "emptySavedReplyWithRunningStep",
+                "liveNotFullyIdleChildWithRunningStepAccepted",
+                "liveNotFullyIdleChildWithWaitingStepsAccepted",
+                "runningWithFlushedTranscript",
+                "runningWithInFlightTailStep",
+            ].contains(scenario)
+            #expect(status == (expectedActive ? .active : .unknown))
+            #expect(core.isActiveBackgroundTurnUnchangedSync(
+                conversationID: id,
+                nativeTurnID: "step-0",
+                transcriptPath: log.path,
+                savedReplyText: savedReply
+            ) == expectedActive)
+            // Active/non-idle snapshots must never trigger online reply recovery or latest-reply adoption.
+            #expect(try await core.recoverNativeReply(conversationID: id, nativeTurnID: "step-0", transcriptPath: log.path) == nil)
+            #expect(try await core.latestCompletedReply(conversationID: id, afterNativeTurnID: "step-0", transcriptPath: log.path) == nil)
+        }
+    }
 }
 
 private actor NativeReplyHost: PluginHost {

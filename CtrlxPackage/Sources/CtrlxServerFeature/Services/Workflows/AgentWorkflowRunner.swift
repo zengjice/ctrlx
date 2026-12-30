@@ -38,10 +38,25 @@ struct AgentWorkflowRetryDeferredError: LocalizedError, Sendable {
 /// write terminal input. The writer must recheck process identity and the input
 /// generation in the same ordered path used by human terminal input.
 struct AgentWorkflowTransport: Sendable {
+    typealias DeadlineCheck = @Sendable () throws -> Void
+
     var inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
     var prepare: @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance) async throws -> Void
     var write: @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance) async throws -> Void
+    var writeWithDeadlineCheck: (@Sendable (AgentWorkflowInvocation, AgentWorkflowInstance, DeadlineCheck?) async throws -> Void)?
     var discard: @Sendable (UUID) async -> Void = { _ in }
+
+    func deliver(
+        _ invocation: AgentWorkflowInvocation,
+        instance: AgentWorkflowInstance,
+        beforeSubmit: DeadlineCheck?
+    ) async throws {
+        if let writeWithDeadlineCheck {
+            try await writeWithDeadlineCheck(invocation, instance, beforeSubmit)
+        } else {
+            try await write(invocation, instance)
+        }
+    }
 }
 
 /// Outcome returned when a lazily auto-created workflow role becomes ready to bind.
@@ -72,11 +87,21 @@ actor AgentWorkflowRunner {
         _ onPaneCreated: @escaping @Sendable (String, String, String?) async throws -> Void
     ) async throws -> AgentWorkflowProvisionedResult
 
+    private struct DeferredDeliveryRetry {
+        let runID: UUID
+        let controlRevision: Int
+        let deadline: AnyClock<Duration>.Instant
+        let timeoutTask: Task<Void, Never>
+        var pausedByTimeout = false
+    }
+
     private let store: AgentWorkflowStore
     private let transport: AgentWorkflowTransport
     private let provisionRole: RoleProvisioner
+    private let verifyRemoteCandidate: (@Sendable (_ hostID: UUID, _ projectID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)?
     private let now: @Sendable () -> Date
     private let acceptanceTimeout: Duration
+    private let deferredRetryTimeout: Duration
     private let clock: AnyClock<Duration>
     private let onFailure: @Sendable (String) -> Void
     private var pumps: [UUID: Task<Void, Never>] = [:]
@@ -84,6 +109,7 @@ actor AgentWorkflowRunner {
     private var busyWaits: [UUID: Set<UUID>] = [:]
     private var provisioning: [String: Task<Void, Never>] = [:]
     private var acknowledgements: [UUID: Task<Void, Never>] = [:]
+    private var deferredRetries: [UUID: DeferredDeliveryRetry] = [:]
     private var requestedPumps: Set<UUID> = []
     private var halted = false
 
@@ -93,8 +119,10 @@ actor AgentWorkflowRunner {
         provisionRole: @escaping RoleProvisioner = { _, _, _, _, _, _ in
             throw AgentWorkflowError("Runtime Agent auto-creation is unavailable on this Host.")
         },
+        verifyRemoteCandidate: (@Sendable (_ hostID: UUID, _ projectID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)? = nil,
         // Native context compaction can precede the submission receipt.
         acceptanceTimeout: Duration = .seconds(5 * 60),
+        deferredRetryTimeout: Duration = .seconds(60),
         clock: AnyClock<Duration> = AnyClock(ContinuousClock()),
         now: @escaping @Sendable () -> Date = { Date() },
         onFailure: @escaping @Sendable (String) -> Void
@@ -102,7 +130,9 @@ actor AgentWorkflowRunner {
         self.store = store
         self.transport = transport
         self.provisionRole = provisionRole
+        self.verifyRemoteCandidate = verifyRemoteCandidate
         self.acceptanceTimeout = acceptanceTimeout
+        self.deferredRetryTimeout = deferredRetryTimeout
         self.clock = clock
         self.now = now
         self.onFailure = onFailure
@@ -131,7 +161,7 @@ actor AgentWorkflowRunner {
             let run = try await store.snapshot().runs.first(where: { $0.id == runID }),
             let call = run.invocations.first(where: { $0.id == result.invocationID }) {
             do {
-                if try await run.verifyCandidateResult(result.text, fromNode: call.nodeID, invocationID: call.id) {
+                if try await run.verifyCandidateResult(result.text, fromNode: call.nodeID, invocationID: call.id, verifyRemote: verifyRemoteCandidate) {
                     verifiedResult.candidateVerified = true
                 }
             } catch {
@@ -184,18 +214,66 @@ actor AgentWorkflowRunner {
 
     func clearBusyWaits(for runID: UUID) {
         busyWaits.removeValue(forKey: runID)
+        clearDeferredRetries(for: runID)
+    }
+
+    func clearDeferredRetries(for invocationIDs: [UUID]) {
+        for id in invocationIDs {
+            clearDeferredRetry(invocationID: id)
+        }
+    }
+
+    private func clearDeferredRetry(invocationID: UUID) {
+        deferredRetries.removeValue(forKey: invocationID)?.timeoutTask.cancel()
+    }
+
+    private func clearDeferredRetries(for runID: UUID) {
+        let matching = deferredRetries.compactMap { $0.value.runID == runID ? $0.key : nil }
+        for id in matching {
+            clearDeferredRetry(invocationID: id)
+        }
     }
 
     private func pruneBusyWaits(using runs: [AgentWorkflowRun]) {
-        guard !busyWaits.isEmpty else { return }
-        let runningIDs = Set(runs.lazy.filter { $0.status == .running }.map(\.id))
-        busyWaits = busyWaits.filter { runningIDs.contains($0.key) }
+        if !busyWaits.isEmpty {
+            let runningIDs = Set(runs.lazy.filter { $0.status == .running }.map(\.id))
+            busyWaits = busyWaits.filter { runningIDs.contains($0.key) }
+        }
+        guard !deferredRetries.isEmpty else { return }
+        let runsByID = Dictionary(uniqueKeysWithValues: runs.map { ($0.id, $0) })
+        let staleIDs = deferredRetries.compactMap { invocationID, entry -> UUID? in
+            if deliveries[invocationID] != nil, entry.pausedByTimeout {
+                return nil
+            }
+            guard
+                let run = runsByID[entry.runID],
+                run.status == .running,
+                (run.controlRevision ?? 0) == entry.controlRevision,
+                let invocation = run.invocations.first(where: { $0.id == invocationID }),
+                [.pending, .writing].contains(invocation.status) else {
+                return invocationID
+            }
+            if
+                invocation.status == .pending,
+                let bound = run.instance(for: invocation),
+                run.instances.first(where: { $0.agentID == bound.agentID })?.readiness == .busy {
+                return invocationID
+            }
+            return nil
+        }
+        for id in staleIDs {
+            clearDeferredRetry(invocationID: id)
+        }
     }
 
     /// Only queued work is cancelled. Already-written inputs remain recorded
     /// and are reconciled, never automatically replayed, after Host restart.
     func shutdown() async {
-        let tasks = Array(pumps.values) + Array(deliveries.values) + Array(provisioning.values) + Array(acknowledgements.values)
+        let tasks = Array(pumps.values)
+            + Array(deliveries.values)
+            + Array(provisioning.values)
+            + Array(acknowledgements.values)
+            + Array(deferredRetries.values.map(\.timeoutTask))
         cancelScheduling()
         for task in tasks {
             await task.value
@@ -218,6 +296,10 @@ actor AgentWorkflowRunner {
         for task in acknowledgements.values {
             task.cancel()
         }
+        for entry in deferredRetries.values {
+            entry.timeoutTask.cancel()
+        }
+        deferredRetries.removeAll()
     }
 
     private func pump(runID: UUID) async {
@@ -422,6 +504,9 @@ actor AgentWorkflowRunner {
     private func deliver(runID: UUID, invocationID: UUID) async {
         defer {
             deliveries.removeValue(forKey: invocationID)
+            if deferredRetries[invocationID]?.pausedByTimeout == true {
+                clearDeferredRetry(invocationID: invocationID)
+            }
             // Resume can arrive while discard awaits I/O. Recheck after releasing
             // this delivery, otherwise that earlier pump can miss a pending input.
             schedule(runID: runID)
@@ -439,21 +524,53 @@ actor AgentWorkflowRunner {
                 let run = snapshot.runs.first(where: { $0.id == runID }), run.status == .running,
                 let invocation = run.invocations.first(where: { $0.id == invocationID }), invocation.status == .pending,
                 let binding = run.instance(for: invocation) else { return }
+            let controlRevision = run.controlRevision ?? 0
+            if isDeferredRetryExpired(for: invocationID, controlRevision: controlRevision) {
+                try await pauseAfterDeferredTimeout(
+                    runID: runID,
+                    invocationID: invocationID,
+                    controlRevision: controlRevision
+                )
+                return
+            }
             let live: AgentWorkflowInstance
             do {
                 live = try await transport.inspect(binding)
                 guard binding.matchesBinding(live) else {
                     throw AgentWorkflowError("\(binding.displayName): the Agent identity changed. Nothing was sent.")
                 }
+            } catch let error as AgentWorkflowInspectionUnavailable {
+                if !halted {
+                    try await handleDeferredDeliveryRetry(
+                        runID: runID,
+                        invocationID: invocationID,
+                        binding: binding,
+                        controlRevision: controlRevision,
+                        reason: error.localizedDescription,
+                        revertWriting: false
+                    )
+                }
+                return
             } catch {
+                clearDeferredRetry(invocationID: invocationID)
                 try await store.update(runID: runID) { $0.waitForAgent(binding, reason: error.localizedDescription) }
                 return
             }
+            if isDeferredRetryExpired(for: invocationID, controlRevision: controlRevision) {
+                try await pauseAfterDeferredTimeout(
+                    runID: runID,
+                    invocationID: invocationID,
+                    controlRevision: controlRevision
+                )
+                return
+            }
             if live.readiness == .unavailable {
+                clearDeferredRetry(invocationID: invocationID)
                 try await store.update(runID: runID) { $0.waitForAgent(binding, reason: live.capabilityIssue ?? live.inputIssue ?? "Its input is not available yet.") }
                 return
             }
             if live.readiness == .busy {
+                clearDeferredRetry(invocationID: invocationID)
                 busyWaits[runID, default: []].insert(invocationID)
                 try await store.update(runID: runID) { $0.waitForAgent(binding, reason: "The Agent is still working.", readiness: .busy) }
                 return
@@ -471,11 +588,20 @@ actor AgentWorkflowRunner {
                 }
                 try Task.checkCancellation()
                 try await transport.prepare(invocation, live)
+                if isDeferredRetryExpired(for: invocationID, controlRevision: controlRevision) {
+                    try await pauseAfterDeferredTimeout(
+                        runID: runID,
+                        invocationID: invocationID,
+                        controlRevision: controlRevision
+                    )
+                    return
+                }
                 if let request = run.approvalRequest(for: invocation.nodeID) {
                     do {
                         try run.validateApprovedAction(invocation, instance: live, now: now())
-                        try await run.verifyCandidate(for: request)
+                        try await run.verifyCandidate(for: request, verifyRemote: verifyRemoteCandidate)
                     } catch {
+                        clearDeferredRetry(invocationID: invocationID)
                         guard !halted, !Task.isCancelled else { return }
                         let reason = error.localizedDescription
                         try await store.update(runID: runID) {
@@ -484,18 +610,35 @@ actor AgentWorkflowRunner {
                         return
                     }
                 }
+                if isDeferredRetryExpired(for: invocationID, controlRevision: controlRevision) {
+                    try await pauseAfterDeferredTimeout(
+                        runID: runID,
+                        invocationID: invocationID,
+                        controlRevision: controlRevision
+                    )
+                    return
+                }
                 try Task.checkCancellation()
             } catch let error as AgentWorkflowAutomaticRetrySuppressedError {
+                clearDeferredRetry(invocationID: invocationID)
                 if !halted {
                     try await store.update(runID: runID) { $0.suppressAutomaticRetry(reason: error.reason) }
                 }
                 return
             } catch let error as AgentWorkflowRetryDeferredError {
                 if !halted {
-                    try await store.update(runID: runID) { $0.waitForAgent(binding, reason: error.reason) }
+                    try await handleDeferredDeliveryRetry(
+                        runID: runID,
+                        invocationID: invocationID,
+                        binding: binding,
+                        controlRevision: controlRevision,
+                        reason: error.reason,
+                        revertWriting: false
+                    )
                 }
                 return
             } catch {
+                clearDeferredRetry(invocationID: invocationID)
                 if !halted {
                     try await pause(runID: runID, reason: error.localizedDescription)
                 }
@@ -508,8 +651,21 @@ actor AgentWorkflowRunner {
                     try $0.beginWriting(invocationID: invocationID, instance: live, now: timestamp)
                 }
             } catch let error as AgentWorkflowError {
+                clearDeferredRetry(invocationID: invocationID)
                 try await pause(runID: runID, reason: error.localizedDescription)
                 return
+            }
+            let deadlineGuard: AgentWorkflowTransport.DeadlineCheck? = activeDeferredRetry(
+                for: invocationID,
+                controlRevision: controlRevision
+            ).map { deferred in
+                let deadline = deferred.deadline
+                let clock = self.clock
+                return {
+                    if clock.now >= deadline {
+                        throw AgentWorkflowInputNotWritten(reason: Self.deferredInspectionTimeoutReason)
+                    }
+                }
             }
             // From this durable point onwards, cancellation/errors can no longer
             // prove that the terminal did not receive part of the input.
@@ -517,25 +673,35 @@ actor AgentWorkflowRunner {
                 if Task.isCancelled {
                     throw AgentWorkflowInputNotWritten(reason: "Submission was cancelled before writing terminal input.")
                 }
-                try await transport.write(invocation, live)
+                try deadlineGuard?()
+                try await transport.deliver(invocation, instance: live, beforeSubmit: deadlineGuard)
             } catch let error as AgentWorkflowAutomaticRetrySuppressedError {
+                clearDeferredRetry(invocationID: invocationID)
                 try await store.update(runID: runID) {
                     try $0.didNotWrite(invocationID: invocationID, reason: error.reason, suppressAutomaticRetry: true)
                 }
                 return
             } catch let error as AgentWorkflowRetryDeferredError {
-                try await store.update(runID: runID) {
-                    try $0.didNotWrite(invocationID: invocationID, reason: error.reason, pauseRun: false)
-                }
+                try await handleDeferredDeliveryRetry(
+                    runID: runID,
+                    invocationID: invocationID,
+                    binding: binding,
+                    controlRevision: controlRevision,
+                    reason: error.reason,
+                    revertWriting: true
+                )
                 return
             } catch let error as AgentWorkflowInputNotWritten {
+                clearDeferredRetry(invocationID: invocationID)
                 try await store.update(runID: runID) { try $0.didNotWrite(invocationID: invocationID, reason: error.reason) }
                 return
             } catch {
+                clearDeferredRetry(invocationID: invocationID)
                 let reason = "Terminal submission could not be confirmed: \(error.localizedDescription)"
                 try await store.update(runID: runID) { try $0.writeUncertain(invocationID: invocationID, reason: reason) }
                 return
             }
+            clearDeferredRetry(invocationID: invocationID)
             let afterWrite = try await store.update(runID: runID) { try $0.didWrite(invocationID: invocationID) }
             if !halted, afterWrite.invocations.first(where: { $0.id == invocationID })?.status == .awaitingAcceptance {
                 acknowledgements[invocationID] = Task {
@@ -555,6 +721,120 @@ actor AgentWorkflowRunner {
         } catch {
             haltAfterStorageFailure(error)
         }
+    }
+
+    private static let deferredInspectionTimeoutReason =
+        "Agent process inspection did not recover in time. Nothing was sent."
+
+    private func activeDeferredRetry(for invocationID: UUID, controlRevision: Int) -> DeferredDeliveryRetry? {
+        guard let deferred = deferredRetries[invocationID] else { return nil }
+        if deferred.controlRevision != controlRevision {
+            clearDeferredRetry(invocationID: invocationID)
+            return nil
+        }
+        return deferred
+    }
+
+    private func isDeferredRetryExpired(for invocationID: UUID, controlRevision: Int) -> Bool {
+        guard let deferred = activeDeferredRetry(for: invocationID, controlRevision: controlRevision) else {
+            return false
+        }
+        return clock.now >= deferred.deadline
+    }
+
+    private func pauseAfterDeferredTimeout(
+        runID: UUID,
+        invocationID: UUID,
+        controlRevision: Int
+    ) async throws {
+        clearDeferredRetry(invocationID: invocationID)
+        _ = try await store.pauseIfRunning(
+            runID: runID,
+            expectedControlRevision: controlRevision,
+            requiringPendingInvocationID: invocationID,
+            reason: Self.deferredInspectionTimeoutReason
+        )
+    }
+
+    private func handleDeferredDeliveryRetry(
+        runID: UUID,
+        invocationID: UUID,
+        binding: AgentWorkflowInstance,
+        controlRevision: Int,
+        reason: String,
+        revertWriting: Bool
+    ) async throws {
+        if isDeferredRetryExpired(for: invocationID, controlRevision: controlRevision) {
+            if revertWriting {
+                clearDeferredRetry(invocationID: invocationID)
+                try await store.update(runID: runID) {
+                    try $0.didNotWrite(invocationID: invocationID, reason: Self.deferredInspectionTimeoutReason, pauseRun: true)
+                }
+            } else {
+                try await pauseAfterDeferredTimeout(
+                    runID: runID,
+                    invocationID: invocationID,
+                    controlRevision: controlRevision
+                )
+            }
+            return
+        }
+        if revertWriting {
+            try await store.update(runID: runID) {
+                try $0.didNotWrite(invocationID: invocationID, reason: reason, pauseRun: false)
+            }
+        } else {
+            try await store.update(runID: runID) {
+                $0.waitForAgent(binding, reason: reason)
+            }
+        }
+        guard deferredRetries[invocationID]?.controlRevision != controlRevision else { return }
+        clearDeferredRetry(invocationID: invocationID)
+        let deadline = clock.now.advanced(by: deferredRetryTimeout)
+        let timeoutTask = Task {
+            do {
+                try await clock.sleep(for: deferredRetryTimeout)
+                guard !halted, !Task.isCancelled else { return }
+                guard deferredRetries[invocationID]?.controlRevision == controlRevision else { return }
+                // Atomically pause only while still pending and not already busy so an
+                // in-flight write keeps its expired deadline entry and settles cleanly.
+                let paused = try await store.pauseIfRunning(
+                    runID: runID,
+                    expectedControlRevision: controlRevision,
+                    requiringPendingInvocationID: invocationID,
+                    reason: Self.deferredInspectionTimeoutReason
+                )
+                if paused {
+                    // Retain the expired marker while a delivery task is in flight so its
+                    // async continuation exits fail-closed instead of starting a new attempt.
+                    if deliveries[invocationID] == nil {
+                        clearDeferredRetry(invocationID: invocationID)
+                    } else {
+                        deferredRetries[invocationID]?.pausedByTimeout = true
+                    }
+                    return
+                }
+                let latest = try await store.snapshot().runs.first(where: { $0.id == runID })
+                let stillWriting = latest.map { run in
+                    run.status == .running
+                        && (run.controlRevision ?? 0) == controlRevision
+                        && run.invocations.first(where: { $0.id == invocationID })?.status == .writing
+                } ?? false
+                if !stillWriting {
+                    clearDeferredRetry(invocationID: invocationID)
+                }
+            } catch is CancellationError {
+                // Cleared on successful delivery, operator action, or shutdown.
+            } catch {
+                haltAfterStorageFailure(error)
+            }
+        }
+        deferredRetries[invocationID] = DeferredDeliveryRetry(
+            runID: runID,
+            controlRevision: controlRevision,
+            deadline: deadline,
+            timeoutTask: timeoutTask
+        )
     }
 
     private func pause(runID: UUID, reason: String) async throws {

@@ -20,6 +20,19 @@
                 }
 
                 Section {
+                    Picker("Recent Rooms", selection: $settings.recentRoomsRetention) {
+                        ForEach(RecentRoomsRetention.allCases) { retention in
+                            Text(retention.displayName).tag(retention)
+                        }
+                    }
+                    .accessibilityIdentifier("settings-recent-rooms-retention")
+                } header: {
+                    Text("Rooms List")
+                } footer: {
+                    Text("How long inactive rooms stay in the Recent section in Activity First mode on this device. Choose Off to hide the section.")
+                }
+
+                Section {
                     Toggle("Agent Chat (Experimental)", isOn: $settings.experimentalAgentChatEnabled)
                         .accessibilityIdentifier("settings-experimental-agent-chat")
                 } header: {

@@ -402,18 +402,27 @@ public enum AgentWorkflowRoleMatcher {
         originalDefinition: AgentWorkflowDefinition,
         instances: [AgentWorkflowInstance],
         room: AgentWorkflowRoomGroup,
-        engines: [AgentWorkflowLaunchCatalog.Engine]
+        engines: [AgentWorkflowLaunchCatalog.Engine],
+        targetHostID: UUID? = nil,
+        coordinatorHostID: UUID? = nil
     ) -> AgentWorkflowAgentLaunchSpec? {
         let availableEngines = engines.filter { $0.unavailableReason == nil }
         guard !availableEngines.isEmpty else { return nil }
+
+        let effectiveCoordinatorHostID = coordinatorHostID ?? originalDefinition.hostID
+        let isRemoteTarget = (targetHostID != nil && targetHostID != effectiveCoordinatorHostID)
+        let resolvedSpecHostID: UUID? = isRemoteTarget ? targetHostID : nil
+        let resolvedTargetHostID = targetHostID ?? effectiveCoordinatorHostID
 
         let destination: AgentWorkflowAgentLaunchSpec.Destination = room.sessionReference != nil ? .existingRoom : .newRoom
         let roomDir = room.directory?.trimmingCharacters(in: .whitespacesAndNewlines)
         let explicitDir = roomDir?.isEmpty == false ? roomDir : nil
 
-        // 1. Reuse existing valid auto-create launchSpec on this role if its engine & provider are still available.
+        // 1. Reuse existing valid auto-create launchSpec on this role ONLY when targeting the
+        // same Host (avoiding leaking another Host's Provider ID or model selection).
         if
             let existingSpec = originalDefinition.launchSpec(for: roleID),
+            (existingSpec.hostID ?? effectiveCoordinatorHostID) == resolvedTargetHostID,
             let engine = availableEngines.first(where: { $0.id == existingSpec.pluginID }) {
             let providerValid: Bool = if let providerID = existingSpec.providerID {
                 engine.providers.isEmpty
@@ -432,7 +441,8 @@ public enum AgentWorkflowRoleMatcher {
                     destination: destination,
                     session: destination == .existingRoom ? room.sessionReference : nil,
                     workingDirectory: explicitDir,
-                    roomName: destination == .newRoom ? room.name : nil
+                    roomName: destination == .newRoom ? room.name : nil,
+                    hostID: resolvedSpecHostID
                 )
                 if (try? candidate.validate(fallbackWorkingDirectory: originalDefinition.normalizedWorkingDirectoryInput)) != nil {
                     return candidate
@@ -440,7 +450,8 @@ public enum AgentWorkflowRoleMatcher {
             }
         }
 
-        // 2. Otherwise prefer the role's original engine (with Host default account/provider).
+        // 2. Otherwise prefer the role's original engine. For cross-Host remote targets keep
+        // `providerID: nil` (Auto) so the target Host resolves its own directory account binding.
         let uniqueInstances = AgentWorkflowRoomGroup.deduplicated(instances)
         let originalPluginID = originalDefinition.instance(for: roleID, in: uniqueInstances)?.pluginID
             ?? originalDefinition.launchSpec(for: roleID)?.pluginID
@@ -454,12 +465,13 @@ public enum AgentWorkflowRoleMatcher {
 
         let candidate = AgentWorkflowAgentLaunchSpec(
             pluginID: engine.id,
-            providerID: engine.defaultProviderID,
+            providerID: isRemoteTarget ? nil : engine.defaultProviderID,
             modelSelection: nil,
             destination: destination,
             session: destination == .existingRoom ? room.sessionReference : nil,
             workingDirectory: explicitDir,
-            roomName: destination == .newRoom ? room.name : nil
+            roomName: destination == .newRoom ? room.name : nil,
+            hostID: resolvedSpecHostID
         )
         guard (try? candidate.validate(fallbackWorkingDirectory: originalDefinition.normalizedWorkingDirectoryInput)) != nil else {
             return nil
@@ -535,6 +547,8 @@ public enum AgentWorkflowRoleMatcher {
         originalDefinition: AgentWorkflowDefinition,
         instances: [AgentWorkflowInstance],
         engines: [AgentWorkflowLaunchCatalog.Engine],
+        targetHostID: UUID? = nil,
+        coordinatorHostID: UUID? = nil,
         to definition: inout AgentWorkflowDefinition
     ) -> (applied: Bool, filledCount: Int, stillUnfilled: Set<UUID>) {
         guard ticket.generation == currentGeneration, currentRoomID == ticket.roomID, room.id == ticket.roomID else {
@@ -549,7 +563,9 @@ public enum AgentWorkflowRoleMatcher {
                     originalDefinition: originalDefinition,
                     instances: instances,
                     room: room,
-                    engines: engines
+                    engines: engines,
+                    targetHostID: targetHostID,
+                    coordinatorHostID: coordinatorHostID
                 ) {
                 definition.setLaunchSpec(spec, for: roleID)
                 filledCount += 1
@@ -1433,7 +1449,8 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
         searchQuery: String = "",
         availableOnly: Bool = true,
         sameDirectoryOnly: Bool = false,
-        selectedPluginID: String? = nil
+        selectedPluginID: String? = nil,
+        hostNamesByHostID: [UUID: String] = [:]
     ) -> Self {
         let uniqueInstances = AgentWorkflowRoomGroup.deduplicated(instances)
         let otherAgentIDs = Set(
@@ -1547,9 +1564,11 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
             let statusTerm = occupancy.occupyingRun(for: instance) != nil
                 ? "In use"
                 : (instance.readiness == .ready && !occupancy.isKnown ? "Status unverified" : instance.readiness.shortTitle)
+            let hostName = hostNamesByHostID[instance.hostID] ?? ""
             return [
                 instance.displayName,
                 roomName,
+                hostName,
                 instance.workingDirectory,
                 instance.paneID,
                 instance.pluginID,

@@ -41,12 +41,27 @@
         /// Host-owned desktop app update status and installer.
         let ctrlXAppUpdateService = CtrlXAppUpdateService()
 
+        /// Unified Workspace Projects client store (Relay account or self-hosted Primary Host).
+        /// Cache directory is configured from `ctrlxPaths.stateRoot` in `setupWorkspaceProjects()`
+        /// so isolated E2E instances and unit tests never touch the live user's cache on `init`.
+        public let workspaceProjectStore = WorkspaceProjectStore()
+
+        /// Local Primary Host durable Workspace Projects store (`<stateRoot>/projects.json`).
+        @ObservationIgnored var hostWorkspaceProjects: HostWorkspaceProjectStore?
+
         public enum MainSidebarTab: String, Equatable, Hashable, Sendable {
             case rooms
+            case projects
             case workflows
         }
 
+        public enum ActiveWorkspaceMode: Equatable, Hashable, Sendable {
+            case room
+            case project(UUID)
+        }
+
         public var mainSidebarTab: MainSidebarTab = .rooms
+        public var activeWorkspaceMode: ActiveWorkspaceMode = .room
         /// Incremented when an action requires the main window's sidebar to be expanded
         /// (e.g. `⌘⇧W`, notifications, `Open Run`, or `Show Rooms` while collapsed).
         public var revealMainSidebarRequest = 0
@@ -188,6 +203,12 @@
 
         /// Host B local fixed-port HTTP CONNECT / SOCKS5 proxy manager for Surge.
         public let localEgressProxyManager = LocalEgressProxyManager()
+
+        /// Observable snapshot of the local Host Swift build queue for Settings UI.
+        public let swiftBuildQueueMonitor: SwiftBuildQueueMonitor
+
+        /// Local Host actor managing queued Swift compilations and bounded parallelism.
+        public let swiftBuildQueue: SwiftBuildQueueService
 
         /// Session store for remote host sessions (viewer mode)
         public internal(set) var remoteRoomStore: RoomStore?
@@ -340,6 +361,8 @@
         @ObservationIgnored var agentChatIndex: AgentChatIndex?
         @ObservationIgnored var agentWorkflowNotifications: AgentWorkflowNotificationDelivery?
         @ObservationIgnored var agentWorkflowStore: AgentWorkflowStore?
+        @ObservationIgnored var agentWorkflowDelegatedStore: AgentWorkflowDelegatedStore?
+        @ObservationIgnored var agentWorkflowDelegatedRuntime: AgentWorkflowDelegatedRuntime?
         @ObservationIgnored var agentWorkflowPresentationTask: Task<Void, Never>?
 
         var agentWorkflowService: AgentWorkflowService?
@@ -779,7 +802,7 @@
         @ObservationIgnored
         private var auxiliaryWorkflowNavigations: [ObjectIdentifier: WeakAuxiliaryWorkflowNavigation] = [:]
 
-        private final class WeakAuxiliaryWorkflowNavigation {
+        final private class WeakAuxiliaryWorkflowNavigation {
             weak var value: AgentWorkflowNavigation?
             init(_ value: AgentWorkflowNavigation) {
                 self.value = value
@@ -804,6 +827,19 @@
             self.settings = settings
             self.agentBrowser = agentBrowser
             self.licenseManager = LicenseManager(settings: settings)
+            let initialBuildConfig = SwiftBuildQueueConfiguration(
+                maxConcurrentJobs: settings.swiftBuildQueueMaxParallel,
+                configuredCompilerJobs: settings.swiftBuildQueueCompilerJobs
+            )
+            let buildQueueMonitor = SwiftBuildQueueMonitor(configuration: initialBuildConfig)
+            self.swiftBuildQueueMonitor = buildQueueMonitor
+            self.swiftBuildQueue = SwiftBuildQueueService(
+                maxConcurrentJobs: settings.swiftBuildQueueMaxParallel,
+                configuredCompilerJobs: settings.swiftBuildQueueCompilerJobs,
+                onSnapshotChanged: { [weak buildQueueMonitor] snapshot in
+                    buildQueueMonitor?.apply(snapshot)
+                }
+            )
 
             #if canImport(AppKit) && DEBUG
                 // Expose live settings to the E2E test server so a scenario can
@@ -903,6 +939,22 @@
             // Disable macOS automatic window restoration to prevent duplicate windows on launch
             preferences.setBool(false, "NSQuitAlwaysKeepsWindows")
             AppKitDiagnostics.shared.bind(to: settings)
+            settings.onSwiftBuildQueueConfigurationChanged = { [weak self] in
+                self?.syncSwiftBuildQueueConfiguration()
+            }
+        }
+
+        /// Pushes updated Settings queue configuration into the live build queue actor.
+        public func syncSwiftBuildQueueConfiguration() {
+            let maxParallel = settings.swiftBuildQueueMaxParallel
+            let compilerJobs = settings.swiftBuildQueueCompilerJobs
+            let queue = swiftBuildQueue
+            Task {
+                _ = await queue.updateConfiguration(
+                    maxConcurrentJobs: maxParallel,
+                    configuredCompilerJobs: compilerJobs
+                )
+            }
         }
 
         // MARK: - Public API
@@ -1009,6 +1061,7 @@
             setupAgentTabAutoTitle()
             await setupAPIServer()
             await setupWorkspaceRecovery()
+            await setupWorkspaceProjects()
             await setupConnectedViewerManager()
             reconcilePendingArchivesAfterStartup()
             workspaceAgentDiscoveryComplete = true
@@ -1077,6 +1130,7 @@
         /// doesn't reparent them to launchd. See `AppShutdownDelegate` for
         /// how this is invoked.
         public func shutdown() async {
+            swiftBuildQueue.beginShutdownAdmissionStop()
             stopSleepPrevention()
             stopAgentTabAutoTitle()
             orbiePanel.stop()
@@ -1095,6 +1149,7 @@
             await shutdownStage("agent-cli-installations") { await agentCLIInstallations?.stop() }
             await shutdownStage("agent-plugin-installations") { await agentPluginInstallations?.stop() }
             agentPluginCheckTask = nil
+            await shutdownStage("swift-build-queue") { await swiftBuildQueue.shutdown() }
             await shutdownStage("api-socket") { await apiSocketServer.stop() }
             // Simulator commands must not consume the quit deadline before independent cleanup runs.
             async let simulatorShutdown: Void = shutdownStage("simulator") { await agentSimulator.shutdown() }
@@ -2241,7 +2296,8 @@
                 return nil
             } catch {
                 let nsError = error as NSError
-                if (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError)
+                if
+                    (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError)
                     || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT)) {
                     return nil
                 }
@@ -2683,7 +2739,8 @@
             await connectedViewerManager?.pushSessionStateToAll()
             if let paneID = tmuxPane, !paneID.isEmpty {
                 let shouldTriggerAutoTitle: Bool = switch state {
-                case .doneWorking, .idle:
+                case .doneWorking,
+                     .idle:
                     true
                 default:
                     previousSessionID != sessionID
@@ -4704,6 +4761,20 @@
                     guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
                     return await HostOpsCLIService.handle(request, peer: peer, coordinator: self)
                 }
+                if SwiftBuildQueueCLIService.methods.contains(request.method) {
+                    guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
+                    let authorizer = await MainActor.run { self.makeCLICallerAuthorizer() }
+                    let queue = self.swiftBuildQueue
+                    return await SwiftBuildQueueCLIService.handle(
+                        request,
+                        peer: peer,
+                        service: queue,
+                        authorizer: authorizer,
+                        persistConfiguration: { [weak self] updated in
+                            self?.settings.applySwiftBuildQueueConfiguration(updated)
+                        }
+                    )
+                }
                 if AgentCLIService.methods.contains(request.method) {
                     guard let service = await self?.agentCLI else { return .internalError(id: request.id, "Agent commands are starting.") }
                     return await service.handle(request, peer: peer)
@@ -4734,6 +4805,22 @@
                     } else {
                         await FilesCLIService.handleStreamingUpload(request, peer: peer, writer: writer, coordinator: self)
                     }
+                    return
+                }
+                if SwiftBuildQueueCLIService.streamMethods.contains(request.method) {
+                    if CLIRemoteHostBridge.remoteHostID(in: request) != nil {
+                        _ = await writer.sendHandshake(.invalidParams(id: request.id, "Swift build queue streams are local-Host only."))
+                        await writer.finish(id: request.id, reason: "invalid_params")
+                        return
+                    }
+                    let authorizer = await MainActor.run { self.makeCLICallerAuthorizer() }
+                    await SwiftBuildQueueCLIService.handleStream(
+                        request,
+                        peer: peer,
+                        writer: writer,
+                        service: self.swiftBuildQueue,
+                        authorizer: authorizer
+                    )
                     return
                 }
                 await APISubscriptionHub.handle(request, peer: peer, writer: writer, coordinator: self)
@@ -4819,6 +4906,7 @@
                 for deviceID in deviceIDs {
                     await self.connectedViewerManager?.disconnect(from: deviceID)
                     await self.hostEgressGateway.resetViewer(viewerID: deviceID)
+                    try? await self.agentWorkflowDelegatedStore?.revokeCoordinator(pairID: deviceID)
                 }
             }
         }
@@ -5100,9 +5188,28 @@
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case let .manageAgentWorkflows(spec) = command.command {
-                    guard let self, let senderKeyID = connectionManager?.connection(for: viewerId)?.e2eeService.keyId else { return .failure(for: command.id, error: "Host unavailable.") }
+                    guard let self, let conn = connectionManager?.connection(for: viewerId) else { return .failure(for: command.id, error: "Host unavailable.") }
+                    let senderKeyID = conn.e2eeService.keyId
+                    let caller = conn.livePartnerIdentity.map {
+                        DelegatedWorkflowCaller(pairID: viewerId, publicKey: $0.publicKey, keyID: $0.keyID)
+                    }
                     do {
-                        return try await CommandResponseMessage(commandId: command.id, success: true, agentWorkflow: handleAgentWorkflowRequest(spec, operatorName: "Viewer \(senderKeyID.prefix(8))"))
+                        return try await CommandResponseMessage(
+                            commandId: command.id,
+                            success: true,
+                            agentWorkflow: handleAgentWorkflowRequest(
+                                spec,
+                                operatorName: "Viewer \(senderKeyID.prefix(8))",
+                                delegatedCaller: caller
+                            )
+                        )
+                    } catch { return .failure(for: command.id, error: error.localizedDescription) }
+                }
+                if case let .manageWorkspaceProjects(spec) = command.command {
+                    guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
+                    do {
+                        let response = try await self.handleManageWorkspaceProjects(spec)
+                        return CommandResponseMessage(commandId: command.id, success: true, workspaceProjects: response)
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case let .trustAgentHooks(spec) = command.command {
@@ -5908,6 +6015,7 @@
                     supportsRoomNoteCompletion: true,
                     supportsRoomNoteStatus: true,
                     supportsRoomNoteDates: true,
+                    supportsRoomNotePinning: true,
                     supportsRoomNoteSync: true,
                     supportsRoomNoteCatalog: true,
                     supportsRemotePaneCapture: true,
@@ -5921,7 +6029,11 @@
                     supportsAcknowledgeCompletedWorkflows: true,
                     supportsWorkflowDirectoryGuard: true,
                     supportsArchivedAgents: true,
-                    archivedAgentsRevision: await self?.archivedAgents.revision
+                    archivedAgentsRevision: await self?.archivedAgents.revision,
+                    supportsWorkspaceProjects: true,
+                    workspaceProjectsRevision: await self?.hostWorkspaceProjectsRevision(),
+                    projectWorkflowProtocolVersion: AgentWorkflowWire.projectWorkflowVersion,
+                    supportsRemoteWorkflowModels: true
                 ).fittingUnreadCompletedWorkflows(unreadCompletedWorkflows, watermark: unreadCompletedWorkflowWatermark)
             }
 
@@ -5949,7 +6061,12 @@
                 guard let self else { return }
                 self.logger.info("Viewer unpaired remotely", metadata: ["pairId": "\(pairId)"])
                 self.settings.removePairing(id: pairId)
+                try? await self.agentWorkflowDelegatedStore?.revokeCoordinator(pairID: pairId)
                 await self.hostEgressGateway.resetViewer(viewerID: pairId)
+            }
+
+            connectionManager.onProjectsChanged = { [weak self] revision in
+                self?.workspaceProjectStore.handleRevisionHint(revision, fromPairID: nil)
             }
 
             Self.wirePaneRefresh(tmuxService: tmuxService, windowManager: windowManager, agentSimulator: agentSimulator, files: hostFileTabs, browser: agentBrowser, editors: editorSessionManager, updateResources: { [weak self] panes in
@@ -7128,6 +7245,25 @@
                         self.viewerWorkspaceRecovery.update(state, windows: self.detachedWindows)
                     }
                     store?.handleStateUpdate(state)
+                    if let self {
+                        let hostName = self.settings.getHostPairing(id: state.pairId)?.displayName ?? state.pairId
+                        self.workspaceProjectStore.handleRemoteHostSessionState(
+                            pairID: state.pairId,
+                            hostID: state.workspaceIdentity?.hostID,
+                            hostName: hostName,
+                            supportsWorkspaceProjects: state.supportsWorkspaceProjects == true,
+                            revision: state.workspaceProjectsRevision
+                        )
+                        let needsScopeProbe = self.workspaceProjectStore.needsRemoteScopeProbe(pairID: state.pairId)
+                        if
+                            needsScopeProbe
+                                || !self.workspaceProjectStore.isAuthoritativeOnline
+                                || (self.settings.primaryProjectHostPairID == state.pairId && self.workspaceProjectStore.source != .primaryRemoteHost(pairID: state.pairId, hostID: state.workspaceIdentity?.hostID ?? UUID(), hostName: hostName)) {
+                            Task { [weak self] in
+                                await self?.refreshWorkspaceProjectSource()
+                            }
+                        }
+                    }
                     guard let remoteEditorContentStore else { return }
                     let activeIds = Set(state.paneStates.values.compactMap { pane in
                         pane.editorSession.map { RemoteEditorContentStore.Key(hostID: state.pairId, sessionID: $0.sessionId) }
@@ -7185,6 +7321,7 @@
                     if let self {
                         self.viewerWorkspaceRecovery.suspend(hostId, windows: self.detachedWindows)
                         self.recoveredWorkspaceDrafts.suspendRemote(hostId, editors: self.remoteEditorContentStore)
+                        self.workspaceProjectStore.handleRemoteHostDisconnected(pairID: hostId)
                     }
                     store?.clearRooms(for: hostId)
                 }
@@ -7196,6 +7333,7 @@
                     if let self {
                         self.viewerWorkspaceRecovery.suspend(hostId, windows: self.detachedWindows)
                         self.recoveredWorkspaceDrafts.suspendRemote(hostId, editors: self.remoteEditorContentStore)
+                        self.workspaceProjectStore.handleRemoteHostDisconnected(pairID: hostId)
                     }
                     store?.clearRooms(for: hostId)
                 }
@@ -7231,6 +7369,9 @@
                 manager.onEgressAuthorizationChanged = { [weak self] hostId, authorized in
                     self?.localEgressProxyManager.handleAuthorizationChanged(hostID: hostId, authorized: authorized)
                 }
+                manager.onProjectsChanged = { [weak self] pairID, revision in
+                    self?.workspaceProjectStore.handleRevisionHint(revision, fromPairID: pairID)
+                }
                 await localEgressProxyManager.reconcileAll()
 
                 logger.info("ViewerConnectionManager set up successfully")
@@ -7245,8 +7386,19 @@
             reconcileRemovedWorkflowHosts(availableRoutes: remainingRoutes, fallbackRoute: "local")
             viewerWorkspaceRecovery.suspend(hostId, windows: detachedWindows)
             recoveredWorkspaceDrafts.suspendRemote(hostId, editors: remoteEditorContentStore)
+            workspaceProjectStore.handleRemoteHostDisconnected(pairID: hostId)
+            workspaceProjectStore.clearProbedRemotePairID(hostId)
+            let clearedPrimary = settings.primaryProjectHostPairID == hostId
+            if clearedPrimary {
+                settings.primaryProjectHostPairID = nil
+            }
             remoteRoomStore?.clearRooms(for: hostId)
             settings.removeHostPairing(id: hostId)
+            if workspaceProjectStore.source != .unconfigured || clearedPrimary {
+                Task { [weak self] in
+                    await self?.refreshWorkspaceProjectSource()
+                }
+            }
             Task { await self.localEgressProxyManager.handleHostUnpaired(hostId) }
         }
 
@@ -7267,6 +7419,19 @@
             guard updated else { return false }
             await connectedViewerManager?.refreshEgressAuthorization(for: viewerID)
             return true
+        }
+
+        /// Confirms a legacy pairing against an immutable dialog snapshot and the verified live
+        /// authenticated Mac handshake epoch, then atomically enables egress and pushes live policy state.
+        @discardableResult
+        public func confirmLegacyViewerEgressAuthorization(
+            _ request: LegacyPairingConfirmationRequest
+        ) async -> LegacyEgressUpgradeResult {
+            let liveState = await connectedViewerManager?.verifiedLiveEgressClientState(for: request.viewerID) ?? .disconnected
+            let result = settings.confirmLegacyPairingAndAuthorizeEgress(request, liveState: liveState)
+            guard result == .authorized else { return result }
+            await connectedViewerManager?.refreshEgressAuthorization(for: request.viewerID)
+            return .authorized
         }
 
         /// Propagates updated Relay server hostname into both Host A and Host B anti-loop guards.
@@ -7359,6 +7524,8 @@
                 deviceId: settings.deviceId,
                 deviceName: deviceNameClient.current()
             )
+            // #12: Recompute the active Relay account Host scope immediately when a new Host is paired.
+            await refreshWorkspaceProjectSource()
         }
 
         private func autoConnectIfConfigured() async {

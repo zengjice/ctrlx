@@ -23,7 +23,7 @@ mkdir -p "$(dirname "$ARCHIVE_PATH")"
 SOURCE_FINGERPRINT="$(python3 "$SCRIPT_DIR/ios_store.py" fingerprint)"
 SOURCE_REVISION="$(get_source_revision)"
 BUILD_STAMP="$(get_build_stamp)"
-/usr/bin/xcodebuild \
+run_queued_build --label "prepare-app-store-ios" -- /usr/bin/xcodebuild \
     -workspace "$PROJECT_ROOT/Ctrlx.xcworkspace" \
     -scheme Ctrlx -configuration Release \
     -destination 'generic/platform=iOS' \
