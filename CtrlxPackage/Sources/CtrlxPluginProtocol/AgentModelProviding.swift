@@ -3,19 +3,57 @@ import Foundation
 
 /// Secrets in the process environment stay on the Host and are never serialized.
 public struct AgentModelContext: Sendable {
+    /// Verified live process metadata for an already-running Agent pane so
+    /// plugins with a local control plane (such as Antigravity's loopback
+    /// Language Server) can read the running process's model catalog directly
+    /// without spawning a cold CLI subprocess.
+    public struct LiveSession: Sendable, Equatable {
+        public let paneID: String
+        public let processID: String
+        public let runtimeID: String
+        public let conversationID: String?
+
+        public init(paneID: String, processID: String, runtimeID: String, conversationID: String? = nil) {
+            self.paneID = paneID
+            self.processID = processID
+            self.runtimeID = runtimeID
+            self.conversationID = conversationID
+        }
+    }
+
     public let invocation: AgentResumeInvocation
     public let environment: [String: String]
     public let directory: String
     /// Metadata can come from an updated CLI while input still targets the original process.
     public let discoveryExecutable: String
     public let discoveryVersion: String?
+    public let liveSession: LiveSession?
 
-    public init(invocation: AgentResumeInvocation, environment: [String: String], directory: String, discoveryExecutable: String? = nil, discoveryVersion: String? = nil) {
+    public init(
+        invocation: AgentResumeInvocation,
+        environment: [String: String],
+        directory: String,
+        discoveryExecutable: String? = nil,
+        discoveryVersion: String? = nil,
+        liveSession: LiveSession? = nil
+    ) {
         self.invocation = invocation
         self.environment = environment
         self.directory = directory
         self.discoveryExecutable = discoveryExecutable ?? invocation.executable
         self.discoveryVersion = discoveryVersion ?? invocation.version
+        self.liveSession = liveSession
+    }
+
+    public func withLiveSession(_ liveSession: LiveSession?) -> Self {
+        Self(
+            invocation: invocation,
+            environment: environment,
+            directory: directory,
+            discoveryExecutable: discoveryExecutable,
+            discoveryVersion: discoveryVersion,
+            liveSession: liveSession
+        )
     }
 }
 

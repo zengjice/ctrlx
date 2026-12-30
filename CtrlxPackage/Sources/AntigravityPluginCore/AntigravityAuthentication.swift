@@ -757,7 +757,7 @@ extension AntigravityPluginCore: AgentProviderSelecting {
         return values
     }
 
-    private static func isValidCustomModelsConfig(_ raw: Any) -> Bool {
+    static func isValidCustomModelsConfig(_ raw: Any) -> Bool {
         guard
             let dict = raw as? [String: Any],
             Set(dict.keys) == ["customModels"],

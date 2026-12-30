@@ -2147,6 +2147,607 @@ struct AgentModelCatalogCacheTests {
             #expect(coordinator.agentModelCatalogs["%4"] == nil)
         }
     }
+
+    @Test("Live Antigravity pane reads models via loopback LS when agy models CLI times out, populates cache, and scopes inline --settings")
+    func antigravityLivePaneUsesLoopbackLSAndScopesInlineSettings() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-live-ls-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let agyBin = root.appendingPathComponent("agy")
+        try Data("#!/bin/sh\n".utf8).write(to: agyBin)
+
+        // 1. Scope key shares UI-only `--settings` with plain `agy`, isolates `modelProvider`,
+        //    and marks non-JSON `--settings` file paths as non-disk-eligible.
+        let bareKey = AgentModelCatalogScopeKey.make(
+            pluginID: "antigravity",
+            context: .init(
+                invocation: .init(executable: agyBin.path, arguments: ["--no-server"], version: "1.6.6"),
+                environment: [:],
+                directory: root.path,
+                discoveryExecutable: agyBin.path,
+                discoveryVersion: "1.6.6"
+            ),
+            pluginSettingsData: Data()
+        )
+        let uiSettingsKey = AgentModelCatalogScopeKey.make(
+            pluginID: "antigravity",
+            context: .init(
+                invocation: .init(
+                    executable: agyBin.path,
+                    arguments: ["--settings", #"{"agentViewOnStart":false,"altScreenMode":"always","showFeedbackSurvey":false}"#, "--no-server"],
+                    version: "1.6.6"
+                ),
+                environment: [:],
+                directory: root.path,
+                discoveryExecutable: agyBin.path,
+                discoveryVersion: "1.6.6"
+            ),
+            pluginSettingsData: Data()
+        )
+        let geminiSettingsKey = AgentModelCatalogScopeKey.make(
+            pluginID: "antigravity",
+            context: .init(
+                invocation: .init(
+                    executable: agyBin.path,
+                    arguments: ["--settings", #"{"modelProvider":"gemini"}"#, "--no-server"],
+                    version: "1.6.6"
+                ),
+                environment: [:],
+                directory: root.path,
+                discoveryExecutable: agyBin.path,
+                discoveryVersion: "1.6.6"
+            ),
+            pluginSettingsData: Data()
+        )
+        let fileSettingsKey = AgentModelCatalogScopeKey.make(
+            pluginID: "antigravity",
+            context: .init(
+                invocation: .init(
+                    executable: agyBin.path,
+                    arguments: ["--settings", "/tmp/custom-agy-settings.json"],
+                    version: "1.6.6"
+                ),
+                environment: [:],
+                directory: root.path,
+                discoveryExecutable: agyBin.path,
+                discoveryVersion: "1.6.6"
+            ),
+            pluginSettingsData: Data()
+        )
+        // R02: Repeated `--settings` obeys last-wins semantics; a trailing UI-only
+        // `--settings` overrides an earlier `modelProvider:"gemini"` back to native default.
+        let geminiThenUIKey = AgentModelCatalogScopeKey.make(
+            pluginID: "antigravity",
+            context: .init(
+                invocation: .init(
+                    executable: agyBin.path,
+                    arguments: ["--settings", #"{"modelProvider":"gemini"}"#, "--settings", #"{"agentViewOnStart":false}"#],
+                    version: "1.6.6"
+                ),
+                environment: [:],
+                directory: root.path,
+                discoveryExecutable: agyBin.path,
+                discoveryVersion: "1.6.6"
+            ),
+            pluginSettingsData: Data()
+        )
+        let uiThenGeminiKey = AgentModelCatalogScopeKey.make(
+            pluginID: "antigravity",
+            context: .init(
+                invocation: .init(
+                    executable: agyBin.path,
+                    arguments: ["--settings", #"{"agentViewOnStart":false}"#, "--settings", #"{"modelProvider":"gemini"}"#],
+                    version: "1.6.6"
+                ),
+                environment: [:],
+                directory: root.path,
+                discoveryExecutable: agyBin.path,
+                discoveryVersion: "1.6.6"
+            ),
+            pluginSettingsData: Data()
+        )
+        let fileThenUIKey = AgentModelCatalogScopeKey.make(
+            pluginID: "antigravity",
+            context: .init(
+                invocation: .init(
+                    executable: agyBin.path,
+                    arguments: ["--settings", "/tmp/custom-agy-settings.json", "--settings", #"{"agentViewOnStart":false}"#],
+                    version: "1.6.6"
+                ),
+                environment: [:],
+                directory: root.path,
+                discoveryExecutable: agyBin.path,
+                discoveryVersion: "1.6.6"
+            ),
+            pluginSettingsData: Data()
+        )
+        #expect(bareKey.digest == uiSettingsKey.digest)
+        #expect(bareKey.diskEligible)
+        #expect(geminiSettingsKey.digest != bareKey.digest)
+        #expect(!fileSettingsKey.diskEligible)
+        #expect(geminiThenUIKey.digest == bareKey.digest)
+        #expect(geminiThenUIKey.digest != geminiSettingsKey.digest)
+        #expect(uiThenGeminiKey.digest == geminiSettingsKey.digest)
+        #expect(fileThenUIKey.diskEligible)
+        #expect(fileThenUIKey.digest == bareKey.digest)
+
+        // R02: Unreplayable / file-backed `--settings` (such as relative `./agy.json` across
+        // different directories or unknown inline JSON keys) must never share RAM cache across
+        // distinct processes, while preserving same-process RAM reuse (`runtimeID`) and
+        // disabling cross-call reuse when `liveSession == nil`.
+        let relFilePaneA = AgentModelCatalogScopeKey.make(
+            pluginID: "antigravity",
+            context: .init(
+                invocation: .init(executable: agyBin.path, arguments: ["--settings", "./agy.json"], version: "1.6.6"),
+                environment: [:],
+                directory: root.appendingPathComponent("proj-a").path,
+                discoveryExecutable: agyBin.path,
+                discoveryVersion: "1.6.6",
+                liveSession: .init(paneID: "%87", processID: "75890", runtimeID: "rt-75890", conversationID: nil)
+            ),
+            pluginSettingsData: Data()
+        )
+        let relFilePaneARepeat = AgentModelCatalogScopeKey.make(
+            pluginID: "antigravity",
+            context: .init(
+                invocation: .init(executable: agyBin.path, arguments: ["--settings", "./agy.json"], version: "1.6.6"),
+                environment: [:],
+                directory: root.appendingPathComponent("proj-a").path,
+                discoveryExecutable: agyBin.path,
+                discoveryVersion: "1.6.6",
+                liveSession: .init(paneID: "%87", processID: "75890", runtimeID: "rt-75890", conversationID: nil)
+            ),
+            pluginSettingsData: Data()
+        )
+        let relFilePaneB = AgentModelCatalogScopeKey.make(
+            pluginID: "antigravity",
+            context: .init(
+                invocation: .init(executable: agyBin.path, arguments: ["--settings", "./agy.json"], version: "1.6.6"),
+                environment: [:],
+                directory: root.appendingPathComponent("proj-b").path,
+                discoveryExecutable: agyBin.path,
+                discoveryVersion: "1.6.6",
+                liveSession: .init(paneID: "%88", processID: "75901", runtimeID: "rt-75901", conversationID: nil)
+            ),
+            pluginSettingsData: Data()
+        )
+        let relFileCold1 = AgentModelCatalogScopeKey.make(
+            pluginID: "antigravity",
+            context: .init(
+                invocation: .init(executable: agyBin.path, arguments: ["--settings", "./agy.json"], version: "1.6.6"),
+                environment: [:],
+                directory: root.path,
+                discoveryExecutable: agyBin.path,
+                discoveryVersion: "1.6.6"
+            ),
+            pluginSettingsData: Data()
+        )
+        let relFileCold2 = AgentModelCatalogScopeKey.make(
+            pluginID: "antigravity",
+            context: .init(
+                invocation: .init(executable: agyBin.path, arguments: ["--settings", "./agy.json"], version: "1.6.6"),
+                environment: [:],
+                directory: root.path,
+                discoveryExecutable: agyBin.path,
+                discoveryVersion: "1.6.6"
+            ),
+            pluginSettingsData: Data()
+        )
+        let unknownKeyPaneA = AgentModelCatalogScopeKey.make(
+            pluginID: "antigravity",
+            context: .init(
+                invocation: .init(executable: agyBin.path, arguments: ["--settings", #"{"apiEndpoint":"https://proxy.example"}"#], version: "1.6.6"),
+                environment: [:],
+                directory: root.path,
+                discoveryExecutable: agyBin.path,
+                discoveryVersion: "1.6.6",
+                liveSession: .init(paneID: "%87", processID: "75890", runtimeID: "rt-75890", conversationID: nil)
+            ),
+            pluginSettingsData: Data()
+        )
+        #expect(!relFilePaneA.diskEligible)
+        #expect(!relFilePaneB.diskEligible)
+        #expect(relFilePaneA.digest == relFilePaneARepeat.digest)
+        #expect(relFilePaneA.digest != relFilePaneB.digest)
+        #expect(relFileCold1.digest != relFileCold2.digest)
+        #expect(!unknownKeyPaneA.diskEligible)
+        #expect(unknownKeyPaneA.digest != bareKey.digest)
+
+        let isolationCache = AgentModelCatalogCache()
+        let isolatedModelsA = try await isolationCache.resolve(key: relFilePaneA, forceRefresh: false, diskURL: nil, flightLane: "rt-75890") {
+            [.init(id: "model-a", name: "Model A", efforts: [], defaultEffort: nil)]
+        }
+        let isolatedModelsB = try await isolationCache.resolve(key: relFilePaneB, forceRefresh: false, diskURL: nil, flightLane: "rt-75901") {
+            [.init(id: "model-b", name: "Model B", efforts: [], defaultEffort: nil)]
+        }
+        let isolatedModelsAReuse = try await isolationCache.resolve(key: relFilePaneARepeat, forceRefresh: false, diskURL: nil, flightLane: "rt-75890") {
+            Issue.record("Expected same-process unreplayable --settings read to hit RAM cache")
+            return []
+        }
+        #expect(isolatedModelsA.models.map(\.id) == ["model-a"])
+        #expect(isolatedModelsB.models.map(\.id) == ["model-b"])
+        #expect(isolatedModelsAReuse.models.map(\.id) == ["model-a"])
+
+        // 2. End-to-end AppCoordinator.handleAgentModels modeling `ctrlx` room `ux dev` (%87):
+        //    cold `agy models` times out, live LS returns the catalog in ms, footer selection
+        //    `auto · Gemini Neon · xhigh` parses, and a second same-scope pane hits RAM cache.
+        let sep = String(PaneInfo.fieldSeparator)
+        let id1 = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let id2 = WorkspacePaneIdentity(serverID: "1:1", sessionID: id1.sessionID, windowID: UUID(), paneID: UUID())
+        let conv1 = UUID().uuidString.lowercased()
+        let conv2 = UUID().uuidString.lowercased()
+        let paneRow1 = ["%87", "ctrlx", "15", "0", "agy", root.path, "227", "66", "1", "", "", "ux dev", "1", "", "", "", "@15", id1.serverID, id1.sessionID.uuidString, id1.windowID.uuidString, id1.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let paneRow2 = ["%88", "ctrlx", "16", "0", "agy", root.path, "227", "66", "1", "", "", "ux review", "1", "", "", "", "@16", id2.serverID, id2.sessionID.uuidString, id2.windowID.uuidString, id2.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let uxTerminal = ["227", "66", "2", "1", "1", "1", "0", "agy"].joined(separator: sep) + "\n\n? for shortcuts                                         auto · Gemini Neon · xhigh\n\n"
+        let liveEndpoint = try #require(AntigravityLSEndpoint(address: "127.0.0.1:62498", csrfToken: "test-csrf"))
+        let liveJSON = Data(#"""
+        {
+          "response": {
+            "models": {
+              "gemini-4-neon-high": {"displayName": "Gemini Neon (High)", "maxTokens": 1048576},
+              "gemini-4-neon-xhigh": {"displayName": "Gemini Neon (XHigh)", "maxTokens": 1048576},
+              "gemini-4-neon-low": {"displayName": "Gemini Neon (Low)", "maxTokens": 1048576}
+            },
+            "agentModelSorts": [
+              {"groups": [{"modelIds": ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-low"]}]}
+            ]
+          }
+        }
+        """#.utf8)
+        let lsCalls = LockIsolated(0)
+        let cliCalls = LockIsolated(0)
+        let seenPIDs = LockIsolated<[String]>([])
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[LoginShellPath.self] = .testValue
+            $0[AgentCLIClient.self].inspect = { _, _ in .available(path: agyBin.path, version: "1.6.6") }
+            $0[AgentSessionIdentityClient.self].runtimeID = { pid in "rt-\(pid)" }
+            $0[AntigravityProcessSessionClient.self].sessionID = { pid, _ in pid == "75890" ? conv1 : conv2 }
+            $0[AntigravityLSEndpointDiscoveryClient.self].discoverProcess = { pid, _, _ in
+                seenPIDs.withValue { $0.append(pid) }
+                return .found(liveEndpoint)
+            }
+            $0[AntigravityLSEndpointDiscoveryClient.self].isProcessAlive = { _, _ in true }
+            $0[AntigravityLSModelClient.self].availableModels = { _, _ in
+                lsCalls.withValue { $0 += 1 }
+                return liveJSON
+            }
+            $0[WorkspaceAgentProcessClient.self].modelContext = { _, _, _, _ in
+                AgentModelContext(
+                    invocation: .init(
+                        executable: agyBin.path,
+                        arguments: ["--settings", #"{"agentViewOnStart":false,"altScreenMode":"always","showFeedbackSurvey":false}"#, "--no-server"],
+                        version: "1.6.6",
+                        processVersion: "1.6.4"
+                    ),
+                    environment: [:],
+                    directory: root.path,
+                    discoveryExecutable: agyBin.path,
+                    discoveryVersion: "1.6.6"
+                )
+            }
+            $0[ProcessRunner.self].run = { executable, args, _, _ in
+                let output: String
+                if executable == "/bin/ps" {
+                    output = "75868 1 zsh\n75890 75868 agy\n75900 1 zsh\n75901 75900 agy\n"
+                } else if args.contains("list-panes") {
+                    output = "%87\(sep)75868\(sep)\(root.path)\n%88\(sep)75900\(sep)\(root.path)\n"
+                } else if args.first == "display-message" {
+                    output = args.contains("%88") ? paneRow2 : paneRow1
+                } else if args.first == "if-shell" {
+                    output = uxTerminal
+                } else {
+                    throw AgentModelError("Unexpected command \(args)")
+                }
+                return .init(exitCode: 0, stdout: Data(output.utf8), stderr: Data())
+            }
+            $0[ProcessRunner.self].runWithExactEnvironment = { _, _, _, _, _, _ in
+                cliCalls.withValue { $0 += 1 }
+                return .init(exitCode: 1, stdout: Data(), stderr: Data("Error: timed out waiting for available models\n".utf8))
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)
+            let registry = PluginRegistry()
+            let agyCore = AntigravityPluginCore(sidecar: MinimalAntigravitySidecar())
+            registry.installCoreForTesting("antigravity", core: agyCore)
+            coordinator.pluginRegistry = registry
+            coordinator.windowManager.setPaneStatesForPreview([
+                .init(paneId: "%87", agentSession: .init(paneId: "%87", pluginID: "antigravity"), claudeSessionID: conv1, workspaceIdentity: id1),
+                .init(paneId: "%88", agentSession: .init(paneId: "%88", pluginID: "antigravity"), claudeSessionID: conv2, workspaceIdentity: id2),
+            ])
+
+            let first = try await coordinator.handleAgentModels(.init(workspacePane: id1), paneID: "%87")
+            #expect(first.models.map(\.name) == ["Gemini Neon"])
+            #expect(first.models.first?.efforts == ["low", "high", "xhigh"])
+            #expect(first.models.first?.contextWindowTokens == 1_048_576)
+            #expect(first.selection == .init(model: "gemini-4-neon-low", effort: "xhigh"))
+            #expect(first.conversationID == conv1)
+            #expect(lsCalls.value == 1)
+            #expect(cliCalls.value == 0)
+            #expect(seenPIDs.value == ["75890"])
+
+            // Second same-scope Antigravity pane reuses the warm shared RAM catalog with 0 additional LS or CLI calls.
+            let second = try await coordinator.handleAgentModels(.init(workspacePane: id2), paneID: "%88")
+            #expect(second.models == first.models)
+            #expect(second.selection == .init(model: "gemini-4-neon-low", effort: "xhigh"))
+            #expect(lsCalls.value == 1)
+            #expect(cliCalls.value == 0)
+
+            // Verify the catalog was persisted to disk SWR cache.
+            await coordinator.agentModelCatalogCache.flushDiskPersistenceForTesting()
+            let diskPath = root.appendingPathComponent("agent-model-catalogs-v1.json")
+            #expect(FileManager.default.fileExists(atPath: diskPath.path))
+        }
+    }
+
+    @Test("R01: Concurrent same-scope Antigravity panes isolate an unready pane's slow CLI fallback from a sibling pane's ready loopback LS")
+    func antigravityConcurrentPanesIsolateSlowCLIFromReadyLS() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-r01-concurrent-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let agyBin = root.appendingPathComponent("agy")
+        try Data("#!/bin/sh\n".utf8).write(to: agyBin)
+
+        let sep = String(PaneInfo.fieldSeparator)
+        let sessionID = UUID()
+        let idA = WorkspacePaneIdentity(serverID: "1:1", sessionID: sessionID, windowID: UUID(), paneID: UUID())
+        let idB = WorkspacePaneIdentity(serverID: "1:1", sessionID: sessionID, windowID: UUID(), paneID: UUID())
+        let idC = WorkspacePaneIdentity(serverID: "1:1", sessionID: sessionID, windowID: UUID(), paneID: UUID())
+        let convA = UUID().uuidString.lowercased()
+        let convB = UUID().uuidString.lowercased()
+        let convC = UUID().uuidString.lowercased()
+        let rowA = ["%87", "ctrlx", "15", "0", "agy", root.path, "227", "66", "1", "", "", "booting", "1", "", "", "", "@15", idA.serverID, idA.sessionID.uuidString, idA.windowID.uuidString, idA.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let rowB = ["%88", "ctrlx", "16", "0", "agy", root.path, "227", "66", "1", "", "", "ux dev", "1", "", "", "", "@16", idB.serverID, idB.sessionID.uuidString, idB.windowID.uuidString, idB.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let rowC = ["%89", "ctrlx", "17", "0", "agy", root.path, "227", "66", "1", "", "", "ux review", "1", "", "", "", "@17", idC.serverID, idC.sessionID.uuidString, idC.windowID.uuidString, idC.paneID.uuidString, "$1", "0"].joined(separator: sep)
+        let terminal = ["227", "66", "2", "1", "1", "1", "0", "agy"].joined(separator: sep) + "\n\n? for shortcuts                                         auto · Gemini Neon · xhigh\n\n"
+        let endpointA = try #require(AntigravityLSEndpoint(address: "127.0.0.1:62401", csrfToken: "csrf-a"))
+        let endpointB = try #require(AntigravityLSEndpoint(address: "127.0.0.1:62402", csrfToken: "csrf-b"))
+        let liveJSON = Data(#"""
+        {
+          "response": {
+            "models": {
+              "gemini-4-neon-high": {"displayName": "Gemini Neon (High)", "maxTokens": 1048576},
+              "gemini-4-neon-xhigh": {"displayName": "Gemini Neon (XHigh)", "maxTokens": 1048576},
+              "gemini-4-neon-low": {"displayName": "Gemini Neon (Low)", "maxTokens": 1048576}
+            },
+            "agentModelSorts": [
+              {"groups": [{"modelIds": ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-low"]}]}
+            ]
+          }
+        }
+        """#.utf8)
+
+        let cliEntered = LockIsolated(false)
+        let releaseCLI = LockIsolated(false)
+        let lsCallsByPort = LockIsolated<[String: Int]>([:])
+        let cliCalls = LockIsolated(0)
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[LoginShellPath.self] = .testValue
+            $0[AgentCLIClient.self].inspect = { _, _ in .available(path: agyBin.path, version: "1.6.6") }
+            $0[AgentSessionIdentityClient.self].runtimeID = { pid in "rt-\(pid)" }
+            $0[AntigravityProcessSessionClient.self].sessionID = { pid, _ in
+                switch pid {
+                case "75890": convA
+                case "75901": convB
+                default: convC
+                }
+            }
+            $0[AntigravityLSEndpointDiscoveryClient.self].discoverProcess = { pid, _, _ in
+                pid == "75890" ? .found(endpointA) : .found(endpointB)
+            }
+            $0[AntigravityLSEndpointDiscoveryClient.self].isProcessAlive = { _, _ in true }
+            $0[AntigravityLSModelClient.self].availableModels = { endpoint, _ in
+                lsCallsByPort.withValue { $0[endpoint.address, default: 0] += 1 }
+                if endpoint == endpointA {
+                    // Pane A's LS is still starting up -> empty catalog forces CLI fallback.
+                    return Data(#"{"response":{"models":{},"agentModelSorts":[]}}"#.utf8)
+                }
+                return liveJSON
+            }
+            $0[WorkspaceAgentProcessClient.self].modelContext = { _, _, _, _ in
+                AgentModelContext(
+                    invocation: .init(
+                        executable: agyBin.path,
+                        arguments: ["--settings", #"{"agentViewOnStart":false,"altScreenMode":"always","showFeedbackSurvey":false}"#, "--no-server"],
+                        version: "1.6.6"
+                    ),
+                    environment: [:],
+                    directory: root.path,
+                    discoveryExecutable: agyBin.path,
+                    discoveryVersion: "1.6.6"
+                )
+            }
+            $0[ProcessRunner.self].run = { executable, args, _, _ in
+                let output: String
+                if executable == "/bin/ps" {
+                    output = "75868 1 zsh\n75890 75868 agy\n75900 1 zsh\n75901 75900 agy\n75910 1 zsh\n75911 75910 agy\n"
+                } else if args.contains("list-panes") {
+                    output = "%87\(sep)75868\(sep)\(root.path)\n%88\(sep)75900\(sep)\(root.path)\n%89\(sep)75910\(sep)\(root.path)\n"
+                } else if args.first == "display-message" {
+                    if args.contains("%88") {
+                        output = rowB
+                    } else if args.contains("%89") {
+                        output = rowC
+                    } else {
+                        output = rowA
+                    }
+                } else if args.first == "if-shell" {
+                    output = terminal
+                } else {
+                    throw AgentModelError("Unexpected command \(args)")
+                }
+                return .init(exitCode: 0, stdout: Data(output.utf8), stderr: Data())
+            }
+            $0[ProcessRunner.self].runWithExactEnvironment = { _, _, _, _, _, _ in
+                cliCalls.withValue { $0 += 1 }
+                cliEntered.setValue(true)
+                let waitDeadline = ContinuousClock.now + .seconds(5)
+                while !releaseCLI.value, ContinuousClock.now < waitDeadline {
+                    try await Task.sleep(for: .milliseconds(15))
+                }
+                return .init(exitCode: 1, stdout: Data(), stderr: Data("Error: timed out waiting for available models\n".utf8))
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)
+            let registry = PluginRegistry()
+            let agyCore = AntigravityPluginCore(sidecar: MinimalAntigravitySidecar())
+            registry.installCoreForTesting("antigravity", core: agyCore)
+            coordinator.pluginRegistry = registry
+            coordinator.windowManager.setPaneStatesForPreview([
+                .init(paneId: "%87", agentSession: .init(paneId: "%87", pluginID: "antigravity"), claudeSessionID: convA, workspaceIdentity: idA),
+                .init(paneId: "%88", agentSession: .init(paneId: "%88", pluginID: "antigravity"), claudeSessionID: convB, workspaceIdentity: idB),
+                .init(paneId: "%89", agentSession: .init(paneId: "%89", pluginID: "antigravity"), claudeSessionID: convC, workspaceIdentity: idC),
+            ])
+
+            // 1. Start Pane A (%87) and wait until it is blocked inside the slow `agy models` CLI fallback.
+            let paneATask = Task { @MainActor in
+                try await coordinator.handleAgentModels(.init(workspacePane: idA), paneID: "%87")
+            }
+            defer {
+                releaseCLI.setValue(true)
+                paneATask.cancel()
+            }
+            for _ in 0..<100 where !cliEntered.value {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            #expect(cliEntered.value)
+
+            // 2. While Pane A is still blocked in CLI fallback, Pane B (%88) reads models independently
+            //    from its own ready loopback LS and populates the shared cache.
+            let snapB = try await coordinator.handleAgentModels(.init(workspacePane: idB), paneID: "%88")
+            #expect(snapB.models.map(\.name) == ["Gemini Neon"])
+            #expect(snapB.selection == .init(model: "gemini-4-neon-low", effort: "xhigh"))
+            #expect(lsCallsByPort.value[endpointB.address] == 1)
+
+            // 3. Pane C (%89) reuses the warm shared cache populated by Pane B with zero new LS/CLI calls.
+            let snapC = try await coordinator.handleAgentModels(.init(workspacePane: idC), paneID: "%89")
+            #expect(snapC.models == snapB.models)
+            #expect(lsCallsByPort.value[endpointB.address] == 1)
+            #expect(cliCalls.value == 1)
+
+            // 4. Release Pane A's slow failing CLI -> A receives its timeout error without evicting B's warm cache,
+            //    and a subsequent read on Pane A immediately succeeds from the shared cache.
+            releaseCLI.setValue(true)
+            await #expect(throws: AgentModelError.self) {
+                _ = try await paneATask.value
+            }
+            let snapARecovered = try await coordinator.handleAgentModels(.init(workspacePane: idA), paneID: "%87")
+            #expect(snapARecovered.models == snapB.models)
+            #expect(cliCalls.value == 1)
+        }
+    }
+
+    @Test("R01: Forced refresh on one Antigravity lane does not cancel another lane's in-flight warm-up or fail its waiters while preserving same-lane superseding")
+    func antigravityForcedRefreshDoesNotCancelOtherPaneWarmup() async throws {
+        let cache = AgentModelCatalogCache()
+        let key = AgentModelCatalogScopeKey(pluginID: "antigravity", digest: "agy-shared-scope", diskEligible: true)
+
+        let paneAEntered = LockIsolated(false)
+        let releasePaneA = LockIsolated(false)
+        let paneACancelled = LockIsolated(false)
+
+        // 1. Pane A starts a cold background warm-up (e.g. Fork Checking source) and a foreground
+        //    reader on Pane A joins that same in-flight task.
+        let warm = cache.resolveCachedOrWarm(key: key, diskURL: nil, flightLane: "rt-A") {
+            paneAEntered.setValue(true)
+            let deadline = ContinuousClock.now + .seconds(5)
+            do {
+                while !releasePaneA.value, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(15))
+                }
+            } catch is CancellationError {
+                paneACancelled.setValue(true)
+                throw CancellationError()
+            }
+            return [.init(id: "model-a-older", name: "Model A Older", efforts: [], defaultEffort: nil)]
+        }
+        guard case .warming = warm else {
+            Issue.record("Expected cold resolveCachedOrWarm to start warming")
+            return
+        }
+        let paneAWaiterStarted = LockIsolated(false)
+        let paneAWaiter = Task { @MainActor in
+            paneAWaiterStarted.setValue(true)
+            return try await cache.resolve(key: key, forceRefresh: false, diskURL: nil, flightLane: "rt-A") {
+                Issue.record("Foreground reader on Pane A should coalesce onto Pane A's in-flight warm-up")
+                return []
+            }
+        }
+        defer {
+            releasePaneA.setValue(true)
+            paneAWaiter.cancel()
+        }
+        for _ in 0..<100 where !paneAEntered.value || !paneAWaiterStarted.value {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        // Yield once on MainActor so `paneAWaiter` enters `withCheckedThrowingContinuation`
+        // and registers on Pane A's in-flight task before Pane B triggers `forceRefresh`.
+        await Task.yield()
+        #expect(paneAEntered.value)
+        #expect(paneAWaiterStarted.value)
+
+        // 2. Same-scope Pane B performs a forced refresh on its own lane ("rt-B").
+        //    It must succeed and publish fresh models without cancelling Pane A's warm-up.
+        let paneBResult = try await cache.resolve(key: key, forceRefresh: true, diskURL: nil, flightLane: "rt-B") {
+            [.init(id: "model-b-fresh", name: "Model B Fresh", efforts: [], defaultEffort: nil)]
+        }
+        #expect(paneBResult.models.map(\.id) == ["model-b-fresh"])
+        #expect(!paneACancelled.value)
+
+        // 3. Releasing Pane A's older flight finishes cleanly (no CancellationError) and returns
+        //    Pane B's fresher published catalog without overwriting the shared cache.
+        releasePaneA.setValue(true)
+        let paneAResult = try await paneAWaiter.value
+        #expect(!paneACancelled.value)
+        #expect(paneAResult.models.map(\.id) == ["model-b-fresh"])
+        #expect(cache.currentEntry(forDigest: key.digest, flightLane: "rt-A")?.models.map(\.id) == ["model-b-fresh"])
+
+        // 4. Preserved path: a forced refresh on the SAME lane ("rt-C") still cancels that lane's
+        //    older background warm-up.
+        let sameLaneKey = AgentModelCatalogScopeKey(pluginID: "antigravity", digest: "agy-same-lane-scope", diskEligible: true)
+        let sameLaneEntered = LockIsolated(false)
+        let sameLaneCancelled = LockIsolated(false)
+        let releaseSameLane = LockIsolated(false)
+        defer { releaseSameLane.setValue(true) }
+
+        _ = cache.resolveCachedOrWarm(key: sameLaneKey, diskURL: nil, flightLane: "rt-C") {
+            sameLaneEntered.setValue(true)
+            let deadline = ContinuousClock.now + .seconds(5)
+            do {
+                while !releaseSameLane.value, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(15))
+                }
+            } catch is CancellationError {
+                sameLaneCancelled.setValue(true)
+                throw CancellationError()
+            }
+            return [.init(id: "stale", name: "Stale", efforts: [], defaultEffort: nil)]
+        }
+        for _ in 0..<100 where !sameLaneEntered.value {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(sameLaneEntered.value)
+
+        let sameLaneForced = try await cache.resolve(key: sameLaneKey, forceRefresh: true, diskURL: nil, flightLane: "rt-C") {
+            [.init(id: "fresh", name: "Fresh", efforts: [], defaultEffort: nil)]
+        }
+        #expect(sameLaneForced.models.map(\.id) == ["fresh"])
+        for _ in 0..<50 where !sameLaneCancelled.value {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(sameLaneCancelled.value)
+    }
 }
 
 private actor KeySendingTestModelPlugin: AgentModelProviding {
