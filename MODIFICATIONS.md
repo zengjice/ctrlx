@@ -7,6 +7,11 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.67 — Mac sidebar layout
+
+- Keep the Mac window at its current height when the Projects sidebar displays
+  the offline banner.
+
 ## 3.1.66 — Projects and Workflows across Hosts
 
 - Add account-scoped Projects and run Project Workflows across Hosts, with
