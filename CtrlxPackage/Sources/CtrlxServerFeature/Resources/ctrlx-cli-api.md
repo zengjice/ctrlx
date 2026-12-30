@@ -1391,6 +1391,8 @@ backpressure protection — never silently dropping terminal bytes):
 - `ctrlx stream [--pane %id] [--raw] [--encoding base64|utf8] [--no-snapshot] [--json]` (`terminal.stream`, reusing `PaneStreamManager` ordered control-mode snapshot + live bytes)
 - `ctrlx plugin logs <id> -f [--json]` (`plugin.logs.stream`, rotation-safe live tailing with legacy polling fallback emitting NDJSON frames in `--json` mode on older Hosts)
 - `ctrlx files upload <local_file> --to <target> [--idle-timeout S]` (`files.upload.stream`, progress-framed chunked upload with per-chunk idle timeout and disconnect cancellation; falls back to unary `files.upload` on older Hosts)
+- `ctrlx build run [--cwd DIR] [--workspace-key KEY] [--label TEXT] [--compiler-jobs N] [--no-inject-jobs] [--timeout S] [--fallback-if-unavailable] -- <command...>` (`build.acquire` + `build.release`: pure in-memory Host concurrency slot lease; executes `<command...>` locally in the caller's own process tree with native stdio/TTY/env, sending only safe tool/label metadata to Host; injects `-j`/`-jobs` for direct `swift build`/`swift test`/`swiftc`/`xcodebuild` unless overridden and exports `CTRLX_BUILD_JOBS`; cancels wait or terminates local child before releasing the slot on `--timeout` exit `124`, Ctrl-C exit `130`, `SIGTERM` exit `143`, or Host `build.cancel_requested` exit `130`; rejects `--json` and `--host`)
+- `ctrlx build status|list|cancel|config|clear-completed` (`build.status`, `build.list`, `build.cancel`, `build.config.get`, `build.config.set`, `build.clear_completed`; `config` writes and `clear-completed` require Tier 3A operator authority; `build.release` is strictly restricted to the exact lease-holding CLI process with `lease_holder_only`)
 
 ### Cross-Host Remote Execution (`--host <pairID>`)
 
@@ -1408,7 +1410,7 @@ local Mac App's authenticated E2EE `ViewerConnection` (`CLIRemoteHostBridge`):
   verbatim without local `~` or CWD expansion.
 - Strictly local commands (`ping`, `wait-ready`, `identify`,
   `current-room`, `set-env`, `set-layout`, `set-progress`, `doctor`, `cache`, `relay`,
-  `plugin`, `agent-plugin`, `agent current/receipt/fork/run`, `account`, `vault`, `context`, `apply`, `edit`,
+  `plugin`, `agent-plugin`, `agent current/receipt/fork/run`, `account`, `vault`, `build`, `context`, `apply`, `edit`,
   `notify`, `find-emoji`, `hosts list/workspace/reconnect`, `app update`, `pairing`,
   `license`, `feishu`, `events`, `wait`, `stream`, `orbie`, Tier 1 `workflow status/attachments/complete-step/exit-loop/finish`)
   reject `--host` client-side before opening a socket connection.

@@ -131,10 +131,10 @@ enum SocketClient {
     private struct StreamCancelledError: Error {}
 
     /// Sends a streaming JSON-RPC request (`events.subscribe`, `terminal.stream`,
-    /// `plugin.logs.stream`, `build.wait`, `build.logs.stream`), invokes `onHandshake`
-    /// with the initial response (returning `false` terminates immediately without
-    /// waiting for further frames), and then delivers NDJSON `JSONRPCStreamEvent` frames
-    /// to `onEvent` until `onEvent` returns `false`, `stream.end` arrives, EOF occurs,
+    /// `plugin.logs.stream`, `build.acquire`), invokes `onHandshake` with the initial
+    /// response (returning `false` terminates immediately without waiting for further
+    /// frames), and then delivers NDJSON `JSONRPCStreamEvent` frames to `onEvent`
+    /// until `onEvent` returns `false`, `stream.end` arrives, EOF occurs,
     /// `shouldCancel` returns `true`, or `totalTimeoutSeconds` elapses.
     @discardableResult
     static func stream(

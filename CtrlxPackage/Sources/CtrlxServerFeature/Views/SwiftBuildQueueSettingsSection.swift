@@ -39,13 +39,13 @@
                 .accessibilityIdentifier("swift-build-queue-compiler-jobs")
 
                 Text(
-                    "Controls build-tool parallelism (-j / -jobs) for jobs submitted via `ctrlx build` when the command does not specify its own flag. Explicit flags always take precedence, and internal compiler subprocess threads are not hard-capped by the OS."
+                    "Coordinates build concurrency slots and recommended -j / -jobs for commands run via `ctrlx build run` (each command runs locally in its caller's environment). Explicit tool flags always take precedence."
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
                 Text(
-                    "Jobs sharing the same workspace run strictly FIFO; other workspaces use free slots immediately. Unfinished builds prevent automated CtrlX updates from quitting the app."
+                    "Builds sharing the same workspace wait strictly FIFO; other workspaces use free slots immediately. Active or queued slots prevent automated CtrlX updates from quitting the app."
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -190,8 +190,6 @@
                 parts.append("exit \(code)")
             } else if let reason = job.cancellationReason {
                 parts.append(reason)
-            } else if let error = job.errorMessage {
-                parts.append(error)
             }
             if let started = job.startedAt, let finished = job.finishedAt {
                 let elapsed = max(0, finished.timeIntervalSince(started))

@@ -104,25 +104,13 @@
 
         public let agents: [AgentProcess]
         public let agentPaneShellPIDs: Set<Int32>
-        /// Live root processes spawned by CtrlX's managed Swift build queue.
-        /// Any build process or descendant (including reparented members of its
-        /// process group) must never inherit operator CLI privileges.
-        public let managedBuildProcesses: [AgentProcess]
-        /// Non-nil when startup recovery of persisted managed build PGIDs failed
-        /// (read/type/JSON error, distinct from missing file). Operator privileges
-        /// must fail closed while this error is active (P1-1).
-        public let managedBuildRegistryError: String?
 
         public init(
             agents: [AgentProcess],
-            agentPaneShellPIDs: Set<Int32> = [],
-            managedBuildProcesses: [AgentProcess] = [],
-            managedBuildRegistryError: String? = nil
+            agentPaneShellPIDs: Set<Int32> = []
         ) {
             self.agents = agents
             self.agentPaneShellPIDs = agentPaneShellPIDs
-            self.managedBuildProcesses = managedBuildProcesses
-            self.managedBuildRegistryError = managedBuildRegistryError
         }
 
         public func matchingAgent(for peer: PluginIngressPeer) -> AgentProcess? {
@@ -137,27 +125,9 @@
             return peer.processes.first { agentPaneShellPIDs.contains($0.processID) }
         }
 
-        public func matchesManagedBuild(_ peer: PluginIngressPeer) -> Bool {
-            for build in managedBuildProcesses {
-                if !build.runtimeID.isEmpty, peer.contains(processID: build.processID, runtimeID: build.runtimeID) {
-                    return true
-                }
-                if build.processID > 0 {
-                    if build.runtimeID.isEmpty, peer.processes.contains(where: { $0.processID == build.processID }) {
-                        return true
-                    }
-                    if peer.processes.contains(where: { $0.processGroupID == build.processID }) {
-                        return true
-                    }
-                }
-            }
-            return false
-        }
-
         public func intersects(_ peer: PluginIngressPeer) -> Bool {
             matchingAgent(for: peer) != nil
                 || matchingAgentPaneShell(for: peer) != nil
-                || matchesManagedBuild(peer)
         }
     }
 
@@ -273,12 +243,6 @@
                 )
             }
             let snapshot = await managedAgents()
-            if let buildRegistryError = snapshot.managedBuildRegistryError {
-                throw CLICallerAuthorizationError(
-                    code: "operator_only",
-                    message: "Operator CLI commands are blocked because persisted build process isolation could not be verified on startup: \(buildRegistryError)"
-                )
-            }
             if snapshot.intersects(peer) {
                 throw CLICallerAuthorizationError(
                     code: "operator_only",

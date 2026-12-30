@@ -274,8 +274,7 @@
             "terminal.stream",
             "plugin.logs.stream",
             "files.upload.stream",
-            "build.wait",
-            "build.logs.stream",
+            "build.acquire",
         ]
 
         private let logger = Logger(label: "com.jicezeng.ctrlx.apisocket")

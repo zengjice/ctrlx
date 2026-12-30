@@ -816,12 +816,9 @@
             )
             let buildQueueMonitor = SwiftBuildQueueMonitor(configuration: initialBuildConfig)
             self.swiftBuildQueueMonitor = buildQueueMonitor
-            let buildQueueStateRoot = CtrlxPaths(stateRootOverride: Self.parseCtrlxStateRoot()).stateRoot
             self.swiftBuildQueue = SwiftBuildQueueService(
-                stateRoot: buildQueueStateRoot,
                 maxConcurrentJobs: settings.swiftBuildQueueMaxParallel,
                 configuredCompilerJobs: settings.swiftBuildQueueCompilerJobs,
-                autoActivateOwnership: false,
                 onSnapshotChanged: { [weak buildQueueMonitor] snapshot in
                     buildQueueMonitor?.apply(snapshot)
                 }
@@ -4743,11 +4740,13 @@
                         await writer.finish(id: request.id, reason: "invalid_params")
                         return
                     }
+                    let authorizer = await MainActor.run { self.makeCLICallerAuthorizer() }
                     await SwiftBuildQueueCLIService.handleStream(
                         request,
                         peer: peer,
                         writer: writer,
-                        service: self.swiftBuildQueue
+                        service: self.swiftBuildQueue,
+                        authorizer: authorizer
                     )
                     return
                 }
@@ -4762,14 +4761,9 @@
                 index + 1 < CommandLine.arguments.count {
                 socketPath = CommandLine.arguments[index + 1]
             }
-            // Activate Host ownership & reload any persisted surviving build PGIDs
-            // BEFORE accepting socket requests so no surviving child can slip past
-            // startup; release ownership if the socket fails to bind (P1-1, P2-6).
-            await swiftBuildQueue.activateAsHostOwner()
             do {
                 try await apiSocketServer.start(socketPath)
             } catch {
-                await swiftBuildQueue.releaseHostOwnership()
                 logger.error("Failed to start API socket server: \(error)")
                 return
             }

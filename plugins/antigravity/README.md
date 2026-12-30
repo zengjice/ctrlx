@@ -130,14 +130,16 @@ underlined targets. Explicit reinstall refreshes same-version native skills.
   plugin shutdown ends it. Native completion/answer evidence can retire the
   watcher when a completion hook is lost. Unavailable process/native evidence
   is preserved as unknown. The existing question-notification fallback is unchanged.
-- The installed native plugin includes CtrlX CLI, file-link, browser and iOS
-  skills from the application's bundled skill source.
+- The installed native plugin includes CtrlX CLI, file-link, Swift build queue,
+  browser and iOS skills from the application's bundled skill source.
   Version 0.1.2 also generates an always-on `rules/AGENTS.md` from the shared
-  file-links skill body, using the Host's `session-skills-root` pointer beside
+  file-links skill body (and version 0.2.20 adds the shared `swift-build` skill
+  body alongside it), using the Host's `session-skills-root` pointer beside
   its ingress socket. The sidecar's own marketplace directory is not the shared
-  skill source. Local-file and image/QR output guidance therefore loads
-  without the model having to choose a skill. Temporary preview images must be
-  copied into the active workspace before emitting a `repo:` reference.
+  skill source. Local-file, image/QR output, and default queued Swift build
+  guidance therefore load without the model having to choose a skill. Temporary
+  preview images must be copied into the active workspace before emitting a
+  `repo:` reference.
 
 The main Swift adapter is `AntigravityPluginCore`; the sidecar owns installation
 and event translation. Mac and iOS use the existing shared Host protocols.

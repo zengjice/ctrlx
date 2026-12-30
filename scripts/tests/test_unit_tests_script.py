@@ -111,6 +111,7 @@ sys.exit(rc)
             "CTRLX_TEST_HELPER_LOG": str(self.helper_log),
             "CTRLX_TEST_HELPER_STATUS": "0",
             "CTRLX_SWIFT_TESTING_HELPER": str(helper),
+            "CTRLX_BUILD_QUEUE": "0",
             "NO_COLOR": "1",
         }
 
@@ -186,6 +187,69 @@ sys.exit(rc)
         invocation = self.read_jsonl(self.log)[0]
         self.assertIn("--skip-build", invocation["arguments"])
         self.assertEqual(invocation["arguments"].count("--skip-build"), 1)
+
+    def test_build_queue_wraps_compile_steps_with_project_root_workspace_key_and_skips_skip_build(self):
+        queue_log = self.root / "ctrlx-build-queue.jsonl"
+        fake_sock = self.root / "fake-ctrlx.sock"
+        fake_sock.write_text("sock")
+        fake_cli = self.root / "test-tools/fake-ctrlx"
+        fake_cli.write_text(
+            '''#!/usr/bin/env python3
+import json, os, subprocess, sys
+args = sys.argv[1:]
+if args == ["build", "run", "--help"]:
+    print("USAGE: ctrlx build run [--fallback-if-unavailable] -- <command...>")
+    sys.exit(0)
+sep = args.index("--")
+with open(os.environ["CTRLX_TEST_QUEUE_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({
+        "wrapper_args": args[:sep],
+        "command": args[sep + 1:],
+        "lock_fd_open": os.environ.get("CTRLX_BUILD_LOCK_FD") is not None,
+    }) + "\\n")
+rc = subprocess.run(args[sep + 1:]).returncode
+sys.exit(rc)
+''',
+            encoding="utf-8",
+        )
+        fake_cli.chmod(0o755)
+        queue_env = {
+            "CTRLX_BUILD_QUEUE": "1",
+            "CTRLX_BUILD_CLI": str(fake_cli),
+            "CTRLX_SOCKET": str(fake_sock),
+            "CTRLX_TEST_QUEUE_LOG": str(queue_log),
+        }
+        for key in ("CTRLX_BUILD_LEASE_ID", "XCODE_VERSION_ACTUAL"):
+            if key in self.environment:
+                queue_env[key] = ""
+
+        # 1. --target mode wraps `swift build` with workspace-key == project root (even though invoked from parent dir!).
+        res_target = self.run_script("--target", "CtrlxNetworkingTests", extra_env=queue_env)
+        self.assertEqual(res_target.returncode, 0, res_target.stderr)
+        records = self.read_jsonl(queue_log)
+        self.assertEqual(len(records), 1)
+        self.assertTrue(records[0]["lock_fd_open"])
+        self.assertIn("--fallback-if-unavailable", records[0]["wrapper_args"])
+        ws_idx = records[0]["wrapper_args"].index("--workspace-key")
+        self.assertEqual(records[0]["wrapper_args"][ws_idx + 1], str(self.root.resolve()))
+        self.assertEqual(records[0]["command"][:4], ["swift", "build", "--target", "CtrlxNetworkingTests"])
+
+        # 2. Default mode wraps `swift test` when not `--skip-build`.
+        queue_log.unlink()
+        res_default = self.run_script("--", "--filter", "SomeSuite", extra_env=queue_env)
+        self.assertEqual(res_default.returncode, 0, res_default.stderr)
+        records_default = self.read_jsonl(queue_log)
+        self.assertEqual(len(records_default), 1)
+        self.assertEqual(records_default[0]["command"][:2], ["swift", "test"])
+
+        # 3. --skip-build MUST NOT invoke the build queue wrapper (both --target and default mode).
+        queue_log.unlink()
+        res_skip = self.run_script("--skip-build", "--target", "CtrlxNetworkingTests", extra_env=queue_env)
+        self.assertEqual(res_skip.returncode, 0, res_skip.stderr)
+        self.assertEqual(self.read_jsonl(queue_log), [])
+        res_skip_default = self.run_script("--skip-build", "--", "--filter", "SomeSuite", extra_env=queue_env)
+        self.assertEqual(res_skip_default.returncode, 0, res_skip_default.stderr)
+        self.assertEqual(self.read_jsonl(queue_log), [])
 
     def test_save_space_only_cleans_after_tests_succeed(self):
         for status in (0, 7):

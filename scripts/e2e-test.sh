@@ -546,6 +546,7 @@ else
     # Build macOS targets contiguously before switching to the iOS destination
     # so shared package and PCM caches are not interleaved between consumers.
     step "Building macOS app (CtrlxServer)"
+    python3 "$SCRIPT_DIR/local_build.py" queued-build --project-root "$PROJECT_ROOT" --cwd "$PWD" --label "e2e (CtrlxServer)" -- \
     xcodebuild "${XCODEBUILD_FLAGS[@]}" \
         -scheme CtrlxServer \
         -destination 'platform=macOS' \
@@ -553,6 +554,7 @@ else
     verify_artifact "$MACOS_APP"
 
     step "Building E2E coordinator"
+    python3 "$SCRIPT_DIR/local_build.py" queued-build --project-root "$PROJECT_ROOT" --cwd "$PWD" --label "e2e (CtrlxE2E)" -- \
     xcodebuild "${XCODEBUILD_FLAGS[@]}" \
         -scheme CtrlxE2E \
         -destination 'platform=macOS' \
@@ -560,6 +562,7 @@ else
     verify_artifact "$E2E_BIN"
 
     step "Building iOS app (Ctrlx)"
+    python3 "$SCRIPT_DIR/local_build.py" queued-build --project-root "$PROJECT_ROOT" --cwd "$PWD" --label "e2e (Ctrlx iOS)" -- \
     xcodebuild "${XCODEBUILD_FLAGS[@]}" \
         -scheme Ctrlx \
         -destination "id=$SIM_UDID" \
@@ -567,6 +570,7 @@ else
     verify_artifact "$IOS_APP"
 
     step "Building E2E XCUITest runner (CtrlxE2EHost)"
+    python3 "$SCRIPT_DIR/local_build.py" queued-build --project-root "$PROJECT_ROOT" --cwd "$PWD" --label "e2e (CtrlxE2EHost)" -- \
     xcodebuild "${XCODEBUILD_FLAGS[@]}" \
         -scheme CtrlxE2EHost \
         -destination "id=$SIM_UDID" \
@@ -580,6 +584,7 @@ else
     # binary not found". Built last so its SwiftPM invocation can't interleave
     # with the macOS PCM caches (see the contiguous-build note above).
     step "Building EchoPluginSidecar (plugin fixture)"
+    python3 "$SCRIPT_DIR/local_build.py" queued-build --project-root "$PROJECT_ROOT" --cwd "$PWD" --label "e2e (EchoPluginSidecar)" -- \
     swift build \
         --package-path "$PACKAGE_ROOT" \
         --build-system swiftbuild --disable-index-store \

@@ -3,15 +3,13 @@
     import CtrlxPluginProtocol
     import Foundation
 
-    /// JSON-RPC & NDJSON streaming facade for `ctrlx build` commands.
-    /// Enforces kernel-verified `PluginIngressPeer` identity via `CLICallerAuthorizer`
-    /// and never relies on client-supplied job IDs or env vars for authorization.
+    /// JSON-RPC & NDJSON streaming facade for lightweight Host build-slot coordination.
+    /// Enforces kernel-verified `PluginIngressPeer` identity via `CLICallerAuthorizer`.
     enum SwiftBuildQueueCLIService {
         static let methods: [String] = [
-            "build.submit",
             "build.status",
             "build.list",
-            "build.logs",
+            "build.release",
             "build.cancel",
             "build.config.get",
             "build.config.set",
@@ -19,8 +17,7 @@
         ]
 
         static let streamMethods: [String] = [
-            "build.wait",
-            "build.logs.stream",
+            "build.acquire",
         ]
 
         static func handle(
@@ -32,17 +29,14 @@
         ) async -> JSONRPCResponse {
             do {
                 switch request.method {
-                case "build.submit":
-                    return try await handleSubmit(request, peer: peer, service: service, authorizer: authorizer)
                 case "build.status":
                     try requireVerifiedPeer(peer)
                     return try await handleStatus(request, service: service)
                 case "build.list":
                     try requireVerifiedPeer(peer)
                     return await handleList(request, service: service)
-                case "build.logs":
-                    try requireVerifiedPeer(peer)
-                    return try await handleLogs(request, service: service)
+                case "build.release":
+                    return try await handleRelease(request, peer: peer, service: service, authorizer: authorizer)
                 case "build.cancel":
                     return try await handleCancel(request, peer: peer, service: service, authorizer: authorizer)
                 case "build.config.get":
@@ -70,105 +64,104 @@
             }
         }
 
-        @discardableResult
-        private static func requireVerifiedPeer(_ peer: PluginIngressPeer?) throws -> PluginIngressPeer {
-            guard let peer else {
-                throw CLICallerAuthorizationError(
-                    code: "caller_unverified",
-                    message: "Cannot verify the calling process identity on the CtrlX socket."
-                )
-            }
-            return peer
-        }
-
-        // MARK: - Streaming (`build.wait`, `build.logs.stream`)
+        // MARK: - Streaming (`build.acquire`)
 
         static func handleStream(
             _ request: JSONRPCRequest,
             peer: PluginIngressPeer?,
             writer: APISocketStreamWriter,
-            service: SwiftBuildQueueService
+            service: SwiftBuildQueueService,
+            authorizer: CLICallerAuthorizer
         ) async {
             let id = request.id
-            guard peer != nil else {
-                _ = await writer.sendHandshake(JSONRPCResponse(
-                    id: id,
-                    error: .init(
-                        code: "caller_unverified",
-                        message: "Cannot verify the calling process identity on the CtrlX socket."
-                    )
-                ))
-                await writer.finish(id: id, reason: "caller_unverified")
+            guard request.method == "build.acquire" else {
+                _ = await writer.sendHandshake(.methodNotFound(id: id, request.method))
+                await writer.finish(id: id, reason: "method_not_found")
                 await writer.waitUntilDrained()
                 return
             }
-            let params = request.params
-            guard let rawJobID = params["job_id"]?.stringValue, let jobID = UUID(uuidString: rawJobID) else {
-                _ = await writer.sendHandshake(.invalidParams(id: id, "A valid job_id UUID is required."))
-                await writer.finish(id: id, reason: "invalid_params")
-                return
-            }
 
-            let isLogsStream = request.method == "build.logs.stream"
-            let followLogs = isLogsStream ? true : (params["follow_logs"]?.boolValue == true)
-            let tailLines = max(0, min(5_000, params["tail"]?.intValue ?? (isLogsStream ? 200 : 200)))
-
-            let subscription: SwiftBuildSubscription
+            let acquireResult: SwiftBuildAcquireResult
             do {
-                subscription = try await service.subscribe(
-                    jobID: jobID,
-                    includeLogs: followLogs,
-                    tailLines: tailLines
+                let verifiedPeer = try requireVerifiedPeer(peer)
+                let owner = await resolveOwner(peer: verifiedPeer, authorizer: authorizer)
+                let holder = verifiedPeer.processes.first.map {
+                    SwiftBuildLeaseHolder(processID: $0.processID, runtimeID: $0.runtimeID)
+                }
+                let parsed = try parseAcquireParams(request.params)
+                acquireResult = try await service.acquire(
+                    workingDirectory: parsed.cwd,
+                    workspaceKey: parsed.workspaceKey,
+                    tool: parsed.tool,
+                    label: parsed.label,
+                    requestedCompilerJobs: parsed.requestedCompilerJobs,
+                    owner: owner,
+                    holder: holder,
+                    peer: verifiedPeer
                 )
-            } catch let error as SwiftBuildQueueError {
-                _ = await writer.sendHandshake(JSONRPCResponse(
-                    id: id,
-                    error: .init(code: error.code, message: error.localizedDescription)
-                ))
+            } catch let error as CLICallerAuthorizationError {
+                _ = await writer.sendHandshake(JSONRPCResponse(id: id, error: .init(code: error.code, message: error.message)))
                 await writer.finish(id: id, reason: error.code)
+                await writer.waitUntilDrained()
+                return
+            } catch let error as SwiftBuildQueueError {
+                _ = await writer.sendHandshake(JSONRPCResponse(id: id, error: .init(code: error.code, message: error.localizedDescription)))
+                await writer.finish(id: id, reason: error.code)
+                await writer.waitUntilDrained()
+                return
+            } catch let error as APIError {
+                _ = await writer.sendHandshake(.invalidParams(id: id, error.localizedDescription))
+                await writer.finish(id: id, reason: "invalid_params")
+                await writer.waitUntilDrained()
                 return
             } catch {
                 _ = await writer.sendHandshake(.internalError(id: id, error.localizedDescription))
                 await writer.finish(id: id, reason: "internal_error")
-                return
-            }
-
-            var handshakeResult: [String: JSONValue] = [
-                "job": .object(subscription.job.toJSONObject()),
-                "log_offset": .int(subscription.initialOffset),
-            ]
-            if followLogs {
-                handshakeResult["lines"] = .array(subscription.initialLines.map(JSONValue.string))
-            }
-            let handshake = JSONRPCResponse(id: id, result: handshakeResult, stream: true)
-            guard await writer.sendHandshake(handshake) else {
-                await subscription.unsubscribe()
-                return
-            }
-
-            if subscription.job.state.isTerminal || subscription.stream == nil {
-                _ = await writer.sendEvent(JSONRPCStreamEvent(
-                    id: id,
-                    event: "build.completed",
-                    seq: 1,
-                    ts: Date().formatted(.iso8601),
-                    data: ["job": .object(subscription.job.toJSONObject())]
-                ))
-                await writer.finish(id: id, reason: "completed")
                 await writer.waitUntilDrained()
-                await subscription.unsubscribe()
                 return
             }
 
-            guard let eventStream = subscription.stream else {
-                await writer.finish(id: id, reason: "completed")
-                await subscription.unsubscribe()
+            let config = await service.currentConfiguration()
+            let handle: SwiftBuildLeaseHandle
+            switch acquireResult {
+            case let .nestedPassthrough(parentJobID, effectiveCompilerJobs, compilerJobsSource):
+                let handshake = JSONRPCResponse(
+                    id: id,
+                    result: [
+                        "nested": .bool(true),
+                        "parent_job_id": .string(parentJobID.uuidString),
+                        "effective_compiler_jobs": .int(effectiveCompilerJobs),
+                        "compiler_jobs_source": .string(compilerJobsSource.rawValue),
+                        "config": .object(config.toJSONObject()),
+                    ],
+                    stream: true
+                )
+                _ = await writer.sendHandshake(handshake)
+                await writer.finish(id: id, reason: "nested_passthrough")
+                await writer.waitUntilDrained()
+                return
+            case let .leased(leasedHandle):
+                handle = leasedHandle
+            }
+
+            let handshake = JSONRPCResponse(
+                id: id,
+                result: [
+                    "job": .object(handle.job.toJSONObject(queuePosition: handle.queuePosition)),
+                    "config": .object(config.toJSONObject()),
+                ],
+                stream: true
+            )
+            guard await writer.sendHandshake(handshake) else {
+                await handle.releaseOnDisconnect()
                 return
             }
 
+            // Releasing on socket EOF ensures crashed, SIGKILL'd, or Ctrl-C'd callers
+            // never leave stale slots holding up the queue.
             let disconnectTask = Task {
                 await writer.waitUntilClosed()
-                await subscription.unsubscribe()
+                await handle.releaseOnDisconnect()
             }
             let heartbeatTask = Task {
                 while !Task.isCancelled, await writer.isOpen {
@@ -185,184 +178,137 @@
             defer {
                 heartbeatTask.cancel()
                 disconnectTask.cancel()
-                Task { await subscription.unsubscribe() }
+                Task { await handle.releaseOnDisconnect() }
             }
 
             var seq: UInt64 = 0
-            var sentCompletion = false
-            for await event in eventStream {
-                if subscription.didLag() {
-                    await writer.finish(id: id, reason: "stream_lagged")
-                    await writer.waitUntilDrained()
-                    return
-                }
+            for await event in handle.stream {
                 guard await writer.isOpen else { break }
                 seq += 1
                 let ts = Date().formatted(.iso8601)
                 switch event {
-                case let .stateChanged(record):
+                case let .granted(record):
                     let accepted = await writer.sendEvent(JSONRPCStreamEvent(
                         id: id,
-                        event: "build.state",
+                        event: "build.granted",
                         seq: seq,
                         ts: ts,
                         data: ["job": .object(record.toJSONObject())]
                     ))
                     if !accepted {
+                        await handle.releaseOnDisconnect()
                         await writer.waitUntilDrained()
                         return
                     }
-                case let .logChunk(lines, offset, truncated):
+                case let .cancelRequested(jobID, reason):
                     let accepted = await writer.sendEvent(JSONRPCStreamEvent(
                         id: id,
-                        event: "build.log",
+                        event: "build.cancel_requested",
                         seq: seq,
                         ts: ts,
                         data: [
                             "job_id": .string(jobID.uuidString),
-                            "lines": .array(lines.map(JSONValue.string)),
-                            "offset": .int(offset),
-                            "truncated": .bool(truncated),
+                            "reason": .string(reason),
                         ]
                     ))
                     if !accepted {
+                        await handle.releaseOnDisconnect()
                         await writer.waitUntilDrained()
                         return
                     }
-                case let .completed(record):
-                    if subscription.didLag() {
-                        await writer.finish(id: id, reason: "stream_lagged")
-                        await writer.waitUntilDrained()
-                        return
-                    }
-                    sentCompletion = true
+                case let .cancelled(record):
                     _ = await writer.sendEvent(JSONRPCStreamEvent(
                         id: id,
-                        event: "build.completed",
+                        event: "build.cancelled",
                         seq: seq,
                         ts: ts,
                         data: ["job": .object(record.toJSONObject())]
                     ))
-                    await writer.finish(id: id, reason: "completed")
+                    await writer.finish(id: id, reason: "cancelled")
                     await writer.waitUntilDrained()
                     return
                 }
             }
-            if subscription.didLag() {
-                if await writer.isOpen {
-                    await writer.finish(id: id, reason: "stream_lagged")
-                    await writer.waitUntilDrained()
-                }
-                return
-            }
-            if !sentCompletion, await writer.isOpen {
-                if let (latest, _) = await service.job(id: jobID), latest.state.isTerminal {
-                    seq += 1
-                    _ = await writer.sendEvent(JSONRPCStreamEvent(
-                        id: id,
-                        event: "build.completed",
-                        seq: seq,
-                        ts: Date().formatted(.iso8601),
-                        data: ["job": .object(latest.toJSONObject())]
-                    ))
-                    await writer.finish(id: id, reason: "completed")
-                    await writer.waitUntilDrained()
-                    return
-                }
-                await writer.finish(id: id, reason: "closed")
+
+            if await writer.isOpen {
+                await writer.finish(id: id, reason: "completed")
                 await writer.waitUntilDrained()
             }
         }
 
-        // MARK: - Request Handlers
+        // MARK: - Helpers & Unary Handlers
 
-        private static func handleSubmit(
-            _ request: JSONRPCRequest,
-            peer: PluginIngressPeer?,
-            service: SwiftBuildQueueService,
-            authorizer: CLICallerAuthorizer
-        ) async throws -> JSONRPCResponse {
+        @discardableResult
+        private static func requireVerifiedPeer(_ peer: PluginIngressPeer?) throws -> PluginIngressPeer {
             guard let peer else {
                 throw CLICallerAuthorizationError(
                     code: "caller_unverified",
                     message: "Cannot verify the calling process identity on the CtrlX socket."
                 )
             }
-            let snapshot = await authorizer.managedAgents()
-            if let buildRegistryError = snapshot.managedBuildRegistryError {
-                throw CLICallerAuthorizationError(
-                    code: "operator_only",
-                    message: "Cannot submit build jobs because persisted build process isolation could not be verified on startup: \(buildRegistryError)"
-                )
-            }
-            if snapshot.matchesManagedBuild(peer) {
-                throw SwiftBuildQueueError.nestedBuildDenied
-            }
+            return peer
+        }
 
-            let owner: SwiftBuildJobOwner
+        private static func resolveOwner(
+            peer: PluginIngressPeer,
+            authorizer: CLICallerAuthorizer
+        ) async -> SwiftBuildJobOwner {
+            let snapshot = await authorizer.managedAgents()
             if let agent = snapshot.matchingAgent(for: peer) {
-                owner = .agent(processID: agent.processID, runtimeID: agent.runtimeID)
-            } else if let shell = snapshot.matchingAgentPaneShell(for: peer) {
-                owner = .agentPaneShell(processID: shell.processID, runtimeID: shell.runtimeID)
-            } else if let caller = peer.processes.first {
+                return .agent(processID: agent.processID, runtimeID: agent.runtimeID)
+            }
+            if let shell = snapshot.matchingAgentPaneShell(for: peer) {
+                return .agentPaneShell(processID: shell.processID, runtimeID: shell.runtimeID)
+            }
+            if let caller = peer.processes.first {
                 let parent = peer.processes.dropFirst().first
-                owner = .localCaller(
+                let terminalLeader = peer.controllingTerminalLeader
+                return .localCaller(
                     processID: caller.processID,
                     runtimeID: caller.runtimeID,
                     parentProcessID: parent?.processID,
-                    parentRuntimeID: parent?.runtimeID
+                    parentRuntimeID: parent?.runtimeID,
+                    callerSessionID: caller.sessionID,
+                    terminalLeaderProcessID: terminalLeader?.processID,
+                    terminalLeaderRuntimeID: terminalLeader?.runtimeID,
+                    terminalControllingTTY: terminalLeader?.controllingTTY
                 )
-            } else {
-                owner = .localOperator
             }
+            return .localOperator
+        }
 
-            let p = request.params
-            guard case let .array(rawCmd) = p["command"] else {
-                throw APIError.invalidParams("command array is required.")
-            }
-            let command = try rawCmd.map { value -> String in
-                guard let str = value.stringValue else {
-                    throw APIError.invalidParams("command elements must be strings.")
-                }
-                return str
-            }
-            guard let cwd = p["cwd"]?.stringValue, !cwd.isEmpty else {
+        private struct ParsedAcquireParams {
+            let cwd: String
+            let workspaceKey: String?
+            let tool: String?
+            let label: String?
+            let requestedCompilerJobs: Int?
+        }
+
+        private static func parseAcquireParams(_ params: [String: JSONValue]) throws -> ParsedAcquireParams {
+            guard let cwd = params["cwd"]?.stringValue, !cwd.isEmpty else {
                 throw APIError.invalidParams("cwd is required.")
             }
-            let workspaceKey = p["workspace_key"]?.stringValue
-            let label = p["label"]?.stringValue
-            let requestedCompilerJobs = p["compiler_jobs"]?.intValue
-            if p["compiler_jobs"] != nil, requestedCompilerJobs == nil {
+            if params["tool"] != nil, params["tool"] != .null, params["tool"]?.stringValue == nil {
+                throw APIError.invalidParams("tool must be a string.")
+            }
+            if params["label"] != nil, params["label"] != .null, params["label"]?.stringValue == nil {
+                throw APIError.invalidParams("label must be a string.")
+            }
+            if params["workspace_key"] != nil, params["workspace_key"] != .null, params["workspace_key"]?.stringValue == nil {
+                throw APIError.invalidParams("workspace_key must be a string.")
+            }
+            let requestedCompilerJobs = params["compiler_jobs"]?.intValue
+            if params["compiler_jobs"] != nil, params["compiler_jobs"] != .null, requestedCompilerJobs == nil {
                 throw APIError.invalidParams("compiler_jobs must be a positive integer.")
             }
-
-            var env: [String: String] = [:]
-            if let rawEnv = p["env"], rawEnv != .null {
-                guard case let .object(dict) = rawEnv else {
-                    throw APIError.invalidParams("env must be a string-to-string object.")
-                }
-                for (k, v) in dict {
-                    guard let sv = v.stringValue else {
-                        throw APIError.invalidParams("env.\(k) must be a string.")
-                    }
-                    env[k] = sv
-                }
-            }
-
-            let (job, queuePosition) = try await service.submit(
-                command: command,
-                workingDirectory: cwd,
-                workspaceKey: workspaceKey,
-                label: label,
-                environment: env,
-                requestedCompilerJobs: requestedCompilerJobs,
-                owner: owner
+            return ParsedAcquireParams(
+                cwd: cwd,
+                workspaceKey: params["workspace_key"]?.stringValue,
+                tool: params["tool"]?.stringValue,
+                label: params["label"]?.stringValue,
+                requestedCompilerJobs: requestedCompilerJobs
             )
-            let config = await service.currentConfiguration()
-            return JSONRPCResponse(id: request.id, result: [
-                "job": .object(job.toJSONObject(queuePosition: queuePosition)),
-                "config": .object(config.toJSONObject()),
-            ])
         }
 
         private static func handleStatus(
@@ -374,7 +320,7 @@
                     throw APIError.invalidParams("Invalid job_id UUID: '\(rawJobID)'.")
                 }
                 guard let (job, pos) = await service.job(id: jobID) else {
-                    throw SwiftBuildQueueError.jobNotFound("Unknown build job '\(rawJobID)'.")
+                    throw SwiftBuildQueueError.jobNotFound("Unknown build lease '\(rawJobID)'.")
                 }
                 let config = await service.currentConfiguration()
                 return JSONRPCResponse(id: request.id, result: [
@@ -404,42 +350,84 @@
                 "queued": .array(queued),
                 "completed": .array(completed),
                 "counts": .object([
-                    "running": .int(snap.runningJobs.count),
-                    "queued": .int(snap.queuedJobs.count),
+                    "running": .int(running.count),
+                    "queued": .int(queued.count),
                     "completed": .int(snap.recentCompletedJobs.count),
                 ]),
             ])
         }
 
-        private static func handleLogs(
+        private static func handleRelease(
             _ request: JSONRPCRequest,
-            service: SwiftBuildQueueService
+            peer: PluginIngressPeer?,
+            service: SwiftBuildQueueService,
+            authorizer _: CLICallerAuthorizer
         ) async throws -> JSONRPCResponse {
+            let verifiedPeer = try requireVerifiedPeer(peer)
             guard let rawJobID = request.params["job_id"]?.stringValue, let jobID = UUID(uuidString: rawJobID) else {
                 throw APIError.invalidParams("A valid job_id UUID is required.")
             }
-            let tailLines = max(0, min(5_000, request.params["tail"]?.intValue ?? 200))
-            if let rawSinceOffset = request.params["since_offset"], rawSinceOffset != .null {
-                guard let sinceOffset = rawSinceOffset.intValue, sinceOffset >= 0 else {
-                    throw APIError.invalidParams("since_offset must be a non-negative integer.")
-                }
-                let (job, lines, offset, complete) = try await service.readLogsSince(
-                    jobID: jobID,
-                    sinceOffset: sinceOffset,
-                    maxLines: tailLines
-                )
-                return JSONRPCResponse(id: request.id, result: [
-                    "job": .object(job.toJSONObject()),
-                    "lines": .array(lines.map(JSONValue.string)),
-                    "log_offset": .int(offset),
-                    "complete": .bool(complete),
-                ])
+            guard let (existing, _) = await service.job(id: jobID) else {
+                throw SwiftBuildQueueError.jobNotFound("Unknown build lease '\(rawJobID)'.")
             }
-            let (job, lines, offset) = try await service.readLogs(jobID: jobID, tailLines: tailLines)
+
+            // P1-1: ONLY the exact CLI process that acquired the lease may report completion.
+            // Sibling processes in the same shell, the owning Agent, and Operators must use `build.cancel`.
+            guard let holder = existing.holder, holder.matchesExact(verifiedPeer) else {
+                throw CLICallerAuthorizationError(
+                    code: "lease_holder_only",
+                    message: "Only the CLI process holding this build lease may report completion; use build.cancel to request cancellation."
+                )
+            }
+
+            // P2-3: Bounds-checked integer conversion; reject out-of-range or non-integer exit codes.
+            let exitCode: Int32?
+            if let rawExitCode = request.params["exit_code"], rawExitCode != .null {
+                guard
+                    let intValue = rawExitCode.intValue,
+                    let exact = Int32(exactly: intValue),
+                    (0...255).contains(exact) else {
+                    throw APIError.invalidParams("exit_code must be an integer between 0 and 255.")
+                }
+                exitCode = exact
+            } else {
+                exitCode = nil
+            }
+
+            let state: SwiftBuildJobState?
+            if let rawState = request.params["state"], rawState != .null {
+                guard
+                    let stateStr = rawState.stringValue,
+                    let parsed = SwiftBuildJobState(rawValue: stateStr),
+                    parsed.isTerminal else {
+                    throw APIError.invalidParams("state must be one of: succeeded, failed, cancelled.")
+                }
+                state = parsed
+            } else {
+                state = nil
+            }
+
+            let reason: String?
+            if let rawReason = request.params["reason"], rawReason != .null {
+                guard let reasonStr = rawReason.stringValue else {
+                    throw APIError.invalidParams("reason must be a string.")
+                }
+                reason = reasonStr
+            } else {
+                reason = nil
+            }
+
+            guard let result = await service.release(
+                jobID: jobID,
+                exitCode: exitCode,
+                reportedState: state,
+                reason: reason
+            ) else {
+                throw SwiftBuildQueueError.jobNotFound("Unknown build lease '\(rawJobID)'.")
+            }
             return JSONRPCResponse(id: request.id, result: [
-                "job": .object(job.toJSONObject()),
-                "lines": .array(lines.map(JSONValue.string)),
-                "log_offset": .int(offset),
+                "job": .object(result.job.toJSONObject()),
+                "already_terminal": .bool(result.alreadyTerminal),
             ])
         }
 
@@ -449,49 +437,28 @@
             service: SwiftBuildQueueService,
             authorizer: CLICallerAuthorizer
         ) async throws -> JSONRPCResponse {
-            guard let peer else {
-                throw CLICallerAuthorizationError(
-                    code: "operator_only",
-                    message: "Cannot verify the calling process identity on the CtrlX socket."
-                )
-            }
+            let verifiedPeer = try requireVerifiedPeer(peer)
             guard let rawJobID = request.params["job_id"]?.stringValue, let jobID = UUID(uuidString: rawJobID) else {
                 throw APIError.invalidParams("A valid job_id UUID is required.")
             }
-            let snapshot = await authorizer.managedAgents()
-            if let buildRegistryError = snapshot.managedBuildRegistryError {
-                throw CLICallerAuthorizationError(
-                    code: "operator_only",
-                    message: "Cannot cancel build jobs because persisted build process isolation could not be verified on startup: \(buildRegistryError)"
-                )
-            }
-            if snapshot.matchesManagedBuild(peer) {
-                throw CLICallerAuthorizationError(
-                    code: "operator_only",
-                    message: "Managed build processes cannot cancel build queue jobs."
-                )
-            }
             guard let (existing, _) = await service.job(id: jobID) else {
-                throw SwiftBuildQueueError.jobNotFound("Unknown build job '\(rawJobID)'.")
+                throw SwiftBuildQueueError.jobNotFound("Unknown build lease '\(rawJobID)'.")
             }
 
-            // A verified caller (Agent or local shell) may cancel its own submitted job
-            // even when external operator CLI mutations are disabled; cancelling another
-            // caller's job requires local non-Agent operator authority (P2-5).
-            let isSelfOwner: Bool = switch existing.owner {
-            case .agent,
-                 .agentPaneShell,
-                 .localCaller:
-                existing.owner.matches(peer: peer, snapshot: snapshot)
-            case .localOperator:
-                false
-            }
-            if !isSelfOwner {
-                try await authorizer.authorize(.operatorStandard, peer: peer)
+            let snapshot = await authorizer.managedAgents()
+            if !existing.owner.matches(peer: verifiedPeer, snapshot: snapshot) {
+                if snapshot.intersects(verifiedPeer) {
+                    throw CLICallerAuthorizationError(
+                        code: "agent_denied",
+                        message: "Agents can only cancel build slots they own."
+                    )
+                }
+                try await authorizer.authorize(.operatorStandard, peer: verifiedPeer)
             }
 
-            let reason = request.params["reason"]?.stringValue ?? "user_cancelled"
-            let (updated, alreadyTerminal) = try await service.cancel(jobID: jobID, reason: reason)
+            let reason = request.params["reason"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveReason = (reason?.isEmpty == false ? reason! : nil) ?? "user_cancelled"
+            let (updated, alreadyTerminal) = try await service.cancel(jobID: jobID, reason: effectiveReason)
             return JSONRPCResponse(id: request.id, result: [
                 "job": .object(updated.toJSONObject()),
                 "already_terminal": .bool(alreadyTerminal),
@@ -503,35 +470,41 @@
             service: SwiftBuildQueueService,
             persistConfiguration: @escaping @MainActor @Sendable (SwiftBuildQueueConfiguration) -> Void
         ) async throws -> JSONRPCResponse {
-            let p = request.params
-            var maxParallel: Int?
-            if let value = p["max_parallel"], value != .null {
-                guard let n = value.intValue, n >= 1 else {
-                    throw SwiftBuildQueueError.invalidConfiguration("max_parallel must be a positive integer.")
+            let params = request.params
+            let maxParallel: Int?
+            if let raw = params["max_parallel"] {
+                guard let value = raw.intValue, value >= 1 else {
+                    throw APIError.invalidParams("max_parallel must be a positive integer.")
                 }
-                maxParallel = n
+                maxParallel = value
+            } else {
+                maxParallel = nil
             }
 
-            var compilerJobs: Int?
-            if let value = p["compiler_jobs"], value != .null {
-                if let str = value.stringValue, str.lowercased() == "auto" {
+            let compilerJobs: Int?
+            if let raw = params["compiler_jobs"] {
+                if let str = raw.stringValue?.lowercased(), str == "auto" {
                     compilerJobs = 0
-                } else if let n = value.intValue, n >= 0 {
-                    compilerJobs = n
+                } else if let value = raw.intValue, value >= 1 {
+                    compilerJobs = value
                 } else {
-                    throw SwiftBuildQueueError.invalidConfiguration("compiler_jobs must be 'auto' or a positive integer.")
+                    throw APIError.invalidParams("compiler_jobs must be 'auto' or a positive integer.")
                 }
+            } else {
+                compilerJobs = nil
             }
 
             guard maxParallel != nil || compilerJobs != nil else {
-                throw APIError.invalidParams("Provide at least one of max_parallel or compiler_jobs.")
+                throw APIError.invalidParams("Specify at least one of max_parallel or compiler_jobs.")
             }
 
             let updated = await service.updateConfiguration(
                 maxConcurrentJobs: maxParallel,
                 configuredCompilerJobs: compilerJobs
             )
-            await persistConfiguration(updated)
+            await MainActor.run {
+                persistConfiguration(updated)
+            }
             return JSONRPCResponse(id: request.id, result: updated.toJSONObject())
         }
     }

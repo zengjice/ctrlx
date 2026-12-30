@@ -144,7 +144,7 @@ bash "$SCRIPT_DIR/build-feishu-channel.sh"
 
 log_info "Archiving CtrlX $VERSION ($SOURCE_REVISION)"
 # Warm archive builds must finish linking Swift package objects before the app link.
-xcodebuild archive \
+run_queued_build --label "release archive" -- xcodebuild archive \
     -workspace "$WORKSPACE" \
     -scheme "$SCHEME" \
     -configuration Release \
