@@ -361,7 +361,7 @@ class InstallTests(unittest.TestCase):
         self.assertIn("CtrlXPiBridge", content)
 
         r = self.sc.request("install_status", {"configRoot": None})
-        self.assertEqual(r["result"], {"installed": {"version": "0.2.0"}})
+        self.assertEqual(r["result"], {"installed": {"version": "0.2.1"}})
 
         r = self.sc.request("uninstall", {"configRoot": None})
         self.assertEqual(r["result"], {})
@@ -377,7 +377,7 @@ class InstallTests(unittest.TestCase):
         local = os.path.join(project, ".pi", "extensions", "ctrlx.ts")
         self.assertTrue(os.path.exists(local))
         r = self.sc.request("install_status", {"configRoot": project})
-        self.assertEqual(r["result"], {"installed": {"version": "0.2.0"}})
+        self.assertEqual(r["result"], {"installed": {"version": "0.2.1"}})
         # The global row is unaffected.
         r = self.sc.request("install_status", {"configRoot": None})
         self.assertEqual(r["result"], {"notInstalled": {}})
@@ -407,6 +407,415 @@ class InstallTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.bridge_path()))
         self.sc.request("uninstall", {})
         self.assertTrue(os.path.isfile(sentinel))
+
+    def test_skills_fallback_switching_repeat_install_and_user_symlink_protection(self):
+        sock_dir = os.path.join(self.home, "state")
+        os.makedirs(sock_dir)
+        sock = os.path.join(sock_dir, "ingress.sock")
+        pointer = os.path.join(sock_dir, "session-skills-root")
+        session_skills = os.path.join(self.home, "session-skills")
+        os.makedirs(session_skills)
+        marketplace = os.path.join(self.home, "marketplace")
+        mp_skills = os.path.join(marketplace, "ctrlx", "skills")
+        os.makedirs(mp_skills)
+        target = os.path.join(self.home, ".pi", "agent", "skills", "ctrlx")
+
+        sc = Sidecar(env={
+            "HOME": self.home,
+            "CTRLX_INGRESS_SOCK": sock,
+            "CTRLX_PLUGIN_ID": "pi",
+            "CTRLX_PLUGIN_ROOT": ROOT,
+        })
+        try:
+            # 1. Install via session-skills-root when marketplace has no ctrlx/skills.
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(session_skills + "\n")
+            sc.request("initialize", {"marketplaceSource": ROOT})
+            self.assertIn("installed", sc.request("install", {})["result"])
+            self.assertTrue(os.path.islink(target))
+            self.assertEqual(os.path.realpath(target), os.path.realpath(session_skills))
+
+            # 2. Repeat install with the same source is idempotent.
+            self.assertIn("installed", sc.request("install", {})["result"])
+            self.assertEqual(os.path.realpath(target), os.path.realpath(session_skills))
+
+            # 3. Switch managed symlink from session-skills-root -> marketplace/ctrlx/skills.
+            sc.request("initialize", {"marketplaceSource": marketplace})
+            self.assertIn("installed", sc.request("install", {})["result"])
+            self.assertEqual(os.path.realpath(target), os.path.realpath(mp_skills))
+
+            # 4. Delete old marketplace dir (making symlink dangling), then switch back to session-skills-root.
+            import shutil
+            shutil.rmtree(marketplace)
+            sc.request("initialize", {"marketplaceSource": ROOT})
+            self.assertIn("installed", sc.request("install", {})["result"])
+            self.assertEqual(os.path.realpath(target), os.path.realpath(session_skills))
+
+            # 5. Uninstall removes managed link cleanly.
+            self.assertEqual(sc.request("uninstall", {})["result"], {})
+            self.assertFalse(os.path.lexists(target))
+
+            # 6. Legacy Host (missing/invalid session-skills-root, no marketplace skills) still installs bridge.
+            for bad in (None, "", "relative/skills", os.path.join(self.home, "missing")):
+                if bad is None:
+                    if os.path.exists(pointer):
+                        os.remove(pointer)
+                else:
+                    with open(pointer, "w", encoding="utf-8") as f:
+                        f.write(bad)
+                self.assertIn("installed", sc.request("install", {})["result"])
+                self.assertEqual(sc.request("install_status", {})["result"], {"installed": {"version": "0.2.1"}})
+                self.assertFalse(os.path.lexists(target))
+
+            # 7. Unrelated user symlink at skills/ctrlx is protected on install and uninstall.
+            sc.request("uninstall", {})
+            user_dir = os.path.join(self.home, "my-own-skills")
+            os.makedirs(user_dir)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            os.symlink(user_dir, target, target_is_directory=True)
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(session_skills)
+            self.assertEqual(sc.request("install", {})["error"]["code"], "install_error")
+            self.assertFalse(os.path.exists(self.bridge_path()))
+            self.assertEqual(os.path.realpath(target), os.path.realpath(user_dir))
+            sc.request("uninstall", {})
+            self.assertTrue(os.path.islink(target))
+            self.assertEqual(os.path.realpath(target), os.path.realpath(user_dir))
+        finally:
+            sc.close()
+
+    def test_failed_source_switch_preserves_prior_record_cleans_temp_and_recovers(self):
+        import importlib.machinery
+        import importlib.util
+        from unittest.mock import patch
+
+        loader = importlib.machinery.SourceFileLoader("pi_sidecar_r04", SIDECAR)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        sock_dir = os.path.join(self.home, "r04-state")
+        os.makedirs(sock_dir)
+        sock = os.path.join(sock_dir, "ingress.sock")
+        pointer = os.path.join(sock_dir, "session-skills-root")
+        source_a = os.path.join(self.home, "source-a")
+        source_b = os.path.join(self.home, "source-b")
+        os.makedirs(source_a)
+        os.makedirs(source_b)
+        target = os.path.join(self.home, ".pi", "agent", "skills", "ctrlx")
+        bridge = self.bridge_path()
+
+        responses = []
+        mod.respond = lambda req_id, result: responses.append({"id": req_id, "result": result})
+        mod.fail = lambda req_id, code, message: responses.append({"id": req_id, "error": {"code": code, "message": message}})
+        mod.MARKETPLACE_SOURCE = ROOT
+        mod.OTLP_ENDPOINT = ""
+
+        env = {
+            "HOME": self.home,
+            "CTRLX_INGRESS_SOCK": sock,
+            "CTRLX_PLUGIN_ID": "pi",
+            "CTRLX_PLUGIN_ROOT": ROOT,
+        }
+        with patch.dict(os.environ, env, clear=False):
+            # 1. Install source A cleanly.
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(source_a)
+            mod.handle_install(1, {})
+            self.assertIn("result", responses[-1])
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_a))
+
+            # 2. Switch A -> B, injecting PermissionError on symlink os.replace (R04).
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(source_b)
+            real_replace = os.replace
+
+            def fail_link_replace(src, dst):
+                if dst == target:
+                    raise PermissionError("simulated link replace denial")
+                return real_replace(src, dst)
+
+            with patch.object(os, "replace", side_effect=fail_link_replace):
+                mod.handle_install(2, {})
+            self.assertEqual(responses[-1]["error"]["code"], "install_error")
+            # Prior source A record in bridge and link to A are preserved; no temp leftovers.
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_a)
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_a))
+            self.assertEqual([n for n in os.listdir(os.path.dirname(target)) if ".tmp" in n], [])
+            self.assertFalse(os.path.exists(bridge + ".tmp"))
+
+            # 3. Retry switching A -> B after permission is restored succeeds cleanly.
+            mod.handle_install(3, {})
+            self.assertIn("result", responses[-1])
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_b))
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_b)
+
+            # 4. Also verify uninstall recovers cleanly right after a failed switch (B -> A denied).
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(source_a)
+            with patch.object(os, "replace", side_effect=fail_link_replace):
+                mod.handle_install(4, {})
+            self.assertEqual(responses[-1]["error"]["code"], "install_error")
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_b)
+            mod.handle_uninstall(5, {})
+            self.assertEqual(responses[-1]["result"], {})
+            self.assertFalse(os.path.lexists(target))
+            self.assertFalse(os.path.exists(bridge))
+
+    def test_bridge_publish_and_uninstall_link_failures_preserve_ownership(self):
+        import importlib.machinery
+        import importlib.util
+        from unittest.mock import patch
+
+        loader = importlib.machinery.SourceFileLoader("pi_sidecar_r04_r2", SIDECAR)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        sock_dir = os.path.join(self.home, "r04-r2-state")
+        os.makedirs(sock_dir)
+        sock = os.path.join(sock_dir, "ingress.sock")
+        pointer = os.path.join(sock_dir, "session-skills-root")
+        source_a = os.path.join(self.home, "r2-source-a")
+        source_b = os.path.join(self.home, "r2-source-b")
+        os.makedirs(source_a)
+        os.makedirs(source_b)
+        target = os.path.join(self.home, ".pi", "agent", "skills", "ctrlx")
+        bridge = self.bridge_path()
+
+        responses = []
+        mod.respond = lambda req_id, result: responses.append({"id": req_id, "result": result})
+        mod.fail = lambda req_id, code, message: responses.append({"id": req_id, "error": {"code": code, "message": message}})
+        mod.MARKETPLACE_SOURCE = ROOT
+        mod.OTLP_ENDPOINT = ""
+
+        env = {
+            "HOME": self.home,
+            "CTRLX_INGRESS_SOCK": sock,
+            "CTRLX_PLUGIN_ID": "pi",
+            "CTRLX_PLUGIN_ROOT": ROOT,
+        }
+        real_replace = os.replace
+        real_remove = os.remove
+
+        def fail_bridge_replace(src, dst):
+            if dst == bridge:
+                raise PermissionError("simulated bridge replace denial")
+            return real_replace(src, dst)
+
+        def fail_link_remove(path):
+            if path == target:
+                raise PermissionError("simulated link remove denial")
+            return real_remove(path)
+
+        with patch.dict(os.environ, env, clear=False):
+            # 1. Fresh install: bridge replace fails after symlink creation -> rollback removes stranded link.
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(source_a)
+            with patch.object(os, "replace", side_effect=fail_bridge_replace):
+                mod.handle_install(1, {})
+            self.assertEqual(responses[-1]["error"]["code"], "install_error")
+            self.assertFalse(os.path.lexists(target))
+            self.assertFalse(os.path.exists(bridge))
+            self.assertFalse(os.path.exists(bridge + ".tmp"))
+            mod.handle_install_status(2, {})
+            self.assertEqual(responses[-1]["result"], {"notInstalled": {}})
+
+            # Install A cleanly now.
+            mod.handle_install(3, {})
+            self.assertIn("result", responses[-1])
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_a))
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_a)
+
+            # 2. Switch A -> B: symlink switches to B, then bridge replace fails -> rollback restores link to A.
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(source_b)
+            with patch.object(os, "replace", side_effect=fail_bridge_replace):
+                mod.handle_install(4, {})
+            self.assertEqual(responses[-1]["error"]["code"], "install_error")
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_a))
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_a)
+            self.assertEqual([n for n in os.listdir(os.path.dirname(target)) if ".tmp" in n], [])
+            self.assertFalse(os.path.exists(bridge + ".tmp"))
+
+            # Switching back to A works (not misclassified as a user symlink).
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(source_a)
+            mod.handle_install(5, {})
+            self.assertIn("result", responses[-1])
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_a))
+
+            # 3. Switch A -> no-source: symlink removed, then bridge replace fails -> rollback restores link to A.
+            os.remove(pointer)
+            with patch.object(os, "replace", side_effect=fail_bridge_replace):
+                mod.handle_install(6, {})
+            self.assertEqual(responses[-1]["error"]["code"], "install_error")
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_a))
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_a)
+
+            # 4. Uninstall after pointer moved A -> B with link-remove PermissionError preserves bridge record.
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(source_b)
+            with patch.object(os, "remove", side_effect=fail_link_remove):
+                mod.handle_uninstall(7, {})
+            self.assertEqual(responses[-1]["error"]["code"], "uninstall_error")
+            self.assertTrue(os.path.exists(bridge))
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_a)
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_a))
+
+            # Once permission recovers, retry uninstall removes BOTH target and bridge, and install B succeeds.
+            mod.handle_uninstall(8, {})
+            self.assertEqual(responses[-1]["result"], {})
+            self.assertFalse(os.path.lexists(target))
+            self.assertFalse(os.path.exists(bridge))
+
+            mod.handle_install(9, {})
+            self.assertIn("result", responses[-1])
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_b))
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_b)
+
+    def test_post_commit_reply_failure_and_ownership_permission_errors(self):
+        import builtins
+        import importlib.machinery
+        import importlib.util
+        from unittest.mock import patch
+
+        loader = importlib.machinery.SourceFileLoader("pi_sidecar_r04_r3", SIDECAR)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        sock_dir = os.path.join(self.home, "r04-r3-state")
+        os.makedirs(sock_dir)
+        sock = os.path.join(sock_dir, "ingress.sock")
+        pointer = os.path.join(sock_dir, "session-skills-root")
+        source_a = os.path.join(self.home, "r3-source-a")
+        source_b = os.path.join(self.home, "r3-source-b")
+        os.makedirs(source_a)
+        os.makedirs(source_b)
+        target = os.path.join(self.home, ".pi", "agent", "skills", "ctrlx")
+        bridge = self.bridge_path()
+
+        responses = []
+        ok_respond = lambda req_id, result: responses.append({"id": req_id, "result": result})
+        mod.respond = ok_respond
+        mod.fail = lambda req_id, code, message: responses.append({"id": req_id, "error": {"code": code, "message": message}})
+        mod.MARKETPLACE_SOURCE = ROOT
+        mod.OTLP_ENDPOINT = ""
+
+        env = {
+            "HOME": self.home,
+            "CTRLX_INGRESS_SOCK": sock,
+            "CTRLX_PLUGIN_ID": "pi",
+            "CTRLX_PLUGIN_ROOT": ROOT,
+        }
+        real_lstat = os.lstat
+        real_readlink = os.readlink
+        real_open = builtins.open
+
+        def fail_target_lstat(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError("simulated lstat denial")
+            return real_lstat(path, *args, **kwargs)
+
+        def fail_target_readlink(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError("simulated readlink denial")
+            return real_readlink(path, *args, **kwargs)
+
+        def fail_bridge_read(path, *args, **kwargs):
+            mode = args[0] if args else kwargs.get("mode", "r")
+            if path == bridge and "r" in mode:
+                raise PermissionError("simulated bridge read denial")
+            return real_open(path, *args, **kwargs)
+
+        with patch.dict(os.environ, env, clear=False):
+            # 1. Post-commit RPC reply BrokenPipeError must NOT roll back a committed A -> B switch.
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(source_a)
+            mod.handle_install(1, {})
+            self.assertIn("result", responses[-1])
+
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(source_b)
+            mod.respond = lambda req_id, result: (_ for _ in ()).throw(BrokenPipeError("broken rpc pipe"))
+            with self.assertRaises(BrokenPipeError):
+                mod.handle_install(2, {})
+            mod.respond = ok_respond
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_b))
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_b)
+            mod.handle_install_status(3, {})
+            self.assertEqual(responses[-1]["result"], {"installed": {"version": "0.2.1"}})
+            mod.handle_uninstall(4, {})
+            self.assertEqual(responses[-1]["result"], {})
+            self.assertFalse(os.path.lexists(target))
+            self.assertFalse(os.path.exists(bridge))
+
+            # 2. Reinstall A, move pointer to B, then inject ownership-check PermissionErrors on uninstall.
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(source_a)
+            mod.handle_install(5, {})
+            self.assertIn("result", responses[-1])
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(source_b)
+
+            with patch.object(os, "lstat", side_effect=fail_target_lstat):
+                mod.handle_uninstall(6, {})
+            self.assertEqual(responses[-1]["error"]["code"], "uninstall_error")
+            self.assertTrue(os.path.exists(bridge))
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_a)
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_a))
+
+            with patch.object(os, "readlink", side_effect=fail_target_readlink):
+                mod.handle_uninstall(7, {})
+            self.assertEqual(responses[-1]["error"]["code"], "uninstall_error")
+            self.assertTrue(os.path.exists(bridge))
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_a)
+
+            with patch.object(builtins, "open", side_effect=fail_bridge_read):
+                mod.handle_uninstall(8, {})
+            self.assertEqual(responses[-1]["error"]["code"], "uninstall_error")
+            self.assertTrue(os.path.exists(bridge))
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_a)
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_a))
+
+            # 3. Sibling: install with no source (legacy Host) must also fail rather than overwrite bridge
+            # and orphan skills/ctrlx when lstat or bridge read hits PermissionError.
+            os.remove(pointer)
+            with patch.object(os, "lstat", side_effect=fail_target_lstat):
+                mod.handle_install(9, {})
+            self.assertEqual(responses[-1]["error"]["code"], "install_error")
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_a)
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_a))
+
+            with patch.object(builtins, "open", side_effect=fail_bridge_read):
+                mod.handle_install(10, {})
+            self.assertEqual(responses[-1]["error"]["code"], "install_error")
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_a)
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_a))
+
+            # 4. Once permissions recover, uninstall removes BOTH target and bridge and install B succeeds.
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(source_b)
+            mod.handle_uninstall(11, {})
+            self.assertEqual(responses[-1]["result"], {})
+            self.assertFalse(os.path.lexists(target))
+            self.assertFalse(os.path.exists(bridge))
+
+            mod.handle_install(12, {})
+            self.assertIn("result", responses[-1])
+            self.assertEqual(os.path.realpath(target), os.path.realpath(source_b))
+            self.assertEqual(mod._recorded_skills_dir(bridge), source_b)
+
+    def test_bundled_mirror_matches_manifest_bridge_and_sidecar_versions(self):
+        repo_root = os.path.dirname(os.path.dirname(ROOT))
+        bundled = os.path.join(repo_root, "CtrlxPackage", "Sources", "CtrlxServerFeature", "PluginBundles", "plugins", "pi")
+        with open(os.path.join(ROOT, "plugin.json"), encoding="utf-8") as manifest:
+            expected = json.load(manifest)["version"]
+        self.assertEqual(expected, "0.2.1")
+        for rel in ("plugin.json", os.path.join("bin", "sidecar"), os.path.join("pi-bridge", "ctrlx.ts")):
+            with open(os.path.join(ROOT, rel), "rb") as a, open(os.path.join(bundled, rel), "rb") as b:
+                self.assertEqual(a.read(), b.read(), rel)
 
     def test_old_bridge_version_is_not_reported_as_updated(self):
         os.makedirs(os.path.dirname(self.bridge_path()), exist_ok=True)

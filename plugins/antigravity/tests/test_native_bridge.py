@@ -238,7 +238,7 @@ class NativeAntigravityTests(unittest.TestCase):
                 else:
                     first,result=run('First private task')
                 self.assertEqual(first.returncode,0,first.stderr)
-                for skill_name in ('file-links', 'swift-build'):
+                for skill_name in ('file-links', 'swift-build', 'ctrlx-visual-explainer'):
                     skill=ROOT.parents[1]/'plugin/ctrlx/skills'/skill_name/'SKILL.md'
                     rule=skill.read_text().split('\n---\n',1)[1].strip()
                     # The real native loader must send the always-on rules to the

@@ -42,7 +42,7 @@ def emit_session_context(payload):
     except (OSError, UnicodeError):
         return
     contexts = []
-    for name in ("file-links", "swift-build", "agent-ios", "agent-browser"):
+    for name in ("file-links", "swift-build", "agent-ios", "agent-browser", "ctrlx-visual-explainer"):
         skill = skills / name / "SKILL.md"
         body = read_skill_body(skill)
         if body:
