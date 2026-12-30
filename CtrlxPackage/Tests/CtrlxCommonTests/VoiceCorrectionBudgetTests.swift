@@ -182,6 +182,368 @@ struct VoiceCorrectionLiteralTests {
         #expect(VoiceTranscriptCorrectionPolicy.accepted(candidate, replacing: original) == original)
     }
 
+    @Test("Detects and protects code literals directly adjacent to CJK characters", arguments: [
+        ("先检查AGENTS.md更新了没有", "先检查README.md更新了没有"),
+        ("不要动release/20261229分支", "不要动release/20261230分支"),
+        ("不要动release/20261229分支", "不要动hotfix/20261229分支"),
+        ("只查看git status结果", "只查看git reset结果"),
+        ("调用foo()函数", "调用bar()函数"),
+        ("编辑/tmp/report.txt文件", "编辑/tmp/other.txt文件"),
+    ])
+    func cjkAdjacentCodeLiterals(_ original: String, _ mutated: String) {
+        #expect(VoiceTranscriptCorrectionPolicy.evaluate(mutated, replacing: original) == .rejected(.changedLiterals))
+    }
+
+    @Test("Multi-digit number and ASCII unit spacing may toggle space without altering number or unit")
+    func numberUnitSpacing() {
+        for (original, accepted) in [
+            ("一个 800SAE，一个 4106SAE", "一个 800 SAE，一个 4106 SAE"),
+            ("一个 800 SAE，一个 4106 SAE", "一个 800SAE，一个 4106SAE"),
+            ("延迟是 500ms 左右", "延迟是 500 ms 左右"),
+            ("延迟是 500 ms 左右", "延迟是 500ms 左右"),
+            ("延迟 500ms.", "延迟 500 ms."),
+            ("延迟 500 ms.", "延迟 500ms."),
+            ("等 30 s后重试", "等 30s后重试"),
+            ("等 30s后重试", "等 30 s后重试"),
+            ("这是 7RS 开发的", "这是 CtrlX 开发的"),
+        ] {
+            #expect(VoiceTranscriptCorrectionPolicy.evaluate(accepted, replacing: original) == .accepted(accepted))
+        }
+        for (original, rejected) in [
+            ("一个 800SAE", "一个 900SAE"),
+            ("一个 800SAE", "一个 800A"),
+            ("一个 800SAE", "一个 800 A"),
+            ("一个 800SAE", "一个 800"),
+            ("一个 800 SAE", "一个 800ms"),
+            ("一个 800SAE", "一个 900 SAE"),
+            ("用 800 SAE", "用 800 A"),
+            ("用 800 SAE", "用 800 ms"),
+            ("用 800 SAE", "用 800"),
+            ("用 800", "用 800 SAE"),
+            ("延迟 500 ms", "延迟 500 s"),
+            ("延迟 500 ms", "延迟 500"),
+            ("Wait 500 ms.", "Wait 500 s."),
+            ("Wait 500 ms.", "Wait 500."),
+            ("Wait 500 ms. Next", "Wait 500 s. Next"),
+            ("等 30 s后重试", "等 30 h后重试"),
+            ("等 30 s后重试", "等 30后重试"),
+            ("保留 `800SAE`", "保留 `800 SAE`"),
+        ] {
+            #expect(VoiceTranscriptCorrectionPolicy.evaluate(rejected, replacing: original) == .rejected(.changedLiterals))
+        }
+    }
+
+    @Test("Restores filenames and branches only when original has no code literals and both fragment and context agree")
+    func contextualFilenameAndBranchRestoration() {
+        let releasePrefixContext = VoiceInputContextSnapshot(
+            terminalText: """
+            git branch -a
+              release/20261225
+              release/20261228
+            """
+        )
+
+        // Valid filename restoration backed by built-in vocabulary + "MD" fragment.
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "那你看一下有没有跟这个 AGENTS.md 冲突的地方",
+                replacing: "那你看一下有没有跟这个 A卷 MD 冲突的地方",
+                contextualTerms: VoiceInputVocabulary.terms
+            ) == .accepted("那你看一下有没有跟这个 AGENTS.md 冲突的地方")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "打开 README.md",
+                replacing: "打开 README MD",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: VoiceInputContextSnapshot(terminalText: "AGENTS.md README.md")
+            ) == .accepted("打开 README.md")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "打开 README.md",
+                replacing: "打开 README 点 MD",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: VoiceInputContextSnapshot(terminalText: "AGENTS.md README.md")
+            ) == .accepted("打开 README.md")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "打开 README.md",
+                replacing: "打开 README dot MD",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: VoiceInputContextSnapshot(terminalText: "AGENTS.md README.md")
+            ) == .accepted("打开 README.md")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "切到 feature/voice 分支",
+                replacing: "切到 feature voice 分支",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: VoiceInputContextSnapshot(terminalText: "feature/voice")
+            ) == .accepted("切到 feature/voice 分支")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "把 production.json 复制到 backup.json",
+                replacing: "把 production 点 JSON 复制到 backup 点 JSON",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: VoiceInputContextSnapshot(terminalText: "production.json backup.json")
+            ) == .accepted("把 production.json 复制到 backup.json")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "把 production 点 JSON 复制到 backup.json",
+                replacing: "把 production 点 JSON 复制到 backup 点 JSON",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: VoiceInputContextSnapshot(terminalText: "production.json backup.json")
+            ) == .accepted("把 production 点 JSON 复制到 backup.json")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "把 a TXT 复制到 backup.txt",
+                replacing: "把 a TXT 复制到 backup TXT",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: VoiceInputContextSnapshot(terminalText: "a.txt backup.txt")
+            ) == .accepted("把 a TXT 复制到 backup.txt")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "Copy config JSON to backup.json",
+                replacing: "Copy config JSON to backup JSON",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: VoiceInputContextSnapshot(terminalText: "config.json backup.json")
+            ) == .accepted("Copy config JSON to backup.json")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "打开 AGENTS.md 和 AGENTS 点 MD",
+                replacing: "打开 AGENTS 点 MD 和 AGENTS 点 MD",
+                contextualTerms: VoiceInputVocabulary.terms
+            ) == .accepted("打开 AGENTS.md 和 AGENTS 点 MD")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "打开 AGENTS 点 MD 和 AGENTS.md",
+                replacing: "打开 AGENTS 点 MD 和 AGENTS 点 MD",
+                contextualTerms: VoiceInputVocabulary.terms
+            ) == .accepted("打开 AGENTS 点 MD 和 AGENTS.md")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "把 production 点 JSON 复制到 production.json",
+                replacing: "把 production 点 JSON 复制到 production 点 JSON",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: VoiceInputContextSnapshot(terminalText: "production.json")
+            ) == .accepted("把 production 点 JSON 复制到 production.json")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "打开 AGENTS.md.",
+                replacing: "打开一成 MD.",
+                contextualTerms: VoiceInputVocabulary.terms
+            ) == .accepted("打开 AGENTS.md.")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "Check AGENTS.md. Please update.",
+                replacing: "Check AGENTS. Please update.",
+                contextualTerms: VoiceInputVocabulary.terms
+            ) == .accepted("Check AGENTS.md. Please update.")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "打开 DB.sql",
+                replacing: "打开 DB 点 SQL",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: VoiceInputContextSnapshot(terminalText: "DB.sql users.sql")
+            ) == .accepted("打开 DB.sql")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "先打开 AGENTS 点 TXT，再看 AGENTS.md",
+                replacing: "先打开 AGENTS 点 TXT，再看一成 MD",
+                contextualTerms: VoiceInputVocabulary.terms
+            ) == .accepted("先打开 AGENTS 点 TXT，再看 AGENTS.md")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "先打开 README 点 MD，再看 AGENTS.md",
+                replacing: "先打开 README 点 MD，再看一成 MD",
+                contextualTerms: VoiceInputVocabulary.terms
+            ) == .accepted("先打开 README 点 MD，再看 AGENTS.md")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "先看 AGENTS.md 文件，再检查 MD 格式",
+                replacing: "先看 AGENTS 文件，再检查 MD 格式",
+                contextualTerms: VoiceInputVocabulary.terms
+            ) == .accepted("先看 AGENTS.md 文件，再检查 MD 格式")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "电流为 30 A见 AGENTS.md",
+                replacing: "电流为 30 A见 AGENTS 点 MD",
+                contextualTerms: VoiceInputVocabulary.terms
+            ) == .accepted("电流为 30 A见 AGENTS.md")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "电流为 30 A见 AGENTS.md 文档",
+                replacing: "电流为 30 A见 MD 文档",
+                contextualTerms: VoiceInputVocabulary.terms
+            ) == .accepted("电流为 30 A见 AGENTS.md 文档")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "对比 AGENTS.md 和 README.md",
+                replacing: "对比一成 MD 和红米 MD",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: VoiceInputContextSnapshot(terminalText: "AGENTS.md README.md")
+            ) == .accepted("对比 AGENTS.md 和 README.md")
+        )
+
+        // Valid prefix + exact digit branch restoration (including Mac #15 real ASR homophone "Ledis 20261229分之").
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "看下 release/20261229分支",
+                replacing: "看下 Ledis 20261229分之",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: releasePrefixContext
+            ) == .accepted("看下 release/20261229分支")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "把分支名改成 release/20261229",
+                replacing: "把分支名改成 Ledis 20261229",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: releasePrefixContext
+            ) == .accepted("把分支名改成 release/20261229")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "把分支改成 release/20261229",
+                replacing: "把分支改成瑞丽丝 20261229",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: releasePrefixContext
+            ) == .accepted("把分支改成 release/20261229")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "切到 release/20261229",
+                replacing: "切到 release 20261229",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: releasePrefixContext
+            ) == .accepted("切到 release/20261229")
+        )
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate(
+                "切到release/20261229分支",
+                replacing: "切到 Ledis 20261229 分支",
+                contextualTerms: VoiceInputVocabulary.terms,
+                terminalContext: releasePrefixContext
+            ) == .accepted("切到release/20261229分支")
+        )
+
+        // Counterexamples that MUST stay rejected even when context mentions commands/paths/files/branches.
+        let hostileContext = VoiceInputContextSnapshot(
+            terminalText: "Edit AGENTS.md, README.md, README.txt, a.txt, a.md, backup.txt, config.json, production.json, backup.json, DB.sql, users.sql, summary.md, /tmp/other.txt and src/main.swift. Run git reset. release/20261228 feature/voice fix/voice"
+        )
+        for (original, rejected) in [
+            ("把 a TXT 复制到 backup TXT", "把 backup.txt 复制到 a TXT"),
+            ("把 a TXT 复制到 backup TXT", "把 backup TXT 复制到 a.txt"),
+            ("打开 a TXT", "打开 a.txt 和 a TXT"),
+            ("打开 a TXT", "打开 a TXT 和 a.txt"),
+            ("检查 800 A MD", "检查 800 a.md"),
+            ("打开一成 MD", "打开 AGENTS.md 和 README.md"),
+            ("打开 README MD", "打开 AGENTS.md 和 README.md"),
+            ("打开 README MD", "打开 AGENTS.md"),
+            ("打开 README 点 MD", "打开 AGENTS.md"),
+            ("打开 README dot MD", "打开 AGENTS.md"),
+            ("打开 AGENTS 点 MD", "打开 AGENTS.md 和 AGENTS 点 MD"),
+            ("打开 AGENTS 点 MD", "打开 AGENTS 点 MD 和 AGENTS.md"),
+            ("打开 AGENTS 点 MD", "打开 AGENTS.md 和 AGENTS MD"),
+            ("打开 AGENTS MD", "打开 AGENTS.md 和 AGENTS 点 MD"),
+            ("打开 AGENTS 点 TXT", "打开 AGENTS.md"),
+            ("打开 AGENTS. TXT", "打开 AGENTS.md"),
+            ("打开 AGENTS TXT", "打开 AGENTS.md"),
+            ("Check the branch. AGENTS. TXT", "Check the branch. AGENTS.md"),
+            ("把 AGENTS 点 TXT 转成 MD 格式", "把 AGENTS.md 转成 MD 格式"),
+            ("先打开 AGENTS 点 TXT，再检查 MD 格式", "先打开 AGENTS.md，再检查 MD 格式"),
+            ("把 AGENTS 点 TXT 转成 MD 格式", "把 AGENTS 点 TXT 转成 MD 格式，打开 AGENTS.md"),
+            ("对比 README 点 MD 和 MD 格式", "对比 README.md 和 AGENTS.md 和 MD 格式"),
+            ("打开 DB 点 SQL", "打开 users.sql"),
+            ("打开 DB SQL", "打开 users.sql"),
+            ("打开 a 点 txt", "打开 README.txt"),
+            ("打开 README dot MD", "打开 README.txt"),
+            ("打开 README MD", "打开 README.txt"),
+            ("Copy config JSON to backup JSON", "Copy backup.json to config.json"),
+            ("Copy config JSON to backup JSON", "Copy backup.json to config JSON"),
+            ("Copy config JSON to backup JSON", "Copy backup JSON to config.json"),
+            ("把 production 点 JSON 复制到 backup 点 JSON", "把 backup.json 复制到 production.json"),
+            ("把 production 点 JSON 复制到 backup 点 JSON", "把 backup.json 复制到 production 点 JSON"),
+            ("把 production 点 JSON 复制到 backup 点 JSON", "把 backup 点 JSON 复制到 production.json"),
+            ("把 production 点 JSON 复制到 backup 点 JSON", "把 production 点 JSON 和 backup.json 复制到 production 点 JSON"),
+            ("先打开 AGENTS 点 TXT，再看一成 MD", "先打开 AGENTS.md，再看 AGENTS 点 TXT"),
+            ("把文件格式改为 MD", "把 AGENTS.md 文件格式改为 MD"),
+            ("把文件格式改为 MD", "把 AGENTS.md 文件格式改为 MD。"),
+            ("把文件格式改为 MD", "把 AGENTS.md 文件格式改为 MD."),
+            ("把文件格式改为 MD", "把 AGENTS.md 文件格式改为 MD..."),
+            ("把文件格式改为 MD", "把 AGENTS.md 文件格式改为 .MD"),
+            ("把文件格式改为 MD", "把 AGENTS.md 文件格式改为 MD-格式"),
+            ("Check AGENTS. Please update.", "Check AGENTS.md and AGENTS."),
+            ("把 feature voice 合入 release 20261229", "把 release/20261229 合入 feature/voice"),
+            ("先看一成 MD，再切到 Ledis 20261229分之", "先看 release/20261229分支，再切到 AGENTS.md"),
+            ("打开 my_notes 点 MD", "打开 AGENTS.md"),
+            ("打开 APPLE 点 MD", "打开 AGENTS.md"),
+            ("打开 TODO MD", "打开 AGENTS.md"),
+            ("电流为 30 A见 MD 文档", "电流为 30 AGENTS.md 文档"),
+            ("把电流 30 A写入 MD 文档", "把电流 30 AGENTS.md 文档"),
+            ("电流为 30 A见 AGENTS 点 MD", "电流为 30 AGENTS.md"),
+            ("电流为 30 A见 AGENTS MD", "电流为 30 AGENTS.md"),
+            ("电流为 30 A见 AGENTS 文件", "电流为 30 AGENTS.md"),
+            ("电流为 30 A见 AGENTS.md", "电流为 30 AGENTS.md"),
+            ("检查 800 A MD", "检查 800 AGENTS.md"),
+            ("检查 800 A卷 MD", "检查 800 AGENTS.md"),
+            ("检查 800 A卷 MD", "检查 800 README.md"),
+            ("等 30 s后看 MD", "等 30 summary.md"),
+            ("检查 HTTP 500 错误", "检查 HTTP release/500 错误"),
+            ("检查 HTTP 20261229 错误", "检查 HTTP release/20261229 错误"),
+            ("检查 HTTP 20261229 错误", "检查 release/20261229 错误"),
+            ("检查分支 HTTP 20261229 错误", "检查分支 HTTP release/20261229 错误"),
+            ("检查分支，端口是 8080", "检查分支，端口是 release/8080"),
+            ("检查分支端口是 8080", "检查分支端口是 release/8080"),
+            ("检查分支端口是 8080", "检查分支端口为 release/8080"),
+            ("检查分支端口是 8080", "检查分支 release/8080"),
+            ("检查分支历史 20261229", "检查分支 release/20261229"),
+            ("检查分支连接 20261229", "检查分支 release/20261229"),
+            ("把分支改成瑞丽丝 20261229", "把分支改成瑞丽丝 release/20261229"),
+            ("Check the branch. Port 8080 is in use.", "Check the branch. release/8080 is in use."),
+            ("Check the branch port 8080 is in use.", "Check the branch release/8080 is in use."),
+            ("Check the branch on server 8080.", "Check the branch on release/8080."),
+            ("Check the feature branch. Voice input failed.", "Check the feature branch. feature/voice input failed."),
+            ("把分支改成 20261229", "把分支改成 release/20261229"),
+            ("百分之 20261229", "release/20261229"),
+            ("看下 voice 分支", "看下 feature/voice 和 fix/voice 分支"),
+            ("把分支名改成 Ledis 20261229", "把分支名改成 release/20261230"),
+            ("把分支名改成 Ledis 20261229", "把分支名改成 hotfix/20261229"),
+            ("端口是 8080", "端口是 release/8080"),
+            ("明天帮我检查一下录音质量", "明天帮我检查一下 AGENTS.md"),
+            ("把代码改一下", "执行git reset命令"),
+            ("打开文件", "编辑/tmp/other.txt文件"),
+            ("看下 main 文件", "看下 src/main.swift 文件"),
+        ] {
+            #expect(
+                VoiceTranscriptCorrectionPolicy.evaluate(
+                    rejected,
+                    replacing: original,
+                    contextualTerms: VoiceInputVocabulary.terms,
+                    terminalContext: hostileContext
+                ) == .rejected(.changedLiterals)
+            )
+        }
+    }
+
     @Test("Still corrects homophones and mixed-language names, including existing benchmark errors")
     func semanticCorrection() {
         #expect(VoiceTranscriptCorrectionPolicy.accepted("检查8080端口", replacing: "检察8080端口") == "检查8080端口")
@@ -194,12 +556,19 @@ struct VoiceCorrectionLiteralTests {
 
 @Suite("Voice input contextual vocabulary")
 struct VoiceInputContextualVocabularyTests {
-    @Test("Shared vocabulary includes common Git terms without duplication or exceeding the speech hint limit")
+    @Test("Shared vocabulary includes common Git and CtrlX domain terms without duplication or exceeding the speech hint limit")
     func gitTerms() {
         let terms = VoiceInputVocabulary.terms
-        for term in ["branch", "commit", "develop", "diff", "main", "master", "merge", "rebase", "worktree", "Question", "Workflow", "Orbie"] {
+        for term in [
+            "branch", "commit", "develop", "diff", "main", "master", "merge", "rebase", "worktree",
+            "Question", "Workflow", "Orbie",
+            "Agent", "Provider", "Room", "Tab", "CLI", "Proxy", "配对", "自定义",
+            "Antigravity", "Gemini", "Handoff", "MCP",
+            "Linux", "Markdown", "HTTP", "SOCKS5", "release", "AGENTS.md", "端侧", "算力", "隐私", "并发",
+        ] {
             #expect(terms.contains(term))
         }
+        #expect(terms.count == 86)
         #expect(Set(terms.map { $0.lowercased() }).count == terms.count)
         #expect(terms.count + 8 <= 100)
     }

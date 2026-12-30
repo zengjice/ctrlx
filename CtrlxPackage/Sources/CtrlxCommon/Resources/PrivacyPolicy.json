@@ -37,7 +37,7 @@
           "title": "Voice input and optional text correction",
           "paragraphs": [
             "Live dictation uses on-device recognition where supported. Workflow transcription of an existing audio or video file can use Apple's speech recognition service on older operating systems, after the system speech permission is granted. SpeechAnalyzer-based transcription uses on-device models. Apple processes speech data under its own privacy terms.",
-            "Versions with the Allow Provider Text Correction setting keep provider correction off until you enable it. In older versions, configuring an API key and model can enable provider correction; remove the API key to stop it. When active, CtrlX sends transcript candidates and recent terminal context directly to the selected provider, currently Volcengine Ark. Microphone audio is not sent to this text-correction provider. The API key authenticates the request and is stored locally in Keychain.",
+            "Versions with the Allow Provider Text Correction setting keep provider correction off until you enable it. In older versions, configuring an API key and model can enable provider correction; remove the API key to stop it. When active, CtrlX sends transcript candidates and recent terminal or chat context directly to the selected provider, currently Volcengine Ark. Microphone audio is not sent to this text-correction provider. The API key authenticates the request and is stored locally in Keychain.",
             "You can turn provider text correction off at any time. Future provider corrections are blocked, and local transcription remains available when supported. A request already sent cannot be recalled. Model Testing sends bundled example text only when you choose to run it; it can use your provider API credits."
           ]
         },
@@ -106,7 +106,7 @@
           "title": "语音输入与可选的文本纠错",
           "paragraphs": [
             "实时听写在支持的设备上使用本机识别。旧版操作系统对已有音视频文件的工作流转写，可能在取得系统语音权限后使用 Apple 语音识别服务；SpeechAnalyzer 转写使用本机模型。Apple 按自己的隐私条款处理语音数据。",
-            "提供“Allow Provider Text Correction”开关的版本，只有在你开启该设置后才允许提供方文本纠错。旧版本配置 API key 和模型后可能启用此功能；如需停止，请移除该 API key。启用时，CtrlX 将转写候选文本及最近的终端上下文直接发送给所选提供方，目前为火山引擎 Ark。麦克风音频不会发送给这一文本纠错提供方。API key 用于向该提供方认证，并保存在本机 Keychain。",
+            "提供“Allow Provider Text Correction”开关的版本，只有在你开启该设置后才允许提供方文本纠错。旧版本配置 API key 和模型后可能启用此功能；如需停止，请移除该 API key。启用时，CtrlX 将转写候选文本及最近的终端或聊天上下文直接发送给所选提供方，目前为火山引擎 Ark。麦克风音频不会发送给这一文本纠错提供方。API key 用于向该提供方认证，并保存在本机 Keychain。",
             "你可以随时关闭提供方文本纠错，阻止后续云端纠错；设备支持时仍可使用本机转写。已发出的请求无法撤回。只有主动执行 Model Testing 时才会发送内置示例文本，且可能消耗提供方 API 额度。"
           ]
         },

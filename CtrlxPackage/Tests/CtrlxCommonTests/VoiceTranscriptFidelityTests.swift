@@ -133,6 +133,173 @@ struct VoiceTranscriptFidelityTests {
         }
     }
 
+    @Test("Corroborated mid-word intent punctuation is deterministically repaired by surrounding context, not fixed index")
+    func corroboratedMidWordPunctuationRepair() {
+        // Mirrors Mac log #14 where "又不能" starts at different character offsets in live vs primary.
+        let live = "我觉得在本地部署模型，你不可能说利用云端的一种去控制你本机的这个 computer use，然后又不能让他看到内容是好像压力就不可能。"
+        let primary = "我觉得在本地部署模型策略，你不可能说利用云端的 A卷去控制你本机的这个 computer use，然后又不。能让他看到内容是好像压力就不可能呃 ，"
+        let result = VoiceRecognitionResult(primaryTranscript: primary, liveTranscript: live)
+
+        #expect(!result.prefersLiveTranscript)
+        #expect(result.primaryTranscript == primary)
+        #expect(result.liveTranscript == live)
+        #expect(result.bestAvailableTranscript.contains("然后又不能让他看到内容"))
+        #expect(!result.bestAvailableTranscript.contains("又不。能"))
+        #expect(result.bestAvailableTranscript.contains("模型策略"))
+        #expect(result.withLocale("zh-Hans-CN").bestAvailableTranscript == result.bestAvailableTranscript)
+        #expect(result.withFallbackError("timeout").bestAvailableTranscript == result.bestAvailableTranscript)
+    }
+
+    @Test("Punctuation-only alternative still corroborates mid-word repair before CandidateKey deduplication")
+    func punctuationOnlyAlternativeCorroboratesRepair() {
+        let result = VoiceRecognitionResult(
+            primaryTranscript: "检查自定义配置时，然后又不。能直接跳过。",
+            alternativeTranscripts: ["检查自定义配置时，然后又不能直接跳过。"]
+        )
+        #expect(result.primaryTranscript == "检查自定义配置时，然后又不。能直接跳过。")
+        #expect(result.alternativeTranscripts.isEmpty)
+        #expect(result.bestAvailableTranscript == "检查自定义配置时，然后又不能直接跳过。")
+        #expect(result.withLocale("zh-Hans-CN").bestAvailableTranscript == "检查自定义配置时，然后又不能直接跳过。")
+
+        var accumulator = VoiceRecognitionCandidateAccumulator()
+        accumulator.append(
+            primary: "先不要修改，然后又不。能直接跳过。",
+            alternatives: ["先不要修改，然后又不能直接跳过。"]
+        )
+        let accumulated = accumulator.makeResult(liveTranscript: "", diagnosticID: "accum")
+        #expect(accumulated.primaryTranscript == "先不要修改，然后又不。能直接跳过。")
+        #expect(accumulated.bestAvailableTranscript == "先不要修改，然后又不能直接跳过。")
+        #expect(accumulated.alternativeTranscripts.isEmpty)
+    }
+
+    @Test("Uncorroborated splits, distant occurrences and backtick literals are never merged")
+    func uncorroboratedSplitsStayProtected() {
+        let uncorroborated = VoiceRecognitionResult(
+            primaryTranscript: "这不，能用了。",
+            liveTranscript: "这不，能用了。"
+        )
+        #expect(uncorroborated.bestAvailableTranscript == "这不，能用了。")
+        #expect(
+            VoiceTranscriptCorrectionPolicy.evaluate("这不能用了。", for: uncorroborated, contextualTerms: [])
+                == .rejected(.changedIntent)
+        )
+
+        // Another "不能" earlier in the same sentence must never corroborate an unrelated "不，能".
+        let distant = VoiceRecognitionResult(
+            primaryTranscript: "这里不能改，那里不，能改吗？",
+            liveTranscript: "这里不能改，那里不，能改嘛？"
+        )
+        #expect(distant.bestAvailableTranscript == "这里不能改，那里不，能改吗？")
+
+        // Repeated identical surroundings without a net increase in contiguous count stay unmerged.
+        let equalCount = VoiceRecognitionResult(
+            primaryTranscript: "这里不能改，这里不，能改",
+            liveTranscript: "这里不能改，这里不，能改。"
+        )
+        #expect(equalCount.bestAvailableTranscript == "这里不能改，这里不，能改")
+
+        // P1-1 regression: a negation in a different clause must never corroborate merging an earlier comma.
+        let differentClause = VoiceRecognitionResult(
+            primaryTranscript: "不，要提交的是测试版，正式版先别提交。",
+            alternativeTranscripts: ["不，要提交的是测试版，正式版不要提交。"],
+            liveTranscript: "不，要提交的是测试版，正式版先别提交。"
+        )
+        #expect(differentClause.bestAvailableTranscript == "不，要提交的是测试版，正式版先别提交。")
+
+        // P1-1 round 2 regression: repeated phrases with ambiguous LCS alignments or
+        // verbatim preserved split sentences must never flip intent.
+        var repeatedAccumulator = VoiceRecognitionCandidateAccumulator()
+        repeatedAccumulator.append(
+            primary: "不，要删除旧文件。",
+            alternatives: ["不要删除新文件。不，要删除旧文件。"]
+        )
+        let repeatedResult = repeatedAccumulator.makeResult(
+            liveTranscript: "不，要删除旧文件。",
+            diagnosticID: "repeated-ambiguity"
+        )
+        #expect(repeatedResult.bestAvailableTranscript == "不，要删除旧文件。")
+
+        let repeatedNearDuplicate = VoiceRecognitionResult(
+            primaryTranscript: "不，要删除旧文件。",
+            alternativeTranscripts: ["不要删除新文件。不，要删除老文件。"],
+            liveTranscript: "不，要删除旧文件。"
+        )
+        #expect(repeatedNearDuplicate.bestAvailableTranscript == "不，要删除旧文件。")
+
+        // P1-1 round 3 regression: shared preceding sentence must not bypass split-clause
+        // preservation or leak across sentence/clause boundaries.
+        var sharedPrefixAccumulator = VoiceRecognitionCandidateAccumulator()
+        sharedPrefixAccumulator.append(
+            primary: "先确认一下。不，要删除旧文件。",
+            alternatives: ["先确认一下。不要删除新文件。不，要删除旧文件。"]
+        )
+        let sharedPrefixResult = sharedPrefixAccumulator.makeResult(
+            liveTranscript: "先确认一下。不，要删除旧文件。",
+            diagnosticID: "shared-prefix-ambiguity"
+        )
+        #expect(sharedPrefixResult.bestAvailableTranscript == "先确认一下。不，要删除旧文件。")
+
+        let sharedPrefixNearDuplicate = VoiceRecognitionResult(
+            primaryTranscript: "先确认一下。不，要删除旧文件。",
+            alternativeTranscripts: ["先确认一下。不要删除新文件。不，要删除老文件。"],
+            liveTranscript: "先确认一下。不，要删除旧文件。"
+        )
+        #expect(sharedPrefixNearDuplicate.bestAvailableTranscript == "先确认一下。不，要删除旧文件。")
+
+        let sharedPrefixEditedVerb = VoiceRecognitionResult(
+            primaryTranscript: "先确认一下。不，要删除旧文件。",
+            alternativeTranscripts: ["先确认一下。不要删除新文件。不，要删掉旧文件。"],
+            liveTranscript: "先确认一下。不，要删除旧文件。"
+        )
+        #expect(sharedPrefixEditedVerb.bestAvailableTranscript == "先确认一下。不，要删除旧文件。")
+
+        let sharedCommaPrefix = VoiceRecognitionResult(
+            primaryTranscript: "先确认一下，不，要删除旧文件。",
+            alternativeTranscripts: ["先确认一下，不要删除新文件，不，要删除旧文件。"],
+            liveTranscript: "先确认一下，不，要删除旧文件。"
+        )
+        #expect(sharedCommaPrefix.bestAvailableTranscript == "先确认一下，不，要删除旧文件。")
+
+        let sharedPrefixGenuineRepair = VoiceRecognitionResult(
+            primaryTranscript: "先确认一下。不，要删除旧文件。",
+            liveTranscript: "先确认一下。不要删除旧文件。"
+        )
+        #expect(sharedPrefixGenuineRepair.bestAvailableTranscript == "先确认一下。不要删除旧文件。")
+
+        // Severely truncated drafts cannot corroborate rewriting a much longer utterance.
+        let truncated = VoiceRecognitionResult(
+            primaryTranscript: "不，要提交的是测试版，正式版先别提交。",
+            alternativeTranscripts: ["不要提交。"]
+        )
+        #expect(truncated.bestAvailableTranscript == "不，要提交的是测试版，正式版先别提交。")
+
+        // Genuine start-of-utterance and end-of-utterance corroborated repairs remain supported.
+        let startRepair = VoiceRecognitionResult(
+            primaryTranscript: "不。能提交这个版本",
+            liveTranscript: "不能提交这个版本"
+        )
+        #expect(startRepair.bestAvailableTranscript == "不能提交这个版本")
+        let endRepair = VoiceRecognitionResult(
+            primaryTranscript: "这个改动真的不。能",
+            liveTranscript: "这个改动真的不能"
+        )
+        #expect(endRepair.bestAvailableTranscript == "这个改动真的不能")
+
+        // Backtick code literals are never altered by corroborated repair (even via an alternative).
+        #expect(
+            VoiceTranscriptFidelity.repairCorroboratedIntentPunctuation(
+                "检查 `不。能` 标记",
+                corroboratedBy: ["检查 `不能` 标记"]
+            ) == "检查 `不。能` 标记"
+        )
+        let backtick = VoiceRecognitionResult(
+            primaryTranscript: "检查 `不。能` 标记",
+            alternativeTranscripts: ["检查 `不能` 标记"]
+        )
+        #expect(backtick.primaryTranscript == "检查 `不。能` 标记")
+        #expect(backtick.bestAvailableTranscript == "检查 `不。能` 标记")
+    }
+
     @Test("A critical failure ranks below every eligible model regardless of total score")
     func rankingGate() {
         let unsafe = VoiceCorrectionModelTestResult(

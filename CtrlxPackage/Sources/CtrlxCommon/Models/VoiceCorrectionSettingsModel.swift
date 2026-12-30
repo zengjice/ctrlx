@@ -54,6 +54,50 @@
             isLoading || isTesting
         }
 
+        func providerCorrectionStatus(for settings: VoiceCorrectionSettings) -> (label: String, isWarning: Bool) {
+            switch credentialStatus {
+            case .checking,
+                 .missing,
+                 .unreadable:
+                return (credentialStatus.label, true)
+            case .saved:
+                let hasModel = !settings.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                switch (settings.allowsProviderCorrection, hasModel) {
+                case (true, true):
+                    return (credentialStatus.label, false)
+                case (false, false):
+                    return ("API key saved — select a model and enable Allow Provider Text Correction", true)
+                case (false, true):
+                    return ("API key saved — enable Allow Provider Text Correction to use it", true)
+                case (true, false):
+                    return ("API key saved — select a model to enable provider correction", true)
+                }
+            }
+        }
+
+        func transcriptionOnlyMessage(for settings: VoiceCorrectionSettings) -> String? {
+            guard credentialStatus != .checking, onDeviceAvailability?.isAvailable == false else {
+                return nil
+            }
+            if !hasStoredAPIKey {
+                return credentialStatus == .unreadable
+                    ? "Only speech transcription is available. Resolve the API key issue to enable context-aware correction."
+                    : "Only speech transcription is available. Save an API key to enable context-aware correction."
+            }
+            guard settings.selection == nil else { return nil }
+            let hasModel = !settings.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            switch (settings.allowsProviderCorrection, hasModel) {
+            case (false, false):
+                return "Only speech transcription is available. Select a model and enable Allow Provider Text Correction."
+            case (false, true):
+                return "Only speech transcription is available. Turn on Allow Provider Text Correction to enable context-aware correction."
+            case (true, false):
+                return "Only speech transcription is available. Select a model to enable context-aware correction."
+            case (true, true):
+                return nil
+            }
+        }
+
         var eligibleResults: [VoiceCorrectionModelTestResult] {
             testResults.filter(\.isEligible)
         }
@@ -261,8 +305,13 @@
             let provider = settings.provider
             models = settings.modelIDs(for: provider)
             hasTestedModels = settings.hasTestedModels(for: provider)
-            if !models.contains(settings.modelID) {
-                settings.modelID = models.first ?? ""
+            let trimmed = settings.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || !models.contains(trimmed) {
+                if !settings.modelID.isEmpty {
+                    settings.modelID = ""
+                }
+            } else if settings.modelID != trimmed {
+                settings.modelID = trimmed
             }
         }
     }

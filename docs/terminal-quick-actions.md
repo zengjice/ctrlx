@@ -1062,14 +1062,27 @@ The selected locale is resolved once at recording start and used by live recogni
 the accurate pass, provider prompts and on-device correction availability. Changing
 settings during a recording does not change that recording's language.
 
-The shared vocabulary includes CtrlX terms (`Orbie`, `Orbiter`, `Question`,
-`Workflow`, `Workflow Run`), short Chinese UI terms (`会话`, `标签页`, `自适应`,
-`语音输入`) and common Git terms such as `main`, `master`, `develop`,
-`diff` and `rebase`, and adds at most eight short, deduplicated terms from the captured
-session/window names and the current directory's basename. It never mines arbitrary
-terminal output or scans files. Live recognition, the accurate second pass and
-correction use the same per-recording vocabulary; switching sessions cannot carry
-old project terms into a new recording.
+The shared vocabulary includes CtrlX terms (`Agent`, `CLI`, `CtrlX`, `Orbie`,
+`Orbiter`, `Provider`, `Proxy`, `Question`, `Room`, `Tab`, `Workflow`,
+`Workflow Run`), agent/dev terms (`Antigravity`, `Gemini`, `Handoff`, `MCP`,
+`AGENTS.md`, `HTTP`, `Linux`, `Markdown`, `SOCKS5`, `release`, plus common Git
+terms such as `main`, `master`, `develop`, `diff` and `rebase`), and short
+Chinese UI/domain terms (`会话`, `标签页`, `自适应`, `配对`, `自定义`,
+`语音输入`, `并发`, `端侧`, `算力`, `隐私`)—86 built-in terms in total—and adds
+at most eight short, deduplicated terms from the captured session/window names
+and the current directory's basename (at most 94 ≤ 100 terms). It never mines
+arbitrary terminal or chat output or scans files. Live recognition, the accurate
+second pass and correction use the same per-recording vocabulary; switching
+sessions cannot carry old project terms into a new recording.
+
+In Orbie and Agent Chat views, recording start reads only the verified,
+current-session in-memory snapshot: it attaches `Current path:` when the active
+instance has a working directory (so project-scoped personal vocabulary and the
+directory basename work in chat too) and appends a bounded excerpt of recent
+loaded chat messages as read-only background context under the shared 12,000-character
+budget (`inputDraft` still has highest priority). Unverified or stale snapshots
+are never read, no extra Host/network request is made, chat text is never mined
+for ASR vocabulary, and target changes continue to cancel active recording.
 
 Mac also reads explicitly collected personal words from
 `~/.ctrlx/agents/main/vocabulary.json` asynchronously before recording starts.
@@ -1147,18 +1160,31 @@ leave room for the complete utterance and its response reserve.
 
 Shared validation rejects altered literal numbers, versions, addresses, paths,
 flags, assignments, backtick-delimited code, code-shaped identifiers and common
-unquoted command/subcommand pairs (for example `git status`). It also rejects large
-omissions (at least eight content characters lost and less than 75% retained),
-changed explicit negation/condition/restriction markers and changed guarded actions.
-A bare version with Chinese digit names can change script without changing its
-value (`V二` → `V2`); a different version, port or number is still rejected. This
-exception does not rewrite backtick code, file paths or assignments, and does not
-interpret Chinese tens or arbitrary names as version values.
-These deliberately conservative checks are not a semantic guarantee: the original
-is retained when a correction is rejected, and legitimate paraphrases may be rejected.
+unquoted command/subcommand pairs (for example `git status`), using ASCII
+identifier boundaries so tokens directly adjacent to CJK characters (such as
+`AGENTS.md更新了`, `release/20261229分支` or `执行git reset命令`) remain
+protected. It also rejects large omissions (at least eight content characters
+lost and less than 75% retained), changed explicit negation/condition/restriction
+markers and changed guarded actions. A bare version with Chinese digit names can
+change script without changing its value (`V二` → `V2`); multi-digit numbers with
+ASCII units may add or remove horizontal spacing (`800SAE` ↔ `800 SAE`, `500ms`
+↔ `500 ms`) while keeping both the number and unit identical. When the original
+transcript contains no code literals, a model may restore a filename (e.g.
+`AGENTS.md`) or branch name (e.g. `release/20261229`) only when the original has
+explicit phonetic/digit fragments and the vocabulary or read-only context
+provides spelling or branch-prefix evidence; commands, absolute/relative paths
+and unbacked tokens remain rejected. These deliberately conservative checks are
+not a semantic guarantee: the original is retained when a correction is rejected,
+and legitimate paraphrases may be rejected.
 
 A nonempty accurate pass does not automatically win. Lost intent markers, or a
 substantially shorter result with missing live clauses, retain the live transcript.
+When an independent recognition candidate (live pass or raw alternatives before
+punctuation deduplication) corroborates a contiguous Chinese intent marker in the
+same adjacent character context (never by fixed string index), transcript
+selection deterministically removes the stray mid-word punctuation (e.g.
+`又不。能` → `又不能`) while preserving raw `primary` and `live` transcripts for
+diagnostics; uncorroborated clause splits (e.g. `这不，能用了`) are never merged.
 Repeated identical clauses alone do not force the longer result. Both recognition
 versions remain available as evidence for correction and for the recovery menu.
 This is an omission guard, not proof that the live recognizer is always right.
@@ -1179,8 +1205,14 @@ for provider credentials, model choices and bundled-sample model tests. Existing
 iOS preference keys (`voiceCorrectionProvider`, `voiceCorrectionModelID`,
 `voiceCorrectionTestedModelIDsByProvider`) and Keychain accounts are unchanged.
 Settings and credentials stay device-local; no credential sync is added. If a
-provider is configured, transcript candidates and bounded terminal context are
-sent directly to it for correction; microphone audio is not uploaded.
+provider is configured, transcript candidates and bounded terminal or chat
+context are sent directly to it for correction; microphone audio is not uploaded.
+An empty model stays unselected (**Select a Model**) across settings preparation,
+saving an API key and restoring recommendations until the user picks a model or
+saves tested winners; saving a key without enabling consent or picking a model
+surfaces an explicit orange warning state. On iOS, sharing debug logs uses a
+`FileRepresentation` backed by a unique temporary directory with the fixed
+filename `ctrlx-voice-debug.jsonl` and file protection.
 The settings section separately reports provider credential readiness and
 on-device correction availability, including unsupported devices, disabled Apple
 Intelligence, missing models and unsupported languages. A saved key is labelled
@@ -1188,6 +1220,10 @@ configured, not verified; selecting a model alone does not configure correction.
 These checks run on opening settings and returning to the app, without a provider
 request. Runtime notices follow the actual correction outcome, not the settings
 snapshot. Missing/unreadable credentials remain distinct from model availability.
+When correction finishes as `unavailable`, Debug JSON and JSONL logs (schema 1)
+record a stable redacted `correction.unavailableReason` distinguishing provider
+consent disabled, missing model, missing/unreadable API key, consent revocation,
+provider request failure, and on-device unavailability/budget/output limits.
 
 Bundled model tests include mixed-language Git terms and ordinary-Chinese/branch-name
 counterexamples (even with Git context), already-correct input, negation/conditions, literals,

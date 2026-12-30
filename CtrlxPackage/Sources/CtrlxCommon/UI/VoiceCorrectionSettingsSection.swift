@@ -52,7 +52,7 @@
 
                 Toggle("Allow Provider Text Correction", isOn: $settings.allowsProviderCorrection)
                     .accessibilityIdentifier("voice-correction-provider-consent")
-                Text("When enabled, transcript candidates and recent terminal context are sent to the selected provider for correction. Turn this off to keep future corrections on this device. Microphone audio is not sent to the provider.")
+                Text("When enabled, transcript candidates and recent terminal or chat context are sent to the selected provider for correction. Turn this off to keep future corrections on this device. Microphone audio is not sent to the provider.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
@@ -116,11 +116,13 @@
 
                 if !model.models.isEmpty {
                     Picker("Model", selection: $settings.modelID) {
+                        Text("Select a Model").tag("")
                         ForEach(model.models, id: \.self) { modelID in
                             Text(modelID).tag(modelID)
                         }
                     }
                     .disabled(model.isBusy || isEvaluating)
+                    .accessibilityIdentifier("voice-correction-model-picker")
                 }
 
                 #if os(macOS)
@@ -148,7 +150,7 @@
                         .foregroundStyle(.secondary)
                 }
                 #if os(iOS)
-                    Text("API keys stay in this device’s Keychain. When enabled, provider correction sends transcript candidates and recent terminal context directly to the provider; microphone audio is not uploaded.")
+                    Text("API keys stay in this device’s Keychain. When enabled, provider correction sends transcript candidates and recent terminal or chat context directly to the provider; microphone audio is not uploaded.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
 
@@ -169,7 +171,7 @@
                             + "the current provider's compatible models and sends bundled text transcripts "
                             + "for correction, which uses API credits. These scores measure text correction. "
                             + "Only models passing every critical check can be saved. You can restore the recommendations at any time. API keys stay in this device’s Keychain. "
-                            + "When enabled and configured, transcript candidates and recent terminal context are sent directly "
+                            + "When enabled and configured, transcript candidates and recent terminal or chat context are sent directly "
                             + "to the selected provider for correction; microphone audio is not uploaded."
                     )
                 #endif
@@ -212,16 +214,18 @@
 
         @ViewBuilder
         private var correctionStatus: some View {
+            let providerStatus = model.providerCorrectionStatus(for: settings)
             LabeledContent("Provider Correction") {
-                Text(model.credentialStatus.label)
-                    .foregroundStyle(model.hasStoredAPIKey ? Color.secondary : .orange)
+                Text(providerStatus.label)
+                    .foregroundStyle(providerStatus.isWarning ? .orange : Color.secondary)
+                    .accessibilityIdentifier("voice-provider-correction-status")
             }
             LabeledContent("On-Device Correction") {
                 Text(model.onDeviceAvailability?.label ?? "Checking…")
                     .foregroundStyle(model.onDeviceAvailability?.isAvailable == true ? Color.secondary : .orange)
             }
-            if model.credentialStatus == .missing, model.onDeviceAvailability?.isAvailable == false {
-                Text("Only speech transcription is available. Save an API key to enable context-aware correction.")
+            if let message = model.transcriptionOnlyMessage(for: settings) {
+                Text(message)
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .accessibilityIdentifier("voice-correction-unavailable")
@@ -429,7 +433,7 @@
             } footer: {
                 Text(
                     "Logs stay on this device (excluded from iCloud Backup on iOS) and rotate up to 6 MB. "
-                        + "They keep transcripts, corrections and recent terminal context with best-effort credential redaction; "
+                        + "They keep transcripts, corrections and recent terminal or chat context with best-effort credential redaction; "
                         + "unrecognized sensitive text may still appear. App API keys and raw microphone audio are never written."
                 )
             }
@@ -453,6 +457,9 @@
             defer { isBusy = false }
             do {
                 try await debugLog.clear()
+                #if os(iOS)
+                    VoiceInputDebugLogFileExporter.pruneStaleExports(olderThan: 0)
+                #endif
                 summary = await debugLog.summary()
                 statusMessage = "Cleared voice debug logs."
             } catch {
@@ -480,18 +487,17 @@
         }
     }
 
-    #if os(iOS)
-        private struct VoiceDebugLogExport: Transferable {
-            let load: @Sendable () async throws -> Data
+    struct VoiceDebugLogExport: Transferable {
+        let load: @Sendable () async throws -> Data
 
-            static var transferRepresentation: some TransferRepresentation {
-                DataRepresentation(
-                    exportedContentType: UTType(filenameExtension: "jsonl", conformingTo: .plainText) ?? .plainText
-                ) { export in
-                    try await export.load()
-                }
-                .suggestedFileName("ctrlx-voice-debug.jsonl")
+        static var transferRepresentation: some TransferRepresentation {
+            FileRepresentation(exportedContentType: .plainText) { export in
+                VoiceInputDebugLogFileExporter.pruneStaleExports()
+                let data = try await export.load()
+                let exported = try VoiceInputDebugLogFileExporter.writeExportFile(data: data)
+                return SentTransferredFile(exported.fileURL)
             }
+            .suggestedFileName(VoiceInputDebugLogFileExporter.fileName)
         }
-    #endif
+    }
 #endif

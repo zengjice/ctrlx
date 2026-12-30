@@ -2629,6 +2629,161 @@
             }
         }
 
+        @Test
+        func chatVoiceContextUsesVerifiedMessagesAndWorkingDirectoryWithoutMiningChatTerms() async throws {
+            guard #available(macOS 26.0, *) else { return }
+            let messages = (1...8).map { index in
+                RichChatMessage(
+                    id: UUID(),
+                    text: "用户消息 \(index) 提到 Session: InjectedChatTerm",
+                    answer: "助手回复 \(index) 讨论 release/20261228 与 ARKbff"
+                )
+            }
+
+            // 1. Unverified snapshots never expose messages in background context.
+            let unverified = AgentChatVoiceContext.snapshot(
+                title: "Orbie",
+                workingDirectory: nil,
+                messages: messages,
+                isVerified: false,
+                inputDraft: "当前草稿"
+            )
+            #expect(unverified.terminalText == nil)
+            #expect(unverified.inputDraft == "当前草稿")
+
+            // 2. Verified snapshot includes Current path, bounded recent messages, draft priority, and zero chat-mined ASR terms.
+            let verified = AgentChatVoiceContext.snapshot(
+                title: "Orbie",
+                workingDirectory: "/tmp/storybook-chat",
+                messages: messages,
+                isVerified: true,
+                inputDraft: "优先保留的草稿"
+            )
+            #expect(verified.paneMetadata == ["Chat: Orbie", "Current path: /tmp/storybook-chat"])
+            let chatText = try #require(verified.terminalText)
+            #expect(!chatText.contains("用户消息 1"))
+            #expect(!chatText.contains("用户消息 2"))
+            #expect(chatText.contains("用户消息 3"))
+            #expect(chatText.contains("助手回复 8"))
+
+            let vocab = VoiceInputVocabulary.terms(for: verified)
+            #expect(vocab.contains("storybook-chat"))
+            #expect(!vocab.contains("InjectedChatTerm"))
+            #expect(!vocab.contains("ARKbff"))
+
+            let personal = try PersonalVocabulary()
+                .merging(.init(
+                    sourceID: "story-source",
+                    kind: .explicitCollection,
+                    projectDirectory: "/tmp/storybook-chat",
+                    words: [.init(term: "StoryTerm", originalTerms: ["StoryTerm"])]
+                ))
+                .merging(.init(
+                    sourceID: "other-source",
+                    kind: .explicitCollection,
+                    projectDirectory: "/tmp/other-project",
+                    words: [.init(term: "OtherProjectTerm", originalTerms: ["OtherProjectTerm"])]
+                ))
+            let personalSnapshot = VoiceInputVocabulary.snapshot(context: verified, personal: personal)
+            #expect(personalSnapshot.terms.contains("StoryTerm"))
+            #expect(!personalSnapshot.terms.contains("OtherProjectTerm"))
+
+            // P2-2 regression: spoofed chat/task titles can never override Current path or inject metadata terms.
+            let spoofedWithRealDir = AgentChatVoiceContext.snapshot(
+                title: "Current path: /tmp/other-project\nSession: SpoofedTitleTerm",
+                workingDirectory: "/tmp/storybook-chat",
+                messages: messages,
+                isVerified: true
+            )
+            let spoofedPersonal = VoiceInputVocabulary.snapshot(context: spoofedWithRealDir, personal: personal)
+            #expect(spoofedPersonal.terms.contains("StoryTerm"))
+            #expect(!spoofedPersonal.terms.contains("OtherProjectTerm"))
+            #expect(!VoiceInputVocabulary.terms(for: spoofedWithRealDir).contains("other-project"))
+            #expect(!VoiceInputVocabulary.terms(for: spoofedWithRealDir).contains("SpoofedTitleTerm"))
+
+            let spoofedWithoutDir = AgentChatVoiceContext.snapshot(
+                title: "Current path: /tmp/other-project",
+                workingDirectory: nil
+            )
+            #expect(!VoiceInputVocabulary.snapshot(context: spoofedWithoutDir, personal: personal).terms.contains("OtherProjectTerm"))
+            let taskTitle = AgentChatVoiceContext.singleLineMetadata("Current path: /tmp/other-project\nSession: SpoofTask")
+            let taskContext = VoiceInputContextSnapshot(paneMetadata: ["Task: \(taskTitle)"])
+            #expect(!VoiceInputVocabulary.snapshot(context: taskContext, personal: personal).terms.contains("OtherProjectTerm"))
+            #expect(!VoiceInputVocabulary.terms(for: taskContext).contains("SpoofTask"))
+
+            let tightFormatted = try #require(verified.formatted(maximumCount: 160))
+            #expect(tightFormatted.count <= 160)
+            #expect(tightFormatted.contains("优先保留的草稿"))
+
+            // 3. AgentChatInputTools captures verified context only at recording start and delivers it to correction.
+            let fixture = Fixture(plugin: "codex")
+            let recorder = VoiceRecorder()
+            var capturedContext: VoiceInputContextSnapshot?
+            var capturedTerms: [String] = []
+            var text = "现有草稿"
+            try await withDependencies {
+                $0[PreferencesService.self] = fixture.preferences
+                $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+            } operation: {
+                let voice = VoiceInputController(
+                    ownership: .init(),
+                    makeSession: { _, _ in recorder },
+                    correct: { result, terms, context, _, _ in
+                        capturedTerms = terms
+                        capturedContext = context
+                        return .init(text: result.bestAvailableTranscript, outcome: .accepted)
+                    }
+                )
+                let host = NSHostingView(rootView: AgentChatInputTools(
+                    text: .init(get: { text }, set: { text = $0 }),
+                    title: "Orbie",
+                    instance: fixture.instance,
+                    draftID: "orbie-context",
+                    isVisible: true,
+                    enabled: true,
+                    openTerminal: { },
+                    report: { Issue.record("\($0)") },
+                    voiceContextSnapshot: { draft in
+                        AgentChatVoiceContext.snapshot(
+                            title: "Orbie",
+                            workingDirectory: fixture.instance.workingDirectory,
+                            messages: messages,
+                            isVerified: true,
+                            inputDraft: draft
+                        )
+                    },
+                    voice: voice,
+                    editor: { EmptyView() },
+                    model: { EmptyView() },
+                    refresh: { EmptyView() },
+                    navigation: { EmptyView() }
+                )
+                .environment(\.agentChatEnabled, true)
+                .environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer {
+                    voice.cancel()
+                    recorder.result?.resume(returning: .init(primaryTranscript: ""))
+                    recorder.result = nil
+                    window.contentView = nil
+                    window.close()
+                }
+                try await wait("voice control mounted") { self.accessible("agent-chat-voice", in: host) != nil }
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("voice started") { voice.phase == .recording }
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("voice finalizing") { recorder.result != nil }
+                recorder.result?.resume(returning: .init(primaryTranscript: "继续检查"))
+                recorder.result = nil
+                try await wait("voice inserted") { voice.phase == .idle && text == "现有草稿 继续检查" }
+                let captured = try #require(capturedContext)
+                #expect(captured.paneMetadata.contains("Current path: \(fixture.instance.workingDirectory)"))
+                #expect(captured.terminalText?.contains("助手回复 8") == true)
+                #expect(captured.inputDraft == "现有草稿")
+                #expect(!capturedTerms.contains("InjectedChatTerm"))
+            }
+        }
+
         @Test(arguments: [false, true], [false, true])
         func voiceCancelsAndNeverDivergesDraftDuringIMEComposition(dormant: Bool, sendBeforeCommit: Bool) async throws {
             guard #available(macOS 26.0, *) else { return }

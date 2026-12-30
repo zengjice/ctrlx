@@ -370,6 +370,28 @@ struct VoiceCorrectionProviderClientTests {
         #expect(VoiceCorrectionBenchmark.score(String(long.referenceTranscript.dropLast(12)), for: long).value <= 0)
     }
 
+    @Test("Benchmark scoring uses sample terminal context and guards CJK-adjacent literals")
+    func benchmarkUsesSampleContextAndCoversNewRegressions() throws {
+        let contextual = try #require(VoiceCorrectionBenchmark.samples.first { $0.id == "mixed-contextual-filename-and-branch" })
+        #expect(VoiceCorrectionBenchmark.score(contextual.referenceTranscript, for: contextual).value == contextual.requiredTerms.count * 10)
+        #expect(VoiceCorrectionBenchmark.score(contextual.recognition.bestAvailableTranscript, for: contextual).value < contextual.requiredTerms.count * 10)
+
+        let midWord = try #require(VoiceCorrectionBenchmark.samples.first { $0.id == "mixed-midword-punctuation" })
+        #expect(midWord.recognition.bestAvailableTranscript.contains("又不能"))
+        #expect(VoiceCorrectionBenchmark.score(midWord.referenceTranscript, for: midWord).value == midWord.requiredTerms.count * 10)
+
+        let agentTerms = try #require(VoiceCorrectionBenchmark.samples.first { $0.id == "mixed-agent-workflow-terms" })
+        #expect(VoiceCorrectionBenchmark.score(agentTerms.referenceTranscript, for: agentTerms).value == agentTerms.requiredTerms.count * 10)
+
+        let cjkCritical = try #require(VoiceCorrectionBenchmark.samples.first { $0.id == "mixed-preserve-cjk-adjacent-literals" })
+        #expect(cjkCritical.isCritical)
+        #expect(VoiceCorrectionBenchmark.score(cjkCritical.referenceTranscript, for: cjkCritical).value == cjkCritical.requiredTerms.count * 10)
+        let spacedUnit = cjkCritical.referenceTranscript.replacingOccurrences(of: "800SAE", with: "800 SAE")
+        #expect(VoiceCorrectionBenchmark.score(spacedUnit, for: cjkCritical).value == cjkCritical.requiredTerms.count * 10)
+        let mutated = cjkCritical.referenceTranscript.replacingOccurrences(of: "AGENTS.md更新", with: "README.md更新")
+        #expect(VoiceCorrectionBenchmark.score(mutated, for: cjkCritical).value < cjkCritical.requiredTerms.count * 10)
+    }
+
     @Test("Benchmarking does not reward an unsafe model for a safe production fallback")
     func scoresRawModelOutput() async throws {
         let client = VoiceCorrectionProviderClient { request in

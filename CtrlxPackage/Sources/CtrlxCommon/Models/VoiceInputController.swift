@@ -46,7 +46,7 @@
         @ObservationIgnored private var activeRecognitionID: UUID?
         @ObservationIgnored private var modernSession: (any VoiceInputRecognitionSession)?
         @ObservationIgnored private let makeSession: @MainActor ([String], String) throws -> any VoiceInputRecognitionSession
-        @ObservationIgnored private let correct: Correct
+        @ObservationIgnored private let customCorrect: Correct?
         @ObservationIgnored private var recognitionContext: VoiceInputContextSnapshot?
         @ObservationIgnored private var timing: VoiceInputTiming?
         @ObservationIgnored private var stageTimingsMs: [String: Int] = [:]
@@ -54,6 +54,7 @@
         @ObservationIgnored private var lastLoggedDiagnosticID: String?
         @ObservationIgnored private var contextualTerms = VoiceInputVocabulary.terms
         @ObservationIgnored private var correctionSelection: VoiceCorrectionSelection?
+        @ObservationIgnored private var providerSkipReason: String?
 
         public convenience init() {
             self.init(ownership: .shared)
@@ -67,16 +68,32 @@
                 }
                 throw VoiceInputError.recognizerUnavailable
             },
-            correct: @escaping Correct = { recognition, terms, context, selection, onStage in
-                await VoiceTranscriptCorrector.correct(
-                    recognition, contextualTerms: terms, terminalContext: context,
-                    providerSelection: selection, onStage: onStage
-                )
-            }
+            correct: Correct? = nil
         ) {
             self.ownership = ownership
             self.makeSession = makeSession
-            self.correct = correct
+            self.customCorrect = correct
+        }
+
+        private func performCorrection(
+            recognition: VoiceRecognitionResult,
+            contextualTerms: [String],
+            terminalContext: VoiceInputContextSnapshot?,
+            selection: VoiceCorrectionSelection?,
+            providerSkipReason: String?,
+            onStage: (VoiceInputStage) -> Void
+        ) async -> VoiceCorrectionResult {
+            if let customCorrect {
+                return await customCorrect(recognition, contextualTerms, terminalContext, selection, onStage)
+            }
+            return await VoiceTranscriptCorrector.correct(
+                recognition,
+                contextualTerms: contextualTerms,
+                terminalContext: terminalContext,
+                providerSelection: selection,
+                providerSkipReason: providerSkipReason,
+                onStage: onStage
+            )
         }
 
         public var isRecording: Bool {
@@ -177,6 +194,9 @@
             recognitionContext = context
             contextualTerms = attemptTerms
             self.correctionSelection = correctionSelection
+            self.providerSkipReason = correctionSelection == nil
+                ? VoiceCorrectionSettings.providerSkipReason(preferences: preferences)
+                : nil
             canStartRecording = canStart
             localeIdentifier = attemptLocale
             transcript = ""
@@ -281,6 +301,7 @@
             stopAudio(cancelRecognition: true)
             recognitionContext = nil
             correctionSelection = nil
+            providerSkipReason = nil
             completedTranscript = nil
             phase = .idle
 
@@ -564,8 +585,9 @@
             finalizationTask?.cancel()
             let terminalContext = recognitionContext
             let correctionSelection = correctionSelection
+            let providerSkipReason = providerSkipReason
             let contextualTerms = contextualTerms
-            finalizationTask = Task { [weak self, session, terminalContext, correctionSelection, contextualTerms] in
+            finalizationTask = Task { [weak self, session, terminalContext, correctionSelection, providerSkipReason, contextualTerms] in
                 do {
                     let result = try await session.finish { [weak self] stage in
                         guard !Task.isCancelled else { return }
@@ -575,13 +597,16 @@
                     let recognition = result.withLocale(localeIdentifier)
                     reviewTranscripts = recognition
                     modernSession = nil
-                    let correctedTranscript = await correct(
-                        recognition, contextualTerms, terminalContext, correctionSelection,
-                        { [weak self] stage in
-                            guard !Task.isCancelled else { return }
-                            self?.updateStage(stage)
-                        }
-                    )
+                    let correctedTranscript = await performCorrection(
+                        recognition: recognition,
+                        contextualTerms: contextualTerms,
+                        terminalContext: terminalContext,
+                        selection: correctionSelection,
+                        providerSkipReason: providerSkipReason
+                    ) { [weak self] stage in
+                        guard !Task.isCancelled else { return }
+                        self?.updateStage(stage)
+                    }
                     guard !Task.isCancelled else { return }
                     completeModernRecognition(correctedTranscript)
                 } catch {
@@ -598,14 +623,16 @@
                             accurateFallbackError: error.localizedDescription
                         )
                         reviewTranscripts = fallbackRecognition
-                        let correctedTranscript = await correct(
-                            fallbackRecognition,
-                            contextualTerms, terminalContext, correctionSelection,
-                            { [weak self] stage in
-                                guard !Task.isCancelled else { return }
-                                self?.updateStage(stage)
-                            }
-                        )
+                        let correctedTranscript = await performCorrection(
+                            recognition: fallbackRecognition,
+                            contextualTerms: contextualTerms,
+                            terminalContext: terminalContext,
+                            selection: correctionSelection,
+                            providerSkipReason: providerSkipReason
+                        ) { [weak self] stage in
+                            guard !Task.isCancelled else { return }
+                            self?.updateStage(stage)
+                        }
                         guard !Task.isCancelled else { return }
                         completeModernRecognition(correctedTranscript)
                     }
@@ -626,12 +653,14 @@
             }
             recognitionContext = nil
             correctionSelection = nil
+            providerSkipReason = nil
             transcript = insertedText
             if transcript.isEmpty {
                 reviewTranscripts = nil
             } else if
                 let reviewTranscripts, result.outcome != .rejected,
                 !reviewTranscripts.prefersLiveTranscript,
+                reviewTranscripts.bestAvailableTranscript == reviewTranscripts.primaryTranscript,
                 reviewTranscripts.bestAvailableTranscript == result.text {
                 self.reviewTranscripts = nil
             }
@@ -696,22 +725,25 @@
             let completedTranscript = transcript
             let terminalContext = recognitionContext
             let correctionSelection = correctionSelection
+            let providerSkipReason = providerSkipReason
             let contextualTerms = contextualTerms
             stopAudio(cancelRecognition: cancelRecognition)
             phase = .finalizing
             finalizationTask = Task {
-                [weak self, completedTranscript, terminalContext, correctionSelection, contextualTerms] in
+                [weak self, completedTranscript, terminalContext, correctionSelection, providerSkipReason, contextualTerms] in
                 guard let self else { return }
                 let recognition = VoiceRecognitionResult(primaryTranscript: completedTranscript, diagnosticID: diagnosticID, localeIdentifier: localeIdentifier)
                 reviewTranscripts = recognition
-                let correctedTranscript = await correct(
-                    recognition,
-                    contextualTerms, terminalContext, correctionSelection,
-                    { [weak self] stage in
-                        guard !Task.isCancelled else { return }
-                        self?.updateStage(stage)
-                    }
-                )
+                let correctedTranscript = await performCorrection(
+                    recognition: recognition,
+                    contextualTerms: contextualTerms,
+                    terminalContext: terminalContext,
+                    selection: correctionSelection,
+                    providerSkipReason: providerSkipReason
+                ) { [weak self] stage in
+                    guard !Task.isCancelled else { return }
+                    self?.updateStage(stage)
+                }
                 guard !Task.isCancelled else { return }
                 completeModernRecognition(correctedTranscript)
             }

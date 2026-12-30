@@ -80,6 +80,7 @@
                 let result = await pending.value
                 #expect(result.text == "local transcript")
                 #expect(result.outcome == .unavailable && result.modelID == nil)
+                #expect(result.unavailableReason == "provider=consent_revoked; on_device=unavailable")
                 #expect(requests.value == 0)
             }
         }
@@ -209,6 +210,8 @@
                 let settings = VoiceCorrectionSettings()
                 let model = VoiceCorrectionSettingsModel()
                 await model.prepare(settings: settings)
+                #expect(settings.modelID.isEmpty)
+                settings.modelID = try #require(model.models.first)
                 settings.allowsProviderCorrection = true
                 let selection = try #require(settings.selection)
                 #expect(model.credentialStatus == .missing)
@@ -221,7 +224,133 @@
                 #expect(result.outcome == .unavailable)
                 #expect(result.modelID == nil)
                 #expect(result.didFallback)
+                #expect(result.unavailableReason == "provider=missing_api_key; on_device=device_not_supported")
                 #expect(result.notice != nil)
+            }
+        }
+
+        @Test("Empty model stays unselected across prepare, saveAPIKey and restoreRecommendedModels with clear warnings")
+        func emptyModelStaysUnselectedUntilExplicitChoice() async throws {
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[VoiceCorrectionAvailabilityClient.self] = .init(onDevice: { _ in .unavailable("Apple Intelligence is not enabled") })
+            } operation: {
+                let settings = VoiceCorrectionSettings()
+                let model = VoiceCorrectionSettingsModel()
+
+                await model.prepare(settings: settings)
+                #expect(settings.modelID.isEmpty)
+                #expect(settings.selection == nil)
+                #expect(model.providerCorrectionStatus(for: settings).isWarning)
+                #expect(model.transcriptionOnlyMessage(for: settings)?.contains("Save an API key") == true)
+
+                model.apiKeyDraft = "fixture-key"
+                await model.saveAPIKey(settings: settings)
+                #expect(settings.modelID.isEmpty)
+                #expect(!settings.allowsProviderCorrection)
+                #expect(model.providerCorrectionStatus(for: settings).isWarning)
+                #expect(model.providerCorrectionStatus(for: settings).label.contains("select a model"))
+                #expect(model.transcriptionOnlyMessage(for: settings)?.contains("Select a model") == true)
+
+                // Enabling consent without a model still warns and does not create a selection.
+                settings.allowsProviderCorrection = true
+                #expect(settings.selection == nil)
+                #expect(model.providerCorrectionStatus(for: settings).isWarning)
+                #expect(model.providerCorrectionStatus(for: settings).label.contains("select a model"))
+                #expect(model.transcriptionOnlyMessage(for: settings)?.contains("Select a model") == true)
+
+                // Selecting a model without consent warns about consent.
+                settings.allowsProviderCorrection = false
+                settings.modelID = try #require(model.models.first)
+                #expect(settings.selection == nil)
+                #expect(model.providerCorrectionStatus(for: settings).isWarning)
+                #expect(model.providerCorrectionStatus(for: settings).label.contains("Allow Provider Text Correction"))
+                #expect(model.transcriptionOnlyMessage(for: settings)?.contains("Allow Provider Text Correction") == true)
+
+                // Both enabled clears the warning and banner.
+                settings.allowsProviderCorrection = true
+                #expect(settings.selection != nil)
+                #expect(!model.providerCorrectionStatus(for: settings).isWarning)
+                #expect(model.transcriptionOnlyMessage(for: settings) == nil)
+
+                // A stale/unlisted saved model is cleared to unselected on restore instead of auto-selecting models.first.
+                settings.saveTestedModelIDs(["custom-tested-model"], for: settings.provider)
+                settings.modelID = "custom-tested-model"
+                await model.prepare(settings: settings)
+                #expect(settings.modelID == "custom-tested-model")
+
+                model.restoreRecommendedModels(settings: settings)
+                #expect(settings.modelID.isEmpty)
+                #expect(settings.selection == nil)
+                #expect(model.providerCorrectionStatus(for: settings).isWarning)
+            }
+        }
+
+        @Test("Unavailable reasons distinguish consent disabled, missing model, unreadable key and request failure")
+        func unavailableReasonsDistinguishAllFailureModes() async throws {
+            // 1. Consent disabled vs missing model when selection is nil.
+            await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[VoiceCorrectionAvailabilityClient.self] = .init(onDevice: { _ in .unavailable("Apple Intelligence is not enabled") })
+            } operation: {
+                let settings = VoiceCorrectionSettings()
+                settings.modelID = "deepseek-v4-pro-ga-260813"
+                let consentOff = await VoiceTranscriptCorrector.correct(
+                    "检查日志", contextualTerms: [], providerSelection: settings.selection
+                )
+                #expect(consentOff.outcome == .unavailable)
+                #expect(consentOff.unavailableReason == "provider=consent_disabled; on_device=apple_intelligence_disabled")
+
+                settings.allowsProviderCorrection = true
+                settings.modelID = ""
+                let missingModel = await VoiceTranscriptCorrector.correct(
+                    "检查日志", contextualTerms: [], providerSelection: settings.selection
+                )
+                #expect(missingModel.outcome == .unavailable)
+                #expect(missingModel.unavailableReason == "provider=missing_model; on_device=apple_intelligence_disabled")
+            }
+
+            // 2. Unreadable Keychain secret vs provider HTTP error.
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                var secrets = SecretsService.inMemory()
+                secrets.loadSecret = { _ in throw CocoaError(.fileReadNoPermission) }
+                $0[SecretsService.self] = secrets
+                $0[VoiceCorrectionAvailabilityClient.self] = .init(onDevice: { _ in .unavailable("Current language is not supported") })
+            } operation: {
+                let settings = VoiceCorrectionSettings()
+                settings.allowsProviderCorrection = true
+                settings.modelID = "fixture-model"
+                let unreadable = await VoiceTranscriptCorrector.correct(
+                    "检查日志", contextualTerms: [], providerSelection: settings.selection
+                )
+                #expect(unreadable.outcome == .unavailable)
+                #expect(unreadable.unavailableReason == "provider=unreadable_api_key; on_device=unsupported_locale")
+            }
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[VoiceCorrectionAvailabilityClient.self] = .init(onDevice: { _ in .unavailable("Apple Intelligence model is not ready") })
+            } operation: {
+                let settings = VoiceCorrectionSettings()
+                settings.allowsProviderCorrection = true
+                settings.modelID = "fixture-model"
+                @Dependency(SecretsService.self) var secrets
+                try await secrets.storeSecret("fixture-key", VoiceCorrectionCredentials.apiKeyAccount(for: settings.provider))
+                let failingClient = VoiceCorrectionProviderClient(transport: { request in
+                    let url = try #require(request.url)
+                    let response = try #require(HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil))
+                    return (Data(#"{"error":{"message":"server_error"}}"#.utf8), response)
+                })
+                let failed = await VoiceTranscriptCorrector.correct(
+                    "检查日志", contextualTerms: [], providerSelection: settings.selection, providerClient: failingClient
+                )
+                #expect(failed.outcome == .unavailable)
+                #expect(failed.didFallback)
+                #expect(failed.unavailableReason == "provider=request_failed; on_device=model_not_ready")
             }
         }
 
@@ -264,6 +393,15 @@
                 #expect(model.apiKeyDraft == "saved-fixture-key")
                 #expect(model.hasStoredAPIKey)
             }
+        }
+
+        @Test("Privacy policy covers both terminal and chat context in English and Chinese")
+        func privacyPolicyMentionsTerminalAndChatContext() throws {
+            let document = try PrivacyPolicyDocument.bundled()
+            let enText = try #require(document.languages["en"]).sections.flatMap(\.paragraphs).joined(separator: "\n")
+            let zhText = try #require(document.languages["zh"]).sections.flatMap(\.paragraphs).joined(separator: "\n")
+            #expect(enText.contains("recent terminal or chat context"))
+            #expect(zhText.contains("最近的终端或聊天上下文"))
         }
     }
 #endif

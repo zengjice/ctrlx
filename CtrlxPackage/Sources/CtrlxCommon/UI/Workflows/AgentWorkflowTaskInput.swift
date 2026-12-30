@@ -178,8 +178,14 @@ struct AgentWorkflowTaskInput: View {
                 guard isEnabled, !isComposing, isVoiceInputVisible, scenePhase == .active else { return }
                 recordingBaseText = text
             }
+            let taskTitle = AgentChatVoiceContext.singleLineMetadata(title)
             voice.toggleRecording(
-                context: starting ? .init(paneMetadata: [title], inputDraft: recordingBaseText) : nil,
+                context: starting
+                    ? .init(
+                        paneMetadata: taskTitle.isEmpty ? [] : ["Task: \(taskTitle)"],
+                        inputDraft: recordingBaseText
+                    )
+                    : nil,
                 correctionSelection: starting ? voiceCorrection?.selection : nil
             ) {
                 isEnabled && !isComposing && isVoiceInputVisible && scenePhase == .active && text == recordingBaseText

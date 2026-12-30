@@ -935,6 +935,63 @@ struct VoiceInputDeliveryTests {
         }
     }
 
+    @Test("When correction is unavailable, delivery inserts the locally repaired transcript and logs the redacted reason")
+    func unavailableCorrectionInsertsRepairedTranscriptAndLogsReason() async throws {
+        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("voice-repaired-unavailable-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: logRoot) }
+        let logClient = VoiceInputDebugLogClient.fileBacked(directory: logRoot)
+        let primary = "我觉得模型策略很关键，然后又不。能让他看到私密内容。"
+        let live = "我觉得模型很关键，然后又不能让他看到私密内容。"
+        let recognition = VoiceRecognitionResult(primaryTranscript: primary, liveTranscript: live)
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[VoiceInputDebugLogClient.self] = logClient
+            $0[VoiceCorrectionAvailabilityClient.self] = .init(onDevice: { _ in .unavailable("Apple Intelligence is not enabled") })
+            $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+        } operation: {
+            @Dependency(PreferencesService.self) var preferences
+            preferences.setBool(true, "debugModeEnabled")
+            preferences.setBool(true, VoiceCorrectionSettings.debugCopyBannerKey)
+            let settings = VoiceCorrectionSettings()
+            settings.modelID = "deepseek-v4-pro-ga-260813"
+            // Consent intentionally left off (matches real Mac log configuration).
+            let voice = VoiceInputController(ownership: .init(), makeSession: { _, _ in
+                Recorder(result: recognition)
+            })
+            let session = TerminalVoiceInputSession(voice: voice)
+            session.toggle(in: context(), snapshot: nil, selection: settings.selection)
+            try await wait { voice.phase == .recording }
+            session.toggle(in: context(), snapshot: nil, selection: settings.selection)
+            try await wait { voice.completedTranscript != nil }
+
+            var inserted: [String] = []
+            session.deliver(in: context()) {
+                inserted.append($0)
+                return true
+            }
+
+            let expected = "我觉得模型策略很关键，然后又不能让他看到私密内容。"
+            #expect(inserted == [expected])
+            #expect(voice.reviewTranscripts?.primaryTranscript == primary)
+
+            let persisted = try await decodeJSONLines(from: logClient.exportData())
+            #expect(persisted.count == 1)
+            #expect(persisted[0]["schemaVersion"] as? Int == VoiceInputDebugLogEntry.currentSchemaVersion)
+            #expect(persisted[0]["insertedText"] as? String == expected)
+            let transcription = try #require(persisted[0]["transcription"] as? [String: Any])
+            #expect(transcription["original"] as? String == expected)
+            #expect(transcription["primary"] as? String == primary)
+            #expect(transcription["live"] as? String == live)
+            #expect(transcription["usedLiveFallback"] as? Bool == false)
+            let correction = try #require(persisted[0]["correction"] as? [String: Any])
+            #expect(correction["outcome"] as? String == "unavailable")
+            #expect(correction["unavailableReason"] as? String == "provider=consent_disabled; on_device=apple_intelligence_disabled")
+        }
+    }
+
     private func decodeJSONLines(from data: Data) throws -> [[String: Any]] {
         let text = try #require(String(bytes: data, encoding: .utf8))
         return try text

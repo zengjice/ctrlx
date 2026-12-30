@@ -496,4 +496,84 @@
             #endif
         }
     }
+
+    /// Writes exported debug JSONL bytes to a fixed filename inside a unique temporary
+    /// directory so concurrent shares never overwrite each other and iOS ShareLink / AirDrop
+    /// preserve `ctrlx-voice-debug.jsonl` instead of synthesizing `(null)-...`.
+    enum VoiceInputDebugLogFileExporter {
+        static let fileName = "ctrlx-voice-debug.jsonl"
+        static let containerDirectoryName = "ctrlx-voice-debug-exports"
+        static let defaultStaleAge: TimeInterval = 3_600
+
+        struct ExportedFile: Equatable, Sendable {
+            let directoryURL: URL
+            let fileURL: URL
+
+            func cleanup() {
+                try? FileManager.default.removeItem(at: directoryURL)
+            }
+        }
+
+        static func writeExportFile(
+            data: Data,
+            baseTemporaryDirectory: URL = FileManager.default.temporaryDirectory,
+            protectFile: (URL) throws -> Void = VoiceInputDebugLogStore.defaultProtectFile
+        ) throws -> ExportedFile {
+            let files = FileManager.default
+            let container = baseTemporaryDirectory
+                .appendingPathComponent(containerDirectoryName, isDirectory: true)
+            try files.createDirectory(
+                at: container,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let directoryURL = container.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try files.createDirectory(
+                at: directoryURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let fileURL = directoryURL.appendingPathComponent(fileName, isDirectory: false)
+            do {
+                let options: Data.WritingOptions
+                #if os(iOS)
+                    options = [.atomic, .completeFileProtectionUnlessOpen]
+                #else
+                    options = [.atomic]
+                #endif
+                try data.write(to: fileURL, options: options)
+                #if os(macOS)
+                    try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+                #endif
+                try protectFile(fileURL)
+                return ExportedFile(directoryURL: directoryURL, fileURL: fileURL)
+            } catch {
+                try? files.removeItem(at: directoryURL)
+                throw error
+            }
+        }
+
+        static func pruneStaleExports(
+            in baseTemporaryDirectory: URL = FileManager.default.temporaryDirectory,
+            olderThan age: TimeInterval = defaultStaleAge,
+            now: Date = Date()
+        ) {
+            let files = FileManager.default
+            let container = baseTemporaryDirectory
+                .appendingPathComponent(containerDirectoryName, isDirectory: true)
+            guard
+                let children = try? files.contentsOfDirectory(
+                    at: container,
+                    includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+                    options: [.skipsSubdirectoryDescendants]
+                ) else { return }
+            for child in children {
+                let values = try? child.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+                let timestamp = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
+                if now.timeIntervalSince(timestamp) >= age {
+                    try? files.removeItem(at: child)
+                }
+            }
+        }
+    }
 #endif

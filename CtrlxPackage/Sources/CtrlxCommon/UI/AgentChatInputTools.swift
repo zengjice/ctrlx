@@ -281,6 +281,73 @@ struct AgentChatImagePaste {
     let sources: [AgentWorkflowImageSource]
 }
 
+/// Captures bounded in-memory chat context for voice correction at recording start.
+/// Only verified current-session messages are included; chat text stays in read-only
+/// `terminalText` and is never mined for ASR `contextualTerms`.
+enum AgentChatVoiceContext {
+    static let maximumMessages = 6
+    static let maximumMessageCharacters = 2_000
+
+    static func paneMetadata(title: String, workingDirectory: String?) -> [String] {
+        var metadata: [String] = []
+        let normalizedTitle = singleLineMetadata(title)
+        if !normalizedTitle.isEmpty {
+            metadata.append("Chat: \(normalizedTitle)")
+        }
+        if let workingDirectory = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !workingDirectory.isEmpty {
+            metadata.append("Current path: \(workingDirectory)")
+        }
+        return metadata
+    }
+
+    static func singleLineMetadata(_ value: String) -> String {
+        value
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    static func recentMessagesText(from messages: [RichChatMessage], isVerified: Bool) -> String? {
+        guard isVerified, !messages.isEmpty else { return nil }
+        var blocks: [String] = []
+        for message in messages.suffix(maximumMessages) {
+            var parts: [String] = []
+            let userText = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !userText.isEmpty {
+                parts.append("User: \(bounded(userText))")
+            }
+            if let answer = message.answer?.trimmingCharacters(in: .whitespacesAndNewlines), !answer.isEmpty {
+                parts.append("Assistant: \(bounded(answer))")
+            }
+            if !parts.isEmpty {
+                blocks.append(parts.joined(separator: "\n"))
+            }
+        }
+        guard !blocks.isEmpty else { return nil }
+        return blocks.joined(separator: "\n\n")
+    }
+
+    static func snapshot(
+        title: String,
+        workingDirectory: String?,
+        messages: [RichChatMessage] = [],
+        isVerified: Bool = false,
+        inputDraft: String? = nil
+    ) -> VoiceInputContextSnapshot {
+        VoiceInputContextSnapshot(
+            paneMetadata: paneMetadata(title: title, workingDirectory: workingDirectory),
+            terminalText: recentMessagesText(from: messages, isVerified: isVerified),
+            inputDraft: inputDraft
+        )
+    }
+
+    private static func bounded(_ text: String) -> String {
+        guard text.count > maximumMessageCharacters else { return text }
+        return "…" + text.suffix(maximumMessageCharacters - 1)
+    }
+}
+
 /// These controls edit the local draft; native commands explicitly return to TUI.
 @MainActor
 struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation: View>: View {
@@ -329,6 +396,7 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
     @Binding var uploading: Bool
     let receiveAttachments: (AgentChatInputScope, [ChatDraftAttachment]) -> Void
     let cacheStagedImagePreviews: ((AgentChatInputScope, [(path: String, data: Data)]) -> Void)?
+    let voiceContextSnapshot: (@MainActor (_ inputDraft: String) -> VoiceInputContextSnapshot)?
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.agentChatQuickPhrases) private var sharedPhrases
     @Environment(\.agentChatVoiceCorrection) private var correction
@@ -402,6 +470,7 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         uploading: Binding<Bool> = .constant(false),
         receiveAttachments: @escaping (AgentChatInputScope, [ChatDraftAttachment]) -> Void = { _, _ in },
         cacheStagedImagePreviews: ((AgentChatInputScope, [(path: String, data: Data)]) -> Void)? = nil,
+        voiceContextSnapshot: (@MainActor (_ inputDraft: String) -> VoiceInputContextSnapshot)? = nil,
         voice: VoiceInputController? = nil,
         isEditing: Bool = false,
         isComposing: Bool = false,
@@ -436,6 +505,7 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         self._uploading = uploading
         self.receiveAttachments = receiveAttachments
         self.cacheStagedImagePreviews = cacheStagedImagePreviews
+        self.voiceContextSnapshot = voiceContextSnapshot
         self._voice = State(initialValue: voice ?? VoiceInputController())
     }
 
@@ -749,8 +819,18 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
             } else if voice.phase.tapAction == .cancelPreparation {
                 recordingScope = nil
             }
+            let capturedContext: VoiceInputContextSnapshot? = if starting {
+                voiceContextSnapshot?(recordingBaseText)
+                    ?? AgentChatVoiceContext.snapshot(
+                        title: title,
+                        workingDirectory: instance?.workingDirectory,
+                        inputDraft: recordingBaseText
+                    )
+            } else {
+                nil
+            }
             voice.toggleRecording(
-                context: starting ? .init(paneMetadata: [title], inputDraft: recordingBaseText) : nil,
+                context: capturedContext,
                 correctionSelection: starting ? correction?.selection : nil
             ) {
                 isVisible && enabled && !isComposing && scenePhase == .active

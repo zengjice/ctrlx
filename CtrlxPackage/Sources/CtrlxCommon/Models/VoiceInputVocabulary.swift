@@ -39,10 +39,16 @@ public enum VoiceInputVocabulary {
     }
 
     private static let ctrlXTerms = [
+        "Agent",
+        "CLI",
         "CtrlX",
         "Orbie",
         "Orbiter",
+        "Provider",
+        "Proxy",
         "Question",
+        "Room",
+        "Tab",
         "Workflow",
         "Workflow Run",
         "host",
@@ -58,17 +64,23 @@ public enum VoiceInputVocabulary {
         "分栏",
         "工作区",
         "剪贴板",
+        "配对",
         "语音输入",
+        "自定义",
         "自动排序",
     ]
 
     private static let agentTerms = [
+        "Antigravity",
         "ChatGPT",
         "Claude",
         "Claude Code",
         "Codex",
+        "Gemini",
         "GPT",
         "GPT-5",
+        "Handoff",
+        "MCP",
         "OpenAI",
     ]
 
@@ -85,6 +97,7 @@ public enum VoiceInputVocabulary {
     ]
 
     private static let developmentTerms = [
+        "AGENTS.md",
         "branch",
         "commit",
         "develop",
@@ -93,11 +106,16 @@ public enum VoiceInputVocabulary {
         "Git",
         "GitHub",
         "Homebrew",
+        "HTTP",
+        "Linux",
         "main",
+        "Markdown",
         "master",
         "merge",
         "Nginx",
         "rebase",
+        "release",
+        "SOCKS5",
         "SSH",
         "Swift",
         "SwiftTerm",
@@ -108,6 +126,10 @@ public enum VoiceInputVocabulary {
         "worktree",
         "Xcode",
         "xcodebuild",
+        "并发",
+        "端侧",
+        "算力",
+        "隐私",
     ]
 
     private static let infrastructureTerms = [

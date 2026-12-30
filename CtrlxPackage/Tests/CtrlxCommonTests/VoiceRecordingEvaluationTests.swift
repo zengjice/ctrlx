@@ -184,4 +184,42 @@ struct VoiceRecordingEvaluationTests {
             entered.continuation.finish()
         }
     }
+
+    @Test("Evaluation preserves punctuation-only alternative corroboration from the accurate pass", arguments: [true, false])
+    func preservesPunctuationCorroboration(accurateEchoesLive: Bool) async throws {
+        try await withDependencies {
+            $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { false })
+        } operation: {
+            let splitDraft = "先不要修改，然后又不。能直接跳过。"
+            let repairedDraft = "先不要修改，然后又不能直接跳过。"
+            var correctionInput: String?
+            let report = try await VoiceRecordingEvaluation.run(
+                file: URL(fileURLWithPath: "/fixture.caf"),
+                reference: repairedDraft,
+                localeIdentifier: "zh-Hans-CN",
+                includeCorrection: true,
+                recognize: { _, _, _, accurate, live in
+                    if accurate {
+                        return VoiceRecognitionResult(
+                            primaryTranscript: splitDraft,
+                            alternativeTranscripts: [repairedDraft],
+                            liveTranscript: accurateEchoesLive ? live : ""
+                        )
+                    }
+                    return VoiceRecognitionResult(primaryTranscript: splitDraft)
+                },
+                correct: { recognition, _, _, _ in
+                    correctionInput = recognition.bestAvailableTranscript
+                    return .init(text: recognition.bestAvailableTranscript, outcome: .accepted, modelID: "on-device")
+                }
+            )
+            #expect(report.stages[1].name == "Accurate transcription")
+            #expect(report.stages[1].transcript == splitDraft)
+            #expect(report.stages[1].alternatives.isEmpty)
+            #expect(report.stages[2].name == "Selected transcription")
+            #expect(report.stages[2].transcript == repairedDraft)
+            #expect(correctionInput == repairedDraft)
+            #expect(report.stages.last?.transcript == repairedDraft)
+        }
+    }
 }
