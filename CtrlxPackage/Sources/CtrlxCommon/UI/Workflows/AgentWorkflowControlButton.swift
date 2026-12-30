@@ -52,9 +52,11 @@ private struct WorkflowStatusBadgeIcon: View {
 
 public struct WorkflowPaneStatusLabel: View {
     public let status: AgentWorkflowPaneStatus
+    public let roomName: String?
 
-    public init(status: AgentWorkflowPaneStatus) {
+    public init(status: AgentWorkflowPaneStatus, roomName: String? = nil) {
         self.status = status
+        self.roomName = roomName
     }
 
     nonisolated static func attentionLabel(for status: AgentWorkflowPaneStatus) -> String? {
@@ -85,15 +87,42 @@ public struct WorkflowPaneStatusLabel: View {
         }
     }
 
-    nonisolated static func displayText(for status: AgentWorkflowPaneStatus) -> String {
+    nonisolated static func formattedAgentName(_ raw: String, inRoom roomName: String?) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let roomName, !roomName.isEmpty else { return trimmed }
+        let prefix = "\(roomName) · "
+        if trimmed.hasPrefix(prefix) {
+            let stripped = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty {
+                return stripped
+            }
+        }
+        return trimmed
+    }
+
+    nonisolated static func subjectLabel(for status: AgentWorkflowPaneStatus, roomName: String? = nil) -> String? {
+        if let activeAgents = status.activeAgentNames {
+            var seen: Set<String> = []
+            var formatted: [String] = []
+            for name in activeAgents {
+                let display = formattedAgentName(name, inRoom: roomName)
+                guard !display.isEmpty, seen.insert(display).inserted else { continue }
+                formatted.append(display)
+            }
+            return formatted.isEmpty ? nil : formatted.joined(separator: ", ")
+        }
+        return status.name.isEmpty ? nil : status.name
+    }
+
+    nonisolated static func displayText(for status: AgentWorkflowPaneStatus, roomName: String? = nil) -> String {
         var parts: [String] = []
         if let attention = attentionLabel(for: status) {
             parts.append(attention)
         } else if [.running, .finishing].contains(status.status), status.waitingForBackgroundWork == true {
             parts.append("Waiting on background")
         }
-        if !status.name.isEmpty {
-            parts.append(status.name)
+        if let subject = subjectLabel(for: status, roomName: roomName) {
+            parts.append(subject)
         }
         parts.append("R\(status.round)")
         if let nodeName = status.nodeName, !nodeName.isEmpty {
@@ -102,9 +131,17 @@ public struct WorkflowPaneStatusLabel: View {
         return parts.joined(separator: " · ")
     }
 
-    nonisolated static func accessibilityText(for status: AgentWorkflowPaneStatus) -> String {
+    nonisolated static func accessibilityText(for status: AgentWorkflowPaneStatus, roomName: String? = nil) -> String {
         let statusTitle = attentionLabel(for: status) ?? status.title
-        return "Workflow · \(statusTitle) · \(status.detail)"
+        var parts = ["Workflow", statusTitle]
+        if let subject = subjectLabel(for: status, roomName: roomName) {
+            parts.append(subject)
+        }
+        parts.append("Round \(status.round)")
+        if let nodeName = status.nodeName, !nodeName.isEmpty {
+            parts.append(nodeName)
+        }
+        return parts.joined(separator: " · ")
     }
 
     nonisolated static func foregroundColor(for status: AgentWorkflowPaneStatus) -> Color {
@@ -122,7 +159,7 @@ public struct WorkflowPaneStatusLabel: View {
 
     public var body: some View {
         Label {
-            Text(Self.displayText(for: status))
+            Text(Self.displayText(for: status, roomName: roomName))
         } icon: {
             WorkflowStatusBadgeIcon(badge: Self.badge(for: status), scale: .compact)
                 .accessibilityHidden(true)
@@ -131,7 +168,7 @@ public struct WorkflowPaneStatusLabel: View {
         .foregroundStyle(Self.foregroundColor(for: status))
         .lineLimit(2)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(Self.accessibilityText(for: status))
+        .accessibilityLabel(Self.accessibilityText(for: status, roomName: roomName))
         .accessibilityIdentifier("workflow-pane-status")
     }
 }

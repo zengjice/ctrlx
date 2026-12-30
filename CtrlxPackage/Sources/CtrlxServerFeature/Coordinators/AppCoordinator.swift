@@ -802,7 +802,7 @@
         @ObservationIgnored
         private var auxiliaryWorkflowNavigations: [ObjectIdentifier: WeakAuxiliaryWorkflowNavigation] = [:]
 
-        private final class WeakAuxiliaryWorkflowNavigation {
+        final private class WeakAuxiliaryWorkflowNavigation {
             weak var value: AgentWorkflowNavigation?
             init(_ value: AgentWorkflowNavigation) {
                 self.value = value
@@ -2296,7 +2296,8 @@
                 return nil
             } catch {
                 let nsError = error as NSError
-                if (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError)
+                if
+                    (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError)
                     || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT)) {
                     return nil
                 }
@@ -2738,7 +2739,8 @@
             await connectedViewerManager?.pushSessionStateToAll()
             if let paneID = tmuxPane, !paneID.isEmpty {
                 let shouldTriggerAutoTitle: Bool = switch state {
-                case .doneWorking, .idle:
+                case .doneWorking,
+                     .idle:
                     true
                 default:
                     previousSessionID != sessionID
@@ -6013,6 +6015,7 @@
                     supportsRoomNoteCompletion: true,
                     supportsRoomNoteStatus: true,
                     supportsRoomNoteDates: true,
+                    supportsRoomNotePinning: true,
                     supportsRoomNoteSync: true,
                     supportsRoomNoteCatalog: true,
                     supportsRemotePaneCapture: true,

@@ -446,10 +446,14 @@ struct RoomNoteCompletionTests {
                     let editorStatus = try await waitFor("agent-note-editor-done", in: window)
                     #expect(editorStatus.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "Done")
                     try await press("agent-note-back", in: window)
-                    // Returning from a Done note lands directly on the Done filter list.
+                    // Returning from a note marked Done inside the editor lands on the Active filter list.
+                    let activeBucket = try await waitFor("agent-notes-active-list", in: window)
+                    #expect(activeBucket.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "0 active notes")
                     let bucket = try await waitFor("agent-notes-done-list", in: window)
                     #expect(bucket.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "1 done notes")
                     #expect(element("agent-note-editor", in: window) == nil)
+                    #expect(element("agent-note-open-\(id)", in: window) == nil)
+                    try await press("agent-notes-done-list", in: window)
                     _ = try await waitFor("agent-note-open-\(id)", in: window)
                 } else {
                     let bucket = try await waitFor("agent-notes-done-list", in: window)

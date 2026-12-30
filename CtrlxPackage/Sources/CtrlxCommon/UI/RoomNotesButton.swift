@@ -64,6 +64,26 @@ public struct RoomNotesBadge: Equatable, Sendable {
     }
 }
 
+public struct RoomNotesBadgeIcon: View {
+    private let badge: RoomNotesBadge?
+
+    public init(badge: RoomNotesBadge? = nil) {
+        self.badge = badge
+    }
+
+    public var body: some View {
+        ToolbarBadgedSymbol(symbol: .noteText, badge: toolbarBadge(for: badge))
+    }
+
+    private func toolbarBadge(for badge: RoomNotesBadge?) -> ToolbarBadgedSymbol.Badge? {
+        guard let badge, badge.isVisible else { return nil }
+        if let text = badge.labelText {
+            return .count(text, tint: badge.hasDueReminder ? .red : .accentColor)
+        }
+        return .dot(tint: .red)
+    }
+}
+
 public struct RoomNotesButton: View {
     private let badge: RoomNotesBadge?
     private let action: () -> Void
@@ -96,19 +116,11 @@ public struct RoomNotesButton: View {
             Label {
                 Text("Show Notes")
             } icon: {
-                ToolbarBadgedSymbol(symbol: .noteText, badge: toolbarBadge(for: badge))
+                RoomNotesBadgeIcon(badge: badge)
             }
         }
         .accessibilityValue(badge?.accessibilitySummary ?? "")
         .accessibilityIdentifier("room-notes-open")
-    }
-
-    private func toolbarBadge(for badge: RoomNotesBadge?) -> ToolbarBadgedSymbol.Badge? {
-        guard let badge, badge.isVisible else { return nil }
-        if let text = badge.labelText {
-            return .count(text, tint: badge.hasDueReminder ? .red : .accentColor)
-        }
-        return .dot(tint: .red)
     }
 }
 

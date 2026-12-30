@@ -27,6 +27,7 @@ extension AppCoordinator {
              .setCompleted,
              .setStatus,
              .setReminderDate,
+             .setPinned,
              .delete:
             true
         case .list,
@@ -62,6 +63,7 @@ extension AppCoordinator {
                 supportsCompletion: local.supportsCompletion,
                 supportsStatus: local.supportsStatus,
                 supportsDates: local.supportsDates,
+                supportsPinning: local.supportsPinning,
                 cachedCatalog: local.cachedCatalog,
                 invalidateCatalog: local.invalidateCatalog,
                 update: { operation, known in
@@ -135,6 +137,8 @@ extension AppCoordinator {
             self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteStatus == true
         }, supportsDates: { [weak self] in
             self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteDates == true
+        }, supportsPinning: { [weak self] in
+            self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNotePinning == true
         }, cachedCatalog: { [weak self] in
             guard
                 let self,
