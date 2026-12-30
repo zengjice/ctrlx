@@ -399,10 +399,20 @@ class AntigravityTests(unittest.TestCase):
         source = ROOT.parents[1]/'plugin'
         file_links_skill = (source/'ctrlx/skills/file-links/SKILL.md').read_text()
         swift_build_skill = (source/'ctrlx/skills/swift-build/SKILL.md').read_text()
+        visual_skill = (source/'ctrlx/skills/ctrlx-visual-explainer/SKILL.md').read_text()
+        visual_prefix = (
+            'Skill source: `../skills/ctrlx-visual-explainer/SKILL.md` '
+            '(relative to this rule file; helper script `../skills/ctrlx-visual-explainer/scripts/render-ctrlx.mjs`, '
+            'workflow `../skills/ctrlx-visual-explainer/references/workflow.md`). '
+            'Resolve relative references from that skill file.\n\n'
+        )
         expected_rule = (
             file_links_skill.split('\n---\n', 1)[1].strip()
             + '\n\n'
             + swift_build_skill.split('\n---\n', 1)[1].strip()
+            + '\n\n'
+            + visual_prefix
+            + visual_skill.split('\n---\n', 1)[1].strip()
             + '\n'
         )
         for upgrade in (False, True):
@@ -420,8 +430,16 @@ class AntigravityTests(unittest.TestCase):
                     self.assertEqual(version, json.loads((ROOT/'plugin.json').read_text())['version'])
                     bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'
                     self.assertEqual(version, json.loads((bundled/'plugin.json').read_text())['version'])
-                    rule = (stage/'rules/AGENTS.md').read_text()
+                    rule_path = stage/'rules/AGENTS.md'
+                    rule = rule_path.read_text()
                     self.assertEqual(rule, expected_rule)
+                    # Verify every relative path advertised for ctrlx-visual-explainer resolves from rules/AGENTS.md.
+                    for rel in (
+                        '../skills/ctrlx-visual-explainer/SKILL.md',
+                        '../skills/ctrlx-visual-explainer/scripts/render-ctrlx.mjs',
+                        '../skills/ctrlx-visual-explainer/references/workflow.md',
+                    ):
+                        self.assertTrue((rule_path.parent / rel).resolve().is_file(), rel)
                     # Markdown autolinks lose their delimiters in agy's terminal.
                     examples = rule.split('```text\n', 1)[1].split('```', 1)[0].splitlines()
                     self.assertGreaterEqual(len(examples), 2)
@@ -429,6 +447,8 @@ class AntigravityTests(unittest.TestCase):
                         self.assertRegex(line, r'^- [^`<>]*`<repo:[^\s`<>]+>`$')
                     self.assertEqual((stage/'skills/file-links/SKILL.md').read_text(), file_links_skill)
                     self.assertEqual((stage/'skills/swift-build/SKILL.md').read_text(), swift_build_skill)
+                    self.assertEqual((stage/'skills/ctrlx-visual-explainer/SKILL.md').read_text(), visual_skill)
+                    self.assertTrue((stage/'skills/ctrlx-visual-explainer/scripts/render-ctrlx.mjs').is_file())
                     self.assertNotIn('__CTRLX_INGRESS_SOCK__', (stage/'scripts/hook.py').read_text())
                     self.assertEqual(set(json.loads((stage/'hooks.json').read_text())['ctrlx']),
                                      {'enabled','SessionStart','PreInvocation','PostInvocation','Stop','PreToolUse','PostToolUse'})
@@ -458,7 +478,7 @@ class AntigravityTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
                     components = json.loads(result.stdout)['components']
                     self.assertEqual(components['rules'], 1)
-                    self.assertEqual(components['skills'], 6)
+                    self.assertEqual(components['skills'], 7)
                     self.assertEqual(components['hooks'], 1)  # The ctrlx hook group.
                 return ''  # Never install into a user's native configuration.
 
@@ -501,13 +521,14 @@ class AntigravityTests(unittest.TestCase):
 
     def test_invalid_rule_source_does_not_install_an_incomplete_plugin(self):
         valid_body = '---\nname: fixture\n---\nValid body.\n'
-        for bad_skill in ('file-links', 'swift-build'):
+        rule_skills = ('file-links', 'swift-build', 'ctrlx-visual-explainer')
+        for bad_skill in rule_skills:
             for content in (None, b'missing frontmatter', b'---\nname: x\n---\n\n',
                             b'---\nname: x\n---\n' + b'a' * 5001, b'---\nname: x\n---\n\xff'):
                 with self.subTest(bad_skill=bad_skill, content=content), tempfile.TemporaryDirectory() as temporary:
                     source = Path(temporary)
                     (source/'session-skills-root').write_text(str(source/'ctrlx/skills'))
-                    for name in ('file-links', 'swift-build'):
+                    for name in rule_skills:
                         skill = source/'ctrlx/skills'/name/'SKILL.md'
                         if name == bad_skill:
                             if content is not None:
@@ -516,11 +537,29 @@ class AntigravityTests(unittest.TestCase):
                         else:
                             skill.parent.mkdir(parents=True)
                             skill.write_text(valid_body, encoding='utf-8')
+                        if name == 'ctrlx-visual-explainer':
+                            helper = source/'ctrlx/skills'/name/'scripts/render-ctrlx.mjs'
+                            helper.parent.mkdir(parents=True, exist_ok=True)
+                            helper.write_text('// stub\n', encoding='utf-8')
                     self.sidecar.ENV['marketplaceSource'] = str(source)
                     with patch.dict(os.environ, CTRLX_PLUGIN_ROOT=str(ROOT), CTRLX_INGRESS_SOCK=str(source/'ingress.sock')), patch.object(self.sidecar, 'cli', return_value='[]') as cli:
                         with self.assertRaises((OSError, ValueError)):
                             self.sidecar.handle_install(1, {})
                         self.assertEqual(cli.call_count, 1)  # List only; no native install.
+
+        # Missing helper script for ctrlx-visual-explainer must also abort install cleanly.
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            (source/'session-skills-root').write_text(str(source/'ctrlx/skills'))
+            for name in rule_skills:
+                skill = source/'ctrlx/skills'/name/'SKILL.md'
+                skill.parent.mkdir(parents=True)
+                skill.write_text(valid_body, encoding='utf-8')
+            self.sidecar.ENV['marketplaceSource'] = str(source)
+            with patch.dict(os.environ, CTRLX_PLUGIN_ROOT=str(ROOT), CTRLX_INGRESS_SOCK=str(source/'ingress.sock')), patch.object(self.sidecar, 'cli', return_value='[]') as cli:
+                with self.assertRaisesRegex(ValueError, 'render-ctrlx\\.mjs'):
+                    self.sidecar.handle_install(1, {})
+                self.assertEqual(cli.call_count, 1)
 
     def test_missing_or_relative_host_pointer_does_not_fall_back_to_marketplace(self):
         for content in (None, '', 'relative/skills'):

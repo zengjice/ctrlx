@@ -37,7 +37,8 @@ import { VERSION } from "@earendil-works/pi-coding-agent"
 const RAW_SOCK = "__CTRLX_INGRESS_SOCK__"
 const RAW_ID = "__CTRLX_PLUGIN_ID__"
 const RAW_OTLP = "__CTRLX_OTLP_ENDPOINT__"
-const BRIDGE_VERSION = "0.2.0"
+const RAW_SKILLS_DIR = "__CTRLX_PI_SKILLS_DIR__"
+const BRIDGE_VERSION = "0.2.1"
 const [piMajor, piMinor] = VERSION.split(".").map(Number)
 const durableSettled = piMajor === 1 && piMinor >= 7
 

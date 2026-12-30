@@ -779,6 +779,24 @@ def _bridge_dest(config_root=None):
     return os.path.join(_global_plugin_dir(), "ctrlx.js")
 
 
+def _resolve_skills_dir(sock):
+    marketplace = ENV.get('marketplaceSource') or ''
+    if marketplace:
+        candidate = os.path.join(marketplace, 'ctrlx', 'skills')
+        if os.path.isdir(candidate):
+            return candidate
+    if sock and os.path.isabs(sock):
+        pointer = os.path.join(os.path.dirname(sock), 'session-skills-root')
+        try:
+            with open(pointer, 'r', encoding='utf-8') as f:
+                target = f.read().strip()
+        except (OSError, UnicodeError):
+            return ''
+        if target and os.path.isabs(target) and os.path.isdir(target):
+            return target
+    return ''
+
+
 def handle_install(req_id, params):
     sock = os.environ.get("CTRLX_INGRESS_SOCK", "")
     plugin_id = os.environ.get("CTRLX_PLUGIN_ID", "opencode")
@@ -793,8 +811,8 @@ def handle_install(req_id, params):
         content = content.replace(json.dumps("__CTRLX_OTLP_ENDPOINT__"), json.dumps(OTLP_ENDPOINT))
         state_dir = ENV.get('stateDir') or (os.path.join(os.path.dirname(sock),'plugins','opencode') if os.path.isabs(sock) else '')
         content = content.replace(json.dumps("__CTRLX_OPENCODE_WORKFLOW_DIR__"), json.dumps(os.path.join(state_dir,'workflows') if state_dir else ''))
-        skills = os.path.join(ENV.get('marketplaceSource') or '', 'ctrlx','skills')
-        content = content.replace(json.dumps("__CTRLX_OPENCODE_SKILLS_DIR__"), json.dumps(skills if os.path.isdir(skills) else ''))
+        skills = _resolve_skills_dir(sock)
+        content = content.replace(json.dumps("__CTRLX_OPENCODE_SKILLS_DIR__"), json.dumps(skills))
         if os.path.isfile(dest):
             with open(dest,'r',encoding='utf-8') as existing:
                 if 'CtrlXMonitor' not in existing.read():
@@ -954,7 +972,7 @@ def handle_refresh_projects(req_id, params):
 # ---------------------------------------------------------------------------
 # Remaining RPC handlers.
 # ---------------------------------------------------------------------------
-PLUGIN_VERSION = "0.3.1"
+PLUGIN_VERSION = "0.3.2"
 ENV = {}
 
 

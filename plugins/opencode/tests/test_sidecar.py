@@ -800,7 +800,7 @@ class InstallTests(unittest.TestCase):
                 dest = os.path.join(proj, ".opencode", "plugin", "ctrlx.js")
                 self.assertTrue(os.path.exists(dest))
                 self.assertEqual(sc.request("install_status", {"configRoot": proj}).get("result"),
-                                 {"installed": {"version": "0.3.1"}})
+                                 {"installed": {"version": "0.3.2"}})
             finally:
                 sc.close()
 
@@ -832,7 +832,7 @@ class InstallTests(unittest.TestCase):
                 self.assertIn("CtrlXMonitor", content)
 
                 self.assertEqual(sc.request("install_status").get("result"),
-                                 {"installed": {"version": "0.3.1"}})
+                                 {"installed": {"version": "0.3.2"}})
 
                 sc.request("uninstall")
                 self.assertFalse(os.path.exists(dest))
@@ -878,6 +878,68 @@ class InstallTests(unittest.TestCase):
                 self.assertIn("error", sc.request("install"))
             finally:
                 sc.close()
+
+    def test_install_falls_back_to_session_skills_root_and_preserves_legacy_host_compat(self):
+        with tempfile.TemporaryDirectory() as base:
+            cfg = os.path.join(base, "config")
+            sock_dir = os.path.join(base, "state")
+            os.makedirs(sock_dir)
+            sock = os.path.join(sock_dir, "ingress.sock")
+            shared_skills = os.path.join(base, "shared-skills")
+            os.makedirs(shared_skills)
+            pointer = os.path.join(sock_dir, "session-skills-root")
+
+            # 1. Host passes sidecar pluginRoot (no ctrlx/skills) -> reads session-skills-root.
+            with open(pointer, "w", encoding="utf-8") as f:
+                f.write(shared_skills + "\n")
+            sc = Sidecar({"XDG_CONFIG_HOME": cfg, "CTRLX_PLUGIN_ROOT": ROOT, "CTRLX_INGRESS_SOCK": sock})
+            try:
+                sc.request("initialize", dict(marketplaceSource=ROOT))
+                self.assertIn("result", sc.request("install"))
+                dest = os.path.join(cfg, "opencode", "plugin", "ctrlx.js")
+                with open(dest, encoding="utf-8") as f:
+                    content = f.read()
+                self.assertIn("const RAW_SKILLS_DIR = %s" % json.dumps(shared_skills), content)
+                self.assertEqual(sc.request("install_status").get("result"),
+                                 {"installed": {"version": "0.3.2"}})
+
+                # 2. Marketplace ctrlx/skills keeps precedence when both exist.
+                marketplace = os.path.join(base, "marketplace")
+                mp_skills = os.path.join(marketplace, "ctrlx", "skills")
+                os.makedirs(mp_skills)
+                sc.request("initialize", dict(marketplaceSource=marketplace))
+                self.assertIn("result", sc.request("install"))
+                with open(dest, encoding="utf-8") as f:
+                    content = f.read()
+                self.assertIn("const RAW_SKILLS_DIR = %s" % json.dumps(mp_skills), content)
+
+                # 3. Legacy/invalid pointers still install bridge cleanly with empty skills dir.
+                sc.request("initialize", dict(marketplaceSource=ROOT))
+                for bad in (None, "", "relative/skills", os.path.join(base, "missing-dir")):
+                    if bad is None:
+                        if os.path.exists(pointer):
+                            os.remove(pointer)
+                    else:
+                        with open(pointer, "w", encoding="utf-8") as f:
+                            f.write(bad)
+                    self.assertIn("result", sc.request("install"))
+                    with open(dest, encoding="utf-8") as f:
+                        content = f.read()
+                    self.assertIn('const RAW_SKILLS_DIR = ""', content)
+                    self.assertEqual(sc.request("install_status").get("result"),
+                                     {"installed": {"version": "0.3.2"}})
+            finally:
+                sc.close()
+
+    def test_bundled_mirror_matches_manifest_bridge_and_sidecar_versions(self):
+        repo_root = os.path.dirname(os.path.dirname(ROOT))
+        bundled = os.path.join(repo_root, "CtrlxPackage", "Sources", "CtrlxServerFeature", "PluginBundles", "plugins", "opencode")
+        with open(os.path.join(ROOT, "plugin.json"), encoding="utf-8") as manifest:
+            expected = json.load(manifest)["version"]
+        self.assertEqual(expected, "0.3.2")
+        for rel in ("plugin.json", os.path.join("bin", "sidecar"), os.path.join("opencode-bridge", "ctrlx.js")):
+            with open(os.path.join(ROOT, rel), "rb") as a, open(os.path.join(bundled, rel), "rb") as b:
+                self.assertEqual(a.read(), b.read(), rel)
 
 
 class WorkflowEventsTests(unittest.TestCase):

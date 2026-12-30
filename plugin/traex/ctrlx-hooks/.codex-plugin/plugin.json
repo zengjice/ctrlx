@@ -1,6 +1,6 @@
 {
   "name": "ctrlx-hooks",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Stable CtrlX lifecycle event bridge. Updated independently of CtrlX skills.",
   "author": {
     "name": "ZengJice",

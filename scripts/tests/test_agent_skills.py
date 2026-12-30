@@ -65,7 +65,8 @@ class SkillResources(unittest.TestCase):
     def test_entrypoints_stay_small(self):
         skills = list(SKILLS.glob("*/SKILL.md"))
         self.assertEqual({path.parent.name for path in skills},
-                         {"agent-browser", "agent-ios", "ctrlx-cli", "create-agent-plugin", "file-links", "swift-build"})
+                         {"agent-browser", "agent-ios", "ctrlx-cli", "create-agent-plugin",
+                          "ctrlx-visual-explainer", "file-links", "swift-build"})
         for path in skills:
             with self.subTest(skill=path.parent.name):
                 text = path.read_text()
@@ -138,7 +139,7 @@ class SkillResources(unittest.TestCase):
 @unittest.skipUnless(shutil.which("rsync"), "rsync required for bundle sync")
 class PluginSessionContext(unittest.TestCase):
     sources = ("startup", "resume", "clear", "compact", "fork")
-    entrypoints = ("file-links", "swift-build", "agent-ios", "agent-browser")
+    entrypoints = ("file-links", "swift-build", "agent-ios", "agent-browser", "ctrlx-visual-explainer")
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="cx-hooks-", dir="/tmp")
@@ -277,7 +278,8 @@ class PluginSessionContext(unittest.TestCase):
         bodies = {"file-links": "# Repository references\n\nFixture: `<repo:报告.md>` (line 12).",
                   "swift-build": "# Queued Swift builds\n\nUse `ctrlx build run -- swift build`.",
                   "agent-ios": "# Simulator fixture\n\nRead [workflow](references/workflow.md).",
-                  "agent-browser": "# Browser fixture\n\nRead [workflow](references/workflow.md)."}
+                  "agent-browser": "# Browser fixture\n\nRead [workflow](references/workflow.md).",
+                  "ctrlx-visual-explainer": "# Visual fixture\n\nRead [workflow](references/workflow.md)."}
         for plugin, path in self.plugins.items():
             with self.subTest(plugin=plugin):
                 for name, body in bodies.items():
@@ -609,6 +611,455 @@ class CLIExamples(unittest.TestCase):
                     self.assertEqual(process.returncode, 7)
                     self.assertEqual(stdout, b"OUT:stdin-payload:3")
                     self.assertEqual(stderr, b"ERR:diag")
+
+
+@unittest.skipUnless(shutil.which("node"), "node required for render-ctrlx.mjs tests")
+class VisualExplainerAdapter(unittest.TestCase):
+    SCRIPT = SKILLS / "ctrlx-visual-explainer/scripts/render-ctrlx.mjs"
+
+    def run_adapter(self, args, *, cwd, home, env_extra=None):
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(home),
+            "LC_ALL": "C",
+        }
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            ["node", str(self.SCRIPT), *args],
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    def make_fake_upstream(self, base_dir, *, body_html=None, exit_code=0, write_output=True):
+        renderer = Path(base_dir) / "kit/render.mjs"
+        renderer.parent.mkdir(parents=True, exist_ok=True)
+        default_html = (
+            '<!doctype html>\n<html lang="zh-CN" data-register="blueprint">\n<head>\n'
+            '<meta charset="utf-8">\n'
+            '<link rel="preconnect" href="https://fonts.googleapis.com">\n'
+            '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>\n'
+            '<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans&amp;display=swap" rel="stylesheet">\n'
+            '<style data-ve-kit>/* mentions <ve-flow> in comment */ :where(:root){--bg:#0d1520}</style>\n'
+            '</head>\n<body><main><h1>OK</h1></main><script data-ve-kit>/* ready */</script></body>\n</html>\n'
+        )
+        payload = json.dumps(body_html if body_html is not None else default_html)
+        script = (
+            'import { writeFileSync } from "node:fs";\n'
+            'const argv = process.argv.slice(2);\n'
+            'if (argv.includes("--lint")) { console.log("lint ok"); process.exit(0); }\n'
+            'const oi = argv.indexOf("-o");\n'
+            'const out = oi >= 0 ? argv[oi + 1] : null;\n'
+            f'if ({str(write_output).lower()} && out) writeFileSync(out, {payload}, "utf8");\n'
+            f'process.exit({int(exit_code)});\n'
+        )
+        renderer.write_text(script, encoding="utf-8")
+        return renderer
+
+    def init_git_repo(self, path):
+        path.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(path), "init"], check=True, capture_output=True, timeout=10)
+
+    def test_multi_agent_upstream_discovery(self):
+        agent_subdirs = [
+            (".agents/skills/visual-explainer", None),
+            (".gemini/config/skills/visual-explainer", None),
+            (".gemini/skills/visual-explainer", None),
+            (".claude/skills/visual-explainer", None),
+            (".claude/plugins/cache/nicobailon/visual-explainer/0.16.0", None),
+            (".codex/skills/visual-explainer", None),
+            (".traex/skills/visual-explainer", None),
+            (".config/opencode/skills/visual-explainer", None),
+            (".pi/agent/skills/visual-explainer", None),
+            ("custom-ve", "VISUAL_EXPLAINER_DIR"),
+        ]
+        for subdir, env_var in agent_subdirs:
+            with self.subTest(subdir=subdir), tempfile.TemporaryDirectory(prefix="cx-ve-disc-", dir="/tmp") as tmp:
+                root = Path(tmp)
+                home = root / "home"
+                ws = root / "ws"
+                ws.mkdir(parents=True)
+                home.mkdir(parents=True)
+                install_dir = home / subdir
+                self.make_fake_upstream(install_dir)
+                src = ws / "outputs/visuals/demo.src.html"
+                src.parent.mkdir(parents=True)
+                src.write_text("<link data-ve-kit><ve-flow/>", encoding="utf-8")
+                extra = {env_var: str(install_dir)} if env_var else None
+                res = self.run_adapter(["outputs/visuals/demo.src.html"], cwd=ws, home=home, env_extra=extra)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                out = ws / "outputs/visuals/demo.html"
+                self.assertTrue(out.is_file())
+                self.assertIn("`<repo:outputs/visuals/demo.html>`", res.stdout)
+                self.assertEqual(list(out.parent.glob(".*.tmp.html")), [])
+
+    def test_google_fonts_stripped_and_reprocessing_is_byte_identical(self):
+        layouts = [
+            (
+                '<!doctype html>\r\n<html lang="zh-CN">\r\n<head>\r\n'
+                '  <link rel="preconnect" href="https://fonts.googleapis.com">\r\n'
+                '  <link href="https://fonts.googleapis.com/css2?family=Geist" rel="stylesheet">\r\n'
+                '  <style data-ve-kit>/* <ve-flow> */ body{color:red}</style>\r\n'
+                '  </head>\r\n<body><main><p>ok</p></main><script data-ve-kit>1</script></body>\r\n</html>\r\n'
+            ),
+            (
+                '<!doctype html><html><head><link href="https://fonts.googleapis.com/css2?family=Geist" rel="stylesheet">'
+                '<title>T</title>\n    </head><body><main>hi</main></body></html>'
+            ),
+        ]
+        for idx, html in enumerate(layouts):
+            with self.subTest(layout=idx), tempfile.TemporaryDirectory(prefix="cx-ve-idem-", dir="/tmp") as tmp:
+                root = Path(tmp)
+                home = root / "home"
+                ws = root / "ws"
+                home.mkdir()
+                ws.mkdir()
+                self.make_fake_upstream(home / ".agents/skills/visual-explainer", body_html=html)
+                src = ws / "outputs/visuals/page.src.html"
+                src.parent.mkdir(parents=True)
+                src.write_text("<link data-ve-kit>", encoding="utf-8")
+                first = self.run_adapter(["outputs/visuals/page.src.html"], cwd=ws, home=home)
+                self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+                out = ws / "outputs/visuals/page.html"
+                bytes_first = out.read_bytes()
+                self.assertNotIn(b"fonts.googleapis.com", bytes_first)
+                self.assertNotIn(b"fonts.gstatic.com", bytes_first)
+                self.assertEqual(bytes_first.count(b"data-ctrlx-ve"), 1)
+                # Re-running --standalone on the already-compiled kit page must succeed
+                # (must not reject <style data-ve-kit> / <script data-ve-kit> / CSS comment <ve-flow>)
+                # and leave output byte-for-byte identical.
+                second = self.run_adapter(["--standalone", "outputs/visuals/page.html"], cwd=ws, home=home)
+                self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+                self.assertEqual(out.read_bytes(), bytes_first)
+
+    def test_atomic_publish_preserves_existing_output_on_every_failure(self):
+        with tempfile.TemporaryDirectory(prefix="cx-ve-atomic-", dir="/tmp") as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            ws = root / "ws"
+            home.mkdir()
+            ws.mkdir()
+            src = ws / "outputs/visuals/report.src.html"
+            out = ws / "outputs/visuals/report.html"
+            src.parent.mkdir(parents=True)
+            src.write_text("<link data-ve-kit>", encoding="utf-8")
+            sentinel = b"<!-- ORIGINAL GOOD OUTPUT -->"
+            out.write_bytes(sentinel)
+
+            # 1. Upstream writes temp file then exits non-zero (e.g. visual check failed).
+            self.make_fake_upstream(home / ".agents/skills/visual-explainer", exit_code=1, write_output=True)
+            res = self.run_adapter(["outputs/visuals/report.src.html"], cwd=ws, home=home)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(out.read_bytes(), sentinel)
+            self.assertNotIn("<repo:", res.stdout)
+            self.assertEqual(list(out.parent.glob(".*.tmp.html")), [])
+
+            # 2. Upstream exits 0 but fails to produce output.
+            self.make_fake_upstream(home / ".agents/skills/visual-explainer", exit_code=0, write_output=False)
+            res = self.run_adapter(["outputs/visuals/report.src.html"], cwd=ws, home=home)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(out.read_bytes(), sentinel)
+            self.assertNotIn("<repo:", res.stdout)
+
+            # 3. External CDN violation.
+            cdn_html = '<!doctype html><html><head><script src="https://cdn.example.com/a.js"></script></head><body></body></html>'
+            self.make_fake_upstream(home / ".agents/skills/visual-explainer", body_html=cdn_html)
+            res = self.run_adapter(["outputs/visuals/report.src.html"], cwd=ws, home=home)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(out.read_bytes(), sentinel)
+            self.assertNotIn("<repo:", res.stdout)
+            self.assertEqual(list(out.parent.glob(".*.tmp.html")), [])
+
+            # 4. Exceeds 512 KiB limit.
+            big_html = "<!doctype html><html><head></head><body>" + ("x" * (513 * 1024)) + "</body></html>"
+            self.make_fake_upstream(home / ".agents/skills/visual-explainer", body_html=big_html)
+            res = self.run_adapter(["outputs/visuals/report.src.html"], cwd=ws, home=home)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(out.read_bytes(), sentinel)
+            self.assertNotIn("<repo:", res.stdout)
+
+            # 5. --open (including --open=...) and option-smuggling via --root / -o are forbidden.
+            self.make_fake_upstream(home / ".agents/skills/visual-explainer")
+            escape_target = root / "smuggled-outside.html"
+            for bad_args in (
+                ["outputs/visuals/report.src.html", "--open"],
+                ["outputs/visuals/report.src.html", "--open=1"],
+                ["outputs/visuals/report.src.html", "--root", "-o", str(escape_target)],
+                ["outputs/visuals/report.src.html", "--root", "--open"],
+                ["outputs/visuals/report.src.html", "--root=-o"],
+                ["outputs/visuals/report.src.html", "-o", "--no-check"],
+                ["outputs/visuals/report.src.html", "--root", ".", "--root", "."],
+                ["outputs/visuals/report.src.html", "-o", "outputs/visuals/a.html", "-o", "outputs/visuals/b.html"],
+            ):
+                with self.subTest(bad_args=bad_args):
+                    res = self.run_adapter(bad_args, cwd=ws, home=home)
+                    self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                    self.assertEqual(out.read_bytes(), sentinel)
+                    self.assertFalse(escape_target.exists())
+
+            # 6. Output ending in .src.html is rejected.
+            res = self.run_adapter(["outputs/visuals/report.src.html", "-o", "outputs/visuals/bad.src.html"], cwd=ws, home=home)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertFalse((ws / "outputs/visuals/bad.src.html").exists())
+
+            # 7. --lint writes nothing and preserves existing output.
+            res = self.run_adapter(["outputs/visuals/report.src.html", "--lint"], cwd=ws, home=home)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(out.read_bytes(), sentinel)
+
+    def test_workspace_containment_symlink_escapes_and_special_char_encoding(self):
+        with tempfile.TemporaryDirectory(prefix="cx-ve-ws-", dir="/tmp") as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            ws_a = root / "repo-a"
+            ws_b = root / "repo-b"
+            self.init_git_repo(ws_a)
+            self.init_git_repo(ws_b)
+            self.make_fake_upstream(home / ".agents/skills/visual-explainer")
+
+            src = ws_a / "outputs/visuals/demo.src.html"
+            src.parent.mkdir(parents=True)
+            src.write_text("<link data-ve-kit>", encoding="utf-8")
+
+            # Cross-repo output must fail BEFORE writing and preserve existing files in repo-b.
+            existing_b = ws_b / "outputs/existing.html"
+            existing_b.parent.mkdir(parents=True)
+            existing_b.write_text("KEEP_REPO_B", encoding="utf-8")
+            res = self.run_adapter(["outputs/visuals/demo.src.html", "-o", str(existing_b)], cwd=ws_a, home=home)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(existing_b.read_text(encoding="utf-8"), "KEEP_REPO_B")
+            self.assertNotIn("<repo:", res.stdout)
+
+            # Symlinked parent escaping workspace must fail before writing.
+            escape_dir = ws_a / "outputs/escape"
+            escape_dir.symlink_to(ws_b)
+            res = self.run_adapter(["outputs/visuals/demo.src.html", "-o", "outputs/escape/nested/x.html"], cwd=ws_a, home=home)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertFalse((ws_b / "nested").exists())
+
+            # Dangling symlink parent pointing outside must fail before writing.
+            dangling = ws_a / "outputs/dangling"
+            dangling.symlink_to(root / "nonexistent-outside")
+            res = self.run_adapter(["outputs/visuals/demo.src.html", "-o", "outputs/dangling/sub/x.html"], cwd=ws_a, home=home)
+            self.assertNotEqual(res.returncode, 0)
+
+            # Target file itself is a symlink -> refuse.
+            link_target = ws_a / "outputs/visuals/link.html"
+            link_target.symlink_to(existing_b)
+            res = self.run_adapter(["outputs/visuals/demo.src.html", "-o", "outputs/visuals/link.html"], cwd=ws_a, home=home)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(existing_b.read_text(encoding="utf-8"), "KEEP_REPO_B")
+
+            # Valid nested workspace output with spaces & reserved/non-allowlisted ASCII chars (R06).
+            special = "outputs/visuals/John's report (1) %20#a+b&c.html"
+            res = self.run_adapter(["outputs/visuals/demo.src.html", "-o", special], cwd=ws_a, home=home)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertTrue((ws_a / special).is_file())
+            self.assertIn(
+                "`<repo:outputs/visuals/John%27s%20report%20%281%29%20%2520%23a%2Bb%26c.html>`",
+                res.stdout,
+            )
+
+            # Git unavailable or unreadable inside a repo subdirectory must fail clearly instead of
+            # silently falling back to cwd (R07).
+            subdir = ws_a / "nested/sub"
+            subdir.mkdir(parents=True)
+            sub_src = subdir / "s.src.html"
+            sub_src.write_text("<link data-ve-kit>", encoding="utf-8")
+            # Simulate git missing from PATH inside a git repo subdirectory.
+            fake_bin = root / "no-git-bin"
+            fake_bin.mkdir()
+            node_path = shutil.which("node")
+            (fake_bin / "node").symlink_to(node_path)
+            no_git = self.run_adapter(
+                ["s.src.html", "-o", "s.html"],
+                cwd=subdir,
+                home=home,
+                env_extra={"PATH": str(fake_bin)},
+            )
+            self.assertNotEqual(no_git.returncode, 0)
+            self.assertFalse((subdir / "s.html").exists())
+            self.assertNotIn("<repo:", no_git.stdout)
+
+            # Corrupt .git pointer in a workspace subdirectory must also fail clearly.
+            corrupt_repo = root / "corrupt-repo"
+            (corrupt_repo / "sub").mkdir(parents=True)
+            (corrupt_repo / ".git").write_text("gitdir: /nonexistent/broken/gitdir\n", encoding="utf-8")
+            corrupt_src = corrupt_repo / "sub/c.src.html"
+            corrupt_src.write_text("<link data-ve-kit>", encoding="utf-8")
+            corrupt = self.run_adapter(["c.src.html", "-o", "c.html"], cwd=corrupt_repo / "sub", home=home)
+            self.assertNotEqual(corrupt.returncode, 0)
+            self.assertFalse((corrupt_repo / "sub/c.html").exists())
+            self.assertNotIn("<repo:", corrupt.stdout)
+
+    def test_external_resource_detection_precision_and_allow_cdn(self):
+        violations = [
+            '<script src="https://cdn.example.com/a.js"></script>',
+            '<script data-note="x > y" src="//cdn.example.com/proto.js"></script>',
+            '<link rel="stylesheet" href="https://cdn.example.com/a.css">',
+            '<img src="https://cdn.example.com/p.png">',
+            '<img alt="p99 > 100 ms" src="//cdn.example/p99.png">',
+            '<img srcset="https://cdn.example.com/1.png 1x, local.png 2x">',
+            '<iframe src="https://example.com/embed"></iframe>',
+            '<object data="https://example.com/doc.pdf"></object>',
+            '<svg><image href="https://example.com/x.png"/></svg>',
+            '<style>@import "https://cdn.example.com/b.css";</style>',
+            '<style>@import"https://cdn.example/page.css";</style>',
+            '<style>@import/*c*/url("https://cdn.example/c.css");</style>',
+            '<style>body{background:url(//cdn.example.com/bg.png)}</style>',
+            '<div style="background:url(\'https://cdn.example.com/i.png\')"></div>',
+            '<div style="background-image:url(&quot;https://cdn.example/a.png&quot;)"></div>',
+            '<div style="background-image:image-set(&quot;https://cdn.example/set.png&quot; 1x)"></div>',
+            '<img src="&#104;ttps://cdn.example/e.png">',
+            '<img src="https&colon;&sol;&sol;cdn.example/named.png">',
+            '<link rel="preload" as="image" imagesrcset="https://cdn.example/preload.png 1x">',
+            '<svg><use href="https://cdn.example/icons.svg#a"/></svg>',
+            '<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three"}}</script>',
+            '<script type="importmap">{"imports":{"chart":"https:\\/\\/cdn.example\\/chart.js"}}</script>',
+            '<script type="module">import x from "https://esm.sh/pkg";</script>',
+            '<script type="module">\nimport {\n  Chart\n} from "https://cdn.example/charts.mjs";\n</script>',
+            '<script type="module">\nexport {\n  Chart\n} from "https://cdn.example/reexport.mjs";\n</script>',
+            '<script type="module">import"https://cdn.example/side-effect.mjs";</script>',
+            '<script type="module">import(\n  `https://cdn.example/dyn.mjs`\n);</script>',
+            '<script type="module">const v = "4"; const Chart = await import(`https://cdn.jsdelivr.net/npm/chart.js@${v}/+esm`);</script>',
+            '<script type="module">const Chart = await import(`https://cdn.jsdelivr.net/npm/chart.js@${\n  v\n}/+esm`);</script>',
+            '<script type="module">import(`https://${host}/pkg.mjs`);</script>',
+            '<script type="module">import(`//${host}/pkg.mjs`);</script>',
+            '<script type="module">import(`https://cdn.example.com/$pkg/index.mjs`);</script>',
+            '<script type="module">import("https://cdn.example.com/" + pkg);</script>',
+            '<script type="module">import { x } from "https:\\/\\/cdn.example\\/esc.mjs";</script>',
+            '<base href="https://evil.example/">',
+        ]
+        with tempfile.TemporaryDirectory(prefix="cx-ve-cdn-", dir="/tmp") as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            ws = root / "ws"
+            home.mkdir()
+            ws.mkdir()
+            (ws / "outputs/visuals").mkdir(parents=True)
+            for idx, snippet in enumerate(violations):
+                with self.subTest(violation=snippet):
+                    page = ws / f"outputs/visuals/bad-{idx}.html"
+                    page.write_text(f"<!doctype html><html><head></head><body>{snippet}</body></html>", encoding="utf-8")
+                    res = self.run_adapter(["--standalone", f"outputs/visuals/bad-{idx}.html"], cwd=ws, home=home)
+                    self.assertNotEqual(res.returncode, 0, f"Missed external resource: {snippet}")
+
+            # --allow-cdn explicitly permits browser-only CDN pages and reports bypassed CDN check in lint too (R08).
+            cdn_page = ws / "outputs/visuals/browser-only.html"
+            cdn_page.write_text(
+                '<!doctype html><html><head><script src="https://cdn.example.com/three.js"></script></head><body></body></html>',
+                encoding="utf-8",
+            )
+            lint_allowed = self.run_adapter(
+                ["--standalone", "--lint", "--allow-cdn", "outputs/visuals/browser-only.html"],
+                cwd=ws,
+                home=home,
+            )
+            self.assertEqual(lint_allowed.returncode, 0, lint_allowed.stdout + lint_allowed.stderr)
+            self.assertIn("CDN check bypassed (--allow-cdn)", lint_allowed.stdout)
+            self.assertNotIn("0 external CDNs", lint_allowed.stdout)
+
+            allowed = self.run_adapter(["--standalone", "--allow-cdn", "outputs/visuals/browser-only.html"], cwd=ws, home=home)
+            self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+            self.assertIn("`<repo:outputs/visuals/browser-only.html>`", allowed.stdout)
+
+            # Safe page: local importmap + separate script with https string + normal <a> + SVG xmlns + comments.
+            safe_html = (
+                '<!doctype html><html><head>'
+                '<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27/%3E">'
+                '<style>/* url(https://ignored.example/x.png) */ body { color: #eee; }</style>'
+                '<script type="importmap">{"imports":{"local":"./mod.js"}}</script>'
+                '<script>// import { Chart } from "https://example.com"\n'
+                '// import(`https://cdn.example.com/${v}/ignored.mjs`)\n'
+                'export const docs = "https://example.com/docs"\n'
+                'const localChunk = () => import(`./chunks/${name}.js`);\n'
+                'const dynLocal = () => import(`${prefix}/local.js`);\n'
+                'const note = "copied from \'https://example.com/other\'";</script>'
+                '</head><body><!-- <script src="https://ignored.example/a.js"></script> -->'
+                '<a href="https://example.com">Reference</a>'
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>'
+                '</body></html>'
+            )
+            safe_page = ws / "outputs/visuals/safe.html"
+            safe_page.write_text(safe_html, encoding="utf-8")
+            ok = self.run_adapter(["--standalone", "outputs/visuals/safe.html"], cwd=ws, home=home)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+    def test_standalone_rejects_uncompiled_source_and_missing_upstream_fails_clearly(self):
+        with tempfile.TemporaryDirectory(prefix="cx-ve-std-", dir="/tmp") as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            ws = root / "ws"
+            home.mkdir()
+            ws.mkdir()
+            (ws / "outputs/visuals").mkdir(parents=True)
+
+            # Missing upstream without --standalone exits 2 with install + --standalone guidance.
+            src = ws / "outputs/visuals/a.src.html"
+            src.write_text('<link rel="stylesheet" href="kit.css" data-ve-kit><ve-flow/>', encoding="utf-8")
+            missing = self.run_adapter(["outputs/visuals/a.src.html"], cwd=ws, home=home)
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn("npx -y skills add nicobailon/visual-explainer", missing.stderr)
+            self.assertIn("--standalone", missing.stderr)
+
+            # --standalone refuses ANY real uncompiled kit/plan <ve-*> source tag (R03) and preserves existing target.
+            out = ws / "outputs/visuals/out.html"
+            out.write_text("KEEP_OLD", encoding="utf-8")
+            for raw in (
+                '<html><head><link rel="stylesheet" href="kit.css" data-ve-kit></head><body></body></html>',
+                '<html><head><link title="a > b" data-ve-kit href="kit.css"></head><body></body></html>',
+                '<html><body><script src="../kit/kit.js" data-ve-kit></script></body></html>',
+                '<html><body><script title="a > b" data-ve-kit src="../kit/kit.js"></script></body></html>',
+                '<html><body><script data-ve-kit src="&#46;./kit/kit.js"></script></body></html>',
+                '<html><body><ve-flow label="x"></ve-flow></body></html>',
+                '<html><body><ve-plan></ve-plan></body></html>',
+                '<html><body><ve-code src="lib.ts" lines="1-5"></ve-code></body></html>',
+                '<html><body><ve-claim id="c1">Claim</ve-claim></body></html>',
+                '<html><body><ve-files></ve-files></body></html>',
+                '<html><body><ve-bars max="10" label="x"><ve-bar value="5">a</ve-bar></ve-bars></body></html>',
+            ):
+                with self.subTest(raw=raw):
+                    src.write_text(raw, encoding="utf-8")
+                    res = self.run_adapter(["--standalone", "outputs/visuals/a.src.html", "-o", "outputs/visuals/out.html"], cwd=ws, home=home)
+                    self.assertEqual(res.returncode, 2)
+                    self.assertEqual(out.read_text(encoding="utf-8"), "KEEP_OLD")
+
+            # --standalone --lint must also reject uncompiled kit script tags (R03).
+            src.write_text('<!doctype html><html><body><script src="../kit/kit.js" data-ve-kit></script></body></html>', encoding="utf-8")
+            lint_kit_script = self.run_adapter(["--standalone", "--lint", "outputs/visuals/a.src.html"], cwd=ws, home=home)
+            self.assertEqual(lint_kit_script.returncode, 2)
+
+            # --standalone publishing from .src.html auto-derives .html and preserves existing .html on failure (R05).
+            draft = ws / "outputs/visuals/report.src.html"
+            published = ws / "outputs/visuals/report.html"
+            published.write_text("KEEP_PUBLISHED", encoding="utf-8")
+            draft.write_text('<!doctype html><html><body><img src="https://cdn.example/bad.png"></body></html>', encoding="utf-8")
+            bad_pub = self.run_adapter(["--standalone", "outputs/visuals/report.src.html"], cwd=ws, home=home)
+            self.assertNotEqual(bad_pub.returncode, 0)
+            self.assertEqual(published.read_text(encoding="utf-8"), "KEEP_PUBLISHED")
+            draft.write_text("<!doctype html><html><head></head><body><main><p>Good</p></main></body></html>", encoding="utf-8")
+            good_pub = self.run_adapter(["--standalone", "outputs/visuals/report.src.html"], cwd=ws, home=home)
+            self.assertEqual(good_pub.returncode, 0, good_pub.stdout + good_pub.stderr)
+            self.assertIn("`<repo:outputs/visuals/report.html>`", good_pub.stdout)
+            self.assertIn("<p>Good</p>", published.read_text(encoding="utf-8"))
+
+            # --standalone accepts plain HTML, compiled inline <script data-ve-kit>, and code/comment examples.
+            plain = ws / "outputs/visuals/plain.html"
+            plain.write_text(
+                '<!doctype html><html><head></head><body><main>'
+                '<!-- <script src="../kit/kit.js" data-ve-kit></script> -->'
+                '<code><script src="../kit/kit.js" data-ve-kit></script>&lt;ve-flow&gt;</code>'
+                '</main><script data-ve-kit>/* compiled */</script></body></html>',
+                encoding="utf-8",
+            )
+            ok = self.run_adapter(["--standalone", "outputs/visuals/plain.html"], cwd=ws, home=home)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertIn("`<repo:outputs/visuals/plain.html>`", ok.stdout)
+            self.assertIn("npx -y skills add nicobailon/visual-explainer", ok.stdout)
 
 
 if __name__ == "__main__":

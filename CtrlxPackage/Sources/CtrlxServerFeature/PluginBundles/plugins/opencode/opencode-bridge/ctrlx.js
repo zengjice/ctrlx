@@ -28,7 +28,7 @@ import { randomUUID } from "node:crypto"
 const RAW_SOCK = "__CTRLX_INGRESS_SOCK__"
 const RAW_ID = "__CTRLX_PLUGIN_ID__"
 const RAW_OTLP = "__CTRLX_OTLP_ENDPOINT__"
-const BRIDGE_VERSION = "0.3.1"
+const BRIDGE_VERSION = "0.3.2"
 const RAW_WORKFLOW_DIR = "__CTRLX_OPENCODE_WORKFLOW_DIR__"
 const RAW_SKILLS_DIR = "__CTRLX_OPENCODE_SKILLS_DIR__"
 const WORKFLOW_DIR = RAW_WORKFLOW_DIR.startsWith("__CTRLX")

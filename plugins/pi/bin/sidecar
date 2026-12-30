@@ -29,9 +29,10 @@ Run requirements: Python 3.9+. No third-party packages.
 import json
 import os
 import re
+import stat
 import sys
 
-PLUGIN_VERSION = "0.2.0"
+PLUGIN_VERSION = "0.2.1"
 
 # Marker the bridge file carries; install_status greps for it to tell an
 # installed CtrlX bridge from any other extension the user may have.
@@ -254,10 +255,101 @@ def _bridge_dest(config_root=None):
     return os.path.join(_pi_agent_dir(), "extensions", "ctrlx.ts")
 
 
-def _skills_location(config_root=None):
-    source = os.path.join(MARKETPLACE_SOURCE, "ctrlx", "skills") if MARKETPLACE_SOURCE else ""
+def _session_skills_root(sock):
+    if not sock or not os.path.isabs(sock):
+        return ""
+    pointer = os.path.join(os.path.dirname(sock), "session-skills-root")
+    try:
+        with open(pointer, "r", encoding="utf-8") as f:
+            target = f.read().strip()
+    except (OSError, UnicodeError):
+        return ""
+    if target and os.path.isabs(target) and os.path.isdir(target):
+        return target
+    return ""
+
+
+def _recorded_skills_dir(dest):
+    if not dest:
+        return ""
+    try:
+        with open(dest, "r", encoding="utf-8") as f:
+            content = f.read()
+    except (FileNotFoundError, NotADirectoryError, UnicodeError):
+        return ""
+    if BRIDGE_MARKER not in content:
+        return ""
+    match = re.search(r'const RAW_SKILLS_DIR = ("(?:\\.|[^"\\])*")', content)
+    if not match:
+        return ""
+    try:
+        value = json.loads(match.group(1))
+    except ValueError:
+        return ""
+    if not isinstance(value, str) or value.startswith("__CTRLX"):
+        return ""
+    return value
+
+
+def _lstat_if_exists(path):
+    try:
+        return os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _skills_location(config_root=None, sock="", dest=""):
+    marketplace_skills = os.path.join(MARKETPLACE_SOURCE, "ctrlx", "skills") if MARKETPLACE_SOURCE else ""
+    session_skills = _session_skills_root(sock)
+    source = marketplace_skills if marketplace_skills and os.path.isdir(marketplace_skills) else session_skills
+    managed = []
+    for candidate in (marketplace_skills, session_skills, _recorded_skills_dir(dest)):
+        if candidate and candidate not in managed:
+            managed.append(candidate)
     root = os.path.join(os.path.expanduser(config_root), ".pi") if config_root else _pi_agent_dir()
-    return source, os.path.join(root, "skills", "ctrlx")
+    return source, os.path.join(root, "skills", "ctrlx"), managed
+
+
+def _is_managed_skills_link(skills_path, managed_sources):
+    st = _lstat_if_exists(skills_path)
+    if st is None or not stat.S_ISLNK(st.st_mode):
+        return False
+    try:
+        raw_link = os.readlink(skills_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    resolved_link = os.path.realpath(skills_path)
+    for candidate in managed_sources:
+        if raw_link == candidate or resolved_link == os.path.realpath(candidate):
+            return True
+    return False
+
+
+def _restore_skills_link(skills, prev_raw_link):
+    rollback_link = None
+    try:
+        if prev_raw_link is None:
+            try:
+                os.unlink(skills)
+            except FileNotFoundError:
+                pass
+        else:
+            rollback_link = "%s.%d.rollback.tmp" % (skills, os.getpid())
+            try:
+                os.unlink(rollback_link)
+            except FileNotFoundError:
+                pass
+            os.symlink(prev_raw_link, rollback_link, target_is_directory=True)
+            os.replace(rollback_link, skills)
+            rollback_link = None
+    except OSError:
+        pass
+    finally:
+        if rollback_link:
+            try:
+                os.unlink(rollback_link)
+            except OSError:
+                pass
 
 
 def handle_install(req_id, params):
@@ -265,11 +357,21 @@ def handle_install(req_id, params):
     plugin_id = os.environ.get("CTRLX_PLUGIN_ID", "pi")
     plugin_root = os.environ.get("CTRLX_PLUGIN_ROOT", os.getcwd())
     template = os.path.join(plugin_root, "pi-bridge", "ctrlx.ts")
-    dest = _bridge_dest((params or {}).get("configRoot"))
+    config_root = (params or {}).get("configRoot")
+    dest = _bridge_dest(config_root)
+    tmp = None
+    tmp_link = None
+    skills = None
+    prev_raw_link = None
+    link_mutated = False
     try:
-        source, skills = _skills_location((params or {}).get("configRoot"))
-        if os.path.isdir(source) and os.path.lexists(skills) and not (os.path.islink(skills) and os.path.realpath(skills) == os.path.realpath(source)):
+        source, skills, managed = _skills_location(config_root, sock=sock, dest=dest)
+        has_existing_skills = _lstat_if_exists(skills) is not None
+        managed_link = _is_managed_skills_link(skills, managed) if has_existing_skills else False
+        if source and has_existing_skills and not managed_link:
             raise ValueError("The pi skills/ctrlx path already exists and is not managed by this installation.")
+        if has_existing_skills and managed_link:
+            prev_raw_link = os.readlink(skills)
         with open(template, "r", encoding="utf-8") as f:
             content = f.read()
         # Substitute each placeholder as a JSON string literal so a value holding
@@ -282,31 +384,68 @@ def handle_install(req_id, params):
         content = content.replace('"__CTRLX_INGRESS_SOCK__"', json.dumps(sock))
         content = content.replace('"__CTRLX_PLUGIN_ID__"', json.dumps(plugin_id))
         content = content.replace('"__CTRLX_OTLP_ENDPOINT__"', json.dumps(OTLP_ENDPOINT))
+        content = content.replace('"__CTRLX_PI_SKILLS_DIR__"', json.dumps(source))
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         tmp = dest + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(content)
-        os.replace(tmp, dest)
-        if os.path.isdir(source) and not os.path.lexists(skills):
+        # Update the managed skills symlink before committing `dest` so link
+        # failure preserves the prior RAW_SKILLS_DIR record; if committing `dest`
+        # fails afterwards, roll `skills` back to its prior state.
+        if source:
             os.makedirs(os.path.dirname(skills), exist_ok=True)
-            os.symlink(source, skills, target_is_directory=True)
-        respond(req_id, {"installed": {"message": "pi bridge installed at %s" % dest}})
+            if not has_existing_skills:
+                os.symlink(source, skills, target_is_directory=True)
+                link_mutated = True
+            elif managed_link and os.path.realpath(skills) != os.path.realpath(source):
+                tmp_link = "%s.%d.tmp" % (skills, os.getpid())
+                try:
+                    os.unlink(tmp_link)
+                except FileNotFoundError:
+                    pass
+                os.symlink(source, tmp_link, target_is_directory=True)
+                os.replace(tmp_link, skills)
+                tmp_link = None
+                link_mutated = True
+        elif managed_link:
+            os.remove(skills)
+            link_mutated = True
+        os.replace(tmp, dest)
+        tmp = None
     except Exception as exc:
+        if link_mutated and skills:
+            _restore_skills_link(skills, prev_raw_link)
         fail(req_id, "install_error", str(exc))
+        return
+    finally:
+        for leftover in (tmp_link, tmp):
+            if leftover:
+                try:
+                    os.unlink(leftover)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+    respond(req_id, {"installed": {"message": "pi bridge installed at %s" % dest}})
 
 
 def handle_uninstall(req_id, params):
+    sock = os.environ.get("CTRLX_INGRESS_SOCK", "")
+    config_root = (params or {}).get("configRoot")
+    dest = _bridge_dest(config_root)
+    # Remove the managed skills symlink before deleting `dest` so a failed
+    # ownership check or symlink removal keeps RAW_SKILLS_DIR intact for retry.
     try:
-        os.remove(_bridge_dest((params or {}).get("configRoot")))
+        _, skills, managed = _skills_location(config_root, sock=sock, dest=dest)
+        if _is_managed_skills_link(skills, managed):
+            os.remove(skills)
     except FileNotFoundError:
         pass
     except Exception as exc:
         fail(req_id, "uninstall_error", str(exc))
         return
     try:
-        source, skills = _skills_location((params or {}).get("configRoot"))
-        if source and os.path.islink(skills) and os.path.realpath(skills) == os.path.realpath(source):
-            os.remove(skills)
+        os.remove(dest)
     except FileNotFoundError:
         pass
     except Exception as exc:
