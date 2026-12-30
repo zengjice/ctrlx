@@ -16,6 +16,12 @@ final private class LiveRoomTelemetryState {
 }
 
 @MainActor
+@Observable
+final private class SidebarVisibilityBox {
+    var columnVisibility: NavigationSplitViewVisibility = .all
+}
+
+@MainActor
 @Suite("Mac UX Performance & Floating Panel Drag Regressions", .serialized)
 struct MacUXPerformanceRegressionTests {
     final private class KeyTestWindow: NSWindow {
@@ -115,33 +121,34 @@ struct MacUXPerformanceRegressionTests {
         return result
     }
 
-    private func findElement(identifier: String, in root: Any) -> NSObject? {
+    private func findElements(identifier: String, in root: Any) -> [NSObject] {
         var visited = Set<ObjectIdentifier>()
-        return findElement(identifier: identifier, in: root, visited: &visited)
+        var matches: [NSObject] = []
+        findElements(identifier: identifier, in: root, visited: &visited, matches: &matches)
+        return matches
     }
 
-    private func findElement(identifier: String, in root: Any, visited: inout Set<ObjectIdentifier>) -> NSObject? {
-        guard let node = root as? NSObject, visited.insert(ObjectIdentifier(node)).inserted else { return nil }
+    private func findElements(identifier: String, in root: Any, visited: inout Set<ObjectIdentifier>, matches: inout [NSObject]) {
+        guard let node = root as? NSObject, visited.insert(ObjectIdentifier(node)).inserted else { return }
         let idSel = NSSelectorFromString("accessibilityIdentifier")
         if node.responds(to: idSel), (node.perform(idSel)?.takeUnretainedValue() as? String) == identifier {
-            return node
+            matches.append(node)
         }
         let childrenSel = NSSelectorFromString("accessibilityChildren")
         if node.responds(to: childrenSel), let children = node.perform(childrenSel)?.takeUnretainedValue() as? [Any] {
             for child in children {
-                if let match = findElement(identifier: identifier, in: child, visited: &visited) {
-                    return match
-                }
+                findElements(identifier: identifier, in: child, visited: &visited, matches: &matches)
             }
         }
         if let view = node as? NSView {
             for subview in view.subviews {
-                if let match = findElement(identifier: identifier, in: subview, visited: &visited) {
-                    return match
-                }
+                findElements(identifier: identifier, in: subview, visited: &visited, matches: &matches)
             }
         }
-        return nil
+    }
+
+    private func findElement(identifier: String, in root: Any) -> NSObject? {
+        findElements(identifier: identifier, in: root).first
     }
 
     private func press(_ node: NSObject) -> Bool {
@@ -325,6 +332,191 @@ struct MacUXPerformanceRegressionTests {
             #expect(findElement(identifier: "workflow-sidebar-search", in: window) == nil)
             let sidebarHit = host.hitTest(NSPoint(x: 70, y: 650))
             #expect(!(sidebarHit is NSTextField) && !(sidebarHit is NSTextView))
+        }
+    }
+
+    @Test("Projects offline banner in MainSidebarColumn keeps window minHeight bounded across tab switches and sidebar toggles")
+    func sidebarProjectsOfflineBannerKeepsWindowMinHeightBounded() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[RelayProjectsClient.self] = RelayProjectsClient(
+                list: { _ in throw WorkspaceProjectError(code: .unavailable, message: "Offline") },
+                create: { _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Offline") },
+                update: { _, _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Offline") },
+                delete: { _, _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Offline") },
+                assignMember: { _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Offline") },
+                reorder: { _, _ in throw WorkspaceProjectError(code: .unavailable, message: "Offline") }
+            )
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+
+            let coordinator = AppCoordinator()
+            coordinator.workspaceProjectStore.configureSource(
+                .relayAccount(
+                    accountID: "acct-offline-repro",
+                    auth: RelayProjectsAuthContext(server: "https://relay.example.com")
+                )
+            )
+            #expect(coordinator.workspaceProjectStore.offlineReadOnlyBannerText != nil)
+
+            let hostID = UUID()
+            let node = AgentWorkflowNode(name: "Review", content: .init(text: "Check"))
+            let definition = AgentWorkflowDefinitionSummary(
+                AgentWorkflowDefinition(name: "Bugfix", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+            )
+            let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+                var reply = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .definitions:
+                    reply.definitions = .init(items: [definition], nextOffset: nil)
+                case .runs:
+                    reply.runs = .init(items: [], nextOffset: nil)
+                default:
+                    break
+                }
+                return reply
+            }
+            coordinator.mainSidebarTab = .rooms
+            coordinator.workflowNavigation.openHost(route: "local")
+
+            let visibilityBox = SidebarVisibilityBox()
+            let sidebarVisibilityState = MainSidebarVisibilityState()
+
+            struct ProjectsSidebarShell: View {
+                let coordinator: AppCoordinator
+                let visibilityBox: SidebarVisibilityBox
+                let sidebarVisibilityState: MainSidebarVisibilityState
+                let endpoint: AgentWorkflowEndpoint
+
+                var body: some View {
+                    @Bindable var visibilityBox = visibilityBox
+                    NavigationStack {
+                        VStack(spacing: 0) {
+                            NavigationSplitView(columnVisibility: $visibilityBox.columnVisibility) {
+                                MainSidebarColumn(
+                                    coordinator: coordinator,
+                                    visibilityState: sidebarVisibilityState,
+                                    workflowSummary: { WorkflowEntrySummary(statuses: []) },
+                                    ensureWorkflowsRoute: {
+                                        if coordinator.workflowNavigation.path.isEmpty {
+                                            coordinator.workflowNavigation.openHost(route: "local", source: .userSelection)
+                                        }
+                                    },
+                                    rooms: {
+                                        List {
+                                            Text("ctrlx")
+                                        }
+                                        .listStyle(.sidebar)
+                                        .frame(minWidth: 200)
+                                    },
+                                    projects: { MacProjectsSidebarView() },
+                                    workflows: {
+                                        AgentWorkflowSidebarListView(
+                                            endpoints: { [endpoint] },
+                                            openAgent: { _, _ in },
+                                            navigation: coordinator.workflowNavigation,
+                                            isActive: {
+                                                sidebarVisibilityState.isVisible && coordinator.mainSidebarTab == .workflows
+                                            }
+                                        )
+                                    }
+                                )
+                            } detail: {
+                                VStack(spacing: 0) {
+                                    Text("Tab Bar").frame(maxWidth: .infinity).padding(6)
+                                    Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    Text("Status Bar").frame(maxWidth: .infinity).padding(6)
+                                }
+                            }
+                            .navigationSplitViewStyle(.balanced)
+                            .onChange(of: visibilityBox.columnVisibility, initial: true) { _, newValue in
+                                sidebarVisibilityState.isVisible = newValue != .detailOnly
+                            }
+                        }
+                    }
+                    .environment(coordinator)
+                    .environment(coordinator.settings)
+                    .environment(coordinator.tmuxService)
+                    .environment(coordinator.windowManager)
+                    .environment(coordinator.workspaceProjectStore)
+                }
+            }
+
+            let host = NSHostingView(rootView: ProjectsSidebarShell(
+                coordinator: coordinator,
+                visibilityBox: visibilityBox,
+                sidebarVisibilityState: sidebarVisibilityState,
+                endpoint: endpoint
+            ))
+            let initialHeight: CGFloat = 720
+            let window = KeyTestWindow(
+                contentRect: .init(x: -10_000, y: -10_000, width: 1_100, height: initialHeight),
+                styleMask: [.titled, .resizable, .closable],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+
+            @MainActor
+            func settle(iterations: Int = 8) async throws {
+                for _ in 0..<iterations {
+                    host.layoutSubtreeIfNeeded()
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+            }
+
+            try await settle()
+            let baselineHeight = window.frame.height
+            #expect(window.minSize.height < 400)
+
+            // Mount Projects with the offline read-only banner active.
+            coordinator.mainSidebarTab = .projects
+            try await settle(iterations: 12)
+
+            let bannerNodes = findElements(identifier: "projects-offline-readonly-banner", in: window)
+            #expect(!bannerNodes.isEmpty)
+            let frameSel = NSSelectorFromString("accessibilityFrame")
+            let maxBannerHeight = bannerNodes.compactMap { node -> CGFloat? in
+                guard
+                    node.responds(to: frameSel),
+                    let rect = node.value(forKey: "accessibilityFrame") as? NSRect else {
+                    return nil
+                }
+                return rect.height
+            }.max()
+            let unwrappedBannerHeight = try #require(maxBannerHeight)
+            // Multi-line banner must still wrap cleanly (not collapsed to a single truncated line).
+            #expect(unwrappedBannerHeight > 28)
+            #expect(unwrappedBannerHeight < 160)
+            #expect(window.minSize.height < 400)
+            #expect(window.frame.height == baselineHeight)
+
+            // Switch to Workflows (Projects stays mounted off-screen in MainSidebarColumn's ZStack),
+            // then collapse and re-expand the sidebar.
+            coordinator.mainSidebarTab = .workflows
+            try await settle()
+            #expect(window.minSize.height < 400)
+            #expect(window.frame.height == baselineHeight)
+
+            visibilityBox.columnVisibility = .detailOnly
+            try await settle()
+            #expect(window.minSize.height < 400)
+            #expect(window.frame.height == baselineHeight)
+
+            visibilityBox.columnVisibility = .all
+            try await settle(iterations: 10)
+            #expect(window.minSize.height < 400)
+            #expect(window.frame.height == baselineHeight)
         }
     }
 

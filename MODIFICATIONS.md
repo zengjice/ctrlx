@@ -7,6 +7,21 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.67 — Mac sidebar layout
+
+- Keep the Mac window at its current height when the Projects sidebar displays
+  the offline banner.
+
+## 3.1.66 — Projects and Workflows across Hosts
+
+- Add account-scoped Projects and run Project Workflows across Hosts, with
+  model choices from the Host assigned to each role.
+- Improve Workflow recovery and refine the prompts used to verify incremental
+  repairs.
+- Pin room notes and choose how long completed rooms appear in Recent.
+- Coordinate local Swift builds through a shared queue to limit concurrent
+  compilation.
+
 ## 3.1.65 — More concurrent network egress streams
 
 - Allow up to 256 concurrent egress streams per pairing and bound the number
