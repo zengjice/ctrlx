@@ -2381,4 +2381,92 @@ struct AgentMessageAutoRetryTests {
         #expect(source.contains("resending: 'Retrying your last message…'"))
         #expect(!source.contains("Agent resumed.\\nI’m resending your last message."))
     }
+
+    @Test("AC3 / D2: Orbie auto-retries Antigravity NOT_FOUND (code 404) with rule guards while excluding ordinary chat and non-matching 404")
+    func orbieRetriesAntigravityNotFoundWithRuleGuardsAndOrdinaryChatExclusion() async throws {
+        let f = try await AgentInteractionTestSupport()
+        defer { Task { try? await f.cleanup() } }
+        let main = await f.orbie()
+        try await main.create(pluginID: "antigravity", providerID: nil)
+        let orbieInstance = try #require(main.instance)
+        let target404 = "⚠ NOT_FOUND (code 404): Requested entity was not found.\nError ID: 29945f17-9ab5-4d5c-8886-22bcf8d73299-5099"
+
+        let ordinaryPane = try f.create(UUID(), pluginID: "antigravity", title: "OrdinaryAgy", directory: f.root.path)
+        let ordinaryInstance = try #require(try await f.catalog.snapshot(refresh: true).first { $0.workspacePane == ordinaryPane })
+        let ordinaryFailed = try await makeFailedMessage(in: f, instance: ordinaryInstance, issue: target404)
+
+        let resendCount = LockIsolated(0)
+        let config = LockIsolated(AgentWorkflowRetryConfiguration(limitsByRule: [AgentWorkflowRetryRule.antigravityNotFound.rawValue: 1]))
+        let retry = AgentMessageAutoRetry(
+            store: await f.interaction.store,
+            gate: f.gate,
+            retryConfiguration: { config.value },
+            resolveOwner: { msg, _ in
+                msg.agentID == orbieInstance.agentID ? .orbie : nil
+            },
+            resend: { msg, _, retryID, claim, validate in
+                try await validate()
+                resendCount.withValue { $0 += 1 }
+                try await main.send(text: msg.text, id: retryID, expected: orbieInstance, automaticRetryOf: msg.id, inputClaim: claim, validate: validate)
+            },
+            delayForAttempt: { _ in .milliseconds(10) },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+
+        // Ordinary non-role chat tab remains excluded.
+        await retry.completed(ordinaryFailed)
+        #expect(try await f.interaction.store.message(ordinaryFailed.id)?.recovery == nil)
+        #expect(resendCount.value == 0)
+
+        // Non-matching 404 on Orbie remains excluded.
+        let generic404 = try await makeFailedMessage(in: f, instance: orbieInstance, issue: "NOT_FOUND (code 404): Model not found.")
+        await retry.completed(generic404)
+        #expect(try await f.interaction.store.message(generic404.id)?.recovery == nil)
+        #expect(resendCount.value == 0)
+
+        // Side-effect activity on Orbie still blocks automatic retry.
+        let sideEffect404 = try await makeFailedMessage(in: f, instance: orbieInstance, issue: target404, executedSideEffect: true)
+        await retry.completed(sideEffect404)
+        let sideEffectSaved = try #require(await f.interaction.store.message(sideEffect404.id))
+        #expect(sideEffectSaved.recovery?.phase == .failed)
+        #expect(sideEffectSaved.recovery?.detail?.contains("command, file, or tool activity") == true)
+        #expect(resendCount.value == 0)
+
+        // Disabled rule on Orbie leaves message unretried.
+        config.withValue { $0.enabledRules.remove(.antigravityNotFound) }
+        let disabled404 = try await makeFailedMessage(in: f, instance: orbieInstance, issue: target404)
+        await retry.completed(disabled404)
+        #expect(try await f.interaction.store.message(disabled404.id)?.recovery == nil)
+        #expect(resendCount.value == 0)
+        config.withValue { $0.enabledRules = AgentWorkflowRetryRule.defaultEnabled }
+
+        // Clean Orbie turn failing with target 404 auto-retries with Entity not found notice (1/1).
+        main.draft = "Check workspace state"
+        await main.send()
+        let firstID = try #require(main.record?.messageIDs.last)
+        let first = try #require(try await f.interaction.store.message(firstID))
+        try await f.complete(first, answer: target404, failure: true)
+        try await f.interaction.store.update(first.id) { $0.needsFailureActivity = nil }
+        let failedFirst = try #require(await f.interaction.store.message(first.id))
+
+        await retry.completed(failedFirst)
+        let reserved = try #require(await f.interaction.store.message(first.id))
+        #expect(reserved.recovery?.phase == .resending)
+        #expect(reserved.recovery?.detail?.contains("Entity not found") == true)
+        #expect(reserved.recovery?.detail?.contains("1/1") == true)
+        try await waitUntil { resendCount.value == 1 }
+
+        // Second failure in the same retry chain hits the per-rule limit (1) and skips cleanly.
+        let secondID = try #require(reserved.recovery?.retryMessageID)
+        let second = try #require(await f.interaction.store.message(secondID))
+        try await f.complete(second, answer: target404, failure: true)
+        try await f.interaction.store.update(second.id) { $0.needsFailureActivity = nil }
+        let failedSecond = try #require(await f.interaction.store.message(second.id))
+
+        await retry.completed(failedSecond)
+        let skipped = try #require(await f.interaction.store.message(second.id))
+        #expect(skipped.recovery?.phase == .failed)
+        #expect(skipped.recovery?.detail?.contains("Automatic retry limit reached for Entity not found") == true)
+        #expect(resendCount.value == 1)
+    }
 }

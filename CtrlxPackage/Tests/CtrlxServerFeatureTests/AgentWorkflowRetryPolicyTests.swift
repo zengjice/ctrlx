@@ -6,6 +6,7 @@ import Testing
 struct AgentWorkflowRetryPolicyTests {
     static let agyEOF = #"generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF"#
     static let agyPreInvocationEOF = #"pre-invocation hook: context summarization: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF"#
+    static let agyNotFound = "NOT_FOUND (code 404): Requested entity was not found."
     static let streamResponseFailed = "stream disconnected before completion: response.failed event received"
     static let streamClosedBeforeCompleted = "stream disconnected before completion: stream closed before response.completed"
 
@@ -108,6 +109,7 @@ struct AgentWorkflowRetryPolicyTests {
         (.temporaryService, "HTTP 503"), (.temporaryService, "Service temporarily unavailable"),
         (.rateLimit, "HTTP 429: Too many requests"),
         (.antigravityNetwork, "There was a network issue connecting to the server, please try\nagain."),
+        (.antigravityNotFound, agyNotFound),
     ])
     func disabledRulesDoNotMatch(rule: AgentWorkflowRetryRule, reason: String) {
         var enabled = AgentWorkflowRetryRule.defaultEnabled
@@ -151,6 +153,7 @@ struct AgentWorkflowRetryPolicyTests {
         (.antigravityNetwork, agyEOF),
         (.timeout, "HTTP 408"), (.temporaryService, "HTTP 503"), (.rateLimit, "HTTP 429"),
         (.antigravityNetwork, "There was a network issue connecting to the server, please try again."),
+        (.antigravityNotFound, agyNotFound),
         (.antigravityLocation, "FAILED_PRECONDITION (code 400): User location is not supported for the API use."),
     ])
     func everyRuleHonorsAllSpecificAndEmptyAgentScopes(rule: AgentWorkflowRetryRule, reason: String) {
@@ -210,6 +213,129 @@ struct AgentWorkflowRetryPolicyTests {
             "aborted by user: " + Self.agyPreInvocationEOF,
         ] {
             #expect(!AgentWorkflowRetryPolicy.isTransient(blocked, pluginID: "antigravity", configuration: .init(enabledRules: Set(AgentWorkflowRetryRule.allCases))))
+        }
+    }
+
+    @Test("AC1 / D1: Antigravity NOT_FOUND (code 404) matches strict target variants by default and never falls back")
+    func antigravityNotFoundMatchesStrictTargetVariantsAndNeverFallsBack() {
+        let variants = [
+            Self.agyNotFound,
+            "NOT_FOUND (code 404): Requested entity was not found",
+            "NOT_FOUND (code 404): Requested entity\nwas not found.",
+            "⚠ NOT_FOUND (code 404): Requested entity was not found.\nError ID: 29945f17-9ab5-4d5c-8886-22bcf8d73299-5099",
+            "⚠️ NOT_FOUND (code 404): Requested entity was not found.\nError ID: 29945f17-9ab5-4d5c-8886-22bcf8d73299-5099",
+            "⚠︎ NOT_FOUND (code 404): Requested entity was not found.",
+            "△ NOT_FOUND (code 404): Requested entity was not found.\nError ID: req_42",
+            "HTTP 404: NOT_FOUND (code 404): Requested entity was not found.",
+            "HTTP/1.1 404: NOT_FOUND (code 404): Requested entity was not found.",
+            "HTTP/2 404 Not Found: NOT_FOUND (code 404): Requested entity was not found.",
+            "Error sending request: NOT_FOUND (code 404): Requested entity was not found.",
+            "generating and executing: NOT_FOUND (code 404): Requested entity was not found.",
+            "agent executor error: generating and executing: request failed: NOT_FOUND (code 404): Requested entity was not found.",
+            "pre-invocation hook: context summarization: request failed: NOT_FOUND (code 404): Requested entity was not found.",
+        ]
+        var allExceptNotFound = Set(AgentWorkflowRetryRule.allCases)
+        allExceptNotFound.remove(.antigravityNotFound)
+        let withoutNotFound = AgentWorkflowRetryConfiguration(enabledRules: allExceptNotFound)
+        let onlyNotFound = AgentWorkflowRetryConfiguration(enabledRules: [.antigravityNotFound])
+
+        for reason in variants {
+            #expect(AgentWorkflowRetryPolicy.matchingRule(reason) == .antigravityNotFound)
+            #expect(AgentWorkflowRetryPolicy.matchingRule(reason, pluginID: "antigravity") == .antigravityNotFound)
+            #expect(AgentWorkflowRetryPolicy.matchingRule(reason, pluginID: "codex") == .antigravityNotFound)
+            #expect(AgentWorkflowRetryPolicy.matchingRule(reason, pluginID: "antigravity", configuration: onlyNotFound) == .antigravityNotFound)
+            #expect(AgentWorkflowRetryPolicy.matchingRule(reason, pluginID: "antigravity", configuration: withoutNotFound) == nil)
+            #expect(AgentWorkflowRetryPolicy.matchingRule(reason, pluginID: nil, configuration: withoutNotFound) == nil)
+        }
+    }
+
+    @Test("AC2 / D1: 404 counterexamples stay excluded even when every retry rule is enabled", arguments: [
+        // Mixed 408 / 429 / location 400 / other 4xx / 5xx codes.
+        "HTTP 408: NOT_FOUND (code 404): Requested entity was not found.",
+        "HTTP 429: NOT_FOUND (code 404): Requested entity was not found.",
+        "status_code: 408: NOT_FOUND (code 404): Requested entity was not found.",
+        "status_code: 429: NOT_FOUND (code 404): Requested entity was not found.",
+        "FAILED_PRECONDITION (code 400): User location is not supported for the API use. NOT_FOUND (code 404): Requested entity was not found.",
+        "HTTP 400: NOT_FOUND (code 404): Requested entity was not found.",
+        "HTTP 401: NOT_FOUND (code 404): Requested entity was not found.",
+        "UNAUTHENTICATED (code 401): NOT_FOUND (code 404): Requested entity was not found.",
+        "status_code: 403: NOT_FOUND (code 404): Requested entity was not found.",
+        "HTTP 503: NOT_FOUND (code 404): Requested entity was not found.",
+        // Different error identifiers and generic 404s.
+        "INVALID_ARGUMENT (code 404): Requested entity was not found.",
+        "OTHER_NOT_FOUND (code 404): Requested entity was not found.",
+        "NOT_FOUND (code 404): File not found.",
+        "NOT_FOUND (code 404): Model not found.",
+        "HTTP 404: Connection failed",
+        "HTTP 404: Model not found",
+        "status_code: 404: request timed out",
+        // Extended copy, unexpected prefixes, trailing text, empty Error ID.
+        "NOT_FOUND (code 404): Requested entity was not found. Model gemini-3-pro does not exist.",
+        "NOT_FOUND (code 404): Requested entity was not found in project demo.",
+        "NOT_FOUND (code 404): Requested entity was not found. Error ID: 29945f17-9ab5-4d5c-8886-22bcf8d73299-5099 trailing",
+        "NOT_FOUND (code 404): Requested entity was not found. Error ID:",
+        "Tests failed: NOT_FOUND (code 404): Requested entity was not found.",
+        "Command failed: NOT_FOUND (code 404): Requested entity was not found.",
+        "Connection failed: NOT_FOUND (code 404): Requested entity was not found.",
+        // JSON quotes and raw JSON payloads.
+        #"{"error": "NOT_FOUND (code 404): Requested entity was not found."}"#,
+        #"{"error": {"code": 404, "message": "Requested entity was not found.", "status": "NOT_FOUND"}}"#,
+        // Permanent exclusions paired with target phrase.
+        "Authentication failed: NOT_FOUND (code 404): Requested entity was not found.",
+        "insufficient_quota: NOT_FOUND (code 404): Requested entity was not found.",
+        "Permission denied: NOT_FOUND (code 404): Requested entity was not found.",
+        "Aborted by user: NOT_FOUND (code 404): Requested entity was not found.",
+    ])
+    func antigravityNotFoundRejectsMixedCodesDifferentErrorsExtendedCopyAndJSON(reason: String) {
+        let allRules = AgentWorkflowRetryConfiguration(enabledRules: Set(AgentWorkflowRetryRule.allCases))
+        #expect(AgentWorkflowRetryPolicy.matchingRule(reason, pluginID: "antigravity", configuration: allRules) == nil)
+        #expect(!AgentWorkflowRetryPolicy.isTransient(reason, pluginID: "antigravity", configuration: allRules))
+    }
+
+    @Test("AC1 / AC2: Decision reports disabled rule for target 404 and unavailable for non-matching 404")
+    func antigravityNotFoundDecisionBlockedReasons() throws {
+        func makePausedRun(issue: String) throws -> AgentWorkflowRun {
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let hostID = UUID()
+            let instance = AgentWorkflowInstance(
+                id: UUID(), hostID: hostID, pluginID: "antigravity", processID: 100, processRuntimeID: "501:100:1:0",
+                workspacePane: .init(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%1", conversationID: UUID().uuidString, displayName: "Antigravity",
+                workingDirectory: "/tmp/work", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+            let node = AgentWorkflowNode(name: "Step", agentInstanceID: instance.id)
+            let definition = AgentWorkflowDefinition(name: "Flow", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+            var execution = try AgentWorkflowExecution(validating: AgentWorkflowRun(
+                definition: definition, instances: [instance], createdAt: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+            ))
+            let call = try execution.prepareInvocation(nodeID: node.id, now: now)
+            try execution.beginWriting(invocationID: call.id, instance: instance, now: now)
+            try execution.accept(invocationID: call.id, instance: instance, nativeTurnID: "step-0")
+            try execution.fail(invocationID: call.id, instance: instance, nativeTurnID: "step-0", reason: issue)
+            return execution.run
+        }
+
+        let targetRun = try makePausedRun(issue: "⚠ NOT_FOUND (code 404): Requested entity was not found.\nError ID: 29945f17-9ab5-4d5c-8886-22bcf8d73299-5099")
+        var withoutNotFound = AgentWorkflowRetryRule.defaultEnabled
+        withoutNotFound.remove(.antigravityNotFound)
+        if case let .blocked(message) = AgentWorkflowRetryPolicy.decision(in: targetRun, configuration: .init(enabledRules: withoutNotFound)) {
+            #expect(message == "The matching retry rule is disabled for this Agent on the Host.")
+        } else {
+            Issue.record("Expected blocked decision when antigravityNotFound is disabled")
+        }
+
+        let narrowedScope = AgentWorkflowRetryConfiguration(agentTypesByRule: [AgentWorkflowRetryRule.antigravityNotFound.rawValue: ["codex"]])
+        if case let .blocked(message) = AgentWorkflowRetryPolicy.decision(in: targetRun, configuration: narrowedScope) {
+            #expect(message == "The matching retry rule is disabled for this Agent on the Host.")
+        } else {
+            Issue.record("Expected blocked decision when antigravity is excluded from agent scope")
+        }
+
+        let unknown404Run = try makePausedRun(issue: "NOT_FOUND (code 404): Requested entity was not found. Model missing.")
+        if case let .blocked(message) = AgentWorkflowRetryPolicy.decision(in: unknown404Run, configuration: .init(enabledRules: Set(AgentWorkflowRetryRule.allCases))) {
+            #expect(message == "Automatic retry is unavailable for this failure. Check the Agent before continuing.")
+        } else {
+            Issue.record("Expected unavailable decision for non-matching 404")
         }
     }
 }

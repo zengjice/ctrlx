@@ -2146,12 +2146,14 @@ not change existing settings keys or Agent identifiers.
 
 **Workflow → Automatic Retry** configures the rules used by workflows executed
 on this Host Mac. Connection errors, timeouts, temporary server failures, rate
-limiting and the Antigravity network-issue message are enabled by default.
-Antigravity's `FAILED_PRECONDITION (code 400): User location is not supported for
-the API use.` rule is disabled by default. Every rule also has an Agent-type
-scope: **All types (default)** includes current and future plugins, or users can
-select individual types. The two Antigravity message rules use this same scope,
-not a hard-coded Agent restriction. Empty type selections match no Agents.
+limiting, the Antigravity network-issue message, and Antigravity's `Entity not
+found` (`NOT_FOUND (code 404): Requested entity was not found.`) rule are
+enabled by default. Antigravity's `FAILED_PRECONDITION (code 400): User location
+is not supported for the API use.` rule is disabled by default. Every rule also
+has an Agent-type scope: **All types (default)** includes current and future
+plugins, or users can select individual types. The Antigravity message rules use
+this same scope, not a hard-coded Agent restriction. Empty type selections match
+no Agents.
 Selections persist as per-rule overrides; missing preferences retain the defaults.
 Each rule also has an independent retry count, defaulting to three, with an
 explicit Unlimited option. Limits persist on the Host and apply per step, round
@@ -2172,6 +2174,13 @@ Manual pauses, uncertain submissions, authentication/permission
 failures, invalid requests, context-window/length overflows and exhausted quotas
 remain excluded from these transient-error retries (including `HTTP/1.1` / `HTTP/2`,
 `(code 4xx)` and `http_status_code` / `status_code` / `error_code` 4xx markers).
+The `Entity not found` 404 exception matches only the full normalized
+`NOT_FOUND (code 404): Requested entity was not found.` message (allowing a
+leading warning symbol, agreed Antigravity/HTTP 404 prefixes, line wraps, an
+optional trailing period, and an optional `Error ID`); it rejects any other 4xx
+code (including 408, 429, or location 400), generic 404s, different error
+identifiers, extended copy, and JSON payloads, and never falls back to another
+rule when disabled or unmatched.
 The Antigravity network rule covers both its friendly warning and the raw
 `generating and executing: request failed: Post "https://…": EOF` Stop error,
 including `unexpected EOF`. The connection rule covers other such HTTP request

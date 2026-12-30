@@ -6,6 +6,7 @@ enum AgentWorkflowRetryRule: String, CaseIterable, Identifiable, Sendable {
     case temporaryService
     case rateLimit
     case antigravityNetwork
+    case antigravityNotFound
     case antigravityLocation
 
     static let defaultEnabled = Set(allCases.filter(\.isEnabledByDefault))
@@ -25,6 +26,7 @@ enum AgentWorkflowRetryRule: String, CaseIterable, Identifiable, Sendable {
         case .temporaryService: "Temporary server failures"
         case .rateLimit: "Rate limiting"
         case .antigravityNetwork: "Network issue"
+        case .antigravityNotFound: "Entity not found"
         case .antigravityLocation: "Unsupported location"
         }
     }
@@ -36,6 +38,7 @@ enum AgentWorkflowRetryRule: String, CaseIterable, Identifiable, Sendable {
         case .temporaryService: "Temporarily unavailable, service unavailable, server overloaded, HTTP 500, HTTP 502 or HTTP 503."
         case .rateLimit: "Rate limit, rate_limit, too many requests or HTTP 429."
         case .antigravityNetwork: "Antigravity network issue connecting to the server, including HTTP requests ending in EOF or unexpected EOF."
+        case .antigravityNotFound: "NOT_FOUND (code 404): Requested entity was not found."
         case .antigravityLocation: "FAILED_PRECONDITION (code 400): User location is not supported for the API use."
         }
     }
