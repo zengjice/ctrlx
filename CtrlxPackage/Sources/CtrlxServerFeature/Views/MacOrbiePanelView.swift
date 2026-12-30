@@ -28,8 +28,15 @@ public struct MacOrbiePanelView: View {
     @State private var confirmsRebuild = false
     @State private var latestSnapshot: OrbieChatSnapshot?
     @State private var filePresenter = MacOrbieFilePresenter()
+    private let remoteEndpointProvider: @MainActor (PairedHost, ViewerConnectionManager) -> OrbieChatEndpoint
 
-    public init() { }
+    public init() {
+        self.remoteEndpointProvider = { .remote($0, manager: $1) }
+    }
+
+    init(remoteEndpointProvider: @escaping @MainActor (PairedHost, ViewerConnectionManager) -> OrbieChatEndpoint) {
+        self.remoteEndpointProvider = remoteEndpointProvider
+    }
 
     private var selectedHostID: String {
         coordinator.orbiePanel.selectedHostID
@@ -215,13 +222,16 @@ public struct MacOrbiePanelView: View {
                                 hostID: coordinator.orbiePanel.selectedExpectedHostUUID
                             ),
                             manager: manager,
-                            endpoint: .remote(host, manager: manager),
+                            endpoint: remoteEndpointProvider(host, manager),
                             hosts: hostItems,
                             selectHost: selectHost,
                             externalIsVisible: coordinator.orbiePanel.isVisible,
                             usesHiddenTitleBar: true,
                             onAttachmentInterrupted: recordInterruptedAttachment,
                             onConversationSwitch: clearInterruptedAttachmentNotice,
+                            onRemoteEditingChange: { [weak orbiePanel = coordinator.orbiePanel] active, token in
+                                orbiePanel?.setRemoteEditing(active, hostID: host.id, token: token)
+                            },
                             onDismiss: { coordinator.orbiePanel.dismiss(restoreFocus: true) }
                         )
                         .id("\(host.id):\(coordinator.orbiePanel.navigationID)")

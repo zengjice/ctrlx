@@ -7,8 +7,15 @@ import SwiftUI
 public struct MacRemoteOrbieChatView: View {
     @Environment(AppCoordinator.self) private var coordinator
     @State private var isWindowVisible = true
+    private let remoteEndpointProvider: @MainActor (PairedHost, ViewerConnectionManager) -> OrbieChatEndpoint
 
-    public init() { }
+    public init() {
+        self.remoteEndpointProvider = { .remote($0, manager: $1) }
+    }
+
+    init(remoteEndpointProvider: @escaping @MainActor (PairedHost, ViewerConnectionManager) -> OrbieChatEndpoint) {
+        self.remoteEndpointProvider = remoteEndpointProvider
+    }
 
     public var body: some View {
         Group {
@@ -20,7 +27,7 @@ public struct MacRemoteOrbieChatView: View {
                     host: host,
                     target: target,
                     manager: manager,
-                    endpoint: .remote(host, manager: manager),
+                    endpoint: remoteEndpointProvider(host, manager),
                     externalIsVisible: isWindowVisible
                 )
                 .id(target.id)
@@ -128,9 +135,12 @@ struct RemoteOrbieConversation: View {
     private let usesHiddenTitleBar: Bool
     private let onAttachmentInterrupted: ((String) -> Void)?
     private let onConversationSwitch: (() -> Void)?
+    private let onRemoteEditingChange: ((Bool, UUID) -> Void)?
     private let onDismiss: (() -> Void)?
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.openWindow) private var openWindow
+    @State private var editingToken = UUID()
+    @State private var isEditingRemoteBot = false
     @State private var drafts = OrbieChatDrafts()
     @State private var conversation: String
     @State private var snapshot: OrbieChatSnapshot?
@@ -181,6 +191,7 @@ struct RemoteOrbieConversation: View {
         usesHiddenTitleBar: Bool = false,
         onAttachmentInterrupted: ((String) -> Void)? = nil,
         onConversationSwitch: (() -> Void)? = nil,
+        onRemoteEditingChange: ((Bool, UUID) -> Void)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.host = host
@@ -193,6 +204,7 @@ struct RemoteOrbieConversation: View {
         self.usesHiddenTitleBar = usesHiddenTitleBar
         self.onAttachmentInterrupted = onAttachmentInterrupted
         self.onConversationSwitch = onConversationSwitch
+        self.onRemoteEditingChange = onRemoteEditingChange
         self.onDismiss = onDismiss
         self.fileAccess = fileAccess ?? { file in
             guard let connection = manager.connection(for: host.id), connection.isHostConnected else { throw AgentWorkflowError("The source Agent is unavailable.") }
@@ -232,6 +244,15 @@ struct RemoteOrbieConversation: View {
         return { botRoute = .init($0) }
     }
 
+    private var isPresentingRemoteEditor: Bool {
+        isEditingRemoteBot || creation != nil
+    }
+
+    private var remoteBotEditingHandler: (@MainActor (Bool) -> Void)? {
+        guard onRemoteEditingChange != nil else { return nil }
+        return { isEditingRemoteBot = $0 }
+    }
+
     var body: some View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
@@ -260,7 +281,12 @@ struct RemoteOrbieConversation: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("remote-orbie-chat")
         .onExitCommand { onDismiss?() }
+        .onChange(of: isPresentingRemoteEditor, initial: true) { _, editing in
+            onRemoteEditingChange?(editing, editingToken)
+        }
         .onDisappear {
+            isEditingRemoteBot = false
+            onRemoteEditingChange?(false, editingToken)
             operation?.cancel()
             fileTask?.cancel()
         }
@@ -271,7 +297,10 @@ struct RemoteOrbieConversation: View {
                 title: "Create Orbie"
             )
         }
-        .sheet(item: $botRoute, onDismiss: { refreshRevision += 1 }) { route in
+        .sheet(item: $botRoute, onDismiss: {
+            isEditingRemoteBot = false
+            refreshRevision += 1
+        }) { route in
             if let snapshot {
                 OrbiterBotManager(
                     route: route,
@@ -286,7 +315,8 @@ struct RemoteOrbieConversation: View {
                         supportsBrowsing: coordinator.remoteRoomStore?.hostsSupportingDirectoryBrowsing.contains(host.id) == true,
                         supportsCreation: coordinator.remoteRoomStore?.hostsSupportingDirectoryCreation.contains(host.id) == true,
                         supportsWorktrees: false
-                    )
+                    ),
+                    onEditingChange: remoteBotEditingHandler
                 ) { id in
                     select(id)
                     refreshRevision += 1

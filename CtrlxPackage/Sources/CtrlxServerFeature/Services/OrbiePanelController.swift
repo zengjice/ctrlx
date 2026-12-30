@@ -61,6 +61,7 @@ final class OrbiePanelController {
     @ObservationIgnored private var presentationGeneration: UInt64 = 0
     @ObservationIgnored private var registration: OrbieHotkeyRegistration?
     @ObservationIgnored private var registeredValue: String?
+    @ObservationIgnored private var remoteEditingTokens: [UUID: String] = [:]
     @ObservationIgnored private let settings: AppSettings
     @ObservationIgnored private let enabled: () -> Bool
     @ObservationIgnored private let isApplicationActive: () -> Bool
@@ -95,7 +96,21 @@ final class OrbiePanelController {
         registration?.cancel()
         registration = nil
         registeredValue = nil
+        remoteEditingTokens.removeAll()
         dismiss(restoreFocus: false)
+    }
+
+    var hasActiveRemoteEditing: Bool {
+        guard selectedHostID != Self.localHostID else { return false }
+        return remoteEditingTokens.values.contains(selectedHostID)
+    }
+
+    func setRemoteEditing(_ active: Bool, hostID: String, token: UUID) {
+        if active {
+            remoteEditingTokens[token] = hostID
+        } else {
+            remoteEditingTokens.removeValue(forKey: token)
+        }
     }
 
     private var origin: OrbieService.Origin?
@@ -121,7 +136,7 @@ final class OrbiePanelController {
         return isActivelyFocused
     }
 
-    func show(origin: OrbieService.Origin? = nil) {
+    func show(origin: OrbieService.Origin? = nil, focusAttachedSheet: Bool = false) {
         self.origin = origin
         if !isActivelyFocused {
             if let frontmost = frontmostApp(), frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
@@ -132,17 +147,19 @@ final class OrbiePanelController {
         }
         desiredVisible = true
         if let window {
-            display(window)
+            display(window, focusAttachedSheet: focusAttachedSheet)
         } else {
             presentWindow?()
         }
     }
 
     func toggle() {
-        if shouldDismissOnToggle {
+        if hasActiveRemoteEditing {
+            show(focusAttachedSheet: true)
+        } else if shouldDismissOnToggle, selectedHostID == Self.localHostID {
             dismiss(restoreFocus: true)
         } else {
-            show()
+            showHost(Self.localHostID, preserveConversationIfSameHost: true)
         }
     }
 
@@ -289,7 +306,15 @@ final class OrbiePanelController {
         return .init(x: visibleFrame.midX - width / 2, y: visibleFrame.midY - height / 2, width: width, height: height)
     }
 
-    private func display(_ window: NSWindow) {
+    private static func topmostAttachedSheet(of window: NSWindow) -> NSWindow? {
+        var current = window.attachedSheet
+        while let next = current?.attachedSheet {
+            current = next
+        }
+        return current
+    }
+
+    private func display(_ window: NSWindow, focusAttachedSheet: Bool = false) {
         presentationGeneration &+= 1
         let intersectsAnyScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(window.frame) }
         if !hasPositionedWindow || !intersectsAnyScreen {
@@ -308,12 +333,18 @@ final class OrbiePanelController {
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             window.alphaValue = 1
             window.makeKeyAndOrderFront(nil)
+            if focusAttachedSheet {
+                Self.topmostAttachedSheet(of: window)?.makeKeyAndOrderFront(nil)
+            }
         } else {
             let wasVisible = window.isVisible && window.alphaValue > 0.9
             if !wasVisible {
                 window.alphaValue = 0
             }
             window.makeKeyAndOrderFront(nil)
+            if focusAttachedSheet {
+                Self.topmostAttachedSheet(of: window)?.makeKeyAndOrderFront(nil)
+            }
             if wasVisible {
                 // Override any in-flight fade-out animation on rapid consecutive hotkey toggles.
                 NSAnimationContext.runAnimationGroup { context in
