@@ -172,7 +172,7 @@ struct VoiceInputDeliveryTests {
         ("mixed-main-workspace", "may/ma", true),
     ])
     func mixedLanguageDelivery(id: String, clue: String, unsafe: Bool) async throws {
-        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        guard #available(macOS 26, iOS 26, *) else { return }
         let sample = try #require(VoiceCorrectionBenchmark.samples.first { $0.id == id })
         let requests = LockIsolated(0)
         let client = VoiceCorrectionProviderClient { request in
@@ -274,7 +274,7 @@ struct VoiceInputDeliveryTests {
 
     @Test("Live updates stay in preview; the finalized result is enqueued exactly once")
     func previewThenInsert() async throws {
-        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        guard #available(macOS 26, iOS 26, *) else { return }
         let recorder = Recorder()
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
@@ -310,7 +310,7 @@ struct VoiceInputDeliveryTests {
 
     @Test("Edits or cancellation during correction drop late results", arguments: [false, true])
     func lateCorrection(_ edit: Bool) async throws {
-        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        guard #available(macOS 26, iOS 26, *) else { return }
         let recorder = Recorder(), gate = CorrectionGate()
         defer { gate.resume("") }
         try await withDependencies {
@@ -347,7 +347,7 @@ struct VoiceInputDeliveryTests {
 
     @Test("Escape cancels active dictation once and passes through when idle")
     func cancelIfPresented() async throws {
-        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        guard #available(macOS 26, iOS 26, *) else { return }
         let recorder = Recorder()
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
@@ -372,7 +372,7 @@ struct VoiceInputDeliveryTests {
 
     @Test("An old correction cannot overwrite a new recording and an unsuccessful enqueue is not retried")
     func restartAfterCancel() async throws {
-        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        guard #available(macOS 26, iOS 26, *) else { return }
         let gate = CorrectionGate()
         defer { gate.resume("") }
         try await withDependencies {
@@ -435,7 +435,7 @@ struct VoiceInputDeliveryTests {
     )
     func uncorrectedNotice(restart: Bool, flags: (debugEnabled: Bool, copyBannerEnabled: Bool)) async throws {
         let (debugEnabled, copyBannerEnabled) = flags
-        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        guard #available(macOS 26, iOS 26, *) else { return }
         let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("voice-uncorrected-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: logRoot) }
         let logClient = VoiceInputDebugLogClient.fileBacked(directory: logRoot)
@@ -499,7 +499,7 @@ struct VoiceInputDeliveryTests {
 
     @Test("Empty finalized speech never leaves an insertion notice", arguments: ["", " \n\t ", "\u{0000}\u{001B}"])
     func emptyRecording(_ transcript: String) async throws {
-        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        guard #available(macOS 26, iOS 26, *) else { return }
         let recorder = Recorder(result: .init(primaryTranscript: transcript))
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
@@ -530,7 +530,7 @@ struct VoiceInputDeliveryTests {
     )
     func originalTranscriptRecovery(flags: (debugEnabled: Bool, copyBannerEnabled: Bool), cleanup: String) async throws {
         let (debugEnabled, copyBannerEnabled) = flags
-        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        guard #available(macOS 26, iOS 26, *) else { return }
         let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("voice-recovery-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: logRoot) }
         let logClient = VoiceInputDebugLogClient.fileBacked(directory: logRoot)
@@ -644,7 +644,7 @@ struct VoiceInputDeliveryTests {
     )
     func debugReportForAllOutcomes(outcome: VoiceCorrectionResult.Outcome, delivery: (enqueued: Bool, copyBannerEnabled: Bool)) async throws {
         let (enqueued, copyBannerEnabled) = delivery
-        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        guard #available(macOS 26, iOS 26, *) else { return }
         let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("voice-outcomes-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: logRoot) }
         let logClient = VoiceInputDebugLogClient.fileBacked(directory: logRoot)
@@ -697,7 +697,7 @@ struct VoiceInputDeliveryTests {
 
     @Test("Personal words are frozen for recognition and correction, then refreshed next recording")
     func personalVocabularyRecordingSnapshot() async throws {
-        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        guard #available(macOS 26, iOS 26, *) else { return }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let client = PersonalVocabularyClient.fileBacked(url: root.appendingPathComponent("vocabulary.json"))
@@ -937,7 +937,7 @@ struct VoiceInputDeliveryTests {
 
     @Test("When correction is unavailable, delivery inserts the locally repaired transcript and logs the redacted reason")
     func unavailableCorrectionInsertsRepairedTranscriptAndLogsReason() async throws {
-        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        guard #available(macOS 26, iOS 26, *) else { return }
         let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("voice-repaired-unavailable-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: logRoot) }
         let logClient = VoiceInputDebugLogClient.fileBacked(directory: logRoot)

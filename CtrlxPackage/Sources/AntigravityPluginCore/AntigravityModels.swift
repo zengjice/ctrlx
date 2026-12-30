@@ -230,8 +230,8 @@ extension AntigravityPluginCore: AgentModelProviding {
                     arguments += ["--settings", replayJSON, "models"]
                 } else {
                     var mergedPayload: [String: Any] = ["modelProvider": "gemini"]
-                    if let rawData = replayJSON.data(using: .utf8),
-                       let parsed = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+                    if
+                       let parsed = try? JSONSerialization.jsonObject(with: Data(replayJSON.utf8)) as? [String: Any],
                        let custom = parsed["customModelsConfig"] {
                         mergedPayload["customModelsConfig"] = custom
                     }
@@ -398,8 +398,7 @@ extension AntigravityPluginCore: AgentModelProviding {
         }
         guard let lastRawSettings else { return .none }
         guard
-            let data = lastRawSettings.data(using: .utf8),
-            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            let object = try? JSONSerialization.jsonObject(with: Data(lastRawSettings.utf8)) as? [String: Any] else {
             return .unreplayable(rawValue: lastRawSettings)
         }
         // R02: Treat inline JSON containing keys outside the verified Antigravity

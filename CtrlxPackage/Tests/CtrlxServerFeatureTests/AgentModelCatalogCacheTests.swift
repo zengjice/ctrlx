@@ -263,7 +263,7 @@ struct AgentModelCatalogCacheTests {
             "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
             "", "", "", "@1", identity.serverID,
             identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
-            "$1", "", "0", "", "",
+            "$1", "", "0", "", "", "",
         ]
         let paneRow = basePaneFields.joined(separator: sep)
         let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
@@ -666,7 +666,7 @@ struct AgentModelCatalogCacheTests {
             "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
             "", "", "", "@1", identity.serverID,
             identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
-            "$1", "", "0", "", "",
+            "$1", "", "0", "", "", "",
         ]
         let paneRow = basePaneFields.joined(separator: sep)
         let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
@@ -1048,7 +1048,7 @@ struct AgentModelCatalogCacheTests {
             "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
             "", "", "", "@1", identity.serverID,
             identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
-            "$1", "", "0", "", "",
+            "$1", "", "0", "", "", "",
         ]
         let paneRow = basePaneFields.joined(separator: sep)
         let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
@@ -1195,7 +1195,7 @@ struct AgentModelCatalogCacheTests {
             "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
             "", "", "", "@1", identity.serverID,
             identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
-            "$1", "", "0", "", "",
+            "$1", "", "0", "", "", "",
         ]
         let paneRow = basePaneFields.joined(separator: sep)
         let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
@@ -1318,7 +1318,7 @@ struct AgentModelCatalogCacheTests {
             "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
             "", "", "", "@1", identity.serverID,
             identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
-            "$1", "", "0", "", "",
+            "$1", "", "0", "", "", "",
         ]
         let paneRow = basePaneFields.joined(separator: sep)
         let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
@@ -1466,7 +1466,7 @@ struct AgentModelCatalogCacheTests {
             "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
             "", "", "", "@1", identity.serverID,
             identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
-            "$1", "", "0", "", "",
+            "$1", "", "0", "", "", "",
         ]
         let paneRow = basePaneFields.joined(separator: sep)
         let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
@@ -1598,7 +1598,7 @@ struct AgentModelCatalogCacheTests {
             "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
             "", "", "", "@1", identity.serverID,
             identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
-            "$1", "", "0", "", "",
+            "$1", "", "0", "", "", "",
         ]
         let paneRow = basePaneFields.joined(separator: sep)
         let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)
@@ -1828,7 +1828,7 @@ struct AgentModelCatalogCacheTests {
             "%1", "work", "0", "0", "codex", root.path, "80", "5", "1", "", "", "dev", "1",
             "", "", "", "@1", identity.serverID,
             identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString,
-            "$1", "", "0", "", "",
+            "$1", "", "0", "", "", "",
         ]
         let paneRow = basePaneFields.joined(separator: sep)
         let singlePaneRow = (basePaneFields + ["100", "0"]).joined(separator: sep)

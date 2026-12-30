@@ -2276,7 +2276,7 @@
 
         @Test(arguments: [false, true])
         func voiceDraftSurvivesStatusRefreshButNeverFollowsAReplacement(replace: Bool) async throws {
-            guard #available(macOS 26.0, *) else { return }
+            guard #available(macOS 26, *) else { return }
             let fixture = Fixture(plugin: "antigravity")
             let recorder = VoiceRecorder()
             var text = "Kept draft"
@@ -2348,7 +2348,7 @@
             debugFlags: (debugMode: Bool, copyBanner: Bool)
         ) async throws {
             let (debugMode, copyBanner) = debugFlags
-            guard #available(macOS 26.0, *) else { return }
+            guard #available(macOS 26, *) else { return }
             let fixture = Fixture(plugin: "codex")
             let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("agent-chat-voice-\(UUID().uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: logRoot) }
@@ -2532,7 +2532,7 @@
 
         @Test
         func voiceInputHandlesDormantOrbiterEmptyTranscriptAndDisableCancellation() async throws {
-            guard #available(macOS 26.0, *) else { return }
+            guard #available(macOS 26, *) else { return }
             let fixture = Fixture(plugin: "codex")
             fixture.preferences.setBool(value: true, forKey: "debugModeEnabled")
             fixture.preferences.setBool(value: true, forKey: VoiceCorrectionSettings.debugCopyBannerKey)
@@ -2631,7 +2631,7 @@
 
         @Test
         func chatVoiceContextUsesVerifiedMessagesAndWorkingDirectoryWithoutMiningChatTerms() async throws {
-            guard #available(macOS 26.0, *) else { return }
+            guard #available(macOS 26, *) else { return }
             let messages = (1...8).map { index in
                 RichChatMessage(
                     id: UUID(),
@@ -2786,7 +2786,7 @@
 
         @Test(arguments: [false, true], [false, true])
         func voiceCancelsAndNeverDivergesDraftDuringIMEComposition(dormant: Bool, sendBeforeCommit: Bool) async throws {
-            guard #available(macOS 26.0, *) else { return }
+            guard #available(macOS 26, *) else { return }
             let fixture = Fixture(plugin: "codex")
             fixture.preferences.setBool(value: true, forKey: "debugModeEnabled")
             fixture.preferences.setBool(value: true, forKey: VoiceCorrectionSettings.debugCopyBannerKey)
@@ -2949,7 +2949,7 @@
 
         @Test
         func voiceRejectsSameTickIMELateResultAndCancelsOnManualEdit() async throws {
-            guard #available(macOS 26.0, *) else { return }
+            guard #available(macOS 26, *) else { return }
             let fixture = Fixture(plugin: "codex")
             fixture.preferences.setBool(value: true, forKey: "debugModeEnabled")
             fixture.preferences.setBool(value: true, forKey: VoiceCorrectionSettings.debugCopyBannerKey)
