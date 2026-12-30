@@ -715,6 +715,7 @@
                 let windowFilter = p["window_id"]?.stringValue
                 let paneFilter = p["pane_id"]?.stringValue
                 let panes = transport.panes().filter { pane in
+                    guard !pane.sessionName.isEmpty else { return false }
                     if let windowFilter {
                         return matchesWindow(pane, windowID: windowFilter)
                     }
@@ -1171,7 +1172,7 @@
                     targetWindowID = explicitWindow
                     targetPaneID = transport.panes().first(where: { matchesWindow($0, windowID: explicitWindow) })?.paneId ?? ""
                 } else if let explicitPane, !explicitPane.isEmpty {
-                    guard let pane = transport.paneState(explicitPane) else {
+                    guard let pane = transport.paneState(explicitPane), !pane.sessionName.isEmpty else {
                         throw APIError.notFound("Remote pane '\(explicitPane)' not found in cached state.")
                     }
                     targetWindowID = pane.windowId
@@ -2389,7 +2390,8 @@
         }
 
         private static func matchesWindow(_ pane: PaneState, windowID: String) -> Bool {
-            pane.stableWindowId == windowID || pane.windowId == windowID || pane.tmuxWindowId == windowID
+            guard !pane.sessionName.isEmpty else { return false }
+            return pane.stableWindowId == windowID || pane.windowId == windowID || pane.tmuxWindowId == windowID
         }
 
         private static func decodeHex(_ hex: String) -> Data? {

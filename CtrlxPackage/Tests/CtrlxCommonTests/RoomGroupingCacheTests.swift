@@ -28,6 +28,7 @@ struct RoomGroupingCacheTests {
 
         #expect(store.windows(for: "host").map(\.sessionName) == ["experience-model"])
         #expect(store.rooms(for: "host").map(\.sessionName) == ["experience-model"])
+        #expect(store.panes(for: "host").map(\.paneId) == ["%1"])
         #expect(store.room(named: "", hostId: "host") == nil)
         #expect(store.room(named: "experience-model", hostId: "host")?.agentSession?.state == .idle)
         #expect(store.paneState(for: "%99", hostId: "host")?.agentSession?.state == .working)
@@ -35,6 +36,7 @@ struct RoomGroupingCacheTests {
         pending.sessionName = "new-work"
         store.handleStateUpdate(.init(pairId: "host", paneStates: ["%1": real, "%99": pending]))
         #expect(store.rooms(for: "host").map(\.sessionName) == ["experience-model", "new-work"])
+        #expect(Set(store.panes(for: "host").map(\.paneId)) == ["%1", "%99"])
         #expect(store.room(named: "new-work", hostId: "host")?.agentSession?.state == .working)
     }
 

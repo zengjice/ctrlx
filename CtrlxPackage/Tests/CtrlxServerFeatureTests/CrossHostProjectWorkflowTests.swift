@@ -5731,6 +5731,297 @@ struct CrossHostProjectWorkflowTests {
         #expect(okInstance.modelSnapshot?.models.map(\.id) == ["model-b"])
     }
 
+    @Test("Remote Agent stays online in MacProjectRouteResolver and CLIRemoteHostBridge after agentSession attaches")
+    @MainActor
+    func remoteAgentStaysOnlineInProjectRoutesAndCLIBridgeAfterPluginAttaches() async {
+        await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+        } operation: {
+            let coordinator = AppCoordinator()
+            let remoteStore = RoomStore()
+            coordinator.remoteRoomStore = remoteStore
+
+            let officePairID = "pair-office"
+            let officeHostID = UUID()
+            let officeHost = PairedHost(
+                id: officePairID,
+                hostName: "Office",
+                username: "dev",
+                partnerPublicKey: "pub-office",
+                partnerPublicKeyId: "kid-office"
+            )
+            coordinator.settings.addHostPairing(officeHost)
+
+            let officeIdentity = WorkspacePaneIdentity(
+                serverID: "srv-office",
+                sessionID: UUID(),
+                windowID: UUID(),
+                paneID: UUID()
+            )
+            let project = WorkspaceProject(
+                name: "test project",
+                members: [
+                    WorkspaceProjectMember(hostID: officeHostID, paneID: officeIdentity.paneID),
+                ]
+            )
+
+            // 1. Fresh remote pane before Agent plugin attaches agentSession: resolves Online.
+            let initialPane = PaneState(
+                paneId: "%1",
+                target: "office-room:0.0",
+                sessionName: "office-room",
+                windowIndex: 0,
+                tmuxWindowId: "@1",
+                command: "zsh",
+                currentPath: "/Users/dev/repo",
+                isActive: true,
+                windowName: "office-agent",
+                isWindowActive: true,
+                workspaceIdentity: officeIdentity
+            )
+            let initialState = SessionStateMessage(
+                pairId: officePairID,
+                paneStates: ["%1": initialPane],
+                workspaceIdentity: WorkspaceIdentityScope(hostID: officeHostID, serverID: "srv-office")
+            )
+            remoteStore.handleStateUpdate(initialState)
+
+            let initialRoutes = MacProjectRouteResolver.routes(
+                for: project,
+                coordinator: coordinator,
+                tmuxService: coordinator.tmuxService,
+                windowManager: coordinator.windowManager,
+                settings: coordinator.settings,
+                isHostConnected: { $0 == officePairID }
+            )
+            #expect(initialRoutes.count == 1)
+            #expect(initialRoutes[0].isOnline)
+            #expect(initialRoutes[0].title == "office-agent")
+
+            // 2. Agent plugin attaches agentSession (working + open permission form).
+            //    MacProjectRouteResolver must keep the remote Agent Online rather than flipping
+            //    to "Offline Agent" / "Not running on Office".
+            var attachedPane = initialPane
+            attachedPane.command = "codex"
+            attachedPane.agentSession = AgentSession(
+                paneId: "%1",
+                pluginID: "codex",
+                state: .awaitingPermission(
+                    PermissionRequest(title: "Run test", description: "Allow swift test?"),
+                    requestID: "req-office-1"
+                )
+            )
+            let attachedState = SessionStateMessage(
+                pairId: officePairID,
+                paneStates: ["%1": attachedPane],
+                workspaceIdentity: WorkspaceIdentityScope(hostID: officeHostID, serverID: "srv-office")
+            )
+            remoteStore.handleStateUpdate(attachedState)
+
+            let attachedRoutes = MacProjectRouteResolver.routes(
+                for: project,
+                coordinator: coordinator,
+                tmuxService: coordinator.tmuxService,
+                windowManager: coordinator.windowManager,
+                settings: coordinator.settings,
+                isHostConnected: { $0 == officePairID }
+            )
+            #expect(attachedRoutes.count == 1)
+            #expect(attachedRoutes[0].isOnline)
+            #expect(attachedRoutes[0].title == "office-agent")
+            #expect(attachedRoutes[0].subtitle == "office-room")
+            #expect(attachedRoutes[0].pluginID == "codex")
+            #expect(attachedRoutes[0].needsAttention)
+
+            // 3. Disconnecting Office transitions the route cleanly to offline (both transient
+            //    connectivity drop and production clearRooms(for:) cache teardown), and reconnect recovers.
+            let disconnectedRoutes = MacProjectRouteResolver.routes(
+                for: project,
+                coordinator: coordinator,
+                tmuxService: coordinator.tmuxService,
+                windowManager: coordinator.windowManager,
+                settings: coordinator.settings,
+                isHostConnected: { _ in false }
+            )
+            #expect(disconnectedRoutes.count == 1)
+            #expect(!disconnectedRoutes[0].isOnline)
+            #expect(disconnectedRoutes[0].subtitle == "Office offline")
+
+            remoteStore.clearRooms(for: officePairID)
+            #expect(remoteStore.panes(for: officePairID).isEmpty)
+            let clearedRoutes = MacProjectRouteResolver.routes(
+                for: project,
+                coordinator: coordinator,
+                tmuxService: coordinator.tmuxService,
+                windowManager: coordinator.windowManager,
+                settings: coordinator.settings,
+                isHostConnected: { _ in false }
+            )
+            #expect(clearedRoutes.count == 1)
+            #expect(!clearedRoutes[0].isOnline)
+            #expect(clearedRoutes[0].hostDisplayName == "Unpaired / Offline Host")
+            #expect(clearedRoutes[0].subtitle == "Host unavailable on this Mac")
+
+            remoteStore.handleStateUpdate(attachedState)
+            let reconnectedRoutes = MacProjectRouteResolver.routes(
+                for: project,
+                coordinator: coordinator,
+                tmuxService: coordinator.tmuxService,
+                windowManager: coordinator.windowManager,
+                settings: coordinator.settings,
+                isHostConnected: { $0 == officePairID }
+            )
+            #expect(reconnectedRoutes.count == 1)
+            #expect(reconnectedRoutes[0].isOnline)
+            #expect(reconnectedRoutes[0].title == "office-agent")
+            #expect(reconnectedRoutes[0].subtitle == "office-room")
+            #expect(reconnectedRoutes[0].pluginID == "codex")
+            #expect(reconnectedRoutes[0].needsAttention)
+
+            // 4. CLIRemoteHostBridge exposes confirmed remote Agent panes & forms, while omitting
+            //    placeholder panes created by incremental agent status before tmux metadata arrives.
+            let bridgeTransport = CLIRemoteHostBridge.Transport(
+                pairID: officePairID,
+                hostName: officeHost.displayName,
+                state: attachedState,
+                hasReceivedState: { remoteStore.hasReceivedState(for: officePairID) },
+                rooms: { remoteStore.rooms(for: officePairID) },
+                roomNamed: { remoteStore.room(named: $0, hostId: officePairID) },
+                windows: { remoteStore.windows(for: officePairID) },
+                panes: { remoteStore.panes(for: officePairID) },
+                paneState: { remoteStore.paneState(for: $0, hostId: officePairID) },
+                projects: { remoteStore.projects(for: officePairID) },
+                sendCommand: { _, _, _ in CommandResponseMessage(commandId: UUID(), success: true) },
+                submitAgentResponse: { _, _, _, _ in true }
+            )
+            let authorizer = coordinator.makeCLICallerAuthorizer()
+
+            // Incremental status for %99 arrives before SessionState metadata.
+            remoteStore.handleAgentStatus(AgentSessionStatusMessage(
+                pairId: officePairID,
+                sessionId: "%99",
+                pluginId: "codex",
+                state: .working,
+                timestamp: Date()
+            ))
+            #expect(remoteStore.paneState(for: "%99", hostId: officePairID)?.agentSession?.state == .working)
+
+            let paneListBeforeMetadata = await CLIRemoteHostBridge.handle(
+                JSONRPCRequest(id: "pane-list-1", method: "pane.list", params: ["host": .string(officePairID)]),
+                transport: bridgeTransport,
+                peer: nil,
+                authorizer: authorizer
+            )
+            #expect(paneListBeforeMetadata.error == nil)
+            let panesBeforeMetadata = paneListBeforeMetadata.result?["panes"]?.arrayValue ?? []
+            #expect(panesBeforeMetadata.compactMap { $0.objectValue?["id"]?.stringValue } == ["%1"])
+
+            // Even a direct transport carrying a metadata-less placeholder must not leak ":0" via pane.list / matchesWindow.
+            let placeholderPane = PaneState(
+                paneId: "%99",
+                agentSession: AgentSession(paneId: "%99", pluginID: "codex", state: .working)
+            )
+            let rawPlaceholderTransport = CLIRemoteHostBridge.Transport(
+                pairID: officePairID,
+                hostName: officeHost.displayName,
+                state: attachedState,
+                hasReceivedState: { true },
+                rooms: { remoteStore.rooms(for: officePairID) },
+                roomNamed: { remoteStore.room(named: $0, hostId: officePairID) },
+                windows: { remoteStore.windows(for: officePairID) },
+                panes: { [attachedPane, placeholderPane] },
+                paneState: { $0 == "%99" ? placeholderPane : attachedPane },
+                projects: { [] },
+                sendCommand: { _, _, _ in CommandResponseMessage(commandId: UUID(), success: true) },
+                submitAgentResponse: { _, _, _, _ in true }
+            )
+            let rawUnfilteredResponse = await CLIRemoteHostBridge.handle(
+                JSONRPCRequest(id: "pane-list-placeholder-all", method: "pane.list", params: ["host": .string(officePairID)]),
+                transport: rawPlaceholderTransport,
+                peer: nil,
+                authorizer: authorizer
+            )
+            #expect(rawUnfilteredResponse.error == nil)
+            let rawUnfilteredPanes = rawUnfilteredResponse.result?["panes"]?.arrayValue ?? []
+            #expect(rawUnfilteredPanes.compactMap { $0.objectValue?["id"]?.stringValue } == ["%1"])
+
+            let rawFilteredResponse = await CLIRemoteHostBridge.handle(
+                JSONRPCRequest(
+                    id: "pane-list-placeholder-window",
+                    method: "pane.list",
+                    params: ["host": .string(officePairID), "window_id": .string(":0")]
+                ),
+                transport: rawPlaceholderTransport,
+                peer: nil,
+                authorizer: authorizer
+            )
+            #expect(rawFilteredResponse.error == nil)
+            let rawFilteredPanes = rawFilteredResponse.result?["panes"]?.arrayValue ?? []
+            #expect(rawFilteredPanes.isEmpty)
+
+            let placeholderProcessResponse = await CLIRemoteHostBridge.handle(
+                JSONRPCRequest(
+                    id: "pane-processes-placeholder",
+                    method: "pane.processes",
+                    params: ["host": .string(officePairID), "pane_id": .string("%99")]
+                ),
+                transport: rawPlaceholderTransport,
+                peer: nil,
+                authorizer: authorizer
+            )
+            #expect(placeholderProcessResponse.error != nil)
+
+            let formListResponse = await CLIRemoteHostBridge.handle(
+                JSONRPCRequest(id: "form-list-1", method: "agent.form.list", params: ["host": .string(officePairID)]),
+                transport: bridgeTransport,
+                peer: nil,
+                authorizer: authorizer
+            )
+            #expect(formListResponse.error == nil)
+            let forms = formListResponse.result?["forms"]?.arrayValue ?? []
+            #expect(forms.count == 1)
+            #expect(forms.first?.objectValue?["pane_id"]?.stringValue == "%1")
+            #expect(forms.first?.objectValue?["request_id"]?.stringValue == "req-office-1")
+
+            // Once full tmux metadata arrives for %99, remote pane.list exposes both panes with real metadata.
+            let confirmedPane99 = PaneState(
+                paneId: "%99",
+                target: "office-room:1.0",
+                sessionName: "office-room",
+                windowIndex: 1,
+                tmuxWindowId: "@2",
+                command: "codex",
+                currentPath: "/Users/dev/repo",
+                width: 120,
+                height: 40,
+                isActive: false,
+                windowName: "office-agent-2",
+                isWindowActive: false,
+                agentSession: AgentSession(paneId: "%99", pluginID: "codex", state: .working)
+            )
+            remoteStore.handleStateUpdate(SessionStateMessage(
+                pairId: officePairID,
+                paneStates: ["%1": attachedPane, "%99": confirmedPane99],
+                workspaceIdentity: WorkspaceIdentityScope(hostID: officeHostID, serverID: "srv-office")
+            ))
+            let paneListAfterMetadata = await CLIRemoteHostBridge.handle(
+                JSONRPCRequest(id: "pane-list-2", method: "pane.list", params: ["host": .string(officePairID)]),
+                transport: bridgeTransport,
+                peer: nil,
+                authorizer: authorizer
+            )
+            #expect(paneListAfterMetadata.error == nil)
+            let panesAfterMetadata = paneListAfterMetadata.result?["panes"]?.arrayValue ?? []
+            #expect(Set(panesAfterMetadata.compactMap { $0.objectValue?["id"]?.stringValue }) == ["%1", "%99"])
+            let pane99Info = panesAfterMetadata.first { $0.objectValue?["id"]?.stringValue == "%99" }?.objectValue
+            #expect(pane99Info?["window_id"]?.stringValue == "office-room:1")
+            #expect(pane99Info?["width"]?.intValue == 120)
+            #expect(pane99Info?["height"]?.intValue == 40)
+        }
+    }
+
     // MARK: - Test Helpers
 
     private actor SuspensionGate {

@@ -149,4 +149,99 @@ struct WorkspaceProjectRouteTests {
         #expect(!store.isReadOnlyCache)
         #expect(store.offlineReadOnlyBannerText == nil)
     }
+
+    @Test("RoomStore.panes(for:) retains remote panes after agentSession attaches while keeping host isolation")
+    func roomStorePanesForHostIncludesAgentSessions() {
+        let store = RoomStore()
+        let officeHostID = UUID()
+        let officeIdentity = WorkspacePaneIdentity(
+            serverID: "srv-office",
+            sessionID: UUID(),
+            windowID: UUID(),
+            paneID: UUID()
+        )
+        let plainIdentity = WorkspacePaneIdentity(
+            serverID: "srv-office",
+            sessionID: officeIdentity.sessionID,
+            windowID: UUID(),
+            paneID: UUID()
+        )
+        let otherHostIdentity = WorkspacePaneIdentity(
+            serverID: "srv-other",
+            sessionID: UUID(),
+            windowID: UUID(),
+            paneID: UUID()
+        )
+
+        // Initially pane %1 has no agentSession yet (freshly launched terminal before plugin attaches).
+        let initialPane = PaneState(
+            paneId: "%1",
+            target: "office-room:0.0",
+            sessionName: "office-room",
+            command: "zsh",
+            currentPath: "/Users/office/repo",
+            isActive: true,
+            windowName: "office-agent",
+            isWindowActive: true,
+            workspaceIdentity: officeIdentity
+        )
+        let plainPane = PaneState(
+            paneId: "%2",
+            target: "office-room:1.0",
+            sessionName: "office-room",
+            command: "zsh",
+            currentPath: "/Users/office/repo",
+            isActive: false,
+            windowName: "shell",
+            isWindowActive: false,
+            workspaceIdentity: plainIdentity
+        )
+        let otherHostPane = PaneState(
+            paneId: "%1",
+            target: "other:0.0",
+            sessionName: "other",
+            command: "codex",
+            currentPath: "/Users/other/repo",
+            isActive: true,
+            windowName: "other-agent",
+            isWindowActive: true,
+            agentSession: AgentSession(paneId: "%1", pluginID: "codex", state: .idle),
+            workspaceIdentity: otherHostIdentity
+        )
+
+        store.handleStateUpdate(SessionStateMessage(
+            pairId: "pair-office",
+            paneStates: ["%1": initialPane, "%2": plainPane],
+            workspaceIdentity: WorkspaceIdentityScope(hostID: officeHostID, serverID: "srv-office")
+        ))
+        store.handleStateUpdate(SessionStateMessage(
+            pairId: "pair-other",
+            paneStates: ["%1": otherHostPane],
+            workspaceIdentity: WorkspaceIdentityScope(hostID: UUID(), serverID: "srv-other")
+        ))
+
+        #expect(store.panes(for: "pair-office").contains { $0.workspaceIdentity?.paneID == officeIdentity.paneID })
+        #expect(store.panes(for: "pair-office").count == 2)
+        #expect(store.plainTerminalPanes.count == 2)
+
+        // Once the Agent plugin attaches agentSession on Office, panes(for:) must STILL return %1
+        // so Project routes (Mac/iOS) and remote CLI lookups do not flip the live Agent to offline.
+        var attachedPane = initialPane
+        attachedPane.command = "codex"
+        attachedPane.agentSession = AgentSession(paneId: "%1", pluginID: "codex", state: .working)
+        store.handleStateUpdate(SessionStateMessage(
+            pairId: "pair-office",
+            paneStates: ["%1": attachedPane, "%2": plainPane],
+            workspaceIdentity: WorkspaceIdentityScope(hostID: officeHostID, serverID: "srv-office")
+        ))
+
+        let officePanes = store.panes(for: "pair-office")
+        let matched = officePanes.first { $0.workspaceIdentity?.paneID == officeIdentity.paneID }
+        #expect(officePanes.count == 2)
+        #expect(matched?.agentSession?.pluginID == "codex")
+        #expect(matched?.agentSession?.state == .working)
+        #expect(!officePanes.contains { $0.workspaceIdentity?.paneID == otherHostIdentity.paneID })
+        // plainTerminalPanes continues to return only non-agent panes.
+        #expect(store.plainTerminalPanes.map(\.paneId) == ["%2"])
+    }
 }

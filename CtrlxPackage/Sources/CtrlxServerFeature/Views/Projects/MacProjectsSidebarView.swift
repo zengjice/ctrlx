@@ -12,7 +12,8 @@
             coordinator: AppCoordinator,
             tmuxService: TmuxService,
             windowManager: MirrorWindowManager,
-            settings: AppSettings
+            settings: AppSettings,
+            isHostConnected: ((String) -> Bool)? = nil
         ) -> [ProjectPaneRoute] {
             let store = coordinator.workspaceProjectStore
             let localHostID = store.allowsLocalHostForProjects() ? coordinator.workspaceRecovery?.hostID : nil
@@ -70,7 +71,7 @@
                 }
 
                 if let host = pairByHostID[member.hostID] {
-                    let isConnected = connectionManager?.connection(for: host.id)?.isHostConnected == true
+                    let isConnected = isHostConnected?(host.id) ?? (connectionManager?.connection(for: host.id)?.isHostConnected == true)
                     let pane = remoteStore?.panes(for: host.id).first { $0.workspaceIdentity?.paneID == member.paneID }
                     let window = pane.flatMap { livePane in
                         remoteStore?.windows(for: host.id).first { $0.panes.contains { $0.paneId == livePane.paneId } }

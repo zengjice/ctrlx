@@ -287,10 +287,10 @@ final public class RoomStore {
             }
     }
 
-    /// Get plain terminal panes (no agent session) for a specific host
+    /// Get all confirmed panes (agent sessions and plain terminals with tmux metadata) for a specific host
     public func panes(for hostId: String) -> [PaneState] {
         paneStates
-            .filter { $0.key.pairId == hostId && $0.value.agentSession == nil }
+            .filter { $0.key.pairId == hostId && !$0.value.sessionName.isEmpty }
             .map(\.value)
     }
 
