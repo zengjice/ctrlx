@@ -87,6 +87,15 @@ enum AgentWorkflowRetryPolicy {
             of: /(?:\(\s*code\s*[:=]?\s*|\bcode"?\s*[:=]\s*)"?(\d{3})\b/
         ).compactMap { Int($0.output.1) })
         let exclusionCodes = statusCodes.union(genericCodes)
+        if exclusionCodes.contains(404) {
+            guard
+                enabledRules.contains(.antigravityNotFound),
+                !exclusionCodes.contains(where: { (400...499).contains($0) && $0 != 404 }),
+                Self.matchesAntigravityNotFound(text) else {
+                return nil
+            }
+            return .antigravityNotFound
+        }
         let locationError = text.contains("failed_precondition (code 400): user location is not supported for the api use")
         let location = enabledRules.contains(.antigravityLocation) && locationError
         guard !exclusionCodes.contains(where: { (400...499).contains($0) && $0 != 408 && $0 != 429 && !($0 == 400 && location) }) else { return nil }
@@ -120,9 +129,17 @@ enum AgentWorkflowRetryPolicy {
                 ["rate limit", "rate_limit", "too many requests"].contains(where: text.contains) || statusCodes.contains(429)
             case .antigravityNetwork:
                 text.contains("there was a network issue connecting to the server")
+            case .antigravityNotFound:
+                false
             case .antigravityLocation:
                 location
             }
         }
+    }
+
+    private static func matchesAntigravityNotFound(_ text: String) -> Bool {
+        text.wholeMatch(
+            of: /^(?:(?:\u{26A0}\u{FE0F}|\u{26A0}\u{FE0E}|\u{26A0}|\u{25B3})\s*)?(?:(?:agent executor error|generating and executing|pre-invocation hook:\s*context summarization|request failed|error sending request|http(?:\/\d(?:\.\d)?)?\s+404(?:\s+not found)?):\s*)*not_found \(code 404\): requested entity was not found\.?(?:\s+error id:\s*[a-z0-9][a-z0-9_-]*\.?)?$/
+        ) != nil
     }
 }

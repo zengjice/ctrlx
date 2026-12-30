@@ -67,21 +67,26 @@ struct WorkflowSettingsTests {
             let settings = AppSettings()
             #expect(settings.enabledWorkflowRetryRules == AgentWorkflowRetryRule.defaultEnabled)
             #expect(settings.isWorkflowRetryEnabled(.antigravityNetwork))
+            #expect(settings.isWorkflowRetryEnabled(.antigravityNotFound))
             #expect(!settings.isWorkflowRetryEnabled(.antigravityLocation))
             settings.setWorkflowRetryEnabled(false, for: .connection)
+            settings.setWorkflowRetryEnabled(false, for: .antigravityNotFound)
             settings.setWorkflowRetryEnabled(true, for: .antigravityLocation)
             settings.workflowRetryRuleOverrides["future-rule"] = false
 
             let reopened = AppSettings()
             #expect(!reopened.isWorkflowRetryEnabled(.connection))
+            #expect(!reopened.isWorkflowRetryEnabled(.antigravityNotFound))
             #expect(reopened.isWorkflowRetryEnabled(.timeout))
             #expect(reopened.isWorkflowRetryEnabled(.antigravityLocation))
             #expect(reopened.workflowRetryRuleOverrides["future-rule"] == false)
             let data = try #require(preferences.data(AppSettings.Keys.workflowRetryRuleOverrides.rawValue))
             #expect(try JSONDecoder().decode([String: Bool].self, from: data)["connection"] == false)
+            #expect(try JSONDecoder().decode([String: Bool].self, from: data)["antigravityNotFound"] == false)
 
             reopened.workflowRetryRuleOverrides = [:]
             #expect(AppSettings().enabledWorkflowRetryRules == AgentWorkflowRetryRule.defaultEnabled)
+            #expect(AppSettings().isWorkflowRetryEnabled(.antigravityNotFound))
         }
     }
 
@@ -95,6 +100,32 @@ struct WorkflowSettingsTests {
                 settings.setWorkflowRetryEnabled(false, for: rule)
             }
             #expect(AppSettings().enabledWorkflowRetryRules.isEmpty)
+        }
+    }
+
+    @Test("D2: Upgrading an install where all legacy retry rules were disabled enables antigravityNotFound by default without changing legacy choices")
+    func upgradeFromAllLegacyRulesDisabledEnablesAntigravityNotFoundByDefault() throws {
+        let preferences = PreferencesService.inMemory()
+        let legacyDisabled: [String: Bool] = [
+            "connection": false,
+            "timeout": false,
+            "temporaryService": false,
+            "rateLimit": false,
+            "antigravityNetwork": false,
+            "antigravityLocation": false,
+        ]
+        try preferences.setData(JSONEncoder().encode(legacyDisabled), AppSettings.Keys.workflowRetryRuleOverrides.rawValue)
+        withDependencies {
+            $0[PreferencesService.self] = preferences
+        } operation: {
+            let settings = AppSettings()
+            #expect(settings.enabledWorkflowRetryRules == [.antigravityNotFound])
+            #expect(settings.isWorkflowRetryEnabled(.antigravityNotFound))
+            #expect(settings.workflowRetryLimit(for: .antigravityNotFound) == 3)
+            #expect(settings.workflowRetryAgentTypes(for: .antigravityNotFound) == nil)
+            for legacy in AgentWorkflowRetryRule.allCases where legacy != .antigravityNotFound {
+                #expect(!settings.isWorkflowRetryEnabled(legacy))
+            }
         }
     }
 

@@ -1456,4 +1456,69 @@ struct AgentWorkflowServiceTests {
         #expect(recovered.runs[0].status == .running && recovered.runs[0].issue == nil)
         #expect(f.backend.scheduled == [run.id])
     }
+
+    @Test("AC3 / D2: Antigravity NOT_FOUND (code 404) retries by default with independent per-rule limit and preflight recheck")
+    func antigravityNotFoundRetriesByDefaultWithIndependentLimitAndPreflightRecheck() async throws {
+        let clock = LockIsolated(now)
+        let configuration = LockIsolated(AgentWorkflowRetryConfiguration(limitsByRule: [
+            AgentWorkflowRetryRule.antigravityNotFound.rawValue: 1,
+            AgentWorkflowRetryRule.antigravityNetwork.rawValue: 1,
+        ]))
+        let f = try await fixture(clock: { clock.value }, pluginID: "antigravity", retryConfiguration: { configuration.value })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+
+        // 1) Target 404 error retries after 10s backoff using default-enabled antigravityNotFound rule.
+        let screenshotError = "⚠ NOT_FOUND (code 404): Requested entity was not found.\nError ID: 29945f17-9ab5-4d5c-8886-22bcf8d73299-5099"
+        _ = try await failEntry(f, runID: run.id, reason: screenshotError, at: clock.value)
+        try await f.service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await f.service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status == .running)
+        #expect(f.backend.scheduled.count == 2)
+
+        // 2) Independent per-rule budget: an antigravityNetwork failure still gets its own retry attempt (1/1).
+        _ = try await failEntry(f, runID: run.id, reason: AgentWorkflowRetryPolicyTests.agyEOF, at: clock.value)
+        try await f.service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await f.service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status == .running)
+        #expect(f.backend.scheduled.count == 3)
+
+        // 3) Second antigravityNotFound in the same round exceeds its limit (1) and stays paused with rule title.
+        _ = try await failEntry(f, runID: run.id, reason: AgentWorkflowRetryPolicyTests.agyNotFound, at: clock.value)
+        try await f.service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(30) }
+        try await f.service.checkActiveRuns()
+        let pausedAtLimit = try #require(await f.store.snapshot().runs.first { $0.id == run.id })
+        #expect(pausedAtLimit.status == .paused)
+        #expect(f.backend.scheduled.count == 3)
+        if case let .blocked(message) = AgentWorkflowRetryPolicy.decision(in: pausedAtLimit, configuration: configuration.value) {
+            #expect(message == "Automatic retry limit reached for Entity not found in this round. Continue manually.")
+        } else {
+            Issue.record("Expected limit-reached block for Entity not found")
+        }
+
+        // 4) Raising limit to 2 schedules a retry, but disabling or narrowing scope during preflight cancels it; restoring retries.
+        configuration.withValue { $0.limitsByRule[AgentWorkflowRetryRule.antigravityNotFound.rawValue] = 2 }
+        try await f.service.checkActiveRuns()
+        let narrowAt = f.backend.scans + 2
+        f.backend.beforeScan = {
+            if f.backend.scans == narrowAt {
+                configuration.withValue { $0.agentTypesByRule[AgentWorkflowRetryRule.antigravityNotFound.rawValue] = ["codex"] }
+            }
+        }
+        clock.withValue { $0 = $0.addingTimeInterval(30) }
+        try await f.service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status == .paused)
+        #expect(f.backend.scheduled.count == 3)
+
+        f.backend.beforeScan = nil
+        configuration.withValue { $0.agentTypesByRule[AgentWorkflowRetryRule.antigravityNotFound.rawValue] = ["antigravity"] }
+        try await f.service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(30) }
+        try await f.service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status == .running)
+        #expect(f.backend.scheduled.count == 4)
+    }
 }
