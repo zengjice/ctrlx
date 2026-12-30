@@ -1670,4 +1670,454 @@ struct AntigravityNativeRenameTests {
             }
         }
     }
+
+    @Test(
+        "Real revoked vnode FD in the target process does not break presence or daemon discovery while preserving dual-lock, competing-lock, and session-switch guards",
+        arguments: ["unique-lock", "dual-lock", "competing-lock"]
+    )
+    func revokedVnodeFDInSameProcessPreservesPresenceAndDaemonDiscovery(scenario: String) throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctrlx-agy-revoked-vnode-\(UUID())")
+            .resolvingSymlinksInPath()
+        let daemonDir = root.appendingPathComponent("antigravity-cli/daemon")
+        let presenceDir = root.appendingPathComponent("antigravity-cli/presence")
+        try FileManager.default.createDirectory(at: daemonDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: presenceDir, withIntermediateDirectories: true)
+        try #require(chmod(daemonDir.path, 0o700) == 0)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let convA = UUID().uuidString.lowercased()
+        let convB = UUID().uuidString.lowercased()
+        let lockAPath = presenceDir.appendingPathComponent("\(convA).lock").path
+        let lockBPath = presenceDir.appendingPathComponent("\(convB).lock").path
+
+        let helperScript = """
+        import ctypes, ctypes.util, fcntl, os, pty, socket, sys
+        scenario, lock_a, lock_b = sys.argv[1], sys.argv[2], sys.argv[3]
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(4)
+        port = sock.getsockname()[1]
+
+        fd_a = os.open(lock_a, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd_a, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if scenario == "competing-lock":
+            # Retain sticky FHASLOCK on fd_a after releasing so a competing holder owns the lock.
+            fcntl.flock(fd_a, fcntl.LOCK_UN)
+        fd_b = None
+        if scenario == "dual-lock":
+            fd_b = os.open(lock_b, os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd_b, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        master, slave = pty.openpty()
+        slave_name = os.ttyname(slave)
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        libc.revoke.argtypes = [ctypes.c_char_p]
+        libc.revoke.restype = ctypes.c_int
+        if libc.revoke(slave_name.encode()) != 0:
+            raise OSError(ctypes.get_errno(), "revoke failed")
+
+        sys.stdout.write(f"{port} {slave}\\n")
+        sys.stdout.flush()
+        sys.stdin.read()
+        """
+
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        child.arguments = ["-c", helperScript, scenario, lockAPath, lockBPath]
+        let outPipe = Pipe()
+        let inPipe = Pipe()
+        child.standardOutput = outPipe
+        child.standardInput = inPipe
+        try child.run()
+        defer {
+            try? inPipe.fileHandleForWriting.close()
+            if child.isRunning {
+                child.terminate()
+                child.waitUntilExit()
+            }
+        }
+
+        var readyLine = Data()
+        while let byte = try outPipe.fileHandleForReading.read(upToCount: 1), !byte.isEmpty, byte != Data([10]) {
+            readyLine.append(byte)
+        }
+        let tokens = try #require(String(bytes: readyLine, encoding: .utf8))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: " ")
+        try #require(tokens.count == 2)
+        let port = try #require(UInt16(tokens[0]))
+        let revokedFD = try #require(Int32(tokens[1]))
+
+        var competingFD: Int32 = -1
+        if scenario == "competing-lock" {
+            competingFD = Darwin.open(lockAPath, O_RDWR | O_CLOEXEC)
+            try #require(competingFD >= 0)
+            try #require(flock(competingFD, LOCK_EX | LOCK_NB) == 0)
+        }
+        defer {
+            if competingFD >= 0 {
+                Darwin.close(competingFD)
+            }
+        }
+
+        let childPID = child.processIdentifier
+        let childPIDText = String(childPID)
+        let childRuntimeID = try #require(AntigravityDaemonDiscovery.processRuntimeID(pid: childPID))
+
+        // Confirm the kernel really reports ENOENT on BOTH native queries for the revoked FD.
+        var pathInfo = vnode_fdinfowithpath()
+        let pathInfoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+        errno = 0
+        let pathRead = proc_pidfdinfo(childPID, revokedFD, PROC_PIDFDVNODEPATHINFO, &pathInfo, pathInfoSize)
+        let pathErrno = errno
+        #expect(pathRead == 0)
+        #expect(pathErrno == ENOENT)
+
+        var vnodeInfo = vnode_fdinfo()
+        let vnodeInfoSize = Int32(MemoryLayout<vnode_fdinfo>.size)
+        errno = 0
+        let vnodeRead = proc_pidfdinfo(childPID, revokedFD, PROC_PIDFDVNODEINFO, &vnodeInfo, vnodeInfoSize)
+        let vnodeErrno = errno
+        #expect(vnodeRead == 0)
+        #expect(vnodeErrno == ENOENT)
+
+        let csrfToken = "revoked-csrf-\(UUID().uuidString)"
+        let discoveryURL = daemonDir.appendingPathComponent("cli_\(port).json")
+        let discoveryJSON: [String: Any] = [
+            "pid": Int(childPID),
+            "httpsPort": 0,
+            "httpPort": Int(port),
+            "lsVersion": "1.6.4",
+            "csrfToken": csrfToken,
+            "subclientType": "cli",
+        ]
+        try JSONSerialization.data(withJSONObject: discoveryJSON).write(to: discoveryURL)
+        try #require(chmod(discoveryURL.path, 0o600) == 0)
+
+        let expectedEndpoint = try #require(AntigravityLSEndpoint(address: "127.0.0.1:\(port)", csrfToken: csrfToken))
+        let livePresence = AntigravityDaemonDiscovery.livePresenceOwnership(
+            processID: childPIDText,
+            runtimeID: childRuntimeID,
+            configurationRoot: root.path
+        )
+        let launchPresence = AntigravityDaemonDiscovery.livePresenceOwnershipAtLaunch(
+            processID: childPIDText,
+            runtimeID: childRuntimeID,
+            configurationRoot: root.path
+        )
+        let discovered = AntigravityDaemonDiscovery.discover(
+            processID: childPIDText,
+            runtimeID: childRuntimeID,
+            conversationID: convA,
+            configurationRoot: root.path
+        )
+        let verifiedAtLaunch = AntigravityDaemonDiscovery.verifyAtLaunch(
+            processID: childPIDText,
+            runtimeID: childRuntimeID,
+            conversationID: convA,
+            configurationRoot: root.path,
+            endpoint: expectedEndpoint
+        )
+
+        if scenario == "unique-lock" {
+            #expect(livePresence == .verified(convA))
+            #expect(launchPresence == .verified(convA))
+            #expect(discovered == .found(expectedEndpoint))
+            #expect(verifiedAtLaunch == true)
+
+            // Session-switch mismatch must still fail closed with the revoked FD present.
+            let wrongConv = UUID().uuidString.lowercased()
+            let wrongDiscovered = AntigravityDaemonDiscovery.discover(
+                processID: childPIDText,
+                runtimeID: childRuntimeID,
+                conversationID: wrongConv,
+                configurationRoot: root.path
+            )
+            if case .conversationMismatch = wrongDiscovered {
+                // expected
+            } else {
+                Issue.record("Expected .conversationMismatch for switched conversation, got \(wrongDiscovered)")
+            }
+            #expect(
+                AntigravityDaemonDiscovery.verifyAtLaunch(
+                    processID: childPIDText,
+                    runtimeID: childRuntimeID,
+                    conversationID: wrongConv,
+                    configurationRoot: root.path,
+                    endpoint: expectedEndpoint
+                ) == false
+            )
+        } else {
+            #expect(livePresence == .unknown)
+            #expect(launchPresence == .unknown)
+            if case .conversationMismatch = discovered {
+                // expected
+            } else {
+                Issue.record("Expected .conversationMismatch for \(scenario), got \(discovered)")
+            }
+            #expect(verifiedAtLaunch == false)
+        }
+    }
+
+    @Test("Vnode path failure classifier enforces secondary VNODEINFO checks for ENOENT/EPERM and fails closed on writable files, EBADF, short reads, and ESRCH")
+    func vnodePathInspectionFailureClassifierCoversAllBranches() {
+        let writableRegular = AntigravityDaemonDiscovery.VnodeInfoProbeResult.vnode(
+            openFlags: UInt32(FWRITE | FREAD),
+            mode: UInt16(S_IFREG | 0o600)
+        )
+        let readonlyRegular = AntigravityDaemonDiscovery.VnodeInfoProbeResult.vnode(
+            openFlags: UInt32(FREAD),
+            mode: UInt16(S_IFREG | 0o600)
+        )
+        let writableDirectory = AntigravityDaemonDiscovery.VnodeInfoProbeResult.vnode(
+            openFlags: UInt32(FWRITE),
+            mode: UInt16(S_IFDIR | 0o700)
+        )
+        let writableCharDevice = AntigravityDaemonDiscovery.VnodeInfoProbeResult.vnode(
+            openFlags: UInt32(FWRITE | FREAD),
+            mode: UInt16(S_IFCHR | 0o620)
+        )
+
+        // Primary ENOENT / EPERM -> secondary ENOENT / EPERM skips with accurate permissionDenied flag.
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: ENOENT, vnodeInfoProbe: { _, _ in .error(ENOENT) }) == .skip(permissionDenied: false))
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: ENOENT, vnodeInfoProbe: { _, _ in .error(EPERM) }) == .skip(permissionDenied: true))
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: EPERM, vnodeInfoProbe: { _, _ in .error(EPERM) }) == .skip(permissionDenied: true))
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: EPERM, vnodeInfoProbe: { _, _ in .error(ENOENT) }) == .skip(permissionDenied: true))
+
+        // Primary ENOENT / EPERM -> secondary proves non-writable or non-regular file -> skips.
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: ENOENT, vnodeInfoProbe: { _, _ in readonlyRegular }) == .skip(permissionDenied: false))
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: ENOENT, vnodeInfoProbe: { _, _ in writableDirectory }) == .skip(permissionDenied: false))
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: ENOENT, vnodeInfoProbe: { _, _ in writableCharDevice }) == .skip(permissionDenied: false))
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: EPERM, vnodeInfoProbe: { _, _ in readonlyRegular }) == .skip(permissionDenied: true))
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: EPERM, vnodeInfoProbe: { _, _ in writableDirectory }) == .skip(permissionDenied: true))
+
+        // Primary ENOENT / EPERM -> secondary reveals live writable regular file -> fail closed (.retryable).
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: ENOENT, vnodeInfoProbe: { _, _ in writableRegular }) == .retryable)
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: EPERM, vnodeInfoProbe: { _, _ in writableRegular }) == .retryable)
+
+        // Either stage ESRCH -> .failed immediately.
+        var secondaryCalled = false
+        #expect(
+            AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: ESRCH) { _, _ in
+                secondaryCalled = true
+                return .error(ENOENT)
+            } == .failed
+        )
+        #expect(secondaryCalled == false)
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: ENOENT, vnodeInfoProbe: { _, _ in .error(ESRCH) }) == .failed)
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: EPERM, vnodeInfoProbe: { _, _ in .error(ESRCH) }) == .failed)
+
+        // Either stage EBADF, unknown errno (including 0), or unexpected short read -> .retryable.
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: EBADF) { _, _ in
+            secondaryCalled = true
+            return .error(ENOENT)
+        } == .retryable)
+        #expect(secondaryCalled == false)
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: EIO, vnodeInfoProbe: { _, _ in .error(ENOENT) }) == .retryable)
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: 0, vnodeInfoProbe: { _, _ in .error(ENOENT) }) == .retryable)
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: nil, vnodeInfoProbe: { _, _ in .error(ENOENT) }) == .retryable)
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: ENOENT, vnodeInfoProbe: { _, _ in .error(EBADF) }) == .retryable)
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: ENOENT, vnodeInfoProbe: { _, _ in .error(EIO) }) == .retryable)
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: EPERM, vnodeInfoProbe: { _, _ in .error(0) }) == .retryable)
+        #expect(AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(pid: 100, fd: 5, errorCode: EPERM, vnodeInfoProbe: { _, _ in .shortRead }) == .retryable)
+    }
+
+    @Test("scanVnodePresence fails closed when the whole scan is permission-denied or hits a path-restricted writable file, while allowing partial EPERM/ENOENT skips")
+    func scanVnodePresenceEnforcesWholeScanPermissionAndWritableFileGuards() throws {
+        let presenceDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctrlx-scan-vnode-\(UUID())")
+            .resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: presenceDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: presenceDir) }
+
+        let convA = UUID().uuidString.lowercased()
+        let convB = UUID().uuidString.lowercased()
+        let lockAPath = presenceDir.appendingPathComponent("\(convA).lock").path
+        let lockBPath = presenceDir.appendingPathComponent("\(convB).lock").path
+        let regularLogPath = presenceDir.deletingLastPathComponent().appendingPathComponent("cli.log").path
+
+        func vnodeFD(_ fd: Int32) -> proc_fdinfo {
+            proc_fdinfo(proc_fd: fd, proc_fdtype: UInt32(PROX_FDTYPE_VNODE))
+        }
+
+        let fds = [vnodeFD(10), vnodeFD(11), vnodeFD(12)]
+        let writableRegularFlags = UInt32(FWRITE | FREAD | 0x4000)
+        let regularMode = UInt16(S_IFREG | 0o600)
+
+        // 1. Whole scan denied with EPERM -> .failed (never misreports .none / unlocked).
+        let allDenied = AntigravityDaemonDiscovery.scanVnodePresence(
+            pid: 100,
+            descriptors: fds[...],
+            presenceDirectory: presenceDir,
+            vnodePathProbe: { _, _ in .error(EPERM) },
+            vnodeInfoProbe: { _, _ in .error(EPERM) }
+        )
+        #expect(allDenied == .failed)
+
+        // 2. Mix of EPERM + ENOENT revoked with zero readable path vnodes -> still .failed.
+        let mixedDeniedNoReadable = AntigravityDaemonDiscovery.scanVnodePresence(
+            pid: 100,
+            descriptors: fds[...],
+            presenceDirectory: presenceDir,
+            vnodePathProbe: { _, fd in fd == 10 ? .error(ENOENT) : .error(EPERM) },
+            vnodeInfoProbe: { _, fd in fd == 10 ? .error(ENOENT) : .error(EPERM) }
+        )
+        #expect(mixedDeniedNoReadable == .failed)
+
+        // 3. Revoked-only vnodes (no EPERM) -> legitimately .snapshot(.none).
+        let revokedOnly = AntigravityDaemonDiscovery.scanVnodePresence(
+            pid: 100,
+            descriptors: fds[...],
+            presenceDirectory: presenceDir,
+            vnodePathProbe: { _, _ in .error(ENOENT) },
+            vnodeInfoProbe: { _, _ in .error(ENOENT) }
+        )
+        #expect(revokedOnly == .snapshot(.none))
+
+        // 4. Readable lock alongside partial EPERM + revoked ENOENT -> .snapshot(.unique(lockA)).
+        let lockWithPartialSkips = AntigravityDaemonDiscovery.scanVnodePresence(
+            pid: 100,
+            descriptors: fds[...],
+            presenceDirectory: presenceDir,
+            vnodePathProbe: { _, fd in
+                switch fd {
+                case 10: .error(ENOENT)
+                case 11: .error(EPERM)
+                default: .vnode(openFlags: writableRegularFlags, mode: regularMode, device: 1, inode: 42, path: lockAPath)
+                }
+            },
+            vnodeInfoProbe: { _, fd in fd == 10 ? .error(ENOENT) : .error(EPERM) }
+        )
+        #expect(
+            lockWithPartialSkips == .snapshot(.unique(.init(sessionID: convA, device: 1, inode: 42, hasFlockFlag: true)))
+        )
+
+        // 5. Readable non-lock vnode alongside partial EPERM -> .snapshot(.none).
+        let readableNonLockWithEperm = AntigravityDaemonDiscovery.scanVnodePresence(
+            pid: 100,
+            descriptors: fds[...],
+            presenceDirectory: presenceDir,
+            vnodePathProbe: { _, fd in
+                fd == 10
+                    ? .vnode(openFlags: UInt32(FWRITE), mode: regularMode, device: 1, inode: 99, path: regularLogPath)
+                    : .error(EPERM)
+            },
+            vnodeInfoProbe: { _, _ in .error(EPERM) }
+        )
+        #expect(readableNonLockWithEperm == .snapshot(.none))
+
+        // 6. EPERM whose secondary VNODEINFO reveals a writable regular file -> .retryable (fail closed).
+        let epermWritableRegular = AntigravityDaemonDiscovery.scanVnodePresence(
+            pid: 100,
+            descriptors: fds[...],
+            presenceDirectory: presenceDir,
+            vnodePathProbe: { _, fd in
+                fd == 10
+                    ? .vnode(openFlags: writableRegularFlags, mode: regularMode, device: 1, inode: 42, path: lockAPath)
+                    : .error(EPERM)
+            },
+            vnodeInfoProbe: { _, _ in .vnode(openFlags: UInt32(FWRITE), mode: regularMode) }
+        )
+        #expect(epermWritableRegular == .retryable)
+
+        // 7. Dual live locks alongside revoked FD still return .ambiguous.
+        let dualLocksWithRevoked = AntigravityDaemonDiscovery.scanVnodePresence(
+            pid: 100,
+            descriptors: fds[...],
+            presenceDirectory: presenceDir,
+            vnodePathProbe: { _, fd in
+                switch fd {
+                case 10: .error(ENOENT)
+                case 11: .vnode(openFlags: writableRegularFlags, mode: regularMode, device: 1, inode: 42, path: lockAPath)
+                default: .vnode(openFlags: writableRegularFlags, mode: regularMode, device: 1, inode: 43, path: lockBPath)
+                }
+            },
+            vnodeInfoProbe: { _, _ in .error(ENOENT) }
+        )
+        #expect(dualLocksWithRevoked == .snapshot(.ambiguous))
+
+        // 8. Primary short read or EBADF fails closed as .retryable; ESRCH fails as .failed.
+        #expect(
+            AntigravityDaemonDiscovery.scanVnodePresence(
+                pid: 100,
+                descriptors: [vnodeFD(10)][...],
+                presenceDirectory: presenceDir,
+                vnodePathProbe: { _, _ in .shortRead }
+            ) == .retryable
+        )
+        #expect(
+            AntigravityDaemonDiscovery.scanVnodePresence(
+                pid: 100,
+                descriptors: [vnodeFD(10)][...],
+                presenceDirectory: presenceDir,
+                vnodePathProbe: { _, _ in .error(EBADF) }
+            ) == .retryable
+        )
+        #expect(
+            AntigravityDaemonDiscovery.scanVnodePresence(
+                pid: 100,
+                descriptors: [vnodeFD(10)][...],
+                presenceDirectory: presenceDir,
+                vnodePathProbe: { _, _ in .error(ESRCH) }
+            ) == .failed
+        )
+
+        // 9. Missing/empty vip_path on a writable regular file fails closed (.retryable)
+        //    and missing/empty vip_path never counts as a readable path to bypass all-EPERM denial.
+        let missingPaths: [String?] = [nil, ""]
+        for missingPath in missingPaths {
+            let writableMissingWithEperm = AntigravityDaemonDiscovery.scanVnodePresence(
+                pid: 100,
+                descriptors: [vnodeFD(10), vnodeFD(11)][...],
+                presenceDirectory: presenceDir,
+                vnodePathProbe: { _, fd in
+                    fd == 10
+                        ? .error(EPERM)
+                        : .vnode(openFlags: UInt32(FWRITE), mode: regularMode, device: 1, inode: 77, path: missingPath)
+                },
+                vnodeInfoProbe: { _, _ in .error(EPERM) }
+            )
+            #expect(writableMissingWithEperm == .retryable)
+
+            let writableMissingWithValidLock = AntigravityDaemonDiscovery.scanVnodePresence(
+                pid: 100,
+                descriptors: [vnodeFD(10), vnodeFD(11)][...],
+                presenceDirectory: presenceDir,
+                vnodePathProbe: { _, fd in
+                    fd == 10
+                        ? .vnode(openFlags: writableRegularFlags, mode: regularMode, device: 1, inode: 42, path: lockAPath)
+                        : .vnode(openFlags: UInt32(FWRITE), mode: regularMode, device: 1, inode: 77, path: missingPath)
+                }
+            )
+            #expect(writableMissingWithValidLock == .retryable)
+
+            let readonlyMissingWithEperm = AntigravityDaemonDiscovery.scanVnodePresence(
+                pid: 100,
+                descriptors: [vnodeFD(10), vnodeFD(11)][...],
+                presenceDirectory: presenceDir,
+                vnodePathProbe: { _, fd in
+                    fd == 10
+                        ? .error(EPERM)
+                        : .vnode(openFlags: UInt32(FREAD), mode: regularMode, device: 1, inode: 78, path: missingPath)
+                },
+                vnodeInfoProbe: { _, _ in .error(EPERM) }
+            )
+            #expect(readonlyMissingWithEperm == .failed)
+
+            let readonlyMissingWithValidLock = AntigravityDaemonDiscovery.scanVnodePresence(
+                pid: 100,
+                descriptors: [vnodeFD(10), vnodeFD(11)][...],
+                presenceDirectory: presenceDir,
+                vnodePathProbe: { _, fd in
+                    fd == 10
+                        ? .vnode(openFlags: writableRegularFlags, mode: regularMode, device: 1, inode: 42, path: lockAPath)
+                        : .vnode(openFlags: UInt32(FREAD), mode: regularMode, device: 1, inode: 78, path: missingPath)
+                }
+            )
+            #expect(
+                readonlyMissingWithValidLock == .snapshot(.unique(.init(sessionID: convA, device: 1, inode: 42, hasFlockFlag: true)))
+            )
+        }
+    }
 }

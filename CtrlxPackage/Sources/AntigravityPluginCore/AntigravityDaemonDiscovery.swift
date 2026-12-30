@@ -122,7 +122,7 @@ extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
             let subclientType: String?
         }
 
-        private struct PresenceCandidate: Equatable {
+        struct PresenceCandidate: Equatable {
             let sessionID: String
             let device: UInt32
             let inode: UInt64
@@ -133,10 +133,34 @@ extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
             }
         }
 
-        private enum RawPresenceInspection: Equatable {
+        enum RawPresenceInspection: Equatable {
             case unique(PresenceCandidate)
             case none
             case ambiguous
+        }
+
+        enum VnodePresenceScanResult: Equatable {
+            case snapshot(RawPresenceInspection)
+            case retryable
+            case failed
+        }
+
+        package enum VnodePathProbeResult: Equatable, Sendable {
+            case vnode(openFlags: UInt32, mode: UInt16, device: UInt32, inode: UInt64, path: String?)
+            case error(Int32)
+            case shortRead
+        }
+
+        package enum VnodeInfoProbeResult: Equatable, Sendable {
+            case vnode(openFlags: UInt32, mode: UInt16)
+            case error(Int32)
+            case shortRead
+        }
+
+        package enum VnodePathInspectionFailureAction: Equatable, Sendable {
+            case skip(permissionDenied: Bool)
+            case retryable
+            case failed
         }
 
         private enum LockOwnership {
@@ -582,13 +606,10 @@ extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
             }
             guard size > 0, size < capacity, Int(size) % stride == 0 else { return .failed }
 
-            let count = Int(size) / stride
+            let activeDescriptors = descriptors.prefix(Int(size) / stride)
             var loopbackHosts = Set<String>()
-            var foundPresence: PresenceCandidate?
-            var presenceAmbiguous = false
-
-            for descriptor in descriptors.prefix(count) {
-                if let expectedPort, descriptor.proc_fdtype == PROX_FDTYPE_SOCKET {
+            if let expectedPort {
+                for descriptor in activeDescriptors where descriptor.proc_fdtype == PROX_FDTYPE_SOCKET {
                     var sock = socket_fdinfo()
                     let sockSize = Int32(MemoryLayout<socket_fdinfo>.size)
                     guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDSOCKETINFO, &sock, sockSize) == sockSize else {
@@ -597,58 +618,191 @@ extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
                     if let host = matchingLoopbackListenHost(sock, expectedPort: expectedPort) {
                         loopbackHosts.insert(host)
                     }
-                } else if descriptor.proc_fdtype == PROX_FDTYPE_VNODE {
-                    var info = vnode_fdinfowithpath()
-                    let infoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
-                    // A concurrently closed vnode makes uniqueness unprovable in this
-                    // pass; retry the whole FD table rather than skipping the entry.
-                    guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, infoSize) == infoSize else {
-                        return .retryable
+                }
+            }
+            switch scanVnodePresence(
+                pid: pid,
+                descriptors: activeDescriptors,
+                presenceDirectory: presenceDirectory
+            ) {
+            case let .snapshot(presence):
+                return .snapshot(ProcessFDInspection(loopbackHosts: loopbackHosts, presence: presence))
+            case .retryable:
+                return .retryable
+            case .failed:
+                return .failed
+            }
+        }
+
+        package static func inspectVnodePath(pid: Int32, fd: Int32) -> VnodePathProbeResult {
+            var info = vnode_fdinfowithpath()
+            let infoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+            errno = 0
+            let read = proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO, &info, infoSize)
+            if read == infoSize {
+                let path = withUnsafeBytes(of: info.pvip.vip_path) {
+                    String(bytes: $0.prefix(while: { $0 != 0 }), encoding: .utf8)
+                }
+                return .vnode(
+                    openFlags: info.pfi.fi_openflags,
+                    mode: info.pvip.vip_vi.vi_stat.vst_mode,
+                    device: info.pvip.vip_vi.vi_stat.vst_dev,
+                    inode: info.pvip.vip_vi.vi_stat.vst_ino,
+                    path: path
+                )
+            }
+            if read > 0 {
+                return .shortRead
+            }
+            return .error(errno)
+        }
+
+        package static func inspectVnodeInfo(pid: Int32, fd: Int32) -> VnodeInfoProbeResult {
+            var info = vnode_fdinfo()
+            let infoSize = Int32(MemoryLayout<vnode_fdinfo>.size)
+            errno = 0
+            let read = proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEINFO, &info, infoSize)
+            if read == infoSize {
+                return .vnode(openFlags: info.pfi.fi_openflags, mode: info.pvi.vi_stat.vst_mode)
+            }
+            if read > 0 {
+                return .shortRead
+            }
+            return .error(errno)
+        }
+
+        /// Classifies a `PROC_PIDFDVNODEPATHINFO` failure. `ENOENT` and `EPERM`
+        /// re-probe `PROC_PIDFDVNODEINFO` so revoked/restricted or non-writable
+        /// vnodes are skipped while live writable regular files remain fail-closed.
+        package static func vnodePathInspectionFailureAction(
+            pid: Int32,
+            fd: Int32,
+            errorCode: Int32?,
+            vnodeInfoProbe: (Int32, Int32) -> VnodeInfoProbeResult = inspectVnodeInfo
+        ) -> VnodePathInspectionFailureAction {
+            guard let errorCode else {
+                return .retryable
+            }
+            if errorCode == ESRCH {
+                return .failed
+            }
+            guard errorCode == ENOENT || errorCode == EPERM else {
+                return .retryable
+            }
+            switch vnodeInfoProbe(pid, fd) {
+            case let .vnode(openFlags, mode):
+                let isWritableRegular = (openFlags & UInt32(FWRITE)) != 0
+                    && (mode & UInt16(S_IFMT)) == UInt16(S_IFREG)
+                if isWritableRegular {
+                    return .retryable
+                }
+                return .skip(permissionDenied: errorCode == EPERM)
+            case let .error(secondaryCode):
+                if secondaryCode == ESRCH {
+                    return .failed
+                }
+                if secondaryCode == ENOENT || secondaryCode == EPERM {
+                    return .skip(permissionDenied: errorCode == EPERM || secondaryCode == EPERM)
+                }
+                return .retryable
+            case .shortRead:
+                return .retryable
+            }
+        }
+
+        static func scanVnodePresence(
+            pid: Int32,
+            descriptors: ArraySlice<proc_fdinfo>,
+            presenceDirectory: URL,
+            vnodePathProbe: (Int32, Int32) -> VnodePathProbeResult = inspectVnodePath,
+            vnodeInfoProbe: (Int32, Int32) -> VnodeInfoProbeResult = inspectVnodeInfo
+        ) -> VnodePresenceScanResult {
+            var foundPresence: PresenceCandidate?
+            var presenceAmbiguous = false
+            var readablePathVnodeCount = 0
+            var permissionDeniedVnodeCount = 0
+
+            for descriptor in descriptors where descriptor.proc_fdtype == PROX_FDTYPE_VNODE {
+                let openFlags: UInt32
+                let mode: UInt16
+                let device: UInt32
+                let inode: UInt64
+                let path: String?
+                switch vnodePathProbe(pid, descriptor.proc_fd) {
+                case let .vnode(flags, vnodeMode, dev, ino, vnodePath):
+                    openFlags = flags
+                    mode = vnodeMode
+                    device = dev
+                    inode = ino
+                    path = vnodePath.flatMap { $0.isEmpty ? nil : $0 }
+                    if path != nil {
+                        readablePathVnodeCount += 1
                     }
-                    guard
-                        info.pfi.fi_openflags & UInt32(FWRITE) != 0,
-                        info.pvip.vip_vi.vi_stat.vst_mode & UInt16(S_IFMT) == UInt16(S_IFREG),
-                        let path = withUnsafeBytes(of: info.pvip.vip_path, {
-                            String(bytes: $0.prefix(while: { $0 != 0 }), encoding: .utf8)
-                        }) else {
-                        continue
-                    }
-                    let file = URL(fileURLWithPath: path)
-                    let stem = file.deletingPathExtension().lastPathComponent
-                    guard
-                        file.pathExtension == "lock",
-                        UUID(uuidString: stem) != nil,
-                        file.deletingLastPathComponent().resolvingSymlinksInPath().path == presenceDirectory.path else {
-                        continue
-                    }
-                    let candidate = PresenceCandidate(
-                        sessionID: stem,
-                        device: info.pvip.vip_vi.vi_stat.vst_dev,
-                        inode: info.pvip.vip_vi.vi_stat.vst_ino,
-                        hasFlockFlag: (info.pfi.fi_openflags & fhaslockFlag) != 0
-                    )
-                    if var existing = foundPresence {
-                        if existing.sameFile(as: candidate) {
-                            existing.hasFlockFlag = existing.hasFlockFlag || candidate.hasFlockFlag
-                            foundPresence = existing
-                        } else {
-                            presenceAmbiguous = true
+                case let .error(code):
+                    switch vnodePathInspectionFailureAction(
+                        pid: pid,
+                        fd: descriptor.proc_fd,
+                        errorCode: code,
+                        vnodeInfoProbe: vnodeInfoProbe
+                    ) {
+                    case let .skip(permissionDenied):
+                        if permissionDenied {
+                            permissionDeniedVnodeCount += 1
                         }
-                    } else {
-                        foundPresence = candidate
+                        continue
+                    case .retryable:
+                        return .retryable
+                    case .failed:
+                        return .failed
                     }
+                case .shortRead:
+                    return .retryable
+                }
+
+                guard
+                    openFlags & UInt32(FWRITE) != 0,
+                    mode & UInt16(S_IFMT) == UInt16(S_IFREG) else {
+                    continue
+                }
+                guard let path else {
+                    return .retryable
+                }
+                let file = URL(fileURLWithPath: path)
+                let stem = file.deletingPathExtension().lastPathComponent
+                guard
+                    file.pathExtension == "lock",
+                    UUID(uuidString: stem) != nil,
+                    file.deletingLastPathComponent().resolvingSymlinksInPath().path == presenceDirectory.path else {
+                    continue
+                }
+                let candidate = PresenceCandidate(
+                    sessionID: stem,
+                    device: device,
+                    inode: inode,
+                    hasFlockFlag: (openFlags & fhaslockFlag) != 0
+                )
+                if var existing = foundPresence {
+                    if existing.sameFile(as: candidate) {
+                        existing.hasFlockFlag = existing.hasFlockFlag || candidate.hasFlockFlag
+                        foundPresence = existing
+                    } else {
+                        presenceAmbiguous = true
+                    }
+                } else {
+                    foundPresence = candidate
                 }
             }
 
-            let presence: RawPresenceInspection
-            if presenceAmbiguous {
-                presence = .ambiguous
-            } else if let foundPresence {
-                presence = .unique(foundPresence)
-            } else {
-                presence = .none
+            if permissionDeniedVnodeCount > 0, readablePathVnodeCount == 0 {
+                return .failed
             }
-            return .snapshot(ProcessFDInspection(loopbackHosts: loopbackHosts, presence: presence))
+            if presenceAmbiguous {
+                return .snapshot(.ambiguous)
+            }
+            if let foundPresence {
+                return .snapshot(.unique(foundPresence))
+            }
+            return .snapshot(.none)
         }
 
         private static func matchingLoopbackListenHost(_ info: socket_fdinfo, expectedPort: UInt16) -> String? {

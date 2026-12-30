@@ -1,3 +1,4 @@
+import AntigravityPluginCore
 import Darwin
 import Foundation
 
@@ -10,7 +11,7 @@ enum AntigravityProcessVersionReader {
         case version(String)
     }
 
-    private struct Log: Equatable {
+    struct Log: Equatable {
         let descriptor: Int32
         let path: String
         let device: UInt32
@@ -93,21 +94,72 @@ enum AntigravityProcessVersionReader {
             proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
         }
         guard size > 0, size < capacity, Int(size) % MemoryLayout<proc_fdinfo>.stride == 0 else { return nil }
+        return scanLogs(
+            pid: pid,
+            descriptors: descriptors.prefix(Int(size) / MemoryLayout<proc_fdinfo>.stride),
+            directory: directory
+        )
+    }
+
+    static func scanLogs(
+        pid: Int32,
+        descriptors: ArraySlice<proc_fdinfo>,
+        directory: URL,
+        vnodePathProbe: (Int32, Int32) -> AntigravityDaemonDiscovery.VnodePathProbeResult = AntigravityDaemonDiscovery.inspectVnodePath,
+        vnodeInfoProbe: (Int32, Int32) -> AntigravityDaemonDiscovery.VnodeInfoProbeResult = AntigravityDaemonDiscovery.inspectVnodeInfo
+    ) -> [Log]? {
         var result: [Log] = []
-        for descriptor in descriptors.prefix(Int(size) / MemoryLayout<proc_fdinfo>.stride) where descriptor.proc_fdtype == PROX_FDTYPE_VNODE {
-            var info = vnode_fdinfowithpath()
-            guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, Int32(MemoryLayout.size(ofValue: info))) == MemoryLayout.size(ofValue: info) else { return nil }
+        var readablePathVnodeCount = 0
+        var permissionDeniedVnodeCount = 0
+        for descriptor in descriptors where descriptor.proc_fdtype == PROX_FDTYPE_VNODE {
+            let openFlags: UInt32
+            let mode: UInt16
+            let device: UInt32
+            let inode: UInt64
+            let path: String?
+            switch vnodePathProbe(pid, descriptor.proc_fd) {
+            case let .vnode(flags, vnodeMode, dev, ino, vnodePath):
+                openFlags = flags
+                mode = vnodeMode
+                device = dev
+                inode = ino
+                path = vnodePath.flatMap { $0.isEmpty ? nil : $0 }
+                if path != nil {
+                    readablePathVnodeCount += 1
+                }
+            case let .error(code):
+                switch AntigravityDaemonDiscovery.vnodePathInspectionFailureAction(
+                    pid: pid,
+                    fd: descriptor.proc_fd,
+                    errorCode: code,
+                    vnodeInfoProbe: vnodeInfoProbe
+                ) {
+                case let .skip(permissionDenied):
+                    if permissionDenied {
+                        permissionDeniedVnodeCount += 1
+                    }
+                    continue
+                case .retryable,
+                     .failed:
+                    return nil
+                }
+            case .shortRead:
+                return nil
+            }
             guard
-                info.pfi.fi_openflags & UInt32(FWRITE) != 0,
-                info.pvip.vip_vi.vi_stat.vst_mode & UInt16(S_IFMT) == UInt16(S_IFREG),
-                let path = withUnsafeBytes(of: info.pvip.vip_path, { String(bytes: $0.prefix(while: { $0 != 0 }), encoding: .utf8) })
+                openFlags & UInt32(FWRITE) != 0,
+                mode & UInt16(S_IFMT) == UInt16(S_IFREG)
             else { continue }
+            guard let path else { return nil }
             let file = URL(fileURLWithPath: path)
             guard
                 file.lastPathComponent.wholeMatch(of: /cli-[0-9]{8}_[0-9]{6}\.log/) != nil,
                 file.deletingLastPathComponent().resolvingSymlinksInPath().path == directory.path
             else { continue }
-            result.append(Log(descriptor: descriptor.proc_fd, path: path, device: info.pvip.vip_vi.vi_stat.vst_dev, inode: info.pvip.vip_vi.vi_stat.vst_ino))
+            result.append(Log(descriptor: descriptor.proc_fd, path: path, device: device, inode: inode))
+        }
+        if permissionDeniedVnodeCount > 0, readablePathVnodeCount == 0 {
+            return nil
         }
         return result
     }
