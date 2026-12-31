@@ -610,6 +610,25 @@ struct AgentWorkflowAutoCreateTests {
             savedServerID: "123:456"
         ) == .notFound)
 
+        // R7: Saved pane fallback MUST reject a pane stamped with a DIFFERENT creationID,
+        // while preserving local fallback for an unstamped pane on the matching server.
+        let differentCreationRow = "123:456\u{1f}%11\u{1f}\(UUID().uuidString)\u{1f}/work/other\n"
+        #expect(try WorkflowProvisionedPaneLookup.resolve(
+            listing: .init(exitCode: 0, stdout: Data(differentCreationRow.utf8), stderr: Data()),
+            confirmedNoServer: false,
+            creationID: creationID,
+            savedPaneID: "%11",
+            savedServerID: "123:456"
+        ) == .notFound)
+        let matchingServerUnstampedRow = "123:456\u{1f}%11\u{1f}\u{1f}/work/beta\n"
+        #expect(try WorkflowProvisionedPaneLookup.resolve(
+            listing: .init(exitCode: 0, stdout: Data(matchingServerUnstampedRow.utf8), stderr: Data()),
+            confirmedNoServer: false,
+            creationID: creationID,
+            savedPaneID: "%11",
+            savedServerID: "123:456"
+        ) == .found(.init(paneID: "%11", serverID: "123:456", workingDirectory: "/work/beta")))
+
         // Ambiguous duplicate creationID matches across two panes MUST throw.
         let duplicateRows = "123:456\u{1f}%11\u{1f}\(creationID.uuidString)\u{1f}/work/a\n123:456\u{1f}%12\u{1f}\(creationID.uuidString)\u{1f}/work/b\n"
         #expect(throws: AgentWorkflowError.self) {

@@ -14,6 +14,9 @@ struct RemoteWorkflowPeerClient: Sendable {
     var invocationResultText: @Sendable (_ hostID: UUID, _ runID: UUID, _ invocationID: UUID, _ offset: Int) async throws -> AgentWorkflowTextPage
     var controlInvocation: @Sendable (_ hostID: UUID, _ roomID: UUID, _ runID: UUID, _ invocationID: UUID, _ action: RemoteWorkflowControlAction) async throws -> RemoteWorkflowInvocationSnapshot
     var provisionRole: @Sendable (_ hostID: UUID, _ request: RemoteWorkflowProvisionRequest) async throws -> AgentWorkflowProvisionedResult
+    var recycleProvisionedRole: @Sendable (_ hostID: UUID, _ request: RemoteWorkflowRecycleRequest) async throws -> RemoteWorkflowRecycleOutcome = { _, _ in
+        .skipped(reason: "Remote auto-recycle is unavailable on this Participant Host.")
+    }
     var verifyCandidate: @Sendable (_ hostID: UUID, _ roomID: UUID, _ directory: String, _ manifestText: String) async throws -> Void
     var launchModelCatalog: @Sendable (
         _ hostID: UUID,

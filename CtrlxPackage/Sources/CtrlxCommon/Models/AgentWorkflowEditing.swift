@@ -25,21 +25,33 @@ extension AgentWorkflowDefinition {
     }
 
     func duplicated() -> Self {
-        var original = self
+        duplicated(applying: nil)
+    }
+
+    func duplicated(applying presetOptions: AgentWorkflowPresetOptions?) -> Self {
+        var original: Self
+        if isReadOnlyBuiltIn, let scenario = builtInScenario {
+            let normalized = try? presetOptions?.normalized(for: scenario)
+            original = (try? scenario.builtInDefinition(hostID: hostID, options: normalized)) ?? self
+        } else {
+            original = self
+        }
         original.migrateToRoles(from: [])
-        let steps = nodes.map { node in
+        let steps = original.nodes.map { node in
             var step = node
             step.modelSelection = nil
             step.input.attachmentIDs = []
             return step
         }
         var copy = Self(
-            name: AgentWorkflowWire.boundedName("Copy of \(name)"), hostID: hostID,
-            nodes: steps, edges: edges, entryNodeID: entryNodeID,
-            loop: loop, participants: original.agents
+            name: AgentWorkflowWire.boundedName("Copy of \(original.name)"), hostID: original.hostID,
+            nodes: steps, edges: original.edges, entryNodeID: original.entryNodeID,
+            loop: original.loop, participants: original.agents
         )
         copy.usesRoles = true
-        copy.tags = tags
+        copy.tags = original.tags
+        copy.template = original.template
+        copy.isBuiltIn = nil
         return copy
     }
 

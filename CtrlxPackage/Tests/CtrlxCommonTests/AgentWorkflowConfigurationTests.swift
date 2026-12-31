@@ -148,7 +148,7 @@
                 )
             }
             var definition = AgentWorkflowDefinition(name: "Develop, review and repair", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID(), initialInput: .init(text: "Implement the task with its supplied image."))
-            AgentWorkflowReviewTemplate.apply(to: &definition, developerID: instances[0].id, reviewerID: instances[1].id)
+            TestReviewLoopDefinition.apply(to: &definition, developerID: instances[0].id, reviewerID: instances[1].id)
             let saved = definition
             var catalogs = 0
             let endpoint = AgentWorkflowEndpoint(id: "fixture", name: "Test Host", connected: { true }, supported: { true }) { request in

@@ -302,6 +302,9 @@ actor AgentMessageService {
             writer.gate.claim(paneID: message.instance.paneID)
         }
         guard claim.paneID == message.instance.paneID else { throw AgentWorkflowError("The original terminal changed. Nothing was sent.") }
+        let messageClaimID = UUID()
+        writer.gate.beginMessageClaim(agentID: message.agentID, claimID: messageClaimID)
+        defer { writer.gate.endMessageClaim(claimID: messageClaimID) }
         try await store.insert(message)
         let file: URL
         do { file = try await files.create(message.prompt) }

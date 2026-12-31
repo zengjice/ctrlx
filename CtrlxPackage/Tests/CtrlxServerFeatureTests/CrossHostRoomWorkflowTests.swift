@@ -1165,7 +1165,7 @@ struct CrossHostRoomWorkflowTests {
                     submittedImageCount.withValue { $0 += images.count }
                 }
             },
-            provisionRole: { _, _, verifyBeforeLaunch in
+            provisionRole: { _, _, verifyBeforeLaunch, _ in
                 try await verifyBeforeLaunch()
                 return AgentWorkflowProvisionedResult(instance: instBP, launchedModelSelection: nil)
             },
@@ -1467,10 +1467,21 @@ struct CrossHostRoomWorkflowTests {
         try await serviceA.checkActiveRuns()
         #expect(!gateB.isWorkflowReserved(instBP.agentID))
 
-        // #19: Legacy v16 client lists definitions & runs cleanly (filtering out Project workflows without error)
-        let legacyDefs = try await serviceA.handle(ManageAgentWorkflows(.definitions(offset: 0), expectedHostID: hostA, roomWorkflowVersion: nil))
+        // #19 / R9: Legacy v16 client (no roomWorkflowVersion, no workflowEnhancementsVersion) lists
+        // definitions & runs cleanly, hiding Room workflows, built-ins, and enhanced configs without error.
+        let legacyDefs = try await serviceA.handle(ManageAgentWorkflows(
+            .definitions(offset: 0),
+            expectedHostID: hostA,
+            roomWorkflowVersion: nil,
+            workflowEnhancementsVersion: nil
+        ))
         #expect(legacyDefs.definitions?.items.isEmpty == true)
-        let legacyRuns = try await serviceA.handle(ManageAgentWorkflows(.runs(offset: 0), expectedHostID: hostA, roomWorkflowVersion: nil))
+        let legacyRuns = try await serviceA.handle(ManageAgentWorkflows(
+            .runs(offset: 0),
+            expectedHostID: hostA,
+            roomWorkflowVersion: nil,
+            workflowEnhancementsVersion: nil
+        ))
         #expect(legacyRuns.runs?.items.isEmpty == true)
         await #expect(throws: AgentWorkflowError.self) {
             _ = try await serviceA.handle(ManageAgentWorkflows(.run(runID), expectedHostID: hostA, roomWorkflowVersion: nil))
@@ -1676,7 +1687,7 @@ struct CrossHostRoomWorkflowTests {
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
             submit: { _, _, _, _, _ in },
-            provisionRole: { _, trustAuth, verifyBeforeLaunch in
+            provisionRole: { _, trustAuth, verifyBeforeLaunch, _ in
                 entered.setValue(true)
                 for await _ in release.stream {
                     break
@@ -1743,7 +1754,7 @@ struct CrossHostRoomWorkflowTests {
             refreshCatalog: { [instB] },
             inspectInput: { $0 },
             submit: { _, _, _, _, _ in },
-            provisionRole: { _, _, verifyBeforeLaunch in
+            provisionRole: { _, _, verifyBeforeLaunch, _ in
                 try await verifyBeforeLaunch()
                 return AgentWorkflowProvisionedResult(instance: instB, launchedModelSelection: nil)
             },
@@ -2698,7 +2709,7 @@ struct CrossHostRoomWorkflowTests {
             refreshCatalog: { [] },
             inspectInput: { $0 },
             submit: { _, _, _, _, _ in },
-            provisionRole: { _, _, verifyBeforeLaunch in
+            provisionRole: { _, _, verifyBeforeLaunch, _ in
                 provisionEntered.setValue(true)
                 for await _ in releaseProvision.stream {
                     break
@@ -4270,7 +4281,7 @@ struct CrossHostRoomWorkflowTests {
             refreshCatalog: { [instP, instQ] },
             inspectInput: { $0 },
             submit: { _, _, _, beforeWrite, _ in try beforeWrite { } },
-            provisionRole: { req, _, verifyBeforeLaunch in
+            provisionRole: { req, _, verifyBeforeLaunch, _ in
                 if req.roomID == projectP {
                     provPEntered.setValue(true)
                     for await _ in releaseProvP.stream {

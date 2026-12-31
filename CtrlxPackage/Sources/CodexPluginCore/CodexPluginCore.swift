@@ -887,6 +887,9 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
                     overridingArguments: modelArgs,
                     configurationRoot: crossRoot.targetRoot
                 )
+                // R5: Re-verify Workflow Room membership / delegation authorization AFTER
+                // async preflight and provider configuration, right before mutating forkThread.
+                try await AgentForkCopyTracker.current?.verifyBeforeMutatingCopy()
             } catch {
                 throw AgentForkPreflightError(error)
             }

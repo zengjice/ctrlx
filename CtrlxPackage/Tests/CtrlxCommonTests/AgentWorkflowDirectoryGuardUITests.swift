@@ -227,16 +227,9 @@
             newWindow.orderBack(nil)
             defer { newWindow.close() }
 
-            try await wait("Browse templates button appears") { element("workflow-scenarios", in: newWindow) != nil }
-            _ = try press(#require(element("workflow-scenarios", in: newWindow)))
-            try await wait("Template sheet opens") { !newWindow.sheets.isEmpty }
-            let sheet = try #require(newWindow.sheets.first)
-            try await wait("Bugfix scenario appears") { element("workflow-scenario-bugfix", in: sheet) != nil }
-            _ = try press(#require(element("workflow-scenario-bugfix", in: sheet)))
-            try await wait("Apply scenario button appears") { element("workflow-apply-scenario", in: sheet) != nil }
-            _ = try press(#require(element("workflow-apply-scenario", in: sheet)))
-            try await wait("Template sheet closes") { newWindow.sheets.isEmpty }
-            try await wait("Save enabled after applying template") {
+            try await wait("Add content step button appears") { element("workflow-add-content-step", in: newWindow) != nil }
+            _ = try press(#require(element("workflow-add-content-step", in: newWindow)))
+            try await wait("Save enabled after adding a step") {
                 element("workflow-editor-save", in: newWindow).map(isEnabled) == true
             }
             _ = try press(#require(element("workflow-editor-save", in: newWindow)))
@@ -273,7 +266,7 @@
                     response.instances = .init(items: [dev, rev], nextOffset: nil)
                 case .runs:
                     response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp):
+                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp, _, _):
                     receivedFingerprints.append(fp)
                     let run = AgentWorkflowRun(id: reqID, definition: def, instances: [dev, rev], createdAt: Date(), authorizationExpiresAt: expires)
                     response.run = .init(run, currentInstances: [dev, rev])
@@ -345,7 +338,7 @@
                 case .definition: response.definition = releaseDef
                 case .catalog: response.instances = .init(items: [dev, pub], nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp):
+                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp, _, _):
                     #expect(fp == nil)
                     releaseStarts += 1
                     let run = AgentWorkflowRun(id: reqID, definition: releaseDef, instances: [dev, pub], createdAt: Date(), authorizationExpiresAt: expires)
@@ -454,7 +447,7 @@
                     response.instances = .init(items: [dev, rev], nextOffset: nil)
                 case .runs:
                     response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp):
+                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp, _, _):
                     startCount += 1
                     receivedFingerprints.append(fp)
                     if !drifted {
@@ -795,7 +788,7 @@
                     response.instances = .init(items: [dev, rev], nextOffset: nil)
                 case .runs:
                     response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp):
+                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp, _, _):
                     starts += 1
                     receivedFingerprints.append(fp)
                     if starts == 1 {
@@ -885,7 +878,7 @@
                     response.instances = .init(items: [dev, rev], nextOffset: nil)
                 case .runs:
                     response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp):
+                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp, _, _):
                     starts += 1
                     receivedFingerprints.append(fp)
                     if starts == 1 {
@@ -991,7 +984,7 @@
                     )
                 case .runs:
                     response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp):
+                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp, _, _):
                     starts += 1
                     receivedFingerprints.append(fp)
                     if starts == 1 {

@@ -194,6 +194,81 @@ public struct AgentWorkflowFinishRequest: Codable, Equatable, Sendable {
     }
 }
 
+/// Verified live source Agent identity pinned at Start time for `.agent` Fork auto-create roles,
+/// ensuring delayed lazy Fork rejects a source tab that switched sessions or restarted.
+public struct AgentWorkflowPinnedForkSource: Codable, Equatable, Sendable {
+    public let agentID: AgentID
+    public let pluginID: String
+    public let processID: Int32
+    public let processRuntimeID: String
+    public let conversationID: String
+    public let paneID: String
+    public let workspacePane: WorkspacePaneIdentity?
+    public let workingDirectory: String
+    public let hostID: UUID
+
+    public init(
+        agentID: AgentID,
+        pluginID: String,
+        processID: Int32,
+        processRuntimeID: String,
+        conversationID: String,
+        paneID: String,
+        workspacePane: WorkspacePaneIdentity? = nil,
+        workingDirectory: String,
+        hostID: UUID
+    ) {
+        self.agentID = agentID
+        self.pluginID = pluginID
+        self.processID = processID
+        self.processRuntimeID = processRuntimeID
+        self.conversationID = conversationID
+        self.paneID = paneID
+        self.workspacePane = workspacePane
+        self.workingDirectory = workingDirectory
+        self.hostID = hostID
+    }
+
+    public init(_ instance: AgentWorkflowInstance) {
+        self.init(
+            agentID: instance.agentID,
+            pluginID: instance.pluginID,
+            processID: instance.processID,
+            processRuntimeID: instance.processRuntimeID,
+            conversationID: instance.conversationID,
+            paneID: instance.paneID,
+            workspacePane: instance.workspacePane,
+            workingDirectory: instance.workingDirectory,
+            hostID: instance.hostID
+        )
+    }
+
+    public func matches(_ instance: AgentWorkflowInstance) -> Bool {
+        agentID == instance.agentID
+            && hostID == instance.hostID
+            && pluginID == instance.pluginID
+            && processID == instance.processID
+            && processRuntimeID == instance.processRuntimeID
+            && !conversationID.isEmpty
+            && conversationID == instance.conversationID
+            && (workspacePane.map { $0.isSamePane(as: instance.workspacePane) } ?? true)
+    }
+}
+
+/// Preserved child session metadata when a side-effectful native Fork already created a
+/// conversation before tmux window launch failed, preventing blind duplicate Fork or Fresh fallback.
+public struct AgentWorkflowForkRecoverySession: Codable, Equatable, Sendable {
+    public let sessionID: String
+    public let targetAccountLabel: String
+    public let recoveryCommand: String
+
+    public init(sessionID: String, targetAccountLabel: String, recoveryCommand: String) {
+        self.sessionID = sessionID
+        self.targetAccountLabel = targetAccountLabel
+        self.recoveryCommand = recoveryCommand
+    }
+}
+
 /// Durable tracking for a role configured to launch an Agent on demand during a run.
 /// Keeping `creationID` and `paneID` across Host restarts ensures retries adopt the
 /// original tab instead of creating duplicate Agents.
@@ -201,6 +276,12 @@ public struct AgentWorkflowProvisionedRole: Codable, Equatable, Sendable {
     public enum Status: String, Codable, Sendable {
         case launching
         case bound
+    }
+
+    public enum RecycleStatus: String, Codable, Sendable {
+        case pending
+        case recycled
+        case skipped
     }
 
     public let roleID: UUID
@@ -215,10 +296,27 @@ public struct AgentWorkflowProvisionedRole: Codable, Equatable, Sendable {
     /// Process runtime identity bound when auto-creation succeeded; guards first-step
     /// model-switch bypass against an Agent restarted inside the same tmux pane.
     public var boundProcessRuntimeID: String?
+    /// First process runtime identity observed during startup readiness wait before binding;
+    /// kept separate from `boundProcessRuntimeID` so first-step model-switch verification is
+    /// unchanged while auto-recycle can reject same-engine replacement processes (R1).
+    public var observedProcessRuntimeID: String?
     /// Confirmed model/effort supplied at launch time for this freshly spawned Agent.
     public var launchedModelSelection: AgentModelSelection?
     /// Owning Host UUID for this provisioned role (defaults to Coordinator Host when `nil`).
     public var hostID: UUID?
+    /// Copied from the launch spec at launch time so auto-recycle survives clearing `agentLaunchSpecs` on bind.
+    public var autoRecycle: Bool?
+    /// Terminal recycle outcome for auto-recycle roles.
+    public var recycleStatus: RecycleStatus?
+    /// Human-readable reason when auto-recycle was skipped or completed.
+    public var recycleDetail: String?
+    /// Durably latched when human terminal input takes over this auto-created pane (survives Host restart).
+    public var humanTakenOver: Bool?
+    /// Preserved child session metadata if native Fork succeeded before tmux launch failed.
+    public var forkRecoverySession: AgentWorkflowForkRecoverySession?
+    /// Persisted anti-duplicate-Fork guard when a side-effectful native Fork failed with unknown
+    /// copy outcome (e.g., ACP timeout) so Continue refuses automatic re-Forking (R7).
+    public var forkCopyBlockedReason: String?
 
     public init(
         roleID: UUID,
@@ -231,8 +329,15 @@ public struct AgentWorkflowProvisionedRole: Codable, Equatable, Sendable {
         startedAt: Date,
         boundAgentID: AgentID? = nil,
         boundProcessRuntimeID: String? = nil,
+        observedProcessRuntimeID: String? = nil,
         launchedModelSelection: AgentModelSelection? = nil,
-        hostID: UUID? = nil
+        hostID: UUID? = nil,
+        autoRecycle: Bool? = nil,
+        recycleStatus: RecycleStatus? = nil,
+        recycleDetail: String? = nil,
+        humanTakenOver: Bool? = nil,
+        forkRecoverySession: AgentWorkflowForkRecoverySession? = nil,
+        forkCopyBlockedReason: String? = nil
     ) {
         self.roleID = roleID
         self.creationID = creationID
@@ -244,8 +349,15 @@ public struct AgentWorkflowProvisionedRole: Codable, Equatable, Sendable {
         self.startedAt = startedAt
         self.boundAgentID = boundAgentID
         self.boundProcessRuntimeID = boundProcessRuntimeID
+        self.observedProcessRuntimeID = observedProcessRuntimeID
         self.launchedModelSelection = launchedModelSelection
         self.hostID = hostID
+        self.autoRecycle = autoRecycle
+        self.recycleStatus = recycleStatus
+        self.recycleDetail = recycleDetail
+        self.humanTakenOver = humanTakenOver
+        self.forkRecoverySession = forkRecoverySession
+        self.forkCopyBlockedReason = forkCopyBlockedReason
     }
 }
 
@@ -274,6 +386,10 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
     /// Resolved working directories pinned at start time for auto-created roles so
     /// delayed provisioning and restarts never silently drift to another directory.
     public var pinnedAutoCreateDirectories: [UUID: String]?
+    /// Verified live source identities pinned at start time for `.agent` Fork auto-create roles.
+    public var pinnedForkSources: [UUID: AgentWorkflowPinnedForkSource]?
+    /// Normalized preset options applied when starting a built-in preset configuration.
+    public var presetOptions: AgentWorkflowPresetOptions?
 
     public var hasExitedLoop: Bool {
         guard let request = loopExitRequest else { return false }

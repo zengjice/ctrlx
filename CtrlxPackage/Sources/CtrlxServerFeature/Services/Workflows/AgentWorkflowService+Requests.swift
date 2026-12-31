@@ -24,6 +24,7 @@ extension AgentWorkflowService {
         var response = AgentWorkflowResponse(hostID: archive.hostID)
         response.supportsNotificationRead = true
         let supportsRoomWorkflows = request.roomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion
+        let supportsEnhancements = request.workflowEnhancementsVersion == AgentWorkflowWire.enhancementsVersion
         switch request.operation {
         case let .roomCatalog(roomID):
             try Self.requireRoomWorkflowVersion(request)
@@ -117,9 +118,11 @@ extension AgentWorkflowService {
             let instances = offset == 0 ? try await refreshInstancesCatalog() : archive.instances
             response.instances = try Self.page(instances, offset: offset)
         case let .definitions(offset):
-            let visibleDefinitions = supportsRoomWorkflows
-                ? archive.definitions
-                : archive.definitions.filter { $0.roomID == nil }
+            let allDefinitions = archive.allDefinitions
+            let visibleDefinitions = allDefinitions.filter { definition in
+                (supportsRoomWorkflows || definition.roomID == nil)
+                    && (supportsEnhancements || (!definition.isReadOnlyBuiltIn && !definition.usesEnhancementsFeature))
+            }
             let total = visibleDefinitions.count
             guard (0...total).contains(offset) else { throw AgentWorkflowError("The workflow list changed. Reload it.") }
             let slice = visibleDefinitions
@@ -131,27 +134,50 @@ extension AgentWorkflowService {
                 }
             response.definitions = try Self.pageSlice(slice, totalCount: total, offset: offset)
         case let .definition(id):
-            guard let definition = archive.definitions.first(where: { $0.id == id }) else {
+            guard let definition = archive.definition(id: id) else {
                 throw AgentWorkflowError("This workflow configuration no longer exists.")
             }
             if definition.roomID != nil {
                 try Self.requireRoomWorkflowVersion(request)
             }
+            if definition.isReadOnlyBuiltIn || definition.usesEnhancementsFeature {
+                try Self.requireEnhancementsVersion(request)
+            }
             response.definition = definition
         case let .save(definition, expectedRevision, clearWorkingDirectory):
-            let existing = archive.definitions.first(where: { $0.id == definition.id })
+            let existing = archive.definition(id: definition.id)
             if definition.roomID != nil || existing?.roomID != nil {
                 try Self.requireRoomWorkflowVersion(request)
             }
+            if
+                definition.isReadOnlyBuiltIn
+                    || definition.usesEnhancementsFeature
+                    || existing?.isReadOnlyBuiltIn == true
+                    || existing?.usesEnhancementsFeature == true {
+                try Self.requireEnhancementsVersion(request)
+            }
             response.definition = try await save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory)
         case let .deleteDefinition(id, expectedRevision):
-            if archive.definitions.first(where: { $0.id == id })?.roomID != nil {
+            let existing = archive.definition(id: id)
+            if existing?.roomID != nil {
                 try Self.requireRoomWorkflowVersion(request)
             }
+            if existing?.isReadOnlyBuiltIn == true || existing?.usesEnhancementsFeature == true {
+                try Self.requireEnhancementsVersion(request)
+            }
             try await deleteDefinition(id: id, expectedRevision: expectedRevision)
-        case let .start(definitionID, expectedRevision, requestID, authorizationExpiresAt, initialInput, roleBindings, roleLaunchSpecs, notifyOnAgentCompletion, additionalAttachmentIDs, allowDirectoryMismatch, confirmedDirectoryFingerprint):
-            if archive.definitions.first(where: { $0.id == definitionID })?.roomID != nil {
+        case let .start(definitionID, expectedRevision, requestID, authorizationExpiresAt, initialInput, roleBindings, roleLaunchSpecs, notifyOnAgentCompletion, additionalAttachmentIDs, allowDirectoryMismatch, confirmedDirectoryFingerprint, presetOptions, startRoomID):
+            let existing = archive.definition(id: definitionID)
+            if startRoomID != nil || existing?.roomID != nil {
                 try Self.requireRoomWorkflowVersion(request)
+            }
+            if
+                existing?.isReadOnlyBuiltIn == true
+                    || existing?.usesEnhancementsFeature == true
+                    || presetOptions?.isEmpty == false
+                    || startRoomID != nil
+                    || roleLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true {
+                try Self.requireEnhancementsVersion(request)
             }
             let run: AgentWorkflowRun
             do {
@@ -166,7 +192,9 @@ extension AgentWorkflowService {
                     notifyOnAgentCompletion: notifyOnAgentCompletion,
                     additionalAttachmentIDs: additionalAttachmentIDs,
                     allowDirectoryMismatch: allowDirectoryMismatch,
-                    confirmedDirectoryFingerprint: confirmedDirectoryFingerprint
+                    confirmedDirectoryFingerprint: confirmedDirectoryFingerprint,
+                    presetOptions: presetOptions,
+                    startRoomID: startRoomID
                 )
             } catch let rejection as AgentWorkflowStartRejection {
                 response.startRejection = rejection
@@ -411,6 +439,12 @@ extension AgentWorkflowService {
     private static func requireRoomWorkflowVersion(_ request: ManageAgentWorkflows) throws {
         guard request.roomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion else {
             throw AgentWorkflowError("Update CtrlX to create, edit, delete, or run cross-Host Room workflows.")
+        }
+    }
+
+    private static func requireEnhancementsVersion(_ request: ManageAgentWorkflows) throws {
+        guard request.workflowEnhancementsVersion == AgentWorkflowWire.enhancementsVersion else {
+            throw AgentWorkflowError("Update CtrlX to use built-in preset configurations, auto-recycle, or Fork auto-create workflows.")
         }
     }
 

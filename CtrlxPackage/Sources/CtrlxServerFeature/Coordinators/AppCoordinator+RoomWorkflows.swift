@@ -101,6 +101,15 @@
                 provisionRole: { [weak self] hostID, request in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                     let response = try await sendRemoteWorkflowRequest(.provisionRole(request), to: hostID)
+                    if let recovery = response.forkRecoverySession {
+                        throw AgentForkService.WorkflowForkCreatedSessionError(
+                            underlyingMessage: response.forkRecoveryMessage ?? "Forked session was created before the tab could launch.",
+                            createdSession: recovery
+                        )
+                    }
+                    if let blockedReason = response.forkCopyBlockedReason {
+                        throw AgentForkService.WorkflowForkOutcomeUnknownError(reason: blockedReason)
+                    }
                     guard let instance = response.provisionedInstance else {
                         throw AgentWorkflowError("Participant Host did not return the auto-created Agent.")
                     }
@@ -108,6 +117,14 @@
                         instance: instance,
                         launchedModelSelection: response.launchedModelSelection
                     )
+                },
+                recycleProvisionedRole: { [weak self] hostID, request in
+                    guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                    let response = try await sendRemoteWorkflowRequest(.recycleProvisionedRole(request), to: hostID)
+                    guard let outcome = response.recycleOutcome else {
+                        throw AgentWorkflowError("Participant Host did not return an auto-recycle outcome.")
+                    }
+                    return outcome
                 },
                 verifyCandidate: { [weak self] hostID, roomID, directory, manifestText in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -184,6 +201,7 @@
             isConnected: Bool,
             hostRoomWorkflowVersion: Int?,
             hostSupportsRemoteModels: Bool,
+            hostSupportsWorkflowEnhancements: Bool = false,
             hostName: String
         ) throws {
             guard isConnected else {
@@ -194,6 +212,23 @@
             }
             if request.requiresRemoteModelsCapability, !hostSupportsRemoteModels {
                 throw AgentWorkflowError("Update CtrlX on \(hostName) to load remote models and effort options.")
+            }
+            if request.requiresEnhancementsCapability, !hostSupportsWorkflowEnhancements {
+                throw AgentWorkflowError("Update CtrlX on \(hostName) to use workflow auto-create Fork or auto-recycle.")
+            }
+        }
+
+        func validateRemoteHostWorkflowEnhancements(hostID targetHostID: UUID) throws {
+            let name = hostDisplayName(for: targetHostID)
+            let connection = pairID(forRemoteHostID: targetHostID).flatMap { viewerConnectionManager?.connection(for: $0) }
+            guard connection?.isHostConnected == true else {
+                throw AgentWorkflowStartRejection("\(name) is offline or not paired with this Coordinator Host.")
+            }
+            guard connection?.relayClient.hostRoomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion else {
+                throw AgentWorkflowStartRejection("Update CtrlX on \(name) to participate in cross-Host Room workflows.")
+            }
+            guard connection?.relayClient.hostSupportsWorkflowEnhancements == true else {
+                throw AgentWorkflowStartRejection("Update CtrlX on \(name) to use workflow auto-create Fork or auto-recycle.")
             }
         }
 
@@ -208,6 +243,7 @@
                 isConnected: connection?.isHostConnected == true,
                 hostRoomWorkflowVersion: connection?.relayClient.hostRoomWorkflowVersion,
                 hostSupportsRemoteModels: connection?.relayClient.hostSupportsRemoteWorkflowModels == true,
+                hostSupportsWorkflowEnhancements: connection?.relayClient.hostSupportsWorkflowEnhancements == true,
                 hostName: name
             )
             guard let connection else {

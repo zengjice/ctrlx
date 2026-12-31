@@ -33,8 +33,6 @@
     @MainActor
     enum WorkflowOperatorCLIService {
         nonisolated static let methods: [String] = [
-            "workflow.templates",
-            "workflow.template",
             "workflow.launch_catalog",
             "workflow.list",
             "workflow.show",
@@ -90,6 +88,8 @@
             supportsStartAttachmentMerge: Bool = true,
             supportsStartNotifyOverride: Bool = true,
             supportsDirectoryGuard: Bool = true,
+            supportsRoomWorkflows: Bool = true,
+            supportsWorkflowEnhancements: Bool = true,
             remoteHomeDirectory: String? = nil,
             openAttachmentStream: @escaping (String, Int) throws -> FilesCLIService.UploadStream = FilesCLIService.openRegularUploadStream
         ) async -> JSONRPCResponse {
@@ -104,6 +104,8 @@
                     supportsStartAttachmentMerge: supportsStartAttachmentMerge,
                     supportsStartNotifyOverride: supportsStartNotifyOverride,
                     supportsDirectoryGuard: supportsDirectoryGuard,
+                    supportsRoomWorkflows: supportsRoomWorkflows,
+                    supportsWorkflowEnhancements: supportsWorkflowEnhancements,
                     remoteHomeDirectory: remoteHomeDirectory,
                     openAttachmentStream: openAttachmentStream
                 )
@@ -135,10 +137,13 @@
             supportsStartAttachmentMerge: Bool,
             supportsStartNotifyOverride: Bool,
             supportsDirectoryGuard: Bool,
+            supportsRoomWorkflows: Bool,
+            supportsWorkflowEnhancements: Bool,
             remoteHomeDirectory: String?,
             openAttachmentStream: (String, Int) throws -> FilesCLIService.UploadStream
         ) async throws -> [String: JSONValue] {
             let p = request.params
+            let roomVersion: Int? = supportsRoomWorkflows ? AgentWorkflowWire.roomWorkflowVersion : nil
 
             func expectedMutationHostID() async throws -> UUID {
                 if let explicit = try optionalUUID(p, "expected_host_id") {
@@ -148,53 +153,6 @@
             }
 
             switch request.method {
-            case "workflow.templates":
-                let hostID = try await resolveHostID()
-                let templates: [JSONValue] = try AgentWorkflowScenario.allCases.map { scenario in
-                    let def = try scenario.definition(hostID: hostID)
-                    let roleNames = Dictionary(uniqueKeysWithValues: def.agents.map { ($0.id, $0.name) })
-                    return .object([
-                        "id": .string(scenario.id),
-                        "title": .string(scenario.title),
-                        "group": .string(scenario.group.rawValue),
-                        "version": .int(AgentWorkflowScenario.currentVersion),
-                        "goal": .string(scenario.goal),
-                        "impact": .string(scenario.impact),
-                        "task_hint": .string(scenario.taskHint),
-                        "deliverable": .string(scenario.deliverable),
-                        "options": .array(scenario.supportedOptions.map(JSONValue.string)),
-                        "loop_max_rounds": def.loop.map { .int($0.maximumRounds) } ?? .null,
-                        "roles": .array(def.agents.map { .string($0.name) }),
-                        "steps": .array(def.nodes.map { node in
-                            .object([
-                                "name": .string(node.name),
-                                "kind": .string(node.kind.rawValue),
-                                "role": node.agentInstanceID.flatMap { roleNames[$0] }.map(JSONValue.string) ?? .null,
-                                "completion": .string(node.completion.rawValue),
-                            ])
-                        }),
-                    ])
-                }
-                return ["templates": .array(templates)]
-
-            case "workflow.template":
-                guard
-                    let raw = p["scenario"]?.stringValue,
-                    let scenario = AgentWorkflowScenario(rawValue: raw) else {
-                    throw APIError.invalidParams("Unknown workflow scenario. Run `ctrlx workflow templates` first.")
-                }
-                let hostID = try await resolveHostID()
-                let commit = p["commit"]?.boolValue ?? false
-                let publish = p["publish"]?.boolValue ?? false
-                let requiresArtifacts = p["requires_artifacts"]?.boolValue ?? true
-                let definition = try scenario.definition(
-                    hostID: hostID,
-                    commit: commit,
-                    publish: publish,
-                    requiresArtifacts: requiresArtifacts
-                )
-                return try ["definition": JSONValue(encoding: definition)]
-
             case "workflow.launch_catalog":
                 let pluginID = p["plugin_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let providerID = p["provider_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -369,6 +327,9 @@
                 }
                 let decoded = try defValue.decode(AgentWorkflowDefinition.self)
                 let (definition, _) = decoded.normalizingWorkingDirectoryForSave()
+                guard !AgentWorkflowScenario.isBuiltInDefinitionID(definition.id), definition.isBuiltIn != true else {
+                    throw APIError.invalidParams("Built-in workflow configurations are read-only. Duplicate or create a new configuration with a fresh UUID.")
+                }
                 try AgentWorkflowWire.validate(definition)
                 return try ["valid": .bool(true), "definition": JSONValue(encoding: AgentWorkflowDefinitionSummary(definition))]
 
@@ -404,6 +365,14 @@
                         message: "Workflow target workingDirectory is not supported by '\(target)'. Update CtrlX on that Mac."
                     )
                 }
+                if !supportsWorkflowEnhancements,
+                   definition.agentLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true {
+                    let target = hostLabel ?? "remote Host"
+                    throw CLIRemoteHostBridge.BridgeError(
+                        code: "unsupported_on_remote_host",
+                        message: "Workflow auto-create Fork and auto-recycle are not supported by '\(target)'. Update CtrlX on that Mac."
+                    )
+                }
                 let expectedRevision = p["revision"]?.intValue
                 // Defer full validation to Host when updating without an explicit target
                 // directory so the Host can merge an existing workingDirectory first (D1).
@@ -412,7 +381,7 @@
                 }
                 let hostID = try await expectedMutationHostID()
                 let response = try await perform(
-                    .init(.save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory), expectedHostID: hostID),
+                    .init(.save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory), expectedHostID: hostID, roomWorkflowVersion: roomVersion),
                     "CLI"
                 )
                 return try encodeResponse(response)
@@ -473,6 +442,51 @@
                     allowDirectoryMismatch = value ? true : nil
                 } else {
                     allowDirectoryMismatch = nil
+                }
+                let presetOptions: AgentWorkflowPresetOptions?
+                if let rawPresetOptions = p["preset_options"], rawPresetOptions != .null {
+                    let decoded = try rawPresetOptions.decode(AgentWorkflowPresetOptions.self)
+                    presetOptions = decoded.isEmpty ? nil : decoded
+                } else {
+                    let commitOpt: Bool? = if let raw = p["commit"], raw != .null {
+                        try {
+                            guard let v = raw.boolValue else { throw APIError.invalidParams("commit must be a boolean.") }
+                            return v
+                        }()
+                    } else { nil }
+                    let publishOpt: Bool? = if let raw = p["publish"], raw != .null {
+                        try {
+                            guard let v = raw.boolValue else { throw APIError.invalidParams("publish must be a boolean.") }
+                            return v
+                        }()
+                    } else { nil }
+                    let artifactsOpt: Bool? = if let raw = p["requires_artifacts"], raw != .null {
+                        try {
+                            guard let v = raw.boolValue else { throw APIError.invalidParams("requires_artifacts must be a boolean.") }
+                            return v
+                        }()
+                    } else { nil }
+                    let built = AgentWorkflowPresetOptions(
+                        commit: commitOpt,
+                        publish: publishOpt,
+                        requiresArtifacts: artifactsOpt
+                    )
+                    presetOptions = built.isEmpty ? nil : built
+                }
+                let startRoomID = try optionalUUID(p, "room_id")
+                if startRoomID != nil, !supportsRoomWorkflows {
+                    let target = hostLabel ?? "remote Host"
+                    throw CLIRemoteHostBridge.BridgeError(
+                        code: "unsupported_on_remote_host",
+                        message: "Start-time --room-id is not supported by '\(target)'. Update CtrlX on that Mac."
+                    )
+                }
+                if (presetOptions != nil || startRoomID != nil), !supportsWorkflowEnhancements {
+                    let target = hostLabel ?? "remote Host"
+                    throw CLIRemoteHostBridge.BridgeError(
+                        code: "unsupported_on_remote_host",
+                        message: "Built-in workflow preset options and --room-id are not supported by '\(target)'. Update CtrlX on that Mac."
+                    )
                 }
                 var initialInput: AgentWorkflowInput? = try p["initial_input"].map { try $0.decode(AgentWorkflowInput.self) }
                 var additionalAttachmentIDs: [UUID]?
@@ -550,6 +564,14 @@
                     roleLaunchSpecs = map
                 } else {
                     roleLaunchSpecs = nil
+                }
+                if !supportsWorkflowEnhancements,
+                   roleLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true {
+                    let target = hostLabel ?? "remote Host"
+                    throw CLIRemoteHostBridge.BridgeError(
+                        code: "unsupported_on_remote_host",
+                        message: "Workflow auto-create Fork and auto-recycle are not supported by '\(target)'. Update CtrlX on that Mac."
+                    )
                 }
                 if !supportsDirectoryGuard {
                     let alreadyStarted: Bool
@@ -654,8 +676,10 @@
                         roleLaunchSpecs: roleLaunchSpecs,
                         notifyOnAgentCompletion: notifyOnCompletion,
                         additionalAttachmentIDs: additionalAttachmentIDs,
-                        allowDirectoryMismatch: allowDirectoryMismatch
-                    ), expectedHostID: hostID),
+                        allowDirectoryMismatch: allowDirectoryMismatch,
+                        presetOptions: presetOptions,
+                        startRoomID: startRoomID
+                    ), expectedHostID: hostID, roomWorkflowVersion: roomVersion),
                     "CLI"
                 )
                 if let rejection = response.startRejection {

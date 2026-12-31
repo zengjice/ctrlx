@@ -3197,6 +3197,304 @@ import Testing
                 #expect(try await core.commandForLaunch(projectPath: root.path, providerID: nil)?.env[AgentProviderEnvironment.markerKey] == "openai")
             }
         }
+
+        @Test("R5/R7: Codex cross-account fork enforces post-initialize verifyBeforeMutatingCopy and WAL prepare before thread/fork and thread/resume")
+        func codexCrossAccountForkReverifiesAuthorizationAfterInitializeBeforeDispatch() async throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent("ctrlx-codex-r5-init-\(UUID().uuidString)")
+            let src = root.appendingPathComponent("src")
+            let dstDirect = root.appendingPathComponent("dst-direct")
+            let dstFast = root.appendingPathComponent("dst-fast")
+            let dstSuccess = root.appendingPathComponent("dst-success")
+            let srcSessions = src.appendingPathComponent("sessions/2026/12/31")
+            for dir in [srcSessions, dstDirect, dstFast, dstSuccess] {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            defer { try? fm.removeItem(at: root) }
+
+            let smallID = "01a29d8c-0000-70f0-a00e-111122223333"
+            let smallURL = srcSessions.appendingPathComponent("rollout-2026-12-31T01-00-00-\(smallID).jsonl")
+            let smallRaw = """
+            {"timestamp":"2026-12-31T01:00:00.000Z","type":"session_meta","payload":{"id":"\(smallID)"}}
+            {"timestamp":"2026-12-31T01:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}
+            """ + "\n"
+            try Data(smallRaw.utf8).write(to: smallURL)
+
+            let paginatedID = "01a29d8c-0000-70f0-a00e-444455556666"
+            let paginatedURL = srcSessions.appendingPathComponent("rollout-2026-12-31T01-01-00-\(paginatedID).jsonl")
+            let paginatedRaw = """
+            {"ordinal":0,"timestamp":"2026-12-31T01:01:00.000Z","type":"session_meta","payload":{"id":"\(paginatedID)","session_id":"\(paginatedID)","history_mode":"paginated"}}
+            {"ordinal":1,"timestamp":"2026-12-31T01:01:01.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"\(paginatedID)","turn_id":"t1","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"hi","text_elements":[]}]}}}
+            """ + "\n"
+            try Data(paginatedRaw.utf8).write(to: paginatedURL)
+
+            let childID = "01a29d8c-0000-70f0-a00e-777788889999"
+            let rpcLogURL = root.appendingPathComponent("rpc.log")
+            let fakeCodex = root.appendingPathComponent("fake-codex-r5")
+            let script = """
+            #!/usr/bin/env python3
+            import json, sys
+            log_path = \(String(reflecting: rpcLogURL.path))
+            for line in sys.stdin:
+                msg = json.loads(line)
+                m = msg.get("method")
+                with open(log_path, "a") as lf:
+                    lf.write(f"{m}\\n")
+                if m == "initialize":
+                    print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+                elif m == "thread/fork":
+                    print(json.dumps({"id": msg["id"], "result": {"thread": {"id": \(String(reflecting: childID))}}}), flush=True)
+                elif m == "thread/resume":
+                    tid = msg["params"]["threadId"]
+                    print(json.dumps({"id": msg["id"], "result": {"thread": {"id": tid}}}), flush=True)
+            """
+            try Data(script.utf8).write(to: fakeCodex)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCodex.path)
+
+            // 1. Small (< 512 KiB) non-paginated rollout -> direct `thread/fork`:
+            //    Revoking authorization after `initialize` aborts with 0 `thread/fork` RPCs and 0 WAL writes!
+            let directPrepareCalls = LockIsolated(0)
+            let directTracker = AgentForkCopyTracker(
+                beforeMutatingCopy: { throw AgentForkError("Room member removed during Codex initialize") },
+                prepareMutatingCopy: { directPrepareCalls.withValue { $0 += 1 } }
+            )
+            do {
+                _ = try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+                } operation: {
+                    try await AgentForkCopyTracker.$current.withValue(directTracker) {
+                        try await CodexForkClient.liveValue.forkThread(CodexForkRequest(
+                            command: fakeCodex.path,
+                            targetConfigRoot: dstDirect.path,
+                            sourceConfigRoot: src.path,
+                            sourceSessionID: smallID,
+                            sourceRolloutPath: smallURL.path,
+                            projectPath: root.path,
+                            model: nil,
+                            effort: nil
+                        ))
+                    }
+                }
+                Issue.record("Expected post-initialize revocation to block thread/fork")
+            } catch {
+                #expect(error.localizedDescription.contains("Room member removed"))
+            }
+            #expect(directPrepareCalls.value == 0)
+            let directLog = try String(contentsOf: rpcLogURL, encoding: .utf8)
+            #expect(directLog.contains("initialize"))
+            #expect(!directLog.contains("thread/fork"))
+
+            // 1b. Synchronous authorization check after WAL write blocks `thread/fork` cleanly!
+            try Data().write(to: rpcLogURL)
+            let syncFailPrepareCalls = LockIsolated(0)
+            let syncFailTracker = AgentForkCopyTracker(
+                beforeMutatingCopy: { },
+                prepareMutatingCopy: { syncFailPrepareCalls.withValue { $0 += 1 } },
+                checkCopyStillAuthorized: { throw AgentForkError("Synchronous permit revoked after WAL") }
+            )
+            do {
+                _ = try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+                } operation: {
+                    try await AgentForkCopyTracker.$current.withValue(syncFailTracker) {
+                        try await CodexForkClient.liveValue.forkThread(CodexForkRequest(
+                            command: fakeCodex.path,
+                            targetConfigRoot: dstDirect.path,
+                            sourceConfigRoot: src.path,
+                            sourceSessionID: smallID,
+                            sourceRolloutPath: smallURL.path,
+                            projectPath: root.path,
+                            model: nil,
+                            effort: nil
+                        ))
+                    }
+                }
+                Issue.record("Expected synchronous permit check to block thread/fork")
+            } catch {
+                #expect(error.localizedDescription.contains("Synchronous permit revoked"))
+            }
+            #expect(syncFailPrepareCalls.value == 1)
+            let syncFailLog = try String(contentsOf: rpcLogURL, encoding: .utf8)
+            #expect(syncFailLog.contains("initialize"))
+            #expect(!syncFailLog.contains("thread/fork"))
+
+            // 2a. R7: Paginated fast path stages `.tmp` and runs WAL `prepareForMutatingCopy` BEFORE
+            //     moving to formal `rollout-*.jsonl`. Rejecting at WAL leaves 0 `.jsonl`, 0 `.tmp`, 0 RPCs!
+            try Data().write(to: rpcLogURL)
+            let dstFastPreWAL = root.appendingPathComponent("dst-fast-prewal")
+            try fm.createDirectory(at: dstFastPreWAL, withIntermediateDirectories: true)
+            let formalFilesDuringWAL = LockIsolated<[String]>([])
+            let preWALTracker = AgentForkCopyTracker(
+                beforeMutatingCopy: { },
+                prepareMutatingCopy: {
+                    let formal = (try? FileManager.default.subpathsOfDirectory(atPath: dstFastPreWAL.path))?.filter { $0.hasSuffix(".jsonl") } ?? []
+                    formalFilesDuringWAL.setValue(formal)
+                    throw AgentForkError("WAL refused revoked workflow before committing rollout")
+                }
+            )
+            do {
+                _ = try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+                } operation: {
+                    try await AgentForkCopyTracker.$current.withValue(preWALTracker) {
+                        try await CodexForkClient.liveValue.forkThread(CodexForkRequest(
+                            command: fakeCodex.path,
+                            targetConfigRoot: dstFastPreWAL.path,
+                            sourceConfigRoot: src.path,
+                            sourceSessionID: paginatedID,
+                            sourceRolloutPath: paginatedURL.path,
+                            projectPath: root.path,
+                            model: nil,
+                            effort: nil
+                        ))
+                    }
+                }
+                Issue.record("Expected WAL rejection to abort before staging commit")
+            } catch {
+                #expect(error.localizedDescription.contains("WAL refused revoked workflow"))
+            }
+            #expect(formalFilesDuringWAL.value.isEmpty)
+            let preWALLeftovers = (try? fm.subpathsOfDirectory(atPath: dstFastPreWAL.path))?.filter {
+                $0.hasSuffix(".jsonl") || $0.hasSuffix(".tmp")
+            } ?? []
+            #expect(preWALLeftovers.isEmpty)
+            let preWALLog = try String(contentsOf: rpcLogURL, encoding: .utf8)
+            #expect(preWALLog.isEmpty)
+
+            // 2b. R5/R7: Paginated rollout -> fast `thread/resume` path:
+            //     WAL persists BEFORE formal rollout commit; revoking authorization DURING `initialize`
+            //     (2nd verify call) still had WAL persisted (protecting crash), aborts with 0 `thread/resume`
+            //     RPCs, and unlinks the formal cloned rollout file cleanly!
+            try Data().write(to: rpcLogURL)
+            let fastVerifyCalls = LockIsolated(0)
+            let fastPrepareCalls = LockIsolated(0)
+            let formalDuringFastWAL = LockIsolated<[String]>([])
+            let fastTracker = AgentForkCopyTracker(
+                beforeMutatingCopy: {
+                    let count = fastVerifyCalls.withValue {
+                        $0 += 1
+                        return $0
+                    }
+                    if count >= 2 {
+                        throw AgentForkError("Delegation revoked during Codex resume initialize")
+                    }
+                },
+                prepareMutatingCopy: {
+                    let formal = (try? FileManager.default.subpathsOfDirectory(atPath: dstFast.path))?.filter { $0.hasSuffix(".jsonl") } ?? []
+                    formalDuringFastWAL.setValue(formal)
+                    fastPrepareCalls.withValue { $0 += 1 }
+                }
+            )
+            do {
+                _ = try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+                } operation: {
+                    try await AgentForkCopyTracker.$current.withValue(fastTracker) {
+                        try await CodexForkClient.liveValue.forkThread(CodexForkRequest(
+                            command: fakeCodex.path,
+                            targetConfigRoot: dstFast.path,
+                            sourceConfigRoot: src.path,
+                            sourceSessionID: paginatedID,
+                            sourceRolloutPath: paginatedURL.path,
+                            projectPath: root.path,
+                            model: nil,
+                            effort: nil
+                        ))
+                    }
+                }
+                Issue.record("Expected post-initialize revocation to block thread/resume")
+            } catch {
+                #expect(error.localizedDescription.contains("Delegation revoked"))
+            }
+            #expect(formalDuringFastWAL.value.isEmpty)
+            #expect(fastPrepareCalls.value == 1)
+            #expect(fastTracker.didPrepareMutatingCopy)
+            let fastLog = try String(contentsOf: rpcLogURL, encoding: .utf8)
+            #expect(fastLog.contains("initialize"))
+            #expect(!fastLog.contains("thread/resume"))
+            let leftoverFiles = (try? fm.subpathsOfDirectory(atPath: dstFast.path))?.filter {
+                $0.hasSuffix(".jsonl") || $0.hasSuffix(".tmp")
+            } ?? []
+            #expect(leftoverFiles.isEmpty)
+
+            // 2c. R7: Large (>= 512 KiB) non-paginated fast path ALSO stages `.tmp` and runs WAL
+            //     BEFORE exposing any formal `rollout-*.jsonl`, then succeeds cleanly!
+            try Data().write(to: rpcLogURL)
+            let dstLarge = root.appendingPathComponent("dst-large")
+            try fm.createDirectory(at: dstLarge, withIntermediateDirectories: true)
+            let largeID = "01a29d8c-0000-70f0-a00e-555566667777"
+            let largeURL = srcSessions.appendingPathComponent("rollout-2026-12-31T01-02-00-\(largeID).jsonl")
+            let largePad = String(repeating: "x", count: 560 * 1_024)
+            let largeRaw = """
+            {"timestamp":"2026-12-31T01:02:00.000Z","type":"session_meta","payload":{"id":"\(largeID)"}}
+            {"timestamp":"2026-12-31T01:02:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"\(largePad)"}]}}
+            """ + "\n"
+            try Data(largeRaw.utf8).write(to: largeURL)
+            let largeFormalDuringWAL = LockIsolated<[String]>([])
+            let largePrepareCalls = LockIsolated(0)
+            let largeTracker = AgentForkCopyTracker(
+                beforeMutatingCopy: { },
+                prepareMutatingCopy: {
+                    let formal = (try? FileManager.default.subpathsOfDirectory(atPath: dstLarge.path))?.filter { $0.hasSuffix(".jsonl") } ?? []
+                    largeFormalDuringWAL.setValue(formal)
+                    largePrepareCalls.withValue { $0 += 1 }
+                }
+            )
+            let largeForkedID = try await withDependencies {
+                $0.continuousClock = ContinuousClock()
+                $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+            } operation: {
+                try await AgentForkCopyTracker.$current.withValue(largeTracker) {
+                    try await CodexForkClient.liveValue.forkThread(CodexForkRequest(
+                        command: fakeCodex.path,
+                        targetConfigRoot: dstLarge.path,
+                        sourceConfigRoot: src.path,
+                        sourceSessionID: largeID,
+                        sourceRolloutPath: largeURL.path,
+                        projectPath: root.path,
+                        model: nil,
+                        effort: nil
+                    ))
+                }
+            }
+            #expect(largeForkedID != largeID)
+            #expect(largeFormalDuringWAL.value.isEmpty)
+            #expect(largePrepareCalls.value == 1)
+            let largeLog = try String(contentsOf: rpcLogURL, encoding: .utf8)
+            #expect(largeLog.contains("thread/resume"))
+
+            // 3. Preserved path: authorized direct `thread/fork` runs WAL once and succeeds!
+            try Data().write(to: rpcLogURL)
+            let successPrepareCalls = LockIsolated(0)
+            let successTracker = AgentForkCopyTracker(
+                beforeMutatingCopy: { },
+                prepareMutatingCopy: { successPrepareCalls.withValue { $0 += 1 } }
+            )
+            let forkedID = try await withDependencies {
+                $0.continuousClock = ContinuousClock()
+                $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+            } operation: {
+                try await AgentForkCopyTracker.$current.withValue(successTracker) {
+                    try await CodexForkClient.liveValue.forkThread(CodexForkRequest(
+                        command: fakeCodex.path,
+                        targetConfigRoot: dstSuccess.path,
+                        sourceConfigRoot: src.path,
+                        sourceSessionID: smallID,
+                        sourceRolloutPath: smallURL.path,
+                        projectPath: root.path,
+                        model: nil,
+                        effort: nil
+                    ))
+                }
+            }
+            #expect(forkedID == childID)
+            #expect(successPrepareCalls.value == 1)
+            #expect(successTracker.didPrepareMutatingCopy)
+        }
     }
 
     private actor DummyPluginHost: PluginHost {

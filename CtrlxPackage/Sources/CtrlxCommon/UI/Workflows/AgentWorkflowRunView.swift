@@ -235,7 +235,11 @@ struct AgentWorkflowRunView: View {
                     .accessibilityIdentifier("workflow-confirm-end")
             }
         } message: {
-            Text("No more tasks will be sent. Agent tabs and saved results will remain.")
+            if (state?.summary.autoRecycleRoleCount ?? 0) > 0 {
+                Text("No more tasks will be sent. Idle auto-recyclable Agent tabs will close without archiving; busy or manually used tabs and saved results will remain.")
+            } else {
+                Text("No more tasks will be sent. Agent tabs and saved results will remain.")
+            }
         }
         .confirmationDialog("Delete this run and its handoff history?", isPresented: $confirmingDelete) {
             if let state {
@@ -450,6 +454,42 @@ struct AgentWorkflowRunView: View {
                 }
                 if let issue = state.summary.issue {
                     Text(issue).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+                }
+                if let recycles = state.autoRecycleOutcomes, !recycles.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(recycles) { item in
+                            switch item.status {
+                            case .skipped:
+                                Label {
+                                    Text("\(item.roleName): \(item.detail ?? "Kept open for manual handling.")")
+                                        .font(.callout)
+                                        .textSelection(.enabled)
+                                } icon: {
+                                    Symbols.exclamationmarkTriangle.image
+                                }
+                                .foregroundStyle(.orange)
+                                .accessibilityIdentifier("workflow-auto-recycle-skipped-\(item.roleID)")
+                            case .pending:
+                                Label {
+                                    Text("\(item.roleName): \(item.detail ?? "Waiting to close auto-created tab automatically…")")
+                                        .font(.caption)
+                                } icon: {
+                                    Symbols.clockCircle.image
+                                }
+                                .foregroundStyle(.secondary)
+                                .accessibilityIdentifier("workflow-auto-recycle-pending-\(item.roleID)")
+                            case .recycled:
+                                Label {
+                                    Text("\(item.roleName): \(item.detail ?? "Auto-created tab closed without archiving.")")
+                                        .font(.caption)
+                                } icon: {
+                                    Symbols.checkmarkCircle.image
+                                }
+                                .foregroundStyle(.secondary)
+                                .accessibilityIdentifier("workflow-auto-recycle-recycled-\(item.roleID)")
+                            }
+                        }
+                    }
                 }
                 if let approvalSummary = state.pendingApprovalSummary, state.summary.issue == nil {
                     VStack(alignment: .leading, spacing: 6) {

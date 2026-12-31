@@ -227,8 +227,25 @@ public struct AgentWorkflowTemplateSource: Codable, Equatable, Sendable {
 }
 
 /// Preconfigured runtime launch parameters for a workflow Role that spawns a
-/// fresh Agent tab on demand when first reached during a run.
+/// fresh or forked Agent tab on demand when first reached during a run.
 public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
+    public enum CreationMode: String, Codable, CaseIterable, Sendable {
+        case fresh
+        case fork
+
+        public var title: String {
+            switch self {
+            case .fresh: "New session"
+            case .fork: "Fork existing"
+            }
+        }
+    }
+
+    public enum ForkSource: Codable, Equatable, Hashable, Sendable {
+        case role(UUID)
+        case agent(AgentWorkflowTarget)
+    }
+
     public enum Destination: String, Codable, CaseIterable, Sendable {
         case followBoundRole
         case existingRoom
@@ -249,13 +266,40 @@ public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
     public var destination: Destination
     /// Target existing Room when `destination == .existingRoom`.
     public var session: AgentWorkflowSessionReference?
-    /// Explicit working directory (required for `.newRoom`, optional override otherwise).
+    /// Explicit working directory (required for `.newRoom` in fresh mode, optional override otherwise).
     public var workingDirectory: String?
     /// Optional custom room name when `destination == .newRoom` (defaults to workflow name).
     public var roomName: String?
-    /// Optional target Host UUID when auto-creating a role inside a cross-Host Project workflow.
+    /// Optional target Host UUID when auto-creating a role inside a cross-Host Room workflow.
     /// When `nil`, provisions on the Coordinator Host.
     public var hostID: UUID?
+    /// Creation strategy: absent or `.fresh` starts a new session; `.fork` forks an existing conversation.
+    public var mode: CreationMode?
+    /// Source conversation for `.fork` mode (either another workflow role or a live Agent target).
+    public var forkSource: ForkSource?
+    /// Model override policy for `.fork` mode (absent or `.inheritSource` inherits the source Agent's model).
+    public var forkModelPolicy: AgentForkModelPolicy?
+    /// When `true`, automatically closes this auto-created tab (without archiving) once the run finishes.
+    public var autoRecycle: Bool?
+
+    public var effectiveMode: CreationMode {
+        mode ?? .fresh
+    }
+
+    public var shouldAutoRecycle: Bool {
+        autoRecycle == true
+    }
+
+    public var usesEnhancementsFeature: Bool {
+        effectiveMode == .fork || shouldAutoRecycle
+    }
+
+    public var inheritsForkSourceConfiguration: Bool {
+        effectiveMode == .fork
+            && providerID == nil
+            && (forkModelPolicy == nil || forkModelPolicy == .inheritSource)
+            && modelSelection == nil
+    }
 
     public init(
         pluginID: String,
@@ -265,7 +309,11 @@ public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
         session: AgentWorkflowSessionReference? = nil,
         workingDirectory: String? = nil,
         roomName: String? = nil,
-        hostID: UUID? = nil
+        hostID: UUID? = nil,
+        mode: CreationMode? = nil,
+        forkSource: ForkSource? = nil,
+        forkModelPolicy: AgentForkModelPolicy? = nil,
+        autoRecycle: Bool? = nil
     ) {
         self.pluginID = pluginID
         self.providerID = providerID
@@ -275,15 +323,28 @@ public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
         self.workingDirectory = workingDirectory
         self.roomName = roomName
         self.hostID = hostID
+        self.mode = mode
+        self.forkSource = forkSource
+        self.forkModelPolicy = forkModelPolicy
+        self.autoRecycle = autoRecycle
     }
 
     public var summaryText: String {
-        var parts = [pluginID]
+        var parts: [String] = []
+        if effectiveMode == .fork {
+            parts.append("Fork")
+        }
+        parts.append(pluginID)
         if let providerID, !providerID.isEmpty {
             parts.append(providerID)
         }
         if let selection = modelSelection {
             parts.append(selection.model + (selection.effort.map { " (\($0))" } ?? ""))
+        } else if effectiveMode == .fork, forkModelPolicy == .targetDefault {
+            parts.append("Target default")
+        }
+        if shouldAutoRecycle {
+            parts.append("Auto-close")
         }
         return parts.joined(separator: " · ")
     }
@@ -313,6 +374,32 @@ public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
         if let roomName {
             try checkBounded(roomName, maxBytes: 128, message: "Use a valid room name up to 128 bytes.")
         }
+        switch effectiveMode {
+        case .fresh:
+            guard forkSource == nil else {
+                throw AgentWorkflowError("Fork source can only be configured when auto-create mode is Fork.")
+            }
+            guard forkModelPolicy == nil else {
+                throw AgentWorkflowError("Fork model policy can only be configured when auto-create mode is Fork.")
+            }
+        case .fork:
+            guard forkSource != nil else {
+                throw AgentWorkflowError("Choose a source role or live Agent when auto-create mode is Fork.")
+            }
+            switch forkModelPolicy {
+            case .custom:
+                guard modelSelection != nil else {
+                    throw AgentWorkflowError("Choose a model when Fork model policy is Custom.")
+                }
+            case .inheritSource,
+                 .targetDefault:
+                guard modelSelection == nil else {
+                    throw AgentWorkflowError("Clear the custom model selection when Fork model policy inherits the source or uses the target default.")
+                }
+            case nil:
+                break
+            }
+        }
         switch destination {
         case .followBoundRole:
             break
@@ -321,10 +408,12 @@ public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
                 throw AgentWorkflowError("Choose an existing room for this auto-created role.")
             }
         case .newRoom:
-            let effective = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let fallback = fallbackWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard (effective?.isEmpty == false) || (fallback?.isEmpty == false) else {
-                throw AgentWorkflowError("Specify a working directory when creating a new room for a role.")
+            if effectiveMode == .fresh {
+                let effective = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallback = fallbackWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard (effective?.isEmpty == false) || (fallback?.isEmpty == false) else {
+                    throw AgentWorkflowError("Specify a working directory when creating a new room for a role.")
+                }
             }
         }
     }
@@ -360,6 +449,21 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
     /// participating Agents may span multiple paired Hosts provided every participant
     /// belongs to this Room. Distinct from physical tmux `creationSession.sessionID`.
     public var roomID: UUID?
+    /// `true` for code-generated built-in preset configurations (read-only, never persisted in ledger).
+    public var isBuiltIn: Bool?
+
+    public var isReadOnlyBuiltIn: Bool {
+        isBuiltIn == true
+    }
+
+    public var usesEnhancementsFeature: Bool {
+        agentLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true
+    }
+
+    public var builtInScenario: AgentWorkflowScenario? {
+        guard isBuiltIn == true else { return nil }
+        return AgentWorkflowScenario.builtIn(id: id) ?? template.flatMap { AgentWorkflowScenario(rawValue: $0.scenarioID) }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -381,6 +485,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         case notifyOnAgentCompletion
         case template
         case roomID
+        case isBuiltIn
         case legacyProjectID = "projectID"
     }
 
@@ -415,6 +520,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         self.notifyOnAgentCompletion = try container.decodeIfPresent(Bool.self, forKey: .notifyOnAgentCompletion)
         self.template = try container.decodeIfPresent(AgentWorkflowTemplateSource.self, forKey: .template)
         self.roomID = try container.decodeIfPresent(UUID.self, forKey: .roomID)
+        self.isBuiltIn = try container.decodeIfPresent(Bool.self, forKey: .isBuiltIn)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -438,6 +544,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         try container.encodeIfPresent(notifyOnAgentCompletion, forKey: .notifyOnAgentCompletion)
         try container.encodeIfPresent(template, forKey: .template)
         try container.encodeIfPresent(roomID, forKey: .roomID)
+        try container.encodeIfPresent(isBuiltIn, forKey: .isBuiltIn)
     }
 
     public init(
@@ -453,7 +560,8 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         creationSession: AgentWorkflowSessionReference? = nil,
         participants: [AgentWorkflowParticipant]? = nil,
         workingDirectory: String? = nil,
-        roomID: UUID? = nil
+        roomID: UUID? = nil,
+        isBuiltIn: Bool? = nil
     ) {
         self.id = id
         self.revision = revision
@@ -468,6 +576,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         self.participants = participants
         self.workingDirectory = workingDirectory
         self.roomID = roomID
+        self.isBuiltIn = isBuiltIn
     }
 
     public var normalizedWorkingDirectoryInput: String? {
@@ -708,13 +817,39 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         in instances: [AgentWorkflowInstance],
         sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     ) -> String? {
-        guard let roleID else { return nil }
+        var visited: Set<UUID> = []
+        return resolvedWorkingDirectory(for: roleID, in: instances, sessionDirectories: sessionDirectories, visited: &visited)
+    }
+
+    private func resolvedWorkingDirectory(
+        for roleID: UUID?,
+        in instances: [AgentWorkflowInstance],
+        sessionDirectories: [AgentWorkflowSessionReference: String],
+        visited: inout Set<UUID>
+    ) -> String? {
+        guard let roleID, visited.insert(roleID).inserted else { return nil }
         if let bound = instance(for: roleID, in: instances) {
             return bound.workingDirectory
         }
         guard let spec = agentLaunchSpecs?[roleID] else { return nil }
         if let explicit = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
             return explicit
+        }
+        if spec.effectiveMode == .fork {
+            switch spec.destination {
+            case .existingRoom:
+                if let session = spec.session, let roomDir = sessionDirectories[session]?.trimmingCharacters(in: .whitespacesAndNewlines), !roomDir.isEmpty {
+                    return roomDir
+                }
+                // R11: Never silently fall back to the Fork source directory when an existing
+                // Room's live directory snapshot is unavailable.
+                return nil
+            case .followBoundRole,
+                 .newRoom:
+                if let sourceDir = resolvedForkSourceWorkingDirectory(for: spec, in: instances, sessionDirectories: sessionDirectories, visited: &visited) {
+                    return sourceDir
+                }
+            }
         }
         if let target = normalizedWorkingDirectoryInput {
             return target
@@ -744,6 +879,32 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
             return nil
         case .newRoom:
             return nil
+        }
+    }
+
+    public func resolvedForkSourceWorkingDirectory(
+        for spec: AgentWorkflowAgentLaunchSpec,
+        in instances: [AgentWorkflowInstance],
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+    ) -> String? {
+        var visited: Set<UUID> = []
+        return resolvedForkSourceWorkingDirectory(for: spec, in: instances, sessionDirectories: sessionDirectories, visited: &visited)
+    }
+
+    private func resolvedForkSourceWorkingDirectory(
+        for spec: AgentWorkflowAgentLaunchSpec,
+        in instances: [AgentWorkflowInstance],
+        sessionDirectories: [AgentWorkflowSessionReference: String],
+        visited: inout Set<UUID>
+    ) -> String? {
+        guard spec.effectiveMode == .fork, let source = spec.forkSource else { return nil }
+        switch source {
+        case let .role(sourceRoleID):
+            return resolvedWorkingDirectory(for: sourceRoleID, in: instances, sessionDirectories: sessionDirectories, visited: &visited)
+        case let .agent(target):
+            guard let matched = target.agentID.resolve(in: instances, identity: { $0.agentID }).value else { return nil }
+            let trimmed = matched.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
         }
     }
 
@@ -894,6 +1055,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         }
 
         try validateApprovals()
+        try validateForkRoleDependencies()
         let afterLoop = afterLoopNodeIDs
         for id in agentInstanceIDs {
             let steps = nodes.filter { $0.agentInstanceID == id }
@@ -933,6 +1095,109 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
                 guard body.allSatisfy({ following.contains($0) || descendants(of: $0).contains(exit.source) }) else {
                     throw AgentWorkflowError("The loop exit step must run before or after every other step in the repeating phase.")
                 }
+            }
+        }
+    }
+
+    private func provisioningTriggerNodes(for roleID: UUID) -> (direct: Set<UUID>, artifactPublisher: Set<UUID>) {
+        var direct: Set<UUID> = []
+        var artifactPublisher: Set<UUID> = []
+        for node in nodes {
+            if node.kind == .agent, node.agentInstanceID == roleID {
+                direct.insert(node.id)
+            } else if node.kind == .approval, approvalAction(for: node.id)?.agentInstanceID == roleID {
+                direct.insert(node.id)
+            }
+            let producerID = node.kind == .approval ? approvalAction(for: node.id)?.id : node.id
+            if
+                let producerID,
+                let gate = approvalRequiringArtifacts(fedBy: producerID),
+                approvalAction(for: gate.id)?.agentInstanceID == roleID {
+                artifactPublisher.insert(node.id)
+            }
+        }
+        return (direct, artifactPublisher)
+    }
+
+    private func validateForkRoleDependencies() throws {
+        guard let launchSpecs = agentLaunchSpecs, !launchSpecs.isEmpty else { return }
+        let roleIDs = Set(agents.map(\.id))
+        var outgoing: [UUID: [UUID]] = [:]
+        for edge in edges {
+            outgoing[edge.source, default: []].append(edge.target)
+        }
+        for (roleID, spec) in launchSpecs where spec.effectiveMode == .fork {
+            let targetHostID = spec.hostID ?? hostID
+            switch spec.forkSource {
+            case let .agent(target):
+                if target.hostID != targetHostID {
+                    throw AgentWorkflowError("A forked role must run on the same Host as its source Agent.")
+                }
+            case let .role(sourceRoleID):
+                guard sourceRoleID != roleID else {
+                    throw AgentWorkflowError("A role cannot fork from itself.")
+                }
+                guard roleIDs.contains(sourceRoleID) else {
+                    throw AgentWorkflowError("Choose a valid source role in this workflow when auto-creating via Fork.")
+                }
+                // Cycle check across chained fork specs.
+                var visited: Set<UUID> = [roleID]
+                var cursor: UUID? = sourceRoleID
+                while let current = cursor {
+                    guard visited.insert(current).inserted else {
+                        throw AgentWorkflowError("Fork role dependencies cannot form a cycle.")
+                    }
+                    if let nextSpec = launchSpecs[current], nextSpec.effectiveMode == .fork, case let .role(nextRole) = nextSpec.forkSource {
+                        cursor = nextRole
+                    } else {
+                        cursor = nil
+                    }
+                }
+                // Same-Host check against resolved source host when known (including
+                // local auto-create specs whose `hostID` is omitted / defaults to `hostID`).
+                let resolvedSourceHostID: UUID? = if let sourceSpec = launchSpecs[sourceRoleID] {
+                    sourceSpec.hostID ?? hostID
+                } else if let sourceTarget = agentTargets?[sourceRoleID] {
+                    sourceTarget.hostID
+                } else {
+                    nil
+                }
+                if let resolvedSourceHostID, resolvedSourceHostID != targetHostID {
+                    throw AgentWorkflowError("A forked role must run on the same Host as its source role.")
+                } else if resolvedSourceHostID == nil, targetHostID != hostID, roomID == nil {
+                    throw AgentWorkflowError("A forked role must run on this Host unless the workflow belongs to a Room.")
+                }
+                // Same-plugin check when source role is also auto-create.
+                if let sourceSpec = launchSpecs[sourceRoleID], sourceSpec.pluginID != spec.pluginID {
+                    throw AgentWorkflowError("A forked role must use the same Agent engine as its source role (\(sourceSpec.pluginID)).")
+                }
+                // When the source role is also lazily auto-created, verify via DAG dominance that
+                // an agent step of `sourceRoleID` executes strictly before ANY provisioning trigger
+                // of `roleID` (including artifact-approval publisher pre-provisioning).
+                if launchSpecs[sourceRoleID] != nil {
+                    let sourceExecuted = Set(nodes.filter { $0.kind == .agent && $0.agentInstanceID == sourceRoleID }.map(\.id))
+                    let destTriggers = provisioningTriggerNodes(for: roleID)
+                    let destAll = destTriggers.direct.union(destTriggers.artifactPublisher)
+                    guard !destAll.isEmpty else { continue }
+                    guard !sourceExecuted.isEmpty else {
+                        throw AgentWorkflowError("A role that forks from another auto-created role requires its source role to run earlier in the workflow.")
+                    }
+                    var seen: Set<UUID> = []
+                    var queue: [UUID] = [entryNodeID]
+                    while !queue.isEmpty {
+                        let current = queue.removeFirst()
+                        guard seen.insert(current).inserted else { continue }
+                        if destAll.contains(current) {
+                            throw AgentWorkflowError("A role that forks from another auto-created role must run strictly after its source role (not before or in parallel).")
+                        }
+                        if sourceExecuted.contains(current) {
+                            continue
+                        }
+                        queue.append(contentsOf: outgoing[current] ?? [])
+                    }
+                }
+            case nil:
+                throw AgentWorkflowError("Choose a source role or live Agent when auto-create mode is Fork.")
             }
         }
     }

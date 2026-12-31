@@ -13,8 +13,6 @@ struct WorkflowCommand: ParsableCommand {
             WorkflowCompleteStepCommand.self,
             WorkflowAttachmentsCommand.self,
             // Tier 0 operator read & Tier 3A/3B operator management commands
-            WorkflowTemplatesCommand.self,
-            WorkflowTemplateCommand.self,
             WorkflowLaunchCatalogCommand.self,
             WorkflowListCommand.self,
             WorkflowShowCommand.self,
@@ -204,46 +202,6 @@ private func readWorkflowDefinitionJSON(_ file: String) throws -> JSONValue {
         throw ValidationError("Workflow definition exceeds 256 KiB.")
     }
     return try JSONDecoder().decode(JSONValue.self, from: data)
-}
-
-struct WorkflowTemplatesCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "templates", abstract: "List built-in workflow scenario templates")
-    @OptionGroup var options: GlobalOptions
-
-    func run() throws {
-        let response = try executeRequest(method: "workflow.templates", options: options, timeoutSeconds: 30)
-        printResponse(response, json: options.json)
-    }
-}
-
-struct WorkflowTemplateCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "template", abstract: "Generate an unbound workflow definition from a built-in scenario")
-    @Argument(help: "Scenario ID from `workflow templates`") var scenario: String
-    @Flag(help: "Include a local commit step for development scenarios") var commit = false
-    @Flag(help: "Include human approval & publication for release scenarios") var publish = false
-    @Flag(name: .customLong("no-artifacts"), help: "Skip local Git HEAD and artifact SHA-256 verification (requires --publish)") var noArtifacts = false
-    @Option(name: .long, help: "Write the unwrapped definition JSON to a local file") var output: String?
-    @OptionGroup var options: GlobalOptions
-
-    func run() throws {
-        guard !(commit && publish) else { throw ValidationError("Choose at most one of --commit or --publish.") }
-        guard !noArtifacts || publish else { throw ValidationError("--no-artifacts requires --publish.") }
-        var params: [String: JSONValue] = [
-            "scenario": .string(scenario),
-            "commit": .bool(commit),
-            "publish": .bool(publish),
-        ]
-        if noArtifacts {
-            params["requires_artifacts"] = .bool(false)
-        }
-        let response = try executeRequest(method: "workflow.template", params: params, options: options, timeoutSeconds: 30)
-        if let output {
-            let written = try OrbieWorkflowsTemplateCommand.writeDefinition(from: response, to: output)
-            printResponse(.init(id: response.id, result: ["written": .string(written), "scenario": .string(scenario)]), json: options.json)
-        } else {
-            printResponse(response, json: options.json)
-        }
-    }
 }
 
 struct WorkflowLaunchCatalogCommand: ParsableCommand {
@@ -551,6 +509,10 @@ struct WorkflowStartCommand: ParsableCommand {
     @Option(name: .customLong("attachment"), parsing: .singleValue, help: "Uploaded attachment UUID from `workflow attachment upload` (repeatable)") var attachments: [String] = []
     @Option(name: .long, help: "JSON file mapping role UUIDs to AgentWorkflowTarget objects") var bindings: String?
     @Option(name: .customLong("launch-specs"), help: "JSON file mapping role UUIDs to AgentWorkflowAgentLaunchSpec auto-create configs") var launchSpecs: String?
+    @Option(name: .customLong("room-id"), help: "Optional Room UUID for running a built-in preset across Hosts in that Room") var roomID: String?
+    @Flag(help: "Include a local commit step after review (built-in development presets only)") var commit = false
+    @Flag(help: "Include human approval & publication steps (built-in Release preset only)") var publish = false
+    @Flag(name: .customLong("no-artifacts"), help: "Skip local Git HEAD and artifact SHA-256 verification (requires --publish on built-in Release preset)") var noArtifacts = false
     @Flag(name: .long, help: "Enable completion notifications for this workflow run") var notify = false
     @Flag(name: .customLong("allow-directory-mismatch"), help: "Confirm running this workflow across differing role or target directories") var allowDirectoryMismatch = false
     @OptionGroup var options: GlobalOptions
@@ -559,6 +521,8 @@ struct WorkflowStartCommand: ParsableCommand {
         guard revision >= 1 else { throw ValidationError("--revision must be >= 1.") }
         guard ISO8601DateFormatter().date(from: expiresAt) != nil else { throw ValidationError("--expires-at must be an ISO-8601 timestamp.") }
         guard task == nil || taskFile == nil else { throw ValidationError("Specify at most one of --task or --task-file.") }
+        guard !(commit && publish) else { throw ValidationError("Choose at most one of --commit or --publish.") }
+        guard !noArtifacts || publish else { throw ValidationError("--no-artifacts requires --publish.") }
         let attachmentUUIDs = try attachments.map { try requireWorkflowUUID($0, label: "--attachment") }
         var params: [String: JSONValue] = try [
             "id": .string(requireWorkflowUUID(id, label: "id")),
@@ -566,6 +530,18 @@ struct WorkflowStartCommand: ParsableCommand {
             "request_id": .string(requireWorkflowUUID(requestID ?? UUID().uuidString, label: "--request-id")),
             "expires_at": .string(expiresAt),
         ]
+        if let roomID {
+            params["room_id"] = try .string(requireWorkflowUUID(roomID, label: "--room-id"))
+        }
+        if commit {
+            params["commit"] = .bool(true)
+        }
+        if publish {
+            params["publish"] = .bool(true)
+        }
+        if noArtifacts {
+            params["requires_artifacts"] = .bool(false)
+        }
         if let taskFile {
             let data = try Data(contentsOf: URL(fileURLWithPath: localCLIPath(taskFile)))
             guard data.count <= 128 * 1_024, let text = String(data: data, encoding: .utf8) else {

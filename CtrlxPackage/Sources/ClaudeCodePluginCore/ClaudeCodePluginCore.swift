@@ -540,6 +540,17 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
                 }
             }
 
+            // R5/R7: Re-verify Workflow Room membership / delegation authorization and
+            // persist write-ahead anti-duplicate guard AFTER async preflight, provider
+            // configuration, and default-model probing, right before cloning the transcript.
+            do {
+                try await AgentForkCopyTracker.current?.verifyBeforeMutatingCopy()
+                try await AgentForkCopyTracker.current?.prepareForMutatingCopy()
+                try AgentForkCopyTracker.current?.assertCopyStillAuthorizedSynchronously()
+            } catch {
+                throw AgentForkPreflightError(error)
+            }
+
             // All preflight validation succeeded. Clone transcript atomically into
             // a brand-new UUID under the target CLAUDE_CONFIG_DIR.
             @Dependency(ClaudeForkCloneClient.self) var cloneClient

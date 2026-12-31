@@ -290,6 +290,14 @@ struct AgentWorkflowAgentListView: View {
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 6) {
                                             Text(definition.name)
+                                            if definition.isReadOnlyBuiltIn {
+                                                Text("Built-in")
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1)
+                                                    .background(.quaternary, in: Capsule())
+                                            }
                                             if isAssignedToCurrentAgent(definition) {
                                                 Text("Assigned")
                                                     .font(.caption2.weight(.medium))
@@ -310,18 +318,20 @@ struct AgentWorkflowAgentListView: View {
                                 .accessibilityHint("Start workflow with this Agent")
                                 .accessibilityIdentifier("workflow-agent-start-\(definition.id)")
 
-                                Button {
-                                    markUserInteracted()
-                                    configurationAction = .edit(definition.id)
-                                } label: {
-                                    Label("Edit workflow", symbol: .pencil).labelStyle(.iconOnly)
-                                        .frame(minWidth: 44, minHeight: 44)
-                                        .contentShape(Rectangle())
+                                if !definition.isReadOnlyBuiltIn {
+                                    Button {
+                                        markUserInteracted()
+                                        configurationAction = .edit(definition.id)
+                                    } label: {
+                                        Label("Edit workflow", symbol: .pencil).labelStyle(.iconOnly)
+                                            .frame(minWidth: 44, minHeight: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .disabled(changing || !endpoint.isConnected)
+                                    .help("Edit workflow")
+                                    .accessibilityIdentifier("workflow-agent-edit-\(definition.id)")
                                 }
-                                .buttonStyle(.borderless)
-                                .disabled(changing || !endpoint.isConnected)
-                                .help("Edit workflow")
-                                .accessibilityIdentifier("workflow-agent-edit-\(definition.id)")
                             }
                             .contextMenu {
                                 Button {
@@ -332,13 +342,15 @@ struct AgentWorkflowAgentListView: View {
                                 }
                                 .disabled(changing || !endpoint.isConnected)
 
-                                Button {
-                                    markUserInteracted()
-                                    configurationAction = .edit(definition.id)
-                                } label: {
-                                    Label("Edit workflow", symbol: .pencil)
+                                if !definition.isReadOnlyBuiltIn {
+                                    Button {
+                                        markUserInteracted()
+                                        configurationAction = .edit(definition.id)
+                                    } label: {
+                                        Label("Edit workflow", symbol: .pencil)
+                                    }
+                                    .disabled(changing || !endpoint.isConnected)
                                 }
-                                .disabled(changing || !endpoint.isConnected)
                             }
                             #if os(macOS)
                             .frame(minHeight: 56)
@@ -480,17 +492,18 @@ struct AgentWorkflowAgentListView: View {
             Task { await refresh(autoOpenTokenID: nil) }
         }) {
             if let hostID = catalogHostID, let definitions {
-                AgentWorkflowCreationSheet(
+                let target = currentAgentTarget(hostID: hostID)
+                let blankDraft = AgentWorkflowDefinition(name: "", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID())
+                    .prebindingFirstRole(to: target)
+                AgentWorkflowEditor(
                     endpoint: endpoint,
-                    hostID: hostID,
-                    title: "New workflow with this Agent",
+                    definition: blankDraft,
+                    isNew: true,
                     createAgent: createAgent,
                     existingConfigurations: definitions,
                     initialActiveRuns: runsSnapshot,
-                    navigation: navigation,
-                    openAgent: openAgent,
-                    preboundAgent: currentAgentTarget(hostID: hostID),
-                    onStartSaved: { savedForStart = .init(id: $0.id, revision: $0.revision) }
+                    onStart: { savedForStart = .init(id: $0.id, revision: $0.revision) },
+                    expandRolesOnOpen: true
                 )
                 .onAppear { navigation.registerInternalSheet(creationSheetID, route: endpoint.id, blocksAutoDismiss: true) }
             }
@@ -927,6 +940,9 @@ private struct AgentWorkflowEditSheet: View {
                 do {
                     let response = try await endpoint.request(.definition(definitionID), hostID: hostID)
                     guard let value = response.definition else { throw AgentWorkflowError("The configuration is unavailable.") }
+                    guard !value.isReadOnlyBuiltIn else {
+                        throw AgentWorkflowError("Built-in workflow configurations are read-only. Duplicate to customize.")
+                    }
                     try Task.checkCancellation()
                     definition = value
                 } catch {

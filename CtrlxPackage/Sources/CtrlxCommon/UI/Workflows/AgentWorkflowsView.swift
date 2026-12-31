@@ -441,7 +441,7 @@ public struct AgentWorkflowDetailPaneView: View {
         ContentUnavailableView(
             "Select a workflow or run",
             symbol: .flowchart,
-            description: "Choose an active run or saved workflow from the sidebar, or click + to start from a template."
+            description: "Choose an active run or configuration from the sidebar, or click + to create a custom workflow."
         )
         .accessibilityIdentifier("workflow-split-empty")
     }
@@ -804,6 +804,9 @@ private struct AgentWorkflowConfigurationDetailHost: View {
                 guard let value = response.definition else {
                     throw AgentWorkflowError("The configuration is unavailable.")
                 }
+                guard !value.isReadOnlyBuiltIn else {
+                    throw AgentWorkflowError("Built-in workflow configurations are read-only. Duplicate to customize.")
+                }
                 editingDefinition = value
             } catch {
                 editorError = error.localizedDescription
@@ -880,9 +883,7 @@ private struct AgentWorkflowHostView: View {
     private struct EditorDraft: Identifiable {
         let id = UUID()
         let definition: AgentWorkflowDefinition
-        let scenario: AgentWorkflowScenario?
         let isBlank: Bool
-        let expandRoles: Bool
     }
 
     private struct StartRequest: Identifiable {
@@ -900,15 +901,12 @@ private struct AgentWorkflowHostView: View {
     var hostSwitcher: HostSwitcher?
     @Environment(WorkspaceRoomStore.self) private var roomStore: WorkspaceRoomStore?
     var isActive: () -> Bool = { true }
-    private static let featuredScenarios: [AgentWorkflowScenario] = [.bugfix, .feature, .codeReview]
 
     @State private var searchQuery = ""
     @FocusState private var isSearchFocused: Bool
     @State private var showingHistory = true
-    @State private var showingNewWorkflowPicker = false
     @State private var savedForStart: StartRequest?
     @State private var starting: StartRequest?
-    @State private var creationSheetID = UUID()
     @State private var editorSheetID = UUID()
     @State private var configurations: (hostID: UUID, items: [AgentWorkflowDefinitionSummary])?
     @State private var runs: [AgentWorkflowRunSummary]?
@@ -968,6 +966,14 @@ private struct AgentWorkflowHostView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Text(definition.name)
+                if definition.isBuiltIn == true {
+                    Text("Built-in")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(.quaternary, in: .capsule)
+                }
                 if let roomID = definition.roomID {
                     roomBadge(for: roomID)
                 }
@@ -1232,57 +1238,17 @@ private struct AgentWorkflowHostView: View {
                 }
                 if configurations.items.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Create your first workflow from a built-in template or start from scratch.")
+                        Text("No workflow configurations yet. Create a custom workflow to get started.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
-                        ForEach(Self.featuredScenarios) { scenario in
-                            Button { openQuickTemplate(scenario, hostID: configurations.hostID) } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(scenario.title).font(.subheadline.weight(.medium))
-                                        Text(scenario.goal).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                    }
-                                    Spacer()
-                                    Symbols.chevronRight.image.font(.caption).foregroundStyle(.tertiary)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
+                        Button("New workflow") { openBlankDraft(hostID: configurations.hostID) }
+                            .buttonStyle(.borderless)
                             .disabled(duplicating || !endpoint.isConnected || !endpoint.isSupported)
-                            .accessibilityIdentifier("workflow-quick-template-\(scenario.id)")
-                        }
-                        HStack(spacing: 12) {
-                            Button("Browse all templates…") {
-                                if selectionMode.isSplit, navigation.blocksUserSidebarActions {
-                                    navigation.bringDetailToFront()
-                                    return
-                                }
-                                showingNewWorkflowPicker = true
-                            }
-                            .accessibilityIdentifier("workflow-browse-templates")
-                            Button("Blank workflow") { openBlankDraft(hostID: configurations.hostID) }
-                                .accessibilityIdentifier("workflow-empty-blank")
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(duplicating || !endpoint.isConnected || !endpoint.isSupported)
+                            .accessibilityIdentifier("workflow-empty-blank")
                     }
                     .padding(.vertical, 4)
                 } else if filteredDefinitions.isEmpty {
                     Text("No workflows match “\(searchQuery)”.").foregroundStyle(.secondary)
-                } else {
-                    Button {
-                        if selectionMode.isSplit, navigation.blocksUserSidebarActions {
-                            navigation.bringDetailToFront()
-                            return
-                        }
-                        showingNewWorkflowPicker = true
-                    } label: {
-                        Label("New from template…", symbol: .sparkles)
-                            .font(.callout)
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(duplicating || !endpoint.isConnected || !endpoint.isSupported)
-                    .accessibilityIdentifier("workflow-from-template")
                 }
             }
             Section {
@@ -1328,12 +1294,12 @@ private struct AgentWorkflowHostView: View {
                         .lineLimit(1)
                     Spacer()
                     Button {
-                        guard configurations?.hostID != nil else { return }
+                        guard let hostID = configurations?.hostID else { return }
                         if navigation.blocksUserSidebarActions {
                             navigation.bringDetailToFront()
                             return
                         }
-                        showingNewWorkflowPicker = true
+                        openBlankDraft(hostID: hostID)
                     } label: {
                         Label("New workflow", symbol: .plus).labelStyle(.iconOnly)
                     }
@@ -1426,55 +1392,17 @@ private struct AgentWorkflowHostView: View {
             if !selectionMode.isSplit {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
-                        guard configurations?.hostID != nil else { return }
+                        guard let hostID = configurations?.hostID else { return }
                         if navigation.blocksUserSidebarActions {
                             navigation.bringDetailToFront()
                             return
                         }
-                        showingNewWorkflowPicker = true
+                        openBlankDraft(hostID: hostID)
                     } label: { Label("New workflow", symbol: .plus) }
                         .disabled(configurations == nil || duplicating || !endpoint.isConnected || !endpoint.isSupported)
                         .help("New workflow")
                         .accessibilityIdentifier("workflow-new-button")
                 }
-            }
-        }
-        .sheet(isPresented: $showingNewWorkflowPicker, onDismiss: {
-            navigation.unregisterInternalSheet(creationSheetID)
-            if let request = savedForStart {
-                savedForStart = nil
-                if isActive() {
-                    if selectionMode.isSplit {
-                        navigation.requestProtectedAction(targetRoute: endpoint.id) {
-                            if isActive() {
-                                starting = request
-                            }
-                        }
-                    } else {
-                        starting = request
-                    }
-                }
-            } else {
-                navigation.flushQueuedExternalNavigationIfClean(promoteQueuedRemovedHostDraft: selectionMode.isSplit)
-            }
-            if isActive() {
-                Task { await refresh() }
-            }
-        }) {
-            if let configurations {
-                AgentWorkflowCreationSheet(
-                    endpoint: endpoint,
-                    hostID: configurations.hostID,
-                    title: "New workflow",
-                    createAgent: createAgent,
-                    existingConfigurations: configurations.items,
-                    initialActiveRuns: runs,
-                    navigation: navigation,
-                    openAgent: openAgent,
-                    fromSplitSidebar: selectionMode.isSplit,
-                    onStartSaved: { savedForStart = StartRequest(definitionID: $0.id, expectedRevision: $0.revision) }
-                )
-                .onAppear { navigation.registerInternalSheet(creationSheetID, route: endpoint.id, blocksAutoDismiss: true) }
             }
         }
         .sheet(item: $editing, onDismiss: {
@@ -1507,9 +1435,7 @@ private struct AgentWorkflowHostView: View {
                 existingConfigurations: configurations?.items ?? [],
                 initialActiveRuns: runs,
                 onStart: { savedForStart = StartRequest(definitionID: $0.id, expectedRevision: $0.revision) },
-                initialScenario: draft.scenario,
-                initialBlank: draft.isBlank,
-                expandRolesOnOpen: draft.expandRoles
+                initialBlank: draft.isBlank
             )
             .onAppear { navigation.registerInternalSheet(editorSheetID, route: endpoint.id, blocksAutoDismiss: true) }
         }
@@ -1536,11 +1462,9 @@ private struct AgentWorkflowHostView: View {
         }
         .onChange(of: navigation.internalSheetDismissToken(for: endpoint.id)) { _, _ in
             starting = nil
-            showingNewWorkflowPicker = false
             editing = nil
         }
         .onDisappear {
-            navigation.unregisterInternalSheet(creationSheetID)
             navigation.unregisterInternalSheet(editorSheetID)
             refreshBarrier.signalAll()
         }
@@ -1570,21 +1494,6 @@ private struct AgentWorkflowHostView: View {
         }
     }
 
-    private func openQuickTemplate(_ scenario: AgentWorkflowScenario, hostID: UUID) {
-        if selectionMode.isSplit, navigation.blocksUserSidebarActions {
-            navigation.bringDetailToFront()
-            return
-        }
-        do {
-            var definition = try scenario.definition(hostID: hostID)
-            definition.name = ""
-            editing = EditorDraft(definition: definition, scenario: scenario, isBlank: false, expandRoles: true)
-            error = nil
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
     private func openBlankDraft(hostID: UUID) {
         if selectionMode.isSplit, navigation.blocksUserSidebarActions {
             navigation.bringDetailToFront()
@@ -1592,9 +1501,7 @@ private struct AgentWorkflowHostView: View {
         }
         editing = EditorDraft(
             definition: .init(name: "", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID()),
-            scenario: nil,
-            isBlank: true,
-            expandRoles: false
+            isBlank: true
         )
     }
 
@@ -1675,7 +1582,7 @@ private struct AgentWorkflowHostView: View {
                     return
                 }
                 guard let original = source.definition else { throw AgentWorkflowError("The configuration is unavailable.") }
-                editing = EditorDraft(definition: original.duplicated(), scenario: nil, isBlank: false, expandRoles: false)
+                editing = EditorDraft(definition: original.duplicated(), isBlank: false)
                 error = nil
             } catch {
                 guard isActive() else { return }
@@ -1736,7 +1643,9 @@ struct AgentWorkflowConfigurationView: View {
     @State private var attachments: [UUID: AgentWorkflowAttachment]?
     @State private var attachmentReads: [Set<UUID>: Task<[UUID: AgentWorkflowAttachment], Error>] = [:]
     @State private var editing: AgentWorkflowDefinition?
+    @State private var duplicating: AgentWorkflowDefinition?
     @State private var editorSheetID = UUID()
+    @State private var duplicateSheetID = UUID()
     @State private var instances: [AgentWorkflowInstance]?
     @State private var roomCatalog: AgentWorkflowRoomCatalog?
     @State private var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
@@ -1780,6 +1689,12 @@ struct AgentWorkflowConfigurationView: View {
                     homeDirectoriesByHostID: roomCatalog?.homeDirectoriesByHostID ?? [:]
                 )
                 Section("Initial task") {
+                    if definition.isReadOnlyBuiltIn {
+                        LabeledContent("Configuration", value: "Built-in · read-only")
+                        Text("Updates automatically with CtrlX. Duplicate to customize.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     if let roomID = definition.roomID {
                         LabeledContent("Room", value: roomStore?.room(id: roomID)?.name ?? "Room")
                     }
@@ -1836,6 +1751,8 @@ struct AgentWorkflowConfigurationView: View {
                                 Text(resolved ?? "\(launchSpec.destination.title) (directory resolved on Host)")
                                     .font(.caption)
                                     .foregroundStyle(differs ? Color.orange : Color.secondary)
+                            } else if definition.agentTargets?[participant.id] == nil {
+                                Text("Configured at start").font(.caption).foregroundStyle(.secondary)
                             } else {
                                 Text(missingAgentLabel).font(.caption).foregroundStyle(.secondary)
                             }
@@ -1884,9 +1801,11 @@ struct AgentWorkflowConfigurationView: View {
                 } footer: {
                     Text("Starting authorizes these Agents to exchange task results. Steps with finish permission can request completion. Other instances receive no access.")
                 }
-                Section {
-                    Button("Delete configuration", role: .destructive) { confirmingDelete = true }
-                        .disabled(busy || !endpoint.isConnected)
+                if !definition.isReadOnlyBuiltIn {
+                    Section {
+                        Button("Delete configuration", role: .destructive) { confirmingDelete = true }
+                            .disabled(busy || !endpoint.isConnected)
+                    }
                 }
             } else if error == nil {
                 ProgressView("Loading configuration…")
@@ -1907,9 +1826,19 @@ struct AgentWorkflowConfigurationView: View {
                         .accessibilityIdentifier("workflow-back-to-quick-start")
                 }
             }
-            ToolbarItem(placement: .primaryAction) {
-                Button("Edit") { editing = definition }.disabled(definition == nil || busy || !endpoint.isConnected)
-                    .accessibilityIdentifier("workflow-edit-configuration")
+            if definition?.isReadOnlyBuiltIn == true {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Duplicate") {
+                        duplicating = definition?.duplicated()
+                    }
+                    .disabled(definition == nil || busy || !endpoint.isConnected)
+                    .accessibilityIdentifier("workflow-duplicate-configuration")
+                }
+            } else {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Edit") { editing = definition }.disabled(definition == nil || busy || !endpoint.isConnected)
+                        .accessibilityIdentifier("workflow-edit-configuration")
+                }
             }
         }
         .sheet(item: $editing, onDismiss: {
@@ -1923,6 +1852,20 @@ struct AgentWorkflowConfigurationView: View {
             )
             .onAppear { navigation.registerInternalSheet(editorSheetID, route: endpoint.id, blocksAutoDismiss: true) }
         }
+        .sheet(item: $duplicating, onDismiss: {
+            navigation.unregisterInternalSheet(duplicateSheetID)
+            navigation.flushQueuedExternalNavigationIfClean()
+        }) { draft in
+            AgentWorkflowEditor(
+                endpoint: endpoint,
+                definition: draft,
+                isNew: true,
+                createAgent: createAgent,
+                initialInstances: instances,
+                readInstances: readInstances
+            )
+            .onAppear { navigation.registerInternalSheet(duplicateSheetID, route: endpoint.id, blocksAutoDismiss: true) }
+        }
         .sheet(isPresented: $showingStart, onDismiss: {
             navigation.flushQueuedExternalNavigationIfClean()
         }) {
@@ -1930,10 +1873,11 @@ struct AgentWorkflowConfigurationView: View {
         }
         .onChange(of: navigation.internalSheetDismissToken(for: endpoint.id)) { _, _ in
             editing = nil
+            duplicating = nil
             showingStart = false
         }
         .confirmationDialog("Delete this configuration?", isPresented: $confirmingDelete) {
-            if let definition {
+            if let definition, !definition.isReadOnlyBuiltIn {
                 Button("Delete configuration", role: .destructive) {
                     busy = true
                     Task {
@@ -1954,7 +1898,8 @@ struct AgentWorkflowConfigurationView: View {
         .onDisappear {
             detailVisible = false
             navigation.unregisterInternalSheet(editorSheetID)
-            if editing == nil {
+            navigation.unregisterInternalSheet(duplicateSheetID)
+            if editing == nil, duplicating == nil {
                 cancelReads()
             }
         }
@@ -1999,6 +1944,12 @@ struct AgentWorkflowConfigurationView: View {
                     Text(role.name).font(.caption).foregroundStyle(.secondary)
                 }
                 Text("Auto-create · \(launchSpec.summaryText)")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if let roleID = node.agentInstanceID, definition.agentTargets?[roleID] == nil {
+                if let role = definition.agents.first(where: { $0.id == roleID }) {
+                    Text(role.name).font(.caption).foregroundStyle(.secondary)
+                }
+                Text("Configured at start")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 Text(missingAgentLabel).font(.caption).foregroundStyle(.secondary)

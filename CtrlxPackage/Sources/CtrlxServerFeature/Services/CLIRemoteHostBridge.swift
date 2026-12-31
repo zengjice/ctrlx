@@ -97,8 +97,6 @@
             case resourcesRevoke = "resources.revoke"
             case resourcesReturnControl = "resources.return_control"
             case resourcesCloseRoom = "resources.close_room"
-            case workflowTemplates = "workflow.templates"
-            case workflowTemplate = "workflow.template"
             case workflowLaunchCatalog = "workflow.launch_catalog"
             case workflowList = "workflow.list"
             case workflowShow = "workflow.show"
@@ -170,8 +168,6 @@
                      .filesSearch,
                      .resourcesList,
                      .resourcesAgents,
-                     .workflowTemplates,
-                     .workflowTemplate,
                      .workflowLaunchCatalog,
                      .workflowList,
                      .workflowShow,
@@ -277,9 +273,7 @@
                      .resourcesReturnControl,
                      .resourcesCloseRoom:
                     return state.independentResources != nil || state.supportsResourceAuthorization == true
-                case .workflowTemplates,
-                     .workflowTemplate,
-                     .workflowLaunchCatalog,
+                case .workflowLaunchCatalog,
                      .workflowList,
                      .workflowShow,
                      .workflowRuns,
@@ -579,6 +573,8 @@
                     supportsStartAttachmentMerge: transport.state?.supportsWorkflowStartAttachmentMerge == true,
                     supportsStartNotifyOverride: transport.state?.supportsWorkflowStartNotify == true,
                     supportsDirectoryGuard: transport.state?.supportsWorkflowDirectoryGuard == true,
+                    supportsRoomWorkflows: transport.state?.roomWorkflowProtocolVersion == AgentWorkflowWire.roomWorkflowVersion,
+                    supportsWorkflowEnhancements: transport.state?.supportsWorkflowEnhancements == true,
                     remoteHomeDirectory: transport.state?.homeDirectory
                 )
                 if var result = response.result {
@@ -1911,9 +1907,7 @@
                 let resp = try await send(ResourceTabRequest(sessionID: roomID, operation: .closeSession), timeout: 30)
                 return try resp.resourceTab.map(encodeJSONObject) ?? ["closed": .bool(true)]
 
-            case .workflowTemplates,
-                 .workflowTemplate,
-                 .workflowLaunchCatalog,
+            case .workflowLaunchCatalog,
                  .workflowList,
                  .workflowShow,
                  .workflowRuns,

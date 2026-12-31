@@ -205,8 +205,6 @@
             }
 
             _ = try press(#require(element("workflow-new-button", in: window)))
-            let blankButton = try await waitForElement("workflow-scenario-blank")
-            _ = press(blankButton)
             _ = try await waitForElement("workflow-editor-save")
         }
 
@@ -250,8 +248,6 @@
             #expect(openedAll)
 
             _ = try press(#require(element("workflow-agent-create", in: window)))
-            let blankButton = try await waitForElement("workflow-scenario-blank")
-            _ = press(blankButton)
             _ = try await waitForElement("workflow-editor-save")
             try await waitUntil("Prebound role is expanded and displays current Agent") {
                 window.sheets.contains { containsText("Dev Pane", in: $0) }
@@ -646,7 +642,7 @@
                 case .definition: response.definition = definition
                 case .catalog: response.instances = .init(items: catalog, nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, _, id, expires, _, bindings, _, _, _, _, _):
+                case let .start(_, _, id, expires, _, bindings, _, _, _, _, _, _, _):
                     submittedBindings = bindings
                     response.run = .init(.init(id: id, definition: definition, instances: [newlyCreated], createdAt: Date(), authorizationExpiresAt: expires), currentInstances: catalog)
                 default: break
@@ -822,7 +818,7 @@
                     response.definition = frozenDefinition
                 case let .attachments(ids):
                     response.attachments = ids.contains(frozenAttachment.id) ? [frozenAttachment] : []
-                case let .start(_, _, id, expires, input, _, _, _, _, _, _):
+                case let .start(_, _, id, expires, input, _, _, _, _, _, _, _, _):
                     startedInput = input
                     response.run = .init(.init(id: id, definition: savedDefinition, instances: [], createdAt: Date(), authorizationExpiresAt: expires), currentInstances: [])
                 default: break
@@ -1170,7 +1166,7 @@
                     response.definition = persisted
                 case .definition:
                     response.definition = savedDefinition
-                case let .start(_, _, id, expires, _, bindings, _, _, _, _, _):
+                case let .start(_, _, id, expires, _, bindings, _, _, _, _, _, _, _):
                     startedBindings = bindings
                     let effective = try #require(savedDefinition)
                     response.run = .init(.init(id: id, definition: effective, instances: [], createdAt: Date(), authorizationExpiresAt: expires), currentInstances: [])
@@ -1204,12 +1200,12 @@
 
             let createButton = try await waitForElement("workflow-agent-create", in: window)
             _ = press(createButton)
-            let templateRow = try await waitForElement("workflow-scenario-code-review", in: window)
-            _ = press(templateRow)
-            let applyButton = try await waitForElement("workflow-apply-scenario", in: window)
-            _ = press(applyButton)
+            let addStepButton = try await waitForElement("workflow-add-agent-step", in: window)
+            _ = press(addStepButton)
+            let roleChoice = try await waitUntilElementWithPrefix("workflow-choose-role-", in: window)
+            _ = press(roleChoice)
             let initialSaveAndRun = try await waitForElement("workflow-save-and-run", in: window)
-            #expect(!isEnabled(initialSaveAndRun), "New template workflow must require a name before saving")
+            #expect(!isEnabled(initialSaveAndRun), "New blank workflow must require a name before saving")
             try await setTextField("workflow-name-field", to: "Code review wait", in: window)
             try await waitUntil("Save and run unlocks once workflow name is filled") { isEnabled(initialSaveAndRun) }
 
@@ -1360,7 +1356,7 @@
                         }
                         response.definition = latest
                     }
-                case let .start(_, revision, id, expires, _, _, _, _, _, _, _):
+                case let .start(_, revision, id, expires, _, _, _, _, _, _, _, _, _):
                     startCount += 1
                     startedRevision = revision
                     let effective = try #require(savedDefinition)
@@ -1386,10 +1382,10 @@
             defer { window.close() }
 
             _ = try press(await waitForElement("workflow-agent-create", in: window))
-            _ = try press(await waitForElement("workflow-scenario-code-review", in: window))
-            _ = try press(await waitForElement("workflow-apply-scenario", in: window))
+            _ = try press(await waitForElement("workflow-add-agent-step", in: window))
+            _ = try press(await waitUntilElementWithPrefix("workflow-choose-role-", in: window))
             let saveAndRun = try await waitForElement("workflow-save-and-run", in: window)
-            #expect(!isEnabled(saveAndRun), "New template workflow must require a name before saving")
+            #expect(!isEnabled(saveAndRun), "New blank workflow must require a name before saving")
             try await setTextField("workflow-name-field", to: "Code review check", in: window)
             try await waitUntil("Save and run enabled") { isEnabled(saveAndRun) }
             _ = press(saveAndRun)
@@ -1455,7 +1451,7 @@
                         throw AgentWorkflowError("Read up to 32 attachments at a time.")
                     }
                     response.attachments = ids.compactMap { allAttachments[$0] }
-                case let .start(_, _, id, expires, input, _, _, _, _, _, _):
+                case let .start(_, _, id, expires, input, _, _, _, _, _, _, _, _):
                     startedInput = input
                     response.run = .init(.init(id: id, definition: savedDefinition, instances: [], createdAt: Date(), authorizationExpiresAt: expires), currentInstances: [])
                 default: break
@@ -1567,7 +1563,7 @@
         }
 
         @Test
-        func emptyStateQuickTemplateOpensWithEmptyRequiredName() async throws {
+        func emptyStateNewWorkflowOpensWithEmptyRequiredName() async throws {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             let hostID = UUID()
@@ -1600,8 +1596,8 @@
             window.orderBack(nil)
             defer { window.close() }
 
-            let quickTemplate = try await waitForElement("workflow-quick-template-feature", in: window)
-            _ = press(quickTemplate)
+            let newWorkflow = try await waitForElement("workflow-empty-blank", in: window)
+            _ = press(newWorkflow)
 
             _ = try await waitForElement("workflow-name-required-hint", in: window)
             let nameField = try #require(textField("workflow-name-field", in: window))
@@ -1609,8 +1605,9 @@
             let saveButton = try await waitForElement("workflow-editor-save", in: window)
             #expect(!isEnabled(saveButton))
 
+            _ = try press(await waitForElement("workflow-add-content-step", in: window))
             try await setTextField("workflow-name-field", to: "Feature delivery", in: window)
-            try await waitUntil("Save enabled after entering workflow name") { isEnabled(saveButton) }
+            try await waitUntil("Save enabled after entering workflow name and step") { isEnabled(saveButton) }
             _ = press(saveButton)
             try await waitUntil("Workflow saved") { saved != nil }
             #expect(saved?.name == "Feature delivery")

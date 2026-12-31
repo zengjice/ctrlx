@@ -4392,19 +4392,23 @@ final public class TmuxService {
     public func killPane(
         _ paneId: String,
         expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        expectedCreationID: UUID? = nil,
         skipArchive: Bool = false,
         archiveNote: String? = nil,
         refreshBeforePhysicalCloseCheck: (@MainActor @Sendable () async throws -> Void)? = nil,
-        beforePhysicalCloseCheck: (@MainActor @Sendable () throws -> Void)? = nil
+        beforePhysicalCloseCheck: (@MainActor @Sendable () throws -> Void)? = nil,
+        launchPhysicalClose: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil
     ) async throws {
         try await closeTarget(
             .pane,
             target: paneId,
             expected: expectedWorkspacePane,
+            expectedCreationID: expectedCreationID,
             skipArchive: skipArchive,
             archiveNote: archiveNote,
             refreshBeforePhysicalCloseCheck: refreshBeforePhysicalCloseCheck,
-            beforePhysicalCloseCheck: beforePhysicalCloseCheck
+            beforePhysicalCloseCheck: beforePhysicalCloseCheck,
+            launchPhysicalClose: launchPhysicalClose
         )
     }
 
@@ -4506,21 +4510,25 @@ final public class TmuxService {
         _ kind: WorkspaceRecoveryCloseRequest.Kind,
         target: String,
         expected: WorkspacePaneIdentity?,
+        expectedCreationID: UUID? = nil,
         skipArchive: Bool = false,
         archiveNote: String? = nil,
         expectedPaneCount: Int? = nil,
         expectedPaneIDs: [String]? = nil,
         refreshBeforePhysicalCloseCheck: (@MainActor @Sendable () async throws -> Void)? = nil,
-        beforePhysicalCloseCheck: (@MainActor @Sendable () throws -> Void)? = nil
+        beforePhysicalCloseCheck: (@MainActor @Sendable () throws -> Void)? = nil,
+        launchPhysicalClose: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil
     ) async throws {
         if
             workspaceCloseHandler != nil
                 || archiveCloseHandler != nil
                 || expected != nil
+                || expectedCreationID != nil
                 || expectedPaneCount != nil
                 || expectedPaneIDs != nil
                 || refreshBeforePhysicalCloseCheck != nil
-                || beforePhysicalCloseCheck != nil {
+                || beforePhysicalCloseCheck != nil
+                || launchPhysicalClose != nil {
             let request = try await workspaceCloseRequest(kind, target: target, expected: expected)
             let archiveRequest = TmuxCloseArchiveRequest(
                 kind: kind,
@@ -4536,14 +4544,28 @@ final public class TmuxService {
             try await runArchiveGuardedClose(archiveRequest) { [self] beforePhysicalClose in
                 try await performWorkspaceClose { [self] in
                     try await refreshBeforePhysicalCloseCheck?()
-                    try beforePhysicalCloseCheck?()
-                    try beforePhysicalClose()
+                    let closeLaunch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? =
+                        if let launchPhysicalClose {
+                            { start in
+                                try beforePhysicalCloseCheck?()
+                                try beforePhysicalClose()
+                                try launchPhysicalClose(start)
+                            }
+                        } else {
+                            nil
+                        }
+                    if closeLaunch == nil {
+                        try beforePhysicalCloseCheck?()
+                        try beforePhysicalClose()
+                    }
                     return try await request.closedTarget(
                         runTmuxCommand(
                             request.arguments(
                                 expectedPaneCount: expectedPaneCount,
-                                expectedPaneIDs: expectedPaneIDs
-                            )
+                                expectedPaneIDs: expectedPaneIDs,
+                                expectedCreationID: expectedCreationID
+                            ),
+                            launch: closeLaunch
                         )
                     )
                 }

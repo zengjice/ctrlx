@@ -23,7 +23,7 @@ struct AgentWorkflowDiagramLayoutTests {
     @Test
     func loopApprovalAndReturnRemainDistinctFromTheFinalPhase() throws {
         var definition = AgentWorkflowDefinition(name: "Review", hostID: UUID(), nodes: [], edges: [], entryNodeID: UUID())
-        AgentWorkflowReviewTemplate.apply(to: &definition, developerID: UUID(), reviewerID: UUID())
+        TestReviewLoopDefinition.apply(to: &definition, developerID: UUID(), reviewerID: UUID())
         let layout = AgentWorkflowDiagramLayout(definition: definition)
         let after = definition.afterLoopNodeIDs
         let bodyRight = try #require(layout.frames.filter { !after.contains($0.key) }.values.map(\.maxX).max())

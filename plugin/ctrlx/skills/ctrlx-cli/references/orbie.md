@@ -23,7 +23,7 @@ duplicates. Choose one of four modes:
 | **Direct answer** | Questions, progress checks, comparing verified results | Read-only (`tabs list/content`, `agents pending`, `workflows runs/run`) |
 | **Saved Orbiter** | Work matching an enabled Bot's `duties` & sources, or [Vocabulary](orbie-vocabulary.md) | Never route unrelated repo work to a Bot; never create/enable a Bot |
 | **Single ordinary Agent** | Localized edits, docs, scripts, prototypes, focused research, host-general chores or follow-ups with low blast radius | Apply workspace context isolation below: keep host-general tasks out of project Rooms; reuse only verified topical/original matches, else `--title`. Never associate just to delegate |
-| **Workflow** | Explicit requests, multi-file features, core refactors, complex/regression-prone bugfixes, hotfixes, measurable perf, releases, or independent review/repair/approval | Check saved Workflows (`workflows list`) before [built-in templates](workflow-scenarios.md). Never also dispatch steps separately |
+| **Workflow** | Explicit requests, multi-file features, core refactors, complex/regression-prone bugfixes, hotfixes, measurable perf, releases, or independent review/repair/approval | Check saved Workflows (`workflows list`) before [built-in configurations](workflow-scenarios.md). Never also dispatch steps separately |
 
 **Gray zone:** For borderline medium code changes where Single Agent vs Workflow
 is unclear, show one short recommendation card (mode/scenario, 1-line reason,
@@ -183,10 +183,14 @@ Never impersonate a participant or bypass questions or drafts.
   runs one read-only review unless `--no-summarize`. Override task via
   `--task TEXT` or `--task-file FILE` (max 128 KiB). Bind fresh roles via
   `--bindings FILE` (max 64 KiB) mapping role UUIDs to complete fresh
-  `agents discover` entries (never mix formats or downgrade after failure).
-  Check `workflows run UUID` after a lost reply; retry only with identical inputs.
+  `agents discover` entries (never mix formats or downgrade after failure) and
+  optional `--launch-specs FILE` (supporting Fresh or Fork mode and optional
+  `autoRecycle`). For built-in preset configurations, pass optional `--commit`,
+  `--publish [--no-artifacts]`, and `--room-id ROOM_UUID`. Check
+  `workflows run UUID` after a lost reply; retry only with identical inputs.
 - `workflows pause/resume/end RUN_UUID --revision N [--expires-at ISO8601]`
-  (`end` retains history and does not kill participant processes).
+  (`end` retains history; non-recycled participants stay open, while idle
+  auto-recyclable tabs close without archiving).
 
 `workflow complete-step`, `exit-loop` and `finish` are participant-only commands.
 
@@ -197,8 +201,9 @@ with fresh definition/node/participant IDs, Host ID from `engines`, and targets
 from `agents discover` (`agentTargets` alternates participant-ID and target).
 Bind each step's `agentInstanceID` to its logical participant key. Add edges as
 `{"source":"NODE_UUID","target":"NODE_UUID","includesResult":true}`; use
-`"completion":"explicit"` for multi-turn steps; prefer editing a verified
-template for loops. Run `validate`, inspect, then `save`.
+`"completion":"explicit"` for multi-turn steps; prefer duplicating or adapting a
+verified built-in configuration for loops (with fresh UUIDs and `isBuiltIn`
+omitted). Run `validate`, inspect, then `save`.
 
 ## Communicate results
 

@@ -202,6 +202,9 @@ public struct SessionStateMessage: Codable, Sendable {
     public let roomWorkflowProtocolVersion: Int?
     /// Host supports cross-Host read-only remote workflow model & effort lookup.
     public let supportsRemoteWorkflowModels: Bool?
+    /// Host supports built-in read-only workflow presets (with start-time options & Room selection),
+    /// Fork auto-create, and automatic tab recycling without archiving.
+    public let supportsWorkflowEnhancements: Bool?
 
     public var fileTabs: [HostFileTab]? {
         guard legacyFileTabs != nil || independentResources != nil else { return nil }
@@ -318,6 +321,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case workspaceRoomsRevision
         case roomWorkflowProtocolVersion
         case supportsRemoteWorkflowModels
+        case supportsWorkflowEnhancements
     }
 
     public init(
@@ -418,7 +422,8 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsWorkspaceRooms: Bool? = nil,
         workspaceRoomsRevision: Int? = nil,
         roomWorkflowProtocolVersion: Int? = nil,
-        supportsRemoteWorkflowModels: Bool? = nil
+        supportsRemoteWorkflowModels: Bool? = nil,
+        supportsWorkflowEnhancements: Bool? = nil
     ) {
         self.independentResources = independentResources
         self.supportsResourceAuthorization = supportsResourceAuthorization
@@ -519,6 +524,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.workspaceRoomsRevision = workspaceRoomsRevision
         self.roomWorkflowProtocolVersion = roomWorkflowProtocolVersion
         self.supportsRemoteWorkflowModels = supportsRemoteWorkflowModels
+        self.supportsWorkflowEnhancements = supportsWorkflowEnhancements
     }
 
     /// Returns a copy with the `pairId` replaced. Centralises the per-connection
@@ -780,7 +786,8 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsWorkspaceRooms: supportsWorkspaceRooms,
             workspaceRoomsRevision: workspaceRoomsRevision,
             roomWorkflowProtocolVersion: roomWorkflowProtocolVersion,
-            supportsRemoteWorkflowModels: supportsRemoteWorkflowModels
+            supportsRemoteWorkflowModels: supportsRemoteWorkflowModels,
+            supportsWorkflowEnhancements: supportsWorkflowEnhancements
         )
     }
 }

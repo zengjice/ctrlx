@@ -239,6 +239,8 @@ final public class AgentWorkflowNavigation {
         public var roomFillUnavailableEngineNotice: String?
         public var expiresAt: Date
         public var expiresAtModified: Bool
+        public var presetOptions: AgentWorkflowPresetOptions?
+        public var startRoomID: UUID?
         public var pendingStart: ManageAgentWorkflows.Operation?
 
         public init(
@@ -255,6 +257,8 @@ final public class AgentWorkflowNavigation {
             roomFillUnavailableEngineNotice: String?,
             expiresAt: Date,
             expiresAtModified: Bool = false,
+            presetOptions: AgentWorkflowPresetOptions? = nil,
+            startRoomID: UUID? = nil,
             pendingStart: ManageAgentWorkflows.Operation?
         ) {
             self.input = input
@@ -270,6 +274,8 @@ final public class AgentWorkflowNavigation {
             self.roomFillUnavailableEngineNotice = roomFillUnavailableEngineNotice
             self.expiresAt = expiresAt
             self.expiresAtModified = expiresAtModified
+            self.presetOptions = presetOptions
+            self.startRoomID = startRoomID
             self.pendingStart = pendingStart
         }
 
@@ -278,7 +284,7 @@ final public class AgentWorkflowNavigation {
         }
 
         public var pendingStartRequestID: UUID? {
-            if case let .start(_, _, requestID, _, _, _, _, _, _, _, _) = pendingStart {
+            if case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _) = pendingStart {
                 return requestID
             }
             return nil
@@ -1470,7 +1476,7 @@ final public class AgentWorkflowNavigation {
         } else {
             fromAgentList = false
         }
-        let attemptRequestID: UUID? = if case let .start(_, _, requestID, _, _, _, _, _, _, _, _) = attempt {
+        let attemptRequestID: UUID? = if case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _) = attempt {
             requestID
         } else {
             nil

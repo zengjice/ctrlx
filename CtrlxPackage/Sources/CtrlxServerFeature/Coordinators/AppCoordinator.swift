@@ -385,6 +385,7 @@
         @ObservationIgnored var agentChatHistory = AgentChatHistory()
         @ObservationIgnored var agentChatIndex: AgentChatIndex?
         @ObservationIgnored var agentWorkflowNotifications: AgentWorkflowNotificationDelivery?
+        @ObservationIgnored var agentWorkflowInputGate: AgentWorkflowInputGate?
         @ObservationIgnored var agentWorkflowStore: AgentWorkflowStore?
         @ObservationIgnored var agentWorkflowDelegatedStore: AgentWorkflowDelegatedStore?
         @ObservationIgnored var agentWorkflowDelegatedRuntime: AgentWorkflowDelegatedRuntime?
@@ -430,7 +431,7 @@
             recentForkReceipts[receipt.paneID] = receipt
         }
 
-        @ObservationIgnored private lazy var agentForkService = makeAgentForkService()
+        @ObservationIgnored lazy var agentForkService = makeAgentForkService()
         @ObservationIgnored lazy var agentRestartService = makeAgentRestartService(manualFolderTrust: true)
         @ObservationIgnored var agentPromptMonitor: AgentPromptMonitor?
 
@@ -541,6 +542,17 @@
                         prepared: prepared,
                         providerID: providerID,
                         creationID: creationID,
+                        inheritsSource: inheritsSource
+                    )
+                },
+                launchForWorkflow: { [weak self] source, windowName, titleOrigin, prepared, options, inheritsSource in
+                    guard let self else { throw AgentWorkflowError("Host is shutting down.") }
+                    return try await launchWorkflowForkedAgentTab(
+                        source: source,
+                        windowName: windowName,
+                        titleOrigin: titleOrigin,
+                        prepared: prepared,
+                        options: options,
                         inheritsSource: inheritsSource
                     )
                 },
@@ -727,6 +739,128 @@
             }
             await connectedViewerManager?.pushSessionStateToAll()
             return paneID
+        }
+
+        private func launchWorkflowForkedAgentTab(
+            source: AgentForkSource,
+            windowName: String?,
+            titleOrigin: TmuxWindowTitleOrigin,
+            prepared: RoomLaunchPreparation,
+            options: AgentForkService.WorkflowForkLaunchOptions,
+            inheritsSource: Bool
+        ) async throws -> AgentForkService.WorkflowForkLaunchResult {
+            let sourcePreferences = source.workspaceIdentity.map {
+                agentModelPreferences.preferences(for: .init(hostID: "local", windowID: $0.windowID))
+            }
+            let shortcutDefaults = inheritsSource
+                ? sourcePreferences?.defaults ?? sourcePreferences?.hidden ?? .init()
+                : forkAgentModelShortcuts(pluginID: source.pluginID, providerID: options.targetProviderID)
+            let vaultLaunch = try await tmuxService.prepareVaultLaunch(prepared)
+            let agentLaunch = vaultLaunch.agentLaunch
+            let forkPromptLaunch = Self.forkPromptLaunch(
+                pluginID: source.pluginID,
+                preparation: vaultLaunch.preparation,
+                agentLaunchPresent: agentLaunch != nil,
+                trustLease: options.trustLease
+            )
+            let paneID: String
+            let createdSessionName: String
+            let createdServerID: String
+            let routedToDirectorySession: Bool
+            let effectiveDir = vaultLaunch.preparation.workingDirectory ?? options.workingDirectory
+            do {
+                try await options.verifyBeforeLaunch()
+                if let session = options.targetSession {
+                    paneID = try await tmuxService.newWindow(
+                        sessionName: session.sessionName,
+                        workingDirectory: effectiveDir,
+                        windowName: windowName,
+                        titleOrigin: titleOrigin,
+                        runCommand: agentLaunch?.command,
+                        launchPayload: agentLaunch?.payload,
+                        forceLoginShell: true,
+                        expectedWorkspacePane: session.identity,
+                        expectedSourcePaneID: source.paneID,
+                        expectedSourceIdentity: source.workspaceIdentity,
+                        creationID: options.creationID,
+                        promptLaunch: forkPromptLaunch
+                    )
+                    createdSessionName = session.sessionName
+                    createdServerID = session.identity.serverID
+                    routedToDirectorySession = createdSessionName != source.sessionName
+                } else {
+                    let created = try await tmuxService.createOrReuseDirectoryPane(
+                        workingDirectory: effectiveDir,
+                        preferredBaseName: options.preferredRoomName,
+                        width: 120,
+                        height: 40,
+                        runCommand: agentLaunch?.command,
+                        launchPayload: agentLaunch?.payload,
+                        firstWindowName: windowName ?? options.fallbackTitleName ?? source.pluginID,
+                        firstWindowTitleOrigin: titleOrigin,
+                        creationID: options.creationID,
+                        expectedSourcePaneID: source.paneID,
+                        expectedSourceIdentity: source.workspaceIdentity,
+                        promptLaunch: forkPromptLaunch,
+                        beforeCreate: options.verifyBeforeLaunch
+                    )
+                    paneID = created.paneId
+                    createdSessionName = created.sessionName
+                    createdServerID = created.serverID.isEmpty ? (source.workspaceIdentity?.serverID ?? "") : created.serverID
+                    routedToDirectorySession = createdSessionName != source.sessionName
+                }
+                try await vaultLaunch.awaitReady()
+            } catch {
+                vaultLaunch.cleanup()
+                throw error
+            }
+            recordForkCreationReceipt(ForkCreationReceipt(
+                paneID: paneID,
+                sessionName: createdSessionName,
+                serverID: createdServerID.isEmpty ? nil : createdServerID,
+                routedToDirectorySession: routedToDirectorySession
+            ))
+            if tmuxService.panes.contains(where: { $0.paneId == paneID }) {
+                windowManager.updatePaneStates(from: tmuxService.panes)
+            } else {
+                for attempt in 0..<PaneSurfaceRetry.attempts {
+                    let panes = await tmuxService.refreshPanes()
+                    windowManager.updatePaneStates(from: panes)
+                    if panes.contains(where: { $0.paneId == paneID }) {
+                        break
+                    }
+                    if attempt < PaneSurfaceRetry.attempts - 1 {
+                        try await Task.sleep(for: PaneSurfaceRetry.delay)
+                    }
+                }
+            }
+            var resolvedServerID = createdServerID
+            if
+                let captured = try? await tmuxService.captureWorkspacePane(
+                    target: paneID,
+                    expectedServerID: createdServerID.isEmpty ? nil : createdServerID
+                ) {
+                resolvedServerID = captured.identity.serverID
+                agentModelPreferences.initialize(.init(pane: captured.identity, defaults: shortcutDefaults), hostID: "local")
+                if inheritsSource, let sourcePreferences {
+                    agentModelPreferences.update(sourcePreferences.hidden, for: .init(hostID: "local", windowID: captured.identity.windowID))
+                }
+                let sourcePane = windowManager.paneStates[source.paneID]
+                let customTitle = sourcePane?.customDescription?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let sourceTitle = (customTitle?.isEmpty == false ? customTitle : nil) ?? sourcePane?.windowName ?? source.sessionName
+                archivedAgentTracker.recordForkLineage(
+                    paneID: captured.identity.paneID,
+                    runtimePaneID: paneID,
+                    sourceTitle: sourceTitle,
+                    sourceSessionID: source.sessionID
+                )
+            }
+            await connectedViewerManager?.pushSessionStateToAll()
+            return AgentForkService.WorkflowForkLaunchResult(
+                paneID: paneID,
+                serverID: resolvedServerID,
+                workingDirectory: effectiveDir
+            )
         }
 
         func forkAgentSessionResult(
@@ -6158,7 +6292,8 @@
                     supportsWorkspaceRooms: true,
                     workspaceRoomsRevision: await self?.hostWorkspaceRoomsRevision(),
                     roomWorkflowProtocolVersion: AgentWorkflowWire.roomWorkflowVersion,
-                    supportsRemoteWorkflowModels: true
+                    supportsRemoteWorkflowModels: true,
+                    supportsWorkflowEnhancements: true
                 ).fittingUnreadCompletedWorkflows(unreadCompletedWorkflows, watermark: unreadCompletedWorkflowWatermark)
             }
 

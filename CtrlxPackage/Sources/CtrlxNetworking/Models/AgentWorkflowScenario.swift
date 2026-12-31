@@ -1,9 +1,50 @@
+import Crypto
 import Foundation
 
-/// These presets expand into ordinary, editable workflows. No scenario identifier
-/// or installation-specific Agent binding is needed by the scheduler.
+/// One-click runtime options supported by built-in preset configurations at Start time.
+public struct AgentWorkflowPresetOptions: Codable, Equatable, Hashable, Sendable {
+    public var commit: Bool?
+    public var publish: Bool?
+    public var requiresArtifacts: Bool?
+
+    public init(commit: Bool? = nil, publish: Bool? = nil, requiresArtifacts: Bool? = nil) {
+        self.commit = commit
+        self.publish = publish
+        self.requiresArtifacts = requiresArtifacts
+    }
+
+    public var isEmpty: Bool {
+        commit == nil && publish == nil && requiresArtifacts == nil
+    }
+
+    public func normalized(for scenario: AgentWorkflowScenario) throws -> Self {
+        let effectiveCommit = commit == true
+        let effectivePublish = publish == true
+        let effectiveRequiresArtifacts = requiresArtifacts ?? true
+        if commit != nil, scenario.group != .development {
+            throw AgentWorkflowError("Commit option is only supported for development presets.")
+        }
+        if publish != nil, scenario != .release {
+            throw AgentWorkflowError("Publication approval option is only supported for the Release preset.")
+        }
+        if requiresArtifacts != nil, scenario != .release {
+            throw AgentWorkflowError("Artifact manifest verification option is only supported for the Release preset.")
+        }
+        if requiresArtifacts != nil, !(scenario == .release && effectivePublish) {
+            throw AgentWorkflowError("Artifact manifest verification can only be configured when Release publication is enabled.")
+        }
+        return Self(
+            commit: effectiveCommit ? true : nil,
+            publish: effectivePublish ? true : nil,
+            requiresArtifacts: (effectivePublish && !effectiveRequiresArtifacts) ? false : nil
+        )
+    }
+}
+
+/// Built-in read-only workflow presets served dynamically from code with deterministic IDs
+/// and automatically upgraded with CtrlX releases.
 public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, Sendable {
-    public static let currentVersion = 7
+    public static let currentVersion = 8
 
     case feature
     case bugfix
@@ -131,11 +172,69 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             : "Recheck the target and commit immediately before publication. Stop on mismatch. Publish once to the approved target. Never retry an uncertain publication. Report target, commit, receipts and outcome."
     }
 
+    public var presetID: UUID {
+        Self.deterministicUUID("definition:\(id)")
+    }
+
+    public var leadRoleID: UUID {
+        Self.deterministicUUID("role:\(id):lead")
+    }
+
+    public var reviewerRoleID: UUID {
+        Self.deterministicUUID("role:\(id):reviewer")
+    }
+
+    public func nodeID(slug: String) -> UUID {
+        Self.deterministicUUID("node:\(id):\(slug)")
+    }
+
+    public static func builtIn(id: UUID) -> Self? {
+        allCases.first { $0.presetID == id }
+    }
+
+    public static func isBuiltInDefinitionID(_ id: UUID) -> Bool {
+        builtIn(id: id) != nil
+    }
+
+    public static func builtInDefinitions(hostID: UUID) -> [AgentWorkflowDefinition] {
+        allCases.compactMap { try? $0.builtInDefinition(hostID: hostID) }
+    }
+
+    public func builtInDefinition(
+        hostID: UUID,
+        options: AgentWorkflowPresetOptions? = nil
+    ) throws -> AgentWorkflowDefinition {
+        let normalized = try options?.normalized(for: self) ?? .init()
+        return try buildDefinition(
+            hostID: hostID,
+            commit: normalized.commit == true,
+            publish: normalized.publish == true,
+            requiresArtifacts: normalized.requiresArtifacts ?? true,
+            builtIn: true
+        )
+    }
+
     public func definition(
         hostID: UUID,
         commit: Bool = false,
         publish: Bool = false,
         requiresArtifacts: Bool = true
+    ) throws -> AgentWorkflowDefinition {
+        try buildDefinition(
+            hostID: hostID,
+            commit: commit,
+            publish: publish,
+            requiresArtifacts: requiresArtifacts,
+            builtIn: false
+        )
+    }
+
+    private func buildDefinition(
+        hostID: UUID,
+        commit: Bool,
+        publish: Bool,
+        requiresArtifacts: Bool,
+        builtIn: Bool
     ) throws -> AgentWorkflowDefinition {
         guard !commit || group == .development, !publish || self == .release else {
             throw AgentWorkflowError("Choose Commit for development or approved publication for Release.")
@@ -143,8 +242,19 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         guard requiresArtifacts || (self == .release && publish) else {
             throw AgentWorkflowError("Artifact manifest verification can only be disabled for Release publication.")
         }
-        let lead = UUID(), reviewer = UUID()
-        var definition = AgentWorkflowDefinition(id: UUID(), name: title, hostID: hostID, nodes: [], edges: [], entryNodeID: UUID())
+        let lead = builtIn ? leadRoleID : UUID()
+        let reviewer = builtIn ? reviewerRoleID : UUID()
+        let definitionID = builtIn ? presetID : UUID()
+        var definition = AgentWorkflowDefinition(
+            id: definitionID,
+            revision: builtIn ? Self.currentVersion : 1,
+            name: title,
+            hostID: hostID,
+            nodes: [],
+            edges: [],
+            entryNodeID: definitionID,
+            isBuiltIn: builtIn ? true : nil
+        )
         definition.participants = [.init(agentInstanceID: lead, name: leadName)]
         definition.usesRoles = true
         definition.tags = [id]
@@ -163,6 +273,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         }
         @discardableResult
         func step(
+            _ slug: String,
             _ name: String,
             _ instructions: String,
             review: Bool = false,
@@ -172,6 +283,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             taskScope: AgentWorkflowNode.InitialTaskScope? = nil
         ) -> UUID {
             var node = AgentWorkflowNode(
+                id: builtIn ? nodeID(slug: slug) : UUID(),
                 name: name,
                 agentInstanceID: review ? reviewer : lead,
                 input: .init(text: instructions),
@@ -192,16 +304,17 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         var baselineNodeID: UUID?
         switch self {
         case .investigation:
-            step("Collect evidence", "\(readOnly) Establish scope and timeline. Gather evidence and identify gaps.", discuss: true, allowsFinish: true)
-            step("Test hypotheses", "\(readOnly) Test competing explanations. \(deliverable)")
+            step("collect-evidence", "Collect evidence", "\(readOnly) Establish scope and timeline. Gather evidence and identify gaps.", discuss: true, allowsFinish: true)
+            step("test-hypotheses", "Test hypotheses", "\(readOnly) Test competing explanations. \(deliverable)")
         case .codeReview:
-            step("Review changes", "\(readOnly) Scope to the requested diff or range. Reuse unchanged evidence; run only read-only targeted checks (give repro steps if writes are needed). Check the strongest reason it is right, reachable edge/concurrency/state/failure bugs and sibling/bypass paths (skip hypotheticals), and report numbered P1–P3 findings with evidence. \(deliverable)")
+            step("review-changes", "Review changes", "\(readOnly) Scope to the requested diff or range. Reuse unchanged evidence; run only read-only targeted checks (give repro steps if writes are needed). Check the strongest reason it is right, reachable edge/concurrency/state/failure bugs and sibling/bypass paths (skip hypotheticals), and report numbered P1–P3 findings with evidence. \(deliverable)")
         case .release:
             let candidateOnly = "Do not publish or deploy."
-            let scope = step("Confirm scope", "Confirm version, source range, components, channel and authorization. Summarize changes and risks. \(candidateOnly)", discuss: true, allowsFinish: true)
-            let prepare = step("Prepare candidate", "Confirm authorization before version edits, commits or signing. Check release notes. Pin the final commit. Test and build only selected components. Record paths and SHA-256 hashes. \(candidateOnly)")
+            let scope = step("confirm-scope", "Confirm scope", "Confirm version, source range, components, channel and authorization. Summarize changes and risks. \(candidateOnly)", discuss: true, allowsFinish: true)
+            let prepare = step("prepare-candidate", "Prepare candidate", "Confirm authorization before version edits, commits or signing. Check release notes. Pin the final commit. Test and build only selected components. Record paths and SHA-256 hashes. \(candidateOnly)")
             if publish {
                 let verify = step(
+                    "verify-candidate",
                     "Verify candidate",
                     Self.releaseVerifyPrompt(requiresArtifacts: requiresArtifacts),
                     review: true,
@@ -209,39 +322,41 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
                     taskScope: .firstRoundOnly
                 )
                 let approve = AgentWorkflowNode(
+                    id: builtIn ? nodeID(slug: "approve-publication") : UUID(),
                     name: "Approve publication",
                     approval: Self.releaseApprovalPrompt(requiresArtifacts: requiresArtifacts),
                     requiresArtifacts: requiresArtifacts
                 )
                 append(approve, includesResult: true)
-                step("Publish once", Self.releasePublishPrompt(requiresArtifacts: requiresArtifacts))
-                step("Verify publication", "Read only. Check the actual target against approved artifacts and receipts. Report verified results, uncertainty and recovery needs. Never republish.", review: true)
+                step("publish-once", "Publish once", Self.releasePublishPrompt(requiresArtifacts: requiresArtifacts))
+                step("verify-publication", "Verify publication", "Read only. Check the actual target against approved artifacts and receipts. Report verified results, uncertainty and recovery needs. Never republish.", review: true)
                 if let maximumRounds = defaultMaximumRounds(publish: true) {
                     definition.loop = .init(finalNodeID: verify, maximumRounds: maximumRounds, entryNodeID: prepare, includesResult: true, exitNodeID: approve.id)
                 }
             } else {
-                let verify = step("Verify candidate", "Independently verify scope, commit, channel, applicable signatures, artifact paths and hashes, tests, risks and rollback. \(candidateOnly) \(deliverable)", review: true, task: .textAndAttachments)
+                let verify = step("verify-candidate", "Verify candidate", "Independently verify scope, commit, channel, applicable signatures, artifact paths and hashes, tests, risks and rollback. \(candidateOnly) \(deliverable)", review: true, task: .textAndAttachments)
                 definition.edges.append(.init(source: scope, target: verify, includesResult: true))
             }
         case .feature:
-            step("Define acceptance", "\(baseline) Define acceptance criteria, exclusions and the simplest in-scope design solving the root problem. Clarify key decisions with the user. \(localOnly)", discuss: true, allowsFinish: true)
-            step("Review design", "\(readOnly) First question inertia: check whether a simpler, in-scope design eliminates the root problem without expanding scope. Then check interactions, compatibility, failure handling and testability. Discuss blocking trade-offs with the user before handoff.", review: true, discuss: true, task: .textAndAttachments)
-            step("Implement and verify", "Implement the agreed design. Test each acceptance criterion and report results. \(localOnly)")
+            step("define-acceptance", "Define acceptance", "\(baseline) Define acceptance criteria, exclusions and the simplest in-scope design solving the root problem. Clarify key decisions with the user. \(localOnly)", discuss: true, allowsFinish: true)
+            step("review-design", "Review design", "\(readOnly) First question inertia: check whether a simpler, in-scope design eliminates the root problem without expanding scope. Then check interactions, compatibility, failure handling and testability. Discuss blocking trade-offs with the user before handoff.", review: true, discuss: true, task: .textAndAttachments)
+            step("implement-and-verify", "Implement and verify", "Implement the agreed design. Test each acceptance criterion and report results. \(localOnly)")
         case .bugfix:
-            baselineNodeID = step("Reproduce", "\(baseline) Reproduce the failure and establish its root cause. Ask for missing evidence if inconclusive. \(localOnly)", discuss: true, allowsFinish: true)
-            step("Fix and retest", "Capture a failing case. Fix the cause. Retest that case and a working path. Report results. \(localOnly)")
+            baselineNodeID = step("reproduce", "Reproduce", "\(baseline) Reproduce the failure and establish its root cause. Ask for missing evidence if inconclusive. \(localOnly)", discuss: true, allowsFinish: true)
+            step("fix-and-retest", "Fix and retest", "Capture a failing case. Fix the cause. Retest that case and a working path. Report results. \(localOnly)")
         case .hotfix:
-            baselineNodeID = step("Check affected release", "\(baseline) Verify the affected release. Stop on a mixed or unclear baseline. Compare rollback with patching. \(localOnly)", discuss: true, allowsFinish: true)
-            step("Prepare minimal patch", "Reproduce the incident on that release. Patch only the affected path and report focused test results. \(localOnly)")
+            baselineNodeID = step("check-affected-release", "Check affected release", "\(baseline) Verify the affected release. Stop on a mixed or unclear baseline. Compare rollback with patching. \(localOnly)", discuss: true, allowsFinish: true)
+            step("prepare-minimal-patch", "Prepare minimal patch", "Reproduce the incident on that release. Patch only the affected path and report focused test results. \(localOnly)")
         case .refactor:
-            baselineNodeID = step("Capture contract", "\(baseline) Identify observable behavior and establish compatibility checks. \(localOnly)", discuss: true, allowsFinish: true)
-            step("Refactor and compare", "Simplify by subtraction first—remove dead code, duplicate paths and needless abstractions without sacrificing clarity or error handling. Keep behavior identical across matched and legacy inputs. Ask before changing the contract. \(localOnly)")
+            baselineNodeID = step("capture-contract", "Capture contract", "\(baseline) Identify observable behavior and establish compatibility checks. \(localOnly)", discuss: true, allowsFinish: true)
+            step("refactor-and-compare", "Refactor and compare", "Simplify by subtraction first—remove dead code, duplicate paths and needless abstractions without sacrificing clarity or error handling. Keep behavior identical across matched and legacy inputs. Ask before changing the contract. \(localOnly)")
         case .performance:
-            baselineNodeID = step("Measure baseline", "\(baseline) Measure representative workloads, including failures. Identify the bottleneck with evidence. \(localOnly)", discuss: true, allowsFinish: true)
-            step("Optimize and measure", "Optimize the measured bottleneck: pursue order-of-magnitude gains first (algorithm, redundant I/O, repeated work) before micro-tuning, or show measured limits when bounded by lower layers. Retest under identical conditions. Report variability, failures and trade-offs. \(localOnly)")
+            baselineNodeID = step("measure-baseline", "Measure baseline", "\(baseline) Measure representative workloads, including failures. Identify the bottleneck with evidence. \(localOnly)", discuss: true, allowsFinish: true)
+            step("optimize-and-measure", "Optimize and measure", "Optimize the measured bottleneck: pursue order-of-magnitude gains first (algorithm, redundant I/O, repeated work) before micro-tuning, or show measured limits when bounded by lower layers. Retest under identical conditions. Report variability, failures and trade-offs. \(localOnly)")
         }
         if group == .development {
             let review = step(
+                "review",
                 "Review",
                 "\(readOnly) Scope to this workflow's changes. \(reviewFocus) Reuse unchanged evidence; run read-only targeted checks (give repro steps if writes are needed). Verify context; check reachable edge/concurrency/state/failure bugs and sibling/bypass paths (skip hypotheticals), reporting numbered P1–P3 findings (location, trigger, evidence). Follow-ups: keep IDs, focus on open items/regressions, never re-block a Rejected item without new evidence, honor user rulings. Approve with no P1/P2 blockers.",
                 review: true,
@@ -252,11 +367,13 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
                 definition.edges.append(.init(source: baselineNodeID, target: review, includesResult: true))
             }
             step(
+                "judge-findings",
                 "Judge findings",
                 "Read only; skip heavy runs unless evidence conflicts. Keep IDs, verify findings against evidence/contracts, and judge issue and fix separately. Mark Accept, Reject or Needs context with reasons, sibling paths to close together, minimal verification (only touched targets/checks; note reusable prior evidence) and a preserved path. If an item stays Reject or Needs context for 2 consecutive rounds or needs a user decision, do not complete—summarize both sides and ask the user to rule; else complete and hand off.",
                 discuss: true
             )
             let repair = step(
+                "repair",
                 "Repair",
                 "Fix accepted items only via minimal root-cause changes; combine shared causes and close sibling paths in one pass. Run only focused checks for touched targets/paths plus one preserved path for shared changes; reuse prior evidence for untouched suites, platforms and read-only checks. Report by ID with fixes, checks, reused evidence and concise reasons for any Reject, Needs context or user ruling (no edits if none accepted). \(localOnly)"
             )
@@ -264,6 +381,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
                 ? "If the diff changed, do not commit or complete; report changes and wait. Else run final read-only hygiene/boundary checks without editing files; if any check fails, do not commit or complete—report the failure and wait. Otherwise commit reviewed changes locally, complete and report the hash. Do not merge, push, install, publish or deploy."
                 : localOnly
             let final = AgentWorkflowNode(
+                id: builtIn ? nodeID(slug: commit ? "commit" : "delivery") : UUID(),
                 name: commit ? "Commit" : "Delivery",
                 agentInstanceID: lead,
                 input: .init(text: "\(instructions) \(deliverable)"),
@@ -278,6 +396,19 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         }
         try AgentWorkflowWire.validate(definition)
         return definition
+    }
+
+    private static func deterministicUUID(_ key: String) -> UUID {
+        let digest = Array(SHA256.hash(data: Data("ctrlx.workflow.preset.v1:\(key)".utf8)))
+        var bytes = Array(digest.prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
     }
 
     private var reviewFocus: String {

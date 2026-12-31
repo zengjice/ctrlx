@@ -110,7 +110,15 @@ actor AgentWorkflowRunner {
     private var provisioning: [String: Task<Void, Never>] = [:]
     private var acknowledgements: [UUID: Task<Void, Never>] = [:]
     private var deferredRetries: [UUID: DeferredDeliveryRetry] = [:]
+    private struct PendingForkGuard {
+        let runID: UUID
+        let roleID: UUID
+        let forkGuard: AgentWorkflowStore.ProvisionedForkGuard
+        let reason: String
+    }
+
     private var requestedPumps: Set<UUID> = []
+    private var pendingForkGuards: [UUID: PendingForkGuard] = [:]
     private var halted = false
 
     init(
@@ -440,6 +448,18 @@ actor AgentWorkflowRunner {
             guard let record = updatedRun.provisionedRoles?[roleID] else { return }
             let expectedControlRevision = updatedRun.controlRevision ?? 0
             let creationID = record.creationID
+            if let pending = pendingForkGuards[creationID] {
+                try await store.pauseWithForkGuard(
+                    runID: runID,
+                    roleID: roleID,
+                    expectedCreationID: creationID,
+                    expectedControlRevision: expectedControlRevision,
+                    guard: pending.forkGuard,
+                    pauseReason: pending.reason
+                )
+                pendingForkGuards.removeValue(forKey: creationID)
+                return
+            }
             try Task.checkCancellation()
             let provisioned: AgentWorkflowProvisionedResult
             do {
@@ -472,6 +492,42 @@ actor AgentWorkflowRunner {
                     }
                 )
             } catch is CancellationError {
+                return
+            } catch let forkError as AgentForkService.WorkflowForkCreatedSessionError {
+                let guardValue = AgentWorkflowStore.ProvisionedForkGuard.recoverySession(forkError.createdSession)
+                pendingForkGuards[creationID] = PendingForkGuard(
+                    runID: runID,
+                    roleID: roleID,
+                    forkGuard: guardValue,
+                    reason: forkError.localizedDescription
+                )
+                try await store.pauseWithForkGuard(
+                    runID: runID,
+                    roleID: roleID,
+                    expectedCreationID: creationID,
+                    expectedControlRevision: expectedControlRevision,
+                    guard: guardValue,
+                    pauseReason: forkError.localizedDescription
+                )
+                pendingForkGuards.removeValue(forKey: creationID)
+                return
+            } catch let forkUnknown as AgentForkService.WorkflowForkOutcomeUnknownError {
+                let guardValue = AgentWorkflowStore.ProvisionedForkGuard.copyBlocked(forkUnknown.reason)
+                pendingForkGuards[creationID] = PendingForkGuard(
+                    runID: runID,
+                    roleID: roleID,
+                    forkGuard: guardValue,
+                    reason: forkUnknown.reason
+                )
+                try await store.pauseWithForkGuard(
+                    runID: runID,
+                    roleID: roleID,
+                    expectedCreationID: creationID,
+                    expectedControlRevision: expectedControlRevision,
+                    guard: guardValue,
+                    pauseReason: forkUnknown.reason
+                )
+                pendingForkGuards.removeValue(forKey: creationID)
                 return
             } catch {
                 if !halted, !Task.isCancelled {

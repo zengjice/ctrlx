@@ -39,6 +39,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
     private let supportsDirectoryGuardCheck: @MainActor @Sendable () -> Bool
     private let supportsRoomWorkflowsCheck: @MainActor @Sendable () -> Bool
     private let supportsRemoteModelsCheck: @MainActor @Sendable () -> Bool
+    private let supportsEnhancementsCheck: @MainActor @Sendable () -> Bool
     private let hostHomeDirectoryProvider: @MainActor @Sendable () -> String?
     private let perform: @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
 
@@ -66,6 +67,10 @@ public struct AgentWorkflowEndpoint: Identifiable {
         supportsRemoteModelsCheck()
     }
 
+    public var supportsEnhancements: Bool {
+        supportsEnhancementsCheck()
+    }
+
     public var hostHomeDirectory: String? {
         hostHomeDirectoryProvider()
     }
@@ -78,6 +83,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
         supportsDirectoryGuard: @escaping @MainActor @Sendable () -> Bool = { true },
         supportsRoomWorkflows: @escaping @MainActor @Sendable () -> Bool = { true },
         supportsRemoteModels: @escaping @MainActor @Sendable () -> Bool = { true },
+        supportsEnhancements: @escaping @MainActor @Sendable () -> Bool = { true },
         hostHomeDirectory: @escaping @MainActor @Sendable () -> String? = { nil },
         perform: @escaping @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
     ) {
@@ -89,6 +95,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
         self.supportsDirectoryGuardCheck = supportsDirectoryGuard
         self.supportsRoomWorkflowsCheck = supportsRoomWorkflows
         self.supportsRemoteModelsCheck = supportsRemoteModels
+        self.supportsEnhancementsCheck = supportsEnhancements
         self.hostHomeDirectoryProvider = hostHomeDirectory
         self.perform = perform
     }
@@ -108,7 +115,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
             try AgentWorkflowWire.validate(normalized)
         }
         if
-            case let .start(_, _, _, _, _, _, _, _, _, allowDirectoryMismatch, confirmedDirectoryFingerprint) = operation,
+            case let .start(_, _, _, _, _, _, _, _, _, allowDirectoryMismatch, confirmedDirectoryFingerprint, _, _) = operation,
             !supportsDirectoryGuard,
             allowDirectoryMismatch == true || confirmedDirectoryFingerprint != nil {
             throw AgentWorkflowError("Update CtrlX on the Host Mac to confirm cross-directory workflow starts.")
@@ -119,10 +126,14 @@ public struct AgentWorkflowEndpoint: Identifiable {
         if operation.requiresRemoteWorkflowModelsCapability, !supportsRemoteModels {
             throw AgentWorkflowError("Update CtrlX on \(name) to load remote models and effort options.")
         }
+        if operation.requiresEnhancementsCapability, !supportsEnhancements {
+            throw AgentWorkflowError("Update CtrlX on \(name) to use workflow auto-create Fork, auto-recycle, built-in preset options, or start-time Room selection.")
+        }
         let command = ManageAgentWorkflows(
             operation,
             expectedHostID: hostID,
-            roomWorkflowVersion: supportsRoomWorkflows ? AgentWorkflowWire.roomWorkflowVersion : nil
+            roomWorkflowVersion: supportsRoomWorkflows ? AgentWorkflowWire.roomWorkflowVersion : nil,
+            workflowEnhancementsVersion: supportsEnhancements ? AgentWorkflowWire.enhancementsVersion : nil
         )
         if !operation.isFixedSizeRead {
             guard try JSONEncoder().encode(command).count <= command.maximumEncodedBytes else {
@@ -173,6 +184,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
             supportsDirectoryGuard: { connection?.relayClient.hostSupportsWorkflowDirectoryGuard == true },
             supportsRoomWorkflows: { connection?.relayClient.hostRoomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion },
             supportsRemoteModels: { connection?.relayClient.hostSupportsRemoteWorkflowModels == true },
+            supportsEnhancements: { connection?.relayClient.hostSupportsWorkflowEnhancements == true },
             hostHomeDirectory: { connection?.relayClient.hostHomeDirectory }
         ) { command in
             guard let connection else { throw ViewerRelayClientError.notConnected }

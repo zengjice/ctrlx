@@ -12,7 +12,9 @@ struct AgentWorkflowExecution: Sendable {
         id: UUID = UUID(),
         now: Date,
         authorizationExpiresAt: Date,
-        pinnedAutoCreateDirectories: [UUID: String]? = nil
+        pinnedAutoCreateDirectories: [UUID: String]? = nil,
+        pinnedForkSources: [UUID: AgentWorkflowPinnedForkSource]? = nil,
+        presetOptions: AgentWorkflowPresetOptions? = nil
     ) throws {
         try definition.validate()
         var definition = definition.resolvingAgents(in: instances)
@@ -26,7 +28,10 @@ struct AgentWorkflowExecution: Sendable {
             instances.count == boundRoleIDs.count,
             Set(instances.map(\.agentID)).count == instances.count,
             boundRoleIDs.allSatisfy({ definition.instance(for: $0, in: instances) != nil }) else {
-            throw AgentWorkflowStartRejection("A participating Agent is no longer available. Edit the workflow and select a live Agent.")
+            let guidance = definition.isReadOnlyBuiltIn
+                ? "Select or auto-create a live Agent for each active role before starting."
+                : "Edit the workflow and select a live Agent."
+            throw AgentWorkflowStartRejection("A participating Agent is no longer available. \(guidance)")
         }
         for instance in instances {
             guard
@@ -60,6 +65,8 @@ struct AgentWorkflowExecution: Sendable {
             authorizationExpiresAt: authorizationExpiresAt
         )
         newRun.pinnedAutoCreateDirectories = pinnedAutoCreateDirectories?.isEmpty == false ? pinnedAutoCreateDirectories : nil
+        newRun.pinnedForkSources = pinnedForkSources?.isEmpty == false ? pinnedForkSources : nil
+        newRun.presetOptions = presetOptions?.isEmpty == false ? presetOptions : nil
         self.run = newRun
     }
 
@@ -1410,7 +1417,11 @@ struct AgentWorkflowExecution: Sendable {
     /// prefers the explicit modelSelection of the first ready step targeting that role so
     /// fresh Agents without a native conversation yet launch directly on the right model.
     func initialLaunchModelSelection(for roleID: UUID) -> AgentModelSelection? {
-        let fallback = run.definition.agentLaunchSpecs?[roleID]?.modelSelection
+        guard let spec = run.definition.agentLaunchSpecs?[roleID] else { return nil }
+        if spec.effectiveMode == .fork {
+            return spec.forkModelPolicy == .custom ? spec.modelSelection : nil
+        }
+        let fallback = spec.modelSelection
         for nodeID in readyNodeIDs {
             guard let node = run.definition.nodes.first(where: { $0.id == nodeID }) else { continue }
             if node.kind == .agent, node.agentInstanceID == roleID {
@@ -1436,7 +1447,7 @@ struct AgentWorkflowExecution: Sendable {
         roleID: UUID, creationID: UUID, pluginID: String, workingDirectory: String, now: Date
     ) throws -> AgentWorkflowProvisionedRole {
         try requireScheduling(now: now)
-        guard run.definition.agentLaunchSpecs?[roleID] != nil, run.definition.instance(for: roleID, in: run.instances) == nil else {
+        guard let spec = run.definition.agentLaunchSpecs?[roleID], run.definition.instance(for: roleID, in: run.instances) == nil else {
             throw AgentWorkflowError("This role is not awaiting auto-creation.")
         }
         if let existing = run.provisionedRoles?[roleID] {
@@ -1449,7 +1460,8 @@ struct AgentWorkflowExecution: Sendable {
             workingDirectory: workingDirectory,
             status: .launching,
             startedAt: now,
-            hostID: run.definition.agentLaunchSpecs?[roleID]?.hostID
+            hostID: spec.hostID,
+            autoRecycle: spec.shouldAutoRecycle ? true : nil
         )
         var provisioned = run.provisionedRoles ?? [:]
         provisioned[roleID] = record
@@ -1469,11 +1481,89 @@ struct AgentWorkflowExecution: Sendable {
         guard var record = run.provisionedRoles?[roleID] else {
             throw AgentWorkflowError("This role has no active launch record.")
         }
+        let changedPane = (record.paneID != nil && record.paneID != paneID)
+            || (record.serverID != nil && record.serverID != serverID)
         record.paneID = paneID
         record.serverID = serverID
+        if changedPane {
+            // R1: Controlled Fresh pane recreation after the previous pane disappeared
+            // starts fresh process provenance for the newly created pane.
+            record.observedProcessRuntimeID = nil
+            if record.boundAgentID == nil {
+                record.recycleStatus = nil
+                record.recycleDetail = nil
+            }
+        }
         if let workingDirectory, !workingDirectory.isEmpty {
             record.workingDirectory = workingDirectory
         }
+        run.provisionedRoles?[roleID] = record
+        changed()
+    }
+
+    mutating func recordObservedProvisionedProcess(
+        roleID: UUID,
+        processRuntimeID: String
+    ) {
+        guard
+            !processRuntimeID.isEmpty,
+            var record = run.provisionedRoles?[roleID],
+            record.observedProcessRuntimeID == nil else {
+            return
+        }
+        record.observedProcessRuntimeID = processRuntimeID
+        run.provisionedRoles?[roleID] = record
+        changed()
+    }
+
+    mutating func recordForkRecoverySession(
+        roleID: UUID,
+        session: AgentWorkflowForkRecoverySession
+    ) throws {
+        guard var record = run.provisionedRoles?[roleID] else {
+            throw AgentWorkflowError("This role has no active launch record.")
+        }
+        record.forkRecoverySession = session
+        record.forkCopyBlockedReason = nil
+        run.provisionedRoles?[roleID] = record
+        changed()
+    }
+
+    mutating func recordForkCopyBlocked(
+        roleID: UUID,
+        reason: String
+    ) throws {
+        guard var record = run.provisionedRoles?[roleID] else {
+            throw AgentWorkflowError("This role has no active launch record.")
+        }
+        record.forkCopyBlockedReason = reason
+        run.provisionedRoles?[roleID] = record
+        changed()
+    }
+
+    /// Clears a write-ahead `forkCopyBlockedReason` ONLY when a plugin confirmed a
+    /// zero-copy pre-flight rollback and neither a pane nor a recovery session exists (R7).
+    mutating func clearForkCopyBlocked(roleID: UUID) {
+        guard
+            var record = run.provisionedRoles?[roleID],
+            record.forkCopyBlockedReason != nil,
+            record.forkRecoverySession == nil,
+            record.paneID == nil else {
+            return
+        }
+        record.forkCopyBlockedReason = nil
+        run.provisionedRoles?[roleID] = record
+        changed()
+    }
+
+    mutating func recordRecycleOutcome(
+        roleID: UUID,
+        status: AgentWorkflowProvisionedRole.RecycleStatus,
+        detail: String?
+    ) {
+        guard var record = run.provisionedRoles?[roleID] else { return }
+        record.recycleStatus = status
+        record.recycleDetail = detail
         run.provisionedRoles?[roleID] = record
         changed()
     }
@@ -1552,9 +1642,13 @@ struct AgentWorkflowExecution: Sendable {
             record.status = .bound
             record.boundAgentID = instance.agentID
             record.boundProcessRuntimeID = instance.processRuntimeID
+            record.observedProcessRuntimeID = record.observedProcessRuntimeID ?? instance.processRuntimeID
             // Always overwrite with the process-verified launch model (clearing any
             // stale value if a replacement process could not be verified).
             record.launchedModelSelection = launchedModelSelection
+            // Child session is now bound to a live ready pane; clear recovery notice (R7).
+            record.forkRecoverySession = nil
+            record.forkCopyBlockedReason = nil
             run.provisionedRoles?[roleID] = record
         }
         if run.issue?.hasPrefix("Launching ") == true {

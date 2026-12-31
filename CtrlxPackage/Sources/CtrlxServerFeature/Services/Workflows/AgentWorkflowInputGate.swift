@@ -27,11 +27,21 @@ final class AgentWorkflowInputGate: Sendable {
         var delegatedActiveInvocationAgents: Set<AgentID> = []
         var pendingLocalClaims: [UUID: Set<AgentID>] = [:]
         var pendingDelegatedClaims: [UUID: Set<AgentID>] = [:]
+        var activeMessageClaims: [UUID: AgentID] = [:]
         var generations: [String: UInt64] = [:]
         var tails: [String: Tail] = [:]
         var restarts: [String: RestartPhase] = [:]
         var lastExit: [String: ContinuousClock.Instant] = [:]
         var stepModelDeliveries: [String: UUID] = [:]
+        var lastHumanEditAt: [String: Date] = [:]
+        var reservationEpochByAgent: [AgentID: UInt64] = [:]
+        var onHumanEdit: (@Sendable (String) -> Void)?
+
+        mutating func bumpReservationEpoch(for agents: some Sequence<AgentID>) {
+            for agentID in agents {
+                reservationEpochByAgent[agentID, default: 0] &+= 1
+            }
+        }
 
         func isLocallyReserved(_ agentID: AgentID) -> Bool {
             workflowAgents.contains(agentID)
@@ -58,24 +68,49 @@ final class AgentWorkflowInputGate: Sendable {
         self.now = now
     }
 
+    func setOnHumanEdit(_ handler: (@Sendable (String) -> Void)?) {
+        state.withLock { $0.onHumanEdit = handler }
+    }
+
     func reserveWorkflowAgents(_ agents: Set<AgentID>) {
-        state.withLock { $0.workflowAgents = agents }
+        state.withLock { state in
+            let added = agents.subtracting(state.workflowAgents)
+            if !added.isEmpty {
+                state.bumpReservationEpoch(for: added)
+            }
+            state.workflowAgents = agents
+        }
     }
 
     func reserveDelegatedWorkflowAgents(_ agents: Set<AgentID>) {
         let expiries = Dictionary(uniqueKeysWithValues: agents.map { ($0, Date.distantFuture) })
-        state.withLock {
-            $0.delegatedWorkflowExpiries = expiries
-            $0.delegatedActiveInvocationAgents = []
+        let refTime = now()
+        state.withLock { state in
+            let previous = Set(state.delegatedWorkflowExpiries.compactMap { $0.value > refTime ? $0.key : nil })
+            let added = agents.subtracting(previous)
+            if !added.isEmpty {
+                state.bumpReservationEpoch(for: added)
+            }
+            state.delegatedWorkflowExpiries = expiries
+            state.delegatedActiveInvocationAgents = []
         }
     }
 
     /// Updates delegated cross-Host reservations with per-Agent expiry timestamps and active
     /// invocation occupancy so expired idle reservations release local occupancy automatically (#5a).
     func reserveDelegatedWorkflowAgents(expiries: [AgentID: Date], activeInvocations: Set<AgentID>) {
-        state.withLock {
-            $0.delegatedWorkflowExpiries = expiries
-            $0.delegatedActiveInvocationAgents = activeInvocations
+        let refTime = now()
+        state.withLock { state in
+            let previous = Set(state.delegatedWorkflowExpiries.compactMap { $0.value > refTime ? $0.key : nil })
+                .union(state.delegatedActiveInvocationAgents)
+            let updated = Set(expiries.compactMap { $0.value > refTime ? $0.key : nil })
+                .union(activeInvocations)
+            let added = updated.subtracting(previous)
+            if !added.isEmpty {
+                state.bumpReservationEpoch(for: added)
+            }
+            state.delegatedWorkflowExpiries = expiries
+            state.delegatedActiveInvocationAgents = activeInvocations
         }
     }
 
@@ -95,6 +130,7 @@ final class AgentWorkflowInputGate: Sendable {
                 }
             }
             state.pendingLocalClaims[claimID] = agents
+            state.bumpReservationEpoch(for: agents)
             return true
         }
     }
@@ -118,6 +154,7 @@ final class AgentWorkflowInputGate: Sendable {
                 }
             }
             state.pendingDelegatedClaims[claimID] = agents
+            state.bumpReservationEpoch(for: agents)
             return true
         }
     }
@@ -126,10 +163,87 @@ final class AgentWorkflowInputGate: Sendable {
         state.withLock { _ = $0.pendingDelegatedClaims.removeValue(forKey: claimID) }
     }
 
+    /// Synchronously marks an ordinary Agent chat/message submission as active for `agentID`
+    /// and bumps its reservation epoch so concurrent auto-recycle aborts before `killPane` (R3).
+    func beginMessageClaim(agentID: AgentID, claimID: UUID) {
+        state.withLock { state in
+            state.activeMessageClaims[claimID] = agentID
+            state.bumpReservationEpoch(for: [agentID])
+        }
+    }
+
+    func endMessageClaim(claimID: UUID) {
+        state.withLock { _ = $0.activeMessageClaims.removeValue(forKey: claimID) }
+    }
+
+    /// Synchronously verifies human-edit, claim, reservation-epoch, and active message/workflow
+    /// occupancy under `state.withLockUnchecked` right around `start()` (`Process.run()`),
+    /// eliminating any race between check and physical auto-recycle close (R3).
+    func launchPhysicalClose(
+        paneID: String,
+        interactionCutoff: Date,
+        agentID: AgentID?,
+        paneClaim: Claim?,
+        expectedReservationEpoch: UInt64?,
+        start: () throws -> Void
+    ) throws {
+        try state.withLockUnchecked { state in
+            if let editedAt = state.lastHumanEditAt[paneID], editedAt >= interactionCutoff {
+                throw AgentWorkflowInputNotWritten(reason: "Kept open because you interacted with this Agent tab.")
+            }
+            if state.stepModelDeliveries[paneID] != nil || state.restarts[paneID] != nil {
+                throw AgentWorkflowInputNotWritten(reason: "Kept open because another active workflow or submission is using this Agent.")
+            }
+            if let agentID {
+                if state.pendingLocalClaims.values.contains(where: { $0.contains(agentID) })
+                    || state.pendingDelegatedClaims.values.contains(where: { $0.contains(agentID) })
+                    || state.activeMessageClaims.values.contains(agentID) {
+                    throw AgentWorkflowInputNotWritten(reason: "Kept open because another active workflow or submission is using this Agent.")
+                }
+                if let expectedReservationEpoch, state.reservationEpochByAgent[agentID, default: 0] != expectedReservationEpoch {
+                    throw AgentWorkflowInputNotWritten(reason: "Kept open because another active workflow reserved this Agent.")
+                }
+            }
+            if let paneClaim {
+                guard state.generations[paneClaim.paneID, default: 0] == paneClaim.generation else {
+                    throw AgentWorkflowInputNotWritten(reason: "Kept open because terminal input changed before closing this Agent tab.")
+                }
+            }
+            try start()
+        }
+    }
+
     func isWorkflowReserved(_ agentID: AgentID?) -> Bool {
         guard let agentID else { return false }
         let refTime = now()
         return state.withLock { $0.isReserved(agentID, now: refTime) }
+    }
+
+    func hasHumanEdit(paneID: String, since: Date) -> Bool {
+        state.withLock { state in
+            guard let editedAt = state.lastHumanEditAt[paneID] else { return false }
+            return editedAt >= since
+        }
+    }
+
+    func reservationEpoch(for agentID: AgentID) -> UInt64 {
+        state.withLock { $0.reservationEpochByAgent[agentID, default: 0] }
+    }
+
+    func hasPendingClaimOrActiveOperation(paneID: String, agentID: AgentID?) -> Bool {
+        state.withLock { state in
+            if state.stepModelDeliveries[paneID] != nil || state.restarts[paneID] != nil {
+                return true
+            }
+            if let agentID {
+                if state.pendingLocalClaims.values.contains(where: { $0.contains(agentID) })
+                    || state.pendingDelegatedClaims.values.contains(where: { $0.contains(agentID) })
+                    || state.activeMessageClaims.values.contains(agentID) {
+                    return true
+                }
+            }
+            return false
+        }
     }
 
     func beginStepModelDelivery(paneID: String) -> UUID {
@@ -206,14 +320,21 @@ final class AgentWorkflowInputGate: Sendable {
     /// Revoke a pending exit before the edit can be held behind an earlier
     /// event in the keyboard or Viewer queue. SIGTERM uses this same lock.
     func admitEdit(paneID: String, receivedAt: ContinuousClock.Instant = .now) -> Bool {
-        state.withLock { state in
+        let refTime = now()
+        let (admitted, handler): (Bool, (@Sendable (String) -> Void)?) = state.withLock { state in
             // A delayed request for the previous reader must not revoke a fresh claim.
             if let lastExit = state.lastExit[paneID], receivedAt <= lastExit {
-                return false
+                return (false, nil)
             }
             state.generations[paneID, default: 0] &+= 1
-            return state.restarts[paneID] != .exiting
+            let allowed = state.restarts[paneID] != .exiting
+            if allowed {
+                state.lastHumanEditAt[paneID] = refTime
+            }
+            return (allowed, allowed ? state.onHumanEdit : nil)
         }
+        handler?(paneID)
+        return admitted
     }
 
     static let rejectedInput = AgentRestartError("The Agent terminal is changing. Input was not sent. Check the terminal before trying again.")
@@ -224,14 +345,26 @@ final class AgentWorkflowInputGate: Sendable {
         deadline: ContinuousClock.Instant? = nil,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
-        try await enqueue(paneID: paneID, invalidatesGeneration: editsInput, receivedAt: Self.receivedAt, deadline: deadline) { _ in try await operation() }
+        try await enqueue(
+            paneID: paneID,
+            invalidatesGeneration: editsInput,
+            notifyHumanEdit: editsInput,
+            receivedAt: Self.receivedAt,
+            deadline: deadline
+        ) { _ in try await operation() }
     }
 
     func chatNavigation<Value: Sendable>(
         _ instance: AgentWorkflowInstance,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
-        try await enqueue(paneID: instance.paneID, invalidatesGeneration: true, receivedAt: Self.receivedAt, navigationAgent: instance.agentID) { _ in
+        try await enqueue(
+            paneID: instance.paneID,
+            invalidatesGeneration: true,
+            notifyHumanEdit: true,
+            receivedAt: Self.receivedAt,
+            navigationAgent: instance.agentID
+        ) { _ in
             try await operation()
         }
     }
@@ -306,6 +439,7 @@ final class AgentWorkflowInputGate: Sendable {
     private func enqueue<Value: Sendable>(
         paneID: String,
         invalidatesGeneration: Bool = false,
+        notifyHumanEdit: Bool = false,
         receivedAt: ContinuousClock.Instant? = nil,
         navigationAgent: AgentID? = nil,
         deadline: ContinuousClock.Instant? = nil,
@@ -316,7 +450,7 @@ final class AgentWorkflowInputGate: Sendable {
         }
         let id = UUID()
         let refTime = now()
-        let work = try state.withLock { state in
+        let (work, humanEditHandler): (Task<Value, Error>, (@Sendable (String) -> Void)?) = try state.withLock { state in
             if let navigationAgent, state.isReserved(navigationAgent, now: refTime) {
                 throw AgentWorkflowError("A Workflow is using this Agent. Use its Terminal for manual input.")
             }
@@ -335,6 +469,9 @@ final class AgentWorkflowInputGate: Sendable {
                 // Revoke Resume, but never let the tty buffer this edit for the
                 // next reader, even if the signalled Agent is still alive.
                 guard state.restarts[paneID] != .exiting else { throw Self.rejectedInput }
+            }
+            if notifyHumanEdit {
+                state.lastHumanEditAt[paneID] = refTime
             }
             let queued = Claim(paneID: paneID, generation: state.generations[paneID, default: 0])
             let previous = state.tails[paneID]?.task
@@ -369,8 +506,9 @@ final class AgentWorkflowInputGate: Sendable {
                 }
             }
             state.tails[paneID] = Tail(id: id, task: chainTail)
-            return work
+            return (work, notifyHumanEdit ? state.onHumanEdit : nil)
         }
+        humanEditHandler?(paneID)
         return try await withTaskCancellationHandler {
             try await work.value
         } onCancel: {

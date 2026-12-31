@@ -10,13 +10,14 @@ extension AppCoordinator {
     static func forkPromptLaunch(
         pluginID: String,
         preparation: RoomLaunchPreparation,
-        agentLaunchPresent: Bool
+        agentLaunchPresent: Bool,
+        trustLease: AgentPromptFolderTrustLease? = nil
     ) -> TmuxService.AgentPromptLaunchContext? {
         guard
             agentLaunchPresent,
             let directory = preparation.workingDirectory,
             let mode = preparation.folderTrustLaunchMode(isFork: true) else { return nil }
-        return .init(pluginID: pluginID, mode: mode, directory: directory)
+        return .init(pluginID: pluginID, mode: mode, directory: directory, trustLease: trustLease)
     }
 
     func agentForkSourceInvocation(
@@ -89,8 +90,34 @@ extension AppCoordinator {
             identity.source.workspaceIdentity != nil else {
             throw AgentForkPreflightError(AgentForkError("This Agent cannot inherit its source configuration."))
         }
+        // R5: Re-verify Workflow Room membership and Run authorization right after async
+        // `forkSourceInvocation` and immediately before `commandForFork` mutates native history.
+        if let verifyBeforeCopy = AgentForkService.workflowVerifyBeforeCopy {
+            do {
+                try await verifyBeforeCopy()
+            } catch {
+                throw AgentForkPreflightError(error)
+            }
+        }
         let launch = try await agent.commandForFork(sessionID: source.sessionID, projectPath: projectPath, inheriting: invocation)
-        try await validateForkProcess(identity)
+        do {
+            try await validateForkProcess(identity)
+        } catch {
+            // R7: If `commandForFork` already materialized a native child session, preserve
+            // its recovery metadata across a post-copy `validateForkProcess` failure so neither
+            // Workflow nor manual Fork silently drops the created session.
+            if let created = launch.createdSession {
+                throw AgentForkService.WorkflowForkCreatedSessionError(
+                    underlyingMessage: error.localizedDescription,
+                    createdSession: .init(
+                        sessionID: created.sessionID,
+                        targetAccountLabel: created.targetAccountLabel,
+                        recoveryCommand: created.recoveryCommand
+                    )
+                )
+            }
+            throw error
+        }
         return launch
     }
 

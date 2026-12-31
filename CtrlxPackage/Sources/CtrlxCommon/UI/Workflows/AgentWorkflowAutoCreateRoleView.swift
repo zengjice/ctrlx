@@ -3,6 +3,13 @@ import SwiftUI
 
 @MainActor
 struct AgentWorkflowAutoCreateRoleView: View {
+    struct ForkRoleOption: Identifiable, Hashable, Sendable {
+        let id: UUID
+        let name: String
+        let pluginID: String?
+        let hostID: UUID?
+    }
+
     let endpoint: AgentWorkflowEndpoint
     let hostID: UUID
     let role: AgentWorkflowParticipant
@@ -12,6 +19,8 @@ struct AgentWorkflowAutoCreateRoleView: View {
     var availableHosts: [(id: UUID, name: String)] = []
     var launchCatalogsByHostID: [UUID: AgentWorkflowLaunchCatalog] = [:]
     var hostStatusesByID: [UUID: AgentWorkflowRoomCatalog.HostStatus] = [:]
+    var availableForkRoles: [ForkRoleOption] = []
+    var availableForkAgents: [AgentWorkflowInstance] = []
     var followedWorkingDirectory: String?
     var followedWorkingDirectoryForHost: ((UUID) -> String?)?
     var allowsRemoval = true
@@ -19,6 +28,10 @@ struct AgentWorkflowAutoCreateRoleView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var targetHostID: UUID?
+    @State private var mode: AgentWorkflowAgentLaunchSpec.CreationMode
+    @State private var forkSource: AgentWorkflowAgentLaunchSpec.ForkSource?
+    @State private var forkModelPolicy: AgentForkModelPolicy
+    @State private var autoRecycle: Bool
     @State private var pluginID: String
     @State private var providerID: String?
     @State private var modelID: String
@@ -126,6 +139,8 @@ struct AgentWorkflowAutoCreateRoleView: View {
         availableHosts: [(id: UUID, name: String)] = [],
         launchCatalogsByHostID: [UUID: AgentWorkflowLaunchCatalog] = [:],
         hostStatusesByID: [UUID: AgentWorkflowRoomCatalog.HostStatus] = [:],
+        availableForkRoles: [ForkRoleOption] = [],
+        availableForkAgents: [AgentWorkflowInstance] = [],
         followedWorkingDirectory: String? = nil,
         followedWorkingDirectoryForHost: ((UUID) -> String?)? = nil,
         allowsRemoval: Bool = true,
@@ -140,11 +155,17 @@ struct AgentWorkflowAutoCreateRoleView: View {
         self.availableHosts = availableHosts
         self.launchCatalogsByHostID = launchCatalogsByHostID
         self.hostStatusesByID = hostStatusesByID
+        self.availableForkRoles = availableForkRoles
+        self.availableForkAgents = availableForkAgents
         self.followedWorkingDirectory = followedWorkingDirectory
         self.followedWorkingDirectoryForHost = followedWorkingDirectoryForHost
         self.allowsRemoval = allowsRemoval
         self.onSave = onSave
         self._targetHostID = State(initialValue: initial?.hostID)
+        self._mode = State(initialValue: initial?.effectiveMode ?? .fresh)
+        self._forkSource = State(initialValue: initial?.forkSource)
+        self._forkModelPolicy = State(initialValue: initial?.forkModelPolicy ?? .inheritSource)
+        self._autoRecycle = State(initialValue: initial?.shouldAutoRecycle ?? false)
         self._pluginID = State(initialValue: initial?.pluginID ?? "")
         self._providerID = State(initialValue: initial?.providerID)
         self._modelID = State(initialValue: initial?.modelSelection?.model ?? "")
@@ -171,27 +192,66 @@ struct AgentWorkflowAutoCreateRoleView: View {
         models.first { $0.id == modelID }
     }
 
+    private var eligibleForkRoles: [ForkRoleOption] {
+        availableForkRoles.filter { option in
+            guard option.id != role.id else { return false }
+            let optionHostID = option.hostID ?? hostID
+            guard optionHostID == effectiveTargetHostID else { return false }
+            if let optionPlugin = option.pluginID, !optionPlugin.isEmpty {
+                if let engine = engines.first(where: { $0.id == optionPlugin }), engine.supportsFork == false {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    private var eligibleForkAgents: [AgentWorkflowInstance] {
+        availableForkAgents.filter { instance in
+            guard instance.hostID == effectiveTargetHostID else { return false }
+            guard AgentForkSource.isValidSessionID(instance.conversationID, pluginID: instance.pluginID) else { return false }
+            if let engine = engines.first(where: { $0.id == instance.pluginID }), engine.supportsFork == false {
+                return false
+            }
+            return true
+        }
+    }
+
     private var builtSpec: AgentWorkflowAgentLaunchSpec? {
         let trimmedPlugin = pluginID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPlugin.isEmpty else { return nil }
         let trimmedModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let modelSelection: AgentModelSelection? = if !trimmedModel.isEmpty {
+        let modelSelection: AgentModelSelection? = if mode == .fresh || forkModelPolicy == .custom, !trimmedModel.isEmpty {
             AgentModelSelection(model: trimmedModel, effort: trimmedEffort?.isEmpty == false ? trimmedEffort : nil)
         } else {
             nil
         }
         let trimmedDir = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedRoom = roomName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveProvider: String? = if mode == .fork, selectedEngine?.supportsForkProviderOverride == false {
+            nil
+        } else {
+            providerID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? providerID : nil
+        }
+        let effectiveForkPolicy: AgentForkModelPolicy? = if mode == .fork {
+            forkModelPolicy == .inheritSource ? nil : forkModelPolicy
+        } else {
+            nil
+        }
         return AgentWorkflowAgentLaunchSpec(
             pluginID: trimmedPlugin,
-            providerID: providerID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? providerID : nil,
+            providerID: effectiveProvider,
             modelSelection: modelSelection,
             destination: destination,
             session: destination == .existingRoom ? session : nil,
             workingDirectory: trimmedDir.isEmpty ? nil : trimmedDir,
             roomName: destination == .newRoom && !trimmedRoom.isEmpty ? trimmedRoom : nil,
-            hostID: targetHostID
+            hostID: targetHostID,
+            mode: mode == .fork ? .fork : nil,
+            forkSource: mode == .fork ? forkSource : nil,
+            forkModelPolicy: effectiveForkPolicy,
+            autoRecycle: autoRecycle ? true : nil
         )
     }
 
@@ -253,7 +313,21 @@ struct AgentWorkflowAutoCreateRoleView: View {
 
     private var validationError: String? {
         guard let spec = builtSpec else {
-            return "Choose an Agent engine."
+            return mode == .fork ? "Choose a Fork source or Agent engine." : "Choose an Agent engine."
+        }
+        if spec.usesEnhancementsFeature, !endpoint.supportsEnhancements {
+            return "Update CtrlX on \(endpoint.name) to use Fork mode or automatic tab closing."
+        }
+        if mode == .fork {
+            if selectedEngine?.supportsFork == false {
+                return "This Agent engine does not support native Fork."
+            }
+            if forkSource == nil {
+                return "Choose a Fork source role or live Agent."
+            }
+            if forkModelPolicy == .custom, modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "Choose a custom model or switch Fork model policy to Inherit source."
+            }
         }
         do {
             try spec.validate(fallbackWorkingDirectory: normalizedWorkflowDirectory)
@@ -266,6 +340,53 @@ struct AgentWorkflowAutoCreateRoleView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if endpoint.supportsEnhancements || mode == .fork || autoRecycle {
+                    Section("Creation mode") {
+                        Picker("Mode", selection: $mode) {
+                            Text("New session").tag(AgentWorkflowAgentLaunchSpec.CreationMode.fresh)
+                            Text("Fork existing").tag(AgentWorkflowAgentLaunchSpec.CreationMode.fork)
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(!endpoint.supportsEnhancements)
+                        .accessibilityIdentifier("workflow-autocreate-mode")
+                        if mode == .fork {
+                            Picker("Fork source", selection: $forkSource) {
+                                Text("Choose a source").tag(AgentWorkflowAgentLaunchSpec.ForkSource?.none)
+                                if !eligibleForkRoles.isEmpty {
+                                    Section("Workflow roles") {
+                                        ForEach(eligibleForkRoles) { option in
+                                            let detail = option.pluginID.map { "\(option.name) (\($0))" } ?? option.name
+                                            Text(detail).tag(Optional(AgentWorkflowAgentLaunchSpec.ForkSource.role(option.id)))
+                                        }
+                                    }
+                                }
+                                if !eligibleForkAgents.isEmpty {
+                                    Section("Live Agents") {
+                                        ForEach(eligibleForkAgents) { instance in
+                                            Text("\(instance.displayName) · \(instance.pluginID)")
+                                                .tag(Optional(AgentWorkflowAgentLaunchSpec.ForkSource.agent(instance.target)))
+                                        }
+                                    }
+                                }
+                                if let forkSource {
+                                    let knownRole = eligibleForkRoles.contains { .role($0.id) == forkSource }
+                                    let knownAgent = eligibleForkAgents.contains { .agent($0.target) == forkSource }
+                                    if !knownRole && !knownAgent {
+                                        Text("Saved Fork source").tag(Optional(forkSource))
+                                    }
+                                }
+                            }
+                            .accessibilityIdentifier("workflow-autocreate-fork-source")
+                            Text("Forks the source Agent's native conversation using the same engine on the same Host. Inherits source Provider and Model by default.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        if !endpoint.supportsEnhancements {
+                            Text("Update CtrlX on \(endpoint.name) to use Fork mode or automatic tab closing.")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                    }
+                }
+
                 Section("Agent") {
                     if loadingCatalog && catalog == nil {
                         ProgressView("Loading engines…")
@@ -289,9 +410,10 @@ struct AgentWorkflowAutoCreateRoleView: View {
                             Text(issue).font(.caption).foregroundStyle(.orange)
                         }
                         let providers = selectedEngine?.providers ?? []
-                        if Self.showsProviderPicker(providers: providers, selectedProviderID: providerID) {
+                        let allowsProviderPicker = mode == .fresh || selectedEngine?.supportsForkProviderOverride != false
+                        if allowsProviderPicker, Self.showsProviderPicker(providers: providers, selectedProviderID: providerID) {
                             Picker("Provider", selection: $providerID) {
-                                Text("Engine default").tag(String?.none)
+                                Text(mode == .fork ? "Inherit from source" : "Engine default").tag(String?.none)
                                 ForEach(providers) { provider in
                                     Text(provider.name).tag(Optional(provider.id))
                                 }
@@ -307,46 +429,61 @@ struct AgentWorkflowAutoCreateRoleView: View {
 
                 if !pluginID.isEmpty {
                     Section("Model & effort") {
-                        if selectedEngine?.supportsLaunchModelSelection != false {
-                            Picker("Model", selection: $modelID) {
-                                Text("Use engine default").tag("")
-                                ForEach(models) { option in
-                                    Text(option.name).tag(option.id)
+                        if mode == .fork {
+                            if selectedEngine?.supportsForkModelCustomization == false {
+                                Text("This engine inherits the source Agent's model and reasoning effort when Forking.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Picker("Fork model", selection: $forkModelPolicy) {
+                                    Text("Inherit from source").tag(AgentForkModelPolicy.inheritSource)
+                                    Text("Target default").tag(AgentForkModelPolicy.targetDefault)
+                                    Text("Custom").tag(AgentForkModelPolicy.custom)
                                 }
-                                if !modelID.isEmpty && selectedModel == nil {
-                                    Text("Configured · \(modelID)").tag(modelID)
-                                }
+                                .accessibilityIdentifier("workflow-autocreate-fork-model-policy")
                             }
-                            .accessibilityIdentifier("workflow-autocreate-model")
-                            if let selectedModel, !selectedModel.efforts.isEmpty || (effort?.isEmpty == false) {
-                                Picker("Effort", selection: $effort) {
-                                    Text("Use engine default").tag(String?.none)
-                                    ForEach(selectedModel.efforts, id: \.self) { level in
-                                        Text(level).tag(Optional(level))
+                        }
+                        if mode == .fresh || (forkModelPolicy == .custom && selectedEngine?.supportsForkModelCustomization != false) {
+                            if selectedEngine?.supportsLaunchModelSelection != false {
+                                Picker("Model", selection: $modelID) {
+                                    Text("Use engine default").tag("")
+                                    ForEach(models) { option in
+                                        Text(option.name).tag(option.id)
                                     }
-                                    if let effort, !effort.isEmpty, !selectedModel.efforts.contains(effort) {
-                                        Text("Configured · \(effort)").tag(Optional(effort))
+                                    if !modelID.isEmpty && selectedModel == nil {
+                                        Text("Configured · \(modelID)").tag(modelID)
                                     }
                                 }
-                                .accessibilityIdentifier("workflow-autocreate-effort")
-                            } else if selectedModel == nil, let effort, !effort.isEmpty {
-                                LabeledContent("Effort", value: effort)
-                                    .accessibilityIdentifier("workflow-autocreate-preserved-effort")
-                                Text("Preserving the saved effort setting while model details are unavailable.")
+                                .accessibilityIdentifier("workflow-autocreate-model")
+                                if let selectedModel, !selectedModel.efforts.isEmpty || (effort?.isEmpty == false) {
+                                    Picker("Effort", selection: $effort) {
+                                        Text("Use engine default").tag(String?.none)
+                                        ForEach(selectedModel.efforts, id: \.self) { level in
+                                            Text(level).tag(Optional(level))
+                                        }
+                                        if let effort, !effort.isEmpty, !selectedModel.efforts.contains(effort) {
+                                            Text("Configured · \(effort)").tag(Optional(effort))
+                                        }
+                                    }
+                                    .accessibilityIdentifier("workflow-autocreate-effort")
+                                } else if selectedModel == nil, let effort, !effort.isEmpty {
+                                    LabeledContent("Effort", value: effort)
+                                        .accessibilityIdentifier("workflow-autocreate-preserved-effort")
+                                    Text("Preserving the saved effort setting while model details are unavailable.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                if loadingModels {
+                                    ProgressView("Loading models…")
+                                }
+                                if let reason = modelsUnavailableReason {
+                                    Text(reason).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Button("Refresh models") { modelReloadToken += 1 }
+                                    .disabled(loadingModels)
+                                    .accessibilityIdentifier("workflow-autocreate-refresh-models")
+                            } else {
+                                Text("This engine uses its native default model on launch.")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
-                            if loadingModels {
-                                ProgressView("Loading models…")
-                            }
-                            if let reason = modelsUnavailableReason {
-                                Text(reason).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Button("Refresh models") { modelReloadToken += 1 }
-                                .disabled(loadingModels)
-                                .accessibilityIdentifier("workflow-autocreate-refresh-models")
-                        } else {
-                            Text("This engine uses its native default model on launch.")
-                                .font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -376,10 +513,12 @@ struct AgentWorkflowAutoCreateRoleView: View {
                         TextField("Working directory override (optional)", text: $workingDirectory)
                             .accessibilityIdentifier("workflow-autocreate-directory")
                         if let target = normalizedWorkflowDirectory {
-                            Text("Defaults to the workflow target directory (\(target)) unless overridden above. Creates a fresh Agent tab in the bound role's Room.")
+                            Text("Defaults to the workflow target directory (\(target)) unless overridden above. Creates an Agent tab in the bound role's Room.")
                                 .font(.caption).foregroundStyle(.secondary)
                         } else {
-                            Text("Creates a fresh Agent tab in the bound role's Room and working directory when this role is first reached. The tab stays open after the run finishes.")
+                            Text(mode == .fork
+                                ? "Creates a forked Agent tab in the source or bound role's Room and working directory when this role is first reached."
+                                : "Creates a fresh Agent tab in the bound role's Room and working directory when this role is first reached.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     case .existingRoom:
@@ -417,6 +556,22 @@ struct AgentWorkflowAutoCreateRoleView: View {
                             Text("Creates a new Room and Agent tab in this directory when this role is first reached.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
+                    }
+                    if mode == .fork, selectedEngine?.forkRequiresCurrentDirectory == true {
+                        Text("OpenCode Fork requires the source Agent's current working directory.")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                }
+
+                if endpoint.supportsEnhancements || autoRecycle {
+                    Section("Lifecycle") {
+                        Toggle("Close tab automatically when run finishes", isOn: $autoRecycle)
+                            .disabled(!endpoint.supportsEnhancements)
+                            .accessibilityIdentifier("workflow-autocreate-auto-recycle")
+                        Text(autoRecycle
+                            ? "When this run completes or ends, CtrlX closes the idle auto-created tab without adding it to Archived Agents. Busy or manually used tabs stay open."
+                            : "The auto-created tab stays open after the run finishes.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
 
@@ -472,10 +627,31 @@ struct AgentWorkflowAutoCreateRoleView: View {
             catalog = nil
             providerID = nil
             session = nil
+            forkSource = nil
             loadedModelScopeKey = nil
             models = []
             modelsUnavailableReason = nil
             error = nil
+        }
+        .onChange(of: forkSource) { _, newValue in
+            guard mode == .fork, let newValue else { return }
+            switch newValue {
+            case let .role(roleID):
+                if let matched = availableForkRoles.first(where: { $0.id == roleID }),
+                   let rolePlugin = matched.pluginID, !rolePlugin.isEmpty {
+                    pluginID = rolePlugin
+                }
+            case let .agent(target):
+                if let matched = availableForkAgents.first(where: { $0.agentID == target.agentID }) {
+                    pluginID = matched.pluginID
+                }
+            }
+        }
+        .onChange(of: mode) { _, newMode in
+            if newMode == .fresh {
+                forkSource = nil
+                forkModelPolicy = .inheritSource
+            }
         }
         .task(id: "\(Self.modelLoadTaskID(roomID: roomID, hostID: effectiveTargetHostID, pluginID: pluginID, providerID: providerID, effectiveDirectory: effectiveModelWorkingDirectory, reloadToken: modelReloadToken))|\(effectiveTargetHostStatusKey)") {
             guard !pluginID.isEmpty else {
