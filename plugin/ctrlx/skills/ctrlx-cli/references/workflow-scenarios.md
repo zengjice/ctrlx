@@ -15,15 +15,18 @@ Pick the lightest mode that protects the outcome:
   refactors, complex or regression-prone bugfixes, release-branch hotfixes,
   measurable performance work, releases/approvals, or any task needing independent
   review, collaboration or a repair loop.
-- **Read-only templates (`investigation`, `code-review`):** reserve `investigation`
+- **Read-only built-in presets (`investigation`, `code-review`):** reserve `investigation`
   for complex multi-hypothesis incidents requiring structured evidence separation
   (use a read-only lookup or single Agent for simple log checks), and `code-review`
   for formal independent diff/PR/commit audits.
 
-**Always check saved Workflows first:** run `ctrlx orbie workflows list` before
-previewing a built-in template. Reuse a suitable saved project workflow (e.g. a
-repo-specific dev/review loop) with `--task` and fresh `--bindings` rather than
-creating duplicate definitions.
+**Always check `workflows list` first:** run `ctrlx orbie workflows list` to see
+both saved project workflows and the 8 read-only built-in preset configurations
+(`Feature`, `Bugfix`, `Hotfix`, `Refactor`, `Performance`, `Release`,
+`Investigation`, `Code Review`). Reuse a suitable saved project workflow before
+starting a built-in configuration directly with `--task`, fresh `--bindings` /
+`--launch-specs`, optional `--commit` / `--publish` / `--no-artifacts`, and
+optional `--room-id`.
 
 When intent, scope, target and authorization are clear, act and explain why.
 For material ambiguity—or a borderline medium engineering task where single Agent
@@ -39,23 +42,28 @@ Use the prior result as context for a follow-up only under current authorization
 Never approve a human gate, exit a review loop for the reviewer, or remove a
 gate to work around a blocked action.
 
-## Preview a workflow
+## Use built-in preset configurations
 
-- `workflows templates` lists scenario IDs, versions, goals, roles, supported
-  options, steps, loop round limits, expected evidence and effects.
-- `workflows template SCENARIO` returns an unbound `definition` on this Host.
-  Choose `feature`, `bugfix`, `hotfix`, `refactor`, `performance`, `release`,
-  `investigation` or `code-review`. Use `--commit` only for authorized local
-  commits in development scenarios. Only `release --publish` adds a verification
-  loop, mandatory human approval, one publication and read-only verification;
-  add `--no-artifacts` only for remote or container releases without local
-  files/Git manifest checks (human approval remains mandatory). Pass
-  `--output PATH` to write the unwrapped `definition` JSON directly for
-  `workflows validate --file` and `workflows save --file`. Previewing does not
-  save or start. Project conventions stay with the user and their workspace.
-- `workflows list` reports `scenarioID` when a saved configuration came from a
-  built-in template. `workflows run` returns round-1 pre-loop baseline results
-  alongside final-round results labeled with `nodeName`, `roleName` and `round`.
+- `workflows list` returns user-saved workflow definitions followed by the 8
+  read-only built-in preset configurations (`isBuiltIn: true`, scenario IDs
+  `feature`, `bugfix`, `hotfix`, `refactor`, `performance`, `release`,
+  `investigation`, `code-review`). Built-in presets cannot be edited or deleted
+  and upgrade automatically with CtrlX.
+- `workflows show DEF_UUID` inspects the full roles, steps, and revision of any
+  saved or built-in configuration.
+- Start a built-in preset directly via `workflows start DEF_UUID --revision N`
+  with `--bindings` / `--launch-specs` (supports Fresh or Fork mode and
+  optional `autoRecycle` to close idle auto-created tabs without archiving when
+  the run ends or completes):
+  - Use `--commit` only for authorized local commits in development presets.
+  - Only `release` supports `--publish` (adds verification loop, mandatory human
+    approval, one publication and read-only verification); add `--no-artifacts`
+    only for remote or container releases without local Git/artifact manifest
+    checks (human approval remains mandatory).
+  - Pass `--room-id ROOM_UUID` to run a built-in preset in a Room (including
+    cross-Host Room members) without mutating the preset definition.
+- `workflows run` returns round-1 pre-loop baseline results alongside
+  final-round results labeled with `nodeName`, `roleName` and `round`.
 - If `run.summary.pendingApprovalID` is present, direct the user to Review
   proposed action in the run. Never issue Continue to approve. If
   `run.summary.awaitingStepCompletion` is true, notify the user that the step

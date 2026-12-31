@@ -172,7 +172,11 @@ struct AgentWorkflowApprovalView: View {
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("workflow-approval-reject")
                 } footer: {
-                    Text("Check the target, evidence, risks and rollback plan. Approval allows this action once. A lost response never authorizes another attempt.")
+                    if (summary.autoRecycleRoleCount ?? 0) > 0 {
+                        Text("Check the target, evidence, risks and rollback plan. Approval allows this action once. Rejecting ends the workflow and closes idle auto-recyclable Agent tabs without archiving.")
+                    } else {
+                        Text("Check the target, evidence, risks and rollback plan. Approval allows this action once. A lost response never authorizes another attempt.")
+                    }
                 }.disabled(busy || outcomeUncertain || !endpoint.isReady)
             }
             .navigationTitle("Review action")

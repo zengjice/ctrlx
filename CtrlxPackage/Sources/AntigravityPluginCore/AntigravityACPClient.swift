@@ -9,15 +9,47 @@ import Foundation
 
 @DependencyClient
 struct AntigravityACPClient: Sendable {
+    final class LiveEntryFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entered = false
+
+        func markEntered() {
+            lock.withLock { entered = true }
+        }
+
+        var wasEntered: Bool {
+            lock.withLock { entered }
+        }
+    }
+
     /// Task-local environment injected by `AntigravityFork` so managed accounts
     /// pass scrubbed `--gemini_dir` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`
     /// without breaking unit tests that stub `AntigravityACPClient.fork`.
     @TaskLocal static var environmentOverride: [String: String]?
+    /// Task-local flag marked by `liveFork` on entry so `AntigravityFork` can
+    /// distinguish real live ACP stage tracking from unit-test stubs that replace
+    /// `AntigravityACPClient.fork` directly without updating another property.
+    @TaskLocal static var liveEntryFlag: LiveEntryFlag?
+    /// Task-local callback invoked as soon as `session/fork` decodes a valid child
+    /// session UUID (BEFORE waiting for the ACP subprocess to exit) so exit-cleanup
+    /// timeouts never drop a created child session (R7).
+    @TaskLocal static var onChildSessionParsed: (@Sendable (String) -> Void)?
+    /// Task-local exchange timeout override for fast real-process unit tests (defaults to 20s).
+    @TaskLocal static var timeoutOverride: Duration?
+    /// `true` on `liveValue` where `liveFork` enforces post-`initialize` authorization,
+    /// write-ahead guard persistence, and copy dispatch right before `session/fork`.
+    var usesLiveStageTracking: @Sendable () -> Bool = { false }
     var fork: @Sendable (_ command: String, _ root: String, _ sessionID: String, _ directory: String) async throws -> String
 }
 
 extension AntigravityACPClient: DependencyKey {
+    static let testValue = Self(
+        usesLiveStageTracking: { false },
+        fork: { _, _, _, _ in throw AntigravityACPError.unavailable }
+    )
+
     static let liveValue = Self(
+        usesLiveStageTracking: { true },
         fork: { command, root, sessionID, directory in
             try await liveFork(
                 command: command,
@@ -36,13 +68,26 @@ extension AntigravityACPClient: DependencyKey {
         directory: String,
         environment: [String: String]?
     ) async throws -> String {
+        AntigravityACPClient.liveEntryFlag?.markEntered()
         #if os(macOS)
             return try await AntigravityACPProcess().run(
                 command: command,
                 configRoot: root,
                 directory: directory,
-                environment: environment
+                environment: environment,
+                timeout: AntigravityACPClient.timeoutOverride ?? .seconds(20)
             ) { server, input in
+                // R5: Re-verify Workflow Room membership / delegation authorization AFTER
+                // process startup and `initialize`, immediately before sending `session/fork`.
+                try await AgentForkCopyTracker.current?.verifyBeforeMutatingCopy()
+                // R7: Persist write-ahead anti-duplicate guard right before dispatching
+                // `session/fork` so post-copy storage failure or Host restart still blocks duplicate Fork.
+                try await AgentForkCopyTracker.current?.prepareForMutatingCopy()
+                // R5: Synchronously confirm authorization still holds immediately before `session/fork`.
+                try AgentForkCopyTracker.current?.assertCopyStillAuthorizedSynchronously()
+                // R7: Mark copy dispatched ONLY right before sending `session/fork`, so
+                // process launch or `initialize` failures remain `.beforeCopy` retryable.
+                AgentForkCopyTracker.current?.markCopyDispatched()
                 let data: Data
                 do {
                     data = try await server.request(2, method: "session/fork", params: ["sessionId": sessionID, "cwd": directory], input: input)
@@ -56,6 +101,8 @@ extension AntigravityACPClient: DependencyKey {
                     child.lowercased() != sessionID.lowercased() else {
                     throw AntigravityACPError.outcomeUnknown("Antigravity returned an unrecognized Fork response after session/fork was sent. Check saved conversations before trying again.")
                 }
+                // R7: Report the created child session BEFORE waiting for subprocess exit.
+                AntigravityACPClient.onChildSessionParsed?(child)
                 return child
             }
         #else
@@ -93,6 +140,7 @@ enum AntigravityACPError: Error, LocalizedError {
             arguments: [String] = [],
             directory: String? = nil,
             environment: [String: String]? = nil,
+            timeout: Duration = .seconds(20),
             exchange: @escaping @Sendable (isolated AntigravityACPProcess, FileHandle) async throws -> Output
         ) async throws -> Output {
             let process = Process()
@@ -178,7 +226,7 @@ enum AntigravityACPError: Error, LocalizedError {
                         return try result.get()
                     }
                     group.addTask { [clock] in
-                        try await clock.sleep(for: .seconds(20))
+                        try await clock.sleep(for: timeout)
                         if process.isRunning {
                             Self.stop(process)
                         }

@@ -104,7 +104,7 @@ extension AppCoordinator {
             throw AgentWorkflowError("Workflows are unavailable.")
         }
         let archive = try await workflow.snapshot()
-        guard archive.hostID == hostID, archive.definitions.contains(where: { $0.id == id }) else {
+        guard archive.hostID == hostID, archive.definition(id: id) != nil else {
             throw AgentWorkflowError("This Workflow is no longer available on this Host.")
         }
         orbiePanel.dismiss(restoreFocus: false)

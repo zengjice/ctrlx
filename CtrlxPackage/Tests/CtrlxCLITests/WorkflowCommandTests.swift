@@ -120,6 +120,29 @@ struct WorkflowCommandTests {
         #expect(orbieSaveParams["clearWorkingDirectory"] == .bool(true))
     }
 
+    @Test
+    func removedWorkflowTemplateSubcommandsFailAndStartParsesPresetOptionsAndRoomID() throws {
+        #expect(throws: (any Error).self) { try CtrlxCLI.parseAsRoot(["workflow", "templates"]) }
+        #expect(throws: (any Error).self) { try CtrlxCLI.parseAsRoot(["workflow", "template", "feature"]) }
+
+        let defID = UUID(), roomID = UUID()
+        let base = [defID.uuidString, "--revision", "8", "--expires-at", "2026-12-31T00:00:00Z"]
+        let commitCmd = try WorkflowStartCommand.parse(base + ["--commit", "--room-id", roomID.uuidString])
+        let commitParams = try commitCmd.parameters()
+        #expect(commitParams["commit"] == .bool(true))
+        #expect(commitParams["room_id"] == .string(roomID.uuidString))
+
+        let publishCmd = try WorkflowStartCommand.parse(base + ["--publish", "--no-artifacts"])
+        let publishParams = try publishCmd.parameters()
+        #expect(publishParams["publish"] == .bool(true))
+        #expect(publishParams["requires_artifacts"] == .bool(false))
+
+        let invalidNoArtifacts = try WorkflowStartCommand.parse(base + ["--no-artifacts"])
+        #expect(throws: ValidationError.self) { try invalidNoArtifacts.parameters() }
+        let invalidCombo = try WorkflowStartCommand.parse(base + ["--commit", "--publish"])
+        #expect(throws: ValidationError.self) { try invalidCombo.parameters() }
+    }
+
     @Test("accept-background omits new confirmation keys for legacy calls and forwards audited flags when supplied")
     func acceptBackgroundConfirmationFlagsParseCorrectly() throws {
         let runID = UUID()

@@ -306,6 +306,9 @@ extension AppCoordinator {
             onCancelRecovery: { id in
                 await automaticRetry.cancel(id)
             },
+            onHumanTakeover: { [weak self] paneID, serverID in
+                await self?.recordHumanTakeoverIfProvisioned(paneID: paneID, serverID: serverID)
+            },
             onFailure: { Logger(label: "com.jicezeng.ctrlx.agent-messages").error("\($0)") }
         )
         agentMessages = messages

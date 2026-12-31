@@ -169,38 +169,67 @@ struct CodexForkClient: Sendable {
 extension CodexForkClient: DependencyKey {
     static let liveValue = Self(forkThread: { request in
         #if os(macOS)
-            let clonedPaginated: CodexPaginatedRolloutMaterializer.ClonedPaginatedRollout?
+            let stagedPaginated: CodexPaginatedRolloutMaterializer.StagedClonedRollout?
             do {
-                clonedPaginated = try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: request)
+                stagedPaginated = try CodexPaginatedRolloutMaterializer.stagePaginatedRolloutIfNeeded(request: request)
             } catch let error as CodexCrossAccountForkError {
                 throw error
             } catch {
                 throw CodexCrossAccountForkError.rpcFailed(code: nil, message: error.localizedDescription)
             }
 
-            let clonedFastPath: (cloned: CodexPaginatedRolloutMaterializer.ClonedPaginatedRollout, isPaginated: Bool)?
-            if let clonedPaginated {
-                clonedFastPath = (clonedPaginated, true)
+            let stagedFastPath: (staged: CodexPaginatedRolloutMaterializer.StagedClonedRollout, isPaginated: Bool)?
+            if let stagedPaginated {
+                stagedFastPath = (stagedPaginated, true)
             } else {
                 do {
-                    if let nonPaginated = try CodexNonPaginatedRolloutCloner.cloneIfEligible(request: request) {
-                        clonedFastPath = (nonPaginated, false)
+                    if let nonPaginated = try CodexNonPaginatedRolloutCloner.stageIfEligible(request: request) {
+                        stagedFastPath = (nonPaginated, false)
                     } else {
-                        clonedFastPath = nil
+                        stagedFastPath = nil
                     }
                 } catch let error as CodexCrossAccountForkError {
                     throw error
                 } catch {
-                    clonedFastPath = nil
+                    stagedFastPath = nil
                 }
             }
 
-            if let fast = clonedFastPath {
-                let cloned = fast.cloned
+            if let fast = stagedFastPath {
+                let staged = fast.staged
                 let isPaginated = fast.isPaginated
+                var committedStaged = false
+                defer {
+                    if !committedStaged {
+                        staged.discard()
+                    }
+                }
+                // R5/R7: Verify authorization, persist write-ahead anti-duplicate guard, and
+                // synchronously confirm authorization STILL holds BEFORE moving the staged
+                // hidden temp file into its formal `rollout-...-<sessionID>.jsonl` path in
+                // target `sessions/`. Any pre-commit failure discards `.tmp` cleanly with
+                // zero formal rollout files created.
+                try await AgentForkCopyTracker.current?.verifyBeforeMutatingCopy()
+                try await AgentForkCopyTracker.current?.prepareForMutatingCopy()
+                try AgentForkCopyTracker.current?.assertCopyStillAuthorizedSynchronously()
+                let cloned: CodexPaginatedRolloutMaterializer.ClonedPaginatedRollout
+                do {
+                    cloned = try staged.commit()
+                    committedStaged = true
+                } catch {
+                    if FileManager.default.fileExists(atPath: staged.finalPath) {
+                        throw CodexCrossAccountForkError.outcomeUnknown(
+                            "Codex cross-account Fork encountered an error (\(error.localizedDescription)) while publishing cloned session \(staged.sessionID), and the target rollout file exists on disk. Check the target account's sessions before retrying."
+                        )
+                    }
+                    throw CodexCrossAccountForkError.rpcFailed(code: nil, message: error.localizedDescription)
+                }
                 struct ClonedResumeFailure: Error {
                     let rpcError: CodexRPCError
                     let deleteFailure: String?
+                }
+                struct PreCopyVerificationFailure: Error {
+                    let underlying: any Error
                 }
 
                 func removeClonedRolloutIfPresent() -> String? {
@@ -255,6 +284,15 @@ extension CodexForkClient: DependencyKey {
                         if let effort = request.effort, !effort.isEmpty {
                             params["config"] = ["model_reasoning_effort": effort]
                         }
+                        // R5: Re-verify Workflow Room membership / delegation authorization AFTER
+                        // app-server `initialize` and immediately before sending `thread/resume`.
+                        // (Write-ahead anti-duplicate guard was already persisted prior to `staged.commit()`.)
+                        do {
+                            try await AgentForkCopyTracker.current?.verifyBeforeMutatingCopy()
+                            try AgentForkCopyTracker.current?.assertCopyStillAuthorizedSynchronously()
+                        } catch {
+                            throw PreCopyVerificationFailure(underlying: error)
+                        }
                         do {
                             return try await server.requestPreservingRPCError(
                                 2,
@@ -288,6 +326,13 @@ extension CodexForkClient: DependencyKey {
                         )
                     }
                     return cloned.sessionID
+                } catch let failure as PreCopyVerificationFailure {
+                    if let fileFailure = removeClonedRolloutIfPresent() {
+                        throw CodexCrossAccountForkError.outcomeUnknown(
+                            "Codex cross-account Fork was aborted before resuming (\(failure.underlying.localizedDescription)), and cleanup of cloned session \(cloned.sessionID) failed (\(fileFailure)). Check the target account's sessions before retrying."
+                        )
+                    }
+                    throw failure.underlying
                 } catch let failure as ClonedResumeFailure {
                     let fileFailure = removeClonedRolloutIfPresent()
                     // R06: Fall back to `thread/fork` ONLY when BOTH `thread/delete` and local
@@ -365,6 +410,9 @@ extension CodexForkClient: DependencyKey {
                 }
             }
 
+            struct ForkPreCopyVerificationFailure: Error {
+                let underlying: any Error
+            }
             let dispatchFlag = CodexDispatchFlag()
             do {
                 let data: Data = try await CodexAppServerProcess().run(
@@ -386,6 +434,17 @@ extension CodexForkClient: DependencyKey {
                     if let effort = request.effort, !effort.isEmpty {
                         params["config"] = ["model_reasoning_effort": effort]
                     }
+                    // R5/R7: Re-verify Workflow Room membership / delegation authorization,
+                    // persist write-ahead anti-duplicate guard, and synchronously confirm
+                    // authorization still holds AFTER app-server `initialize` and immediately
+                    // before sending `thread/fork` (covers direct & fallback paths).
+                    do {
+                        try await AgentForkCopyTracker.current?.verifyBeforeMutatingCopy()
+                        try await AgentForkCopyTracker.current?.prepareForMutatingCopy()
+                        try AgentForkCopyTracker.current?.assertCopyStillAuthorizedSynchronously()
+                    } catch {
+                        throw ForkPreCopyVerificationFailure(underlying: error)
+                    }
                     return try await server.requestPreservingRPCError(
                         2,
                         method: "thread/fork",
@@ -405,6 +464,8 @@ extension CodexForkClient: DependencyKey {
                     )
                 }
                 return newID
+            } catch let failure as ForkPreCopyVerificationFailure {
+                throw failure.underlying
             } catch let error as CodexCrossAccountForkError {
                 throw error
             } catch let error as CodexRPCError {
@@ -481,6 +542,24 @@ enum CodexPaginatedRolloutMaterializer {
     struct ClonedPaginatedRollout: Sendable {
         let sessionID: String
         let filePath: String
+    }
+
+    struct StagedClonedRollout: Sendable {
+        let sessionID: String
+        let tempPath: String
+        let finalPath: String
+
+        func commit() throws -> ClonedPaginatedRollout {
+            try FileManager.default.moveItem(
+                at: URL(fileURLWithPath: tempPath),
+                to: URL(fileURLWithPath: finalPath)
+            )
+            return ClonedPaginatedRollout(sessionID: sessionID, filePath: finalPath)
+        }
+
+        func discard() {
+            try? FileManager.default.removeItem(atPath: tempPath)
+        }
     }
 
     private struct LineageSegment {
@@ -575,6 +654,27 @@ enum CodexPaginatedRolloutMaterializer {
         request: CodexForkRequest,
         now: Date = Date()
     ) throws -> ClonedPaginatedRollout? {
+        guard let staged = try stagePaginatedRolloutIfNeeded(request: request, now: now) else {
+            return nil
+        }
+        var committed = false
+        defer {
+            if !committed {
+                staged.discard()
+            }
+        }
+        let cloned = try staged.commit()
+        committed = true
+        return cloned
+    }
+
+    /// Stages a self-contained `paginated` rollout into a hidden `.ctrlx-fork-*.tmp`
+    /// file without exposing any formal `rollout-*.jsonl` until the caller commits
+    /// after persisting any write-ahead anti-duplicate Fork guard (R7).
+    static func stagePaginatedRolloutIfNeeded(
+        request: CodexForkRequest,
+        now: Date = Date()
+    ) throws -> StagedClonedRollout? {
         guard let leafMeta = try readFirstSessionMeta(atPath: request.sourceRolloutPath), leafMeta.isPaginated else {
             return nil
         }
@@ -613,9 +713,9 @@ enum CodexPaginatedRolloutMaterializer {
             .appendingPathComponent(".ctrlx-fork-\(UUID().uuidString.lowercased()).tmp")
 
         let nowUTC = formatUTCISO8601(now)
-        var committed = false
+        var staged = false
         defer {
-            if !committed {
+            if !staged {
                 try? fm.removeItem(at: tempURL)
             }
         }
@@ -679,9 +779,12 @@ enum CodexPaginatedRolloutMaterializer {
             throw error
         }
 
-        try fm.moveItem(at: tempURL, to: finalURL)
-        committed = true
-        return ClonedPaginatedRollout(sessionID: newSessionID, filePath: finalURL.path)
+        staged = true
+        return StagedClonedRollout(
+            sessionID: newSessionID,
+            tempPath: tempURL.path,
+            finalPath: finalURL.path
+        )
     }
 
     struct TargetDayDirectoryPlan {
@@ -1933,6 +2036,28 @@ enum CodexNonPaginatedRolloutCloner {
         minimumBytes: UInt64 = defaultMinimumBytes,
         now: Date = Date()
     ) throws -> CodexPaginatedRolloutMaterializer.ClonedPaginatedRollout? {
+        guard let staged = try stageIfEligible(request: request, minimumBytes: minimumBytes, now: now) else {
+            return nil
+        }
+        var committed = false
+        defer {
+            if !committed {
+                staged.discard()
+            }
+        }
+        let cloned = try staged.commit()
+        committed = true
+        return cloned
+    }
+
+    /// Stages a large non-paginated rollout into a hidden `.ctrlx-fork-*.tmp` file
+    /// without exposing any formal `rollout-*.jsonl` until the caller commits after
+    /// persisting any write-ahead anti-duplicate Fork guard (R7).
+    static func stageIfEligible(
+        request: CodexForkRequest,
+        minimumBytes: UInt64 = defaultMinimumBytes,
+        now: Date = Date()
+    ) throws -> CodexPaginatedRolloutMaterializer.StagedClonedRollout? {
         #if os(macOS)
             var fileStat = stat()
             guard stat(request.sourceRolloutPath, &fileStat) == 0,
@@ -1992,9 +2117,9 @@ enum CodexNonPaginatedRolloutCloner {
             .appendingPathComponent(".ctrlx-fork-\(UUID().uuidString.lowercased()).tmp")
 
         let nowUTC = CodexPaginatedRolloutMaterializer.formatUTCISO8601(now)
-        var committed = false
+        var staged = false
         defer {
-            if !committed {
+            if !staged {
                 try? fm.removeItem(at: tempURL)
             }
         }
@@ -2178,11 +2303,11 @@ enum CodexNonPaginatedRolloutCloner {
             return nil
         }
 
-        try fm.moveItem(at: tempURL, to: finalURL)
-        committed = true
-        return CodexPaginatedRolloutMaterializer.ClonedPaginatedRollout(
+        staged = true
+        return CodexPaginatedRolloutMaterializer.StagedClonedRollout(
             sessionID: newSessionID,
-            filePath: finalURL.path
+            tempPath: tempURL.path,
+            finalPath: finalURL.path
         )
     }
 }

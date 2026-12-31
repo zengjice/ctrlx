@@ -781,7 +781,7 @@ struct AgentWorkflowAgentSelectionTests {
         var sentRequestIDs: [UUID] = []
         let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
             var response = AgentWorkflowResponse(hostID: hostID)
-            if case let .start(_, _, reqID, _, _, _, _, _, _, _, _) = request.operation {
+            if case let .start(_, _, reqID, _, _, _, _, _, _, _, _, _, _) = request.operation {
                 sentRequestIDs.append(reqID)
                 let run = AgentWorkflowRun(id: runXID, definition: def, instances: [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
                 response.run = .init(run, currentInstances: [])
@@ -2719,7 +2719,7 @@ struct AgentWorkflowAgentSelectionTests {
                     throw AgentWorkflowError("Launch catalog unsupported on older Host.")
                 case let .discardAttachments(ids):
                     discardedIDs.append(contentsOf: ids)
-                case let .start(_, _, requestID, _, _, _, _, _, _, _, _):
+                case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _):
                     requestIDs.append(requestID)
                     startAttempt += 1
                     if startAttempt == 1 {
@@ -3437,7 +3437,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.runs = .init(items: [], nextOffset: nil)
                 case .launchCatalog:
                     response.launchCatalog = .init(engines: [], sessions: [])
-                case let .start(_, expectedRevision, requestID, _, initialInput, _, _, _, _, _, _):
+                case let .start(_, expectedRevision, requestID, _, initialInput, _, _, _, _, _, _, _, _):
                     box.seenRequests.append((expectedRevision, requestID, initialInput?.text ?? ""))
                     switch box.startMode {
                     case .revisionMismatch:
@@ -3864,6 +3864,10 @@ struct AgentWorkflowAgentSelectionTests {
                 case .catalog: response.instances = .init(items: [agent], nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .launchCatalog: response.launchCatalog = .init(engines: [], sessions: [])
+                case let .save(draft, _, _):
+                    var persisted = draft
+                    persisted.revision = 1
+                    response.definition = persisted
                 default: break
                 }
                 return response
@@ -3898,22 +3902,27 @@ struct AgentWorkflowAgentSelectionTests {
                 navigation.activeStartDraft?.hasUncommittedChanges == true
             }
 
-            // Open New workflow creation sheet -> pick Feature scenario -> tap Start saved.
+            // Open New blank workflow sheet -> add a content step + name -> tap Save and run.
             _ = try press(#require(element("workflow-new-button", in: window)))
-            try await waitUntil("Scenario picker sheet appeared") {
-                window.sheets.contains { element("workflow-scenario-feature", in: $0) != nil }
+            try await waitUntil("Blank editor sheet appeared") {
+                window.sheets.contains { element("workflow-add-content-step", in: $0) != nil }
             }
-            let pickerSheet = try #require(window.sheets.first { element("workflow-scenario-feature", in: $0) != nil })
-            _ = try press(#require(element("workflow-scenario-feature", in: pickerSheet)))
-            try await waitUntil("Start saved button appeared in scenario preview") {
-                window.sheets.contains { element("workflow-start-existing-scenario", in: $0) != nil }
+            let editorSheet = try #require(window.sheets.first { element("workflow-add-content-step", in: $0) != nil })
+            _ = try press(#require(element("workflow-add-content-step", in: editorSheet)))
+            try await waitUntil("Name field appeared") {
+                AgentWorkflowUITestHelpers.textField("workflow-name-field", in: editorSheet) != nil
             }
-            let previewSheet = try #require(window.sheets.first { element("workflow-start-existing-scenario", in: $0) != nil })
-            _ = try press(#require(element("workflow-start-existing-scenario", in: previewSheet)))
+            let nameField = try #require(AgentWorkflowUITestHelpers.textField("workflow-name-field", in: editorSheet))
+            nameField.stringValue = "Saved Draft Check"
+            NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: nameField)
+            try await waitUntil("Save and run enabled") {
+                element("workflow-save-and-run", in: editorSheet).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-save-and-run", in: editorSheet)))
 
-            // Dismissing the creation sheet MUST trigger draft confirmation (pendingUserNavigation != nil)
+            // Dismissing the editor sheet MUST trigger draft confirmation (pendingUserNavigation != nil)
             // instead of bypassing draft protection and opening Start directly.
-            try await waitUntil("Start saved routed through requestProtectedAction draft protection") {
+            try await waitUntil("Save and run routed through requestProtectedAction draft protection") {
                 navigation.pendingUserNavigation != nil
             }
             navigation.cancelPendingUserNavigation()
@@ -3966,7 +3975,7 @@ struct AgentWorkflowAgentSelectionTests {
                 case .catalog: response.instances = .init(items: [agent], nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .launchCatalog: response.launchCatalog = .init(engines: [], sessions: [])
-                case let .start(_, _, requestID, _, _, _, _, _, _, _, _):
+                case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _):
                     box.requests.append(requestID)
                     switch box.mode {
                     case .hostExpired:
@@ -4093,7 +4102,7 @@ struct AgentWorkflowAgentSelectionTests {
                 case .catalog: response.instances = .init(items: [agent], nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .launchCatalog: response.launchCatalog = .init(engines: [], sessions: [])
-                case let .start(_, _, requestID, _, _, _, _, _, _, _, _):
+                case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _):
                     reqBox.requestIDs.append(requestID)
                     throw URLError(.timedOut)
                 default: break
@@ -4525,7 +4534,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.attachments = [.init(id: id, name: name, mediaType: mediaType, byteCount: Int64(bytes.count), sha256: sha256)]
                 case let .discardAttachments(ids):
                     box.discardedIDs.append(contentsOf: ids)
-                case let .start(_, _, requestID, _, _, _, _, _, _, _, _):
+                case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _):
                     box.startRequestIDs.append(requestID)
                     if box.shouldSucceed {
                         let run = AgentWorkflowRun(id: runID, definition: definition, instances: [agent], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
@@ -4663,7 +4672,7 @@ struct AgentWorkflowAgentSelectionTests {
                 case .run: response.run = newRunState
                 case .invocations: response.invocations = .init(items: [], nextOffset: nil)
                 case .launchCatalog: response.launchCatalog = .init(engines: [], sessions: [])
-                case let .start(_, _, requestID, _, _, _, _, _, _, _, _):
+                case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _):
                     box.requestIDs.append(requestID)
                     if box.requestIDs.count == 1 {
                         throw URLError(.timedOut)
@@ -4896,7 +4905,7 @@ struct AgentWorkflowAgentSelectionTests {
                 case .catalog: response.instances = .init(items: [agent], nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .launchCatalog: response.launchCatalog = .init(engines: [], sessions: [])
-                case let .start(_, _, requestID, _, _, _, _, _, _, _, _):
+                case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _):
                     box.startRequestIDs.append(requestID)
                     if box.shouldSucceed {
                         let run = AgentWorkflowRun(id: runID, definition: definition, instances: [agent], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
@@ -5068,7 +5077,7 @@ struct AgentWorkflowAgentSelectionTests {
                     for id in ids where id != savedImgID {
                         box.availableAttachments.removeValue(forKey: id)
                     }
-                case let .start(_, _, requestID, _, initialInput, _, _, _, _, _, _):
+                case let .start(_, _, requestID, _, initialInput, _, _, _, _, _, _, _, _):
                     let submittedIDs = initialInput?.attachmentIDs ?? []
                     box.startRequestIDs.append(requestID)
                     box.receivedStartAttachmentIDs.append(submittedIDs)
@@ -5240,7 +5249,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.attachments = [.init(id: id, name: name, mediaType: mediaType, byteCount: Int64(bytes.count), sha256: sha256)]
                 case let .discardAttachments(ids):
                     box.discardedIDs.append(contentsOf: ids)
-                case let .start(_, _, requestID, _, _, _, _, _, _, _, _):
+                case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _):
                     box.startRequestIDs.append(requestID)
                     if box.shouldSucceed {
                         let run = AgentWorkflowRun(id: runID, definition: definition, instances: [devAgent, revAgent], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
@@ -5430,7 +5439,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.attachments = [.init(id: id, name: name, mediaType: mediaType, byteCount: Int64(bytes.count), sha256: sha256)]
                 case let .discardAttachments(ids):
                     box.discardedIDs.append(contentsOf: ids)
-                case let .start(_, _, requestID, _, _, _, _, _, _, _, _):
+                case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _):
                     box.startRequestIDs.append(requestID)
                     throw URLError(.timedOut)
                 default: break
@@ -5603,7 +5612,7 @@ struct AgentWorkflowAgentSelectionTests {
                     box.uploadedIDs.append(id)
                     response.uploadedOffset = bytes.count
                     response.attachments = [.init(id: id, name: name, mediaType: mediaType, byteCount: Int64(bytes.count), sha256: sha256)]
-                case let .start(_, _, requestID, _, _, roleBindings, _, _, _, _, _):
+                case let .start(_, _, requestID, _, _, roleBindings, _, _, _, _, _, _, _):
                     box.startRequestIDs.append(requestID)
                     box.startedDevTargets.append(roleBindings?[devRole])
                     switch box.phase {
@@ -5773,7 +5782,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.attachments = [item]
                 case let .discardAttachments(ids):
                     box.discardedIDs.append(contentsOf: ids)
-                case let .start(_, _, requestID, _, _, _, _, _, _, _, _):
+                case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _):
                     box.startRequestIDs.append(requestID)
                     throw URLError(.timedOut)
                 default: break
@@ -6010,7 +6019,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.attachments = [.init(id: id, name: name, mediaType: mediaType, byteCount: Int64(bytes.count), sha256: sha256)]
                 case let .discardAttachments(ids):
                     box.discardedIDs.append(contentsOf: ids)
-                case let .start(_, _, requestID, _, _, _, _, _, _, _, _):
+                case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _):
                     box.startRequestIDs.append(requestID)
                     throw URLError(.timedOut)
                 default: break
@@ -6919,7 +6928,7 @@ struct AgentWorkflowAgentSelectionTests {
                                 box.discardContinuation = continuation
                             }
                         }
-                    case let .start(_, _, requestID, _, _, _, _, _, _, _, _):
+                    case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _):
                         box.startRequestIDs.append(requestID)
                         let run = AgentWorkflowRun(
                             id: UUID(),
@@ -7212,7 +7221,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.runs = .init(items: [], nextOffset: nil)
                 case .launchCatalog:
                     response.launchCatalog = .init(engines: [], sessions: [])
-                case let .start(_, _, requestID, _, _, _, _, _, _, _, _):
+                case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _):
                     box.startRequestIDs.append(requestID)
                     if box.timeoutStarts {
                         throw AgentWorkflowError("Timed out waiting for Host confirmation.")
@@ -7978,7 +7987,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.attachments = []
                 case .launchCatalog:
                     response.launchCatalog = .init(engines: [], sessions: [])
-                case let .start(_, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _):
+                case let .start(_, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _, _, _):
                     startedBindings.setValue(roleBindings)
                     let created = AgentWorkflowRun(id: reqID, definition: def, instances: [inst], createdAt: Date(), authorizationExpiresAt: expiresAt)
                     response.run = .init(created, currentInstances: [inst])
@@ -8115,7 +8124,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.attachments = []
                 case .launchCatalog:
                     response.launchCatalog = .init(engines: [], sessions: [])
-                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _):
+                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _, _, _):
                     lastSubmittedBindings.setValue(roleBindings)
                     lastSubmittedRequestID.setValue(reqID)
                     let chosen = id == collisionDef.id ? collisionDef : multiDef
@@ -8391,7 +8400,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.attachments = []
                 case .launchCatalog:
                     response.launchCatalog = .init(engines: [], sessions: [])
-                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _):
+                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _, _, _):
                     submittedStarts.withValue { $0.append(roleBindings ?? [:]) }
                     let chosen = id == inactiveConflictDef.id ? inactiveConflictDef : (id == occupancyDef.id ? occupancyDef : legacyCollisionDef)
                     let started = AgentWorkflowRun(id: reqID, definition: chosen, instances: [agentA], createdAt: Date(), authorizationExpiresAt: expiresAt)
@@ -8732,7 +8741,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.attachments = []
                 case .launchCatalog:
                     response.launchCatalog = .init(engines: [], sessions: [])
-                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _):
+                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _, _, _):
                     submittedStarts.withValue { $0.append(roleBindings ?? [:]) }
                     let chosen = id == conflictDef.id ? conflictDef : rawLegacyDef
                     let started = AgentWorkflowRun(id: reqID, definition: chosen, instances: [agentB], createdAt: Date(), authorizationExpiresAt: expiresAt)
@@ -9084,7 +9093,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.attachments = []
                 case .launchCatalog:
                     response.launchCatalog = .init(engines: [], sessions: [])
-                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _):
+                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _, _, _):
                     submittedStarts.withValue { $0.append((id, roleBindings ?? [:])) }
                     let chosen: AgentWorkflowDefinition = if id == sameRoomConflictDef.id {
                         sameRoomConflictDef
@@ -9442,7 +9451,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.attachments = []
                 case .launchCatalog:
                     response.launchCatalog = .init(engines: [], sessions: [])
-                case let .start(id, _, reqID, expiresAt, _, roleBindings, roleLaunchSpecs, _, _, _, _):
+                case let .start(id, _, reqID, expiresAt, _, roleBindings, roleLaunchSpecs, _, _, _, _, _, _):
                     submitted.withValue {
                         $0.append(.init(definitionID: id, roleBindings: roleBindings, roleLaunchSpecs: roleLaunchSpecs))
                     }
@@ -9751,7 +9760,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.attachments = []
                 case .launchCatalog:
                     response.launchCatalog = .init(engines: [], sessions: [])
-                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _):
+                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _, _, _):
                     submittedStarts.withValue { $0.append((id, roleBindings)) }
                     let def = id == twoRoleDef.id ? twoRoleDef : threeRoleDef
                     let started = AgentWorkflowRun(id: reqID, definition: def, instances: [devA], createdAt: Date(), authorizationExpiresAt: expiresAt)
@@ -10655,7 +10664,7 @@ struct AgentWorkflowAgentSelectionTests {
                     response.attachments = []
                 case .launchCatalog:
                     response.launchCatalog = .init(engines: [], sessions: [])
-                case let .start(_, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _):
+                case let .start(_, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _, _, _):
                     submittedBindings.setValue(roleBindings)
                     let started = AgentWorkflowRun(id: reqID, definition: def, instances: [agentA], createdAt: Date(), authorizationExpiresAt: expiresAt)
                     response.run = .init(started, currentInstances: [agentA])

@@ -3,20 +3,6 @@ import Clocks
 import CtrlxNetworking
 import Foundation
 
-/// Only a writer which has not submitted any bytes (or received an explicit
-/// tmux rejection before paste) may use this proof to keep an input retryable.
-package struct AgentWorkflowInputNotWritten: LocalizedError, Sendable {
-    package let reason: String
-
-    package init(reason: String) {
-        self.reason = reason
-    }
-
-    package var errorDescription: String? {
-        reason
-    }
-}
-
 /// Signals that an automatic retry was cancelled before writing any terminal bytes
 /// because a newer manual turn already took over the Agent's conversation.
 package struct AgentWorkflowAutomaticRetrySuppressedError: LocalizedError, Sendable {
@@ -121,7 +107,15 @@ package actor AgentWorkflowRunner {
     private var provisioning: [String: Task<Void, Never>] = [:]
     private var acknowledgements: [UUID: Task<Void, Never>] = [:]
     private var deferredRetries: [UUID: DeferredDeliveryRetry] = [:]
+    private struct PendingForkGuard {
+        let runID: UUID
+        let roleID: UUID
+        let forkGuard: AgentWorkflowStore.ProvisionedForkGuard
+        let reason: String
+    }
+
     private var requestedPumps: Set<UUID> = []
+    private var pendingForkGuards: [UUID: PendingForkGuard] = [:]
     private var halted = false
 
     package init(
@@ -451,6 +445,18 @@ package actor AgentWorkflowRunner {
             guard let record = updatedRun.provisionedRoles?[roleID] else { return }
             let expectedControlRevision = updatedRun.controlRevision ?? 0
             let creationID = record.creationID
+            if let pending = pendingForkGuards[creationID] {
+                try await store.pauseWithForkGuard(
+                    runID: runID,
+                    roleID: roleID,
+                    expectedCreationID: creationID,
+                    expectedControlRevision: expectedControlRevision,
+                    guard: pending.forkGuard,
+                    pauseReason: pending.reason
+                )
+                pendingForkGuards.removeValue(forKey: creationID)
+                return
+            }
             try Task.checkCancellation()
             let provisioned: AgentWorkflowProvisionedResult
             do {
@@ -483,6 +489,42 @@ package actor AgentWorkflowRunner {
                     }
                 )
             } catch is CancellationError {
+                return
+            } catch let forkError as AgentForkService.WorkflowForkCreatedSessionError {
+                let guardValue = AgentWorkflowStore.ProvisionedForkGuard.recoverySession(forkError.createdSession)
+                pendingForkGuards[creationID] = PendingForkGuard(
+                    runID: runID,
+                    roleID: roleID,
+                    forkGuard: guardValue,
+                    reason: forkError.localizedDescription
+                )
+                try await store.pauseWithForkGuard(
+                    runID: runID,
+                    roleID: roleID,
+                    expectedCreationID: creationID,
+                    expectedControlRevision: expectedControlRevision,
+                    guard: guardValue,
+                    pauseReason: forkError.localizedDescription
+                )
+                pendingForkGuards.removeValue(forKey: creationID)
+                return
+            } catch let forkUnknown as AgentForkService.WorkflowForkOutcomeUnknownError {
+                let guardValue = AgentWorkflowStore.ProvisionedForkGuard.copyBlocked(forkUnknown.reason)
+                pendingForkGuards[creationID] = PendingForkGuard(
+                    runID: runID,
+                    roleID: roleID,
+                    forkGuard: guardValue,
+                    reason: forkUnknown.reason
+                )
+                try await store.pauseWithForkGuard(
+                    runID: runID,
+                    roleID: roleID,
+                    expectedCreationID: creationID,
+                    expectedControlRevision: expectedControlRevision,
+                    guard: guardValue,
+                    pauseReason: forkUnknown.reason
+                )
+                pendingForkGuards.removeValue(forKey: creationID)
                 return
             } catch {
                 if !halted, !Task.isCancelled {

@@ -2520,4 +2520,106 @@ struct AgentMessageAutoRetryTests {
         #expect(resendCount.value == 1)
         await retry.shutdown()
     }
+
+    @Test("R2/#2: Fast failure before submit callback returns preserves auto-retry while real human edit cancels it")
+    func fastFailureBeforeSubmitCallbackReturnsPreservesAutoRetryWhileRealHumanEditCancelsIt() async throws {
+        let f = try await AgentInteractionTestSupport()
+        defer { Task { try? await f.cleanup() } }
+        let main = await f.orbie()
+        try await main.create(pluginID: "antigravity", providerID: nil)
+        let orbieInstance = try #require(main.instance)
+        let target404 = "⚠ NOT_FOUND (code 404): Requested entity was not found.\nError ID: 29945f17-9ab5-4d5c-8886-22bcf8d73299-5099"
+
+        let resendCount = LockIsolated(0)
+        let retry = AgentMessageAutoRetry(
+            store: await f.interaction.store,
+            gate: f.gate,
+            retryConfiguration: {
+                AgentWorkflowRetryConfiguration(limitsByRule: [AgentWorkflowRetryRule.antigravityNotFound.rawValue: 2])
+            },
+            resolveOwner: { msg, _ in
+                msg.agentID == orbieInstance.agentID ? .orbie : nil
+            },
+            resend: { msg, _, retryID, claim, validate in
+                try await validate()
+                try await main.send(
+                    text: msg.text,
+                    id: retryID,
+                    expected: orbieInstance,
+                    automaticRetryOf: msg.id,
+                    inputClaim: claim,
+                    validate: validate
+                )
+                resendCount.withValue { $0 += 1 }
+            },
+            delayForAttempt: { _ in .milliseconds(5) },
+            sleep: { _ in },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+
+        let capturedClaims = LockIsolated<[UUID: AgentWorkflowInputGate.Claim]>([:])
+        f.onCompleted = { message in
+            if let claim = await f.interaction.failureInputClaim(for: message.id) {
+                capturedClaims.withValue { $0[message.id] = claim }
+            }
+        }
+
+        // 1. Suspend `submit` after actual write, inject matching `.submitted` + retryable `.failed`
+        //    while message is still `.writing`, then let `submit` return and invoke `recordHumanInteraction`.
+        let submitWrote = AsyncStream<Void>.makeStream()
+        let resumeSubmit = AsyncStream<Void>.makeStream()
+        f.afterWriteLaunch = {
+            submitWrote.continuation.yield(())
+            submitWrote.continuation.finish()
+            var iter = resumeSubmit.stream.makeAsyncIterator()
+            _ = await iter.next()
+        }
+        let beforeSend = Date().addingTimeInterval(-1)
+        let firstID = UUID()
+        let sendTask = Task {
+            try await main.send(text: "Check status", id: firstID, expected: orbieInstance)
+        }
+        var waitWrite = submitWrote.stream.makeAsyncIterator()
+        _ = await waitWrite.next()
+
+        let inFlight = try #require(await f.interaction.store.message(firstID))
+        #expect(inFlight.status == .writing)
+        try await f.complete(inFlight, answer: target404, failure: true)
+        try await waitUntil { capturedClaims.value[firstID] != nil }
+        let capturedClaim = try #require(capturedClaims.value[firstID])
+
+        resumeSubmit.continuation.yield(())
+        resumeSubmit.continuation.finish()
+        try await sendTask.value
+
+        // Takeover latch is still recorded for auto-recycle protection, AND claim stays valid for auto-retry!
+        #expect(f.gate.hasHumanEdit(paneID: orbieInstance.paneID, since: beforeSend))
+        try f.gate.validate(capturedClaim)
+
+        f.afterWriteLaunch = nil
+        try await f.interaction.store.update(firstID) { $0.needsFailureActivity = nil }
+        let failedFirst = try #require(await f.interaction.store.message(firstID))
+        await retry.completed(failedFirst, inputClaim: capturedClaim)
+        try await waitUntil {
+            try await f.interaction.store.message(firstID)?.recovery?.phase == .completed
+        }
+        #expect(resendCount.value == 1)
+
+        // 2. Preserved safety path: real terminal human edit after `.failed` STILL cancels auto-retry.
+        let secondID = try #require(await f.interaction.store.message(firstID)?.recovery?.retryMessageID)
+        let second = try #require(await f.interaction.store.message(secondID))
+        try await f.complete(second, answer: target404, failure: true)
+        try await waitUntil { capturedClaims.value[secondID] != nil }
+        let secondClaim = try #require(capturedClaims.value[secondID])
+        _ = f.gate.admitEdit(paneID: orbieInstance.paneID)
+        try await f.interaction.store.update(secondID) { $0.needsFailureActivity = nil }
+        let failedSecond = try #require(await f.interaction.store.message(secondID))
+
+        await retry.completed(failedSecond, inputClaim: secondClaim)
+        let cancelled = try #require(await f.interaction.store.message(secondID))
+        #expect(cancelled.recovery?.phase == .failed)
+        #expect(cancelled.recovery?.detail?.contains("Terminal input changed") == true)
+        #expect(resendCount.value == 1)
+        await retry.shutdown()
+    }
 }

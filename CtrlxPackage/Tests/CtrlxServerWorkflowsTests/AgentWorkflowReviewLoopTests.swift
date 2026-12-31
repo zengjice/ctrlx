@@ -1,6 +1,7 @@
 @testable import CtrlxCore
 import CryptoKit
 import CtrlxNetworking
+import CtrlxServerWorkflowsTestSupport
 import Foundation
 import Testing
 @testable import CtrlxServerCore
@@ -55,7 +56,7 @@ struct AgentWorkflowReviewLoopTests {
         _ = try await store.uploadAttachment(.append(id: imageID, offset: 0, data: image))
         _ = try await store.uploadAttachment(.finish(id: imageID, sha256: SHA256.hash(data: image).map { String(format: "%02x", $0) }.joined()))
         var definition = AgentWorkflowDefinition(name: "Requested sample", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID(), initialInput: .init(text: "USER_IMAGE_TASK: implement this image", attachmentIDs: [imageID]))
-        AgentWorkflowReviewTemplate.apply(to: &definition, developerID: agents[0].id, reviewerID: agents[1].id)
+        TestReviewLoopFixture.apply(to: &definition, developerID: agents[0].id, reviewerID: agents[1].id)
         let saved = try await store.saveDefinition(definition, expectedRevision: nil)
         let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
         #expect(run.instances.count == 2)
@@ -151,7 +152,7 @@ struct AgentWorkflowReviewLoopTests {
         let hostID = UUID()
         let agents = observations().map { $0.instance(hostID: hostID, id: UUID()) }
         var definition = AgentWorkflowDefinition(name: "Already correct", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID())
-        AgentWorkflowReviewTemplate.apply(to: &definition, developerID: agents[0].id, reviewerID: agents[1].id)
+        TestReviewLoopFixture.apply(to: &definition, developerID: agents[0].id, reviewerID: agents[1].id)
         var execution = try AgentWorkflowExecution(definition: definition, instances: agents, now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
         for node in [definition.nodes[0], definition.nodes[1], definition.nodes[2], definition.nodes[5]] {
             #expect(execution.readyNodeIDs == [node.id])
@@ -182,7 +183,7 @@ struct AgentWorkflowReviewLoopTests {
         let hostID = UUID()
         let agents = observations().map { $0.instance(hostID: hostID, id: UUID()) }
         var definition = AgentWorkflowDefinition(name: "No review needed", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID())
-        AgentWorkflowReviewTemplate.apply(to: &definition, developerID: agents[0].id, reviewerID: agents[1].id)
+        TestReviewLoopFixture.apply(to: &definition, developerID: agents[0].id, reviewerID: agents[1].id)
         var execution = try AgentWorkflowExecution(definition: definition, instances: agents, now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
         let agent = agents[0]
         for node in definition.nodes.prefix(2) {
@@ -206,7 +207,7 @@ struct AgentWorkflowReviewLoopTests {
         let hostID = UUID()
         let agents = observations().map { $0.instance(hostID: hostID, id: UUID()) }
         var definition = AgentWorkflowDefinition(name: "Restore", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID())
-        AgentWorkflowReviewTemplate.apply(to: &definition, developerID: agents[0].id, reviewerID: agents[1].id)
+        TestReviewLoopFixture.apply(to: &definition, developerID: agents[0].id, reviewerID: agents[1].id)
         var execution = try AgentWorkflowExecution(definition: definition, instances: agents, now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
         for node in definition.nodes.prefix(5) {
             let task = try execution.prepareInvocation(nodeID: node.id, now: now)

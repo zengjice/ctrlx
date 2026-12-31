@@ -69,6 +69,93 @@ public struct AgentForkPreflightError: LocalizedError, Sendable {
     }
 }
 
+/// Per-call stage tracker bound via `@TaskLocal` by `AgentForkService` so
+/// side-effectful native Fork plugins can report exact pre-copy vs copy-dispatched
+/// vs post-copy created-session boundaries without altering concrete error types
+/// thrown to direct callers (such as `VaultWrappedError` or
+/// `AgentResumeConfigurationError`, R7).
+public final class AgentForkCopyTracker: @unchecked Sendable {
+    public enum Stage: Sendable {
+        case notTracked
+        case beforeCopy
+        case copyDispatched
+        case copied(AgentForkCreatedSession)
+    }
+
+    @TaskLocal public static var current: AgentForkCopyTracker?
+
+    private let lock = NSLock()
+    private var _stage: Stage = .notTracked
+    private var _preparedMutatingCopy = false
+    private let beforeMutatingCopy: (@Sendable () async throws -> Void)?
+    private let prepareMutatingCopy: (@Sendable () async throws -> Void)?
+    private let checkCopyStillAuthorized: (@Sendable () throws -> Void)?
+
+    public init(
+        beforeMutatingCopy: (@Sendable () async throws -> Void)? = nil,
+        prepareMutatingCopy: (@Sendable () async throws -> Void)? = nil,
+        checkCopyStillAuthorized: (@Sendable () throws -> Void)? = nil
+    ) {
+        self.beforeMutatingCopy = beforeMutatingCopy
+        self.prepareMutatingCopy = prepareMutatingCopy
+        self.checkCopyStillAuthorized = checkCopyStillAuthorized
+    }
+
+    public var stage: Stage {
+        lock.withLock { _stage }
+    }
+
+    public var didPrepareMutatingCopy: Bool {
+        lock.withLock { _preparedMutatingCopy }
+    }
+
+    public func verifyBeforeMutatingCopy() async throws {
+        try await beforeMutatingCopy?()
+    }
+
+    /// Persists a write-ahead anti-duplicate Fork guard immediately before an
+    /// irreversible native copy RPC / clone is dispatched so subsequent storage
+    /// failures or Host restarts still block duplicate Fork (R7).
+    public func prepareForMutatingCopy() async throws {
+        guard let prepareMutatingCopy else { return }
+        try await prepareMutatingCopy()
+        lock.withLock { _preparedMutatingCopy = true }
+    }
+
+    /// Synchronously confirms authorization has not been revoked between the
+    /// write-ahead guard commit and the actual native copy dispatch / publish (R5).
+    public func assertCopyStillAuthorizedSynchronously() throws {
+        try checkCopyStillAuthorized?()
+    }
+
+    public func markBeforeCopy() {
+        lock.withLock {
+            if case .notTracked = _stage {
+                _stage = .beforeCopy
+            }
+        }
+    }
+
+    public func markCopyDispatched() {
+        lock.withLock {
+            switch _stage {
+            case .notTracked,
+                 .beforeCopy:
+                _stage = .copyDispatched
+            case .copyDispatched,
+                 .copied:
+                break
+            }
+        }
+    }
+
+    public func markSessionCreated(_ session: AgentForkCreatedSession) {
+        lock.withLock {
+            _stage = .copied(session)
+        }
+    }
+}
+
 /// Optional native capability. Sidecars keep the existing PluginCore wire contract.
 public protocol AgentSessionForking: PluginCore {
     nonisolated var forkHasSideEffects: Bool { get }

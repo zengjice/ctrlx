@@ -173,7 +173,10 @@ struct AgentWorkflowRoles: View {
                     statusPill(for: instance, occupied: occupied)
                         .accessibilityIdentifier("workflow-role-status-\(role.id)")
                 } else if let launchSpec {
-                    Label("Auto-create", symbol: .sparkles)
+                    Label(
+                        launchSpec.effectiveMode == .fork ? "Auto-fork" : "Auto-create",
+                        symbol: launchSpec.effectiveMode == .fork ? .arrowTriangleBranch : .sparkles
+                    )
                         .font(.caption2.weight(.medium))
                         .padding(.horizontal, 6).padding(.vertical, 1)
                         .foregroundStyle(.blue)
@@ -237,7 +240,10 @@ struct AgentWorkflowRoles: View {
                     .lineLimit(2)
                     .accessibilityIdentifier("workflow-role-directory-\(role.id)")
             } else if needsAssignment {
-                Text("Choose an Agent, auto-create one, or reset to saved defaults before starting.")
+                let hasSavedDefaults = savedDefinition?.agentTargets?.isEmpty == false || savedDefinition?.agentLaunchSpecs?.isEmpty == false
+                Text(hasSavedDefaults
+                    ? "Choose an Agent, auto-create one, or reset to saved defaults before starting."
+                    : "Choose an Agent or auto-create one before starting.")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
@@ -380,7 +386,10 @@ struct AgentWorkflowRoles: View {
                 }
             } else if let launchSpec {
                 HStack(spacing: 6) {
-                    Label("Auto-create", symbol: .sparkles)
+                    Label(
+                        launchSpec.effectiveMode == .fork ? "Auto-fork" : "Auto-create",
+                        symbol: launchSpec.effectiveMode == .fork ? .arrowTriangleBranch : .sparkles
+                    )
                         .font(.caption2.weight(.medium))
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .foregroundStyle(.blue)

@@ -151,13 +151,22 @@ extension AppCoordinator {
         }
         let resolvedIssues = await readinessByID
         let engines: [AgentWorkflowLaunchCatalog.Engine] = launchOptions.map { option in
-            .init(
+            let core = pluginRegistry?.core(option.id)
+            let supportsFork = core is any AgentSessionForking
+            let supportsForkProviderOverride = core is any AgentProviderForking
+            let supportsForkModelCustomization = Self.supportsForkModelCustomization(pluginID: option.id)
+            let forkRequiresCurrentDirectory = option.id == "opencode"
+            return .init(
                 id: option.id,
                 name: option.name,
                 providers: option.providers.map { .init(id: $0.id, name: $0.name) },
                 defaultProviderID: option.defaultProviderID,
                 supportsLaunchModelSelection: supportsModelsByID[option.id] == true,
-                unavailableReason: resolvedIssues[option.id] ?? nil
+                unavailableReason: resolvedIssues[option.id] ?? nil,
+                supportsFork: supportsFork,
+                supportsForkProviderOverride: supportsForkProviderOverride,
+                supportsForkModelCustomization: supportsForkModelCustomization,
+                forkRequiresCurrentDirectory: forkRequiresCurrentDirectory
             )
         }
         let sessions = Self.workflowLaunchSessions(from: sessionPanes)
@@ -230,6 +239,10 @@ extension AppCoordinator {
         return Self.workflowLivePaneSnapshot(from: livePanes)
     }
 
+    package static func supportsForkModelCustomization(pluginID: String) -> Bool {
+        ["codex", "claude-code", "antigravity"].contains(pluginID)
+    }
+
     package func validateWorkflowAutoCreateRoles(
         _ definition: AgentWorkflowDefinition,
         instances: [AgentWorkflowInstance],
@@ -272,8 +285,11 @@ extension AppCoordinator {
             guard let spec = specs[role.id] else { continue }
             // #6: Remote Participant Host auto-create specs are validated on the target
             // Participant Host during `.provisionRole` rather than against the Coordinator's
-            // local plugins, rooms, and filesystem.
+            // local plugins, rooms, and filesystem, except capability gating for enhancements.
             if let targetHostID = spec.hostID, targetHostID != definition.hostID {
+                if spec.usesEnhancementsFeature {
+                    try validateRemoteHostWorkflowEnhancements(hostID: targetHostID)
+                }
                 let fallbackCapabilities = (pluginRegistry?.core(spec.pluginID) as? any AgentWorkflowProviding)?.workflowCapabilities
                     ?? AgentWorkflowCapabilities(maximumInputBytes: 256 * 1_024)
                 capabilitiesByRole[role.id] = fallbackCapabilities
@@ -289,6 +305,9 @@ extension AppCoordinator {
                 throw AgentWorkflowStartRejection("\(role.name) (\(spec.pluginID)): \(issue)")
             }
             if let providerID = spec.providerID {
+                if spec.effectiveMode == .fork, !(core is any AgentProviderForking) {
+                    throw AgentWorkflowStartRejection("\(role.name) (\(spec.pluginID)): Engine does not support overriding Provider when Forking.")
+                }
                 guard let selector = core as? any AgentProviderSelecting else {
                     throw AgentWorkflowStartRejection("\(role.name) (\(spec.pluginID)): Engine does not support Provider selection.")
                 }
@@ -302,13 +321,86 @@ extension AppCoordinator {
                     throw AgentWorkflowStartRejection("\(role.name) (\(spec.pluginID)): Selected Provider '\(providerID)' is no longer available.")
                 }
             }
-            let explicitOrTargetDir = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? workflowTargetDir
+            let isFork = spec.effectiveMode == .fork
+            var resolvedForkSourceInstance: AgentWorkflowInstance?
+            if isFork {
+                guard core is any AgentSessionForking else {
+                    throw AgentWorkflowStartRejection("\(role.name) (\(spec.pluginID)): This Agent engine does not support native Fork.")
+                }
+                guard let forkSource = spec.forkSource else {
+                    throw AgentWorkflowStartRejection("\(role.name): Choose a source Agent or earlier role to fork from.")
+                }
+                let customizesForkModel = spec.forkModelPolicy == .targetDefault
+                    || spec.forkModelPolicy == .custom
+                    || spec.modelSelection != nil
+                if customizesForkModel, !Self.supportsForkModelCustomization(pluginID: spec.pluginID) {
+                    throw AgentWorkflowStartRejection("\(role.name) (\(spec.pluginID)): This Agent does not support customizing Model or Effort when Forking.")
+                }
+                switch forkSource {
+                case let .agent(target):
+                    guard target.hostID == definition.hostID else {
+                        throw AgentWorkflowStartRejection("\(role.name): Fork source must be on the same Host as this auto-created role.")
+                    }
+                    guard let liveSource = instances.first(where: { $0.agentID == target.agentID }) else {
+                        throw AgentWorkflowStartRejection("\(role.name): The selected Fork source Agent is no longer available. Refresh Agents and try again.")
+                    }
+                    guard liveSource.pluginID == spec.pluginID else {
+                        throw AgentWorkflowStartRejection("\(role.name): Fork source engine '\(liveSource.pluginID)' does not match '\(spec.pluginID)'.")
+                    }
+                    guard AgentForkSource.isValidSessionID(liveSource.conversationID, pluginID: liveSource.pluginID) else {
+                        throw AgentWorkflowStartRejection("\(role.name): Fork source '\(liveSource.displayName)' does not have a verified native conversation yet.")
+                    }
+                    resolvedForkSourceInstance = liveSource
+                case let .role(sourceRoleID):
+                    if let liveSource = definition.instance(for: sourceRoleID, in: instances) {
+                        guard liveSource.hostID == definition.hostID else {
+                            throw AgentWorkflowStartRejection("\(role.name): Fork source role must run on the same Host.")
+                        }
+                        guard liveSource.pluginID == spec.pluginID else {
+                            throw AgentWorkflowStartRejection("\(role.name): Fork source role uses '\(liveSource.pluginID)' instead of '\(spec.pluginID)'.")
+                        }
+                        guard AgentForkSource.isValidSessionID(liveSource.conversationID, pluginID: liveSource.pluginID) else {
+                            throw AgentWorkflowStartRejection("\(role.name): Fork source role '\(liveSource.displayName)' does not have a verified native conversation yet.")
+                        }
+                        resolvedForkSourceInstance = liveSource
+                    }
+                }
+            }
+            // R11: Unify Fork directory priority with `AgentWorkflow.resolvedWorkingDirectory`
+            // and `AgentWorkflowDirectoryCheck.resolveAutoCreateDirectory`:
+            // explicit role directory -> Fork source directory (or existing room for .existingRoom)
+            // -> workflow target directory -> destination fallback.
+            let explicitSpecDir = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            let liveSessionDirs = Self.workflowLivePaneSnapshot(from: livePanes).sessionDirectories
+            let forkInheritedDir: String? = if isFork {
+                resolvedForkSourceInstance?.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+                    ?? definition.resolvedForkSourceWorkingDirectory(
+                        for: spec,
+                        in: instances,
+                        sessionDirectories: liveSessionDirs
+                    )?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            } else {
+                nil
+            }
+            let explicitOrTargetDir = explicitSpecDir ?? workflowTargetDir
             let resolvedTargetDir: String?
             switch spec.destination {
             case .followBoundRole:
-                if let explicit = explicitOrTargetDir {
+                if let explicit = explicitSpecDir {
                     do {
                         resolvedTargetDir = try await directories.resolve(explicit)
+                    } catch {
+                        throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
+                    }
+                } else if isFork, let sourceDir = forkInheritedDir {
+                    do {
+                        resolvedTargetDir = try await directories.resolve(sourceDir)
+                    } catch {
+                        throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
+                    }
+                } else if let targetDir = workflowTargetDir {
+                    do {
+                        resolvedTargetDir = try await directories.resolve(targetDir)
                     } catch {
                         throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
                     }
@@ -349,23 +441,124 @@ extension AppCoordinator {
                     }) else {
                     throw AgentWorkflowStartRejection("\(role.name): The configured room is no longer available. Choose another room or switch to New room.")
                 }
+                let roomDir = isFork
+                    ? (explicitSpecDir ?? pane.currentPath)
+                    : (explicitOrTargetDir ?? pane.currentPath)
                 do {
-                    resolvedTargetDir = try await directories.resolve(explicitOrTargetDir ?? pane.currentPath)
+                    resolvedTargetDir = try await directories.resolve(roomDir)
                 } catch {
                     throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
                 }
             case .newRoom:
-                guard let dir = explicitOrTargetDir else {
+                let candidateDir = isFork
+                    ? (explicitSpecDir ?? forkInheritedDir ?? workflowTargetDir)
+                    : explicitOrTargetDir
+                if let dir = candidateDir {
+                    do {
+                        resolvedTargetDir = try await directories.resolve(dir)
+                    } catch {
+                        throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
+                    }
+                } else if isFork, case let .role(sourceRoleID) = spec.forkSource, definition.launchSpec(for: sourceRoleID) != nil {
+                    resolvedTargetDir = nil
+                } else {
                     throw AgentWorkflowStartRejection("\(role.name): Specify a working directory for the new room.")
                 }
+            }
+            if isFork, spec.pluginID == "opencode", let targetDir = resolvedTargetDir {
+                if let sourceDirRaw = forkInheritedDir, !sourceDirRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let normSource = HostDirectoryPath.canonicalize(sourceDirRaw)
+                    let normTarget = HostDirectoryPath.canonicalize(targetDir)
+                    if normSource != normTarget {
+                        throw AgentWorkflowStartRejection("\(role.name) (opencode): OpenCode Fork only supports the source Agent's current working directory.")
+                    }
+                }
+            }
+            func resolveUpstreamInheritedProvider(
+                for targetRoleID: UUID,
+                visited: inout Set<UUID>
+            ) -> (known: Bool, providerID: String?, workingDirectory: String?) {
+                guard visited.insert(targetRoleID).inserted else { return (false, nil, nil) }
+                guard let currentSpec = definition.launchSpec(for: targetRoleID) else {
+                    return (false, nil, nil)
+                }
+                if let explicit = currentSpec.providerID {
+                    return (true, explicit, nil)
+                }
+                if currentSpec.effectiveMode != .fork {
+                    // R8: An upstream Fresh role with `providerID == nil` resolves its default
+                    // Provider from its own launch directory (project binding or global default),
+                    // never from the downstream Fork role's directory.
+                    let upstreamDir = definition.resolvedWorkingDirectory(
+                        for: targetRoleID,
+                        in: instances,
+                        sessionDirectories: liveSessionDirs
+                    )?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+                    guard let upstreamDir else {
+                        return (false, nil, nil)
+                    }
+                    return (true, nil, upstreamDir)
+                }
+                guard case let .role(sourceRoleID) = currentSpec.forkSource else {
+                    return (false, nil, nil)
+                }
+                if definition.instance(for: sourceRoleID, in: instances) != nil {
+                    return (false, nil, nil)
+                }
+                return resolveUpstreamInheritedProvider(for: sourceRoleID, visited: &visited)
+            }
+            var effectiveValidationProviderID = spec.providerID
+            var effectiveValidationWorkingDirectory = resolvedTargetDir
+            var canValidateModelsAtStart = true
+            if isFork, let liveSource = resolvedForkSourceInstance, let targetDir = resolvedTargetDir {
+                guard let paneForkSource = windowManager.paneStates[liveSource.paneID].flatMap(AgentForkSource.init(pane:)),
+                      paneForkSource.pluginID == liveSource.pluginID,
+                      paneForkSource.sessionID == liveSource.conversationID else {
+                    throw AgentWorkflowStartRejection("\(role.name): Could not verify live Fork source '\(liveSource.displayName)'. Refresh Agents and try again.")
+                }
                 do {
-                    resolvedTargetDir = try await directories.resolve(dir)
+                    try await agentForkService.validateWorkflowFork(
+                        source: paneForkSource,
+                        expectedWorkspacePane: liveSource.workspacePane,
+                        projectPath: targetDir,
+                        targetProviderID: spec.providerID,
+                        modelPolicy: spec.forkModelPolicy,
+                        modelSelection: spec.forkModelPolicy == .custom ? spec.modelSelection : nil
+                    )
                 } catch {
                     throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
                 }
+                if effectiveValidationProviderID == nil, core is any AgentProviderForking {
+                    if let sourceInvocation = try? await agentForkSourceInvocation(
+                        paneForkSource,
+                        scanMode: .fresh,
+                        includeLiveModels: false
+                    ) {
+                        effectiveValidationProviderID = sourceInvocation.providerID
+                        // Avoid resolving a downstream directory's project binding when inheriting
+                        // the live source's provider (including nil / default built-in provider).
+                        effectiveValidationWorkingDirectory = nil
+                    } else {
+                        effectiveValidationWorkingDirectory = liveSource.workingDirectory
+                    }
+                }
+            } else if isFork, effectiveValidationProviderID == nil, core is any AgentProviderForking {
+                // R8: When upstream `.role` is itself auto-created and not yet bound,
+                // inherit its explicit providerID or resolve its default Provider against the
+                // upstream role's own directory; otherwise defer validation until launch time.
+                var visited: Set<UUID> = []
+                let inherited = resolveUpstreamInheritedProvider(for: role.id, visited: &visited)
+                if inherited.known {
+                    effectiveValidationProviderID = inherited.providerID
+                    if let upstreamRawDir = inherited.workingDirectory {
+                        effectiveValidationWorkingDirectory = (try? await directories.resolve(upstreamRawDir)) ?? upstreamRawDir
+                    }
+                } else {
+                    canValidateModelsAtStart = false
+                }
             }
             var selectionsToValidate: [AgentModelSelection] = []
-            if let selection = spec.modelSelection {
+            if let selection = spec.modelSelection, !isFork || spec.forkModelPolicy == .custom {
                 selectionsToValidate.append(selection)
             }
             for node in definition.nodes where node.kind == .agent && node.agentInstanceID == role.id {
@@ -373,16 +566,18 @@ extension AppCoordinator {
                     selectionsToValidate.append(selection)
                 }
             }
-            for selection in selectionsToValidate {
-                do {
-                    _ = try await validateOrbieLaunchModel(
-                        pluginID: spec.pluginID,
-                        providerID: spec.providerID,
-                        workingDirectory: resolvedTargetDir,
-                        selection: selection
-                    )
-                } catch {
-                    throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
+            if canValidateModelsAtStart {
+                for selection in selectionsToValidate {
+                    do {
+                        _ = try await validateOrbieLaunchModel(
+                            pluginID: spec.pluginID,
+                            providerID: effectiveValidationProviderID,
+                            workingDirectory: effectiveValidationWorkingDirectory,
+                            selection: selection
+                        )
+                    } catch {
+                        throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
+                    }
                 }
             }
             capabilitiesByRole[role.id] = workflowCore.workflowCapabilities
@@ -415,16 +610,40 @@ extension AppCoordinator {
             }
         }
         let syntheticNode = AgentWorkflowNode(name: provision.roleName, agentInstanceID: provision.roleID)
+        var participants = [AgentWorkflowParticipant(agentInstanceID: provision.roleID, name: provision.roleName)]
+        var syntheticTargets: [UUID: AgentWorkflowTarget] = [:]
+        var syntheticInstances: [AgentWorkflowInstance] = []
+        var pinnedForkSources: [UUID: AgentWorkflowPinnedForkSource]?
+        if localSpec.effectiveMode == .fork {
+            switch localSpec.forkSource {
+            case let .role(sourceRoleID):
+                if let forkSource = provision.forkSource, sourceRoleID != provision.roleID {
+                    participants.append(AgentWorkflowParticipant(agentInstanceID: sourceRoleID, name: forkSource.displayName))
+                    syntheticTargets[sourceRoleID] = forkSource.target
+                    syntheticInstances.append(forkSource)
+                }
+                if let pinned = provision.pinnedForkSource {
+                    pinnedForkSources = [provision.roleID: pinned]
+                }
+            case .agent:
+                if let pinned = provision.pinnedForkSource {
+                    pinnedForkSources = [provision.roleID: pinned]
+                }
+            case nil:
+                break
+            }
+        }
         var syntheticDef = AgentWorkflowDefinition(
             name: provision.roleName,
             hostID: localHostID,
             nodes: [syntheticNode],
             edges: [],
             entryNodeID: syntheticNode.id,
-            participants: [AgentWorkflowParticipant(agentInstanceID: provision.roleID, name: provision.roleName)],
+            participants: participants,
             roomID: provision.roomID
         )
         syntheticDef.usesRoles = true
+        syntheticDef.agentTargets = syntheticTargets.isEmpty ? nil : syntheticTargets
         syntheticDef.agentLaunchSpecs = [provision.roleID: localSpec]
         let expiresAt = provision.authorizationExpiresAt ?? Date().addingTimeInterval(3_600)
         let rawResolvedDir = provision.resolvedWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -439,11 +658,12 @@ extension AppCoordinator {
         var syntheticRun = AgentWorkflowRun(
             id: provision.runID,
             definition: syntheticDef,
-            instances: [],
+            instances: syntheticInstances,
             createdAt: Date(),
             authorizationExpiresAt: expiresAt
         )
         syntheticRun.pinnedAutoCreateDirectories = pinnedDirs
+        syntheticRun.pinnedForkSources = pinnedForkSources
         return (syntheticRun, localSpec)
     }
 
@@ -454,19 +674,33 @@ extension AppCoordinator {
         _ provision: RemoteWorkflowProvisionRequest,
         localHostID: UUID,
         folderTrustAuthorization: AgentWorkflowWriteAuthorization? = nil,
-        verifyBeforeLaunch: @escaping @Sendable () async throws -> Void = { }
+        verifyBeforeLaunch: @escaping @Sendable () async throws -> Void = { },
+        onPaneCreated: @escaping @Sendable (String, String, String?) async throws -> Void = { _, _, _ in },
+        onForkSessionCreated: (@Sendable (AgentWorkflowForkRecoverySession) async throws -> Void)? = nil,
+        onForkCopyStarting: (@Sendable (String) async throws -> Void)? = nil,
+        onForkCopyRolledBack: (@Sendable () async -> Void)? = nil,
+        onProcessObserved: (@Sendable (String) async -> Void)? = nil,
+        onProcessChanged: (@Sendable () async -> Void)? = nil
     ) async throws -> AgentWorkflowProvisionedResult {
         let context = makeDelegatedProvisioningContext(provision, localHostID: localHostID)
         let expiresAt = provision.authorizationExpiresAt ?? Date().addingTimeInterval(3_600)
         let trustAuth = folderTrustAuthorization ?? AgentWorkflowWriteAuthorization(expiresAt: expiresAt)
+        let activeWAL = AgentWorkflowDelegatedRuntime.activeForkCopyWAL
         return try await provisionWorkflowRole(
             run: context.run,
             roleID: provision.roleID,
             spec: context.spec,
             record: provision.record,
             folderTrustAuthorization: trustAuth,
+            verifyForkSourceRoomMembership: false,
+            allowSavedPaneIDFallback: false,
             verifyBeforeLaunch: verifyBeforeLaunch,
-            onPaneCreated: { _, _, _ in }
+            onPaneCreated: onPaneCreated,
+            onForkSessionCreated: onForkSessionCreated ?? activeWAL?.onSessionCreated ?? { _ in },
+            onForkCopyStarting: onForkCopyStarting ?? activeWAL?.onStarting ?? { _ in },
+            onForkCopyRolledBack: onForkCopyRolledBack ?? activeWAL?.onRolledBack ?? { },
+            onProcessObserved: onProcessObserved ?? { _ in },
+            onProcessChanged: onProcessChanged ?? { }
         )
     }
 
@@ -504,8 +738,15 @@ extension AppCoordinator {
         readyComposerSettleDelay: Duration = AgentStartupComposerSettleTracker.defaultDelay,
         readinessPollInterval: Duration = .seconds(1),
         folderTrustAuthorization: AgentWorkflowWriteAuthorization? = nil,
+        verifyForkSourceRoomMembership: Bool = true,
+        allowSavedPaneIDFallback: Bool = true,
         verifyBeforeLaunch: @escaping @Sendable () async throws -> Void = { },
-        onPaneCreated: @escaping @Sendable (String, String, String?) async throws -> Void
+        onPaneCreated: @escaping @Sendable (String, String, String?) async throws -> Void,
+        onForkSessionCreated: (@Sendable (AgentWorkflowForkRecoverySession) async throws -> Void)? = nil,
+        onForkCopyStarting: (@Sendable (String) async throws -> Void)? = nil,
+        onForkCopyRolledBack: (@Sendable () async -> Void)? = nil,
+        onProcessObserved: (@Sendable (String) async -> Void)? = nil,
+        onProcessChanged: (@Sendable () async -> Void)? = nil
     ) async throws -> AgentWorkflowProvisionedResult {
         let roleName = run.definition.agents.first { $0.id == roleID }?.name ?? spec.pluginID
         guard let core = pluginRegistry?.core(spec.pluginID), core is any AgentWorkflowProviding else {
@@ -521,8 +762,8 @@ extension AppCoordinator {
         // failures or ambiguous matches so restarts/Continue never spawn duplicate Agents.
         let lookup = try await lookupExistingWorkflowPane(
             creationID: record.creationID,
-            savedPaneID: record.paneID,
-            savedServerID: record.serverID
+            savedPaneID: allowSavedPaneIDFallback ? record.paneID : nil,
+            savedServerID: allowSavedPaneIDFallback ? record.serverID : nil
         )
         var targetPaneID: String?
         var targetServerID: String?
@@ -547,7 +788,18 @@ extension AppCoordinator {
             trustLease?.revoke()
         }
 
+        var activeForkRecoverySession = record.forkRecoverySession
+        let createdNewPane = (targetPaneID == nil)
         if targetPaneID == nil {
+            if let recovery = record.forkRecoverySession {
+                throw AgentForkService.WorkflowForkCreatedSessionError(
+                    underlyingMessage: "\(roleName): A forked session was already created before the tab could finish starting. CtrlX will not create a duplicate fork automatically.",
+                    createdSession: recovery
+                )
+            }
+            if let blockedReason = record.forkCopyBlockedReason {
+                throw AgentForkService.WorkflowForkOutcomeUnknownError(reason: blockedReason)
+            }
             try await verifyBeforeLaunch()
             let writeAuthorization: AgentWorkflowWriteAuthorization
             if let folderTrustAuthorization {
@@ -592,124 +844,313 @@ extension AppCoordinator {
                 orbieDirectory: orbieDirectory,
                 roleName: roleName
             )
-            let validatedModel: AgentModelSelection? = if let selection = spec.modelSelection {
-                try await validateOrbieLaunchModel(
-                    pluginID: spec.pluginID,
-                    providerID: spec.providerID,
-                    workingDirectory: resolved.workingDirectory,
-                    selection: selection
-                )
-            } else {
-                nil
-            }
-            let launchedModel = validatedModel == nil ? nil : spec.modelSelection
-            var workflowLaunchEnv: [String: String] = [:]
-            if
-                let launchedModel,
-                RoomLaunchPreparation.supportsPayloadShell(tmuxService.loginShellPath),
-                let encoded = WorkflowProvisionedPaneLookup.encodeLaunchedModel(launchedModel) {
-                workflowLaunchEnv[WorkflowProvisionedPaneLookup.launchIDEnvKey] = record.creationID.uuidString
-                workflowLaunchEnv[WorkflowProvisionedPaneLookup.launchModelEnvKey] = encoded
-            }
-            let shortcutDefaults: AgentModelShortcuts
-            let createdPaneID: String
-            let createdServerID: String
-            let createdDir: String?
-            try await verifyBeforeLaunch()
-            if let session = resolved.session {
-                @Dependency(RoomDirectoryClient.self) var directories
-                let verifiedDir: String
-                do {
-                    verifiedDir = try await directories.resolve(resolved.workingDirectory)
-                } catch {
-                    throw AgentWorkflowError("\(roleName): The pinned start directory is unavailable (\(error.localizedDescription)).")
+            let fallbackTitle = pluginRegistry?.manifest(spec.pluginID)?.shortName ?? spec.pluginID
+            let placeholderNames = autoTitlePluginPlaceholderNames()
+            if spec.effectiveMode == .fork {
+                guard core is any AgentSessionForking else {
+                    throw AgentWorkflowError("\(roleName) (\(spec.pluginID)): This Agent engine does not support native Fork.")
                 }
-                try OrbieDirectoryGuard.validateNonOrbieLaunchDirectory(
-                    verifiedDir,
-                    orbieDirectory: orbieDirectory,
-                    roleName: roleName
+                let liveSource = try await resolveLiveForkSourceInstance(
+                    run: run,
+                    roleID: roleID,
+                    roleName: roleName,
+                    spec: spec,
+                    localHostID: hostID,
+                    verifyRoomMembership: verifyForkSourceRoomMembership
                 )
-                let request = CreateTmuxWindow(
-                    sessionName: session.sessionName,
-                    workingDirectory: verifiedDir,
-                    pluginID: spec.pluginID,
-                    providerID: spec.providerID,
-                    windowName: roleName,
-                    modelSelection: validatedModel
-                )
-                let created = try await TmuxWindowCreation.createWithResolvedProvider(
-                    request,
-                    core: core,
-                    tmux: tmuxService,
-                    expectedWorkspacePane: session.identity,
-                    windowName: roleName,
-                    creationID: record.creationID,
-                    extraLaunchEnvironment: workflowLaunchEnv,
-                    trustLease: launchTrustLease,
-                    beforeCreate: verifyBeforeLaunch
-                )
-                createdPaneID = created.paneID
-                createdServerID = session.identity.serverID
-                createdDir = verifiedDir
-                shortcutDefaults = newAgentModelShortcuts(
-                    pluginID: spec.pluginID,
-                    providerID: created.resolvedProviderID ?? spec.providerID,
-                    workingDirectory: verifiedDir
-                )
-            } else {
-                let prepared = try await RoomLaunchPreparation.prepare(
-                    path: resolved.workingDirectory,
-                    pluginID: spec.pluginID,
-                    requireAgentLaunch: true,
-                    core: core,
-                    providerID: spec.providerID,
-                    modelSelection: validatedModel
-                ).addingLaunchEnvironment(workflowLaunchEnv)
-                if let preparedDir = prepared.workingDirectory {
-                    try OrbieDirectoryGuard.validateNonOrbieLaunchDirectory(
-                        preparedDir,
-                        orbieDirectory: orbieDirectory,
-                        roleName: roleName
+                guard let paneForkSource = windowManager.paneStates[liveSource.paneID].flatMap(AgentForkSource.init(pane:)),
+                      paneForkSource.pluginID == spec.pluginID,
+                      paneForkSource.sessionID == liveSource.conversationID,
+                      paneForkSource.workspaceIdentity?.isSamePane(as: liveSource.workspacePane) == true else {
+                    throw AgentWorkflowError("\(roleName): The Fork source Agent '\(liveSource.displayName)' changed or its native conversation could not be verified.")
+                }
+                if spec.pluginID == "opencode" {
+                    let normSource = HostDirectoryPath.canonicalize(liveSource.workingDirectory)
+                    let normTarget = HostDirectoryPath.canonicalize(resolved.workingDirectory)
+                    guard normSource == normTarget else {
+                        throw AgentWorkflowError("\(roleName) (opencode): OpenCode Fork only supports the source Agent's current working directory.")
+                    }
+                }
+                var effectiveForkModelProviderID = spec.providerID
+                var effectiveForkModelWorkingDirectory: String? = resolved.workingDirectory
+                if effectiveForkModelProviderID == nil, spec.forkModelPolicy == .custom, spec.modelSelection != nil, core is any AgentProviderForking {
+                    if let sourceInvocation = try? await agentForkSourceInvocation(
+                        paneForkSource,
+                        scanMode: .fresh,
+                        includeLiveModels: false
+                    ) {
+                        effectiveForkModelProviderID = sourceInvocation.providerID
+                        // R8: Match preflight (`validateWorkflowAutoCreateRoles`) — avoid resolving
+                        // downstream directory project bindings when inheriting a live source's provider.
+                        effectiveForkModelWorkingDirectory = nil
+                    } else {
+                        effectiveForkModelWorkingDirectory = liveSource.workingDirectory
+                    }
+                }
+                let forkCustomModel: AgentModelSelection? = if spec.forkModelPolicy == .custom, let selection = spec.modelSelection {
+                    try await validateOrbieLaunchModel(
+                        pluginID: spec.pluginID,
+                        providerID: effectiveForkModelProviderID,
+                        workingDirectory: effectiveForkModelWorkingDirectory,
+                        selection: selection
                     )
-                }
-                shortcutDefaults = newAgentModelShortcuts(
-                    pluginID: spec.pluginID,
-                    providerID: spec.providerID,
-                    workingDirectory: prepared.workingDirectory ?? resolved.workingDirectory,
-                    prepared: prepared
-                )
-                try await verifyBeforeLaunch()
-                let launch = try tmuxService.agentLaunch(prepared)
-                let promptLaunch: TmuxService.AgentPromptLaunchContext? = if launch != nil, let directory = prepared.workingDirectory {
-                    .init(pluginID: spec.pluginID, mode: .fresh, directory: directory, trustLease: launchTrustLease)
                 } else {
                     nil
                 }
-                let created = try await tmuxService.createOrReuseDirectoryPane(
-                    workingDirectory: prepared.workingDirectory,
-                    preferredBaseName: resolved.roomName,
-                    width: 120,
-                    height: 40,
-                    runCommand: launch?.command,
-                    launchPayload: launch?.payload,
-                    firstWindowName: roleName,
-                    firstWindowTitleOrigin: .explicitManual,
-                    creationID: record.creationID,
-                    promptLaunch: promptLaunch,
-                    beforeCreate: verifyBeforeLaunch
+                let launchedModel = forkCustomModel == nil ? nil : spec.modelSelection
+                var workflowLaunchEnv: [String: String] = [:]
+                if
+                    let launchedModel,
+                    RoomLaunchPreparation.supportsPayloadShell(tmuxService.loginShellPath),
+                    let encoded = WorkflowProvisionedPaneLookup.encodeLaunchedModel(launchedModel) {
+                    workflowLaunchEnv[WorkflowProvisionedPaneLookup.launchIDEnvKey] = record.creationID.uuidString
+                    workflowLaunchEnv[WorkflowProvisionedPaneLookup.launchModelEnvKey] = encoded
+                }
+                // R5: Re-verify local Room membership immediately before native Fork copy and
+                // tmux launch, then re-verify Run authorization/controlRevision AFTER the async
+                // Room membership query returns so revocation during `verifyRoomWorkflowMembership`
+                // cannot proceed to native Fork dispatch.
+                let forkVerifyBeforeLaunch: @Sendable () async throws -> Void = { [self] in
+                    try await verifyBeforeLaunch()
+                    if verifyForkSourceRoomMembership, let roomID = run.definition.roomID {
+                        try await self.verifyRoomWorkflowMembership(
+                            roomID: roomID,
+                            members: [WorkspaceRoomMember(hostID: liveSource.hostID, paneID: liveSource.workspacePane.paneID)]
+                        )
+                        try await verifyBeforeLaunch()
+                    }
+                }
+                let walBlockedReason = "\(roleName): Native Fork copy started before this Host could confirm the result. Check saved conversations before creating another Fork manually."
+                let checkCopyStillAuthorized: @Sendable () throws -> Void = {
+                    guard writeAuthorization.isUnused else {
+                        throw AgentWorkflowError("The workflow is no longer authorized to start native Fork.")
+                    }
+                }
+                let clearMutatingCopyGuardOnRollback: @Sendable () async -> Void = { [agentWorkflowStore] in
+                    if let onForkCopyRolledBack {
+                        await onForkCopyRolledBack()
+                    } else if let agentWorkflowStore {
+                        try? await agentWorkflowStore.clearForkCopyBlocked(
+                            runID: run.id,
+                            roleID: roleID,
+                            expectedCreationID: record.creationID
+                        )
+                    }
+                }
+                let prepareForMutatingCopy: @Sendable () async throws -> Void = { [agentWorkflowStore] in
+                    if let onForkCopyStarting {
+                        try await onForkCopyStarting(walBlockedReason)
+                    } else if let agentWorkflowStore {
+                        try await agentWorkflowStore.recordForkCopyStartingIfActive(
+                            runID: run.id,
+                            roleID: roleID,
+                            expectedCreationID: record.creationID,
+                            expectedControlRevision: run.controlRevision ?? 0,
+                            now: Date(),
+                            reason: walBlockedReason
+                        )
+                    }
+                    // R5: Re-verify authorization and Room membership AFTER the async WAL
+                    // write completes (and synchronously confirm `writeAuthorization` is
+                    // still active); roll back the WAL guard if revoked during the write.
+                    do {
+                        try await forkVerifyBeforeLaunch()
+                        try checkCopyStillAuthorized()
+                    } catch {
+                        await clearMutatingCopyGuardOnRollback()
+                        throw error
+                    }
+                }
+                let forkResult = try await agentForkService.forkForWorkflow(
+                    source: paneForkSource,
+                    expectedWorkspacePane: liveSource.workspacePane,
+                    options: .init(
+                        creationID: record.creationID,
+                        workingDirectory: resolved.workingDirectory,
+                        targetSession: resolved.session,
+                        preferredRoomName: resolved.roomName,
+                        targetProviderID: spec.providerID,
+                        modelPolicy: spec.forkModelPolicy,
+                        modelSelection: forkCustomModel,
+                        extraLaunchEnvironment: workflowLaunchEnv,
+                        trustLease: launchTrustLease,
+                        verifyBeforeLaunch: forkVerifyBeforeLaunch,
+                        prepareForMutatingCopy: prepareForMutatingCopy,
+                        clearMutatingCopyGuardOnRollback: clearMutatingCopyGuardOnRollback,
+                        checkCopyStillAuthorized: checkCopyStillAuthorized,
+                        fallbackTitleName: fallbackTitle,
+                        extraPluginPlaceholderNames: placeholderNames
+                    )
                 )
-                createdPaneID = created.paneId
-                createdServerID = created.serverID
-                createdDir = prepared.workingDirectory
+                targetPaneID = forkResult.paneID
+                targetServerID = forkResult.serverID
+                if let createdSession = forkResult.createdSession {
+                    activeForkRecoverySession = createdSession
+                    do {
+                        try await onPaneCreated(forkResult.paneID, forkResult.serverID, forkResult.workingDirectory)
+                        if let onForkSessionCreated {
+                            try await onForkSessionCreated(createdSession)
+                        } else if let agentWorkflowStore {
+                            try await agentWorkflowStore.recordForkRecoverySession(
+                                runID: run.id,
+                                roleID: roleID,
+                                expectedCreationID: record.creationID,
+                                session: createdSession
+                            )
+                        }
+                    } catch {
+                        // R7: Never silently lose `createdSession` if either initial pane persistence
+                        // (`onPaneCreated`) or recovery-session persistence fails; surface as
+                        // `WorkflowForkCreatedSessionError` so Runner / DelegatedRuntime latches
+                        // and persists the anti-duplicate guard before pausing.
+                        throw AgentForkService.WorkflowForkCreatedSessionError(
+                            underlyingMessage: "Created forked session \(createdSession.sessionID), but saving its launch/recovery record failed (\(error.localizedDescription)).",
+                            createdSession: createdSession
+                        )
+                    }
+                } else {
+                    try await onPaneCreated(forkResult.paneID, forkResult.serverID, forkResult.workingDirectory)
+                }
+            } else {
+                let validatedModel: AgentModelSelection? = if let selection = spec.modelSelection {
+                    try await validateOrbieLaunchModel(
+                        pluginID: spec.pluginID,
+                        providerID: spec.providerID,
+                        workingDirectory: resolved.workingDirectory,
+                        selection: selection
+                    )
+                } else {
+                    nil
+                }
+                let launchedModel = validatedModel == nil ? nil : spec.modelSelection
+                var workflowLaunchEnv: [String: String] = [:]
+                if
+                    let launchedModel,
+                    RoomLaunchPreparation.supportsPayloadShell(tmuxService.loginShellPath),
+                    let encoded = WorkflowProvisionedPaneLookup.encodeLaunchedModel(launchedModel) {
+                    workflowLaunchEnv[WorkflowProvisionedPaneLookup.launchIDEnvKey] = record.creationID.uuidString
+                    workflowLaunchEnv[WorkflowProvisionedPaneLookup.launchModelEnvKey] = encoded
+                }
+                let shortcutDefaults: AgentModelShortcuts
+                let createdPaneID: String
+                let createdServerID: String
+                let createdDir: String?
+                try await verifyBeforeLaunch()
+                if let session = resolved.session {
+                    @Dependency(RoomDirectoryClient.self) var directories
+                    let verifiedDir: String
+                    do {
+                        verifiedDir = try await directories.resolve(resolved.workingDirectory)
+                    } catch {
+                        throw AgentWorkflowError("\(roleName): The pinned start directory is unavailable (\(error.localizedDescription)).")
+                    }
+                    try OrbieDirectoryGuard.validateNonOrbieLaunchDirectory(
+                        verifiedDir,
+                        orbieDirectory: orbieDirectory,
+                        roleName: roleName
+                    )
+                    // D1: Omit explicit windowName so Auto-created tabs use default
+                    // placeholder titles and remain eligible for AgentTabAutoTitle sync.
+                    let request = CreateTmuxWindow(
+                        sessionName: session.sessionName,
+                        workingDirectory: verifiedDir,
+                        pluginID: spec.pluginID,
+                        providerID: spec.providerID,
+                        windowName: nil,
+                        modelSelection: validatedModel
+                    )
+                    let created = try await TmuxWindowCreation.createWithResolvedProvider(
+                        request,
+                        core: core,
+                        tmux: tmuxService,
+                        expectedWorkspacePane: session.identity,
+                        windowName: nil,
+                        fallbackWindowName: fallbackTitle,
+                        extraPluginPlaceholderNames: placeholderNames,
+                        creationID: record.creationID,
+                        extraLaunchEnvironment: workflowLaunchEnv,
+                        trustLease: launchTrustLease,
+                        beforeCreate: verifyBeforeLaunch
+                    )
+                    createdPaneID = created.paneID
+                    createdServerID = session.identity.serverID
+                    createdDir = verifiedDir
+                    shortcutDefaults = newAgentModelShortcuts(
+                        pluginID: spec.pluginID,
+                        providerID: created.resolvedProviderID ?? spec.providerID,
+                        workingDirectory: verifiedDir
+                    )
+                } else {
+                    let prepared = try await RoomLaunchPreparation.prepare(
+                        path: resolved.workingDirectory,
+                        pluginID: spec.pluginID,
+                        requireAgentLaunch: true,
+                        core: core,
+                        providerID: spec.providerID,
+                        modelSelection: validatedModel
+                    ).addingLaunchEnvironment(workflowLaunchEnv)
+                    if let preparedDir = prepared.workingDirectory {
+                        try OrbieDirectoryGuard.validateNonOrbieLaunchDirectory(
+                            preparedDir,
+                            orbieDirectory: orbieDirectory,
+                            roleName: roleName
+                        )
+                    }
+                    shortcutDefaults = newAgentModelShortcuts(
+                        pluginID: spec.pluginID,
+                        providerID: spec.providerID,
+                        workingDirectory: prepared.workingDirectory ?? resolved.workingDirectory,
+                        prepared: prepared
+                    )
+                    try await verifyBeforeLaunch()
+                    let launch = try tmuxService.agentLaunch(prepared)
+                    let promptLaunch: TmuxService.AgentPromptLaunchContext? = if launch != nil, let directory = prepared.workingDirectory {
+                        .init(pluginID: spec.pluginID, mode: .fresh, directory: directory, trustLease: launchTrustLease)
+                    } else {
+                        nil
+                    }
+                    // D1: Derive default placeholder title + auto-eligible origin instead of roleName.
+                    let initialTitle = AgentTabAutoTitle.resolvedInitialWindowTitle(
+                        explicitName: nil,
+                        launch: prepared.launch,
+                        fallbackName: fallbackTitle,
+                        extraPluginNames: placeholderNames
+                    )
+                    let created = try await tmuxService.createOrReuseDirectoryPane(
+                        workingDirectory: prepared.workingDirectory,
+                        preferredBaseName: resolved.roomName,
+                        width: 120,
+                        height: 40,
+                        runCommand: launch?.command,
+                        launchPayload: launch?.payload,
+                        firstWindowName: initialTitle.name ?? fallbackTitle,
+                        firstWindowTitleOrigin: initialTitle.origin,
+                        creationID: record.creationID,
+                        promptLaunch: promptLaunch,
+                        beforeCreate: verifyBeforeLaunch
+                    )
+                    createdPaneID = created.paneId
+                    createdServerID = created.serverID
+                    createdDir = prepared.workingDirectory
+                }
+                _ = await tmuxService.refreshPanes()
+                if let captured = try? await tmuxService.captureWorkspacePane(target: createdPaneID), captured.identity.serverID == createdServerID {
+                    agentModelPreferences.initialize(.init(pane: captured.identity, defaults: shortcutDefaults), hostID: "local")
+                    await connectedViewerManager?.pushSessionStateToAll()
+                }
+                targetPaneID = createdPaneID
+                targetServerID = createdServerID
+                try await onPaneCreated(createdPaneID, createdServerID, createdDir)
             }
-            _ = await tmuxService.refreshPanes()
-            if let captured = try? await tmuxService.captureWorkspacePane(target: createdPaneID), captured.identity.serverID == createdServerID {
-                agentModelPreferences.initialize(.init(pane: captured.identity, defaults: shortcutDefaults), hostID: "local")
-                await connectedViewerManager?.pushSessionStateToAll()
-            }
-            targetPaneID = createdPaneID
-            targetServerID = createdServerID
-            try await onPaneCreated(createdPaneID, createdServerID, createdDir)
+        } else if spec.effectiveMode == .fork, activeForkRecoverySession == nil, let blockedReason = record.forkCopyBlockedReason {
+            // R7: Refuse to adopt a surviving forked pane across a restart/retry when only the
+            // write-ahead copy guard exists and the expected child session ID was never recorded;
+            // otherwise a switched conversation in that pane could be bound and clear the guard.
+            let prefix = "\(roleName): Found an existing forked tab, but its expected child session ID was never recorded."
+            let reason = blockedReason.hasPrefix(prefix)
+                ? blockedReason
+                : "\(prefix) Verify the tab manually before continuing. (\(blockedReason))"
+            throw AgentForkService.WorkflowForkOutcomeUnknownError(reason: reason)
         }
 
         guard let paneID = targetPaneID, let serverID = targetServerID else {
@@ -721,6 +1162,34 @@ extension AppCoordinator {
         let expected = AgentWorkflowCreatedAgent(paneID: paneID, scope: .init(hostID: hostID, serverID: serverID), pluginID: spec.pluginID)
         let deadline = Date().addingTimeInterval(45)
         var startupReadiness = AgentStartupComposerSettleTracker(delay: readyComposerSettleDelay)
+        // R1: Preserve previously observed process provenance when adopting the same pane across
+        // retries; start fresh when Fresh legitimately recreated a new pane after the old one exited.
+        var observedRuntimeID = createdNewPane ? nil : record.observedProcessRuntimeID
+        func persistObservedProcess(_ runtimeID: String) async {
+            guard !runtimeID.isEmpty, observedRuntimeID == nil else { return }
+            observedRuntimeID = runtimeID
+            if let onProcessObserved {
+                await onProcessObserved(runtimeID)
+            } else {
+                try? await agentWorkflowStore?.recordObservedProvisionedProcessIfLaunching(
+                    runID: run.id,
+                    roleID: roleID,
+                    expectedCreationID: record.creationID,
+                    processRuntimeID: runtimeID
+                )
+            }
+        }
+        func persistProcessChanged() async {
+            if let onProcessChanged {
+                await onProcessChanged()
+            } else {
+                try? await agentWorkflowStore?.markProvisionedRoleProcessChanged(
+                    runID: run.id,
+                    roleID: roleID,
+                    expectedCreationID: record.creationID
+                )
+            }
+        }
         var lastIssue: String?
         while Date() < deadline {
             try Task.checkCancellation()
@@ -729,13 +1198,20 @@ extension AppCoordinator {
             do {
                 entries = try await service.refreshInstancesCatalogEntries()
             } catch let changed as AgentWorkflowCatalogChanged {
-                if
-                    let observed = changed.observedByPane[paneID],
-                    startupReadiness.recordObservedProcess(
-                        processID: observed.processID,
-                        processRuntimeID: observed.processRuntimeID
-                    ) == .processChanged {
-                    throw AgentWorkflowError("\(roleName): The newly created Agent process changed before becoming ready. Check its tab, then click Continue.")
+                if let observed = changed.observedByPane[paneID] {
+                    if let expected = observedRuntimeID, !observed.processRuntimeID.isEmpty, observed.processRuntimeID != expected {
+                        await persistProcessChanged()
+                        throw AgentWorkflowError("\(roleName): The newly created Agent process changed before becoming ready. Check its tab, then click Continue.")
+                    }
+                    await persistObservedProcess(observed.processRuntimeID)
+                    if
+                        startupReadiness.recordObservedProcess(
+                            processID: observed.processID,
+                            processRuntimeID: observed.processRuntimeID
+                        ) == .processChanged {
+                        await persistProcessChanged()
+                        throw AgentWorkflowError("\(roleName): The newly created Agent process changed before becoming ready. Check its tab, then click Continue.")
+                    }
                 }
                 startupReadiness.reset()
                 lastIssue = "Re-verifying the Agent's startup state."
@@ -745,7 +1221,29 @@ extension AppCoordinator {
             }
             if let entry = entries.first(where: { expected.matches($0.instance) }) {
                 let match = entry.instance
-                let hasConversation = !match.conversationID.isEmpty || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: match.pluginID)
+                if match.capabilityIssue == nil {
+                    if let expected = observedRuntimeID, !match.processRuntimeID.isEmpty, match.processRuntimeID != expected {
+                        await persistProcessChanged()
+                        throw AgentWorkflowError("\(roleName): The newly created Agent process changed before becoming ready. Check its tab, then click Continue.")
+                    }
+                    await persistObservedProcess(match.processRuntimeID)
+                }
+                // R7: When native Fork already materialized a child session, require the ready
+                // process to open that exact session and reject a switched conversation without
+                // clearing persisted recovery evidence.
+                if let recovery = activeForkRecoverySession, !recovery.sessionID.isEmpty {
+                    if !match.conversationID.isEmpty, match.conversationID != recovery.sessionID {
+                        throw AgentForkService.WorkflowForkCreatedSessionError(
+                            underlyingMessage: "\(roleName): The forked tab opened conversation '\(match.conversationID)' instead of the created fork session '\(recovery.sessionID)'.",
+                            createdSession: recovery
+                        )
+                    }
+                }
+                let hasConversation: Bool = if let recovery = activeForkRecoverySession, !recovery.sessionID.isEmpty {
+                    match.conversationID == recovery.sessionID
+                } else {
+                    !match.conversationID.isEmpty || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: match.pluginID)
+                }
                 let readyForProvision = match.capabilityIssue == nil && match.readiness == .ready && hasConversation && (match.capabilities?.maximumInputBytes ?? 0) > 0
                 let observedReadiness: AgentWorkflowReadiness = readyForProvision ? .ready : .unavailable
                 switch startupReadiness.observeForReadinessWait(
@@ -756,6 +1254,7 @@ extension AppCoordinator {
                     canPinProcess: match.capabilityIssue == nil
                 ) {
                 case .processChanged:
+                    await persistProcessChanged()
                     throw AgentWorkflowError("\(roleName): The newly created Agent process changed before becoming ready. Check its tab, then click Continue.")
                 case .settled:
                     try AgentWorkflowExecution.verifyPinnedDirectory(
@@ -787,6 +1286,12 @@ extension AppCoordinator {
                 if
                     tmuxService.hasAuthoritativePaneSnapshot,
                     !WorkflowProvisionedPaneLookup.paneExists(paneID, serverID: serverID, in: tmuxService.panes) {
+                    if let recovery = activeForkRecoverySession {
+                        throw AgentForkService.WorkflowForkCreatedSessionError(
+                            underlyingMessage: "\(roleName): The newly created Agent tab closed before becoming ready.",
+                            createdSession: recovery
+                        )
+                    }
                     throw AgentWorkflowError("\(roleName): The newly created Agent tab closed before becoming ready.")
                 }
             }
@@ -797,6 +1302,68 @@ extension AppCoordinator {
         }
         let detail = lastIssue.map { " (\($0))" } ?? ""
         throw AgentWorkflowError("\(roleName): Created \(spec.pluginID) tab in \(paneID), but the Agent is not ready yet\(detail). Complete any login or trust prompt in its terminal, then click Continue.")
+    }
+
+    private func resolveLiveForkSourceInstance(
+        run: AgentWorkflowRun,
+        roleID: UUID,
+        roleName: String,
+        spec: AgentWorkflowAgentLaunchSpec,
+        localHostID: UUID,
+        verifyRoomMembership: Bool = true
+    ) async throws -> AgentWorkflowInstance {
+        guard let forkSource = spec.forkSource else {
+            throw AgentWorkflowError("\(roleName): Missing Fork source configuration.")
+        }
+        guard let service = agentWorkflowService else {
+            throw AgentWorkflowError("Workflow service is unavailable while resolving Fork source for \(roleName).")
+        }
+        let catalog = try await service.refreshInstancesCatalog()
+        let live: AgentWorkflowInstance
+        switch forkSource {
+        case let .role(sourceRoleID):
+            guard let bound = run.definition.instance(for: sourceRoleID, in: run.instances) else {
+                throw AgentWorkflowError("\(roleName): The upstream Fork source role has not been provisioned yet.")
+            }
+            guard bound.hostID == localHostID else {
+                throw AgentWorkflowError("\(roleName): Fork source role must run on the same Host.")
+            }
+            guard let matched = catalog.first(where: { $0.agentID == bound.agentID && $0.pluginID == spec.pluginID }) else {
+                throw AgentWorkflowError("\(roleName): The Fork source role Agent '\(bound.displayName)' is no longer running.")
+            }
+            guard matched.matchesProcess(bound) else {
+                throw AgentWorkflowError("\(roleName): The Fork source role Agent '\(bound.displayName)' restarted before Fork. Check its tab before continuing.")
+            }
+            guard AgentForkSource.isValidSessionID(matched.conversationID, pluginID: matched.pluginID) else {
+                throw AgentWorkflowError("\(roleName): The Fork source role Agent '\(matched.displayName)' does not have a verified native conversation yet.")
+            }
+            if !bound.conversationID.isEmpty, matched.conversationID != bound.conversationID {
+                throw AgentWorkflowError("\(roleName): The Fork source role Agent '\(matched.displayName)' switched conversations before Fork. Check its tab before continuing.")
+            }
+            live = matched
+
+        case let .agent(target):
+            guard target.hostID == localHostID else {
+                throw AgentWorkflowError("\(roleName): Fork source Agent must be on the same Host.")
+            }
+            guard let matched = catalog.first(where: { $0.agentID == target.agentID && $0.pluginID == spec.pluginID }) else {
+                throw AgentWorkflowError("\(roleName): The Fork source Agent is no longer running.")
+            }
+            guard let pinned = run.pinnedForkSources?[roleID] else {
+                throw AgentWorkflowError("\(roleName): The Start-time Fork source identity was not pinned for this run. Start a new run.")
+            }
+            guard pinned.matches(matched) else {
+                throw AgentWorkflowError("\(roleName): The Fork source Agent '\(matched.displayName)' restarted or switched conversations since the workflow started. Start a new run or verify the source Agent.")
+            }
+            live = matched
+        }
+        if verifyRoomMembership, let roomID = run.definition.roomID {
+            try await verifyRoomWorkflowMembership(
+                roomID: roomID,
+                members: [WorkspaceRoomMember(hostID: live.hostID, paneID: live.workspacePane.paneID)]
+            )
+        }
+        return live
     }
 
     private func lookupExistingWorkflowPane(
@@ -826,9 +1393,10 @@ extension AppCoordinator {
             ?? run.definition.name.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
             ?? roleName
         let pinnedDir = run.pinnedAutoCreateDirectories?[roleID]?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
-        let explicitDir = pinnedDir
-            ?? spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
-            ?? run.definition.normalizedWorkingDirectoryInput
+        let explicitSpecDir = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        let workflowTargetDir = run.definition.normalizedWorkingDirectoryInput
+        let pinnedOrSpecDir = pinnedDir ?? explicitSpecDir
+        let explicitDir = pinnedOrSpecDir ?? workflowTargetDir
         func sessionIfSameDirectory(
             pane: PaneInfo,
             identity: WorkspacePaneIdentity,
@@ -846,6 +1414,34 @@ extension AppCoordinator {
         }
         switch spec.destination {
         case .followBoundRole:
+            if spec.effectiveMode == .fork,
+               case let .role(sourceRoleID) = spec.forkSource,
+               let sourceBound = run.definition.instance(for: sourceRoleID, in: run.instances) {
+                let targetDir = pinnedOrSpecDir ?? sourceBound.workingDirectory
+                if
+                    let pane = livePanes.first(where: {
+                        $0.workspaceIdentity?.serverID == sourceBound.workspacePane.serverID
+                            && $0.workspaceIdentity?.sessionID == sourceBound.workspacePane.sessionID
+                    }),
+                    let identity = pane.workspaceIdentity {
+                    return (sessionIfSameDirectory(pane: pane, identity: identity, targetDirectory: targetDir), targetDir, defaultRoomName)
+                }
+                return (nil, targetDir, defaultRoomName)
+            }
+            if spec.effectiveMode == .fork,
+               let pinned = run.pinnedForkSources?[roleID] {
+                let targetDir = pinnedOrSpecDir ?? pinned.workingDirectory
+                if
+                    let pinnedWorkspace = pinned.workspacePane,
+                    let pane = livePanes.first(where: {
+                        $0.workspaceIdentity?.serverID == pinnedWorkspace.serverID
+                            && $0.workspaceIdentity?.sessionID == pinnedWorkspace.sessionID
+                    }),
+                    let identity = pane.workspaceIdentity {
+                    return (sessionIfSameDirectory(pane: pane, identity: identity, targetDirectory: targetDir), targetDir, defaultRoomName)
+                }
+                return (nil, targetDir, defaultRoomName)
+            }
             switch run.definition.followDestinationSource(for: roleID, in: run.instances) {
             case let .boundInstance(bound):
                 let targetDir = explicitDir ?? bound.workingDirectory
@@ -890,11 +1486,28 @@ extension AppCoordinator {
                 let identity = pane.workspaceIdentity else {
                 throw AgentWorkflowError("\(roleName): The configured Room is no longer available.")
             }
-            let effectiveDir = explicitDir ?? pane.currentPath
+            let effectiveDir = spec.effectiveMode == .fork
+                ? (pinnedOrSpecDir ?? pane.currentPath)
+                : (explicitDir ?? pane.currentPath)
             let resolvedSession = sessionIfSameDirectory(pane: pane, identity: identity, targetDirectory: effectiveDir)
             return (resolvedSession, effectiveDir, resolvedSession == nil ? defaultRoomName : pane.sessionName)
         case .newRoom:
-            guard let dir = explicitDir else {
+            let forkSourceDir: String? = if spec.effectiveMode == .fork {
+                switch spec.forkSource {
+                case let .role(sourceRoleID):
+                    run.definition.instance(for: sourceRoleID, in: run.instances)?.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+                case .agent:
+                    run.pinnedForkSources?[roleID]?.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+                case nil:
+                    nil
+                }
+            } else {
+                nil
+            }
+            let chosenDir = spec.effectiveMode == .fork
+                ? (pinnedOrSpecDir ?? forkSourceDir ?? workflowTargetDir)
+                : explicitDir
+            guard let dir = chosenDir else {
                 throw AgentWorkflowError("\(roleName): A working directory is required for a new Room.")
             }
             return (nil, dir, defaultRoomName)
@@ -988,6 +1601,7 @@ package enum WorkflowProvisionedPaneLookup {
                 creationMatches.append(.init(paneID: paneID, serverID: serverID, workingDirectory: dir))
             }
             if
+                rowCreationID.isEmpty,
                 let savedPaneID, let savedServerID,
                 paneID == savedPaneID, serverID == savedServerID,
                 seenSavedKeys.insert(key).inserted {

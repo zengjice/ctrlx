@@ -436,7 +436,7 @@ struct AgentWorkflowRequestTests {
             pages += 1
             offset = page.nextOffset
         }
-        #expect(received == 42 && pages > 1)
+        #expect(received == 42 + AgentWorkflowScenario.allCases.count && pages > 1)
     }
 
     @Test(arguments: [false, true])

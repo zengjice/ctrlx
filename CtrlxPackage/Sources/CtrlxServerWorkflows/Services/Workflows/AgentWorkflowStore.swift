@@ -317,6 +317,64 @@ extension PluginWorkflowEvent {
     }
 }
 
+/// Durable auto-recycle task persisted independently of `runs` so Host restarts,
+/// `deleteRun`, concurrent End while launching, and offline Participant Hosts
+/// never orphan or lose pending auto-recycle cleanup (D2).
+package struct AgentWorkflowPendingRecycle: Codable, Equatable, Sendable {
+    package let runID: UUID
+    package let roleID: UUID
+    package let roleName: String
+    package let creationID: UUID
+    package let hostID: UUID
+    package var roomID: UUID?
+    package let pluginID: String
+    package var paneID: String?
+    package var serverID: String?
+    package var boundAgentID: AgentID?
+    package var boundProcessRuntimeID: String?
+    package var boundConversationID: String?
+    package var humanTakenOver: Bool?
+    package var startedAt: Date?
+    package let enqueuedAt: Date
+    package var retryCount: Int?
+
+    package init(
+        runID: UUID,
+        roleID: UUID,
+        roleName: String,
+        creationID: UUID,
+        hostID: UUID,
+        roomID: UUID? = nil,
+        pluginID: String,
+        paneID: String? = nil,
+        serverID: String? = nil,
+        boundAgentID: AgentID? = nil,
+        boundProcessRuntimeID: String? = nil,
+        boundConversationID: String? = nil,
+        humanTakenOver: Bool? = nil,
+        startedAt: Date? = nil,
+        enqueuedAt: Date,
+        retryCount: Int? = nil
+    ) {
+        self.runID = runID
+        self.roleID = roleID
+        self.roleName = roleName
+        self.creationID = creationID
+        self.hostID = hostID
+        self.roomID = roomID
+        self.pluginID = pluginID
+        self.paneID = paneID
+        self.serverID = serverID
+        self.boundAgentID = boundAgentID
+        self.boundProcessRuntimeID = boundProcessRuntimeID
+        self.boundConversationID = boundConversationID
+        self.humanTakenOver = humanTakenOver
+        self.startedAt = startedAt
+        self.enqueuedAt = enqueuedAt
+        self.retryCount = retryCount
+    }
+}
+
 package struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     package static let currentSchemaVersion = 18
     package var schemaVersion = Self.currentSchemaVersion
@@ -335,6 +393,54 @@ package struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         }
         return instances + remote.values.flatMap { $0 }
     }
+    /// Unified Host-side definition list combining user-saved configurations
+    /// (first, preserving pagination priority) with dynamically synthesized
+    /// read-only built-in preset configurations (D5). Built-ins are never written
+    /// to `ledger.json`.
+    package var allDefinitions: [AgentWorkflowDefinition] {
+        definitions + AgentWorkflowScenario.builtInDefinitions(hostID: hostID)
+    }
+
+    /// Unified Host-side definition lookup covering both saved user definitions
+    /// and dynamically synthesized built-in presets (D5).
+    package func definition(id: UUID) -> AgentWorkflowDefinition? {
+        if let saved = definitions.first(where: { $0.id == id }) {
+            return saved
+        }
+        return AgentWorkflowScenario.builtIn(id: id).flatMap { try? $0.builtInDefinition(hostID: hostID) }
+    }
+
+    /// Resolves a start-time definition, expanding built-in preset options and
+    /// optional start-time Room scope without mutating any built-in definition (D5/D6).
+    package func resolvedStartDefinition(
+        id: UUID,
+        expectedRevision: Int,
+        presetOptions: AgentWorkflowPresetOptions?,
+        startRoomID: UUID?
+    ) throws -> (definition: AgentWorkflowDefinition, normalizedPresetOptions: AgentWorkflowPresetOptions?, normalizedStartRoomID: UUID?) {
+        guard let base = definition(id: id), base.revision == expectedRevision else {
+            throw AgentWorkflowError("The workflow changed. Reload before starting.")
+        }
+        if base.isReadOnlyBuiltIn {
+            guard let scenario = base.builtInScenario else {
+                throw AgentWorkflowError("This built-in workflow configuration is unavailable.")
+            }
+            let normalizedOptions = try presetOptions?.normalized(for: scenario)
+            var expanded = try scenario.builtInDefinition(hostID: hostID, options: normalizedOptions)
+            if let startRoomID {
+                expanded.roomID = startRoomID
+            }
+            return (expanded, normalizedOptions, startRoomID)
+        }
+        if let presetOptions, !presetOptions.isEmpty {
+            throw AgentWorkflowError("Preset options are only supported for built-in workflow configurations.")
+        }
+        if startRoomID != nil {
+            throw AgentWorkflowError("Start-time Room selection is only supported for built-in workflow configurations.")
+        }
+        return (base, nil, nil)
+    }
+
     package var attachments: [AgentWorkflowAttachment]?
     package var bridgeEvidence: [AgentWorkflowBridgeEvidence]?
     package var retainedRunIDs: [UUID]?
@@ -352,6 +458,13 @@ package struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     package var startAllowDirectoryMismatch: [UUID: Bool]?
     /// Confirmed directory fingerprint supplied by UI at start time for idempotent retries.
     package var startConfirmedDirectoryFingerprints: [UUID: String]?
+    /// Normalized built-in preset options supplied at start time for idempotent retries (D6).
+    package var startPresetOptions: [UUID: AgentWorkflowPresetOptions]?
+    /// Start-time Room ID supplied when starting a built-in preset in a Room (D6).
+    package var startRoomIDs: [UUID: UUID]?
+    /// Durable auto-recycle queue independent of `runs` so cleanup survives `deleteRun`,
+    /// Host restarts, and offline Participant Hosts (D2).
+    package var pendingAutoRecycles: [AgentWorkflowPendingRecycle]?
     /// Durable remote reservation releases awaiting Participant Host confirmation (`runID -> [hostID]`),
     /// surviving `deleteRun` and Coordinator restarts so remote Agents are never leaked (#8b).
     package var pendingRemoteReleases: [UUID: [UUID]]?
@@ -672,13 +785,19 @@ package struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         roleBindings: [UUID: AgentWorkflowTarget]?, roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil,
         expectedInstances: [UUID: AgentWorkflowInstance]?,
         notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil,
-        allowDirectoryMismatch: Bool? = nil, confirmedDirectoryFingerprint: String? = nil
+        allowDirectoryMismatch: Bool? = nil, confirmedDirectoryFingerprint: String? = nil,
+        presetOptions: AgentWorkflowPresetOptions? = nil, startRoomID: UUID? = nil
     ) throws -> AgentWorkflowRun? {
         guard let run = runs.first(where: { $0.id == requestID }) else { return nil }
         let normalizedAdditional = AgentWorkflowStore.normalizedAttachmentIDs(additionalAttachmentIDs)
         let normalizedSpecs = roleLaunchSpecs?.isEmpty == true ? nil : roleLaunchSpecs
         let normalizedAllowMismatch = allowDirectoryMismatch == true
         let normalizedFingerprint = try AgentWorkflowStore.normalizedDirectoryFingerprint(confirmedDirectoryFingerprint)
+        let normalizedOptions: AgentWorkflowPresetOptions? = if let scenario = AgentWorkflowScenario.builtIn(id: definitionID) {
+            try presetOptions?.normalized(for: scenario)
+        } else {
+            presetOptions?.isEmpty == false ? presetOptions : nil
+        }
         guard
             run.definition.id == definitionID, run.definition.revision == revision,
             initialInput == nil
@@ -689,6 +808,8 @@ package struct AgentWorkflowArchive: Codable, Equatable, Sendable {
             startLaunchSpecs?[requestID] == normalizedSpecs,
             (startAllowDirectoryMismatch?[requestID] ?? false) == normalizedAllowMismatch,
             startConfirmedDirectoryFingerprints?[requestID] == normalizedFingerprint,
+            startPresetOptions?[requestID] == normalizedOptions,
+            startRoomIDs?[requestID] == startRoomID,
             roleBindings?.allSatisfy({ run.definition.agentTargets?[$0.key]?.agentID == $0.value.agentID }) ?? true else {
             throw AgentWorkflowError("This request ID already belongs to a different workflow start.")
         }
@@ -1965,6 +2086,9 @@ package actor AgentWorkflowStore {
         expectedRevision: Int?,
         clearWorkingDirectory: Bool? = nil
     ) throws -> AgentWorkflowDefinition {
+        guard !AgentWorkflowScenario.isBuiltInDefinitionID(definition.id), definition.isBuiltIn != true else {
+            throw AgentWorkflowError("Built-in workflow configurations are read-only. Duplicate this workflow to customize it.")
+        }
         var updated = try load()
         guard definition.hostID == hostID else { throw AgentWorkflowError("This workflow belongs to a different Host.") }
         let (normalizedDefinition, clearedByBlank) = definition.normalizingWorkingDirectoryForSave()
@@ -2002,6 +2126,9 @@ package actor AgentWorkflowStore {
     }
 
     package func deleteDefinition(id: UUID, expectedRevision: Int) throws {
+        guard !AgentWorkflowScenario.isBuiltInDefinitionID(id) else {
+            throw AgentWorkflowError("Built-in workflow configurations cannot be deleted.")
+        }
         var updated = try load()
         guard
             let index = updated.definitions.firstIndex(where: { $0.id == id }),
@@ -2060,7 +2187,9 @@ package actor AgentWorkflowStore {
         homeDirectoriesByHostID: [UUID: String] = [:],
         allowDirectoryMismatch: Bool? = nil,
         confirmedDirectoryFingerprint: String? = nil,
-        forbiddenAutoCreateDirectory: String? = nil
+        forbiddenAutoCreateDirectory: String? = nil,
+        presetOptions: AgentWorkflowPresetOptions? = nil,
+        startRoomID: UUID? = nil
     ) throws -> AgentWorkflowRun {
         var updated = try load()
         let normalizedAdditional = Self.normalizedAttachmentIDs(additionalAttachmentIDs)
@@ -2074,12 +2203,29 @@ package actor AgentWorkflowStore {
                 notifyOnAgentCompletion: notifyOnAgentCompletion,
                 additionalAttachmentIDs: normalizedAdditional,
                 allowDirectoryMismatch: allowDirectoryMismatch,
-                confirmedDirectoryFingerprint: normalizedFingerprint
+                confirmedDirectoryFingerprint: normalizedFingerprint,
+                presetOptions: presetOptions,
+                startRoomID: startRoomID
             ) {
             return existing
         }
-        guard var definition = updated.definitions.first(where: { $0.id == definitionID }), definition.revision == expectedRevision else {
-            throw AgentWorkflowError("The workflow changed. Reload before starting.")
+        var (definition, normalizedPresetOptions, normalizedStartRoomID) = try updated.resolvedStartDefinition(
+            id: definitionID,
+            expectedRevision: expectedRevision,
+            presetOptions: presetOptions,
+            startRoomID: startRoomID
+        )
+        if let normalizedPresetOptions {
+            if updated.startPresetOptions == nil {
+                updated.startPresetOptions = [:]
+            }
+            updated.startPresetOptions?[requestID] = normalizedPresetOptions
+        }
+        if let normalizedStartRoomID {
+            if updated.startRoomIDs == nil {
+                updated.startRoomIDs = [:]
+            }
+            updated.startRoomIDs?[requestID] = normalizedStartRoomID
         }
         if let initialInput {
             guard normalizedAdditional == nil else {
@@ -2159,8 +2305,27 @@ package actor AgentWorkflowStore {
             homeDirectoriesByHostID: homeDirectoriesByHostID
         )
         var pinnedAutoCreateDirectories: [UUID: String] = [:]
+        var pinnedForkSources: [UUID: AgentWorkflowPinnedForkSource] = [:]
         for role in definition.agents where instanceIDs.contains(role.id) && definition.agentLaunchSpecs?[role.id] != nil {
-            let specHostID = definition.agentLaunchSpecs?[role.id]?.hostID ?? hostID
+            let spec = definition.agentLaunchSpecs?[role.id]
+            let specHostID = spec?.hostID ?? hostID
+            if let spec, spec.effectiveMode == .fork, case let .agent(target) = spec.forkSource {
+                guard target.hostID == specHostID else {
+                    throw AgentWorkflowStartRejection("\(role.name): Fork source Agent must belong to the same Host as this auto-created role.")
+                }
+                guard let liveSource = instancesForDirectoryCheck.first(where: {
+                    $0.agentID == target.agentID && $0.pluginID == spec.pluginID
+                }) else {
+                    throw AgentWorkflowStartRejection("\(role.name): The selected Fork source Agent is no longer available. Refresh Agents and try again.")
+                }
+                guard
+                    liveSource.processID > 1,
+                    !liveSource.processRuntimeID.isEmpty,
+                    AgentForkSource.isValidSessionID(liveSource.conversationID, pluginID: liveSource.pluginID) else {
+                    throw AgentWorkflowStartRejection("\(role.name): Fork source '\(liveSource.displayName)' does not have a verified native conversation yet.")
+                }
+                pinnedForkSources[role.id] = AgentWorkflowPinnedForkSource(liveSource)
+            }
             let roleHome = homeDirectoriesByHostID[specHostID] ?? (specHostID == hostID ? hostHomeDirectory : nil)
             guard
                 let rawDir = definition.resolvedWorkingDirectory(for: role.id, in: instancesForDirectoryCheck, sessionDirectories: sessionDirectories),
@@ -2186,7 +2351,9 @@ package actor AgentWorkflowStore {
             id: requestID,
             now: now,
             authorizationExpiresAt: authorizationExpiresAt,
-            pinnedAutoCreateDirectories: pinnedAutoCreateDirectories.isEmpty ? nil : pinnedAutoCreateDirectories
+            pinnedAutoCreateDirectories: pinnedAutoCreateDirectories.isEmpty ? nil : pinnedAutoCreateDirectories,
+            pinnedForkSources: pinnedForkSources.isEmpty ? nil : pinnedForkSources,
+            presetOptions: normalizedPresetOptions
         )
         // Check Agent support after readiness so a missing capability is not
         // misreported as an unsupported image. No run has been committed yet.
@@ -2330,9 +2497,13 @@ package actor AgentWorkflowStore {
         return execution.run
     }
 
-    /// Persists pane metadata for an in-flight provisioning record while the run still exists
-    /// and is non-terminal (including if paused after pane creation so Continue can adopt it).
-    /// Returns `false` if the run was deleted, ended, or no longer owns `expectedCreationID`.
+    /// Persists pane metadata for an in-flight provisioning record.
+    /// - When the run is still non-terminal, saves pane metadata on `run.provisionedRoles[roleID]`
+    ///   and returns `true`.
+    /// - When the run already ended or was deleted concurrently while the pane was launching (D2),
+    ///   records the newly created pane onto any matching `pendingAutoRecycles` queue entry (and
+    ///   the terminal run if still present) so auto-recycle can still close it safely, then returns
+    ///   `false` so provisioning stops waiting for readiness.
     @discardableResult
     package func recordProvisionedRolePaneIfActive(
         runID: UUID,
@@ -2343,12 +2514,29 @@ package actor AgentWorkflowStore {
         workingDirectory: String?
     ) throws -> Bool {
         var updated = try load()
+        var mutatedPendingRecycle = false
+        if var queue = updated.pendingAutoRecycles {
+            for idx in queue.indices where
+                queue[idx].runID == runID
+                    && queue[idx].roleID == roleID
+                    && queue[idx].creationID == expectedCreationID {
+                queue[idx].paneID = paneID
+                queue[idx].serverID = serverID
+                mutatedPendingRecycle = true
+            }
+            if mutatedPendingRecycle {
+                updated.pendingAutoRecycles = queue
+            }
+        }
         guard
             let index = updated.runs.firstIndex(where: { $0.id == runID }),
-            !updated.runs[index].status.isTerminal,
             updated.runs[index].provisionedRoles?[roleID]?.creationID == expectedCreationID else {
+            if mutatedPendingRecycle {
+                try commit(updated)
+            }
             return false
         }
+        let isTerminal = updated.runs[index].status.isTerminal
         var execution = try AgentWorkflowExecution(validating: updated.runs[index])
         try execution.recordProvisionedRolePane(
             roleID: roleID,
@@ -2358,7 +2546,268 @@ package actor AgentWorkflowStore {
         )
         updated.runs[index] = execution.run
         try commit(updated)
+        return !isTerminal
+    }
+
+    package func recordObservedProvisionedProcessIfLaunching(
+        runID: UUID,
+        roleID: UUID,
+        expectedCreationID: UUID,
+        processRuntimeID: String
+    ) throws {
+        guard !processRuntimeID.isEmpty else { return }
+        var updated = try load()
+        guard
+            let index = updated.runs.firstIndex(where: { $0.id == runID }),
+            !updated.runs[index].status.isTerminal,
+            updated.runs[index].provisionedRoles?[roleID]?.creationID == expectedCreationID,
+            updated.runs[index].provisionedRoles?[roleID]?.observedProcessRuntimeID == nil else {
+            return
+        }
+        var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+        execution.recordObservedProvisionedProcess(roleID: roleID, processRuntimeID: processRuntimeID)
+        updated.runs[index] = execution.run
+        try commit(updated)
+    }
+
+    package func markProvisionedRoleProcessChanged(
+        runID: UUID,
+        roleID: UUID,
+        expectedCreationID: UUID
+    ) throws {
+        var updated = try load()
+        var changed = false
+        let reason = "Kept open because the Agent process changed during startup."
+        if var queue = updated.pendingAutoRecycles {
+            let before = queue.count
+            queue.removeAll { $0.runID == runID && $0.roleID == roleID && $0.creationID == expectedCreationID }
+            if queue.count != before {
+                updated.pendingAutoRecycles = queue.isEmpty ? nil : queue
+                changed = true
+            }
+        }
+        if
+            let index = updated.runs.firstIndex(where: { $0.id == runID }),
+            updated.runs[index].provisionedRoles?[roleID]?.creationID == expectedCreationID,
+            updated.runs[index].provisionedRoles?[roleID]?.recycleStatus == nil {
+            var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+            execution.recordRecycleOutcome(roleID: roleID, status: .skipped, detail: reason)
+            updated.runs[index] = execution.run
+            changed = true
+        }
+        if changed {
+            try commit(updated)
+        }
+    }
+
+    package func recordForkRecoverySession(
+        runID: UUID,
+        roleID: UUID,
+        expectedCreationID: UUID,
+        session: AgentWorkflowForkRecoverySession
+    ) throws {
+        var updated = try load()
+        guard
+            let index = updated.runs.firstIndex(where: { $0.id == runID }),
+            !updated.runs[index].status.isTerminal,
+            updated.runs[index].provisionedRoles?[roleID]?.creationID == expectedCreationID else {
+            return
+        }
+        var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+        try execution.recordForkRecoverySession(roleID: roleID, session: session)
+        updated.runs[index] = execution.run
+        try commit(updated)
+    }
+
+    package enum ProvisionedForkGuard: Sendable, Equatable {
+        case recoverySession(AgentWorkflowForkRecoverySession)
+        case copyBlocked(String)
+    }
+
+    /// Atomically persists an anti-duplicate Fork guard (`forkRecoverySession` or
+    /// `forkCopyBlockedReason`) AND pauses the Run when still active at `expectedControlRevision`
+    /// in a single ledger commit so a transient persistence failure never produces a paused
+    /// Run missing its anti-duplicate Fork evidence (R7).
+    @discardableResult
+    package func pauseWithForkGuard(
+        runID: UUID,
+        roleID: UUID,
+        expectedCreationID: UUID,
+        expectedControlRevision: Int,
+        guard forkGuard: ProvisionedForkGuard,
+        pauseReason: String
+    ) throws -> Bool {
+        var updated = try load()
+        guard
+            let index = updated.runs.firstIndex(where: { $0.id == runID }),
+            !updated.runs[index].status.isTerminal,
+            updated.runs[index].provisionedRoles?[roleID]?.creationID == expectedCreationID else {
+            return false
+        }
+        var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+        switch forkGuard {
+        case let .recoverySession(session):
+            try execution.recordForkRecoverySession(roleID: roleID, session: session)
+        case let .copyBlocked(reason):
+            try execution.recordForkCopyBlocked(roleID: roleID, reason: reason)
+        }
+        if updated.runs[index].status == .running, (updated.runs[index].controlRevision ?? 0) == expectedControlRevision {
+            execution.pause(reason: pauseReason)
+        }
+        updated.runs[index] = execution.run
+        try commit(updated)
         return true
+    }
+
+    /// Atomically verifies the Run is still `.running` at `expectedControlRevision` with
+    /// unexpired authorization and a matching `.launching` record before persisting the
+    /// write-ahead anti-duplicate Fork guard (R5/R7).
+    package func recordForkCopyStartingIfActive(
+        runID: UUID,
+        roleID: UUID,
+        expectedCreationID: UUID,
+        expectedControlRevision: Int,
+        now: Date = Date(),
+        reason: String
+    ) throws {
+        var updated = try load()
+        guard
+            let index = updated.runs.firstIndex(where: { $0.id == runID }),
+            updated.runs[index].status == .running,
+            (updated.runs[index].controlRevision ?? 0) == expectedControlRevision,
+            updated.runs[index].authorizationExpiresAt > now,
+            let record = updated.runs[index].provisionedRoles?[roleID],
+            record.creationID == expectedCreationID,
+            record.status == .launching else {
+            throw AgentWorkflowError("The workflow is no longer authorized to start native Fork.")
+        }
+        var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+        try execution.recordForkCopyBlocked(roleID: roleID, reason: reason)
+        updated.runs[index] = execution.run
+        try commit(updated)
+    }
+
+    package func recordForkCopyBlocked(
+        runID: UUID,
+        roleID: UUID,
+        expectedCreationID: UUID,
+        reason: String
+    ) throws {
+        var updated = try load()
+        guard
+            let index = updated.runs.firstIndex(where: { $0.id == runID }),
+            !updated.runs[index].status.isTerminal,
+            updated.runs[index].provisionedRoles?[roleID]?.creationID == expectedCreationID else {
+            return
+        }
+        var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+        try execution.recordForkCopyBlocked(roleID: roleID, reason: reason)
+        updated.runs[index] = execution.run
+        try commit(updated)
+    }
+
+    package func clearForkCopyBlocked(
+        runID: UUID,
+        roleID: UUID,
+        expectedCreationID: UUID
+    ) throws {
+        var updated = try load()
+        guard
+            let index = updated.runs.firstIndex(where: { $0.id == runID }),
+            !updated.runs[index].status.isTerminal,
+            updated.runs[index].provisionedRoles?[roleID]?.creationID == expectedCreationID else {
+            return
+        }
+        var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+        execution.clearForkCopyBlocked(roleID: roleID)
+        updated.runs[index] = execution.run
+        try commit(updated)
+    }
+
+    /// Durably latches human takeover for any local auto-recyclable provisioned pane matching
+    /// `paneID` (and optional `serverID`) across both active runs and pending recycle tasks (D3/#5).
+    package func markProvisionedPaneHumanTakenOver(paneID: String, serverID: String? = nil) throws {
+        var updated = try load()
+        var changed = false
+        for runIdx in updated.runs.indices {
+            guard var roles = updated.runs[runIdx].provisionedRoles else { continue }
+            var runChanged = false
+            for (roleID, var record) in roles
+                where (record.hostID ?? updated.hostID) == updated.hostID
+                && record.autoRecycle == true
+                && record.humanTakenOver != true {
+                let matchesPane = record.paneID == paneID && (serverID == nil || record.serverID == nil || record.serverID == serverID)
+                if matchesPane {
+                    record.humanTakenOver = true
+                    roles[roleID] = record
+                    runChanged = true
+                }
+            }
+            if runChanged {
+                updated.runs[runIdx].provisionedRoles = roles
+                updated.runs[runIdx].revision += 1
+                changed = true
+            }
+        }
+        if var queue = updated.pendingAutoRecycles {
+            for idx in queue.indices where queue[idx].hostID == updated.hostID && queue[idx].humanTakenOver != true {
+                let matchesPane = queue[idx].paneID == paneID && (serverID == nil || queue[idx].serverID == nil || queue[idx].serverID == serverID)
+                if matchesPane {
+                    queue[idx].humanTakenOver = true
+                    changed = true
+                }
+            }
+            if changed {
+                updated.pendingAutoRecycles = queue
+            }
+        }
+        if changed {
+            try commit(updated)
+        }
+    }
+
+    package func pendingAutoRecycles() throws -> [AgentWorkflowPendingRecycle] {
+        try load().pendingAutoRecycles ?? []
+    }
+
+    package func resolvePendingAutoRecycle(
+        runID: UUID,
+        roleID: UUID,
+        creationID: UUID,
+        status: AgentWorkflowProvisionedRole.RecycleStatus,
+        detail: String?,
+        removeFromQueue: Bool
+    ) throws {
+        var updated = try load()
+        var changed = false
+        if var queue = updated.pendingAutoRecycles {
+            if removeFromQueue {
+                let before = queue.count
+                queue.removeAll { $0.runID == runID && $0.roleID == roleID && $0.creationID == creationID }
+                if queue.count != before {
+                    updated.pendingAutoRecycles = queue.isEmpty ? nil : queue
+                    changed = true
+                }
+            } else if let idx = queue.firstIndex(where: { $0.runID == runID && $0.roleID == roleID && $0.creationID == creationID }) {
+                queue[idx].retryCount = (queue[idx].retryCount ?? 0) + 1
+                updated.pendingAutoRecycles = queue
+                changed = true
+            }
+        }
+        if let runIdx = updated.runs.firstIndex(where: { $0.id == runID }),
+           let existingRecord = updated.runs[runIdx].provisionedRoles?[roleID],
+           existingRecord.creationID == creationID {
+            let isAlreadyTerminal = existingRecord.recycleStatus == .recycled || existingRecord.recycleStatus == .skipped
+            if !isAlreadyTerminal {
+                var execution = try AgentWorkflowExecution(validating: updated.runs[runIdx])
+                execution.recordRecycleOutcome(roleID: roleID, status: status, detail: detail)
+                updated.runs[runIdx] = execution.run
+                changed = true
+            }
+        }
+        if changed {
+            try commit(updated)
+        }
     }
 
     /// Pauses a run only if it still exists, is currently running, and still matches
@@ -2402,6 +2851,8 @@ package actor AgentWorkflowStore {
     package func update(
         runID: UUID,
         expectedRevision: Int? = nil,
+        busyAutoRecycleRoleIDs: Set<UUID> = [],
+        readyAutoRecycleRoleIDs: Set<UUID> = [],
         _ transition: @Sendable (inout AgentWorkflowExecution) throws -> Void
     ) throws -> AgentWorkflowRun {
         var updated = try load()
@@ -2419,11 +2870,16 @@ package actor AgentWorkflowStore {
             throw AgentWorkflowError("The workflow result references an attachment that was not imported.")
         }
         updated.runs[index] = execution.run
-        try commit(updated)
-        if previousStatus != .completed, execution.run.status == .completed {
-            onCompleted(execution.run)
+        try commit(
+            updated,
+            busyAutoRecycleRoleIDs: busyAutoRecycleRoleIDs,
+            readyAutoRecycleRoleIDs: readyAutoRecycleRoleIDs
+        )
+        let committed = archive?.runs.first(where: { $0.id == runID }) ?? execution.run
+        if previousStatus != .completed, committed.status == .completed {
+            onCompleted(committed)
         }
-        return execution.run
+        return committed
     }
 
     package func authorizeWrite(_ invocation: AgentWorkflowInvocation, numberOfWrites: Int = 1) throws -> AgentWorkflowWriteAuthorization {
@@ -2934,6 +3390,8 @@ package actor AgentWorkflowStore {
         updated.startAppendedAttachmentIDs?[id] = nil
         updated.startAllowDirectoryMismatch?[id] = nil
         updated.startConfirmedDirectoryFingerprints?[id] = nil
+        updated.startPresetOptions?[id] = nil
+        updated.startRoomIDs?[id] = nil
         try commit(updated)
         cleanUnreferencedAttachments(removed.attachmentIDs)
     }
@@ -3254,6 +3712,10 @@ package actor AgentWorkflowStore {
                 loaded.definitions[index].rememberTargets(from: known)
             }
         }
+        // Strip any forged or accidental built-in preset definitions from persisted storage (D5).
+        loaded.definitions.removeAll {
+            AgentWorkflowScenario.isBuiltInDefinitionID($0.id) || $0.isBuiltIn == true
+        }
         for definition in loaded.definitions {
             try definition.validate()
             guard definition.hostID == hostID else { throw AgentWorkflowError("A saved workflow belongs to another Host.") }
@@ -3420,11 +3882,157 @@ package actor AgentWorkflowStore {
         return try JSONSerialization.data(withJSONObject: root)
     }
 
-    package func commit(_ updated: AgentWorkflowArchive) throws {
+    package func commit(
+        _ updated: AgentWorkflowArchive,
+        busyAutoRecycleRoleIDs: Set<UUID> = [],
+        readyAutoRecycleRoleIDs: Set<UUID> = []
+    ) throws {
         var updated = updated
         updated.schemaVersion = AgentWorkflowArchive.currentSchemaVersion
         var addedNotification = false
         if let previous = archive {
+            for runIndex in updated.runs.indices {
+                let run = updated.runs[runIndex]
+                guard let old = previous.runs.first(where: { $0.id == run.id }) else { continue }
+                // D2: When a run first enters a terminal state (.completed or .ended),
+                // atomically enqueue auto-recycle tasks for all provisioned roles with
+                // autoRecycle == true (including in-flight .launching roles).
+                // User ruling (R2): if an Agent is already busy or human-taken-over at
+                // terminal transition time, permanently skip recycle without queueing.
+                if run.status.isTerminal, !old.status.isTerminal, var roles = run.provisionedRoles {
+                    var changedRoles = false
+                    var queue = updated.pendingAutoRecycles ?? []
+                    let nowTimestamp = Date()
+                    for (roleID, var record) in roles where record.autoRecycle == true && record.recycleStatus == nil {
+                        let roleName = run.definition.agents.first(where: { $0.id == roleID })?.name ?? record.pluginID
+                        let targetHostID = record.hostID ?? updated.hostID
+                        let boundInstance = record.boundAgentID.flatMap { agentID in
+                            run.instances.first(where: { $0.agentID == agentID })
+                        }
+                        let effectivePaneID = record.paneID ?? boundInstance?.paneID
+                        let effectiveServerID = record.serverID ?? boundInstance?.workspacePane.serverID
+                        let effectiveAgentID = record.boundAgentID ?? boundInstance?.agentID
+                        let gateHumanEdit = targetHostID == updated.hostID
+                            && effectivePaneID.map { inputGate?.hasHumanEdit(paneID: $0, since: record.startedAt) == true } == true
+                        if record.humanTakenOver == true || gateHumanEdit {
+                            record.humanTakenOver = true
+                            record.recycleStatus = .skipped
+                            record.recycleDetail = "Kept open because you interacted with this Agent tab."
+                            roles[roleID] = record
+                            changedRoles = true
+                            continue
+                        }
+                        let liveInstance = updated.allInstances.first { candidate in
+                            if let effectiveAgentID, candidate.agentID == effectiveAgentID {
+                                return true
+                            }
+                            if
+                                let effectivePaneID,
+                                let effectiveServerID,
+                                candidate.hostID == targetHostID,
+                                candidate.paneID == effectivePaneID,
+                                candidate.workspacePane.serverID == effectiveServerID {
+                                return true
+                            }
+                            return false
+                        } ?? boundInstance
+                        let roleInvocationsInOld = old.invocations.filter { call in
+                            old.definition.nodes.first(where: { $0.id == call.nodeID })?.agentInstanceID == roleID
+                                || (effectiveAgentID != nil && old.instance(for: call)?.agentID == effectiveAgentID)
+                        }
+                        let hadActiveWorkAtEnd = roleInvocationsInOld.contains { call in
+                            let newStatus = run.invocations.first(where: { $0.id == call.id })?.status
+                            // R2: An invocation settling to .succeeded/.failed in this same commit
+                            // (e.g. a normal .replyEnded final step completing the workflow) is NOT
+                            // still busy at end time.
+                            if newStatus == .succeeded || newStatus == .failed {
+                                return false
+                            }
+                            if previous.unresolvedBackgroundTurn(for: call) != nil {
+                                return true
+                            }
+                            guard old.status != .paused else { return false }
+                            switch call.status {
+                            case .writing, .awaitingAcceptance:
+                                return true
+                            case .running:
+                                return call.stepTurn?.stopped != true
+                            case .pending, .uncertain, .succeeded, .failed, .cancelled:
+                                return false
+                            }
+                        }
+                        let roleInvocationsInRun = run.invocations.filter { call in
+                            run.definition.nodes.first(where: { $0.id == call.nodeID })?.agentInstanceID == roleID
+                                || (effectiveAgentID != nil && run.instance(for: call)?.agentID == effectiveAgentID)
+                        }
+                        // R2: When the workflow completes cleanly and all of this role's invocations
+                        // have already settled to terminal states (including earlier parallel branches
+                        // whose Stop arrived before the catalog refreshed), do not permanently skip
+                        // auto-recycle solely from a stale `.busy` cache; defer live `.busy` checks to
+                        // `recycleLocalProvisionedPane` (which refreshes live readiness before closing).
+                        let completedCleanly = run.status == .completed
+                            && !hadActiveWorkAtEnd
+                            && roleInvocationsInRun.contains(where: { $0.status == .succeeded })
+                            && roleInvocationsInRun.allSatisfy {
+                                $0.status == .succeeded || $0.status == .failed || $0.status == .cancelled
+                            }
+                        let confirmedReadyByLiveScan = readyAutoRecycleRoleIDs.contains(roleID)
+                            && !busyAutoRecycleRoleIDs.contains(roleID)
+                        let liveBusyReadiness: Bool = if confirmedReadyByLiveScan {
+                            // R2: Fresh live scan immediately before manual End / rejection confirmed
+                            // this role is `.ready`; do not permanently skip from stale cached `.busy`.
+                            false
+                        } else if let liveInstance {
+                            if completedCleanly {
+                                liveInstance.readiness == .awaitingHuman || liveInstance.readiness == .draft
+                            } else {
+                                liveInstance.readiness == .busy
+                                    || liveInstance.readiness == .awaitingHuman
+                                    || liveInstance.readiness == .draft
+                            }
+                        } else {
+                            false
+                        }
+                        if busyAutoRecycleRoleIDs.contains(roleID) || liveBusyReadiness || hadActiveWorkAtEnd {
+                            record.recycleStatus = .skipped
+                            record.recycleDetail = "Kept open because the Agent was still busy when the workflow ended. Close it manually when done."
+                            roles[roleID] = record
+                            changedRoles = true
+                            continue
+                        }
+                        let alreadyQueued = queue.contains {
+                            $0.runID == run.id && $0.roleID == roleID && $0.creationID == record.creationID
+                        }
+                        if !alreadyQueued {
+                            queue.append(AgentWorkflowPendingRecycle(
+                                runID: run.id,
+                                roleID: roleID,
+                                roleName: roleName,
+                                creationID: record.creationID,
+                                hostID: targetHostID,
+                                roomID: run.definition.roomID,
+                                pluginID: record.pluginID,
+                                paneID: effectivePaneID,
+                                serverID: effectiveServerID,
+                                boundAgentID: effectiveAgentID,
+                                boundProcessRuntimeID: record.boundProcessRuntimeID ?? boundInstance?.processRuntimeID ?? record.observedProcessRuntimeID,
+                                boundConversationID: boundInstance?.conversationID,
+                                humanTakenOver: record.humanTakenOver,
+                                startedAt: record.startedAt,
+                                enqueuedAt: nowTimestamp,
+                                retryCount: nil
+                            ))
+                        }
+                        record.recycleStatus = .pending
+                        roles[roleID] = record
+                        changedRoles = true
+                    }
+                    if changedRoles {
+                        updated.runs[runIndex].provisionedRoles = roles
+                        updated.pendingAutoRecycles = queue.isEmpty ? nil : queue
+                    }
+                }
+            }
             for run in updated.runs {
                 guard let old = previous.runs.first(where: { $0.id == run.id }) else { continue }
                 let kind: AgentWorkflowNotification.Kind?

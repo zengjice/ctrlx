@@ -14,9 +14,7 @@ struct AgentWorkflowEditor: View {
     let createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?
     var existingConfigurations: [AgentWorkflowDefinitionSummary] = []
     var onStart: ((AgentWorkflowDefinitionSummary) -> Void)?
-    @State private var showingScenarios = false
     @State private var scenario: AgentWorkflowScenario?
-    @State private var alternatives: [(draft: AgentWorkflowDefinition, scenario: AgentWorkflowScenario?)] = []
     @State private var blank = false
     @State private var showingAdvancedOptions = false
     @State private var occupancy: AgentWorkflowOccupancy
@@ -202,26 +200,6 @@ struct AgentWorkflowEditor: View {
                             Text(advancedOptionsSummary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                     }.disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(id: "workflow-options-toggle", disabled: importing))
-                }
-                if isNew {
-                    Section("Quick start") {
-                        Button("Browse templates…") { showingScenarios = true }
-                            .disabled(importing)
-                            .accessibilityIdentifier("workflow-scenarios")
-                        if draft.nodes.isEmpty, !blank {
-                            Button("Blank workflow") { blank = true }
-                        } else if !draft.nodes.isEmpty {
-                            Text("Switching keeps your task, images and matching role assignments. Previous steps stay available as drafts until you save or close.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        ForEach(alternatives, id: \.draft.id) { item in
-                            Button("Restore draft – \(alternativeTitle(for: item))") {
-                                guard let index = alternatives.firstIndex(where: { $0.draft.id == item.draft.id }) else { return }
-                                let previous = alternatives.remove(at: index)
-                                apply(previous.draft, previous.scenario, restoring: true)
-                            }.disabled(importing)
-                        }
-                    }
                 }
                 Section {
                     DisclosureGroup(isExpanded: expansion($showingAgents)) {
@@ -592,16 +570,6 @@ struct AgentWorkflowEditor: View {
             guard let activeImport else { return }
             await activeImport.perform()
         }
-        .sheet(isPresented: $showingScenarios) {
-            AgentWorkflowScenarios(
-                hostID: draft.hostID,
-                existingConfigurations: existingConfigurations,
-                startExisting: onStart.map { start in { saved in
-                    start(saved)
-                    dismiss()
-                } }
-            ) { apply($0, $1) }
-        }
         .sheet(isPresented: $showingCreation, onDismiss: {
             creation = nil
             if createdAgent == nil {
@@ -665,6 +633,8 @@ struct AgentWorkflowEditor: View {
                 availableHosts: (roomCatalog?.hosts ?? []).map { ($0.hostID, $0.hostName) },
                 launchCatalogsByHostID: roomCatalog?.launchCatalogsByHostID ?? [:],
                 hostStatusesByID: roomCatalog?.hostStatusesByHostID ?? [:],
+                availableForkRoles: forkRoleOptions(excluding: role.id),
+                availableForkAgents: instances,
                 followedWorkingDirectory: followedWorkingDirectory(for: role.id, targetHostID: draft.launchSpec(for: role.id)?.hostID ?? draft.hostID),
                 followedWorkingDirectoryForHost: { targetHostID in
                     followedWorkingDirectory(for: role.id, targetHostID: targetHostID)
@@ -735,9 +705,15 @@ struct AgentWorkflowEditor: View {
             // when returning to single-Host mode) so stale bindings can never carry across Rooms.
             if oldValue != nil {
                 draft.agentTargets = nil
-                if newValue == nil, var specs = draft.agentLaunchSpecs {
-                    for (roleID, var spec) in specs where spec.hostID != nil && spec.hostID != draft.hostID {
-                        spec.hostID = nil
+                if var specs = draft.agentLaunchSpecs {
+                    for (roleID, var spec) in specs {
+                        if newValue == nil, spec.hostID != nil, spec.hostID != draft.hostID {
+                            spec.hostID = nil
+                        }
+                        if case let .agent(target) = spec.forkSource,
+                           newValue == nil && target.hostID != draft.hostID || oldValue != nil {
+                            spec.forkSource = nil
+                        }
                         specs[roleID] = spec
                     }
                     draft.agentLaunchSpecs = specs
@@ -891,18 +867,17 @@ struct AgentWorkflowEditor: View {
         } catch { return error.localizedDescription }
     }
 
-    private func alternativeTitle(for item: (draft: AgentWorkflowDefinition, scenario: AgentWorkflowScenario?)) -> String {
-        let trimmed = item.draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            return trimmed
+    private func forkRoleOptions(excluding roleID: UUID) -> [AgentWorkflowAutoCreateRoleView.ForkRoleOption] {
+        draft.agents.compactMap { candidate in
+            guard candidate.id != roleID else { return nil }
+            let pluginID = draft.launchSpec(for: candidate.id)?.pluginID
+                ?? draft.instance(for: candidate.id, in: instances)?.pluginID
+            let hostID = draft.launchSpec(for: candidate.id)?.hostID
+                ?? draft.agentTargets?[candidate.id]?.hostID
+                ?? draft.instance(for: candidate.id, in: instances)?.hostID
+                ?? draft.hostID
+            return .init(id: candidate.id, name: candidate.name, pluginID: pluginID, hostID: hostID)
         }
-        if let title = item.scenario?.title {
-            return title
-        }
-        if item.draft.template?.scenarioID == "review-loop" {
-            return "Develop, review and repair"
-        }
-        return "Untitled draft"
     }
 
     private var inputSummary: String {
@@ -1101,68 +1076,6 @@ struct AgentWorkflowEditor: View {
                 occupancy = .unknown
             }
         }
-    }
-
-    private func apply(_ template: AgentWorkflowDefinition, _ selection: AgentWorkflowScenario?, restoring: Bool = false) {
-        var copy = template
-        if !draft.nodes.isEmpty {
-            alternatives.append((draft, scenario))
-        }
-        if !restoring || copy.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            copy.name = draft.name
-        }
-        if !restoring, let previousTargets = draft.agentTargets, !previousTargets.isEmpty {
-            let targetsByName: [String: AgentWorkflowTarget] = Dictionary(
-                draft.agents.compactMap { role in
-                    previousTargets[role.id].map { (role.name.lowercased(), $0) }
-                },
-                uniquingKeysWith: { first, _ in first }
-            )
-            for role in copy.agents {
-                if let matched = targetsByName[role.name.lowercased()] {
-                    copy.bind(matched, to: role.id)
-                }
-            }
-        }
-        if !restoring, let previousSpecs = draft.agentLaunchSpecs, !previousSpecs.isEmpty {
-            let specsByName: [String: AgentWorkflowAgentLaunchSpec] = Dictionary(
-                draft.agents.compactMap { role in
-                    previousSpecs[role.id].map { (role.name.lowercased(), $0) }
-                },
-                uniquingKeysWith: { first, _ in first }
-            )
-            for role in copy.agents where copy.agentTargets?[role.id] == nil {
-                if let matched = specsByName[role.name.lowercased()] {
-                    copy.setLaunchSpec(matched, for: role.id)
-                }
-            }
-        }
-        copy.initialInput = draft.initialInput
-        if !restoring {
-            let previousDefaultTag = scenario?.id
-            let customTags = (draft.tags ?? []).filter { tag in
-                previousDefaultTag.map { tag.caseInsensitiveCompare($0) != .orderedSame } ?? true
-            }
-            let merged = (copy.tags ?? []) + customTags
-            var seen = Set<String>()
-            let unique = merged.filter { seen.insert($0.lowercased()).inserted }
-            copy.tags = unique.isEmpty ? nil : Array(unique.prefix(8))
-        } else {
-            copy.tags = draft.tags
-        }
-        copy.workingDirectory = draft.workingDirectory
-        copy.notifyOnAgentCompletion = draft.notifyOnAgentCompletion
-        copy.creationSession = draft.creationSession
-        if let creatingRoleID, !copy.agents.contains(where: { $0.id == creatingRoleID }) {
-            self.creatingRoleID = nil
-            createdAgent = nil
-        }
-        draft = copy
-        scenario = selection
-        expandedStepID = nil
-        showingInitialTask = !draft.initialInput.text.isEmpty || !draft.initialInput.attachmentIDs.isEmpty
-        showingAgents = true
-        error = nil
     }
 
     @ViewBuilder private var awaitingNewAgentNotice: some View {

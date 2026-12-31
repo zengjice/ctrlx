@@ -22,6 +22,7 @@ extension AppCoordinator {
             supported: { true },
             supportsDirectoryGuard: { true },
             supportsRoomWorkflows: { true },
+            supportsEnhancements: { true },
             hostHomeDirectory: { FileManager.default.homeDirectoryForCurrentUser.path }
         ) { [weak self] request in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -181,6 +182,12 @@ extension AppCoordinator {
             @Dependency(DeviceNameClient.self) var deviceName
             let hostID = try await identity.load()
             let gate = AgentWorkflowInputGate()
+            agentWorkflowInputGate = gate
+            gate.setOnHumanEdit { [weak self] paneID in
+                Task { @MainActor [weak self] in
+                    await self?.recordHumanTakeoverIfProvisioned(paneID: paneID)
+                }
+            }
             try await setupAgentInteraction(hostID: hostID, paths: paths, gate: gate)
             // Legacy Orbie records must retain their original revision until imported.
             let store = AgentWorkflowStore(
@@ -188,6 +195,9 @@ extension AppCoordinator {
                 migrateRolesOnLoad: false, inputGate: gate,
                 onNotificationPending: { [weak self] in
                     Task { @MainActor [weak self] in await self?.flushWorkflowNotifications() }
+                },
+                onCompleted: { [weak self] run in
+                    Task { [weak self] in await self?.agentWorkflowService?.handleRunCompleted(run.id) }
                 }
             )
             let original = try await store.snapshot()
@@ -303,6 +313,32 @@ extension AppCoordinator {
                         let roleName = run.definition.agents.first(where: { $0.id == roleID })?.name ?? "Agent"
                         let resolvedDir = run.pinnedAutoCreateDirectories?[roleID]
                             ?? run.definition.normalizedWorkingDirectoryInput
+                        let forkSourceInstance: AgentWorkflowInstance?
+                        let pinnedForkSource: AgentWorkflowPinnedForkSource?
+                        if spec.effectiveMode == .fork {
+                            switch spec.forkSource {
+                            case let .role(sourceRoleID):
+                                guard let bound = run.definition.instance(for: sourceRoleID, in: run.instances) else {
+                                    throw AgentWorkflowError("\(roleName): The upstream Fork source role has not been provisioned yet.")
+                                }
+                                forkSourceInstance = bound
+                                pinnedForkSource = AgentWorkflowPinnedForkSource(bound)
+                            case let .agent(target):
+                                guard let pinned = run.pinnedForkSources?[roleID] else {
+                                    throw AgentWorkflowError("\(roleName): The Start-time Fork source identity was not pinned for this run. Start a new run.")
+                                }
+                                guard pinned.agentID == target.agentID, pinned.pluginID == spec.pluginID else {
+                                    throw AgentWorkflowError("\(roleName): The pinned Fork source does not match the configured target.")
+                                }
+                                forkSourceInstance = nil
+                                pinnedForkSource = pinned
+                            case nil:
+                                throw AgentWorkflowError("\(roleName): Missing Fork source configuration.")
+                            }
+                        } else {
+                            forkSourceInstance = nil
+                            pinnedForkSource = nil
+                        }
                         let followedSession: AgentWorkflowSessionReference? = if spec.destination == .followBoundRole {
                             switch run.definition.followDestinationSource(for: roleID, in: run.instances) {
                             case let .boundInstance(bound) where bound.hostID == targetHostID:
@@ -310,7 +346,13 @@ extension AppCoordinator {
                             case let .existingRoom(sessionRef, _):
                                 sessionRef
                             default:
-                                nil
+                                if let forkSourceInstance, forkSourceInstance.hostID == targetHostID {
+                                    AgentWorkflowSessionReference(forkSourceInstance.workspacePane)
+                                } else if let pinnedWorkspace = pinnedForkSource?.workspacePane, pinnedForkSource?.hostID == targetHostID {
+                                    AgentWorkflowSessionReference(pinnedWorkspace)
+                                } else {
+                                    nil
+                                }
                             }
                         } else {
                             nil
@@ -326,7 +368,9 @@ extension AppCoordinator {
                                 record: record,
                                 authorizationExpiresAt: run.authorizationExpiresAt,
                                 resolvedWorkingDirectory: resolvedDir,
-                                followedSession: followedSession
+                                followedSession: followedSession,
+                                forkSource: forkSourceInstance,
+                                pinnedForkSource: pinnedForkSource
                             )
                         )
                         try await onPaneCreated(
@@ -458,13 +502,53 @@ extension AppCoordinator {
                         try beforeWrite(launch)
                     }
                 },
-                provisionRole: { [weak self] provision, trustAuth, verifyBeforeLaunch in
+                provisionRole: { [weak self] provision, trustAuth, verifyBeforeLaunch, onPaneCreated in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                     return try await provisionDelegatedWorkflowRole(
                         provision,
                         localHostID: hostID,
                         folderTrustAuthorization: trustAuth,
-                        verifyBeforeLaunch: verifyBeforeLaunch
+                        verifyBeforeLaunch: verifyBeforeLaunch,
+                        onPaneCreated: onPaneCreated,
+                        onForkSessionCreated: { session in
+                            try await delegatedStore.recordProvisionedPaneForkRecoveryByCreationID(
+                                creationID: provision.record.creationID,
+                                runID: provision.runID,
+                                session: session
+                            )
+                        },
+                        onProcessObserved: { runtimeID in
+                            try? await delegatedStore.recordObservedProcessRuntimeID(
+                                creationID: provision.record.creationID,
+                                runID: provision.runID,
+                                processRuntimeID: runtimeID
+                            )
+                        },
+                        onProcessChanged: {
+                            try? await delegatedStore.markProvisionedPaneProcessChanged(
+                                creationID: provision.record.creationID,
+                                runID: provision.runID
+                            )
+                        }
+                    )
+                },
+                recyclePane: { [weak self] record, request in
+                    guard let self else {
+                        return .retryLater(reason: "The Participant Host is shutting down.")
+                    }
+                    return try await self.recycleLocalProvisionedPaneCore(
+                        creationID: record.creationID,
+                        runID: record.runID,
+                        paneID: record.paneID,
+                        serverID: record.serverID,
+                        pluginID: record.pluginID,
+                        boundAgentID: record.agentID ?? request.expectedAgentID,
+                        boundProcessRuntimeID: record.processRuntimeID ?? request.expectedProcessRuntimeID,
+                        boundConversationID: record.conversationID ?? request.expectedConversationID,
+                        humanTakenOver: record.humanTakenOver == true || request.humanTakenOver == true,
+                        startedAt: record.createdAt ?? record.updatedAt,
+                        enqueuedAt: record.updatedAt,
+                        authorizationGuard: AgentWorkflowDelegatedRuntime.activeRecycleAuthorization
                     )
                 },
                 provider: { [weak self] pluginID in
@@ -566,6 +650,23 @@ extension AppCoordinator {
             }, livePaneSnapshot: { [weak self] in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 return try await workflowLivePaneSnapshot()
+            }, performAutoRecycle: { [weak self] item in
+                guard let self else {
+                    return .retryLater(reason: "The Host is shutting down.")
+                }
+                return await self.recycleLocalProvisionedPane(
+                    creationID: item.creationID,
+                    runID: item.runID,
+                    paneID: item.paneID,
+                    serverID: item.serverID,
+                    pluginID: item.pluginID,
+                    boundAgentID: item.boundAgentID,
+                    boundProcessRuntimeID: item.boundProcessRuntimeID,
+                    boundConversationID: item.boundConversationID,
+                    humanTakenOver: item.humanTakenOver == true,
+                    startedAt: item.startedAt,
+                    enqueuedAt: item.enqueuedAt
+                )
             }, delegatedStore: delegatedStore, delegatedRuntime: delegatedRuntime, remotePeerClient: remotePeerClient, verifyRoomMembership: { [weak self] roomID, members in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 try await verifyRoomWorkflowMembership(roomID: roomID, members: members)
@@ -749,6 +850,457 @@ extension AppCoordinator {
     package func pauseAgentWorkflows(paneID: String, reason: String) async {
         do { try await pauseAgentWorkflowInput(paneID: paneID, reason: reason) }
         catch { workflowLogger.error("Could not pause a workflow: \(error)") }
+    }
+
+    private struct AutoRecycleAbortedError: Error {
+        let reason: String
+    }
+
+    func recordHumanTakeoverIfProvisioned(paneID: String, serverID explicitServerID: String? = nil) async {
+        let serverID = explicitServerID
+            ?? windowManager.paneStates[paneID]?.workspaceIdentity?.serverID
+            ?? tmuxService.panes.first(where: { $0.paneId == paneID })?.tmuxServerID
+        do {
+            try await agentWorkflowStore?.markProvisionedPaneHumanTakenOver(paneID: paneID, serverID: serverID)
+        } catch {
+            workflowLogger.error("Could not persist workflow human takeover for pane \(paneID): \(error)")
+        }
+        do {
+            try await agentWorkflowDelegatedStore?.markProvisionedPaneHumanTakenOver(paneID: paneID, serverID: serverID)
+        } catch {
+            workflowLogger.error("Could not persist delegated workflow human takeover for pane \(paneID): \(error)")
+        }
+    }
+
+    private func verifyLocalRecycleSyncGuards(
+        match: WorkflowProvisionedPaneLookup.Match,
+        workspaceIdentity: WorkspacePaneIdentity,
+        liveAgentID: AgentID?,
+        interactionCutoff: Date,
+        paneClaim: AgentWorkflowInputGate.Claim? = nil,
+        agentReservationEpoch: UInt64? = nil
+    ) -> String? {
+        if let gate = agentWorkflowInputGate {
+            if gate.hasHumanEdit(paneID: match.paneID, since: interactionCutoff) {
+                return "Kept open because you interacted with this Agent tab."
+            }
+            if gate.hasPendingClaimOrActiveOperation(paneID: match.paneID, agentID: liveAgentID) {
+                return "Kept open because another active workflow or submission is using this Agent."
+            }
+            if let liveAgentID, let agentReservationEpoch, gate.reservationEpoch(for: liveAgentID) != agentReservationEpoch {
+                return "Kept open because another active workflow reserved this Agent."
+            }
+            if let paneClaim, (try? gate.validate(paneClaim)) == nil {
+                return "Kept open because terminal input changed before closing this Agent tab."
+            }
+        }
+        if let liveAgentID, orbiters?.agents.contains(where: { $0.agentID == liveAgentID || $0.pane?.paneID == workspaceIdentity.paneID }) == true {
+            return "Kept open because this tab belongs to an Orbiter."
+        }
+        if let paneState = windowManager.paneStates[match.paneID] {
+            if let currentIdentity = paneState.workspaceIdentity, !currentIdentity.isSamePane(as: workspaceIdentity) {
+                return "Kept open because the tab's workspace identity changed."
+            }
+            if paneState.orbieHostID != nil {
+                return "Kept open because this tab belongs to Orbie."
+            }
+            if let session = paneState.agentSession {
+                if session.needsHumanResponse || session.hasPendingQuestions || session.state.openForm != nil {
+                    return "Kept open because the Agent has an open question or approval."
+                }
+                if session.isWorking {
+                    return "Kept open because the Agent was still busy when the workflow ended. Close it manually when done."
+                }
+            }
+        }
+        return nil
+    }
+
+    private func verifyLocalRecyclePreconditions(
+        creationID: UUID,
+        runID: UUID,
+        match: WorkflowProvisionedPaneLookup.Match,
+        workspaceIdentity: WorkspacePaneIdentity,
+        liveAgentID: AgentID?,
+        pluginID: String,
+        boundAgentID: AgentID?,
+        boundProcessRuntimeID: String?,
+        boundConversationID: String?,
+        interactionCutoff: Date
+    ) async -> (skipReason: String?, paneClaim: AgentWorkflowInputGate.Claim?, agentReservationEpoch: UInt64?) {
+        let paneClaim = agentWorkflowInputGate?.claim(paneID: match.paneID)
+        let agentReservationEpoch = liveAgentID.map { agentWorkflowInputGate?.reservationEpoch(for: $0) } ?? nil
+        if let reason = verifyLocalRecycleSyncGuards(
+            match: match,
+            workspaceIdentity: workspaceIdentity,
+            liveAgentID: liveAgentID,
+            interactionCutoff: interactionCutoff
+        ) {
+            return (reason, paneClaim, agentReservationEpoch)
+        }
+        if let store = agentWorkflowStore, let archive = try? await store.snapshot() {
+            if let roleRecord = archive.runs.first(where: { $0.id == runID })?.provisionedRoles?.values.first(where: { $0.creationID == creationID }) {
+                if roleRecord.humanTakenOver == true {
+                    return ("Kept open because you interacted with this Agent tab.", paneClaim, agentReservationEpoch)
+                }
+                if roleRecord.recycleStatus == .skipped {
+                    return (
+                        roleRecord.recycleDetail ?? "Kept open because auto-recycle was already skipped for this Agent tab.",
+                        paneClaim,
+                        agentReservationEpoch
+                    )
+                }
+                if roleRecord.recycleStatus == .recycled {
+                    return ("Kept open because auto-recycle was already resolved for this Agent tab.", paneClaim, agentReservationEpoch)
+                }
+            }
+            let latchedInQueue = archive.pendingAutoRecycles?.contains {
+                $0.creationID == creationID && $0.humanTakenOver == true
+            } == true
+            if latchedInQueue {
+                return ("Kept open because you interacted with this Agent tab.", paneClaim, agentReservationEpoch)
+            }
+            let occupiedByOtherRun = archive.runs.contains { other in
+                guard other.id != runID, !other.status.isTerminal else { return false }
+                if other.instances.contains(where: { $0.workspacePane.isSamePane(as: workspaceIdentity) || (liveAgentID != nil && $0.agentID == liveAgentID) }) {
+                    return true
+                }
+                if other.provisionedRoles?.values.contains(where: { $0.paneID == match.paneID && $0.serverID == match.serverID }) == true {
+                    return true
+                }
+                return false
+            }
+            if occupiedByOtherRun {
+                return ("Kept open because another active workflow is using this Agent.", paneClaim, agentReservationEpoch)
+            }
+        }
+        if let delegatedStore = agentWorkflowDelegatedStore, let delegatedArchive = try? await delegatedStore.snapshot() {
+            if delegatedArchive.provisionedPanes?[creationID]?.humanTakenOver == true {
+                return ("Kept open because you interacted with this Agent tab.", paneClaim, agentReservationEpoch)
+            }
+            if case let .skipped(reason) = delegatedArchive.provisionedPanes?[creationID]?.recycleOutcome {
+                return (reason, paneClaim, agentReservationEpoch)
+            }
+            let nowDate = Date()
+            let occupiedByDelegated = delegatedArchive.reservations.values.contains { reservation in
+                reservation.runID != runID && reservation.authorizationExpiresAt > nowDate
+                    && (liveAgentID.map { reservation.agentIDs.contains($0) } == true)
+            } || delegatedArchive.invocations.values.contains { invocation in
+                invocation.runID != runID && !invocation.status.isTerminal
+                    && invocation.instance.workspacePane.isSamePane(as: workspaceIdentity)
+            }
+            if occupiedByDelegated {
+                return ("Kept open because a cross-Host workflow is using this Agent.", paneClaim, agentReservationEpoch)
+            }
+        }
+        if let liveAgentID {
+            do {
+                try await checkAgentMessageOccupancy(liveAgentID)
+            } catch {
+                return ("Kept open because the Agent has an active message or task.", paneClaim, agentReservationEpoch)
+            }
+        }
+        let liveInstances: [AgentWorkflowInstance]
+        do {
+            liveInstances = try await agentWorkflowService?.refreshInstancesCatalog() ?? []
+        } catch {
+            return ("Kept open because the Agent's live state could not be verified safely.", paneClaim, agentReservationEpoch)
+        }
+        // R1: Always require positive live process provenance and idle readiness verification —
+        // never close an unbound launching tab whose process was replaced, failed, or unverified.
+        guard let live = liveInstances.first(where: { $0.workspacePane.isSamePane(as: workspaceIdentity) }) else {
+            return ("Kept open because the Agent process could not be verified in this tab.", paneClaim, agentReservationEpoch)
+        }
+        guard live.pluginID == pluginID else {
+            return ("Kept open because a different Agent engine is now running in this tab.", paneClaim, agentReservationEpoch)
+        }
+        guard
+            let expectedProcessRuntimeID = boundProcessRuntimeID,
+            !expectedProcessRuntimeID.isEmpty,
+            live.processRuntimeID == expectedProcessRuntimeID else {
+            return ("Kept open because the Agent process changed or could not be verified as the original launch.", paneClaim, agentReservationEpoch)
+        }
+        if let boundConversationID, !boundConversationID.isEmpty {
+            guard !live.conversationID.isEmpty, live.conversationID == boundConversationID else {
+                return ("Kept open because the Agent switched conversations.", paneClaim, agentReservationEpoch)
+            }
+        }
+        if let boundAgentID, live.agentID != boundAgentID {
+            return ("Kept open because the Agent identity changed.", paneClaim, agentReservationEpoch)
+        }
+        if live.capabilityIssue != nil {
+            return ("Kept open because the Agent's live state could not be verified safely.", paneClaim, agentReservationEpoch)
+        }
+        switch live.readiness {
+        case .ready:
+            break
+        case .busy:
+            return ("Kept open because the Agent was still busy when the workflow ended. Close it manually when done.", paneClaim, agentReservationEpoch)
+        case .draft:
+            return ("Kept open because the Agent terminal has an unsent draft.", paneClaim, agentReservationEpoch)
+        case .awaitingHuman:
+            return ("Kept open because the Agent is waiting for your input.", paneClaim, agentReservationEpoch)
+        case .unavailable:
+            return ("Kept open because the Agent's live readiness could not be verified safely.", paneClaim, agentReservationEpoch)
+        }
+        // R3/#3: Re-check message occupancy and both local & delegated terminal skip/takeover
+        // after `refreshInstancesCatalog()` so a concurrent chat, drain, or reservation release
+        // cannot slip past the earlier check before `killPane`.
+        if let store = agentWorkflowStore, let archive = try? await store.snapshot() {
+            if let roleRecord = archive.runs.first(where: { $0.id == runID })?.provisionedRoles?.values.first(where: { $0.creationID == creationID }) {
+                if roleRecord.humanTakenOver == true {
+                    return ("Kept open because you interacted with this Agent tab.", paneClaim, agentReservationEpoch)
+                }
+                if roleRecord.recycleStatus == .skipped {
+                    return (
+                        roleRecord.recycleDetail ?? "Kept open because auto-recycle was already skipped for this Agent tab.",
+                        paneClaim,
+                        agentReservationEpoch
+                    )
+                }
+                if roleRecord.recycleStatus == .recycled {
+                    return ("Kept open because auto-recycle was already resolved for this Agent tab.", paneClaim, agentReservationEpoch)
+                }
+            }
+            if archive.pendingAutoRecycles?.contains(where: { $0.creationID == creationID && $0.humanTakenOver == true }) == true {
+                return ("Kept open because you interacted with this Agent tab.", paneClaim, agentReservationEpoch)
+            }
+        }
+        if let delegatedStore = agentWorkflowDelegatedStore, let delegatedArchive = try? await delegatedStore.snapshot() {
+            if delegatedArchive.provisionedPanes?[creationID]?.humanTakenOver == true {
+                return ("Kept open because you interacted with this Agent tab.", paneClaim, agentReservationEpoch)
+            }
+            if case let .skipped(reason) = delegatedArchive.provisionedPanes?[creationID]?.recycleOutcome {
+                return (reason, paneClaim, agentReservationEpoch)
+            }
+        }
+        if let liveAgentID {
+            do {
+                try await checkAgentMessageOccupancy(liveAgentID)
+            } catch {
+                return ("Kept open because the Agent has an active message or task.", paneClaim, agentReservationEpoch)
+            }
+        }
+        if let reason = verifyLocalRecycleSyncGuards(
+            match: match,
+            workspaceIdentity: workspaceIdentity,
+            liveAgentID: liveAgentID,
+            interactionCutoff: interactionCutoff,
+            paneClaim: paneClaim,
+            agentReservationEpoch: agentReservationEpoch
+        ) {
+            return (reason, paneClaim, agentReservationEpoch)
+        }
+        return (nil, paneClaim, agentReservationEpoch)
+    }
+
+    /// Executes safety-checked, atomic auto-recycle of a single auto-created workflow pane
+    /// without creating an Archived Agents record (D2/D3 + User Ruling on Busy).
+    func recycleLocalProvisionedPane(
+        creationID: UUID,
+        runID: UUID,
+        paneID expectedPaneID: String?,
+        serverID expectedServerID: String?,
+        pluginID: String,
+        boundAgentID: AgentID?,
+        boundProcessRuntimeID: String?,
+        boundConversationID: String?,
+        humanTakenOver: Bool,
+        startedAt: Date? = nil,
+        enqueuedAt: Date
+    ) async -> RemoteWorkflowRecycleOutcome {
+        do {
+            return try await recycleLocalProvisionedPaneCore(
+                creationID: creationID,
+                runID: runID,
+                paneID: expectedPaneID,
+                serverID: expectedServerID,
+                pluginID: pluginID,
+                boundAgentID: boundAgentID,
+                boundProcessRuntimeID: boundProcessRuntimeID,
+                boundConversationID: boundConversationID,
+                humanTakenOver: humanTakenOver,
+                startedAt: startedAt,
+                enqueuedAt: enqueuedAt,
+                authorizationGuard: nil
+            )
+        } catch {
+            return .skipped(reason: "Kept open because auto-recycle failed safety verification (\(error.localizedDescription)).")
+        }
+    }
+
+    package func recycleLocalProvisionedPaneCore(
+        creationID: UUID,
+        runID: UUID,
+        paneID expectedPaneID: String?,
+        serverID expectedServerID: String?,
+        pluginID: String,
+        boundAgentID: AgentID?,
+        boundProcessRuntimeID: String?,
+        boundConversationID: String?,
+        humanTakenOver: Bool,
+        startedAt: Date? = nil,
+        enqueuedAt: Date,
+        authorizationGuard: AgentWorkflowDelegatedRuntime.RecycleAuthorizationGuard?
+    ) async throws -> RemoteWorkflowRecycleOutcome {
+        if humanTakenOver {
+            return .skipped(reason: "Kept open because you interacted with this Agent tab.")
+        }
+        let interactionCutoff = startedAt ?? enqueuedAt
+        // Lookup strictly by `@ctrlx-creation-id` (never fallback to raw tmux pane ID reuse).
+        let listing: ProcessResult
+        do {
+            listing = try await tmuxService.runTmuxCommand(["list-panes", "-a", "-F", WorkflowProvisionedPaneLookup.listFormat])
+        } catch {
+            return .retryLater(reason: "Could not inspect tmux panes for auto-recycle: \(error.localizedDescription)")
+        }
+        try await authorizationGuard?.verifyAsync()
+        let lookup: WorkflowProvisionedPaneLookup.Result
+        do {
+            lookup = try WorkflowProvisionedPaneLookup.resolve(
+                listing: listing,
+                confirmedNoServer: tmuxService.confirmedNoServer(listing),
+                creationID: creationID,
+                savedPaneID: nil,
+                savedServerID: nil
+            )
+        } catch {
+            return .skipped(reason: "Kept open because the auto-created tab could not be uniquely verified (\(error.localizedDescription)).")
+        }
+        let match: WorkflowProvisionedPaneLookup.Match
+        switch lookup {
+        case let .found(found):
+            match = found
+        case .notFound:
+            if expectedPaneID == nil, Date().timeIntervalSince(enqueuedAt) < 60 {
+                return .retryLater(reason: "Waiting for launching tab before auto-recycle.")
+            }
+            return .recycled(detail: "Tab already closed.")
+        }
+        if let expectedServerID, !expectedServerID.isEmpty, match.serverID != expectedServerID {
+            return .skipped(reason: "Kept open because the tmux server identity did not match.")
+        }
+        let refreshedPanes = await tmuxService.refreshPanes()
+        windowManager.updatePaneStates(from: refreshedPanes)
+        try await authorizationGuard?.verifyAsync()
+        guard
+            let livePane = refreshedPanes.first(where: {
+                $0.paneId == match.paneID && ($0.workspaceIdentity?.serverID ?? $0.tmuxServerID) == match.serverID
+            }),
+            let workspaceIdentity = livePane.workspaceIdentity else {
+            return .skipped(reason: "Kept open because the tab's workspace identity could not be verified.")
+        }
+        if livePane.orbieHostID != nil {
+            return .skipped(reason: "Kept open because this tab belongs to Orbie.")
+        }
+        let localHostID = agentRuntimeCatalog?.hostID ?? workspaceRecovery?.hostID
+        let liveAgentID = localHostID.map { AgentID(hostID: $0, paneID: workspaceIdentity.paneID) }
+        let initialCheck = await verifyLocalRecyclePreconditions(
+            creationID: creationID,
+            runID: runID,
+            match: match,
+            workspaceIdentity: workspaceIdentity,
+            liveAgentID: liveAgentID,
+            pluginID: pluginID,
+            boundAgentID: boundAgentID,
+            boundProcessRuntimeID: boundProcessRuntimeID,
+            boundConversationID: boundConversationID,
+            interactionCutoff: interactionCutoff
+        )
+        try await authorizationGuard?.verifyAsync()
+        if let reason = initialCheck.skipReason {
+            return .skipped(reason: reason)
+        }
+        // R3/#1: Re-verify inside the serialized workspace close lock (async refresh + remote
+        // delegation authorization + sync MainActor guard + atomic permit immediately before
+        // tmux kill-pane) so concurrent human input, new occupancy, or delegation revocation
+        // cannot slip in during close preparation.
+        var lockedPaneClaim = initialCheck.paneClaim
+        var lockedAgentEpoch = initialCheck.agentReservationEpoch
+        do {
+            try await tmuxService.killPane(
+                match.paneID,
+                expectedWorkspacePane: workspaceIdentity,
+                expectedCreationID: creationID,
+                skipArchive: true,
+                refreshBeforePhysicalCloseCheck: { [self] in
+                    let recheck = await verifyLocalRecyclePreconditions(
+                        creationID: creationID,
+                        runID: runID,
+                        match: match,
+                        workspaceIdentity: workspaceIdentity,
+                        liveAgentID: liveAgentID,
+                        pluginID: pluginID,
+                        boundAgentID: boundAgentID,
+                        boundProcessRuntimeID: boundProcessRuntimeID,
+                        boundConversationID: boundConversationID,
+                        interactionCutoff: interactionCutoff
+                    )
+                    lockedPaneClaim = recheck.paneClaim
+                    lockedAgentEpoch = recheck.agentReservationEpoch
+                    if let authorizationGuard {
+                        try await authorizationGuard.verifyAsync()
+                    }
+                    if let reason = recheck.skipReason {
+                        throw AutoRecycleAbortedError(reason: reason)
+                    }
+                },
+                beforePhysicalCloseCheck: { [self] in
+                    if let authorizationGuard {
+                        try authorizationGuard.verifySync()
+                    }
+                    if let reason = verifyLocalRecycleSyncGuards(
+                        match: match,
+                        workspaceIdentity: workspaceIdentity,
+                        liveAgentID: liveAgentID,
+                        interactionCutoff: interactionCutoff,
+                        paneClaim: lockedPaneClaim,
+                        agentReservationEpoch: lockedAgentEpoch
+                    ) {
+                        throw AutoRecycleAbortedError(reason: reason)
+                    }
+                },
+                launchPhysicalClose: { [self] start in
+                    if let gate = agentWorkflowInputGate {
+                        try gate.launchPhysicalClose(
+                            paneID: match.paneID,
+                            interactionCutoff: interactionCutoff,
+                            agentID: liveAgentID,
+                            paneClaim: lockedPaneClaim,
+                            expectedReservationEpoch: lockedAgentEpoch
+                        ) {
+                            if let authorizationGuard {
+                                try authorizationGuard.performClose(start)
+                            } else {
+                                try start()
+                            }
+                        }
+                    } else if let authorizationGuard {
+                        try authorizationGuard.performClose(start)
+                    } else {
+                        try start()
+                    }
+                }
+            )
+        } catch let revoked as AgentWorkflowDelegatedRuntime.RecycleAuthorizationRevokedError {
+            throw AgentWorkflowError(revoked.message)
+        } catch let aborted as AutoRecycleAbortedError {
+            return .skipped(reason: aborted.reason)
+        } catch let notWritten as AgentWorkflowInputNotWritten {
+            return .skipped(reason: notWritten.reason)
+        } catch {
+            // Re-check if the pane already disappeared concurrently.
+            let postPanes = await tmuxService.refreshPanes()
+            windowManager.updatePaneStates(from: postPanes)
+            if !postPanes.contains(where: { $0.workspaceIdentity?.isSamePane(as: workspaceIdentity) == true }) {
+                await connectedViewerManager?.pushSessionStateToAll()
+                return .recycled(detail: "Tab already closed.")
+            }
+            return .skipped(reason: "Kept open because closing the tab failed safety verification (\(error.localizedDescription)).")
+        }
+        windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
+        await connectedViewerManager?.pushSessionStateToAll()
+        return .recycled(detail: nil)
     }
 
     private func pauseAgentWorkflowInput(paneID: String, reason: String) async throws {

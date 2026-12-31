@@ -456,15 +456,34 @@ public enum AgentWorkflowRoleMatcher {
                 true
             }
             if providerValid {
+                let preservesFork: Bool = if existingSpec.effectiveMode == .fork, engine.supportsFork != false, let forkSource = existingSpec.forkSource {
+                    switch forkSource {
+                    case let .agent(target):
+                        target.hostID == resolvedTargetHostID
+                    case let .role(sourceRoleID):
+                        sourceRoleID != roleID && originalDefinition.agents.contains { $0.id == sourceRoleID }
+                    }
+                } else {
+                    false
+                }
+                let preservedDir: String? = if preservesFork, engine.forkRequiresCurrentDirectory == true {
+                    existingSpec.workingDirectory
+                } else {
+                    explicitDir
+                }
                 let candidate = AgentWorkflowAgentLaunchSpec(
                     pluginID: engine.id,
                     providerID: existingSpec.providerID,
                     modelSelection: existingSpec.modelSelection,
                     destination: destination,
                     session: destination == .existingRoom ? room.sessionReference : nil,
-                    workingDirectory: explicitDir,
+                    workingDirectory: preservedDir,
                     roomName: destination == .newRoom ? room.name : nil,
-                    hostID: resolvedSpecHostID
+                    hostID: resolvedSpecHostID,
+                    mode: preservesFork ? existingSpec.mode : nil,
+                    forkSource: preservesFork ? existingSpec.forkSource : nil,
+                    forkModelPolicy: preservesFork ? existingSpec.forkModelPolicy : nil,
+                    autoRecycle: existingSpec.autoRecycle
                 )
                 if (try? candidate.validate(fallbackWorkingDirectory: originalDefinition.normalizedWorkingDirectoryInput)) != nil {
                     return candidate

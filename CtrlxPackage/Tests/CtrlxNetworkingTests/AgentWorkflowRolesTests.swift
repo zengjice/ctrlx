@@ -4,12 +4,13 @@ import Testing
 
 struct AgentWorkflowRolesTests {
     @Test
-    func quickTemplateHasTwoStableRolesBeforeChoosingAnyAgents() throws {
-        var definition = AgentWorkflowDefinition(name: "Review", hostID: UUID(), nodes: [], edges: [], entryNodeID: UUID())
-        AgentWorkflowReviewTemplate.apply(to: &definition)
+    func builtInPresetHasTwoStableRolesBeforeChoosingAnyAgents() throws {
+        var definition = try AgentWorkflowScenario.feature.builtInDefinition(hostID: UUID())
         #expect(definition.usesRoles == true)
+        #expect(definition.isBuiltIn == true)
         #expect(definition.agents.map(\.name) == ["Developer", "Reviewer"])
         #expect(definition.agentTargets == nil)
+        #expect(definition.agentLaunchSpecs == nil)
         #expect(definition.agentInstanceIDs == Set(definition.agents.map(\.id)))
         try AgentWorkflowWire.validate(definition)
         let role = try #require(definition.agents.first)
@@ -18,14 +19,13 @@ struct AgentWorkflowRolesTests {
         definition.migrateToRoles(from: [])
         #expect(definition.agents.first == role)
         #expect(definition.agentTargets?[role.id] == target)
-        let command = ManageAgentWorkflows(.start(definitionID: definition.id, expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date(), roleBindings: [role.id: target]), expectedHostID: definition.hostID)
+        let command = ManageAgentWorkflows(.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), authorizationExpiresAt: Date(), roleBindings: [role.id: target]), expectedHostID: definition.hostID)
         #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(command)) == command)
     }
 
     @Test
     func unboundRoleCannotBorrowAnAgentWithTheSameLegacyInstanceID() throws {
-        var definition = AgentWorkflowDefinition(name: "Roles", hostID: UUID(), nodes: [], edges: [], entryNodeID: UUID())
-        AgentWorkflowReviewTemplate.apply(to: &definition)
+        var definition = try AgentWorkflowScenario.feature.builtInDefinition(hostID: UUID())
         let role = try #require(definition.agents.first)
         let agent = AgentWorkflowInstance(id: role.id, hostID: definition.hostID, pluginID: "codex", processID: 42, processRuntimeID: "runtime", workspacePane: .init(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%1", conversationID: "native", displayName: "Agent", workingDirectory: "/work", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready)
         definition.rememberTargets(from: [agent])

@@ -11,7 +11,7 @@ struct OrbieAgentsCommand: ParsableCommand {
 }
 
 struct OrbieWorkflowsCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "workflows", subcommands: [OrbieWorkflowsTemplatesCommand.self, OrbieWorkflowsTemplateCommand.self, OrbieWorkflowsListCommand.self, OrbieWorkflowsShowCommand.self, OrbieWorkflowsRunsCommand.self, OrbieWorkflowsRunCommand.self, OrbieWorkflowsInvocationsCommand.self, OrbieWorkflowsTextCommand.self, OrbieWorkflowsBackgroundResultCommand.self, OrbieWorkflowsStartCommand.self, OrbieWorkflowsPauseCommand.self, OrbieWorkflowsResumeCommand.self, OrbieWorkflowsEndCommand.self, OrbieWorkflowsValidateCommand.self, OrbieWorkflowsSaveCommand.self])
+    static let configuration = CommandConfiguration(commandName: "workflows", subcommands: [OrbieWorkflowsListCommand.self, OrbieWorkflowsShowCommand.self, OrbieWorkflowsRunsCommand.self, OrbieWorkflowsRunCommand.self, OrbieWorkflowsInvocationsCommand.self, OrbieWorkflowsTextCommand.self, OrbieWorkflowsBackgroundResultCommand.self, OrbieWorkflowsStartCommand.self, OrbieWorkflowsPauseCommand.self, OrbieWorkflowsResumeCommand.self, OrbieWorkflowsEndCommand.self, OrbieWorkflowsValidateCommand.self, OrbieWorkflowsSaveCommand.self])
 }
 
 struct OrbieVocabularyCommand: ParsableCommand {
@@ -264,65 +264,6 @@ struct OrbieAgentsListCommand: ParsableCommand {
 
     func run() throws {
         try printResponse(executeRequest(method: "orbie.agents.list", params: parameters(), options: queryOptions.options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024), json: true)
-    }
-}
-
-struct OrbieWorkflowsTemplatesCommand: OrbieRPCCommand {
-    static let configuration = CommandConfiguration(commandName: "templates", abstract: "List scenario goals, roles, effects and expected evidence")
-    @OptionGroup var options: GlobalOptions
-    var method: String {
-        "orbie.workflows.templates"
-    }
-
-    func parameters() throws -> [String: JSONValue] {
-        [:]
-    }
-}
-
-struct OrbieWorkflowsTemplateCommand: OrbieRPCCommand {
-    static let configuration = CommandConfiguration(commandName: "template", abstract: "Preview an unbound definition without saving or starting it")
-    @Argument(help: "Scenario ID from workflows templates") var scenario: String
-    @Flag(help: "Include a local commit after review for development scenarios") var commit = false
-    @Flag(help: "Include human approval, publication and verification for Release") var publish = false
-    @Flag(name: .customLong("no-artifacts"), help: "Skip local Git HEAD and artifact SHA-256 verification for Release publication while keeping human approval") var noArtifacts = false
-    @Option(name: .customLong("output"), help: "Write the unwrapped definition JSON directly to a file for validate/save") var output: String?
-    @OptionGroup var options: GlobalOptions
-    var method: String {
-        "orbie.workflows.template"
-    }
-
-    func parameters() throws -> [String: JSONValue] {
-        guard !scenario.isEmpty, !(commit && publish) else { throw ValidationError("Choose a scenario and at most one optional action.") }
-        guard !noArtifacts || publish else { throw ValidationError("Use --no-artifacts only with --publish.") }
-        var p: [String: JSONValue] = ["scenario": .string(scenario), "commit": .bool(commit), "publish": .bool(publish)]
-        if noArtifacts {
-            p["requiresArtifacts"] = .bool(false)
-        }
-        return p
-    }
-
-    static func writeDefinition(from response: JSONRPCResponse, to path: String) throws -> String {
-        guard let definition = response.result?["definition"] else {
-            throw ValidationError("The Host response did not include a workflow definition.")
-        }
-        let resolved = localCLIPath(path)
-        let url = URL(fileURLWithPath: resolved)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(definition).write(to: url, options: .atomic)
-        return resolved
-    }
-
-    func run() throws {
-        try validateOrbieTargets(options)
-        let response = try executeRequest(method: method, params: parameters(), options: options, timeoutSeconds: 120, responseLimit: 1_024 * 1_024)
-        if let output {
-            let written = try Self.writeDefinition(from: response, to: output)
-            printResponse(.init(id: response.id, result: ["written": .string(written), "scenario": .string(scenario)]), json: true)
-        } else {
-            printResponse(response, json: true)
-        }
     }
 }
 
@@ -729,6 +670,10 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
     @Option(help: "UTF-8 initial task file, at most 128 KiB") var taskFile: String?
     @Option(help: "JSON object mapping role UUIDs to complete agents discover entries or Host/window/pane targets, at most 64 KiB") var bindings: String?
     @Option(name: .customLong("launch-specs"), help: "JSON object mapping role UUIDs to AgentWorkflowAgentLaunchSpec auto-create configs, at most 64 KiB") var launchSpecs: String?
+    @Option(name: .customLong("room-id"), help: "Optional Room UUID for starting a built-in preset across Hosts in that Room", transform: parseOrbieUUID) var roomID: UUID?
+    @Flag(help: "Include a local commit step after review (built-in development presets only)") var commit = false
+    @Flag(help: "Include human approval, publication and verification (built-in Release preset only)") var publish = false
+    @Flag(name: .customLong("no-artifacts"), help: "Skip local Git HEAD and artifact SHA-256 verification (requires --publish on built-in Release preset)") var noArtifacts = false
     @OptionGroup var options: GlobalOptions
     var method: String {
         "orbie.workflows.start"
@@ -737,8 +682,22 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
     func parameters() throws -> [String: JSONValue] {
         var p = try target.parameters()
         guard ISO8601DateFormatter().date(from: expiresAt) != nil else { throw ValidationError("Use an ISO-8601 --expires-at date.") }
+        guard !(commit && publish) else { throw ValidationError("Choose at most one of --commit or --publish.") }
+        guard !noArtifacts || publish else { throw ValidationError("Use --no-artifacts only with --publish.") }
         p["requestID"] = .string(requestID.uuidString)
         p["expiresAt"] = .string(expiresAt)
+        if let roomID {
+            p["roomID"] = .string(roomID.uuidString)
+        }
+        if commit {
+            p["commit"] = .bool(true)
+        }
+        if publish {
+            p["publish"] = .bool(true)
+        }
+        if noArtifacts {
+            p["requiresArtifacts"] = .bool(false)
+        }
         if let parentMessageID {
             p["parentMessageID"] = .string(parentMessageID.uuidString)
         }

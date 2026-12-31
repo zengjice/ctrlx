@@ -183,7 +183,7 @@ struct AgentWorkflowScenarioTests {
              .investigation,
              .codeReview: nil
         }
-        #expect(AgentWorkflowScenario.currentVersion == 7)
+        #expect(AgentWorkflowScenario.currentVersion == 8)
         #expect(scenario.defaultMaximumRounds() == expectedRounds)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("ledger.json")
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
@@ -384,23 +384,38 @@ struct AgentWorkflowScenarioTests {
 
     @Test
     @MainActor
-    func operatorCLITemplatesReturnCurrentVersionAndUpdatedRoundLimits() async throws {
+    func operatorCLIRemovesTemplateCommandsAndServesBuiltInPresetsViaListAndShow() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AgentWorkflowStore(fileURL: dir.appendingPathComponent("ledger.json"), hostID: hostID)
+        let service = AgentWorkflowService(store: store, scan: { _ in [] }, schedule: { _ in }, now: { now })
         let authorizer = CLICallerAuthorizer(
             isOperatorCLIEnabled: { true },
             managedAgents: { ManagedAgentProcessSnapshot(agents: []) },
             confirmOperator: { _, _, _ in .approved }
         )
 
+        let operatorPeer = try #require(PluginIngressPeer.capture(peerPID: 999, userID: 501) { _ in
+            .init(processID: 999, parentProcessID: 1, userID: 501, startSeconds: 10, startMicroseconds: 0)
+        })
         func call(_ method: String, _ params: [String: JSONValue] = [:]) async -> JSONRPCResponse {
             await WorkflowOperatorCLIService.handle(
                 JSONRPCRequest(id: UUID().uuidString, method: method, params: params),
-                peer: nil,
+                peer: operatorPeer,
                 authorizer: authorizer,
                 hostLabel: nil,
                 resolveHostID: { hostID },
-                perform: { _, _ in throw AgentWorkflowError("Templates must not dispatch workflow mutations") }
+                perform: { command, name in try await service.handle(command, operatorName: name) }
             )
         }
+
+        #expect(!WorkflowOperatorCLIService.methods.contains("workflow.templates"))
+        #expect(!WorkflowOperatorCLIService.methods.contains("workflow.template"))
+        let removedList = await call("workflow.templates")
+        #expect(!removedList.ok)
+        let removedOne = await call("workflow.template", ["scenario": .string("feature")])
+        #expect(!removedOne.ok)
 
         let expectedListRounds: [String: Int?] = [
             "feature": 30,
@@ -413,40 +428,25 @@ struct AgentWorkflowScenarioTests {
             "code-review": nil,
         ]
 
-        let list = await call("workflow.templates")
+        let list = await call("workflow.list")
         #expect(list.ok)
-        let templates = try #require(list.result?["templates"]?.arrayValue)
-        #expect(templates.count == 8)
-        for item in templates {
+        let definitions = try #require(list.result?["definitions"]?.objectValue?["items"]?.arrayValue)
+        #expect(definitions.count == 8)
+        for item in definitions {
             let entry = try #require(item.objectValue)
-            let id = try #require(entry["id"]?.stringValue)
-            #expect(entry["version"] == .int(7))
-            let expected = try #require(expectedListRounds[id])
-            #expect(entry["loop_max_rounds"] == (expected.map(JSONValue.int) ?? .null), "Unexpected CLI loop_max_rounds for \(id)")
+            #expect(entry["isBuiltIn"] == .bool(true))
+            #expect(entry["revision"] == .int(8))
         }
 
         for scenario in AgentWorkflowScenario.allCases {
-            let response = await call("workflow.template", ["scenario": .string(scenario.id)])
+            let presetID = scenario.presetID
+            let response = await call("workflow.show", ["id": .string(presetID.uuidString)])
             #expect(response.ok)
             let rawDef = try #require(response.result?["definition"])
             let draft = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(rawDef))
             let expected = try #require(expectedListRounds[scenario.id])
-            #expect(draft.template?.version == 7)
+            #expect(draft.id == presetID && draft.isBuiltIn == true && draft.template?.version == 8)
             #expect(draft.loop?.maximumRounds == expected)
-        }
-
-        // Release with publish=true (both default artifacts and --no-artifacts) uses 10 rounds at v7.
-        for requiresArtifacts in [true, false] {
-            let response = await call(
-                "workflow.template",
-                ["scenario": .string("release"), "publish": .bool(true), "requires_artifacts": .bool(requiresArtifacts)]
-            )
-            #expect(response.ok)
-            let rawDef = try #require(response.result?["definition"])
-            let draft = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(rawDef))
-            #expect(draft.template?.version == 7)
-            #expect(draft.loop?.maximumRounds == 10)
-            #expect(draft.nodes.first { $0.kind == .approval }?.requiresArtifacts == requiresArtifacts)
         }
     }
 

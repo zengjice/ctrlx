@@ -1,3 +1,4 @@
+import CtrlxLoopbackTestSupport
 import CtrlxNetworking
 import Foundation
 import Testing
@@ -52,7 +53,7 @@ struct AgentWorkflowEditingTests {
     func duplicateKeepsPresetsAndStructureWithoutTaskImagesOrAgents(name: String) throws {
         let developer = UUID(), reviewer = UUID(), hostID = UUID()
         var original = AgentWorkflowDefinition(revision: 8, name: name, hostID: hostID, nodes: [], edges: [], entryNodeID: UUID())
-        AgentWorkflowReviewTemplate.apply(to: &original, developerID: developer, reviewerID: reviewer)
+        TestReviewLoopDefinition.apply(to: &original, developerID: developer, reviewerID: reviewer)
         original.initialInput = .init(text: "Initial task", attachmentIDs: [UUID()])
         original.nodes[2].input = .init(text: "$review-changes", attachmentIDs: [UUID()])
         original.nodes[3].input.attachmentIDs = [UUID()]
@@ -132,7 +133,7 @@ struct AgentWorkflowEditingTests {
     func appendingExtendsALoopAndPreservesItsOtherSettings() throws {
         let developer = UUID()
         var definition = AgentWorkflowDefinition(name: "Review loop", hostID: UUID(), nodes: [], edges: [], entryNodeID: UUID())
-        AgentWorkflowReviewTemplate.apply(to: &definition, developerID: developer, reviewerID: UUID())
+        TestReviewLoopDefinition.apply(to: &definition, developerID: developer, reviewerID: UUID())
         definition.removeLoopExit()
         let original = definition
         let next = AgentWorkflowNode(name: "Final check", agentInstanceID: developer, initialTask: .omit)
@@ -151,7 +152,7 @@ struct AgentWorkflowEditingTests {
     func addingAnApprovalStepKeepsTheRepeatBoundary() throws {
         let developer = UUID()
         var definition = AgentWorkflowDefinition(name: "Review loop", hostID: UUID(), nodes: [], edges: [], entryNodeID: UUID())
-        AgentWorkflowReviewTemplate.apply(to: &definition, developerID: developer, reviewerID: UUID())
+        TestReviewLoopDefinition.apply(to: &definition, developerID: developer, reviewerID: UUID())
         definition.removeLoopExit()
         let review = try #require(definition.nodes.first { $0.name == "Review" })
         let repair = try #require(definition.loop?.finalNodeID)
@@ -181,7 +182,7 @@ struct AgentWorkflowEditingTests {
     @Test
     func removingApprovalFromBranchedAfterLoopRequiresOneFinalStepWhileRepeating() throws {
         var definition = AgentWorkflowDefinition(name: "Review loop", hostID: UUID(), nodes: [], edges: [], entryNodeID: UUID())
-        AgentWorkflowReviewTemplate.apply(to: &definition, developerID: UUID(), reviewerID: UUID())
+        TestReviewLoopDefinition.apply(to: &definition, developerID: UUID(), reviewerID: UUID())
         definition.removeLoopExit()
         let review = try #require(definition.nodes.first { $0.name == "Review" })
         let summary = AgentWorkflowNode(name: "Summary", content: .init(text: "Summarize this review"))

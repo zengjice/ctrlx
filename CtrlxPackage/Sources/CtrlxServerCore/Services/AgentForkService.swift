@@ -31,6 +31,114 @@ final package class AgentForkService {
         }
     }
 
+    package struct WorkflowForkLaunchOptions: Sendable {
+        package let creationID: UUID
+        package let workingDirectory: String
+        package let targetSession: (sessionName: String, identity: WorkspacePaneIdentity)?
+        package let preferredRoomName: String?
+        package let targetProviderID: String?
+        package let modelPolicy: AgentForkModelPolicy?
+        package let modelSelection: AgentModelSelection?
+        package let extraLaunchEnvironment: [String: String]
+        package let trustLease: AgentPromptFolderTrustLease?
+        package let verifyBeforeLaunch: @Sendable () async throws -> Void
+        package let prepareForMutatingCopy: (@Sendable () async throws -> Void)?
+        package let clearMutatingCopyGuardOnRollback: (@Sendable () async -> Void)?
+        package let checkCopyStillAuthorized: (@Sendable () throws -> Void)?
+        package let fallbackTitleName: String?
+        package let extraPluginPlaceholderNames: Set<String>
+
+        package init(
+            creationID: UUID,
+            workingDirectory: String,
+            targetSession: (sessionName: String, identity: WorkspacePaneIdentity)?,
+            preferredRoomName: String?,
+            targetProviderID: String?,
+            modelPolicy: AgentForkModelPolicy?,
+            modelSelection: AgentModelSelection?,
+            extraLaunchEnvironment: [String: String],
+            trustLease: AgentPromptFolderTrustLease?,
+            verifyBeforeLaunch: @escaping @Sendable () async throws -> Void,
+            prepareForMutatingCopy: (@Sendable () async throws -> Void)? = nil,
+            clearMutatingCopyGuardOnRollback: (@Sendable () async -> Void)? = nil,
+            checkCopyStillAuthorized: (@Sendable () throws -> Void)? = nil,
+            fallbackTitleName: String?,
+            extraPluginPlaceholderNames: Set<String>
+        ) {
+            self.creationID = creationID
+            self.workingDirectory = workingDirectory
+            self.targetSession = targetSession
+            self.preferredRoomName = preferredRoomName
+            self.targetProviderID = targetProviderID
+            self.modelPolicy = modelPolicy
+            self.modelSelection = modelSelection
+            self.extraLaunchEnvironment = extraLaunchEnvironment
+            self.trustLease = trustLease
+            self.verifyBeforeLaunch = verifyBeforeLaunch
+            self.prepareForMutatingCopy = prepareForMutatingCopy
+            self.clearMutatingCopyGuardOnRollback = clearMutatingCopyGuardOnRollback
+            self.checkCopyStillAuthorized = checkCopyStillAuthorized
+            self.fallbackTitleName = fallbackTitleName
+            self.extraPluginPlaceholderNames = extraPluginPlaceholderNames
+        }
+    }
+
+    package struct WorkflowForkLaunchResult: Sendable {
+        package let paneID: String
+        package let serverID: String
+        package let workingDirectory: String
+        package let createdSession: AgentWorkflowForkRecoverySession?
+
+        package init(
+            paneID: String,
+            serverID: String,
+            workingDirectory: String,
+            createdSession: AgentWorkflowForkRecoverySession? = nil
+        ) {
+            self.paneID = paneID
+            self.serverID = serverID
+            self.workingDirectory = workingDirectory
+            self.createdSession = createdSession
+        }
+    }
+
+    /// Task-local pre-copy verification hook bound by `forkForWorkflow` for inherited
+    /// forks so `inheritedAgentForkLaunch` re-verifies Room membership & Run state after
+    /// async source inspection and right before `commandForFork` mutates native history (R5).
+    @TaskLocal package static var workflowVerifyBeforeCopy: (@Sendable () async throws -> Void)?
+
+    /// Thrown when a side-effectful native Fork fails after dispatch with unknown copy outcome
+    /// (e.g., ACP timeout) so Workflow persists an anti-duplicate-Fork block (R7).
+    package struct WorkflowForkOutcomeUnknownError: LocalizedError, Sendable {
+        package let reason: String
+
+        package init(reason: String) {
+            self.reason = reason
+        }
+
+        package var errorDescription: String? {
+            reason
+        }
+    }
+
+    package struct WorkflowForkCreatedSessionError: LocalizedError, Sendable {
+        package let underlyingMessage: String
+        package let createdSession: AgentWorkflowForkRecoverySession
+
+        package init(underlyingMessage: String, createdSession: AgentWorkflowForkRecoverySession) {
+            self.underlyingMessage = underlyingMessage
+            self.createdSession = createdSession
+        }
+
+        package var errorDescription: String? {
+            [
+                underlyingMessage,
+                "The forked session was already created in \(createdSession.targetAccountLabel) (session ID: \(createdSession.sessionID)) and was preserved.",
+                "Resume it directly with: \(createdSession.recoveryCommand)",
+            ].joined(separator: "\n")
+        }
+    }
+
     private let source: @MainActor (String) -> AgentForkSource?
     private let core: @MainActor (String) -> (any AgentSessionForking)?
     private let refresh: @MainActor () async -> Void
@@ -47,6 +155,7 @@ final package class AgentForkService {
     private let providerModelOptions: (@MainActor (String) async -> [String: [AgentModelOption]])?
     private let launch: @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String
     private let launchWithTitleOrigin: (@MainActor (AgentForkSource, String, TmuxWindowTitleOrigin, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String)?
+    private let launchForWorkflow: (@MainActor (AgentForkSource, String?, TmuxWindowTitleOrigin, RoomLaunchPreparation, WorkflowForkLaunchOptions, Bool) async throws -> WorkflowForkLaunchResult)?
     private let prepareHandoff: (@MainActor (AgentForkSource, WorkspacePaneIdentity?) async -> AgentHandoffPreparationResult?)?
     private let prepareHandoffWithOptions: (@MainActor (AgentForkSource, WorkspacePaneIdentity?, Bool) async -> AgentHandoffPreparationResult?)?
     private let executeHandoff: (@MainActor (ForkAgentSession, WorkspacePaneIdentity?) async throws -> String)?
@@ -70,6 +179,7 @@ final package class AgentForkService {
         providerModelOptions: (@MainActor (String) async -> [String: [AgentModelOption]])? = nil,
         launch: @escaping @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String,
         launchWithTitleOrigin: (@MainActor (AgentForkSource, String, TmuxWindowTitleOrigin, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String)? = nil,
+        launchForWorkflow: (@MainActor (AgentForkSource, String?, TmuxWindowTitleOrigin, RoomLaunchPreparation, WorkflowForkLaunchOptions, Bool) async throws -> WorkflowForkLaunchResult)? = nil,
         prepareHandoff: (@MainActor (AgentForkSource, WorkspacePaneIdentity?) async -> AgentHandoffPreparationResult?)? = nil,
         prepareHandoffWithOptions: (@MainActor (AgentForkSource, WorkspacePaneIdentity?, Bool) async -> AgentHandoffPreparationResult?)? = nil,
         executeHandoff: (@MainActor (ForkAgentSession, WorkspacePaneIdentity?) async throws -> String)? = nil
@@ -90,6 +200,7 @@ final package class AgentForkService {
         self.providerModelOptions = providerModelOptions
         self.launch = launch
         self.launchWithTitleOrigin = launchWithTitleOrigin
+        self.launchForWorkflow = launchForWorkflow
         self.prepareHandoff = prepareHandoff
         self.prepareHandoffWithOptions = prepareHandoffWithOptions
         self.executeHandoff = executeHandoff
@@ -300,6 +411,202 @@ final package class AgentForkService {
         return try result.get()
     }
 
+    /// Read-only preflight validation for workflow auto-create Fork roles (D4).
+    /// Never invokes mutating native Fork commands or creates child sessions.
+    package func validateWorkflowFork(
+        source expected: AgentForkSource,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        projectPath: String,
+        targetProviderID: String?,
+        modelPolicy: AgentForkModelPolicy?,
+        modelSelection: AgentModelSelection?
+    ) async throws {
+        let initialScan = await performRefresh()
+        let captured = try validatedSource(expected, identity: expectedWorkspacePane)
+        let agent = try validate(captured)
+        @Dependency(RoomDirectoryClient.self) var directories
+        let directory = try await directories.resolve(projectPath)
+        let modelOptions = Self.workflowForkModelOptions(policy: modelPolicy, selection: modelSelection)
+        let inheriting = targetProviderID == nil && modelOptions == nil
+        let includeLiveModels = inheriting || modelPolicy == nil || modelPolicy == .inheritSource
+        let preloadedInvocation: AgentResumeInvocation?
+        let effectiveTargetProviderID: String?
+        if targetProviderID == nil, modelOptions != nil, agent is any AgentProviderForking {
+            preloadedInvocation = try await resolveSourceInvocation(
+                for: agent,
+                source: captured,
+                scanMode: initialScan,
+                includeLiveModels: includeLiveModels
+            )
+            effectiveTargetProviderID = preloadedInvocation?.providerID
+        } else {
+            preloadedInvocation = nil
+            effectiveTargetProviderID = targetProviderID
+        }
+        try await validateForkPreflight(
+            agent,
+            source: captured,
+            projectPath: directory,
+            targetProviderID: effectiveTargetProviderID,
+            inheriting: inheriting,
+            modelOptions: modelOptions,
+            preloadedInvocation: preloadedInvocation,
+            scanMode: initialScan,
+            includeLiveModels: includeLiveModels
+        )
+    }
+
+    /// Executes a workflow auto-create Fork reusing native Fork command creation,
+    /// automatic default tab titles (D1), and preserved recovery metadata if a
+    /// side-effectful native copy already created a child session before launch fails (D4).
+    package func forkForWorkflow(
+        source expected: AgentForkSource,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        options: WorkflowForkLaunchOptions
+    ) async throws -> WorkflowForkLaunchResult {
+        guard let launchForWorkflow else {
+            throw AgentForkError("Workflow auto-create Fork is unavailable on this Host.")
+        }
+        let initialScan = await performRefresh()
+        let captured = try validatedSource(expected, identity: expectedWorkspacePane)
+        let agent = try validate(captured)
+        @Dependency(RoomDirectoryClient.self) var directories
+        let directory = try await directories.resolve(options.workingDirectory)
+        let modelOptions = Self.workflowForkModelOptions(
+            policy: options.modelPolicy,
+            selection: options.modelSelection
+        )
+        let inheriting = options.targetProviderID == nil && modelOptions == nil
+        let includeLiveModels = inheriting || options.modelPolicy == nil || options.modelPolicy == .inheritSource
+
+        try await options.verifyBeforeLaunch()
+        _ = try validate(captured)
+
+        let forkLaunch: AgentForkLaunch
+        let copyTracker = AgentForkCopyTracker(
+            beforeMutatingCopy: options.verifyBeforeLaunch,
+            prepareMutatingCopy: options.prepareForMutatingCopy,
+            checkCopyStillAuthorized: options.checkCopyStillAuthorized
+        )
+        if inheriting {
+            let hasSideEffects = await agent.forkHasSideEffects(for: nil, inheriting: true)
+            do {
+                forkLaunch = try await AgentForkCopyTracker.$current.withValue(copyTracker) {
+                    try await Self.$workflowVerifyBeforeCopy.withValue(options.verifyBeforeLaunch) {
+                        if let inheritWithOptions {
+                            return try await inheritWithOptions(captured, directory, initialScan)
+                        }
+                        return try await inherit(captured, directory)
+                    }
+                }
+            } catch {
+                let classified = Self.classifyWorkflowForkCommandError(error, hasSideEffects: hasSideEffects, tracker: copyTracker)
+                if copyTracker.didPrepareMutatingCopy,
+                   !(classified is WorkflowForkCreatedSessionError),
+                   !(classified is WorkflowForkOutcomeUnknownError) {
+                    await options.clearMutatingCopyGuardOnRollback?()
+                }
+                throw classified
+            }
+        } else {
+            let preloadedInvocation: AgentResumeInvocation?
+            let effectiveTargetProviderID: String?
+            if options.targetProviderID == nil, modelOptions != nil, agent is any AgentProviderForking {
+                preloadedInvocation = try await resolveSourceInvocation(
+                    for: agent,
+                    source: captured,
+                    scanMode: initialScan,
+                    includeLiveModels: includeLiveModels
+                )
+                effectiveTargetProviderID = preloadedInvocation?.providerID
+            } else {
+                preloadedInvocation = nil
+                effectiveTargetProviderID = options.targetProviderID
+            }
+            let hasSideEffects = await agent.forkHasSideEffects(for: effectiveTargetProviderID, inheriting: false)
+            do {
+                forkLaunch = try await AgentForkCopyTracker.$current.withValue(copyTracker) {
+                    try await forkCommand(
+                        agent,
+                        source: captured,
+                        projectPath: directory,
+                        targetProviderID: effectiveTargetProviderID,
+                        modelOptions: modelOptions,
+                        preloadedInvocation: preloadedInvocation,
+                        scanMode: initialScan,
+                        includeLiveModels: includeLiveModels,
+                        verifyBeforeCopy: options.verifyBeforeLaunch
+                    )
+                }
+            } catch {
+                let classified = Self.classifyWorkflowForkCommandError(error, hasSideEffects: hasSideEffects, tracker: copyTracker)
+                if copyTracker.didPrepareMutatingCopy,
+                   !(classified is WorkflowForkCreatedSessionError),
+                   !(classified is WorkflowForkOutcomeUnknownError) {
+                    await options.clearMutatingCopyGuardOnRollback?()
+                }
+                throw classified
+            }
+        }
+        let recoverySession = forkLaunch.createdSession.map {
+            AgentWorkflowForkRecoverySession(
+                sessionID: $0.sessionID,
+                targetAccountLabel: $0.targetAccountLabel,
+                recoveryCommand: $0.recoveryCommand
+            )
+        }
+
+        do {
+            _ = try validate(captured)
+            try await options.verifyBeforeLaunch()
+            let initialTitle = AgentTabAutoTitle.resolvedInitialWindowTitle(
+                explicitName: nil,
+                launch: forkLaunch.command,
+                fallbackName: options.fallbackTitleName ?? captured.pluginID,
+                extraPluginNames: options.extraPluginPlaceholderNames
+            )
+            let launchPrep = RoomLaunchPreparation(workingDirectory: directory, fork: forkLaunch)
+                .addingLaunchEnvironment(options.extraLaunchEnvironment)
+            let launched = try await launchForWorkflow(
+                captured,
+                initialTitle.name,
+                initialTitle.origin,
+                launchPrep,
+                options,
+                inheriting
+            )
+            return WorkflowForkLaunchResult(
+                paneID: launched.paneID,
+                serverID: launched.serverID,
+                workingDirectory: launched.workingDirectory,
+                createdSession: launched.createdSession ?? recoverySession
+            )
+        } catch {
+            if let recoverySession {
+                throw WorkflowForkCreatedSessionError(
+                    underlyingMessage: error.localizedDescription,
+                    createdSession: recoverySession
+                )
+            }
+            throw error
+        }
+    }
+
+    private static func workflowForkModelOptions(
+        policy: AgentForkModelPolicy?,
+        selection: AgentModelSelection?
+    ) -> AgentForkModelOptions? {
+        guard policy != nil || selection != nil else { return nil }
+        if policy == .inheritSource, selection == nil {
+            return nil
+        }
+        return AgentForkModelOptions(
+            policy: policy,
+            selection: selection,
+            customEffort: selection?.effort
+        )
+    }
+
     private func perform(
         _ request: ForkAgentSession,
         source: AgentForkSource,
@@ -312,6 +619,7 @@ final package class AgentForkService {
         let targetedFork = creationID != nil && request.inheritsSourceConfiguration == true && request.worktree == nil
         var mayHaveCopied = false
         let requestModelOptions = Self.modelOptions(from: request)
+        let copyTracker = AgentForkCopyTracker()
         do {
             let agent = try validate(source)
             @Dependency(RoomDirectoryClient.self) var directories
@@ -384,13 +692,15 @@ final package class AgentForkService {
             let forkCommand: AgentForkLaunch = if let prebuiltCommand, request.worktree == nil {
                 prebuiltCommand
             } else {
-                try await forkCommand(
-                    agent,
-                    source: source,
-                    projectPath: directory,
-                    request: request,
-                    scanMode: postWorktreeScan
-                )
+                try await AgentForkCopyTracker.$current.withValue(copyTracker) {
+                    try await forkCommand(
+                        agent,
+                        source: source,
+                        projectPath: directory,
+                        request: request,
+                        scanMode: postWorktreeScan
+                    )
+                }
             }
             createdSession = forkCommand.createdSession
             _ = try validate(source)
@@ -416,8 +726,21 @@ final package class AgentForkService {
                     nil
                 }
             #endif
-            if let created = createdSession {
-                var lines = [error.localizedDescription]
+            let effectiveCreated: (sessionID: String, targetAccountLabel: String, recoveryCommand: String, baseMessage: String)? =
+                if let created = createdSession {
+                    (created.sessionID, created.targetAccountLabel, created.recoveryCommand, error.localizedDescription)
+                } else if let postCopy = error as? WorkflowForkCreatedSessionError {
+                    (
+                        postCopy.createdSession.sessionID,
+                        postCopy.createdSession.targetAccountLabel,
+                        postCopy.createdSession.recoveryCommand,
+                        postCopy.underlyingMessage
+                    )
+                } else {
+                    nil
+                }
+            if let created = effectiveCreated {
+                var lines = [created.baseMessage]
                 if let createdWorktree {
                     lines.append("The new worktree is kept at \(createdWorktree).")
                 }
@@ -431,7 +754,8 @@ final package class AgentForkService {
                 #endif
                 throw AgentForkError(combined)
             }
-            let beforeCopy = !mayHaveCopied || (preparing && error is AgentForkPreflightError)
+            let isTrackedPreCopy: Bool = if case .beforeCopy = copyTracker.stage { true } else { false }
+            let beforeCopy = !mayHaveCopied || (preparing && (error is AgentForkPreflightError || isTrackedPreCopy))
             if targetedFork && beforeCopy && (preparing || error is OrbieSessionPlacement.NotStarted) {
                 throw OrbieSessionPlacement.NotStarted(reason: error.localizedDescription)
             }
@@ -457,6 +781,38 @@ final package class AgentForkService {
             }
             throw (error as? AgentForkPreflightError)?.underlying ?? error
         }
+    }
+
+    private static func classifyWorkflowForkCommandError(
+        _ error: any Error,
+        hasSideEffects: Bool,
+        tracker: AgentForkCopyTracker
+    ) -> any Error {
+        if let created = error as? WorkflowForkCreatedSessionError {
+            return created
+        }
+        if case let .copied(created) = tracker.stage {
+            return WorkflowForkCreatedSessionError(
+                underlyingMessage: error.localizedDescription,
+                createdSession: .init(
+                    sessionID: created.sessionID,
+                    targetAccountLabel: created.targetAccountLabel,
+                    recoveryCommand: created.recoveryCommand
+                )
+            )
+        }
+        if let preflight = error as? AgentForkPreflightError {
+            return preflight.underlying
+        }
+        if case .beforeCopy = tracker.stage {
+            return error
+        }
+        if hasSideEffects {
+            return WorkflowForkOutcomeUnknownError(
+                reason: "\(error.localizedDescription) Native Fork may have already created a child session. CtrlX will not create a duplicate fork automatically."
+            )
+        }
+        return error
     }
 
     private static func modelOptions(from request: ForkAgentSession) -> AgentForkModelOptions? {
@@ -489,7 +845,7 @@ final package class AgentForkService {
         scanMode: AgentCommandScanMode = .fresh,
         includeLiveModels: Bool = true
     ) async throws -> AgentResumeInvocation? {
-        guard agent is any AgentSourceSessionForking else { return nil }
+        guard agent is any AgentSourceSessionForking || agent is any AgentProviderForking else { return nil }
         if let preloadedInvocation {
             return preloadedInvocation
         }
@@ -576,7 +932,8 @@ final package class AgentForkService {
         modelOptions: AgentForkModelOptions?,
         preloadedInvocation: AgentResumeInvocation? = nil,
         scanMode: AgentCommandScanMode = .fresh,
-        includeLiveModels: Bool = true
+        includeLiveModels: Bool = true,
+        verifyBeforeCopy: (@Sendable () async throws -> Void)? = nil
     ) async throws -> AgentForkLaunch {
         if let selecting = agent as? any AgentProviderForking {
             let invocation: AgentResumeInvocation?
@@ -590,6 +947,13 @@ final package class AgentForkService {
                 )
             } catch {
                 throw AgentForkPreflightError(error)
+            }
+            if let verifyBeforeCopy {
+                do {
+                    try await verifyBeforeCopy()
+                } catch {
+                    throw AgentForkPreflightError(error)
+                }
             }
             return try await selecting.commandForFork(
                 sessionID: source.sessionID,
@@ -621,7 +985,21 @@ final package class AgentForkService {
             guard let invocation else {
                 throw AgentForkPreflightError(AgentForkError("The source Agent process configuration is unavailable."))
             }
+            if let verifyBeforeCopy {
+                do {
+                    try await verifyBeforeCopy()
+                } catch {
+                    throw AgentForkPreflightError(error)
+                }
+            }
             return try await locating.commandForFork(sessionID: source.sessionID, projectPath: projectPath, locatingWith: invocation)
+        }
+        if let verifyBeforeCopy {
+            do {
+                try await verifyBeforeCopy()
+            } catch {
+                throw AgentForkPreflightError(error)
+            }
         }
         return try await agent.commandForFork(sessionID: source.sessionID, projectPath: projectPath)
     }

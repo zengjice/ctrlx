@@ -513,6 +513,9 @@ extension AppCoordinator {
 
         if request.skipArchive {
             var markedPaneUUIDs = Set(baselinePanes.compactMap { $0.workspaceIdentity?.paneID })
+            if request.kind == .pane, let explicitPaneUUID = request.identity {
+                markedPaneUUIDs.insert(explicitPaneUUID)
+            }
             if !markedPaneUUIDs.isEmpty {
                 archivedAgentTracker.markExplicitCloseInFlight(paneIDs: Array(markedPaneUUIDs), skipArchive: true)
             }
@@ -525,7 +528,10 @@ extension AppCoordinator {
                         initialByPane: baselineRoomByPane,
                         beforePhysicalCloseCheck: request.beforePhysicalCloseCheck
                     )
-                    let finalUUIDSet = Set(finalPanes.compactMap { $0.workspaceIdentity?.paneID })
+                    var finalUUIDSet = Set(finalPanes.compactMap { $0.workspaceIdentity?.paneID })
+                    if request.kind == .pane, let explicitPaneUUID = request.identity {
+                        finalUUIDSet.insert(explicitPaneUUID)
+                    }
                     let removed = markedPaneUUIDs.subtracting(finalUUIDSet)
                     if !removed.isEmpty {
                         self.archivedAgentTracker.finishExplicitClose(paneIDs: Array(removed), succeeded: false)

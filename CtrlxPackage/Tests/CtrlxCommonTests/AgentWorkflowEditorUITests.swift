@@ -1,5 +1,6 @@
 #if os(macOS)
     import AppKit
+    import CtrlxLoopbackTestSupport
     import CtrlxNetworking
     import SwiftUI
     import Testing
@@ -128,7 +129,7 @@
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             var definition = AgentWorkflowDefinition(name: "Develop and review", hostID: UUID(), nodes: [], edges: [], entryNodeID: UUID())
-            AgentWorkflowReviewTemplate.apply(to: &definition, developerID: UUID(), reviewerID: UUID())
+            TestReviewLoopDefinition.apply(to: &definition, developerID: UUID(), reviewerID: UUID())
             var run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
             for (index, node) in definition.nodes.prefix(3).enumerated() {
                 let id = UUID()
@@ -158,13 +159,13 @@
         }
 
         @Test
-        func scenarioSelectionPreservesTaskAndStartsOnlyTheSavedRevision() async throws {
+        func duplicatedBuiltInPresetRequiresNamePreservesScenarioAndStartsOnlySavedRevision() async throws {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             let hostID = UUID()
-            let image = AgentWorkflowAttachment(id: UUID(), name: "failure.png", mediaType: "image/png", byteCount: 900, sha256: String(repeating: "a", count: 64))
-            let task = AgentWorkflowInput(text: "Reproduce the issue", attachmentIDs: [image.id])
-            let blank = AgentWorkflowDefinition(name: "", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID(), initialInput: task)
+            let builtIn = try AgentWorkflowScenario.bugfix.builtInDefinition(hostID: hostID)
+            var draft = builtIn.duplicated(applying: .init(commit: true))
+            draft.name = ""
             var saved: AgentWorkflowDefinition?
             var start: AgentWorkflowDefinitionSummary?
             let endpoint = AgentWorkflowEndpoint(id: "fixture", name: "Host", connected: { true }, supported: { true }) { request in
@@ -172,7 +173,7 @@
                 switch request.operation {
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
-                case .attachments: response.attachments = [image]
+                case .attachments: response.attachments = []
                 case let .save(definition, expectedRevision, _):
                     #expect(expectedRevision == nil && saved == nil)
                     saved = definition
@@ -184,20 +185,13 @@
             }
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 800, height: 1_400), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: AgentWorkflowEditor(endpoint: endpoint, definition: blank, isNew: true, createAgent: nil, onStart: { start = $0 }))
+            window.contentView = NSHostingView(rootView: AgentWorkflowEditor(endpoint: endpoint, definition: draft, isNew: true, createAgent: nil, onStart: { start = $0 }))
             window.orderBack(nil)
             defer { window.close() }
-            try await click("workflow-scenarios", in: window)
-            try await wait { !window.sheets.isEmpty }
-            let library = try #require(window.sheets.first)
-            try await click("workflow-scenario-bugfix", in: library)
-            try await click("workflow-apply-scenario", in: library)
-            try await wait { window.sheets.isEmpty }
-            #expect(saved == nil && start == nil)
-            // Applying a template to a new workflow keeps name empty and required.
             try await wait("Required name hint must show when workflow name is empty") {
                 element("workflow-name-required-hint", in: window) != nil
             }
+            #expect(element("workflow-scenarios", in: window) == nil)
             let nameField = try #require(textField("workflow-name-field", in: window))
             #expect(nameField.stringValue.isEmpty)
             let saveButton = try #require(element("workflow-editor-save", in: window))
@@ -215,15 +209,16 @@
             try await click("workflow-save-and-run", in: window)
             try await wait { start != nil }
             let definition = try #require(saved)
-            #expect(definition.initialInput == task)
+            #expect(definition.isBuiltIn == nil)
             #expect(definition.name == "Bugfix rollout" && definition.loop?.maximumRounds == 20)
+            #expect(definition.nodes.last?.name == "Commit")
             #expect(definition.template?.scenarioID == AgentWorkflowScenario.bugfix.id)
             #expect(definition.tags == [AgentWorkflowScenario.bugfix.id])
             #expect(start?.id == definition.id && start?.revision == 7 && start?.scenarioID == AgentWorkflowScenario.bugfix.id)
         }
 
         @Test
-        func newWorkflowFromTemplateStartsEmptyRequiredAndPreservesCustomNameAcrossSwitches() async throws {
+        func blankNewWorkflowRequiresNameAndStepBeforeSaving() async throws {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             let hostID = UUID()
@@ -243,67 +238,35 @@
                 }
                 return response
             }
+            let blank = AgentWorkflowDefinition(name: "", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID())
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 800, height: 1_200), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: AgentWorkflowCreationSheet(
+            window.contentView = NSHostingView(rootView: AgentWorkflowEditor(
                 endpoint: endpoint,
-                hostID: hostID,
+                definition: blank,
+                isNew: true,
                 createAgent: nil,
-                existingConfigurations: [],
-                initialActiveRuns: [],
-                navigation: AgentWorkflowNavigation(),
-                openAgent: { _ in }
+                initialBlank: true
             ))
             window.orderBack(nil)
             defer { window.close() }
 
-            // Creating from a template opens the editor with an empty, required name.
-            try await click("workflow-scenario-feature", in: window)
-            try await click("workflow-apply-scenario", in: window)
-            try await wait("Editor opens with empty required name") {
+            try await wait("Blank editor opens with empty required name") {
                 element("workflow-name-required-hint", in: window) != nil && textField("workflow-name-field", in: window)?.stringValue == ""
             }
             #expect(try !isEnabled(#require(element("workflow-editor-save", in: window))))
 
-            // Switching templates keeps name empty and labels the saved draft using the template title.
-            try await click("workflow-scenarios", in: window)
-            try await wait { !window.sheets.isEmpty }
-            let firstLibrary = try #require(window.sheets.first)
-            try await click("workflow-scenario-bugfix", in: firstLibrary)
-            try await click("workflow-apply-scenario", in: firstLibrary)
-            try await wait { window.sheets.isEmpty }
-            #expect(textField("workflow-name-field", in: window)?.stringValue == "")
-            try await wait("Alternative draft uses template title fallback") {
-                element("Restore draft – Feature", in: window, attributeName: "accessibilityLabel") != nil
-                    || element("Restore draft – Feature", in: window, attributeName: "accessibilityTitle") != nil
-            }
-            #expect(try !isEnabled(#require(element("workflow-editor-save", in: window))))
-
-            // Entering a custom name persists across template switches and restoring an unnamed earlier draft.
+            try await click("workflow-add-content-step", in: window)
             try await setTextField("workflow-name-field", to: "Custom workflow", in: window)
-            try await wait("Save unlocks after entering name") {
+            try await wait("Save unlocks after entering name and adding a step") {
                 element("workflow-editor-save", in: window).map(isEnabled) == true
             }
-            try await click("workflow-scenarios", in: window)
-            try await wait { !window.sheets.isEmpty }
-            let secondLibrary = try #require(window.sheets.first)
-            try await click("workflow-scenario-hotfix", in: secondLibrary)
-            try await click("workflow-apply-scenario", in: secondLibrary)
-            try await wait { window.sheets.isEmpty }
-            #expect(textField("workflow-name-field", in: window)?.stringValue == "Custom workflow")
-
-            let restoreLabel = "Restore draft – Feature"
-            let restoreButton = element(restoreLabel, in: window, attributeName: "accessibilityLabel")
-                ?? element(restoreLabel, in: window, attributeName: "accessibilityTitle")
-            _ = try press(#require(restoreButton))
-            try await Task.sleep(for: .milliseconds(50))
-            #expect(textField("workflow-name-field", in: window)?.stringValue == "Custom workflow")
-
             try await click("workflow-editor-save", in: window)
             try await wait { saved != nil }
             let definition = try #require(saved)
             #expect(definition.name == "Custom workflow")
-            #expect(definition.template?.scenarioID == AgentWorkflowScenario.feature.id)
+            #expect(definition.nodes.count == 1)
+            #expect(definition.isBuiltIn == nil)
         }
 
         @Test
@@ -407,53 +370,40 @@
         }
 
         @Test
-        func switchingScenarioPreservesMatchingRoleBindings() async throws {
+        func builtInConfigurationViewHidesEditAndDeleteAndOffersDuplicate() async throws {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             let hostID = UUID()
-            let agents = ["Dev Tab", "Review Tab"].enumerated().map { index, name in
-                AgentWorkflowInstance(
-                    hostID: hostID, pluginID: "codex", processID: Int32(42 + index), processRuntimeID: "rt-\(index)",
-                    workspacePane: .init(serverID: "s", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
-                    paneID: "%\(index)", conversationID: "c-\(index)", displayName: name, workingDirectory: "/work",
-                    capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
-                )
-            }
-            var initial = try AgentWorkflowScenario.bugfix.definition(hostID: hostID)
-            initial.bind(agents[0].target, to: initial.agents[0].id)
-            initial.bind(agents[1].target, to: initial.agents[1].id)
-            var saved: AgentWorkflowDefinition?
+            let builtIn = try AgentWorkflowScenario.feature.builtInDefinition(hostID: hostID)
             let endpoint = AgentWorkflowEndpoint(id: "fixture", name: "Host", connected: { true }, supported: { true }) { request in
                 var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
-                case .catalog: response.instances = .init(items: agents, nextOffset: nil)
+                case .definition: response.definition = builtIn
+                case .catalog: response.instances = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = []
-                case let .save(definition, _, _):
-                    saved = definition
-                    response.definition = definition
-                default: Issue.record("Unexpected request")
+                default: Issue.record("Read-only preset detail must not mutate state")
                 }
                 return response
             }
-            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 800, height: 1_400), styleMask: .titled, backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 800, height: 1_200), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: AgentWorkflowEditor(endpoint: endpoint, definition: initial, isNew: true, createAgent: nil, initialInstances: agents))
+            window.contentView = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowConfigurationView(
+                    endpoint: endpoint,
+                    hostID: hostID,
+                    definitionID: builtIn.id,
+                    openAgent: { _ in },
+                    createAgent: nil
+                )
+            })
             window.orderBack(nil)
             defer { window.close() }
-            try await click("workflow-scenarios", in: window)
-            try await wait { !window.sheets.isEmpty }
-            let library = try #require(window.sheets.first)
-            try await click("workflow-scenario-hotfix", in: library)
-            try await wait { element("Repeats for up to 10 rounds. Approval exits directly to Delivery.", in: library, attributeName: "accessibilityValue") != nil }
-            try await click("workflow-apply-scenario", in: library)
-            try await wait { window.sheets.isEmpty }
-            try await click("workflow-editor-save", in: window)
-            try await wait { saved != nil }
-            let value = try #require(saved)
-            #expect(value.template?.scenarioID == AgentWorkflowScenario.hotfix.id && value.loop?.maximumRounds == 10)
-            #expect(value.instance(for: value.agents[0].id, in: agents)?.id == agents[0].id)
-            #expect(value.instance(for: value.agents[1].id, in: agents)?.id == agents[1].id)
+            try await wait("Built-in configuration details loaded with Duplicate button") {
+                element("workflow-duplicate-configuration", in: window) != nil
+            }
+            #expect(element("workflow-edit-configuration", in: window) == nil)
+            #expect(element("workflow-delete-configuration", in: window) == nil)
         }
 
         @Test(arguments: [
@@ -868,7 +818,7 @@
                 AgentWorkflowInstance(hostID: hostID, pluginID: "codex", processID: Int32(index + 42), processRuntimeID: "runtime-\(index)", workspacePane: .init(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%\(index)", conversationID: "conversation-\(index)", displayName: "demo · work", workingDirectory: directory, capabilities: .init(maximumInputBytes: 100_000), readiness: .ready)
             }
             var original = AgentWorkflowDefinition(name: "Review loop", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID(), initialInput: .init(text: "Old task", attachmentIDs: [UUID()]))
-            AgentWorkflowReviewTemplate.apply(to: &original, developerID: UUID(), reviewerID: UUID())
+            TestReviewLoopDefinition.apply(to: &original, developerID: UUID(), reviewerID: UUID())
             original.nodes[2].input.attachmentIDs = [UUID()]
             let copy = original.duplicated()
             var saved: AgentWorkflowDefinition?
@@ -943,7 +893,7 @@
             } : instances
             let image = AgentWorkflowAttachment(id: UUID(), name: "task.png", mediaType: "image/png", byteCount: 100, sha256: String(repeating: "a", count: 64))
             var definition = AgentWorkflowDefinition(name: "Develop, review and repair", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID(), initialInput: .init(text: "Build the requested feature", attachmentIDs: [image.id]))
-            AgentWorkflowReviewTemplate.apply(to: &definition, developerID: instances[0].id, reviewerID: instances[1].id)
+            TestReviewLoopDefinition.apply(to: &definition, developerID: instances[0].id, reviewerID: instances[1].id)
             definition.nodes[0].input.text = "Initial development instructions"
             definition.nodes[0].modelSelection = .init(model: "configured-model", effort: "high")
             definition.nodes[3].input.attachmentIDs = [image.id]

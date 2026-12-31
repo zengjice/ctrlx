@@ -5,6 +5,7 @@ import CtrlxPluginProtocol
 import Dependencies
 import Foundation
 #if os(macOS)
+    import CtrlxVaultCore
     import CtrlxVaultProtocol
 #endif
 
@@ -69,7 +70,7 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
         try await fork(sessionID, directory: projectPath, source: invocation, inherit: true, targetProviderID: nil, modelOptions: nil)
     }
 
-    private struct ForkPlan {
+    private struct ForkPlan: Sendable {
         let executable: String
         let root: String
         let isManagedRoot: Bool
@@ -520,7 +521,7 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
         return cdPrefix + prefix + cmdParts.joined(separator: " ")
     }
 
-    private func fallbackRecoveryCommand(
+    private static func fallbackRecoveryCommand(
         for plan: ForkPlan,
         directory: String,
         childSessionID: String
@@ -586,7 +587,8 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
                         targetArguments: innerArgs
                     )
                     let prefix = envParts.count > 1 ? envParts.joined(separator: " ") + " " : ""
-                    if let helperURL = vaultHelper.resolveBinaryURL() {
+                    @Dependency(VaultHelperClient.self) var vaultHelperClient
+                    if let helperURL = vaultHelperClient.resolveBinaryURL() {
                         let cmdParts = ([helperURL.path] + proxyArgs).map(Self.shellQuoted)
                         return cdPrefix + prefix + cmdParts.joined(separator: " ")
                     }
@@ -617,6 +619,28 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
         return cdPrefix + prefix + cmdArgs.map(Self.shellQuoted).joined(separator: " ")
     }
 
+    private static func postCopyFailureError(
+        _ error: any Error,
+        targetAccountLabel: String,
+        childSessionID: String,
+        fallbackRecovery: String
+    ) -> any Error {
+        let summary = """
+        \(error.localizedDescription)
+        The forked session was already created in \(targetAccountLabel) (session ID: \(childSessionID)) and was preserved.
+        Resume it directly with: \(fallbackRecovery)
+        """
+        #if os(macOS)
+            if let wrapped = error as? VaultWrappedError {
+                return VaultWrappedError(vaultError: wrapped.vaultError, descriptionText: summary)
+            }
+            if let vaultError = error as? VaultError {
+                return VaultWrappedError(vaultError: vaultError, descriptionText: summary)
+            }
+        #endif
+        return AgentForkError(summary)
+    }
+
     private func fork(
         _ sessionID: String,
         directory: String,
@@ -625,6 +649,7 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
         targetProviderID: String?,
         modelOptions: AgentForkModelOptions?
     ) async throws -> AgentForkLaunch {
+        AgentForkCopyTracker.current?.markBeforeCopy()
         let plan: ForkPlan
         do {
             plan = try await validatedForkPlan(
@@ -643,9 +668,77 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
         }
         @Dependency(AntigravitySessionClient.self) var sessions
         @Dependency(AntigravityACPClient.self) var acp
+        // R5: Re-verify Workflow Room membership / delegation authorization AFTER async
+        // version, session, and credential checks, immediately before invoking ACP.
+        try await AgentForkCopyTracker.current?.verifyBeforeMutatingCopy()
+        let makeFallbackCreated: @Sendable (String) -> (session: AgentForkCreatedSession, recovery: String) = { childID in
+            let fallbackRecovery = Self.fallbackRecoveryCommand(
+                for: plan,
+                directory: directory,
+                childSessionID: childID
+            )
+            let created = AgentForkCreatedSession(
+                pluginID: AntigravityPluginCore.pluginID,
+                targetAccountLabel: plan.targetAccountLabel,
+                targetConfigRoot: plan.root,
+                targetUsesDefaultRoot: !plan.isNonDefaultRoot,
+                sessionID: childID,
+                projectPath: directory,
+                recoveryCommand: fallbackRecovery
+            )
+            return (created, fallbackRecovery)
+        }
+        final class ParsedChildBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: String?
+
+            func set(_ childID: String) {
+                lock.withLock { value = childID }
+            }
+
+            func get() -> String? {
+                lock.withLock { value }
+            }
+        }
+        let parsedChild = ParsedChildBox()
+        let recordParsedChild: @Sendable (String) -> Void = { childID in
+            parsedChild.set(childID)
+            let created = makeFallbackCreated(childID).session
+            AgentForkCopyTracker.current?.markSessionCreated(created)
+        }
+        let liveEntryFlag = AntigravityACPClient.LiveEntryFlag()
         // ACP owns the database mutation. No file copying or writes to the source.
-        let child = try await AntigravityACPClient.$environmentOverride.withValue(plan.acpEnvironment) {
-            try await acp.fork(plan.executable, plan.root, sessionID, directory)
+        // Live ACP persists the write-ahead guard and marks `.copyDispatched` right
+        // before sending `session/fork` (so launch/`initialize` failures stay `.beforeCopy`);
+        // test stubs that replace `acp.fork` persist the write-ahead guard right here.
+        if !acp.usesLiveStageTracking() {
+            try await AgentForkCopyTracker.current?.prepareForMutatingCopy()
+            try AgentForkCopyTracker.current?.assertCopyStillAuthorizedSynchronously()
+        }
+        let child: String
+        do {
+            child = try await AntigravityACPClient.$liveEntryFlag.withValue(liveEntryFlag) {
+                try await AntigravityACPClient.$onChildSessionParsed.withValue(recordParsedChild) {
+                    try await AntigravityACPClient.$environmentOverride.withValue(plan.acpEnvironment) {
+                        try await acp.fork(plan.executable, plan.root, sessionID, directory)
+                    }
+                }
+            }
+        } catch {
+            if let alreadyParsed = parsedChild.get() {
+                let fallback = makeFallbackCreated(alreadyParsed)
+                AgentForkCopyTracker.current?.markSessionCreated(fallback.session)
+                throw Self.postCopyFailureError(
+                    error,
+                    targetAccountLabel: plan.targetAccountLabel,
+                    childSessionID: alreadyParsed,
+                    fallbackRecovery: fallback.recovery
+                )
+            }
+            if !liveEntryFlag.wasEntered {
+                AgentForkCopyTracker.current?.markCopyDispatched()
+            }
+            throw error
         }
         let finalLaunch: LaunchCommand
         do {
@@ -663,27 +756,18 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
                 requireVaultBacked: plan.isVaultBacked
             )
         } catch {
-            // D05/D09/R11: Child session already exists in `plan.root` after ACP returned `child`.
-            // Preserve the created session ID, target-aware recovery command, and structured VaultError code.
-            let fallbackRecovery = fallbackRecoveryCommand(
-                for: plan,
-                directory: directory,
-                childSessionID: child
+            // D05/D09/R11/R7: Child session already exists in `plan.root` after ACP returned `child`.
+            // Preserve the created session ID, target-aware recovery command, and structured VaultError code
+            // directly so callers catching `VaultWrappedError` retain exact error-code semantics while
+            // `AgentForkCopyTracker` carries structured recovery metadata to `AgentForkService`.
+            let fallback = makeFallbackCreated(child)
+            AgentForkCopyTracker.current?.markSessionCreated(fallback.session)
+            throw Self.postCopyFailureError(
+                error,
+                targetAccountLabel: plan.targetAccountLabel,
+                childSessionID: child,
+                fallbackRecovery: fallback.recovery
             )
-            let summary = """
-            \(error.localizedDescription)
-            The forked session was already created in \(plan.targetAccountLabel) (session ID: \(child)) and was preserved.
-            Resume it directly with: \(fallbackRecovery)
-            """
-            #if os(macOS)
-                if let wrapped = error as? VaultWrappedError {
-                    throw VaultWrappedError(vaultError: wrapped.vaultError, descriptionText: summary)
-                }
-                if let vaultError = error as? VaultError {
-                    throw VaultWrappedError(vaultError: vaultError, descriptionText: summary)
-                }
-            #endif
-            throw AgentForkError(summary)
         }
         let recovery = recoveryCommand(
             for: plan,
@@ -700,6 +784,7 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
             projectPath: directory,
             recoveryCommand: recovery
         )
+        AgentForkCopyTracker.current?.markSessionCreated(createdSession)
         return AgentForkLaunch(
             command: finalLaunch,
             createdSession: createdSession,

@@ -276,30 +276,33 @@ struct AgentWorkflowDirectoryGuardTests {
         }
         """
         let decodedStart = try JSONDecoder().decode(ManageAgentWorkflows.self, from: Data(legacyStartJSON.utf8))
-        guard case let .start(dID, rev, rID, _, _, _, _, _, _, allowMismatch, fp) = decodedStart.operation else {
+        guard case let .start(dID, rev, rID, _, _, _, _, _, _, allowMismatch, fp, presetOptions, startRoomID) = decodedStart.operation else {
             Issue.record("Expected .start")
             return
         }
-        #expect(dID == defID && rev == 1 && rID == reqID && allowMismatch == nil && fp == nil)
+        #expect(dID == defID && rev == 1 && rID == reqID && allowMismatch == nil && fp == nil && presetOptions == nil && startRoomID == nil)
 
         // Legacy `AgentWorkflowStartRejection` without `directoryMismatch`.
         let legacyRejectionJSON = #"{"message":"Busy","conflicts":[]}"#
         let decodedRejection = try JSONDecoder().decode(AgentWorkflowStartRejection.self, from: Data(legacyRejectionJSON.utf8))
         #expect(decodedRejection.message == "Busy" && decodedRejection.directoryMismatch == nil)
 
-        // `SessionStateMessage` forwards `supportsWorkflowDirectoryGuard` through Codable and `withPairId`.
+        // `SessionStateMessage` forwards `supportsWorkflowDirectoryGuard` and `supportsWorkflowEnhancements` through Codable and `withPairId`.
         let state = SessionStateMessage(
             pairId: "pair-a",
             paneStates: [:],
             homeDirectory: "/Users/alice",
-            supportsWorkflowDirectoryGuard: true
+            supportsWorkflowDirectoryGuard: true,
+            supportsWorkflowEnhancements: true
         )
         let rebound = state.withPairId("pair-b")
         #expect(rebound.pairId == "pair-b")
         #expect(rebound.supportsWorkflowDirectoryGuard == true)
+        #expect(rebound.supportsWorkflowEnhancements == true)
         #expect(rebound.homeDirectory == "/Users/alice")
         let roundTripped = try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(rebound))
         #expect(roundTripped.supportsWorkflowDirectoryGuard == true)
+        #expect(roundTripped.supportsWorkflowEnhancements == true)
     }
 
     @Test

@@ -1,12 +1,10 @@
+import CtrlxNetworking
 import Foundation
 
-public enum AgentWorkflowReviewTemplate {
-    public static func apply(to definition: inout AgentWorkflowDefinition) {
-        apply(to: &definition, developerID: UUID(), reviewerID: UUID())
-        definition.usesRoles = true
-        definition.agentTargets = nil
-    }
-
+/// Test-only 6-step review-loop fixture kept after removing `AgentWorkflowReviewTemplate`
+/// from production code so loop execution, restoration, and native review-loop tests keep
+/// verifying the same graph invariants.
+public enum TestReviewLoopFixture {
     public static func apply(to definition: inout AgentWorkflowDefinition, developerID: UUID, reviewerID: UUID) {
         let prepare = AgentWorkflowNode(name: "Prepare", agentInstanceID: developerID, input: .init(text: """
         If you are in the primary working tree, merge the commits from each other worktree's branch into the current branch separately.

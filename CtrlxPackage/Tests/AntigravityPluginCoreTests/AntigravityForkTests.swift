@@ -126,6 +126,7 @@ struct AntigravityForkTests {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
             let command = root.appendingPathComponent("fixture-agy-err")
+            // swiftlint:disable custom_no_number_decimals - JSON-RPC protocol version string.
             let script = #"""
             #!/usr/bin/python3
             import json, sys
@@ -137,6 +138,7 @@ struct AntigravityForkTests {
                     resp = {'jsonrpc': '2.0', 'id': req['id'], 'error': {'code': -32000, 'message': 'Conversation is currently running'}}
                 print(json.dumps(resp), flush=True)
             """#
+            // swiftlint:enable custom_no_number_decimals
             try Data(script.utf8).write(to: command)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: command.path)
 
@@ -252,6 +254,166 @@ struct AntigravityForkTests {
                 #expect(v1 == "1.6.6")
                 #expect(v2 == "1.6.6")
                 #expect(calls.value == 2)
+            }
+        }
+
+        @Test("R5/R7: live ACP fork tracks beforeCopy through initialize, enforces beforeMutatingCopy before session/fork, and preserves child recovery across exit timeout")
+        func liveACPForkTracksExactCopyStagesAndPreservesExitTimeoutChild() async throws {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-acp-stages-\(UUID())")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+            let parentID = parent
+            let childID = child
+            let logFile = root.appendingPathComponent("methods.log")
+
+            func writeScript(_ name: String, body: String) throws -> URL {
+                let url = root.appendingPathComponent(name)
+                try Data(body.utf8).write(to: url)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+                return url
+            }
+
+            // swiftlint:disable custom_no_number_decimals - JSON-RPC protocol version string.
+            // 1. ACP `initialize` failure keeps tracker at `.beforeCopy` (never `.copyDispatched`).
+            let initFailBin = try writeScript("agy-init-fail", body: #"""
+            #!/usr/bin/python3
+            import json, sys
+            for line in sys.stdin:
+                req = json.loads(line)
+                print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'error': {'code': -32000, 'message': 'ACP init unavailable'}}), flush=True)
+            """#)
+            // swiftlint:enable custom_no_number_decimals
+            let initFailTracker = AgentForkCopyTracker()
+            await withDependencies {
+                $0.continuousClock = ContinuousClock()
+                $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+                $0[AntigravityACPClient.self] = .liveValue
+                $0[AntigravitySessionClient.self].verify = { _, _ in }
+                $0[AgentResumeExecutableClient.self].resolve = { configured, fallback in configured ?? fallback }
+                $0[ProcessRunner.self].run = { _, _, _, _ in .init(exitCode: 0, stdout: Data("1.5.26\n".utf8), stderr: Data()) }
+            } operation: {
+                await #expect(throws: (any Error).self) {
+                    try await AgentForkCopyTracker.$current.withValue(initFailTracker) {
+                        _ = try await core.commandForFork(
+                            sessionID: parentID,
+                            projectPath: root.path,
+                            inheriting: .init(executable: initFailBin.path, arguments: [], version: "1.5.26", processVersion: "1.5.26")
+                        )
+                    }
+                }
+            }
+            if case .beforeCopy = initFailTracker.stage {
+                // Expected: `session/fork` was never sent.
+            } else {
+                Issue.record("Expected `.beforeCopy` after ACP initialize failure, got \(initFailTracker.stage)")
+            }
+
+            // swiftlint:disable custom_no_number_decimals - JSON-RPC protocol version string.
+            // 2. Revocation after `initialize` and before `session/fork` aborts with 0 `session/fork` calls.
+            let revokeBin = try writeScript("agy-revoke", body: """
+            #!/usr/bin/python3
+            import json, sys
+            for line in sys.stdin:
+                req = json.loads(line)
+                with open(\(String(reflecting: logFile.path)), 'a') as f:
+                    f.write(req['method'] + '\\n')
+                if req['method'] == 'initialize':
+                    resp = {'jsonrpc': '2.0', 'id': req['id'], 'result': {'protocolVersion': 1, 'agentCapabilities': {'sessionCapabilities': {'fork': {}}}}}
+                else:
+                    resp = {'jsonrpc': '2.0', 'id': req['id'], 'result': {'sessionId': \(String(reflecting: childID))}}
+                print(json.dumps(resp), flush=True)
+            """)
+            // swiftlint:enable custom_no_number_decimals
+            let verifyCalls = LockIsolated(0)
+            let revokeTracker = AgentForkCopyTracker(beforeMutatingCopy: {
+                let count = verifyCalls.withValue {
+                    $0 += 1
+                    return $0
+                }
+                // Pass #1 (before `acp.fork`), revoke on #2 (after `initialize`, right before `session/fork`).
+                if count >= 2 {
+                    throw AgentForkError("Room authorization revoked during ACP initialize")
+                }
+            })
+            await withDependencies {
+                $0.continuousClock = ContinuousClock()
+                $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+                $0[AntigravityACPClient.self] = .liveValue
+                $0[AntigravitySessionClient.self].verify = { _, _ in }
+                $0[AgentResumeExecutableClient.self].resolve = { configured, fallback in configured ?? fallback }
+                $0[ProcessRunner.self].run = { _, _, _, _ in .init(exitCode: 0, stdout: Data("1.5.26\n".utf8), stderr: Data()) }
+            } operation: {
+                do {
+                    try await AgentForkCopyTracker.$current.withValue(revokeTracker) {
+                        _ = try await core.commandForFork(
+                            sessionID: parentID,
+                            projectPath: root.path,
+                            inheriting: .init(executable: revokeBin.path, arguments: [], version: "1.5.26", processVersion: "1.5.26")
+                        )
+                    }
+                    Issue.record("Expected revocation error before session/fork")
+                } catch {
+                    #expect(error.localizedDescription.contains("revoked"))
+                }
+            }
+            if case .beforeCopy = revokeTracker.stage {
+                // Expected: aborted before `session/fork`.
+            } else {
+                Issue.record("Expected `.beforeCopy` after post-initialize revocation, got \(revokeTracker.stage)")
+            }
+            let loggedMethods = (try? String(contentsOf: logFile, encoding: .utf8)) ?? ""
+            #expect(loggedMethods.contains("initialize"))
+            #expect(!loggedMethods.contains("session/fork"))
+
+            // swiftlint:disable custom_no_number_decimals - JSON-RPC protocol version string.
+            // 3. Valid child UUID returned, then subprocess hangs during exit cleanup -> timeout STILL
+            //    preserves `childID` and recovery command in both the thrown error and `tracker.stage`!
+            let slowExitBin = try writeScript("agy-slow-exit", body: """
+            #!/usr/bin/python3
+            import json, sys, time
+            for line in sys.stdin:
+                req = json.loads(line)
+                if req['method'] == 'initialize':
+                    resp = {'jsonrpc': '2.0', 'id': req['id'], 'result': {'protocolVersion': 1, 'agentCapabilities': {'sessionCapabilities': {'fork': {}}}}}
+                    print(json.dumps(resp), flush=True)
+                elif req['method'] == 'session/fork':
+                    resp = {'jsonrpc': '2.0', 'id': req['id'], 'result': {'sessionId': \(String(reflecting: childID))}}
+                    print(json.dumps(resp), flush=True)
+                    time.sleep(10)
+            """)
+            // swiftlint:enable custom_no_number_decimals
+            let slowExitTracker = AgentForkCopyTracker()
+            await withDependencies {
+                $0.continuousClock = ContinuousClock()
+                $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+                $0[AntigravityACPClient.self] = .liveValue
+                $0[AntigravitySessionClient.self].verify = { _, _ in }
+                $0[AgentResumeExecutableClient.self].resolve = { configured, fallback in configured ?? fallback }
+                $0[ProcessRunner.self].run = { _, _, _, _ in .init(exitCode: 0, stdout: Data("1.5.26\n".utf8), stderr: Data()) }
+            } operation: {
+                do {
+                    try await AntigravityACPClient.$timeoutOverride.withValue(.seconds(2)) {
+                        try await AgentForkCopyTracker.$current.withValue(slowExitTracker) {
+                            _ = try await core.commandForFork(
+                                sessionID: parentID,
+                                projectPath: root.path,
+                                inheriting: .init(executable: slowExitBin.path, arguments: [], version: "1.5.26", processVersion: "1.5.26")
+                            )
+                        }
+                    }
+                    Issue.record("Expected exit-cleanup timeout error carrying child recovery info")
+                } catch {
+                    #expect(error.localizedDescription.contains(childID))
+                    #expect(error.localizedDescription.contains("Resume it directly with:"))
+                }
+            }
+            if case let .copied(session) = slowExitTracker.stage {
+                #expect(session.sessionID == childID)
+                #expect(session.recoveryCommand.contains(childID))
+            } else {
+                Issue.record("Expected `.copied` stage carrying childID after exit timeout, got \(slowExitTracker.stage)")
             }
         }
     #endif

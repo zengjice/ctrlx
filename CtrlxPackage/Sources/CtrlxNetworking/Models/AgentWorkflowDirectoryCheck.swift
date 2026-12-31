@@ -100,6 +100,7 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
         case autoCreateWorkflowTarget
         case autoCreateFollowBoundRole
         case autoCreateExistingRoom
+        case autoCreateForkSource
         case unresolved
     }
 
@@ -242,10 +243,23 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
                 let roleHome = homeDirectoriesByHostID[specHostID] ?? (specHostID == definition.hostID ? coordinatorHome : nil)
                 let sessionServer = spec.session?.serverID ?? ""
                 let sessionID = spec.session?.sessionID.uuidString ?? ""
+                let forkToken = switch spec.effectiveMode {
+                case .fresh:
+                    ""
+                case .fork:
+                    switch spec.forkSource {
+                    case let .role(sourceRoleID):
+                        ":fork:role:\(sourceRoleID.uuidString)"
+                    case let .agent(target):
+                        ":fork:agent:\(target.agentID.hostID.uuidString):\(target.agentID.paneID.uuidString)"
+                    case nil:
+                        ":fork:none"
+                    }
+                }
                 let token = if isCrossHostRoom || spec.hostID != nil {
-                    "auto:\(specHostID.uuidString):\(spec.pluginID):\(spec.destination.rawValue):\(sessionServer):\(sessionID)"
+                    "auto:\(specHostID.uuidString):\(spec.pluginID):\(spec.destination.rawValue):\(sessionServer):\(sessionID)\(forkToken)"
                 } else {
-                    "auto:\(spec.pluginID):\(spec.destination.rawValue):\(sessionServer):\(sessionID)"
+                    "auto:\(spec.pluginID):\(spec.destination.rawValue):\(sessionServer):\(sessionID)\(forkToken)"
                 }
                 let (source, raw) = resolveAutoCreateDirectory(
                     for: role.id,
@@ -436,6 +450,15 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
     ) -> (RoleSource, String?) {
         if let explicit = nonEmpty(spec.workingDirectory) {
             return (.autoCreateExplicit, explicit)
+        }
+        if spec.effectiveMode == .fork {
+            if spec.destination == .existingRoom {
+                guard let session = spec.session else { return (.unresolved, nil) }
+                return (.autoCreateExistingRoom, nonEmpty(sessionDirectories[session]))
+            }
+            if let forkDir = nonEmpty(definition.resolvedForkSourceWorkingDirectory(for: spec, in: instances, sessionDirectories: sessionDirectories)) {
+                return (.autoCreateForkSource, forkDir)
+            }
         }
         if let target = definition.normalizedWorkingDirectoryInput {
             return (.autoCreateWorkflowTarget, target)

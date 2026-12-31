@@ -115,6 +115,75 @@ public struct DelegatedWorkflowInvocation: Codable, Equatable, Sendable {
     }
 }
 
+/// Durable Participant-Host record of an auto-created pane provisioned on behalf of
+/// a Coordinator Host, enabling strictly validated, idempotent remote auto-recycle (D2/D3).
+public struct DelegatedProvisionedPane: Codable, Equatable, Sendable {
+    public let coordinatorPairID: String
+    public let roomID: UUID
+    public let runID: UUID
+    public let roleID: UUID
+    public let creationID: UUID
+    public var paneID: String
+    public var serverID: String
+    public let pluginID: String
+    public var mode: AgentWorkflowAgentLaunchSpec.CreationMode?
+    public var agentID: AgentID?
+    public var processRuntimeID: String?
+    public var conversationID: String?
+    public var autoRecycle: Bool?
+    public var humanTakenOver: Bool?
+    public var recycleOutcome: RemoteWorkflowRecycleOutcome?
+    public var forkRecoverySession: AgentWorkflowForkRecoverySession?
+    public var forkRecoveryMessage: String?
+    public var forkCopyBlockedReason: String?
+    public var createdAt: Date?
+    public var updatedAt: Date
+
+    public init(
+        coordinatorPairID: String,
+        roomID: UUID,
+        runID: UUID,
+        roleID: UUID,
+        creationID: UUID,
+        paneID: String,
+        serverID: String,
+        pluginID: String,
+        mode: AgentWorkflowAgentLaunchSpec.CreationMode? = nil,
+        agentID: AgentID? = nil,
+        processRuntimeID: String? = nil,
+        conversationID: String? = nil,
+        autoRecycle: Bool? = nil,
+        humanTakenOver: Bool? = nil,
+        recycleOutcome: RemoteWorkflowRecycleOutcome? = nil,
+        forkRecoverySession: AgentWorkflowForkRecoverySession? = nil,
+        forkRecoveryMessage: String? = nil,
+        forkCopyBlockedReason: String? = nil,
+        createdAt: Date? = nil,
+        updatedAt: Date = Date()
+    ) {
+        self.coordinatorPairID = coordinatorPairID
+        self.roomID = roomID
+        self.runID = runID
+        self.roleID = roleID
+        self.creationID = creationID
+        self.paneID = paneID
+        self.serverID = serverID
+        self.pluginID = pluginID
+        self.mode = mode
+        self.agentID = agentID
+        self.processRuntimeID = processRuntimeID
+        self.conversationID = conversationID
+        self.autoRecycle = autoRecycle
+        self.humanTakenOver = humanTakenOver
+        self.recycleOutcome = recycleOutcome
+        self.forkRecoverySession = forkRecoverySession
+        self.forkRecoveryMessage = forkRecoveryMessage
+        self.forkCopyBlockedReason = forkCopyBlockedReason
+        self.createdAt = createdAt ?? updatedAt
+        self.updatedAt = updatedAt
+    }
+}
+
 package struct DelegatedWorkflowArchive: Codable, Equatable, Sendable {
     package static let currentSchemaVersion = 2
     package var schemaVersion = Self.currentSchemaVersion
@@ -124,6 +193,8 @@ package struct DelegatedWorkflowArchive: Codable, Equatable, Sendable {
     /// Durable tombstone set (`"<pairID>::<runID>" -> timestamp`) preventing late renewals or
     /// auto-create retries from resurrecting a released or revoked Run even across restarts (#5b).
     package var revokedOrReleasedRunKeys: [String: Date]?
+    /// Durable ledger of panes provisioned on this Participant Host for cross-Host runs (D2/D3).
+    package var provisionedPanes: [UUID: DelegatedProvisionedPane]?
 }
 
 /// Durable Participant-Host store for cross-Host Room Workflow reservations and
@@ -131,10 +202,11 @@ package struct DelegatedWorkflowArchive: Codable, Equatable, Sendable {
 /// and `AgentWorkflowInputGate`.
 package actor AgentWorkflowDelegatedStore {
     private struct TrackedProvisioningPermit {
-        package let runID: UUID
-        package let coordinatorPairID: String
-        package let roomID: UUID
-        package let permit: AgentWorkflowWriteAuthorization
+        let runID: UUID
+        let coordinatorPairID: String
+        let roomID: UUID
+        let expiresAt: Date
+        let permit: AgentWorkflowWriteAuthorization
     }
 
     private let fileURL: URL
@@ -151,6 +223,7 @@ package actor AgentWorkflowDelegatedStore {
 
     private var writeAuthorizations: [UUID: [AgentWorkflowWriteAuthorization]] = [:]
     private var provisioningPermits: [TrackedProvisioningPermit] = []
+    private var recyclePermits: [TrackedProvisioningPermit] = []
     private var revokedOrReleasedRunKeys: Set<String> = []
     /// Per-Coordinator revocation event log closing in-flight `.reserve` / `.provisionRole` races
     /// for revoked Projects without falsely rejecting still-authorized Rooms when narrowing (#5b/#2).
@@ -276,7 +349,7 @@ package actor AgentWorkflowDelegatedStore {
         )
     }
 
-    private func wasRoomRevoked(
+    package func wasRoomRevoked(
         since epoch: UInt64,
         coordinatorPairID: String,
         roomID: UUID
@@ -511,6 +584,7 @@ package actor AgentWorkflowDelegatedStore {
                 runID: runID,
                 coordinatorPairID: coordinatorPairID,
                 roomID: roomID,
+                expiresAt: expiresAt,
                 permit: permit
             )
         )
@@ -522,20 +596,520 @@ package actor AgentWorkflowDelegatedStore {
         coordinatorPairID: String,
         roomID: UUID,
         permit: AgentWorkflowWriteAuthorization,
-        isStillAuthorized: Bool
+        isStillAuthorized: Bool,
+        expectedRevocationEpoch: UInt64? = nil
     ) -> Bool {
         guard
             isStillAuthorized,
             !revokedOrReleasedRunKeys.contains(runKey(coordinatorPairID: coordinatorPairID, runID: runID)) else {
             return false
         }
+        if let expectedRevocationEpoch, wasRoomRevoked(since: expectedRevocationEpoch, coordinatorPairID: coordinatorPairID, roomID: roomID) {
+            return false
+        }
+        let refTime = now()
         return provisioningPermits.contains {
-            $0.permit === permit && $0.runID == runID && $0.coordinatorPairID == coordinatorPairID && $0.roomID == roomID
+            $0.permit === permit
+                && $0.runID == runID
+                && $0.coordinatorPairID == coordinatorPairID
+                && $0.roomID == roomID
+                && $0.expiresAt > refTime
         }
     }
 
     package func finishProvisioning(runID: UUID, permit: AgentWorkflowWriteAuthorization) {
         provisioningPermits.removeAll { $0.runID == runID && $0.permit === permit }
+    }
+
+    package func registerRecyclePermit(
+        runID: UUID,
+        coordinatorPairID: String,
+        roomID: UUID,
+        expiresAt: Date = .distantFuture
+    ) -> AgentWorkflowWriteAuthorization {
+        let permit = AgentWorkflowWriteAuthorization(expiresAt: expiresAt, now: now)
+        recyclePermits.append(TrackedProvisioningPermit(
+            runID: runID,
+            coordinatorPairID: coordinatorPairID,
+            roomID: roomID,
+            expiresAt: expiresAt,
+            permit: permit
+        ))
+        return permit
+    }
+
+    package func unregisterRecyclePermit(runID: UUID, permit: AgentWorkflowWriteAuthorization) {
+        recyclePermits.removeAll { $0.runID == runID && $0.permit === permit }
+    }
+
+    /// Durably records a pane provisioned on this Participant Host (both on early
+    /// `onPaneCreated` before readiness wait and after binding) so remote auto-recycle
+    /// can validate `(coordinatorPairID, runID, creationID, paneID)` and stay idempotent (D2/D3).
+    package func recordProvisionedPane(
+        coordinatorPairID: String,
+        roomID: UUID,
+        runID: UUID,
+        roleID: UUID,
+        creationID: UUID,
+        paneID: String,
+        serverID: String,
+        pluginID: String,
+        mode: AgentWorkflowAgentLaunchSpec.CreationMode? = nil,
+        autoRecycle: Bool? = nil,
+        agentID: AgentID? = nil,
+        processRuntimeID: String? = nil,
+        conversationID: String? = nil
+    ) throws {
+        var updated = try load()
+        var map = updated.provisionedPanes ?? [:]
+        let timestamp = now()
+        if var existing = map[creationID] {
+            guard existing.coordinatorPairID == coordinatorPairID, existing.runID == runID, existing.roleID == roleID else {
+                throw AgentWorkflowError("Provisioned pane creation ID conflict.")
+            }
+            guard existing.pluginID == pluginID else {
+                throw AgentWorkflowError("Provisioned pane plugin cannot be changed after creation.")
+            }
+            let existingEffectiveMode = existing.mode ?? ((existing.forkRecoverySession != nil || existing.forkCopyBlockedReason != nil) ? .fork : nil)
+            if let existingEffectiveMode, let mode, existingEffectiveMode != mode {
+                throw AgentWorkflowError("Provisioned pane creation mode cannot be changed after creation.")
+            }
+            if existing.mode == nil, let mode {
+                existing.mode = mode
+            }
+            // R4: Auto-recycle authorization is immutable after initial creation; reject conflicting replays.
+            if let existingAutoRecycle = existing.autoRecycle, let autoRecycle, existingAutoRecycle != autoRecycle {
+                throw AgentWorkflowError("Provisioned pane auto-recycle authorization cannot be changed after creation.")
+            }
+            if existing.autoRecycle == nil, let autoRecycle {
+                existing.autoRecycle = autoRecycle
+            }
+            let samePane = !existing.paneID.isEmpty && existing.paneID == paneID && existing.serverID == serverID
+            if samePane {
+                // R1: Never overwrite the originally observed process identity on the same pane.
+                if let recordedRuntimeID = existing.processRuntimeID,
+                   let incomingRuntimeID = processRuntimeID,
+                   !incomingRuntimeID.isEmpty,
+                   recordedRuntimeID != incomingRuntimeID {
+                    throw AgentWorkflowError("The provisioned Agent process changed before binding.")
+                }
+            } else if !existing.paneID.isEmpty {
+                // Controlled Fresh pane recreation after the previous pane disappeared resets process provenance.
+                existing.processRuntimeID = nil
+                existing.agentID = nil
+                existing.conversationID = nil
+                if agentID == nil {
+                    existing.recycleOutcome = nil
+                }
+            }
+            existing.paneID = paneID
+            existing.serverID = serverID
+            if let agentID {
+                existing.agentID = agentID
+            }
+            if let processRuntimeID, !processRuntimeID.isEmpty, existing.processRuntimeID == nil {
+                existing.processRuntimeID = processRuntimeID
+            }
+            if let conversationID, !conversationID.isEmpty { existing.conversationID = conversationID }
+            existing.updatedAt = timestamp
+            map[creationID] = existing
+        } else {
+            map[creationID] = DelegatedProvisionedPane(
+                coordinatorPairID: coordinatorPairID,
+                roomID: roomID,
+                runID: runID,
+                roleID: roleID,
+                creationID: creationID,
+                paneID: paneID,
+                serverID: serverID,
+                pluginID: pluginID,
+                mode: mode,
+                agentID: agentID,
+                processRuntimeID: processRuntimeID,
+                conversationID: conversationID,
+                autoRecycle: autoRecycle,
+                createdAt: timestamp,
+                updatedAt: timestamp
+            )
+        }
+        updated.provisionedPanes = map
+        try commit(updated)
+    }
+
+    package func recordProvisionedPaneForkRecovery(
+        coordinatorPairID: String,
+        roomID: UUID,
+        runID: UUID,
+        roleID: UUID,
+        creationID: UUID,
+        pluginID: String,
+        autoRecycle: Bool?,
+        session: AgentWorkflowForkRecoverySession,
+        message: String
+    ) throws {
+        var updated = try load()
+        var map = updated.provisionedPanes ?? [:]
+        let timestamp = now()
+        if var existing = map[creationID] {
+            guard existing.coordinatorPairID == coordinatorPairID, existing.runID == runID, existing.roleID == roleID else {
+                throw AgentWorkflowError("Provisioned pane creation ID conflict.")
+            }
+            guard existing.pluginID == pluginID else {
+                throw AgentWorkflowError("Provisioned pane plugin cannot be changed after creation.")
+            }
+            if let existingMode = existing.mode, existingMode != .fork {
+                throw AgentWorkflowError("Provisioned pane creation mode cannot be changed after creation.")
+            }
+            existing.mode = .fork
+            if let existingAutoRecycle = existing.autoRecycle, let autoRecycle, existingAutoRecycle != autoRecycle {
+                throw AgentWorkflowError("Provisioned pane auto-recycle authorization cannot be changed after creation.")
+            }
+            if existing.autoRecycle == nil, let autoRecycle {
+                existing.autoRecycle = autoRecycle
+            }
+            existing.forkRecoverySession = session
+            existing.forkRecoveryMessage = message
+            existing.forkCopyBlockedReason = nil
+            existing.updatedAt = timestamp
+            map[creationID] = existing
+        } else {
+            map[creationID] = DelegatedProvisionedPane(
+                coordinatorPairID: coordinatorPairID,
+                roomID: roomID,
+                runID: runID,
+                roleID: roleID,
+                creationID: creationID,
+                paneID: "",
+                serverID: "",
+                pluginID: pluginID,
+                mode: .fork,
+                autoRecycle: autoRecycle,
+                forkRecoverySession: session,
+                forkRecoveryMessage: message,
+                createdAt: timestamp,
+                updatedAt: timestamp
+            )
+        }
+        updated.provisionedPanes = map
+        try commit(updated)
+    }
+
+    package func recordProvisionedPaneForkRecoveryByCreationID(
+        creationID: UUID,
+        runID: UUID,
+        session: AgentWorkflowForkRecoverySession,
+        message: String? = nil
+    ) throws {
+        var updated = try load()
+        guard
+            var map = updated.provisionedPanes,
+            var existing = map[creationID],
+            existing.runID == runID else { return }
+        existing.mode = .fork
+        existing.forkRecoverySession = session
+        existing.forkCopyBlockedReason = nil
+        if let message { existing.forkRecoveryMessage = message }
+        existing.updatedAt = now()
+        map[creationID] = existing
+        updated.provisionedPanes = map
+        try commit(updated)
+    }
+
+    /// Atomically verifies the provisioning permit, delegation authorization, revocation epoch,
+    /// and expiry inside the store actor before persisting the write-ahead anti-duplicate Fork
+    /// guard (R5/R7).
+    package func recordProvisionedPaneForkCopyStartingIfActive(
+        coordinatorPairID: String,
+        roomID: UUID,
+        runID: UUID,
+        roleID: UUID,
+        creationID: UUID,
+        pluginID: String,
+        autoRecycle: Bool? = nil,
+        reason: String,
+        permit: AgentWorkflowWriteAuthorization,
+        isStillAuthorized: Bool,
+        expectedRevocationEpoch: UInt64? = nil
+    ) throws {
+        guard isProvisioningActive(
+            runID: runID,
+            coordinatorPairID: coordinatorPairID,
+            roomID: roomID,
+            permit: permit,
+            isStillAuthorized: isStillAuthorized,
+            expectedRevocationEpoch: expectedRevocationEpoch
+        ) else {
+            throw AgentWorkflowError("Cross-Host Room Workflow delegation authorization was revoked or the run ended before native Fork.")
+        }
+        try recordProvisionedPaneForkCopyBlocked(
+            coordinatorPairID: coordinatorPairID,
+            roomID: roomID,
+            runID: runID,
+            roleID: roleID,
+            creationID: creationID,
+            pluginID: pluginID,
+            autoRecycle: autoRecycle,
+            reason: reason
+        )
+    }
+
+    /// Durably records that a side-effectful native Fork failed with unknown copy outcome
+    /// so retries for the same `creationID` never duplicate the Fork (R7).
+    package func recordProvisionedPaneForkCopyBlocked(
+        coordinatorPairID: String,
+        roomID: UUID,
+        runID: UUID,
+        roleID: UUID,
+        creationID: UUID,
+        pluginID: String,
+        autoRecycle: Bool? = nil,
+        reason: String
+    ) throws {
+        var updated = try load()
+        var map = updated.provisionedPanes ?? [:]
+        let timestamp = now()
+        if var existing = map[creationID] {
+            guard existing.coordinatorPairID == coordinatorPairID, existing.runID == runID, existing.roleID == roleID else {
+                throw AgentWorkflowError("Provisioned pane creation ID conflict.")
+            }
+            guard existing.pluginID == pluginID else {
+                throw AgentWorkflowError("Provisioned pane plugin cannot be changed after creation.")
+            }
+            if let existingMode = existing.mode, existingMode != .fork {
+                throw AgentWorkflowError("Provisioned pane creation mode cannot be changed after creation.")
+            }
+            existing.mode = .fork
+            if let existingAutoRecycle = existing.autoRecycle, let autoRecycle, existingAutoRecycle != autoRecycle {
+                throw AgentWorkflowError("Provisioned pane auto-recycle authorization cannot be changed after creation.")
+            }
+            if existing.autoRecycle == nil, let autoRecycle {
+                existing.autoRecycle = autoRecycle
+            }
+            existing.forkCopyBlockedReason = reason
+            existing.updatedAt = timestamp
+            map[creationID] = existing
+        } else {
+            map[creationID] = DelegatedProvisionedPane(
+                coordinatorPairID: coordinatorPairID,
+                roomID: roomID,
+                runID: runID,
+                roleID: roleID,
+                creationID: creationID,
+                paneID: "",
+                serverID: "",
+                pluginID: pluginID,
+                mode: .fork,
+                autoRecycle: autoRecycle,
+                forkCopyBlockedReason: reason,
+                createdAt: timestamp,
+                updatedAt: timestamp
+            )
+        }
+        updated.provisionedPanes = map
+        try commit(updated)
+    }
+
+    /// Clears a write-ahead `forkCopyBlockedReason` ONLY when a plugin confirmed a
+    /// zero-copy rollback and neither a pane nor a recovery session exists (R7).
+    package func clearProvisionedPaneForkCopyBlocked(
+        creationID: UUID,
+        coordinatorPairID: String,
+        runID: UUID
+    ) throws {
+        var updated = try load()
+        guard
+            var map = updated.provisionedPanes,
+            var existing = map[creationID],
+            existing.coordinatorPairID == coordinatorPairID,
+            existing.runID == runID,
+            existing.forkCopyBlockedReason != nil,
+            existing.forkRecoverySession == nil,
+            existing.paneID.isEmpty else {
+            return
+        }
+        existing.forkCopyBlockedReason = nil
+        existing.updatedAt = now()
+        map[creationID] = existing
+        updated.provisionedPanes = map
+        try commit(updated)
+    }
+
+    /// Pins the first process runtime identity observed during startup readiness wait (R1)
+    /// without overwriting an already recorded runtime ID.
+    package func recordObservedProcessRuntimeID(
+        creationID: UUID,
+        runID: UUID,
+        processRuntimeID: String
+    ) throws {
+        guard !processRuntimeID.isEmpty else { return }
+        var updated = try load()
+        guard
+            var map = updated.provisionedPanes,
+            var existing = map[creationID],
+            existing.runID == runID,
+            !isRunRevokedOrReleased(coordinatorPairID: existing.coordinatorPairID, runID: runID, in: updated),
+            existing.processRuntimeID == nil else { return }
+        existing.processRuntimeID = processRuntimeID
+        existing.updatedAt = now()
+        map[creationID] = existing
+        updated.provisionedPanes = map
+        try commit(updated)
+    }
+
+    /// Permanently skips auto-recycle when the launching process was replaced before binding (R1).
+    package func markProvisionedPaneProcessChanged(
+        creationID: UUID,
+        runID: UUID
+    ) throws {
+        var updated = try load()
+        guard
+            var map = updated.provisionedPanes,
+            var existing = map[creationID],
+            existing.runID == runID,
+            existing.recycleOutcome == nil else { return }
+        existing.recycleOutcome = .skipped(reason: "Kept open because the Agent process changed during startup.")
+        existing.updatedAt = now()
+        map[creationID] = existing
+        updated.provisionedPanes = map
+        try commit(updated)
+    }
+
+    package func hasPendingAutoRecyclePanes(runID: UUID, coordinatorPairID: String) throws -> Bool {
+        let current = try load()
+        return current.provisionedPanes?.values.contains {
+            $0.coordinatorPairID == coordinatorPairID
+                && $0.runID == runID
+                && $0.autoRecycle == true
+                && $0.recycleOutcome == nil
+        } == true
+    }
+
+    package func markProvisionedPaneHumanTakenOver(paneID: String, serverID: String? = nil) throws {
+        var updated = try load()
+        guard var map = updated.provisionedPanes else { return }
+        var changed = false
+        let timestamp = now()
+        for (creationID, var record) in map where record.humanTakenOver != true && record.recycleOutcome == nil {
+            if !record.paneID.isEmpty, record.paneID == paneID, serverID == nil || record.serverID.isEmpty || record.serverID == serverID {
+                record.humanTakenOver = true
+                record.updatedAt = timestamp
+                map[creationID] = record
+                changed = true
+            }
+        }
+        if changed {
+            updated.provisionedPanes = map
+            try commit(updated)
+        }
+    }
+
+    package func provisionedPane(
+        creationID: UUID,
+        coordinatorPairID: String,
+        runID: UUID
+    ) throws -> DelegatedProvisionedPane? {
+        let current = try load()
+        guard let record = current.provisionedPanes?[creationID] else { return nil }
+        guard record.coordinatorPairID == coordinatorPairID, record.runID == runID else {
+            throw AgentWorkflowError("This Coordinator is not authorized to recycle the requested Agent tab.")
+        }
+        return record
+    }
+
+    @discardableResult
+    package func recordProvisionedPaneRecycleOutcome(
+        creationID: UUID,
+        coordinatorPairID: String,
+        runID: UUID,
+        outcome: RemoteWorkflowRecycleOutcome
+    ) throws -> RemoteWorkflowRecycleOutcome {
+        var updated = try load()
+        guard
+            var map = updated.provisionedPanes,
+            var record = map[creationID],
+            record.coordinatorPairID == coordinatorPairID,
+            record.runID == runID else { return outcome }
+        if let existing = record.recycleOutcome {
+            switch existing {
+            case .recycled, .skipped:
+                return existing
+            case .retryLater:
+                break
+            }
+        }
+        record.recycleOutcome = outcome
+        record.updatedAt = now()
+        map[creationID] = record
+        updated.provisionedPanes = map
+        try commit(updated)
+        return outcome
+    }
+
+    package func validateReservationEligibility(
+        _ agentID: AgentID,
+        runID: UUID,
+        coordinatorPairID: String,
+        roomID: UUID,
+        authorizationExpiresAt: Date,
+        isStillAuthorized: Bool = true,
+        expectedRevocationEpoch: UInt64? = nil
+    ) throws {
+        var current = try load()
+        try validateReservationEligibility(
+            agentID,
+            runID: runID,
+            coordinatorPairID: coordinatorPairID,
+            roomID: roomID,
+            authorizationExpiresAt: authorizationExpiresAt,
+            isStillAuthorized: isStillAuthorized,
+            expectedRevocationEpoch: expectedRevocationEpoch,
+            in: &current,
+            at: now()
+        )
+    }
+
+    private func validateReservationEligibility(
+        _ agentID: AgentID,
+        runID: UUID,
+        coordinatorPairID: String,
+        roomID: UUID,
+        authorizationExpiresAt: Date,
+        isStillAuthorized: Bool,
+        expectedRevocationEpoch: UInt64?,
+        in updated: inout DelegatedWorkflowArchive,
+        at refTime: Date
+    ) throws {
+        guard isStillAuthorized else {
+            throw AgentWorkflowError("Cross-Host Room Workflow delegation authorization was revoked.")
+        }
+        if let expectedRevocationEpoch, wasRoomRevoked(since: expectedRevocationEpoch, coordinatorPairID: coordinatorPairID, roomID: roomID) {
+            throw AgentWorkflowError("Cross-Host Room Workflow delegation authorization was revoked.")
+        }
+        guard agentID.hostID == hostID else {
+            throw AgentWorkflowError("The provisioned Agent does not belong to this Participant Host.")
+        }
+        guard authorizationExpiresAt > refTime else {
+            throw AgentWorkflowError("The workflow authorization has expired.")
+        }
+        guard !isRunRevokedOrReleased(coordinatorPairID: coordinatorPairID, runID: runID, in: updated) else {
+            throw AgentWorkflowError("This cross-Host workflow run was already ended or revoked.")
+        }
+        pruneExpired(in: &updated, at: refTime)
+        for other in updated.reservations.values where other.runID != runID && other.authorizationExpiresAt > refTime {
+            if other.agentIDs.contains(agentID) {
+                throw AgentWorkflowStartRejection("This Participant Host Agent is already reserved by another cross-Host workflow.")
+            }
+        }
+        if let existing = updated.reservations[runID] {
+            guard existing.coordinatorPairID == coordinatorPairID, existing.roomID == roomID else {
+                throw AgentWorkflowError("Cannot update a reservation belonging to another Coordinator Host.")
+            }
+        }
+        let claimID = UUID()
+        guard inputGate?.tryClaimDelegatedWorkflowAgents([agentID], claimID: claimID) ?? true else {
+            throw AgentWorkflowStartRejection("This Participant Host Agent is already busy in an unfinished local or cross-Host workflow.")
+        }
+        inputGate?.releaseDelegatedWorkflowClaim(claimID: claimID)
     }
 
     package func addReservedAgent(
@@ -547,29 +1121,19 @@ package actor AgentWorkflowDelegatedStore {
         isStillAuthorized: Bool = true,
         expectedRevocationEpoch: UInt64? = nil
     ) throws {
-        guard isStillAuthorized else {
-            throw AgentWorkflowError("Cross-Host Room Workflow delegation authorization was revoked.")
-        }
-        if let expectedRevocationEpoch, wasRoomRevoked(since: expectedRevocationEpoch, coordinatorPairID: coordinatorPairID, roomID: roomID) {
-            throw AgentWorkflowError("Cross-Host Room Workflow delegation authorization was revoked.")
-        }
-        guard agentID.hostID == hostID else {
-            throw AgentWorkflowError("The provisioned Agent does not belong to this Participant Host.")
-        }
         let refTime = now()
-        guard authorizationExpiresAt > refTime else {
-            throw AgentWorkflowError("The workflow authorization has expired.")
-        }
         var updated = try load()
-        guard !isRunRevokedOrReleased(coordinatorPairID: coordinatorPairID, runID: runID, in: updated) else {
-            throw AgentWorkflowError("This cross-Host workflow run was already ended or revoked.")
-        }
-        pruneExpired(in: &updated, at: refTime)
-        for other in updated.reservations.values where other.runID != runID && other.authorizationExpiresAt > refTime {
-            if other.agentIDs.contains(agentID) {
-                throw AgentWorkflowStartRejection("This Participant Host Agent is already reserved by another cross-Host workflow.")
-            }
-        }
+        try validateReservationEligibility(
+            agentID,
+            runID: runID,
+            coordinatorPairID: coordinatorPairID,
+            roomID: roomID,
+            authorizationExpiresAt: authorizationExpiresAt,
+            isStillAuthorized: isStillAuthorized,
+            expectedRevocationEpoch: expectedRevocationEpoch,
+            in: &updated,
+            at: refTime
+        )
         let claimID = UUID()
         guard inputGate?.tryClaimDelegatedWorkflowAgents([agentID], claimID: claimID) ?? true else {
             throw AgentWorkflowStartRejection("This Participant Host Agent is already busy in an unfinished local or cross-Host workflow.")
@@ -577,9 +1141,6 @@ package actor AgentWorkflowDelegatedStore {
         defer { inputGate?.releaseDelegatedWorkflowClaim(claimID: claimID) }
 
         if var existing = updated.reservations[runID] {
-            guard existing.coordinatorPairID == coordinatorPairID, existing.roomID == roomID else {
-                throw AgentWorkflowError("Cannot update a reservation belonging to another Coordinator Host.")
-            }
             if !existing.agentIDs.contains(agentID) {
                 existing.agentIDs.append(agentID)
                 updated.reservations[runID] = existing
@@ -598,7 +1159,7 @@ package actor AgentWorkflowDelegatedStore {
         }
     }
 
-    package func releaseReservation(runID: UUID, coordinatorPairID: String) throws {
+    package func releaseReservation(runID: UUID, coordinatorPairID: String, busyAgentIDs: Set<AgentID> = []) throws {
         let refTime = now()
         for entry in provisioningPermits where entry.runID == runID && entry.coordinatorPairID == coordinatorPairID {
             entry.permit.revoke()
@@ -613,10 +1174,17 @@ package actor AgentWorkflowDelegatedStore {
             updated.reservations.removeValue(forKey: runID)
             changed = true
         }
+        var activeBusyAgents = busyAgentIDs
+        var activeBusyPaneKeys: Set<String> = []
         for (id, var invocation) in updated.invocations where invocation.runID == runID && invocation.coordinatorPairID == coordinatorPairID {
             let wasDispatched = revokeWriteAuthorizations(forInvocationID: id)
             removeStagedAttachments(forInvocationID: id)
             if !invocation.status.isTerminal {
+                if invocation.status == .writing || invocation.status == .awaitingAcceptance
+                    || (invocation.status == .running && invocation.stepTurn?.stopped != true) {
+                    activeBusyAgents.insert(invocation.instance.agentID)
+                    activeBusyPaneKeys.insert("\(invocation.instance.workspacePane.serverID)::\(invocation.instance.paneID)")
+                }
                 if invocation.status == .writing {
                     if wasDispatched {
                         // #2b: Terminal submission may have already started; never report unwritten.
@@ -634,6 +1202,27 @@ package actor AgentWorkflowDelegatedStore {
                 updated.invocations[id] = invocation
                 changed = true
             }
+        }
+        if var panes = updated.provisionedPanes {
+            for (creationID, var pane) in panes where pane.coordinatorPairID == coordinatorPairID
+                && pane.runID == runID
+                && pane.autoRecycle == true
+                && pane.recycleOutcome == nil {
+                if pane.humanTakenOver == true {
+                    pane.recycleOutcome = .skipped(reason: "Kept open because you interacted with this Agent tab.")
+                    pane.updatedAt = refTime
+                    panes[creationID] = pane
+                    changed = true
+                } else if
+                    (pane.agentID.map { activeBusyAgents.contains($0) } == true)
+                        || (!pane.paneID.isEmpty && activeBusyPaneKeys.contains("\(pane.serverID)::\(pane.paneID)")) {
+                    pane.recycleOutcome = .skipped(reason: "Kept open because the Agent was still busy when the workflow ended. Close it manually when done.")
+                    pane.updatedAt = refTime
+                    panes[creationID] = pane
+                    changed = true
+                }
+            }
+            updated.provisionedPanes = panes
         }
         for (stagedInvID, stagedRunID) in stagingRunByInvocation where stagedRunID == runID {
             removeStagedAttachments(forInvocationID: stagedInvID)
@@ -677,6 +1266,15 @@ package actor AgentWorkflowDelegatedStore {
             revokedRunIDs.insert(entry.runID)
         }
         provisioningPermits.removeAll { entry in
+            guard entry.coordinatorPairID == pairID else { return false }
+            return keepingRooms.map { !$0.contains(entry.roomID) } ?? true
+        }
+        for entry in recyclePermits where entry.coordinatorPairID == pairID {
+            let isRevokedRoom = keepingRooms.map { !$0.contains(entry.roomID) } ?? true
+            guard isRevokedRoom else { continue }
+            entry.permit.revoke()
+        }
+        recyclePermits.removeAll { entry in
             guard entry.coordinatorPairID == pairID else { return false }
             return keepingRooms.map { !$0.contains(entry.roomID) } ?? true
         }
@@ -1457,13 +2055,50 @@ package actor AgentWorkflowDelegatedStore {
         if archive.invocations.count != beforeInvocations {
             changed = true
         }
+        if var panes = archive.provisionedPanes {
+            let beforePanes = panes.count
+            panes = panes.filter { _, record in
+                // R7/AC2: Retain all unsettled creation, Fork guard, and pending auto-recycle
+                // evidence across 30-day retention boundaries. Only confirmed empty rolled-back
+                // shells or settled records belonging to a revoked/released Run expire after
+                // `retentionWindow`.
+                let isEmptyRolledBackShell =
+                    record.paneID.isEmpty
+                    && record.agentID == nil
+                    && record.forkRecoverySession == nil
+                    && record.forkCopyBlockedReason == nil
+                if isEmptyRolledBackShell {
+                    return refTime.timeIntervalSince(record.updatedAt) < retentionWindow
+                }
+                if record.autoRecycle == true, record.recycleOutcome == nil {
+                    return true
+                }
+                if isRunRevokedOrReleased(
+                    coordinatorPairID: record.coordinatorPairID,
+                    runID: record.runID,
+                    in: archive
+                ) {
+                    return refTime.timeIntervalSince(record.updatedAt) < retentionWindow
+                }
+                return true
+            }
+            if panes.count != beforePanes {
+                archive.provisionedPanes = panes.isEmpty ? nil : panes
+                changed = true
+            }
+        }
         let remainingInvocationRunKeys = Set(
             archive.invocations.values.map { runKey(coordinatorPairID: $0.coordinatorPairID, runID: $0.runID) }
+        )
+        let remainingPaneRunKeys = Set(
+            (archive.provisionedPanes?.values ?? [:].values).map { runKey(coordinatorPairID: $0.coordinatorPairID, runID: $0.runID) }
         )
         if var tombstones = archive.revokedOrReleasedRunKeys {
             let beforeTombstones = tombstones.count
             tombstones = tombstones.filter { key, timestamp in
-                remainingInvocationRunKeys.contains(key) || refTime.timeIntervalSince(timestamp) < retentionWindow
+                remainingInvocationRunKeys.contains(key)
+                    || remainingPaneRunKeys.contains(key)
+                    || refTime.timeIntervalSince(timestamp) < retentionWindow
             }
             if tombstones.count != beforeTombstones {
                 archive.revokedOrReleasedRunKeys = tombstones.isEmpty ? nil : tombstones

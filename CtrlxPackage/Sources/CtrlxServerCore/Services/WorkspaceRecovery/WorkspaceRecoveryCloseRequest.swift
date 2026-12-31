@@ -104,12 +104,16 @@ package struct WorkspaceRecoveryCloseRequest: Sendable {
         keepingResourceRoom: Bool = false,
         requireSinglePane: Bool = false,
         expectedPaneCount: Int? = nil,
-        expectedPaneIDs: [String]? = nil
+        expectedPaneIDs: [String]? = nil,
+        expectedCreationID: UUID? = nil
     ) -> [String] {
         var target = runtimeID
         var condition = "#{==:#{pid}:#{start_time},\(serverID)}"
         if let identity {
             condition = "#{&&:\(condition),#{==:#{\(kind.identityKey)},\(identity.uuidString)}}"
+        }
+        if let expectedCreationID {
+            condition = "#{&&:\(condition),#{==:#{@ctrlx-creation-id},\(expectedCreationID.uuidString)}}"
         }
         if let terminalTab {
             target = "\(terminalTab.sessionRuntimeID):\(terminalTab.windowID)"

@@ -15,6 +15,9 @@ package struct RemoteWorkflowPeerClient: Sendable {
     package var invocationResultText: @Sendable (_ hostID: UUID, _ runID: UUID, _ invocationID: UUID, _ offset: Int) async throws -> AgentWorkflowTextPage
     package var controlInvocation: @Sendable (_ hostID: UUID, _ roomID: UUID, _ runID: UUID, _ invocationID: UUID, _ action: RemoteWorkflowControlAction) async throws -> RemoteWorkflowInvocationSnapshot
     package var provisionRole: @Sendable (_ hostID: UUID, _ request: RemoteWorkflowProvisionRequest) async throws -> AgentWorkflowProvisionedResult
+    package var recycleProvisionedRole: @Sendable (_ hostID: UUID, _ request: RemoteWorkflowRecycleRequest) async throws -> RemoteWorkflowRecycleOutcome = { _, _ in
+        .skipped(reason: "Remote auto-recycle is unavailable on this Participant Host.")
+    }
     package var verifyCandidate: @Sendable (_ hostID: UUID, _ roomID: UUID, _ directory: String, _ manifestText: String) async throws -> Void
     package var launchModelCatalog: @Sendable (
         _ hostID: UUID,
@@ -45,6 +48,9 @@ package struct RemoteWorkflowPeerClient: Sendable {
         invocationResultText: @escaping @Sendable (_ hostID: UUID, _ runID: UUID, _ invocationID: UUID, _ offset: Int) async throws -> AgentWorkflowTextPage,
         controlInvocation: @escaping @Sendable (_ hostID: UUID, _ roomID: UUID, _ runID: UUID, _ invocationID: UUID, _ action: RemoteWorkflowControlAction) async throws -> RemoteWorkflowInvocationSnapshot,
         provisionRole: @escaping @Sendable (_ hostID: UUID, _ request: RemoteWorkflowProvisionRequest) async throws -> AgentWorkflowProvisionedResult,
+        recycleProvisionedRole: @escaping @Sendable (_ hostID: UUID, _ request: RemoteWorkflowRecycleRequest) async throws -> RemoteWorkflowRecycleOutcome = { _, _ in
+            .skipped(reason: "Remote auto-recycle is unavailable on this Participant Host.")
+        },
         verifyCandidate: @escaping @Sendable (_ hostID: UUID, _ roomID: UUID, _ directory: String, _ manifestText: String) async throws -> Void,
         launchModelCatalog: @escaping @Sendable (
             _ hostID: UUID,
@@ -74,6 +80,7 @@ package struct RemoteWorkflowPeerClient: Sendable {
         self.invocationResultText = invocationResultText
         self.controlInvocation = controlInvocation
         self.provisionRole = provisionRole
+        self.recycleProvisionedRole = recycleProvisionedRole
         self.verifyCandidate = verifyCandidate
         self.launchModelCatalog = launchModelCatalog
         self.instanceModels = instanceModels

@@ -880,7 +880,7 @@ struct AgentWorkflowNotificationTests {
         //    plus a paused attention notification that MUST survive bulk clear.
         let historical = try await f.complete()
         var seededArchive = try await f.store.snapshot()
-        #expect(seededArchive.schemaVersion == 17)
+        #expect(seededArchive.schemaVersion == AgentWorkflowArchive.currentSchemaVersion)
         seededArchive.completedNotificationSequence = nil
         seededArchive.notifications?[historical.id]?.completionSequence = nil
         let pausedRun = try await f.store.start(
@@ -920,7 +920,7 @@ struct AgentWorkflowNotificationTests {
             batchRunIDs.append(finished.id)
         }
         let beforeWatermarkSnapshot = try await f.store.snapshot()
-        #expect(beforeWatermarkSnapshot.schemaVersion == 17)
+        #expect(beforeWatermarkSnapshot.schemaVersion == AgentWorkflowArchive.currentSchemaVersion)
         #expect(beforeWatermarkSnapshot.unreadCompletedAlerts.count == 61)
         let watermark = try #require(beforeWatermarkSnapshot.unreadCompletedWatermark)
         #expect(watermark == 60)
@@ -957,7 +957,7 @@ struct AgentWorkflowNotificationTests {
         #expect(response.acknowledgedNotificationCount == 61)
 
         let afterBulk = try await f.store.snapshot()
-        #expect(afterBulk.schemaVersion == 17)
+        #expect(afterBulk.schemaVersion == AgentWorkflowArchive.currentSchemaVersion)
         // All 61 historical + batch runs are marked read; concurrent run #62 (seq 61) remains unread!
         for id in batchRunIDs {
             #expect(afterBulk.notifications?[id]?.viewedAt != nil)

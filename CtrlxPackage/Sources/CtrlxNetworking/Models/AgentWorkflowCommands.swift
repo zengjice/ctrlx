@@ -3,6 +3,7 @@ import Foundation
 public enum AgentWorkflowWire {
     public static let version = 16
     public static let roomWorkflowVersion = 1
+    public static let enhancementsVersion = 1
     public static let maximumEncodedBytes = 256 * 1_024
     public static let imageEncodedBytes = 576 * 1_024
     public static let maximumDefinitionBytes = 128 * 1_024
@@ -59,7 +60,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case definition(UUID)
         case save(AgentWorkflowDefinition, expectedRevision: Int?, clearWorkingDirectory: Bool? = nil)
         case deleteDefinition(UUID, expectedRevision: Int)
-        case start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil, allowDirectoryMismatch: Bool? = nil, confirmedDirectoryFingerprint: String? = nil)
+        case start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil, allowDirectoryMismatch: Bool? = nil, confirmedDirectoryFingerprint: String? = nil, presetOptions: AgentWorkflowPresetOptions? = nil, startRoomID: UUID? = nil)
         case runs(offset: Int)
         case run(UUID)
         case acknowledgeNotification(runID: UUID, eventID: UUID)
@@ -162,6 +163,23 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                 true
             case let .save(definition, _, _):
                 definition.roomID != nil
+            case let .start(_, _, _, _, _, _, _, _, _, _, _, _, startRoomID):
+                startRoomID != nil
+            default:
+                false
+            }
+        }
+
+        public var requiresEnhancementsCapability: Bool {
+            switch self {
+            case let .save(definition, _, _):
+                definition.agentLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true
+            case let .start(_, _, _, _, _, _, roleLaunchSpecs, _, _, _, _, presetOptions, startRoomID):
+                presetOptions?.isEmpty == false
+                    || startRoomID != nil
+                    || roleLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true
+            case let .remoteWorkflow(remote):
+                remote.requiresEnhancementsCapability
             default:
                 false
             }
@@ -206,17 +224,20 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
     public let version: Int
     public let expectedHostID: UUID?
     public let roomWorkflowVersion: Int?
+    public let workflowEnhancementsVersion: Int?
     public let operation: Operation
 
     public init(
         _ operation: Operation,
         expectedHostID: UUID? = nil,
         version: Int = AgentWorkflowWire.version,
-        roomWorkflowVersion: Int? = nil
+        roomWorkflowVersion: Int? = nil,
+        workflowEnhancementsVersion: Int? = AgentWorkflowWire.enhancementsVersion
     ) {
         self.version = version
         self.expectedHostID = expectedHostID
         self.roomWorkflowVersion = roomWorkflowVersion
+        self.workflowEnhancementsVersion = workflowEnhancementsVersion
         self.operation = operation
     }
 
@@ -253,6 +274,12 @@ public struct AgentWorkflowDefinitionSummary: Codable, Equatable, Identifiable, 
     public let agentIDs: [AgentID]?
     /// Optional logical Workspace Room binding for cross-Host Room workflows.
     public let roomID: UUID?
+    /// `true` for code-generated read-only built-in preset configurations.
+    public let isBuiltIn: Bool?
+
+    public var isReadOnlyBuiltIn: Bool {
+        isBuiltIn == true
+    }
 
     public init(_ definition: AgentWorkflowDefinition) {
         self.init(definition, includingAgents: false)
@@ -267,6 +294,7 @@ public struct AgentWorkflowDefinitionSummary: Codable, Equatable, Identifiable, 
         self.scenarioID = definition.template?.scenarioID
         self.agentIDs = includingAgents ? definition.agents.filter { definition.agentInstanceIDs.contains($0.id) }.compactMap { definition.agentTargets?[$0.id]?.agentID } : nil
         self.roomID = definition.roomID
+        self.isBuiltIn = definition.isBuiltIn
     }
 }
 
@@ -306,6 +334,8 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     public let authorizationExpiresAt: Date
     /// Optional logical Workspace Room binding when this run spans multiple Hosts in a Room.
     public let roomID: UUID?
+    /// Number of auto-created roles configured for automatic close on run completion/end.
+    public let autoRecycleRoleCount: Int?
 
     public init(_ run: AgentWorkflowRun) {
         self.init(run, includingAgents: false)
@@ -352,6 +382,15 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.createdAt = run.createdAt
         self.authorizationExpiresAt = run.authorizationExpiresAt
         self.roomID = run.definition.roomID
+        let provisionedByRole = run.provisionedRoles ?? [:]
+        var recycleRoleIDs: Set<UUID> = []
+        for (roleID, record) in provisionedByRole where record.autoRecycle == true {
+            recycleRoleIDs.insert(roleID)
+        }
+        for (roleID, spec) in run.definition.agentLaunchSpecs ?? [:] where provisionedByRole[roleID] == nil && spec.shouldAutoRecycle {
+            recycleRoleIDs.insert(roleID)
+        }
+        self.autoRecycleRoleCount = recycleRoleIDs.isEmpty ? nil : recycleRoleIDs.count
     }
 }
 
@@ -417,6 +456,29 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
         public let requiresApproval: Bool?
     }
 
+    public struct AutoRecycleOutcome: Codable, Equatable, Identifiable, Sendable {
+        public let roleID: UUID
+        public let roleName: String
+        public let status: AgentWorkflowProvisionedRole.RecycleStatus
+        public let detail: String?
+
+        public var id: UUID {
+            roleID
+        }
+
+        public init(
+            roleID: UUID,
+            roleName: String,
+            status: AgentWorkflowProvisionedRole.RecycleStatus,
+            detail: String? = nil
+        ) {
+            self.roleID = roleID
+            self.roleName = roleName
+            self.status = status
+            self.detail = detail
+        }
+    }
+
     public let summary: AgentWorkflowRunSummary
     public let nodes: [Node]
     public let finishRequest: AgentWorkflowFinishRequest?
@@ -427,6 +489,8 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
     /// Display names of participating Hosts for cross-Host Project workflows (so Viewers paired
     /// only to the Coordinator Host can still render clear Host badges for Participant Hosts).
     public var hostNamesByHostID: [UUID: String]?
+    /// Auto-recycle outcomes for auto-created roles with `autoRecycle == true` after a run finishes.
+    public var autoRecycleOutcomes: [AutoRecycleOutcome]?
 
     public init(
         _ run: AgentWorkflowRun,
@@ -473,6 +537,25 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
                 autoCreateSummary: autoCreateSummary,
                 requiresApproval: run.definition.requiresApproval(node.id) ? true : nil
             )
+        }
+        if let provisionedRoles = run.provisionedRoles {
+            let roleOrder = Dictionary(uniqueKeysWithValues: run.definition.agents.enumerated().map { ($1.id, $0) })
+            let roleNames = Dictionary(uniqueKeysWithValues: run.definition.agents.map { ($0.id, $0.name) })
+            let outcomes = provisionedRoles.values
+                .filter { $0.autoRecycle == true && $0.recycleStatus != nil }
+                .sorted { (roleOrder[$0.roleID] ?? Int.max) < (roleOrder[$1.roleID] ?? Int.max) }
+                .compactMap { record -> AutoRecycleOutcome? in
+                    guard let status = record.recycleStatus else { return nil }
+                    return AutoRecycleOutcome(
+                        roleID: record.roleID,
+                        roleName: roleNames[record.roleID] ?? record.pluginID,
+                        status: status,
+                        detail: record.recycleDetail
+                    )
+                }
+            self.autoRecycleOutcomes = outcomes.isEmpty ? nil : outcomes
+        } else {
+            self.autoRecycleOutcomes = nil
         }
     }
 }
@@ -692,6 +775,7 @@ public struct AgentWorkflowRoomCatalog: Codable, Equatable, Sendable {
         }
         return result
     }
+
     public var launchCatalogsByHostID: [UUID: AgentWorkflowLaunchCatalog] {
         var result: [UUID: AgentWorkflowLaunchCatalog] = [:]
         for host in hosts {
@@ -795,6 +879,10 @@ public struct RemoteWorkflowProvisionRequest: Codable, Equatable, Sendable {
     public let authorizationExpiresAt: Date?
     public let resolvedWorkingDirectory: String?
     public let followedSession: AgentWorkflowSessionReference?
+    /// Coordinator-resolved source Agent instance when `spec.effectiveMode == .fork`.
+    public let forkSource: AgentWorkflowInstance?
+    /// Start-time pinned source identity for `.agent(target)` (or bound `.role`) Fork verification.
+    public let pinnedForkSource: AgentWorkflowPinnedForkSource?
 
     public init(
         roomID: UUID,
@@ -805,7 +893,9 @@ public struct RemoteWorkflowProvisionRequest: Codable, Equatable, Sendable {
         record: AgentWorkflowProvisionedRole,
         authorizationExpiresAt: Date? = nil,
         resolvedWorkingDirectory: String? = nil,
-        followedSession: AgentWorkflowSessionReference? = nil
+        followedSession: AgentWorkflowSessionReference? = nil,
+        forkSource: AgentWorkflowInstance? = nil,
+        pinnedForkSource: AgentWorkflowPinnedForkSource? = nil
     ) {
         self.roomID = roomID
         self.runID = runID
@@ -816,7 +906,55 @@ public struct RemoteWorkflowProvisionRequest: Codable, Equatable, Sendable {
         self.authorizationExpiresAt = authorizationExpiresAt
         self.resolvedWorkingDirectory = resolvedWorkingDirectory
         self.followedSession = followedSession
+        self.forkSource = forkSource
+        self.pinnedForkSource = pinnedForkSource
     }
+}
+
+public struct RemoteWorkflowRecycleRequest: Codable, Equatable, Sendable {
+    public let roomID: UUID
+    public let runID: UUID
+    public let roleID: UUID
+    public let creationID: UUID
+    public let paneID: String?
+    public let serverID: String?
+    public let expectedAgentID: AgentID?
+    public let expectedProcessRuntimeID: String?
+    public let expectedConversationID: String?
+    public let humanTakenOver: Bool?
+    public let startedAt: Date?
+
+    public init(
+        roomID: UUID,
+        runID: UUID,
+        roleID: UUID,
+        creationID: UUID,
+        paneID: String? = nil,
+        serverID: String? = nil,
+        expectedAgentID: AgentID? = nil,
+        expectedProcessRuntimeID: String? = nil,
+        expectedConversationID: String? = nil,
+        humanTakenOver: Bool? = nil,
+        startedAt: Date? = nil
+    ) {
+        self.roomID = roomID
+        self.runID = runID
+        self.roleID = roleID
+        self.creationID = creationID
+        self.paneID = paneID
+        self.serverID = serverID
+        self.expectedAgentID = expectedAgentID
+        self.expectedProcessRuntimeID = expectedProcessRuntimeID
+        self.expectedConversationID = expectedConversationID
+        self.humanTakenOver = humanTakenOver
+        self.startedAt = startedAt
+    }
+}
+
+public enum RemoteWorkflowRecycleOutcome: Codable, Equatable, Sendable {
+    case recycled(detail: String? = nil)
+    case skipped(reason: String)
+    case retryLater(reason: String)
 }
 
 public enum RemoteWorkflowRequest: Codable, Equatable, Sendable {
@@ -829,6 +967,7 @@ public enum RemoteWorkflowRequest: Codable, Equatable, Sendable {
     case invocationResultText(runID: UUID, invocationID: UUID, offset: Int)
     case controlInvocation(roomID: UUID, runID: UUID, invocationID: UUID, action: RemoteWorkflowControlAction)
     case provisionRole(RemoteWorkflowProvisionRequest)
+    case recycleProvisionedRole(RemoteWorkflowRecycleRequest)
     case verifyCandidate(roomID: UUID, directory: String, manifestText: String)
     case launchModelCatalog(
         roomID: UUID,
@@ -853,7 +992,8 @@ public enum RemoteWorkflowRequest: Codable, Equatable, Sendable {
              .stageAttachmentChunk,
              .dispatchInvocation,
              .controlInvocation,
-             .provisionRole:
+             .provisionRole,
+             .recycleProvisionedRole:
             true
         }
     }
@@ -874,6 +1014,17 @@ public enum RemoteWorkflowRequest: Codable, Equatable, Sendable {
         case .launchModelCatalog,
              .instanceModels:
             true
+        default:
+            false
+        }
+    }
+
+    public var requiresEnhancementsCapability: Bool {
+        switch self {
+        case .recycleProvisionedRole:
+            true
+        case let .provisionRole(request):
+            request.spec.usesEnhancementsFeature
         default:
             false
         }
@@ -945,6 +1096,10 @@ public struct RemoteWorkflowResponse: Codable, Equatable, Sendable {
     public var stagedAttachmentComplete: Bool?
     public var modelSnapshot: AgentModelSnapshot?
     public var supportsRemoteModels: Bool?
+    public var recycleOutcome: RemoteWorkflowRecycleOutcome?
+    public var forkRecoverySession: AgentWorkflowForkRecoverySession?
+    public var forkRecoveryMessage: String?
+    public var forkCopyBlockedReason: String?
 
     public init(
         instances: [AgentWorkflowInstance]? = nil,
@@ -958,7 +1113,11 @@ public struct RemoteWorkflowResponse: Codable, Equatable, Sendable {
         verifiedCandidate: Bool? = nil,
         stagedAttachmentComplete: Bool? = nil,
         modelSnapshot: AgentModelSnapshot? = nil,
-        supportsRemoteModels: Bool? = nil
+        supportsRemoteModels: Bool? = nil,
+        recycleOutcome: RemoteWorkflowRecycleOutcome? = nil,
+        forkRecoverySession: AgentWorkflowForkRecoverySession? = nil,
+        forkRecoveryMessage: String? = nil,
+        forkCopyBlockedReason: String? = nil
     ) {
         self.instances = instances
         self.homeDirectory = homeDirectory
@@ -972,6 +1131,10 @@ public struct RemoteWorkflowResponse: Codable, Equatable, Sendable {
         self.stagedAttachmentComplete = stagedAttachmentComplete
         self.modelSnapshot = modelSnapshot
         self.supportsRemoteModels = supportsRemoteModels
+        self.recycleOutcome = recycleOutcome
+        self.forkRecoverySession = forkRecoverySession
+        self.forkRecoveryMessage = forkRecoveryMessage
+        self.forkCopyBlockedReason = forkCopyBlockedReason
     }
 }
 
@@ -995,6 +1158,10 @@ public struct AgentWorkflowLaunchCatalog: Codable, Equatable, Sendable {
         public let defaultProviderID: String?
         public let supportsLaunchModelSelection: Bool
         public let unavailableReason: String?
+        public let supportsFork: Bool?
+        public let supportsForkProviderOverride: Bool?
+        public let supportsForkModelCustomization: Bool?
+        public let forkRequiresCurrentDirectory: Bool?
 
         public init(
             id: String,
@@ -1002,7 +1169,11 @@ public struct AgentWorkflowLaunchCatalog: Codable, Equatable, Sendable {
             providers: [Provider] = [],
             defaultProviderID: String? = nil,
             supportsLaunchModelSelection: Bool = false,
-            unavailableReason: String? = nil
+            unavailableReason: String? = nil,
+            supportsFork: Bool? = nil,
+            supportsForkProviderOverride: Bool? = nil,
+            supportsForkModelCustomization: Bool? = nil,
+            forkRequiresCurrentDirectory: Bool? = nil
         ) {
             self.id = id
             self.name = name
@@ -1010,6 +1181,10 @@ public struct AgentWorkflowLaunchCatalog: Codable, Equatable, Sendable {
             self.defaultProviderID = defaultProviderID
             self.supportsLaunchModelSelection = supportsLaunchModelSelection
             self.unavailableReason = unavailableReason
+            self.supportsFork = supportsFork
+            self.supportsForkProviderOverride = supportsForkProviderOverride
+            self.supportsForkModelCustomization = supportsForkModelCustomization
+            self.forkRequiresCurrentDirectory = forkRequiresCurrentDirectory
         }
     }
 

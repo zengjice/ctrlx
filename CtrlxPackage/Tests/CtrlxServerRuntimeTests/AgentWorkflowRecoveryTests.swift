@@ -308,7 +308,7 @@ struct AgentWorkflowRecoveryTests {
                 #expect(coordinator.agentWorkflowStartupError == nil)
                 let overview = try await endpoint.overview()
                 #expect(overview.hostID == saved.hostID)
-                #expect(overview.definitions.map(\.id) == saved.definitions.map(\.id))
+                #expect(overview.definitions.map(\.id) == saved.allDefinitions.map(\.id))
                 #expect(overview.runs.map(\.id) == saved.runs.map(\.id))
                 await coordinator.stopAgentWorkflows()
             }

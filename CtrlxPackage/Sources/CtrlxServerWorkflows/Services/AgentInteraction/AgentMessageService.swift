@@ -17,6 +17,7 @@ package actor AgentMessageService {
     private let onFailure: @Sendable (String) -> Void
     private let onCompleted: @Sendable (AgentMessage) async -> Void
     private let onCancelRecovery: @Sendable (UUID) async -> Void
+    private let onHumanTakeover: (@Sendable (String, String?) async -> Void)?
     private let verificationTimeout: Duration
     private var monitor: AgentReplyMonitor?
     private var nextCatalogRefresh = ContinuousClock.now
@@ -43,6 +44,7 @@ package actor AgentMessageService {
         verificationTimeout: Duration = .seconds(60),
         onCompleted: @escaping @Sendable (AgentMessage) async -> Void = { _ in },
         onCancelRecovery: @escaping @Sendable (UUID) async -> Void = { _ in },
+        onHumanTakeover: (@Sendable (String, String?) async -> Void)? = nil,
         onFailure: @escaping @Sendable (String) -> Void
     ) {
         self.store = store
@@ -57,6 +59,7 @@ package actor AgentMessageService {
         self.onFailure = onFailure
         self.onCompleted = onCompleted
         self.onCancelRecovery = onCancelRecovery
+        self.onHumanTakeover = onHumanTakeover
     }
 
     package func inspectBinding(_ expected: AgentWorkflowInstance) async throws -> AgentWorkflowInstance {
@@ -303,6 +306,9 @@ package actor AgentMessageService {
             writer.gate.claim(paneID: message.instance.paneID)
         }
         guard claim.paneID == message.instance.paneID else { throw AgentWorkflowError("The original terminal changed. Nothing was sent.") }
+        let messageClaimID = UUID()
+        writer.gate.beginMessageClaim(agentID: message.agentID, claimID: messageClaimID)
+        defer { writer.gate.endMessageClaim(claimID: messageClaimID) }
         try await store.insert(message)
         let file: URL
         do { file = try await files.create(message.prompt) }
@@ -362,6 +368,8 @@ package actor AgentMessageService {
                         validate: combinedValidate
                     )
                 }
+                writer.gate.recordHumanInteraction(paneID: message.instance.paneID, notifyHandler: onHumanTakeover == nil)
+                await onHumanTakeover?(message.instance.paneID, message.instance.workspacePane.serverID)
                 try await store.update(message.id) {
                     guard $0.status == .writing else { return }
                     if $0.chatDelivery == .followUp {
@@ -395,6 +403,8 @@ package actor AgentMessageService {
                     $0.issue = error.localizedDescription
                 }
             } catch {
+                writer.gate.recordHumanInteraction(paneID: message.instance.paneID, notifyHandler: onHumanTakeover == nil)
+                await onHumanTakeover?(message.instance.paneID, message.instance.workspacePane.serverID)
                 try await store.update(message.id) {
                     if $0.status == .writing {
                         $0.status = .uncertain

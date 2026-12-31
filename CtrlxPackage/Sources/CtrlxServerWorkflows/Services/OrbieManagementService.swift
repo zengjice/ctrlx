@@ -273,6 +273,9 @@ final package class OrbieManagementService {
             let decodedDefinition = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(value))
             let (definition, clearedByBlank) = decodedDefinition.normalizingWorkingDirectoryForSave()
             guard definition.hostID == caller.hostID else { throw AgentWorkflowError("The definition belongs to another Host.") }
+            guard !AgentWorkflowScenario.isBuiltInDefinitionID(definition.id), definition.isBuiltIn != true else {
+                throw AgentWorkflowError("Built-in workflow configurations are read-only. Duplicate or create a new configuration with a fresh UUID.")
+            }
             if request.method == "orbie.workflows.validate" {
                 try AgentWorkflowWire.validate(definition)
                 try validateStaticWorkflowLaunchDirectories(definition, checkExplicitTargetDirectory: true)
@@ -313,7 +316,7 @@ final package class OrbieManagementService {
             let saved = try await service.save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory)
             return try ["definition": OrbieAPIParameters.encode(AgentWorkflowDefinitionSummary(saved))]
         }
-        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings", "roleLaunchSpecs", "parentMessageID", "summarize", "notify", "allowDirectoryMismatch"] : ["id", "revision", "requestID", "expiresAt"])
+        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings", "roleLaunchSpecs", "parentMessageID", "summarize", "notify", "allowDirectoryMismatch", "presetOptions", "commit", "publish", "requiresArtifacts", "roomID"] : ["id", "revision", "requestID", "expiresAt"])
         let id = try OrbieAPIParameters.uuid(p, "id")
         guard let revision = p["revision"]?.intValue, revision >= 1 else { throw AgentWorkflowError("Use the latest revision from workflows show or run.") }
         let run: AgentWorkflowRun
@@ -328,6 +331,22 @@ final package class OrbieManagementService {
             } else {
                 allowDirectoryMismatch = nil
             }
+            let presetOptions: AgentWorkflowPresetOptions?
+            if let rawOptions = p["presetOptions"], rawOptions != .null {
+                let decoded = try JSONDecoder().decode(AgentWorkflowPresetOptions.self, from: JSONEncoder().encode(rawOptions))
+                presetOptions = decoded.isEmpty ? nil : decoded
+            } else {
+                guard ["commit", "publish", "requiresArtifacts"].allSatisfy({ p[$0] == nil || p[$0] == .null || p[$0]?.boolValue != nil }) else {
+                    throw AgentWorkflowError("Expected boolean preset option flags.")
+                }
+                let built = AgentWorkflowPresetOptions(
+                    commit: p["commit"]?.boolValue,
+                    publish: p["publish"]?.boolValue,
+                    requiresArtifacts: p["requiresArtifacts"]?.boolValue
+                )
+                presetOptions = built.isEmpty ? nil : built
+            }
+            let startRoomID = try p["roomID"].flatMap { $0 == .null ? nil : try OrbieAPIParameters.uuid(p, "roomID") }
             let input = try p["initialInput"].map { try JSONDecoder().decode(AgentWorkflowInput.self, from: JSONEncoder().encode($0)) }
             let (bindings, expected) = try await resolveRoleBindings(p["roleBindings"], caller: caller.agentID, requestID: requestID, service: service)
             let launchSpecs = try resolveRoleLaunchSpecs(p["roleLaunchSpecs"])
@@ -337,13 +356,19 @@ final package class OrbieManagementService {
             let existing = try preStartSnapshot.existingStart(
                 requestID, definitionID: id, revision: revision, initialInput: input,
                 roleBindings: bindings, roleLaunchSpecs: launchSpecs, expectedInstances: expected,
-                allowDirectoryMismatch: allowDirectoryMismatch
+                allowDirectoryMismatch: allowDirectoryMismatch,
+                presetOptions: presetOptions,
+                startRoomID: startRoomID
             )
             if
                 existing == nil,
-                let saved = preStartSnapshot.definitions.first(where: { $0.id == id }),
-                saved.revision == revision {
-                let effective = try saved.applyingRoleOverrides(bindings: bindings, launchSpecs: launchSpecs)
+                let resolved = try? preStartSnapshot.resolvedStartDefinition(
+                    id: id,
+                    expectedRevision: revision,
+                    presetOptions: presetOptions,
+                    startRoomID: startRoomID
+                ) {
+                let effective = try resolved.definition.applyingRoleOverrides(bindings: bindings, launchSpecs: launchSpecs)
                 try validateStaticWorkflowLaunchDirectories(
                     effective,
                     checkExplicitTargetDirectory: false
@@ -370,7 +395,9 @@ final package class OrbieManagementService {
                     definitionID: id, expectedRevision: revision, requestID: requestID, authorizationExpiresAt: expires,
                     initialInput: input, roleBindings: bindings, roleLaunchSpecs: launchSpecs, expectedInstances: expected, retain: parentID != nil,
                     allowDirectoryMismatch: allowDirectoryMismatch,
-                    forbiddenAutoCreateDirectory: orbieDirectoryPath
+                    forbiddenAutoCreateDirectory: orbieDirectoryPath,
+                    presetOptions: presetOptions,
+                    startRoomID: startRoomID
                 )
                 if let parentID, let link {
                     try await interaction.store.changeLink(parentID: parentID, messageID: link.messageID) { $0.issue = nil }

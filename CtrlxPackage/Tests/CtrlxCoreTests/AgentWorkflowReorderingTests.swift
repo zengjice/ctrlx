@@ -1,3 +1,4 @@
+import CtrlxLoopbackTestSupport
 import CtrlxNetworking
 import Foundation
 import Testing
@@ -13,7 +14,7 @@ struct AgentWorkflowReorderingTests {
 
     private func reviewLoop() -> AgentWorkflowDefinition {
         var definition = AgentWorkflowDefinition(name: "Review loop", hostID: UUID(), nodes: [], edges: [], entryNodeID: UUID())
-        AgentWorkflowReviewTemplate.apply(to: &definition, developerID: UUID(), reviewerID: UUID())
+        TestReviewLoopDefinition.apply(to: &definition, developerID: UUID(), reviewerID: UUID())
         return definition
     }
 
