@@ -252,14 +252,14 @@ public struct RoomNotesView: View {
                         if let issue = error ?? copyError ?? loadError {
                             errorBanner(issue)
                         }
-                        ProgressView("Loading Room notes…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                        ProgressView("Loading notes…").frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 } else if !didLoad {
                     VStack(spacing: 0) {
                         if let issue = error ?? copyError ?? loadError {
                             errorBanner(issue)
                         }
-                        ContentUnavailableView("Notes unavailable", symbol: .exclamationmarkTriangle, description: "Connect to an updated Host to load this Room's notes.")
+                        ContentUnavailableView("Notes unavailable", symbol: .exclamationmarkTriangle, description: "Connect to an updated Host to load these notes.")
                     }
                 }
             }
@@ -303,7 +303,7 @@ public struct RoomNotesView: View {
             case let .delete(note):
                 Alert(
                     title: Text("Delete Note?"),
-                    message: Text("This permanently deletes the note and its images from this Room on all devices."),
+                    message: Text("This permanently deletes the note and its images on all devices."),
                     primaryButton: .destructive(Text("Delete")) {
                         Task { await deleteNote(note) }
                     },
@@ -446,7 +446,7 @@ public struct RoomNotesView: View {
                     let content = try await request.adding(to: originalDraft)
                     try Task.checkCancellation()
                     guard imageImport?.id == request.id, request.editorID == editorID, editing, presented else { return }
-                    guard access.supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
+                    guard access.supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in notes.") }
                     guard draft == originalDraft else { throw RoomNotesWire.Failure("The note changed while adding images. Its draft has been kept; select the images again.") }
                     draft = content
                     error = nil
@@ -498,7 +498,7 @@ public struct RoomNotesView: View {
             HStack(spacing: 8) {
                 Symbols.noteText.image.foregroundStyle(editing ? noteColor : .secondary)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(editing ? (noteID == nil ? "New Note" : "Note") : (showingDone ? "Done Notes" : "Room Notes"))
+                    Text(editing ? (noteID == nil ? "New Note" : "Note") : (showingDone ? "Done Notes" : "Notes"))
                         .font(.headline)
                         .lineLimit(1)
                     Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -725,7 +725,7 @@ public struct RoomNotesView: View {
         let supported = access.supportsPinning()
         let disabled = unavailable || !supported || !hasContent || note?.isCompleted == true || importingImages || choosingImages || busy || sendingToTerminal
         let helpText = !supported
-            ? "Update the Host Mac to pin Room notes."
+            ? "Update the Host Mac to pin notes."
             : isPinned ? "Unpin Note" : "Pin Note"
         return Button {
             Task { await togglePin(note) }
@@ -755,7 +755,7 @@ public struct RoomNotesView: View {
                     .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
-            .help(access.supportsImages() ? "Add Images" : "Update the Host Mac to use images in Room notes.")
+            .help(access.supportsImages() ? "Add Images" : "Update the Host Mac to use images in notes.")
             .accessibilityLabel("Add Images")
             .accessibilityIdentifier("agent-note-add-images")
             .disabled(!access.supportsImages() || importingImages || choosingImages)
@@ -796,7 +796,7 @@ public struct RoomNotesView: View {
                 .disabled(!canSendCurrentDraftToTerminal)
                 .help(
                     !targetAvailable
-                        ? "Open or select an active terminal in this Room to paste notes."
+                        ? "Open or select an active terminal here to paste notes."
                         : !draft.images.isEmpty && !terminalSender.canSendImages()
                         ? "Update the Host Mac to paste image notes into this terminal."
                         : "Paste note into the active terminal (without Enter)"
@@ -980,9 +980,9 @@ public struct RoomNotesView: View {
             (showingDone ? Symbols.checkmarkCircle : Symbols.noteText).image
                 .font(.system(size: 36, weight: .light))
                 .foregroundStyle(.secondary)
-            Text(showingDone ? "No done notes yet" : "No active notes for this Room")
+            Text(showingDone ? "No done notes yet" : "No active notes")
                 .font(.headline)
-            Text(showingDone ? "Completed notes stay here until you restore them." : "Paste text or an image to keep with this Room.")
+            Text(showingDone ? "Completed notes stay here until you restore them." : "Paste text or an image to keep with this workspace.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -1127,7 +1127,7 @@ public struct RoomNotesView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!pinSupported || busy || sendingToTerminal)
-                    .help(pinSupported ? pinTitle : "Update the Host Mac to pin Room notes.")
+                    .help(pinSupported ? pinTitle : "Update the Host Mac to pin notes.")
                     .accessibilityLabel(pinTitle)
                     .accessibilityValue(note.isPinned ? "Pinned" : "Not pinned")
                     .accessibilityIdentifier("agent-note-pin-\(note.id)")
@@ -1189,7 +1189,7 @@ public struct RoomNotesView: View {
     private func receiveImages(_ sources: [AgentWorkflowImageSource]) {
         guard !sources.isEmpty, imagePickerEditorID == editorID, editing, presented, !importingImages else { return }
         guard access.supportsImages() else {
-            error = "Update the Host Mac to use images in Room notes."
+            error = "Update the Host Mac to use images in notes."
             return
         }
         error = nil
@@ -1289,7 +1289,7 @@ public struct RoomNotesView: View {
     private func sendCardToTerminal(_ note: RoomNoteSummary) {
         guard !busy, !sendingToTerminal, presented, contentRequest == nil else { return }
         guard let target = terminalSender?.lockTarget() else {
-            error = "No active terminal is available in this Room."
+            error = "No active terminal is available here."
             return
         }
         if note.imageID != nil, !target.canSendImages {
@@ -1304,7 +1304,7 @@ public struct RoomNotesView: View {
         guard editing, hasContent, !busy, !sendingToTerminal, presented, !importingImages, !choosingImages else { return }
         // Lock the target Host/Room/Pane/Epoch BEFORE async saveDraft() runs.
         guard let lockedTarget = terminalSender?.lockTarget() else {
-            error = "No active terminal is available in this Room."
+            error = "No active terminal is available here."
             return
         }
         let contentToSend = draft
@@ -1446,13 +1446,13 @@ public struct RoomNotesView: View {
             let id = noteID ?? pendingID
             let content = draft
             let reminderDate = draftReminderDate
-            guard !dateChanged || access.supportsDates() else { throw RoomNotesWire.Failure("Update the Host Mac to set Room note reminder dates.") }
+            guard !dateChanged || access.supportsDates() else { throw RoomNotesWire.Failure("Update the Host Mac to set note reminder dates.") }
             var contentOperation: ManageRoomNotes.Operation?
             if contentChanged {
                 if content.images.isEmpty, originalContent?.images.isEmpty != false {
                     contentOperation = .save(id: id, text: content.plainText, expectedText: originalContent?.plainText)
                 } else {
-                    guard access.supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
+                    guard access.supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in notes.") }
                     contentOperation = .saveContent(id: id, content: content, expectedContent: originalContent)
                 }
             }
@@ -1945,7 +1945,7 @@ struct RoomNoteCardStatusOverlay: View {
             }
             .buttonStyle(.plain)
             .disabled(!canChangeStatus)
-            .help(canChangeStatus ? nextActionTitle : "Update the Host Mac to change Room note status.")
+            .help(canChangeStatus ? nextActionTitle : "Update the Host Mac to change note status.")
             .accessibilityLabel("Note Status")
             .accessibilityValue(status.title)
             .accessibilityHint(nextActionTitle)

@@ -197,9 +197,9 @@ public struct CrossHostHostSummary: Equatable, Sendable {
             return "\(workingCount) active · \(totalCount)"
         }
         if totalCount == 0 {
-            return "No active rooms"
+            return "No active folders"
         }
-        return totalCount == 1 ? "1 room" : "\(totalCount) rooms"
+        return totalCount == 1 ? "1 folder" : "\(totalCount) folders"
     }
 }
 
@@ -250,8 +250,7 @@ public enum CrossHostRoomGrouping {
             let recentWindow,
             recentWindow > 0,
             let recency = input.effectiveRecencyTimestamp,
-            now.timeIntervalSince(recency) <= recentWindow
-        {
+            now.timeIntervalSince(recency) <= recentWindow {
             return .recent
         }
         return .quiet

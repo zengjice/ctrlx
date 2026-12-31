@@ -178,6 +178,7 @@ final public class RoomStore {
         guard hostsSupportingAgentForkModelCustomization.contains(hostID) else { return [] }
         return forkModelCustomizationPluginIDsByHost[hostID] ?? ["codex", "claude-code"]
     }
+
     public private(set) var hostsSupportingAgentRestart: Set<String> = []
     public private(set) var hostsSupportingAgentLogout: Set<String> = []
     public private(set) var hostsSupportingAgentForkDirectory: Set<String> = []
@@ -1118,7 +1119,7 @@ final public class RoomStore {
         guard isConnected else { return "Host is offline. Reconnect before forking an Agent." }
         guard hostsSupportingAgentFork.contains(hostID) else { return "Update this Host to fork Agent conversations." }
         if requiresDirectory, !hostsSupportingAgentForkDirectory.contains(hostID) {
-            return "Update this Host to fork into another directory."
+            return "Update this Host to fork into another folder."
         }
         if requiresHandoff, !hostsSupportingAgentHandoff.contains(hostID) {
             return "Update this Host to hand off conversations across Agents."

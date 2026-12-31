@@ -1,6 +1,6 @@
-import CtrlxServerCore
 import CtrlxCore
 import CtrlxNetworking
+import CtrlxServerCore
 import Foundation
 import Observation
 
@@ -380,7 +380,7 @@ final package class OrbiterService {
             return try await finishLaunch(retry, resetDraft: false)
         }
         guard let expected = instances.first(where: { matches($0) }) else {
-            throw AgentWorkflowError("Refresh agents discover and verify the source conversation and project directory.")
+            throw AgentWorkflowError("Refresh agents discover and verify the source conversation and project folder.")
         }
         let source = try await verifiedOrbieForkSource(expected, caller: caller)
         let creation = OrbiterCreation(id: destination.id, title: destination.title, directory: destination.directory, pluginID: source.pluginID, providerID: nil, forkSource: source, orbieForkCaller: caller)

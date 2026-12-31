@@ -1,6 +1,6 @@
-import CtrlxServerWorkflows
 import CtrlxCommon
 import CtrlxNetworking
+import CtrlxServerWorkflows
 import SwiftUI
 
 /// The same tab actions are available in main and detached workbenches.
@@ -36,7 +36,7 @@ struct WorkbenchTabToolbar: View {
             ObservationScope {
                 RoomNotesButton(badge: notesBadgeProvider?() ?? notesBadge) { showNotes?(false) }
                     .disabled(showNotes == nil)
-                    .macShortcutHelp("Show this Room's notes", action: .showAgentNotes)
+                    .macShortcutHelp("Show Notes", action: .showAgentNotes)
                     .accessibilityIdentifier("agent-notes-open")
             }
             NewRoomNoteButton { showNotes?(true) }
@@ -46,7 +46,7 @@ struct WorkbenchTabToolbar: View {
             ObservationScope {
                 ArchivedAgentsButton(count: archivedAgentsCountProvider?() ?? archivedAgentsCount) { showArchivedAgents?() }
                     .disabled(showArchivedAgents == nil)
-                    .help("Show this Room's archived Agent tabs")
+                    .help("Show archived Agent tabs")
                     .accessibilityIdentifier("archived-agents-open")
             }
             Divider()

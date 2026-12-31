@@ -26,7 +26,7 @@ struct RoomNoteReminderControl: View {
                 }
                 .buttonStyle(.borderless)
                 .disabled(!supported)
-                .help(supported ? "Change the card color on this date. No notifications." : "Update the Host Mac to set Room note reminder dates.")
+                .help(supported ? "Change the card color on this date. No notifications." : "Update the Host Mac to set note reminder dates.")
                 .accessibilityLabel("Remind on")
                 .accessibilityIdentifier("agent-note-reminder-add")
             } else {

@@ -233,6 +233,7 @@ final public class TmuxService {
         get { gateStorage.withLock { $0 } }
         set { gateStorage.withLock { $0 = newValue } }
     }
+
     /// Serializes concurrent directory-backed launches per canonical path on this Host
     /// so parallel creates targeting the same Directory reuse a single backing session.
     @ObservationIgnored package let directoryCoordinator = HostDirectoryCoordinator()
@@ -518,7 +519,7 @@ final public class TmuxService {
         launchContext: WorkspaceRecoveryAgentLaunchContext? = nil
     ) async throws {
         @Dependency(WorkspaceRecoverySystem.self) var system
-        guard system.directoryExists(pane.directory) else { throw WorkspaceRecoveryError("The original working directory is unavailable: \(pane.directory)") }
+        guard system.directoryExists(pane.directory) else { throw WorkspaceRecoveryError("The original working folder is unavailable: \(pane.directory)") }
         let process: [String]
         var launchPayload: String?
         #if os(macOS)
@@ -4521,14 +4522,14 @@ final public class TmuxService {
     ) async throws {
         if
             workspaceCloseHandler != nil
-                || archiveCloseHandler != nil
-                || expected != nil
-                || expectedCreationID != nil
-                || expectedPaneCount != nil
-                || expectedPaneIDs != nil
-                || refreshBeforePhysicalCloseCheck != nil
-                || beforePhysicalCloseCheck != nil
-                || launchPhysicalClose != nil {
+            || archiveCloseHandler != nil
+            || expected != nil
+            || expectedCreationID != nil
+            || expectedPaneCount != nil
+            || expectedPaneIDs != nil
+            || refreshBeforePhysicalCloseCheck != nil
+            || beforePhysicalCloseCheck != nil
+            || launchPhysicalClose != nil {
             let request = try await workspaceCloseRequest(kind, target: target, expected: expected)
             let archiveRequest = TmuxCloseArchiveRequest(
                 kind: kind,
@@ -4584,7 +4585,7 @@ final public class TmuxService {
         if let archiveCloseHandler {
             try await archiveCloseHandler(request, closeOperation)
         } else {
-            try await closeOperation({})
+            try await closeOperation { }
         }
     }
 
@@ -5088,12 +5089,13 @@ final public class TmuxService {
         return try await directoryCoordinator.withDirectoryLock(canonicalPath: canonicalPath) { @MainActor in
             await self.refreshPanes()
             let recent = await self.directoryCoordinator.recentSession(for: canonicalPath)
-            if let existing = HostDirectoryCoordinator.matchingSingleDirectorySession(
-                for: canonicalPath,
-                panes: self.panes,
-                resourceRooms: self.resourceRooms,
-                recentSession: recent
-            ) {
+            if
+                let existing = HostDirectoryCoordinator.matchingSingleDirectorySession(
+                    for: canonicalPath,
+                    panes: self.panes,
+                    resourceRooms: self.resourceRooms,
+                    recentSession: recent
+                ) {
                 let hasLivePanes = self.panes.contains { $0.sessionName == existing.sessionName }
                 let existingResourceID: UUID? = hasLivePanes
                     ? nil

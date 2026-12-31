@@ -1,5 +1,5 @@
-import CtrlxServerCore
 import CtrlxNetworking
+import CtrlxServerCore
 import Foundation
 
 /// Pure transitions. The Host runner persists a changed value before performing
@@ -328,7 +328,7 @@ package struct AgentWorkflowExecution: Sendable {
                 throw AgentWorkflowError("This approval expired. Review a fresh proposal in a new run.")
             }
             guard let live, approval.matches(live), live.readiness == .ready else {
-                throw AgentWorkflowError("The target Agent, directory or conversation changed or is not ready. Nothing was authorized.")
+                throw AgentWorkflowError("The target Agent, folder or conversation changed or is not ready. Nothing was authorized.")
             }
             run.invocations[index].status = .succeeded
             run.invocations[index].result = .init(invocationID: id, nativeTurnID: nil, text: call.delivery.input.text, completedAt: now)
@@ -366,7 +366,7 @@ package struct AgentWorkflowExecution: Sendable {
             let node = run.definition.nodes.first(where: { $0.id == run.invocations[index].nodeID }),
             node.kind == .agent {
             if let preparedDir = run.invocations[index].instance?.workingDirectory, preparedDir != instance.workingDirectory {
-                throw AgentWorkflowError("\(instance.displayName)'s working directory changed before submission. Pause and continue to refresh its task input.")
+                throw AgentWorkflowError("\(instance.displayName)'s working folder changed before submission. Pause and continue to refresh its task input.")
             }
             try validateCurrentPublisherDirectory(for: run.invocations[index], workingDirectory: instance.workingDirectory)
         }
@@ -674,8 +674,8 @@ package struct AgentWorkflowExecution: Sendable {
             guard let latest = self.invocation(nodeID: nodeID, round: run.round) else { return nil }
             guard
                 latest.status == .failed
-                    || latest.status == .uncertain
-                    || (latest.status == .running && latest.interruptedTurnID != nil) else { return nil }
+                || latest.status == .uncertain
+                || (latest.status == .running && latest.interruptedTurnID != nil) else { return nil }
             return latest
         }
         if remainingBlocking.isEmpty, run.pendingApproval == nil {
@@ -1339,7 +1339,7 @@ package struct AgentWorkflowExecution: Sendable {
             workingDirectory: effectiveWorkingDirectory
         )
         if expected != invocation.delivery.input {
-            throw AgentWorkflowError("The publisher's working directory changed before submission. Pause and continue to refresh \(node.name)'s task input.")
+            throw AgentWorkflowError("The publisher's working folder changed before submission. Pause and continue to refresh \(node.name)'s task input.")
         }
     }
 
@@ -1582,11 +1582,11 @@ package struct AgentWorkflowExecution: Sendable {
         guard
             let actual = actualDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
             !actual.isEmpty else {
-            throw AgentWorkflowError("\(roleName): Could not verify the auto-created Agent's working directory against the pinned start directory '\(pinned)'.")
+            throw AgentWorkflowError("\(roleName): Could not verify the auto-created Agent's working folder against the pinned start folder '\(pinned)'.")
         }
         let actualNorm = AgentWorkflowDirectoryPath.normalize(actual, homeDirectory: homeDirectory)
         guard actualNorm == expectedNorm else {
-            throw AgentWorkflowError("\(roleName): The auto-created Agent is in '\(actual)' instead of the pinned start directory '\(pinned)'. Adjust its directory or start a new run.")
+            throw AgentWorkflowError("\(roleName): The auto-created Agent is in '\(actual)' instead of the pinned start folder '\(pinned)'. Adjust its folder or start a new run.")
         }
     }
 

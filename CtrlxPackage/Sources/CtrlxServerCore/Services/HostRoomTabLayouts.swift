@@ -90,7 +90,7 @@ final package class HostRoomTabLayouts {
 
     package func beginMove(between rooms: Set<UUID>) throws {
         guard editsInFlight.isDisjoint(with: rooms) else {
-            throw FileBrowserError.message("A room's tab layout is already being updated. Try again shortly.")
+            throw FileBrowserError.message("A folder's tab layout is already being updated. Try again shortly.")
         }
         editsInFlight.formUnion(rooms)
     }
@@ -101,7 +101,7 @@ final package class HostRoomTabLayouts {
 
     package func recordMove(from source: UUID, to target: UUID, window: UUID, catalogs: [UUID: [RoomTabID]]) throws {
         guard let destination = catalogs[target], destination.contains(.window(window)) else {
-            throw FileBrowserError.message("Could not confirm the moved tab in the destination room.")
+            throw FileBrowserError.message("Could not confirm the moved tab in the destination folder.")
         }
         var updated = layouts
         for id in [source, target] {

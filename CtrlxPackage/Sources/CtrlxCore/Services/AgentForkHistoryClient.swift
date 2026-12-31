@@ -63,7 +63,7 @@ private actor AgentForkHistoryResolver {
             }
             do { _ = try files.attributesOfItem(atPath: storage.path) }
             catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { continue }
-            catch { throw AgentForkError("The Agent history directory cannot be inspected: \(error.localizedDescription)") }
+            catch { throw AgentForkError("The Agent history folder cannot be inspected: \(error.localizedDescription)") }
             var scanError: (any Error)?
             guard
                 let entries = files.enumerator(at: storage, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles], errorHandler: { _, error in
@@ -74,7 +74,7 @@ private actor AgentForkHistoryResolver {
                     scanError = error
                     return false
                 }) else {
-                throw AgentForkError("The Agent history directory cannot be inspected.")
+                throw AgentForkError("The Agent history folder cannot be inspected.")
             }
             for case let url as URL in entries {
                 try Task.checkCancellation()
@@ -90,19 +90,19 @@ private actor AgentForkHistoryResolver {
                 }
                 matchedRoots.insert(rootURL.path)
                 if let existing = matchedFiles[resolved.path], existing != rootURL.path {
-                    throw AgentForkError("The conversation exists in multiple Agent config directories. Resolve the ambiguity before forking.")
+                    throw AgentForkError("The conversation exists in multiple Agent config folders. Resolve the ambiguity before forking.")
                 }
                 matchedFiles[resolved.path] = rootURL.path
             }
             if let scanError {
-                throw AgentForkError("The Agent history directory cannot be inspected: \(scanError.localizedDescription)")
+                throw AgentForkError("The Agent history folder cannot be inspected: \(scanError.localizedDescription)")
             }
         }
         guard matchedRoots.count == 1, matchedFiles.count == 1, let match = matchedFiles.first else {
             throw AgentForkError(
                 matchedFiles.isEmpty
-                    ? "The source conversation history is unavailable. Check this Agent's config directory in Host Settings."
-                    : "The conversation exists in multiple Agent config files or directories. Resolve the ambiguity before continuing.",
+                    ? "The source conversation history is unavailable. Check this Agent's config folder in Host Settings."
+                    : "The conversation exists in multiple Agent config files or folders. Resolve the ambiguity before continuing.",
                 reason: matchedFiles.isEmpty && canConfirmMissingHistory ? .historyMissing : nil
             )
         }

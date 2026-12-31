@@ -59,7 +59,7 @@
                     }
                     .accessibilityIdentifier("quick-phrase-sync-settings-link")
 
-                    NavigationLink("New Room Defaults") {
+                    NavigationLink("Folder Session Defaults") {
                         NewRoomSettingsView()
                             .toolbar { doneButton }
                     }

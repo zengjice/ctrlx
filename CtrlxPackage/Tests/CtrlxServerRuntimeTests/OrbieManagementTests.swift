@@ -1,16 +1,16 @@
-import CtrlxLoopbackTestSupport
-import CtrlxServerWorkflowsTestSupport
 import CodexPluginCore
 import CtrlxCore
 import CtrlxEncryption
+import CtrlxLoopbackTestSupport
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import CtrlxServerWorkflowsTestSupport
 import Dependencies
 import Foundation
 import Testing
 @testable import CtrlxServerCore
-@testable import CtrlxServerWorkflows
 @testable import CtrlxServerRuntime
+@testable import CtrlxServerWorkflows
 
 @MainActor
 struct OrbieManagementTests {
@@ -1370,7 +1370,7 @@ struct OrbieManagementTests {
                 "model": .string("gpt-5.4"),
             ])
             #expect(!reply.ok, "Expected rejection for \(badDirectory)")
-            #expect(reply.error?.message.contains("Orbie's own role directory") == true)
+            #expect(reply.error?.message.contains("Orbie's own role folder") == true)
         }
         #expect(x.f.launches.count == 1)
         #expect(validatedModels == 0)

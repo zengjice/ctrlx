@@ -33,9 +33,9 @@ public struct RoomDirectorySource {
 
     public static func remote(hostID: String, connection: ViewerConnection?, supportsBrowsing: Bool, supportsCreation: Bool = false, supportsWorktrees: Bool = false) -> Self {
         let reason: String? = if connection?.isHostConnected != true {
-            "Host is offline. Reconnect to browse its directories."
+            "Host is offline. Reconnect to browse its folders."
         } else if !supportsBrowsing {
-            "Update this Host to browse directories. You can still enter a path manually."
+            "Update this Host to browse folders. You can still enter a path manually."
         } else {
             nil
         }
@@ -48,14 +48,16 @@ public struct RoomDirectorySource {
             nil
         }
         return Self(id: hostID, unavailableReason: reason, creationUnavailableReason: creationReason, create: { request in
-            if let creationReason { throw LookupError.unavailable(creationReason) }
+            if let creationReason {
+                throw LookupError.unavailable(creationReason)
+            }
             guard let connection, connection.isHostConnected else {
                 throw LookupError.unavailable("Host is offline. Reconnect to create folders.")
             }
             try Task.checkCancellation()
             let response = try await connection.sendCommand(request, paneId: "", timeout: 10).get()
             guard let directory = response.createdDirectory else {
-                throw LookupError.unavailable("The Host did not return the created directory. Refresh before retrying.")
+                throw LookupError.unavailable("The Host did not return the created folder. Refresh before retrying.")
             }
             return directory
         }, worktreeUnavailableReason: worktreeReason, prepareWorktree: { path in
@@ -73,23 +75,29 @@ public struct RoomDirectorySource {
             }
             return plan
         }) { request in
-            if let reason { throw LookupError.unavailable(reason) }
+            if let reason {
+                throw LookupError.unavailable(reason)
+            }
             guard let connection, connection.isHostConnected else {
-                throw LookupError.unavailable("Host is offline. Reconnect to browse its directories.")
+                throw LookupError.unavailable("Host is offline. Reconnect to browse its folders.")
             }
             try Task.checkCancellation()
             let response = try await connection.sendCommand(request, paneId: "", timeout: 10).get()
             try Task.checkCancellation()
             guard let listing = response.directoryListing else {
-                throw LookupError.unavailable("The Host did not return a directory listing. Update it and retry.")
+                throw LookupError.unavailable("The Host did not return a folder listing. Update it and retry.")
             }
             return listing
         }
     }
 
     package static func creationUnavailableReason(isConnected: Bool, supportsCreation: Bool) -> String? {
-        if !isConnected { return "Host is offline. Reconnect to create folders." }
-        if !supportsCreation { return "Update this Host to create folders." }
+        if !isConnected {
+            return "Host is offline. Reconnect to create folders."
+        }
+        if !supportsCreation {
+            return "Update this Host to create folders."
+        }
         return nil
     }
 

@@ -1,7 +1,7 @@
-import CtrlxServerCore
-import CtrlxServerWorkflows
 import CtrlxCommon
 import CtrlxNetworking
+import CtrlxServerCore
+import CtrlxServerWorkflows
 import Foundation
 
 struct CloseConfirmation: Identifiable {
@@ -63,7 +63,7 @@ struct CloseConfirmation: Identifiable {
         switch target {
         case .resourceRoom,
              .session,
-             .remoteSession: "Close Room?"
+             .remoteSession: "Close Folder?"
         case .window,
              .pane,
              .remoteWindow,
@@ -85,7 +85,7 @@ struct CloseConfirmation: Identifiable {
 
     var message: String {
         if case .resourceRoom = target {
-            return "Close this room and all of its terminal, Files, Browser and iOS Simulator tabs?"
+            return "Close this folder and all of its terminal, Files, Browser and iOS Simulator tabs?"
         }
         let grouped = Dictionary(grouping: runningProcesses) { $0.paneIndex }
         let descriptions = grouped.sorted(by: { $0.key < $1.key }).map { paneIndex, processes in
@@ -94,7 +94,7 @@ struct CloseConfirmation: Identifiable {
         }
         let processes = "The following processes are still running:\n\(descriptions.joined(separator: "\n"))"
         guard closesLastWindow else { return processes }
-        let warning = "This is the last terminal tab. Closing it will close the entire room."
+        let warning = "This is the last terminal tab. Closing it will close the entire folder."
         return runningProcesses.isEmpty ? warning : "\(warning)\n\n\(processes)"
     }
 }

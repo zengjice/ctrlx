@@ -32,8 +32,8 @@ public struct AgentTabMoveOptions: Identifiable, Sendable {
 
     public var explanation: String {
         removesSourceRoom
-            ? "The working directory stays the same. The empty source room will disappear."
-            : "The working directory stays the same."
+            ? "The working folder stays the same. The empty source folder will disappear."
+            : "The working folder stays the same."
     }
 }
 
@@ -109,6 +109,6 @@ public extension ViewerConnectionManager {
                 return route
             }
         }
-        throw ViewerRelayClientError.commandFailed("Could not confirm the Agent’s new room. Check its current tab before retrying.")
+        throw ViewerRelayClientError.commandFailed("Could not confirm the Agent’s new folder. Check its current tab before retrying.")
     }
 }

@@ -1,9 +1,9 @@
 import CtrlxNetworking
 import Foundation
 
-extension TmuxService {
+package extension TmuxService {
     /// Full routes include linked windows which the normal UI catalog deduplicates.
-    package static func movableAgentPanes(_ routes: [PaneInfo]) -> [PaneInfo] {
+    static func movableAgentPanes(_ routes: [PaneInfo]) -> [PaneInfo] {
         let windows = Dictionary(grouping: routes, by: \.tmuxWindowId)
         let panes = Dictionary(grouping: routes, by: \.paneId)
         return routes.filter {
@@ -12,7 +12,7 @@ extension TmuxService {
         }
     }
 
-    package func moveAgentTab(
+    func moveAgentTab(
         _ request: MoveAgentTab,
         to room: ResourceRoom,
         createSession: Bool,
@@ -27,7 +27,7 @@ extension TmuxService {
             createSession == destination.isEmpty,
             destination.allSatisfy({ $0.sessionName == room.name && $0.orbieHostID == nil && $0.tmuxServerID == request.source.serverID }),
             !routes.contains(where: { $0.sessionName == room.name && $0.workspaceIdentity?.sessionID != room.id }) else {
-            throw TmuxError.commandFailed(message: "The Agent or its room changed. Refresh the tabs and try again.")
+            throw TmuxError.commandFailed(message: "The Agent or its folder changed. Refresh the tabs and try again.")
         }
         let target = Self.sessionTarget(room.name)
         let ordinary = "#{&&:#{==:#{\(WorkspaceTmuxRecovery.orbieHostKey)},},#{==:#{session_grouped},0}}"

@@ -14,7 +14,7 @@ struct WorktreeReview: View {
                 .font(.caption).foregroundStyle(.secondary)
             let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
             let base = "Base: \(plan.head.prefix(12))"
-            let preview = AgentForkWorktree.isValidName(name) ? "Branch: \(name)\nDirectory: \(plan.directory(name: name))\n\(base)" : base
+            let preview = AgentForkWorktree.isValidName(name) ? "Branch: \(name)\nFolder: \(plan.directory(name: name))\n\(base)" : base
             Text(preview).font(.callout).textSelection(.enabled)
             Text("Starts from HEAD. Uncommitted, untracked and ignored files are not copied. The worktree remains after closing its tab.")
                 .font(.callout).foregroundStyle(.secondary)

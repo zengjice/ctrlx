@@ -1,10 +1,10 @@
-import CtrlxLoopbackTestSupport
 import AntigravityPluginCore
 import CodexPluginCore
 import ConcurrencyExtras
 import CryptoKit
 import CtrlxCore
 import CtrlxEncryption
+import CtrlxLoopbackTestSupport
 import CtrlxNetworking
 import CtrlxPluginProtocol
 #if os(macOS)
@@ -14,8 +14,8 @@ import Dependencies
 import Foundation
 import Testing
 @testable import CtrlxServerCore
-@testable import CtrlxServerWorkflows
 @testable import CtrlxServerRuntime
+@testable import CtrlxServerWorkflows
 
 private actor AutoCreateProbe {
     struct ProvisionAttempt: Sendable {
@@ -3063,7 +3063,7 @@ struct AgentWorkflowAutoCreateTests {
                 )
                 Issue.record("Expected delayed provisioning into swapped orbieDirectory symlink to be rejected")
             } catch {
-                #expect(error.localizedDescription.contains("Orbie's own role directory"))
+                #expect(error.localizedDescription.contains("Orbie's own role folder"))
             }
             #expect(spawnedCommands.value.isEmpty)
 

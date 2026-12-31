@@ -158,7 +158,7 @@ package actor WorkspaceTmuxRecovery {
                 try await Task.sleep(for: .milliseconds(25))
             }
         }
-        throw WorkspaceRecoveryError("Tmux pane working directories are temporarily unavailable. The saved workspace has been kept.")
+        throw WorkspaceRecoveryError("Tmux pane working folders are temporarily unavailable. The saved workspace has been kept.")
     }
 
     private func readRows() async throws -> [Row] {

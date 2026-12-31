@@ -114,13 +114,13 @@
 
             Form {
                 Section {
-                    TextField("Room Name", text: $settings.newRoomName)
+                    TextField("Folder Label", text: $settings.newRoomName)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } header: {
-                    Text("Default Name")
+                    Text("Default Label")
                 } footer: {
-                    Text("If the name already exists, a number is appended.")
+                    Text("If the label already exists, a number is appended.")
                 }
 
                 Section {
@@ -133,10 +133,10 @@
                 } header: {
                     Text("Initial Size")
                 } footer: {
-                    Text("Fit new rooms once using this device's viewport and font. Hosts without Fit support use 120 × 40. The size applies to the Host and all Viewers; existing rooms are unchanged.")
+                    Text("Fit new folder sessions once using this device's viewport and font. Hosts without Fit support use 120 × 40. The size applies to the Host and all Viewers; existing folders are unchanged.")
                 }
             }
-            .navigationTitle("New Room Defaults")
+            .navigationTitle("Folder Session Defaults")
             .navigationBarTitleDisplayMode(.inline)
         }
     }

@@ -314,21 +314,21 @@ struct AgentWorkflowStartView: View {
         guard pendingStart == nil, requiresLegacyHostDirectoryVerification else { return nil }
         if !hasLoadedInstances || refreshingAgents || (needsSessionDirectories && (!hasLoadedSessionDirectories || refreshingSessionDirectories)) {
             if let agentError, !refreshingAgents {
-                return "Could not verify role directories on this Host Mac (\(agentError)). Retry or update CtrlX on that Mac."
+                return "Could not verify role folders on this Host Mac (\(agentError)). Retry or update CtrlX on that Mac."
             }
             if needsSessionDirectories, let sessionDirectoriesError, !refreshingSessionDirectories {
-                return "Could not verify Room directories on this Host Mac (\(sessionDirectoriesError)). Retry or update CtrlX on that Mac."
+                return "Could not verify Host folders on this Host Mac (\(sessionDirectoriesError)). Retry or update CtrlX on that Mac."
             }
-            return "Checking role working directories before starting on this Host Mac…"
+            return "Checking role working folders before starting on this Host Mac…"
         }
         if let agentError {
-            return "Could not verify role directories on this Host Mac (\(agentError)). Retry or update CtrlX on that Mac."
+            return "Could not verify role folders on this Host Mac (\(agentError)). Retry or update CtrlX on that Mac."
         }
         if needsSessionDirectories, let sessionDirectoriesError {
-            return "Could not verify Room directories on this Host Mac (\(sessionDirectoriesError)). Retry or update CtrlX on that Mac."
+            return "Could not verify Host folders on this Host Mac (\(sessionDirectoriesError)). Retry or update CtrlX on that Mac."
         }
         if directoryCheck?.hasUnresolvedRoles == true {
-            return "Could not confirm all participating role directories on this Host Mac. Refresh Agents, choose available Agents in the same directory, or update CtrlX on that Mac."
+            return "Could not confirm all participating role folders on this Host Mac. Refresh Agents, choose available Agents in the same folder, or update CtrlX on that Mac."
         }
         return nil
     }
@@ -384,8 +384,7 @@ struct AgentWorkflowStartView: View {
         attachDraftLifecycle(attachSheetsAndDialogs(rootContent))
     }
 
-    @ViewBuilder
-    private var rootContent: some View {
+    @ViewBuilder private var rootContent: some View {
         switch presentationStyle {
         case .sheet:
             NavigationStack {
@@ -929,7 +928,7 @@ struct AgentWorkflowStartView: View {
                                     .font(.caption).foregroundStyle(.orange)
                                     .accessibilityIdentifier("workflow-start-legacy-host-directory-pending")
                                 if !refreshingAgents, !refreshingSessionDirectories {
-                                    Button("Retry directory check") {
+                                    Button("Retry folder check") {
                                         Task {
                                             _ = await refreshInstances()
                                             if needsSessionDirectories {
@@ -943,7 +942,7 @@ struct AgentWorkflowStartView: View {
                                 }
                             }
                         } else if rejectedDirectoryFallback != nil {
-                            Text("Could not confirm the latest role working directories. Refresh directories or choose another Agent before starting.")
+                            Text("Could not confirm the latest role working folders. Refresh folders or choose another Agent before starting.")
                                 .font(.caption).foregroundStyle(.orange)
                                 .accessibilityIdentifier("workflow-start-directory-refresh-required")
                         } else if let currentDirectoryCheck, currentDirectoryCheck.hasWarning {
@@ -951,7 +950,7 @@ struct AgentWorkflowStartView: View {
                             if currentDirectoryCheck.requiresConfirmation {
                                 if endpoint.supportsDirectoryGuard {
                                     Toggle(
-                                        "Run across different directories for this run",
+                                        "Run across different folders for this run",
                                         isOn: Binding(
                                             get: { confirmedDirectoryFingerprint == currentDirectoryCheck.fingerprint },
                                             set: { confirmedDirectoryFingerprint = $0 ? currentDirectoryCheck.fingerprint : nil }
@@ -960,14 +959,14 @@ struct AgentWorkflowStartView: View {
                                     .disabled(busy || pendingStart != nil)
                                     .accessibilityIdentifier("workflow-start-confirm-directory-mismatch")
                                 } else {
-                                    Text("Update CtrlX on this Host Mac to confirm cross-directory runs, or choose Agents in the same directory.")
+                                    Text("Update CtrlX on this Host Mac to confirm cross-folder runs, or choose Agents in the same folder.")
                                         .font(.caption).foregroundStyle(.orange)
                                         .accessibilityIdentifier("workflow-start-legacy-host-directory-block")
                                 }
                             }
                         }
                         if currentDirectoryCheck?.hasWarning == true || startRejection?.directoryMismatch != nil || rejectedDirectoryFallback != nil {
-                            Button("Refresh directories") {
+                            Button("Refresh folders") {
                                 Task {
                                     let instancesOK = await refreshInstances(clearingDirectoryRejection: false)
                                     let sessionsOK = needsSessionDirectories
@@ -1110,7 +1109,7 @@ struct AgentWorkflowStartView: View {
                         LabeledContent("Host", value: endpoint.name)
                     }
                     if let targetDir = definition.normalizedWorkingDirectoryInput {
-                        LabeledContent("Target directory", value: targetDir)
+                        LabeledContent("Target folder", value: targetDir)
                             .textSelection(.enabled)
                             .accessibilityIdentifier("workflow-start-target-directory")
                     }
@@ -1135,7 +1134,7 @@ struct AgentWorkflowStartView: View {
                             )
                             let value = (resolved?.isEmpty == false)
                                 ? "\(spec.summaryText) · \(resolved!)"
-                                : "\(spec.summaryText) · directory resolved on Host"
+                                : "\(spec.summaryText) · folder resolved on Host"
                             LabeledContent(role.name, value: "Auto-create · \(value)").textSelection(.enabled)
                         }
                     }
@@ -1217,7 +1216,7 @@ struct AgentWorkflowStartView: View {
     private func roomQuickFillBar(definition: AgentWorkflowDefinition) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Label("Room", symbol: .folder)
+                Label("Folder", symbol: .folder)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 Menu {
@@ -1227,9 +1226,9 @@ struct AgentWorkflowStartView: View {
                         roomFillUnavailableEngineNotice = nil
                     } label: {
                         if selectedRoomID == nil {
-                            Label("All Rooms (custom)", symbol: .checkmark)
+                            Label("All Folders (custom)", symbol: .checkmark)
                         } else {
-                            Text("All Rooms (custom)")
+                            Text("All Folders (custom)")
                         }
                     }
                     if !roomGroups.isEmpty {
@@ -1268,7 +1267,7 @@ struct AgentWorkflowStartView: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Text(selectedRoomGroup.map { roomSelectionTitle(for: $0) } ?? "All Rooms")
+                        Text(selectedRoomGroup.map { roomSelectionTitle(for: $0) } ?? "All Folders")
                             .font(.caption.weight(.medium))
                         Symbols.chevronDown.image
                             .font(.caption2)
@@ -1418,8 +1417,9 @@ struct AgentWorkflowStartView: View {
             roomCatalog: roomCatalog
         )
         let resolvedHostName: String?
-        if let name = roomCatalog?.hostNamesByHostID[roomHostID]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !name.isEmpty {
+        if
+            let name = roomCatalog?.hostNamesByHostID[roomHostID]?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !name.isEmpty {
             resolvedHostName = name
         } else if roomHostID == coordinatorHostID {
             let trimmed = coordinatorHostName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1550,8 +1550,9 @@ struct AgentWorkflowStartView: View {
         let initialRoomHostID = targetHostID(for: room)
         if initialRoomHostID != hostID {
             if roomCatalog == nil, let roomID = definition?.roomID {
-                if let response = try? await endpoint.request(.roomCatalog(roomID: roomID), hostID: hostID),
-                   let fetched = response.roomCatalog {
+                if
+                    let response = try? await endpoint.request(.roomCatalog(roomID: roomID), hostID: hostID),
+                    let fetched = response.roomCatalog {
                     roomCatalog = fetched
                 }
             }
@@ -2094,14 +2095,14 @@ struct AgentWorkflowStartView: View {
                 didAttemptPreloadInstances = true
                 async let instancesResult: Result<([AgentWorkflowInstance], AgentWorkflowRoomCatalog?), Error> = {
                     do {
-                        return .success(try await fetchCatalogInstances(for: value))
+                        return try .success(await fetchCatalogInstances(for: value))
                     } catch {
                         return .failure(error)
                     }
                 }()
                 async let runsResult: Result<[AgentWorkflowRunSummary], Error> = {
                     do {
-                        return .success(try await endpoint.runs(hostID: hostID))
+                        return try .success(await endpoint.runs(hostID: hostID))
                     } catch {
                         return .failure(error)
                     }
@@ -2113,7 +2114,9 @@ struct AgentWorkflowStartView: View {
                     preloadedInstances = loaded.0
                     preloadedRoomCatalog = loaded.1
                 case let .failure(error):
-                    if error is CancellationError { throw CancellationError() }
+                    if error is CancellationError {
+                        throw CancellationError()
+                    }
                     preloadedInstancesError = error.localizedDescription
                 }
                 switch loadedRuns {
@@ -2164,7 +2167,9 @@ struct AgentWorkflowStartView: View {
                         preloadedRecentRuns = allBaseline
                     }
                 case let .failure(error):
-                    if error is CancellationError { throw CancellationError() }
+                    if error is CancellationError {
+                        throw CancellationError()
+                    }
                     preloadedOccupancy = .unknown
                     preloadedRecentRuns = []
                 }
@@ -2384,7 +2389,7 @@ struct AgentWorkflowStartView: View {
             let catalog = response.roomCatalog
             return (catalog?.instances ?? response.instances?.items ?? [], catalog)
         }
-        return (try await endpoint.instances(hostID: hostID), nil)
+        return try (await endpoint.instances(hostID: hostID), nil)
     }
 
     @discardableResult

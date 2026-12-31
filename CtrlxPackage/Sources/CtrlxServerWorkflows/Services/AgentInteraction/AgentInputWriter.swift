@@ -1,5 +1,5 @@
-import CtrlxServerCore
 import CtrlxNetworking
+import CtrlxServerCore
 import Foundation
 
 /// Terminal writes share the human-input queue; native Chat uses its own queue.
@@ -128,13 +128,13 @@ final package class AgentInputWriter {
                         instance.readiness == .busy else { throw AgentWorkflowError("Refresh the Agent before sending a follow-up.") }
                     reinspect = inspectChatFollowUp
                     live = try await inspectChatFollowUp(instance)
-                    guard live.workingDirectory == instance.workingDirectory else { throw AgentWorkflowError("The Agent's directory changed.") }
+                    guard live.workingDirectory == instance.workingDirectory else { throw AgentWorkflowError("The Agent's folder changed.") }
                 } else {
                     reinspect = self.inspect
                     live = try await self.inspect(instance)
                 }
                 guard live.matchesBinding(instance), live.paneID == claim.paneID, live.workingDirectory == instance.workingDirectory, live.capabilityIssue == nil, live.readiness == .ready else {
-                    throw AgentWorkflowError("The Agent changed, its directory changed, or its input is no longer empty. Nothing was sent.")
+                    throw AgentWorkflowError("The Agent changed, its folder changed, or its input is no longer empty. Nothing was sent.")
                 }
                 let authorization = try await authorize()
                 guard authorization.approval?.matches(live) != false else {
@@ -166,7 +166,7 @@ final package class AgentInputWriter {
                     try await authorization.validateBeforeSubmit?()
                     let current = try await self.inspect(instance)
                     guard authorization.approval?.matches(current) != false, current.matchesBinding(instance), current.paneID == claim.paneID, current.workingDirectory == instance.workingDirectory, current.capabilityIssue == nil, current.readiness == .ready else {
-                        throw AgentWorkflowError("The Agent changed, its directory changed, or its input is no longer empty. Nothing was sent.")
+                        throw AgentWorkflowError("The Agent changed, its folder changed, or its input is no longer empty. Nothing was sent.")
                     }
                 }
                 try Task.checkCancellation()

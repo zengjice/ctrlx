@@ -61,16 +61,16 @@ public struct DirectoryRoomForm: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Start in Directory")
+            Text("Start in Folder")
                 .font(.headline)
-            Text("Choose a folder on the Host, or type a path to find it. Opening a folder does not start a room.")
+            Text("Choose a folder on the Host, or type a path to find it. Opening a folder does not start a session.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             #if os(macOS)
                 .lineLimit(nil)
                 .fixedSize(horizontal: false, vertical: true)
             #endif
-            TextField("Directory on Host", text: $path, prompt: Text("~/Projects/my-project"))
+            TextField("Folder on Host", text: $path, prompt: Text("~/Projects/my-project"))
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
             #if os(iOS)
@@ -105,7 +105,7 @@ public struct DirectoryRoomForm: View {
             }
 
             if !path.isEmpty && !RoomDirectoryPath.isValid(path) {
-                Text("Use /… or ~/… and enter only one directory.")
+                Text("Use /… or ~/… and enter only one folder.")
                     .font(.caption)
                     .foregroundStyle(.red)
             }
@@ -126,7 +126,7 @@ public struct DirectoryRoomForm: View {
                 if isCreating {
                     ProgressView().controlSize(.small)
                 }
-                Button(usingWorktree ? "Start in New Worktree" : "Start in This Directory", action: start)
+                Button(usingWorktree ? "Start in New Worktree" : "Start in This Folder", action: start)
                     .buttonStyle(.borderedProminent)
                     .disabled(!canStart)
                     .accessibilityIdentifier("start-directory-session")
@@ -146,7 +146,7 @@ public struct DirectoryRoomForm: View {
                 .textInputAutocapitalization(.never)
             #endif
                 .accessibilityIdentifier("new-session-worktree-name")
-            Text("Used for the room, branch and worktree directory.")
+            Text("Used for the folder label, branch and worktree folder.")
                 .font(.caption).foregroundStyle(.secondary)
             if worktreeState.query == worktreeQuery, let plan = worktreeState.plan {
                 WorktreeReview(
@@ -156,7 +156,7 @@ public struct DirectoryRoomForm: View {
                     acknowledgementIdentifier: "new-session-allow-uncommitted-changes"
                 )
             } else if worktreeState.isLoading {
-                ProgressView("Checking directory…").controlSize(.small)
+                ProgressView("Checking folder…").controlSize(.small)
             } else if let error = worktreeState.error {
                 Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
             }

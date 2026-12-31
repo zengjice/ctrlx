@@ -372,7 +372,7 @@
             } else {
                 ContentUnavailableView(
                     "Room Not Found",
-                    symbol: .folder,
+                    symbol: .rectangleStack,
                     description: "This Room was deleted or belongs to another account."
                 )
             }
@@ -631,7 +631,7 @@
                 canMutate: workspaceRoomStore?.canMutate == true,
                 forWrite: false
             )
-            let isEnabled: Bool = switch readResolution {
+            let isEnabled = switch readResolution {
             case .ready,
                  .unclaimedEmpty,
                  .autoClaim,

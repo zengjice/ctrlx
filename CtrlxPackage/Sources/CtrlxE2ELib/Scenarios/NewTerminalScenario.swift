@@ -10,13 +10,13 @@ public enum NewTerminalScenario {
         FreshPairingScenario.scenario
 
         // 1. Tap the "+" button on the host header
-        TestStep.iosTap(.label("New Room"))
+        TestStep.iosTap(.label("Start in Folder"))
 
         // 2. Wait for the project picker sheet to finish loading (an item
         //    appearing implies the spinner is gone — `waitForElementToDisappear`
         //    alone would return immediately if the spinner hadn't shown yet).
         TestStep.iosWaitForElement(.labelContains("New Terminal"), timeout: 15)
-        TestStep.iosWaitForElementToDisappear(.labelContains("Loading recent directories"), timeout: 5)
+        TestStep.iosWaitForElementToDisappear(.labelContains("Loading recent folders"), timeout: 5)
         // Settle wait for sheet animation; row text is visible before the
         // sheet finishes transitioning, which leaves the baseline flaky.
         TestStep.wait(seconds: 1)

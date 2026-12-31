@@ -1,8 +1,8 @@
-import CtrlxServerCore
-import CtrlxServerWorkflows
-import CtrlxServerRuntime
 import CtrlxCommon
 import CtrlxNetworking
+import CtrlxServerCore
+import CtrlxServerRuntime
+import CtrlxServerWorkflows
 import SwiftUI
 
 /// Isolates `@Observable` reads inside `content()` into a dedicated SwiftUI
@@ -295,7 +295,7 @@ struct AlertsModifier: ViewModifier {
                 Alert(
                     title: Text(confirmation.title),
                     message: Text(confirmation.message),
-                    primaryButton: .destructive(Text(confirmation.closesLastWindow ? "Close Room" : "Close Anyway")) {
+                    primaryButton: .destructive(Text(confirmation.closesLastWindow ? "Close Folder" : "Close Anyway")) {
                         onPerformClose(confirmation)
                     },
                     secondaryButton: .cancel()

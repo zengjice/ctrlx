@@ -18,16 +18,16 @@ struct TerminalCloseConfirmation<Target>: Identifiable {
     var sourceToken: WorkspaceRoomSourceToken?
 
     var title: String {
-        closesSession ? "Close Room?" : "Close Tab?"
+        closesSession ? "Close Folder?" : "Close Tab?"
     }
 
     var actionTitle: String {
-        closesSession ? "Close Room" : "Close Anyway"
+        closesSession ? "Close Folder" : "Close Anyway"
     }
 
     var message: String {
         if resourceSessionID != nil {
-            return "Close this room and all of its terminal, Files, Browser and iOS Simulator tabs?"
+            return "Close this folder and all of its terminal, Files, Browser and iOS Simulator tabs?"
         }
         let grouped = Dictionary(grouping: runningProcesses) { $0.paneIndex }
         let descriptions = grouped.sorted(by: { $0.key < $1.key }).map { paneIndex, processes in
@@ -36,7 +36,7 @@ struct TerminalCloseConfirmation<Target>: Identifiable {
         }
         let processes = "The following processes are still running:\n\(descriptions.joined(separator: "\n"))"
         guard closesSession else { return runningProcesses.isEmpty ? "Close this terminal tab?" : processes }
-        let warning = "This is the last terminal tab. Closing it will close the entire room."
+        let warning = "This is the last terminal tab. Closing it will close the entire folder."
         return runningProcesses.isEmpty ? warning : "\(warning)\n\n\(processes)"
     }
 }

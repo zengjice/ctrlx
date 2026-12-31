@@ -1,8 +1,8 @@
 #if os(macOS)
-    import CtrlxServerCore
-    import CtrlxServerRuntime
     import CtrlxCommon
     import CtrlxNetworking
+    import CtrlxServerCore
+    import CtrlxServerRuntime
     import SwiftUI
     import UniformTypeIdentifiers
 
@@ -506,7 +506,7 @@
                 }
                 Button("Cancel", role: .cancel) { deletingRoom = nil }
             } message: {
-                Text("Deleting this Room removes the grouping only. All Agents remain running in their Host directories.")
+                Text("Deleting this Room removes the grouping only. All Agents remain running in their Host folders.")
             }
             .alert("Room Action Failed", isPresented: Binding(
                 get: { actionError != nil },
@@ -607,7 +607,8 @@
                         }
                     }
                 } label: {
-                    let activeName: String = if let pairID = settings.primaryRoomHostPairID,
+                    let activeName: String = if
+                        let pairID = settings.primaryRoomHostPairID,
                         let host = settings.pairedHosts.first(where: { $0.id == pairID }) {
                         host.displayName
                     } else {
@@ -631,7 +632,7 @@
 
         private var emptyCreatePrompt: some View {
             HStack(spacing: 8) {
-                Symbols.folder.image
+                Symbols.rectangleStack.image
                     .font(.caption)
                     .foregroundStyle(isDropTargetedForNewRoom ? Color.accentColor : .secondary)
                 Text(
@@ -688,7 +689,7 @@
                         RoomEmojiBadge(emoji: emoji)
                             .font(.system(size: 15))
                     } else {
-                        Symbols.folderFill.image
+                        Symbols.rectangleStackFill.image
                             .font(.system(size: 14))
                             .foregroundStyle(color?.swiftUIColor ?? (isSelected ? Color.accentColor : Color.secondary))
                     }

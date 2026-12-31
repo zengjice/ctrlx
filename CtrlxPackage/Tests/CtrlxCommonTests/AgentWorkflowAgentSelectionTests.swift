@@ -1599,13 +1599,14 @@ struct AgentWorkflowAgentSelectionTests {
             occupancy: .known([]),
             homeDirectory: nil
         ).first { $0.name == "room-b" })
-        guard case let .planned(plan) = AgentWorkflowRoleMatcher.plan(
-            for: resolvedSaved,
-            room: roomBGroup,
-            instances: instances,
-            occupancy: .known([]),
-            homeDirectory: nil
-        ) else {
+        guard
+            case let .planned(plan) = AgentWorkflowRoleMatcher.plan(
+                for: resolvedSaved,
+                room: roomBGroup,
+                instances: instances,
+                occupancy: .known([]),
+                homeDirectory: nil
+            ) else {
             Issue.record("Expected partial Room Quick-Fill plan")
             return
         }
@@ -1695,13 +1696,14 @@ struct AgentWorkflowAgentSelectionTests {
             occupancy: .known([]),
             homeDirectory: nil
         ).first { $0.name == "room-a" })
-        guard case let .planned(plan) = AgentWorkflowRoleMatcher.plan(
-            for: legacyWithInactive,
-            room: roomAGroup,
-            instances: instances,
-            occupancy: .known([]),
-            homeDirectory: nil
-        ) else {
+        guard
+            case let .planned(plan) = AgentWorkflowRoleMatcher.plan(
+                for: legacyWithInactive,
+                room: roomAGroup,
+                instances: instances,
+                occupancy: .known([]),
+                homeDirectory: nil
+            ) else {
             Issue.record("Expected partial plan for room-a")
             return
         }
@@ -1715,7 +1717,7 @@ struct AgentWorkflowAgentSelectionTests {
     }
 
     @Test("Prebind prioritizes recent same-workflow partners across Rooms with fallback, swapped roles, 3-role exact mapping, and guardrails")
-    func prebindPrioritizesRecentSameWorkflowPartnersAcrossRoomsFallbackAndGuardrails() throws {
+    func prebindPrioritizesRecentSameWorkflowPartnersAcrossRoomsFallbackAndGuardrails() {
         let hostID = UUID()
         let roomA = UUID(), roomB = UUID(), roomC = UUID(), roomD = UUID()
         let devA = makeInstance(hostID: hostID, sessionID: roomA, pid: 101, roomName: "room-a", tabName: "dev", pluginID: "codex", directory: "/work/a")
@@ -8757,8 +8759,9 @@ struct AgentWorkflowAgentSelectionTests {
                 let targetTitlePrefix: String
                 var selected = false
                 init(prefix: String) {
-                    targetTitlePrefix = prefix
+                    self.targetTitlePrefix = prefix
                 }
+
                 @objc
                 func opened(_ notification: Notification) {
                     guard let menu = notification.object as? NSMenu else { return }
@@ -8833,7 +8836,7 @@ struct AgentWorkflowAgentSelectionTests {
             #expect(element("workflow-start-prebind-conflict-notice", in: winA) != nil)
 
             // A3 (#1 P2): Selecting "All Rooms (custom)" clears roomFillNotice but MUST keep conflict banner & Use saved roles visible.
-            try await chooseRoomMenuItem(prefix: "All Rooms (custom)", in: winA)
+            try await chooseRoomMenuItem(prefix: "All Folders (custom)", in: winA)
             try await Task.sleep(for: .milliseconds(50))
             #expect(element("workflow-start-prebind-conflict-notice", in: winA) != nil)
             #expect(try isEnabled(#require(element("workflow-start-use-saved-roles", in: winA))))
@@ -9115,8 +9118,9 @@ struct AgentWorkflowAgentSelectionTests {
                 let targetPrefix: String
                 var selected = false
                 init(prefix: String) {
-                    targetPrefix = prefix
+                    self.targetPrefix = prefix
                 }
+
                 @objc
                 func opened(_ notification: Notification) {
                     guard let menu = notification.object as? NSMenu else { return }
@@ -9469,8 +9473,9 @@ struct AgentWorkflowAgentSelectionTests {
                 let targetPrefix: String
                 var selected = false
                 init(prefix: String) {
-                    targetPrefix = prefix
+                    self.targetPrefix = prefix
                 }
+
                 @objc
                 func opened(_ notification: Notification) {
                     guard let menu = notification.object as? NSMenu else { return }
@@ -9754,7 +9759,9 @@ struct AgentWorkflowAgentSelectionTests {
                 case let .runDefinition(runID):
                     runDefinitionCalls.withValue { $0.append(runID) }
                     slowGateStarted.withValue { $0 += 1 }
-                    for await _ in releaseSlowRunDef { break }
+                    for await _ in releaseSlowRunDef {
+                        break
+                    }
                     response.definition = hydratedThreeRoleDef
                 case .attachments:
                     response.attachments = []
@@ -9960,8 +9967,9 @@ struct AgentWorkflowAgentSelectionTests {
             try await waitUntil("Picker opened and hydrated exact 3-role recent partners (max 3 RPCs)") {
                 pickerRunDefCalls.value == 3
                     && win4.sheets.contains { sheet in
-                        guard let revNode = element("workflow-choose-agent-\(recentPartner.id)", in: sheet),
-                              let testerNode = element("workflow-choose-agent-\(testerPartner.id)", in: sheet) else {
+                        guard
+                            let revNode = element("workflow-choose-agent-\(recentPartner.id)", in: sheet),
+                            let testerNode = element("workflow-choose-agent-\(testerPartner.id)", in: sheet) else {
                             return false
                         }
                         let revLabel = (attribute("accessibilityLabel", from: revNode) as? String) ?? ""
@@ -10086,13 +10094,13 @@ struct AgentWorkflowAgentSelectionTests {
             try await waitUntil("Concurrent refresh displays priority reason badges in unified order") {
                 element("workflow-agent-picker-occupancy-unknown", in: win1) == nil
                     && label(of: "workflow-choose-agent-\(recentPartner.id)", in: win1).contains("Recent partner")
-                    && label(of: "workflow-choose-agent-\(sameRoomSameEngine.id)", in: win1).contains("Same room · Same engine")
+                    && label(of: "workflow-choose-agent-\(sameRoomSameEngine.id)", in: win1).contains("Same folder session · Same engine")
                     && label(of: "workflow-choose-agent-\(savedOtherRoom.id)", in: win1).contains("Saved")
-                    && label(of: "workflow-choose-agent-\(sameDirOtherRoom.id)", in: win1).contains("Same dir")
+                    && label(of: "workflow-choose-agent-\(sameDirOtherRoom.id)", in: win1).contains("Same working folder")
                     && !label(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1).contains("Recent partner")
-                    && !label(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1).contains("Same room")
+                    && !label(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1).contains("Same folder session")
+                    && !label(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1).contains("Same working folder")
                     && !label(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1).contains("Saved")
-                    && !label(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1).contains("Same dir")
             }
 
             // macOS screen coordinates increase upward, so higher list rows have larger midY.
@@ -10156,7 +10164,7 @@ struct AgentWorkflowAgentSelectionTests {
             if let searchControl = element("workflow-agent-picker-search", in: win2) as? NSView {
                 win2.makeFirstResponder(searchControl)
             }
-            let downArrow = String(UnicodeScalar(NSDownArrowFunctionKey)!)
+            let downArrow = try String(#require(UnicodeScalar(NSDownArrowFunctionKey)))
             let downEvent = try #require(NSEvent.keyEvent(
                 with: .keyDown,
                 location: .zero,
@@ -10362,8 +10370,9 @@ struct AgentWorkflowAgentSelectionTests {
             _ = try press(#require(element("workflow-role-agent-\(rRev)", in: winStart)))
             try await waitUntil("#3: Reviewer Picker refreshes with duplicate run pages, stays anchored on A, and ranks B above Y") {
                 winStart.sheets.contains { sheet in
-                    guard element("workflow-choose-agent-\(agentB.id)", in: sheet) != nil,
-                          element("workflow-choose-agent-\(agentY.id)", in: sheet) != nil else { return false }
+                    guard
+                        element("workflow-choose-agent-\(agentB.id)", in: sheet) != nil,
+                        element("workflow-choose-agent-\(agentY.id)", in: sheet) != nil else { return false }
                     return label(of: "workflow-choose-agent-\(agentB.id)", in: sheet).contains("Recent partner")
                         && !label(of: "workflow-choose-agent-\(agentY.id)", in: sheet).contains("Recent partner")
                 }
@@ -10504,7 +10513,7 @@ struct AgentWorkflowAgentSelectionTests {
             if let searchControl = element("workflow-agent-picker-search", in: winMoved) as? NSView {
                 winMoved.makeFirstResponder(searchControl)
             }
-            let downArrow = String(UnicodeScalar(NSDownArrowFunctionKey)!)
+            let downArrow = try String(#require(UnicodeScalar(NSDownArrowFunctionKey)))
             let downKey = try #require(NSEvent.keyEvent(
                 with: .keyDown,
                 location: .zero,

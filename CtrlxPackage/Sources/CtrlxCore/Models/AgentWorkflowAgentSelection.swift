@@ -916,11 +916,16 @@ public enum AgentWorkflowRoleMatcher {
                 usedAgentIDs.insert(item.instance.agentID)
                 assigned[item.roleID] = item.instance.target
                 switch item.priority.tier {
-                case .recentPartnerExactRole, .recentPartnerCoRunner:
+                case .recentPartnerExactRole,
+                     .recentPartnerCoRunner:
                     matchedRecentPartners.append(item.roleID)
-                case .sameRoomSameEngine, .sameRoom:
+                case .sameRoomSameEngine,
+                     .sameRoom:
                     newlyMatchedPeers.append(item.roleID)
-                case .savedBindingInRoom, .savedBindingOtherRoom, .sameDirectoryOtherRoom, .otherAvailable:
+                case .savedBindingInRoom,
+                     .savedBindingOtherRoom,
+                     .sameDirectoryOtherRoom,
+                     .otherAvailable:
                     break
                 }
             }
@@ -1131,7 +1136,8 @@ public enum AgentWorkflowRecentRunLoader {
     ) -> [UUID: AgentID] {
         var mapping: [UUID: AgentID] = [:]
         for role in AgentWorkflowRoleMatcher.activeRoles(in: definition) {
-            if let agentID = definition.agentTargets?[role.id]?.agentID
+            if
+                let agentID = definition.agentTargets?[role.id]?.agentID
                 ?? definition.instance(for: role.id, in: instances)?.agentID {
                 mapping[role.id] = agentID
             }
@@ -1292,12 +1298,24 @@ public struct AgentWorkflowCandidatePriority: Comparable, Equatable, Sendable {
     }
 
     public static func < (lhs: Self, rhs: Self) -> Bool {
-        if lhs.tier != rhs.tier { return lhs.tier < rhs.tier }
-        if lhs.recentRunRank != rhs.recentRunRank { return lhs.recentRunRank < rhs.recentRunRank }
-        if lhs.matchesPreferredEngine != rhs.matchesPreferredEngine { return lhs.matchesPreferredEngine }
-        if lhs.matchesPreferredDirectory != rhs.matchesPreferredDirectory { return lhs.matchesPreferredDirectory }
-        if lhs.inPreferredRoom != rhs.inPreferredRoom { return lhs.inPreferredRoom }
-        if lhs.isSavedBinding != rhs.isSavedBinding { return lhs.isSavedBinding }
+        if lhs.tier != rhs.tier {
+            return lhs.tier < rhs.tier
+        }
+        if lhs.recentRunRank != rhs.recentRunRank {
+            return lhs.recentRunRank < rhs.recentRunRank
+        }
+        if lhs.matchesPreferredEngine != rhs.matchesPreferredEngine {
+            return lhs.matchesPreferredEngine
+        }
+        if lhs.matchesPreferredDirectory != rhs.matchesPreferredDirectory {
+            return lhs.matchesPreferredDirectory
+        }
+        if lhs.inPreferredRoom != rhs.inPreferredRoom {
+            return lhs.inPreferredRoom
+        }
+        if lhs.isSavedBinding != rhs.isSavedBinding {
+            return lhs.isSavedBinding
+        }
         return lhs.stableOrder < rhs.stableOrder
     }
 
@@ -1436,12 +1454,13 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
 
         public var badgeTitle: String {
             switch self {
-            case .recentPartnerExactRole, .recentPartner: "Recent partner"
-            case .savedInRoom: "Saved · Same room"
-            case .sameRoomSameEngine: "Same room · Same engine"
-            case .sameRoom: "Same room"
+            case .recentPartnerExactRole,
+                 .recentPartner: "Recent partner"
+            case .savedInRoom: "Saved · Same folder session"
+            case .sameRoomSameEngine: "Same folder session · Same engine"
+            case .sameRoom: "Same folder session"
             case .savedBinding: "Saved"
-            case .sameDirectory: "Same dir"
+            case .sameDirectory: "Same working folder"
             }
         }
     }

@@ -434,7 +434,7 @@
 
             let disclosure = try #require(nodes(sheetView).first {
                 (attribute("accessibilityIdentifier", $0) as? String == "agentFork.chooseDirectory"
-                    || attribute("accessibilityLabel", $0) as? String == "Choose Other Directory")
+                    || attribute("accessibilityLabel", $0) as? String == "Choose Other Folder")
                     && ($0.responds(to: NSSelectorFromString("accessibilityPerformPress")))
             })
             let expandStarted = ContinuousClock.now
@@ -450,7 +450,7 @@
             // Wait past the old 330ms oscillation period to confirm the sheet stays settled.
             try await Task.sleep(for: .milliseconds(600))
             #expect(listRequests.count == 1)
-            #expect(!values(sheetView).contains("Loading directories…"))
+            #expect(!values(sheetView).contains("Loading folders…"))
             #expect(values(sheetView).contains("Folders in /repo"))
 
             // Clicking a child folder must navigate immediately with exactly one additional list call.
@@ -1979,7 +1979,8 @@
             @MainActor
             final class MenuInspector: NSObject {
                 var capturedTitles: [String] = []
-                @objc func opened(_ notification: Notification) {
+                @objc
+                func opened(_ notification: Notification) {
                     guard let menu = notification.object as? NSMenu else { return }
                     capturedTitles = menu.items.map(\.title)
                     Task { @MainActor in
@@ -2102,8 +2103,12 @@
                 final class MenuPicker: NSObject {
                     let targetTitle: String
                     var selected = false
-                    init(_ targetTitle: String) { self.targetTitle = targetTitle }
-                    @objc func opened(_ notification: Notification) {
+                    init(_ targetTitle: String) {
+                        self.targetTitle = targetTitle
+                    }
+
+                    @objc
+                    func opened(_ notification: Notification) {
                         guard let menu = notification.object as? NSMenu else { return }
                         let index = menu.items.firstIndex(where: { $0.title == targetTitle })
                         Task { @MainActor in

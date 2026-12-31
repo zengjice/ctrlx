@@ -110,15 +110,15 @@
 
         public var title: String {
             switch self {
-            case .newRoom: "New Room"
+            case .newRoom: "Start in Folder"
             case .newTab: "New Tab…"
             case .newTerminal: "New Terminal Split"
             case .fork: "Fork in Place"
-            case .newAgentNote: "New Room Note"
-            case .showAgentNotes: "Show / Hide Room Notes"
-            case .switchRoom: "Switch Room"
-            case .previousRoom: "Previous Room"
-            case .nextRoom: "Next Room"
+            case .newAgentNote: "New Note"
+            case .showAgentNotes: "Show / Hide Notes"
+            case .switchRoom: "Switch Room or Folder"
+            case .previousRoom: "Previous Room or Folder"
+            case .nextRoom: "Next Room or Folder"
             case .previousTab: "Previous Tab"
             case .nextTab: "Next Tab"
             case .tab1,
@@ -228,6 +228,7 @@
                 }
             }
         }
+
         @ObservationIgnored public var onRecordingChanged: (@MainActor (Bool) -> Void)?
         public var globalBinding: MacKeyBinding?
 

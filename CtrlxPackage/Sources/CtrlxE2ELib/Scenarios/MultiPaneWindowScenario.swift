@@ -213,8 +213,8 @@ public enum MultiPaneWindowScenario {
 
         // The window entry should vanish from the sidebar
         TestStep.macWaitForElementToDisappear(titled: "multi-pane", timeout: 10)
-        // With no panes left, the app shows the "New Room" empty state
-        TestStep.macWaitForElement(titled: "New Room", timeout: 5)
+        // With no panes left, the app shows the "Start in Folder" empty state
+        TestStep.macWaitForElement(titled: "Start in Folder", timeout: 5)
         TestStep.macScreenshot(label: "mac-no-panes-empty-state")
 
         TestStep.macClickButton(titled: "New Terminal")

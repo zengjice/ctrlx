@@ -267,7 +267,7 @@ struct FileBrowserTabTests {
         await tab.loadDirectory("/host", more: true, source: source)
         #expect(tab.listing?.entries == [entry])
         #expect(tab.listing?.revision == "old")
-        #expect(tab.error?.contains("Directory changed") == true)
+        #expect(tab.error?.contains("Folder changed") == true)
     }
 
     @Test("A cancelled preview task cannot clear the newly loaded file")

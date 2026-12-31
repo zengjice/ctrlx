@@ -907,7 +907,7 @@ struct OrbieDelegationTests {
             bad["model"] = .string("gpt-5.4")
             let response = await x.call("agents.delegate", bad)
             #expect(!response.ok, "Expected rejection for \(candidate)")
-            #expect(response.error?.message.contains("Orbie's own role directory") == true)
+            #expect(response.error?.message.contains("Orbie's own role folder") == true)
         }
         // Zero launches, zero model probes, and zero delegation slots consumed on parent.
         #expect(x.f.launches.count == 1)

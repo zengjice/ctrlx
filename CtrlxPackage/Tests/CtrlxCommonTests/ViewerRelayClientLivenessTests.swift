@@ -1,11 +1,11 @@
 import CryptoKit
+import CtrlxLoopbackTestSupport
 import CtrlxNetworking
 import Darwin
 import Dependencies
 import DependenciesTestSupport
 import Foundation
 import Testing
-import CtrlxLoopbackTestSupport
 @testable import CtrlxCommon
 @testable import CtrlxCore
 @testable import CtrlxEncryption
@@ -228,6 +228,7 @@ struct ViewerRelayClientLivenessTests {
             case let .failure(error as ViewerRelayClientError) = await client.sendCommand(request, paneId: "", timeout: 0.2),
             case let .commandFailed(message) = error {
             #expect(message.contains("Update the Host"))
+            #expect(!message.localizedCaseInsensitiveContains("room"))
         } else {
             Issue.record("Notes must not reach an older Host")
         }
@@ -241,13 +242,14 @@ struct ViewerRelayClientLivenessTests {
         #expect(!client.hostSupportsRoomNotePinning && !client.roomNotesAccess(roomID: request.roomID).supportsPinning())
         let reminderRequest = ManageRoomNotes(roomID: request.roomID, operation: .setReminderDate(id: UUID(), date: RoomNoteDate(year: 2_026, month: 12, day: 12), expectedDate: nil))
         let beforeReminder = upgrades.inboundFrames
-        if case .failure(ViewerRelayClientError.commandFailed) = await client.sendCommand(reminderRequest, paneId: "", timeout: 0.2) { }
-        else {
+        if case let .failure(ViewerRelayClientError.commandFailed(message)) = await client.sendCommand(reminderRequest, paneId: "", timeout: 0.2) {
+            #expect(!message.localizedCaseInsensitiveContains("room"))
+        } else {
             Issue.record("Reminder writes must not reach an old Host")
         }
         let pinRequest = ManageRoomNotes(roomID: request.roomID, operation: .setPinned(id: UUID(), pinned: true))
-        if case .failure(ViewerRelayClientError.commandFailed) = await client.sendCommand(pinRequest, paneId: "", timeout: 0.2) {
-            // Expected capability rejection on old Host.
+        if case let .failure(ViewerRelayClientError.commandFailed(message)) = await client.sendCommand(pinRequest, paneId: "", timeout: 0.2) {
+            #expect(!message.localizedCaseInsensitiveContains("room"))
         } else {
             Issue.record("Pin writes must not reach an old Host")
         }
@@ -255,23 +257,25 @@ struct ViewerRelayClientLivenessTests {
             roomID: request.roomID,
             operation: .importLegacy([.init(id: UUID(), text: "Pinned", createdAt: .distantPast, updatedAt: .distantPast, pinnedAt: .distantPast)])
         )
-        if case .failure(ViewerRelayClientError.commandFailed) = await client.sendCommand(pinnedImport, paneId: "", timeout: 0.2) {
-            // Expected capability rejection on old Host.
+        if case let .failure(ViewerRelayClientError.commandFailed(message)) = await client.sendCommand(pinnedImport, paneId: "", timeout: 0.2) {
+            #expect(!message.localizedCaseInsensitiveContains("room"))
         } else {
             Issue.record("Pinned legacy imports must not reach an old Host")
         }
         #expect(upgrades.inboundFrames == beforeReminder)
         let statusRequest = ManageRoomNotes(roomID: request.roomID, operation: .setStatus(id: UUID(), status: .pendingAcceptance))
         let beforeStatus = upgrades.inboundFrames
-        if case .failure(ViewerRelayClientError.commandFailed) = await client.sendCommand(statusRequest, paneId: "", timeout: 0.2) { }
-        else {
+        if case let .failure(ViewerRelayClientError.commandFailed(message)) = await client.sendCommand(statusRequest, paneId: "", timeout: 0.2) {
+            #expect(!message.localizedCaseInsensitiveContains("room"))
+        } else {
             Issue.record("New status writes must not reach an old Host")
         }
         #expect(upgrades.inboundFrames == beforeStatus)
         let syncRequest = ManageRoomNotes(roomID: request.roomID, operation: .synchronize(knownContentIDs: [:]))
         #expect(!client.hostSupportsRoomNoteSync)
-        if case .failure(ViewerRelayClientError.commandFailed) = await client.sendCommand(syncRequest, paneId: "", timeout: 0.2) { }
-        else {
+        if case let .failure(ViewerRelayClientError.commandFailed(message)) = await client.sendCommand(syncRequest, paneId: "", timeout: 0.2) {
+            #expect(!message.localizedCaseInsensitiveContains("room"))
+        } else {
             Issue.record("Incremental reads must not reach an old Host")
         }
         #expect(upgrades.inboundFrames == beforeStatus)
@@ -323,6 +327,80 @@ struct ViewerRelayClientLivenessTests {
         #expect(!client.hostSupportsRoomNoteStatus)
         #expect(!client.hostSupportsRoomNoteSync)
         #expect(!client.hostSupportsRoomNoteCatalog && client.roomNotesCache.epoch != cacheEpoch)
+    }
+
+    @Test("Stale remote Agent tab move fails preflight with Folder wording and zero transmission")
+    func staleRemoteAgentTabMoveUsesFolderWording() async throws {
+        let upgrades = UpgradeCounter()
+        let server = try await MuteRelay.start(countingUpgradesInto: upgrades)
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let connection = ViewerConnection(
+            pairedDevice: .init(
+                id: "move-pair",
+                hostName: "Host",
+                username: "test",
+                partnerPublicKey: key.base64EncodedString(),
+                partnerPublicKeyId: "host-key"
+            ),
+            e2eeService: e2ee
+        )
+        let client = connection.relayClient
+        try await connection.connect(
+            serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")),
+            deviceId: "move-viewer",
+            deviceName: "Viewer",
+            publicKey: e2ee.publicKey.base64EncodedString(),
+            publicKeyId: e2ee.keyId
+        )
+        defer { Task { await connection.disconnect() } }
+        try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "")))
+
+        let hostID = UUID()
+        let targetID = UUID()
+        let source = WorkspacePaneIdentity(serverID: "10:100", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        var pane = PaneState(paneId: "%1", sessionName: "from", tmuxWindowId: "@1", workspaceIdentity: source)
+        pane.agentSession = .init(paneId: "%1", pluginID: "codex")
+        let rooms = [
+            ResourceRoom(id: source.sessionID, name: "from", directory: "/repo"),
+            ResourceRoom(id: targetID, name: "to", directory: "/repo"),
+        ]
+        try await upgrades.send(.sessionState(.init(
+            pairId: connection.id,
+            paneStates: ["%1": pane],
+            workspaceIdentity: .init(hostID: hostID, serverID: source.serverID),
+            hasAuthoritativePaneSnapshot: true,
+            supportsWorkspaceInputIdentity: true,
+            independentResources: .init(rooms: rooms),
+            agentTabMoves: .init(paneIDs: [source.paneID], roomIDs: [source.sessionID, targetID], disappearingRoomIDs: [])
+        )))
+        try #require(await waitUntil { client.isHostConnected && client.workspaceInputState.agentTabMoveOptions(for: pane) != nil })
+        let options = try #require(client.workspaceInputState.agentTabMoveOptions(for: pane))
+        let move = options.request(.room(targetID))
+
+        // Destination folder disappears before sendCommand runs.
+        try await upgrades.send(.sessionState(.init(
+            pairId: connection.id,
+            paneStates: ["%1": pane],
+            workspaceIdentity: .init(hostID: hostID, serverID: source.serverID),
+            hasAuthoritativePaneSnapshot: true,
+            supportsWorkspaceInputIdentity: true,
+            independentResources: .init(rooms: [rooms[0]]),
+            agentTabMoves: .init(paneIDs: [source.paneID], roomIDs: [source.sessionID], disappearingRoomIDs: [])
+        )))
+        try #require(await waitUntil { !client.workspaceInputState.canMoveAgentTab(move, paneID: "%1") })
+
+        let before = upgrades.inboundFrames
+        if
+            case let .failure(error as ViewerRelayClientError) = await client.sendCommand(move, paneId: "%1", timeout: 0.2),
+            case let .commandFailed(message) = error {
+            #expect(message == "The Agent or folder changed. Refresh the tabs and try again.")
+        } else {
+            Issue.record("Stale remote move must fail local preflight before reaching Host")
+        }
+        #expect(upgrades.inboundFrames == before)
     }
 
     @Test("Conditional chat reads never downgrade to legacy acknowledgements")
@@ -1177,7 +1255,9 @@ struct ViewerRelayClientLivenessTests {
 /// half-open liveness watchdog fires. Each successful upgrade bumps the counter.
 private struct MuteRelay {
     let server: LoopbackWebSocketServer
-    var port: Int { server.port }
+    var port: Int {
+        server.port
+    }
 
     static func start(countingUpgradesInto counter: UpgradeCounter) async throws -> MuteRelay {
         let server = try await LoopbackWebSocketServer.start(autoReplyPing: false) { ws in

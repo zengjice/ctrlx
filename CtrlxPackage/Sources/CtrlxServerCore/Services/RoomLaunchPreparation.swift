@@ -345,7 +345,7 @@ package struct RoomLaunchPreparation: Sendable {
 
         package var errorDescription: String? {
             switch self {
-            case .missingDirectory: "Choose a directory on the Host before starting an agent."
+            case .missingDirectory: "Choose a folder on the Host before starting an agent."
             case let .unavailable(id): "Agent '\(id)' is unavailable on this Host. Enable it in Settings → Agents."
             case let .autoRunDisabled(id):
                 "Agent '\(id)' declined the launch. Enable Auto-run in the Host's Settings → Agents and retry."

@@ -49,7 +49,7 @@ public struct AgentForkSource: Codable, Sendable, Equatable, Identifiable {
         if supported.allSatisfy({ pane in !isValidSessionID(pane.claudeSessionID ?? "", pluginID: pane.agentSession?.pluginID ?? "") }) {
             return "The conversation ID is not verified yet. Wait for Agent activity to restore it."
         }
-        return "The source Agent's working directory is unavailable."
+        return "The source Agent's working folder is unavailable."
     }
 
     public init?(pane: PaneState) {
@@ -332,7 +332,7 @@ public struct ForkAgentSession: CommandSpec, Equatable {
             guard
                 targetPluginID != nil, windowName == nil, worktree == nil, workingDirectory == nil,
                 targetProviderID == nil, inheritsSourceConfiguration != true, !usesForkModelCustomization else {
-                throw AgentForkError("Continuing a previous Agent keeps its tab, directory and configuration.")
+                throw AgentForkError("Continuing a previous Agent keeps its tab, folder and configuration.")
             }
         }
         if isCrossAgentHandoff {
@@ -423,19 +423,19 @@ public struct ForkAgentSession: CommandSpec, Equatable {
                 throw AgentForkError("Use a worktree name starting with a letter or number, followed by letters, numbers, ., _ or -. Do not use HEAD, .., or end with . or .lock.")
             }
             guard windowName == nil || windowName == worktree.name else {
-                throw AgentForkError("The window, branch and worktree directory must use the same name.")
+                throw AgentForkError("The window, branch and worktree folder must use the same name.")
             }
         }
         if let workingDirectory {
             guard worktree == nil else {
-                throw AgentForkError("Choose either a Host directory or a new worktree, not both.")
+                throw AgentForkError("Choose either a Host folder or a new worktree, not both.")
             }
             guard
                 !workingDirectory.isEmpty,
                 !workingDirectory.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
                 workingDirectory.hasPrefix("/") || workingDirectory == "~" || workingDirectory.hasPrefix("~/")
             else {
-                throw AgentForkError("Enter an absolute Host directory or ~/… without control characters.")
+                throw AgentForkError("Enter an absolute Host folder or ~/… without control characters.")
             }
         }
     }

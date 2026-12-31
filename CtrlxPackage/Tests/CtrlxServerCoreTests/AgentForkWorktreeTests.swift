@@ -1,7 +1,7 @@
-import CtrlxLoopbackTestSupport
 import ClaudeCodePluginCore
 import CodexPluginCore
 import CtrlxCore
+import CtrlxLoopbackTestSupport
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
@@ -235,7 +235,7 @@ struct AgentForkWorktreeTests {
                 _ = try await manager.create(fixture.source, request: .init(name: "existing", expectedHead: plan.head, allowUncommittedChanges: true))
                 Issue.record("An existing destination must not be reused")
             } catch {
-                #expect(error.localizedDescription.contains(kind == "branch" ? "Branch already exists: existing" : "Worktree directory already exists:"))
+                #expect(error.localizedDescription.contains(kind == "branch" ? "Branch already exists: existing" : "Worktree folder already exists:"))
                 #expect(error.localizedDescription.contains("Choose a different name"))
             }
             #expect(try await fixture.git(["worktree", "list", "--porcelain"]).components(separatedBy: "worktree ").count == 2)
@@ -518,7 +518,9 @@ struct AgentForkWorktreeTests {
                 refresh: { },
                 sourceContext: { _ in
                     // Wait until `worktrees.inspect` has actually entered `git status`, then fail fast.
-                    for await _ in enteredStatus.stream { break }
+                    for await _ in enteredStatus.stream {
+                        break
+                    }
                     throw AgentForkError("The source conversation history is unavailable.")
                 },
                 launch: { _, _, _, _, _, _ in "%99" }
@@ -549,7 +551,9 @@ struct AgentForkWorktreeTests {
             $0[ProcessRunner.self].runCancellable = { executable, arguments, env, timeout in
                 recordedCancellableArgs.withValue { $0.append(arguments) }
                 if arguments.contains("check-ref-format") {
-                    for await _ in enteredCheckIgnore.stream { break }
+                    for await _ in enteredCheckIgnore.stream {
+                        break
+                    }
                     return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("invalid branch".utf8))
                 }
                 if arguments.contains("check-ignore") {
@@ -615,7 +619,9 @@ struct AgentForkWorktreeTests {
                 }
             } operation: {
                 let inspectTask = Task { try await manager.inspect(fixture.source) }
-                for await _ in realStatusStarted.stream { break }
+                for await _ in realStatusStarted.stream {
+                    break
+                }
                 inspectTask.cancel()
                 _ = try? await inspectTask.value
             }

@@ -797,7 +797,7 @@ final public class ViewerRelayClient {
         switch command.commandType {
         case let .moveAgentTab(spec):
             guard workspaceInputState.canMoveAgentTab(spec, paneID: paneId) else {
-                return .failure(ViewerRelayClientError.commandFailed("The Agent or room changed. Refresh the tabs and try again."))
+                return .failure(ViewerRelayClientError.commandFailed("The Agent or folder changed. Refresh the tabs and try again."))
             }
         case let .markHandled(spec) where spec.isConditional && !workspaceInputState.supportsConditionalMarkHandled:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to synchronize read replies."))
@@ -806,9 +806,9 @@ final public class ViewerRelayClient {
         case let .createTmuxWindow(spec) where spec.resourceSessionID != nil && !hostSupportsIndependentResources:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to add a terminal to this session."))
         case let .setSessionPinned(spec) where spec.resourceSessionID != nil && !hostSupportsIndependentResources:
-            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to pin this room."))
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to pin this folder."))
         case .manageRoomNotes where !hostSupportsRoomNotes:
-            return .failure(ViewerRelayClientError.commandFailed("Update the Host to use shared Room notes."))
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host to use shared notes."))
         case .manageArchivedAgents where !hostSupportsArchivedAgents:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use Archived Agent Tabs."))
         case .manageWorkspaceRooms where !hostSupportsWorkspaceRooms:
@@ -816,9 +816,9 @@ final public class ViewerRelayClient {
         case let .killTmuxWindow(spec) where (spec.skipArchive == true || spec.archiveNote != nil) && !hostSupportsArchivedAgents:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing tabs."))
         case let .killTmuxSession(spec) where (spec.skipArchive == true || spec.archiveNote != nil) && !hostSupportsArchivedAgents:
-            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing rooms."))
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing folders."))
         case let .resourceTab(spec) where spec.skipArchive == true && !hostSupportsArchivedAgents:
-            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing rooms."))
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing folders."))
         case let .closeTerminalTab(spec) where (spec.skipArchive == true || spec.archiveNote != nil) && !hostSupportsArchivedAgents:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing tabs."))
         case let .manageRoomNotes(request):
@@ -840,24 +840,24 @@ final public class ViewerRelayClient {
             case .synchronize,
                  .readChanges,
                  .savePatch:
-                guard hostSupportsRoomNoteSync else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use incremental Room notes.")) }
+                guard hostSupportsRoomNoteSync else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use incremental notes.")) }
             case .saveContent,
                  .writeChunk:
-                guard hostSupportsRoomNoteImages else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use images in Room notes.")) }
+                guard hostSupportsRoomNoteImages else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use images in notes.")) }
             case .setCompleted:
-                guard hostSupportsRoomNoteCompletion else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to complete Room notes.")) }
+                guard hostSupportsRoomNoteCompletion else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to complete notes.")) }
             case .setStatus:
-                guard hostSupportsRoomNoteStatus else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use pending acceptance for Room notes.")) }
+                guard hostSupportsRoomNoteStatus else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use pending acceptance for notes.")) }
             case .setReminderDate:
-                guard hostSupportsRoomNoteDates else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to set Room note reminder dates.")) }
+                guard hostSupportsRoomNoteDates else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to set note reminder dates.")) }
             case .setPinned:
-                guard hostSupportsRoomNotePinning else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to pin Room notes.")) }
+                guard hostSupportsRoomNotePinning else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to pin notes.")) }
             case let .importLegacy(notes):
                 if notes.contains(where: { $0.reminderDate != nil }) {
                     guard hostSupportsRoomNoteDates else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to import notes with reminder dates.")) }
                 }
                 if notes.contains(where: { $0.pinnedAt != nil }) {
-                    guard hostSupportsRoomNotePinning else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to import pinned Room notes.")) }
+                    guard hostSupportsRoomNotePinning else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to import pinned notes.")) }
                 }
             default: break
             }
@@ -1021,7 +1021,7 @@ final public class ViewerRelayClient {
         case let .setSessionPinned(spec):
             if let resourceSessionID = spec.resourceSessionID {
                 guard resourceRooms.contains(where: { $0.id == resourceSessionID && $0.name == spec.sessionName }) else {
-                    return .failure(ViewerRelayClientError.commandFailed("The room changed. Refresh the room list and try again."))
+                    return .failure(ViewerRelayClientError.commandFailed("The folder changed. Refresh the folder list and try again."))
                 }
                 targetBinding = nil
             } else {

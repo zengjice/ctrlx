@@ -247,7 +247,7 @@ public struct FileBrowserSource {
                 }
                 try Task.checkCancellation()
                 let response = try await connection.sendCommand(request, paneId: "", timeout: 10).get()
-                guard let directory = response.createdDirectory else { throw FileBrowserError.message("Missing created directory. Refresh before retrying.") }
+                guard let directory = response.createdDirectory else { throw FileBrowserError.message("Missing created folder. Refresh before retrying.") }
                 return directory
             },
             downloadChunkBytes: policy.chunkBytes,

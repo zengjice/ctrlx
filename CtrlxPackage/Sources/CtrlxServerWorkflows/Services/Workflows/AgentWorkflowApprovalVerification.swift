@@ -1,12 +1,12 @@
-import CtrlxServerCore
 import CryptoKit
 import CtrlxCore
 import CtrlxNetworking
+import CtrlxServerCore
 import Dependencies
 import Foundation
 
-extension AgentWorkflowRun {
-    package func checkApprovalBeforeResume() throws {
+package extension AgentWorkflowRun {
+    func checkApprovalBeforeResume() throws {
         guard pendingApproval == nil else {
             throw AgentWorkflowError("Review the pending action. Continue cannot grant approval.")
         }
@@ -15,7 +15,7 @@ extension AgentWorkflowRun {
         }
     }
 
-    package func validateApprovedAction(_ call: AgentWorkflowInvocation, instance: AgentWorkflowInstance, now: Date) throws {
+    func validateApprovedAction(_ call: AgentWorkflowInvocation, instance: AgentWorkflowInstance, now: Date) throws {
         guard
             let request = approvalRequest(for: call.nodeID), request.status == .succeeded,
             let approval = request.approval, approval.approved == true, now < approval.expiresAt,
@@ -35,7 +35,7 @@ extension AgentWorkflowRun {
     /// an artifact-verified approval gate, so malformed manifests remain retryable.
     /// Returns true only when local or delegated remote artifact verification actually ran and passed.
     @discardableResult
-    package func verifyCandidateResult(
+    func verifyCandidateResult(
         _ text: String,
         fromNode nodeID: UUID,
         invocationID: UUID,
@@ -67,7 +67,7 @@ extension AgentWorkflowRun {
         return true
     }
 
-    package func verifyCandidate(
+    func verifyCandidate(
         for request: AgentWorkflowInvocation,
         verifyRemote: (@Sendable (_ hostID: UUID, _ roomID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)? = nil
     ) async throws {
@@ -90,10 +90,10 @@ extension AgentWorkflowRun {
     }
 }
 
-extension AgentWorkflowCandidate {
-    package func verify(in directory: String) async throws {
+package extension AgentWorkflowCandidate {
+    func verify(in directory: String) async throws {
         guard directory.hasPrefix("/") else {
-            throw AgentWorkflowError("Incomplete release manifest. Check the publisher's working directory.")
+            throw AgentWorkflowError("Incomplete release manifest. Check the publisher's working folder.")
         }
         try validateStructure()
         let root = URL(fileURLWithPath: directory, isDirectory: true).resolvingSymlinksInPath()
@@ -102,7 +102,7 @@ extension AgentWorkflowCandidate {
             guard
                 file.path.hasPrefix(root.path + "/"),
                 try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
-                throw AgentWorkflowError("Expected a regular release artifact inside the publisher's working directory.")
+                throw AgentWorkflowError("Expected a regular release artifact inside the publisher's working folder.")
             }
             let handle = try FileHandle(forReadingFrom: file)
             defer { try? handle.close() }

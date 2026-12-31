@@ -293,7 +293,7 @@ public struct ArchivedAgentsView: View {
         HStack(spacing: 8) {
             Symbols.infoCircle.image
                 .foregroundStyle(.secondary)
-            Text("This Room is currently hidden. Choose Resume or Fork on an archived Agent to restore it.")
+            Text("This folder is currently hidden. Choose Resume or Fork on an archived Agent to restore it.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -399,8 +399,7 @@ public struct ArchivedAgentsView: View {
 
     // MARK: - Content
 
-    @ViewBuilder
-    private var contentArea: some View {
+    @ViewBuilder private var contentArea: some View {
         if !access.supportsArchivedAgents() {
             emptyState(
                 title: "Host Update Required",

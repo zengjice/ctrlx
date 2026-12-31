@@ -1,11 +1,11 @@
 #if os(macOS)
-    import CtrlxServerCore
-    import CtrlxServerWorkflows
-    import CtrlxServerRuntime
     import ClaudeCodePluginCore
     import CodexPluginCore
     import CtrlxCommon
     import CtrlxNetworking
+    import CtrlxServerCore
+    import CtrlxServerRuntime
+    import CtrlxServerWorkflows
     import CtrlxVaultCore
     import CtrlxVaultProtocol
     import Darwin
@@ -68,7 +68,7 @@
                         .font(.headline)
                 }
 
-                Text("CtrlX creates an isolated configuration directory and launches the official CLI login flow in your browser. Your existing default login is never modified.")
+                Text("CtrlX creates an isolated configuration folder and launches the official CLI login flow in your browser. Your existing default login is never modified.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -129,9 +129,10 @@
                             }
                         }
 
-                        if phase == .loggingIn,
-                           activeInputChannel != nil,
-                           let promptKind = interactivePromptState.activePromptKind(for: outputLog) {
+                        if
+                            phase == .loggingIn,
+                            activeInputChannel != nil,
+                            let promptKind = interactivePromptState.activePromptKind(for: outputLog) {
                             HStack(spacing: 8) {
                                 if promptKind == .sensitiveCode {
                                     SecureField("Paste authorization or verification code…", text: $stdinResponse)
@@ -261,19 +262,21 @@
             .frame(width: 480)
             .onAppear {
                 isSheetDismissed = false
-                if let plugin,
-                   let blockedPath = coordinator.managedAccountLoginGate.blockedPath(for: plugin.pluginID) {
+                if
+                    let plugin,
+                    let blockedPath = coordinator.managedAccountLoginGate.blockedPath(for: plugin.pluginID) {
                     if coordinator.managedAccountLoginGate.hasInFlightAttempt(for: plugin.pluginID) {
                         phase = .failed
                         antigravityFallbackOffer = .none
-                        errorMessage = "CtrlX could not clean up the previous temporary directory at \(blockedPath). Remove it manually before retrying."
-                    } else if let cleanupError = coordinator.managedAccountLoginGate.cleanupFailedDirectory(
-                        at: blockedPath,
-                        for: plugin.pluginID
-                    ) {
+                        errorMessage = "CtrlX could not clean up the previous temporary folder at \(blockedPath). Remove it manually before retrying."
+                    } else if
+                        let cleanupError = coordinator.managedAccountLoginGate.cleanupFailedDirectory(
+                            at: blockedPath,
+                            for: plugin.pluginID
+                        ) {
                         phase = .failed
                         antigravityFallbackOffer = .none
-                        errorMessage = "CtrlX still cannot clean up the previous temporary directory at \(blockedPath) (\(cleanupError)). Remove it manually before retrying."
+                        errorMessage = "CtrlX still cannot clean up the previous temporary folder at \(blockedPath) (\(cleanupError)). Remove it manually before retrying."
                     }
                 }
             }
@@ -335,7 +338,7 @@
             phase = .failed
             antigravityFallbackOffer = .none
             if let cleanupError, let path = allocatedPath {
-                errorMessage = "Sign-in was cancelled, and CtrlX could not clean up the temporary directory at \(path) (\(cleanupError)). Remove it manually before retrying."
+                errorMessage = "Sign-in was cancelled, and CtrlX could not clean up the temporary folder at \(path) (\(cleanupError)). Remove it manually before retrying."
             } else {
                 errorMessage = "Sign-in was cancelled."
             }
@@ -343,9 +346,10 @@
 
         private func sendStdinResponse() {
             let trimmed = stdinResponse.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty,
-                  let channel = activeInputChannel,
-                  let promptKind = interactivePromptState.activePromptKind(for: outputLog) else { return }
+            guard
+                !trimmed.isEmpty,
+                let channel = activeInputChannel,
+                let promptKind = interactivePromptState.activePromptKind(for: outputLog) else { return }
             stdinResponse = ""
             if channel.sendLine(trimmed) {
                 outputLog += interactivePromptState.recordSubmission(
@@ -357,9 +361,10 @@
         }
 
         private func launchLoginAttempt(useAntigravityLegacyConsumerLogin: Bool = false) {
-            guard let plugin,
-                  activeAttemptID == nil,
-                  phase == .ready || phase == .failed else { return }
+            guard
+                let plugin,
+                activeAttemptID == nil,
+                phase == .ready || phase == .failed else { return }
             let trimmedAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedAlias.isEmpty else { return }
 
@@ -405,14 +410,15 @@
                 }
             }
 
-            if let blocked = await gate.ensureReadyForNewAttempt(
-                for: plugin.pluginID,
-                after: predecessor
-            ) {
+            if
+                let blocked = await gate.ensureReadyForNewAttempt(
+                    for: plugin.pluginID,
+                    after: predecessor
+                ) {
                 guard !isSheetDismissed else { return }
                 phase = .failed
                 antigravityFallbackOffer = .none
-                errorMessage = "CtrlX still cannot clean up the temporary directory at \(blocked.path) (\(blocked.error)). Remove it manually before retrying."
+                errorMessage = "CtrlX still cannot clean up the temporary folder at \(blocked.path) (\(blocked.error)). Remove it manually before retrying."
                 return
             }
             if isAttemptCancelled(attemptID) {
@@ -536,7 +542,7 @@
                         // Do not allow any retry until the failed attempt's directory
                         // has been cleaned up cleanly.
                         antigravityFallbackOffer = .none
-                        errorMessage = "\(plugin.displayName) login failed (exit code \(loginResult.exitCode)), and CtrlX could not clean up the temporary directory at \(profile.path) (\(cleanupError)). Remove it manually before retrying."
+                        errorMessage = "\(plugin.displayName) login failed (exit code \(loginResult.exitCode)), and CtrlX could not clean up the temporary folder at \(profile.path) (\(cleanupError)). Remove it manually before retrying."
                     } else {
                         let diagnosis = Self.diagnoseLoginFailure(
                             plugin: plugin,
@@ -572,7 +578,7 @@
                 phase = .failed
                 antigravityFallbackOffer = .none
                 if let cleanupError {
-                    errorMessage = "Could not verify an active \(plugin.displayName) sign-in in \(profile.path), and cleanup failed (\(cleanupError)). Remove that directory manually before retrying."
+                    errorMessage = "Could not verify an active \(plugin.displayName) sign-in in \(profile.path), and cleanup failed (\(cleanupError)). Remove that folder manually before retrying."
                 } else {
                     errorMessage = "Could not verify an active \(plugin.displayName) sign-in in \(profile.path). Complete login in the browser and try again."
                 }
@@ -606,7 +612,7 @@
                 phase = .failed
                 antigravityFallbackOffer = .none
                 if let cleanupError {
-                    errorMessage = "\(error.localizedDescription) Additionally, CtrlX could not clean up the temporary directory at \(profile.path) (\(cleanupError)). Remove it manually before retrying."
+                    errorMessage = "\(error.localizedDescription) Additionally, CtrlX could not clean up the temporary folder at \(profile.path) (\(cleanupError)). Remove it manually before retrying."
                 } else {
                     errorMessage = error.localizedDescription
                 }
@@ -824,7 +830,8 @@
             let summary = AntigravityAccountProbe.extractLoginFailureSummary(from: output)
             if plugin == .antigravity, !usedLegacyConsumerLogin {
                 // Cancellation, signal termination, and launch failure never offer Standard Google Login fallback.
-                if exitCode == 126 || exitCode == 127 || exitCode >= 128
+                if
+                    exitCode == 126 || exitCode == 127 || exitCode >= 128
                     || AntigravityAccountProbe.loginOutputIndicatesCancellation(output) {
                     if let summary, !summary.isEmpty {
                         return LoginFailureDiagnosis(
@@ -844,7 +851,7 @@
                         antigravityFallbackOffer: .primary
                     )
                 }
-                let detailMessage: String = if let summary, !summary.isEmpty {
+                let detailMessage = if let summary, !summary.isEmpty {
                     "\(plugin.displayName) login failed (exit code \(exitCode)): \(summary). Click \"Retry\", or click \"Try Standard Google Login\" if this account has no paid plan."
                 } else {
                     "\(plugin.displayName) login exited with code \(exitCode). Click \"Retry\", or click \"Try Standard Google Login\" if this account has no paid plan."
@@ -994,14 +1001,15 @@
                 }
                 // Keyring mode (no auth.json): query `codex app-server --stdio`
                 // sequentially with stdin kept open for verified workspace + email identity.
-                if let live = CodexAppServerProbe.probe(
-                    command: command,
-                    environment: env,
-                    includeQuotas: false,
-                    hasFileIdentity: false,
-                    clientName: "ctrlx_gui",
-                    timeout: 15
-                ) {
+                if
+                    let live = CodexAppServerProbe.probe(
+                        command: command,
+                        environment: env,
+                        includeQuotas: false,
+                        hasFileIdentity: false,
+                        clientName: "ctrlx_gui",
+                        timeout: 15
+                    ) {
                     return IdentityProbe(
                         loggedIn: live.loggedIn,
                         hint: live.hint,

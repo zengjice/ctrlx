@@ -1,8 +1,8 @@
-import CtrlxServerCore
-import CtrlxServerWorkflows
-import CtrlxServerRuntime
 import CtrlxCommon
 import CtrlxNetworking
+import CtrlxServerCore
+import CtrlxServerRuntime
+import CtrlxServerWorkflows
 import SwiftUI
 
 @MainActor
@@ -69,13 +69,15 @@ struct MacOrbitersView: View {
     private var forkSourceProviderID: String? {
         let pluginID = forkEngine?.id
         let raw: String?
-        if let paneID = requestedForkSource?.paneID ?? coordinator.orbie?.instance?.paneID,
-           let live = coordinator.resolvePaneAccountIdentity(paneID: paneID).providerID,
-           !live.isEmpty {
+        if
+            let paneID = requestedForkSource?.paneID ?? coordinator.orbie?.instance?.paneID,
+            let live = coordinator.resolvePaneAccountIdentity(paneID: paneID).providerID,
+            !live.isEmpty {
             raw = live
-        } else if requestedForkSource == nil,
-                  let created = coordinator.orbie?.record?.creation?.providerID,
-                  !created.isEmpty {
+        } else if
+            requestedForkSource == nil,
+            let created = coordinator.orbie?.record?.creation?.providerID,
+            !created.isEmpty {
             raw = created
         } else {
             raw = nil
@@ -226,8 +228,8 @@ struct MacOrbitersView: View {
             TextField("Orbiter name", text: $service.draft.title).accessibilityIdentifier("orbiter-title")
             Text("Initial message").font(.headline)
             TextEditor(text: $service.draft.goal).accessibilityIdentifier("orbiter-goal").frame(height: 100).border(.quaternary)
-            TextField("Project directory", text: $service.draft.directory).accessibilityIdentifier("orbiter-directory")
-            DisclosureGroup("Choose Directory…", isExpanded: $showsDirectories) {
+            TextField("Project folder", text: $service.draft.directory).accessibilityIdentifier("orbiter-directory")
+            DisclosureGroup("Choose Folder…", isExpanded: $showsDirectories) {
                 if showsDirectories {
                     RoomDirectoryBrowser(
                         path: $service.draft.directory,

@@ -1,7 +1,7 @@
-import CtrlxServerCore
 import CryptoKit
 import CtrlxCore
 import CtrlxNetworking
+import CtrlxServerCore
 import Foundation
 
 /// Shared UI services remain the only writers and execution authorities.
@@ -290,7 +290,7 @@ final package class OrbieManagementService {
                 explicitClearFlag = nil
             }
             guard !(explicitClearFlag == true && definition.workingDirectory != nil) else {
-                throw AgentWorkflowError("Cannot both set and clear a workflow target working directory.")
+                throw AgentWorkflowError("Cannot both set and clear a workflow target working folder.")
             }
             let explicitNullInJSON = if case let .object(defObj) = value, defObj["workingDirectory"] == .null {
                 true

@@ -12,7 +12,7 @@ public enum ProjectSearchIOSScenario {
 
         // ── Open project picker sheet ────────────────────────────
         TestStep.log("Opening project picker sheet")
-        TestStep.iosTap(.label("New Room"))
+        TestStep.iosTap(.label("Start in Folder"))
 
         // ── Verify mock projects appear ──────────────────────────
         // Projects are sorted alphabetically when `lastUsed` is nil, so
@@ -61,7 +61,7 @@ public enum ProjectSearchIOSScenario {
         // Check the sheet closed by verifying a sheet-only element is gone.
         // "AlphaProject" can't be used here because it appears in the session list
         // as the newly created session's project label.
-        TestStep.iosWaitForElementToDisappear(.labelContains("Search directories"), timeout: 5)
+        TestStep.iosWaitForElementToDisappear(.labelContains("Search folders"), timeout: 5)
         TestStep.iosScreenshot(label: "ios-project-selected", compare: false)
 
         // ── Teardown ─────────────────────────────────────────────

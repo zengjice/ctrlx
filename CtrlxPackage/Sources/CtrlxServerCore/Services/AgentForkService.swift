@@ -13,7 +13,9 @@ package enum AgentCommandScanMode: Sendable {
     case preloaded([String: TmuxService.DetectedAgentPane]?)
 
     package var isPreloaded: Bool {
-        if case .preloaded = self { return true }
+        if case .preloaded = self {
+            return true
+        }
         return false
     }
 }
@@ -244,7 +246,7 @@ final package class AgentForkService {
         let workingDirectory = captured.workingDirectory
         async let worktreeOutcome: WorktreeInspectOutcome = {
             do {
-                return .ready(try await worktrees.inspect(workingDirectory))
+                return try .ready(await worktrees.inspect(workingDirectory))
             } catch is CancellationError {
                 return .cancelled
             } catch {
@@ -501,9 +503,10 @@ final package class AgentForkService {
                 }
             } catch {
                 let classified = Self.classifyWorkflowForkCommandError(error, hasSideEffects: hasSideEffects, tracker: copyTracker)
-                if copyTracker.didPrepareMutatingCopy,
-                   !(classified is WorkflowForkCreatedSessionError),
-                   !(classified is WorkflowForkOutcomeUnknownError) {
+                if
+                    copyTracker.didPrepareMutatingCopy,
+                    !(classified is WorkflowForkCreatedSessionError),
+                    !(classified is WorkflowForkOutcomeUnknownError) {
                     await options.clearMutatingCopyGuardOnRollback?()
                 }
                 throw classified
@@ -540,9 +543,10 @@ final package class AgentForkService {
                 }
             } catch {
                 let classified = Self.classifyWorkflowForkCommandError(error, hasSideEffects: hasSideEffects, tracker: copyTracker)
-                if copyTracker.didPrepareMutatingCopy,
-                   !(classified is WorkflowForkCreatedSessionError),
-                   !(classified is WorkflowForkOutcomeUnknownError) {
+                if
+                    copyTracker.didPrepareMutatingCopy,
+                    !(classified is WorkflowForkCreatedSessionError),
+                    !(classified is WorkflowForkOutcomeUnknownError) {
                     await options.clearMutatingCopyGuardOnRollback?()
                 }
                 throw classified
@@ -673,7 +677,7 @@ final package class AgentForkService {
             let postWorktreeScan: AgentCommandScanMode
             if let worktree = request.worktree {
                 @Dependency(AgentForkWorktreeClient.self) var worktrees
-                guard let sourceDirectory else { throw AgentForkError("The source directory is unavailable.") }
+                guard let sourceDirectory else { throw AgentForkError("The source folder is unavailable.") }
                 directory = try await worktrees.create(sourceDirectory, worktree)
                 createdWorktree = directory
                 // Worktree checkout can take seconds; re-scan source process/pane state
@@ -754,7 +758,11 @@ final package class AgentForkService {
                 #endif
                 throw AgentForkError(combined)
             }
-            let isTrackedPreCopy: Bool = if case .beforeCopy = copyTracker.stage { true } else { false }
+            let isTrackedPreCopy = if case .beforeCopy = copyTracker.stage {
+                true
+            } else {
+                false
+            }
             let beforeCopy = !mayHaveCopied || (preparing && (error is AgentForkPreflightError || isTrackedPreCopy))
             if targetedFork && beforeCopy && (preparing || error is OrbieSessionPlacement.NotStarted) {
                 throw OrbieSessionPlacement.NotStarted(reason: error.localizedDescription)
@@ -1012,6 +1020,6 @@ final package class AgentForkService {
     }
 
     private func changedSource() -> AgentForkError {
-        AgentForkError("The source pane, conversation or directory changed. Reopen Fork for the current Agent.")
+        AgentForkError("The source pane, conversation or folder changed. Reopen Fork for the current Agent.")
     }
 }

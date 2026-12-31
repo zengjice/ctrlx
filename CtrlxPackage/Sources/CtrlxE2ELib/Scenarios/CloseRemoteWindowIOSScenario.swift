@@ -44,7 +44,7 @@ public enum CloseRemoteWindowIOSScenario {
         // Tap navigation title to open window switcher menu
         TestStep.iosTap(.labelContains("main"))
         TestStep.wait(seconds: 1)
-        TestStep.iosWaitForElementToDisappear(.label("Close Room"), timeout: 3)
+        TestStep.iosWaitForElementToDisappear(.label("Close Folder"), timeout: 3)
         TestStep.iosScreenshot(label: "ios-window-menu-two-windows")
         // Tap window 1 ("other") in the menu — label is the window name only
         TestStep.iosTap(.labelContains("other"))
@@ -83,14 +83,14 @@ public enum CloseRemoteWindowIOSScenario {
         TestStep.iosWaitForElement(.labelContains("ios-close"), timeout: 10)
         // Long-press no longer opens session actions or competes with reordering.
         TestStep.iosLongPress(.labelContains("ios-close"), duration: 1)
-        TestStep.iosWaitForElementToDisappear(.label("Rename Room"), timeout: 3)
+        TestStep.iosWaitForElementToDisappear(.label("Rename Folder Label"), timeout: 3)
         TestStep.iosSwipeRight(.labelContains("ios-close"))
         TestStep.wait(seconds: 1)
         TestStep.iosWaitForElement(.identifier("rename-session"), timeout: 5)
         TestStep.iosTap(.identifier("close-session"))
 
         // Confirmation alert should appear with process info
-        TestStep.iosWaitForElement(.labelContains("Close Room"), timeout: 10)
+        TestStep.iosWaitForElement(.labelContains("Close Folder"), timeout: 10)
         TestStep.iosWaitForElement(.labelContains("sleep"), timeout: 10)
         TestStep.iosScreenshot(label: "ios-close-session-confirmation")
 

@@ -6,9 +6,9 @@ import Testing
 @testable import CtrlxCommon
 @testable import CtrlxCore
 @testable import CtrlxServerCore
-@testable import CtrlxServerWorkflows
-@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
+@testable import CtrlxServerRuntime
+@testable import CtrlxServerWorkflows
 
 @MainActor @Suite(.serialized)
 struct RoomNotesKeyboardTests {
@@ -160,7 +160,7 @@ struct RoomNotesKeyboardTests {
             f.parent.fixtureKey = true
             let reopened = try await f.open(newNote: false)
             #expect(reopened === panel)
-            try await Self.wait { Self.values(panel).contains("Room Notes") }
+            try await Self.wait { Self.values(panel).contains("Notes") }
             #expect(Self.editor(panel.contentView) == nil)
         }
     }

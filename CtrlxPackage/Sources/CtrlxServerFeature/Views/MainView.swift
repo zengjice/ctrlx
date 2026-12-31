@@ -1,11 +1,11 @@
-import CtrlxServerCore
-import CtrlxServerWorkflows
-import CtrlxServerRuntime
 import AppKit
 import CtrlxCommon
 import CtrlxEncryption
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import CtrlxServerCore
+import CtrlxServerRuntime
+import CtrlxServerWorkflows
 import Dependencies
 import GitWorkbench
 import SwiftUI
@@ -474,6 +474,7 @@ public struct MainView: View {
         guard quickForkTracking?.isInFlight == true else { return nil }
         return currentQuickForkInteractionSnapshot()
     }
+
     @State private var pendingTerminalRename: (@MainActor (String) -> Void)?
     @State private var terminalRenameName = ""
     @State private var renameSyncNotice: AgentSessionRenameNotice?
@@ -1376,9 +1377,9 @@ public struct MainView: View {
                         }
                     }
                 ),
-                title: "Move to New Room",
+                title: "Move to New Folder Session",
                 message: pendingRoomMove?.options.explanation ?? "",
-                placeholder: "Room Name",
+                placeholder: "Folder Label",
                 text: $moveRoomName,
                 onSave: { name in
                     guard let pendingRoomMove else { return }
@@ -2217,8 +2218,8 @@ public struct MainView: View {
                         canPhysicallyMoveDraggedTab(drag, to: selection, targetRoomID: targetRoomID)
                     }
                 )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityHidden(true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityHidden(true)
             }
             .scrollContentBackground(.hidden)
             .background(settings.theme.sidebarBackgroundColor)
@@ -2413,7 +2414,7 @@ public struct MainView: View {
                                 .font(.callout)
                                 .frame(width: 18)
                         } else {
-                            Symbols.folderFill.image
+                            Symbols.rectangleStackFill.image
                                 .font(.callout)
                                 .foregroundStyle(color?.swiftUIColor ?? Color.accentColor)
                                 .frame(width: 18)
@@ -2588,7 +2589,7 @@ public struct MainView: View {
                         .accessibilityIdentifier("usage-overview-local")
                 }
                 if sessions.isEmpty && settings.hasRemoteHosts {
-                    Text("No local rooms")
+                    Text("No local folders")
                         .foregroundStyle(.secondary)
                         .font(.caption)
                 } else {
@@ -3014,7 +3015,7 @@ public struct MainView: View {
                     Button {
                         promoteLocalSessionToWorkspaceRoom(session, data: data)
                     } label: {
-                        Label("Promote to Room", symbol: .folderBadgePlus)
+                        Label("Promote to Room", symbol: .rectangleStackBadgePlus)
                     }
                 }
                 if let newNoteAction {
@@ -3026,7 +3027,7 @@ public struct MainView: View {
                     toggleLocalRoomPinned(session, pinned: !data.isPinned)
                 } label: {
                     Label(
-                        data.isPinned ? "Unpin Room" : "Pin Room",
+                        data.isPinned ? "Unpin Folder" : "Pin Folder",
                         symbol: data.isPinned ? .pinSlash : .pin
                     )
                 }
@@ -3057,7 +3058,7 @@ public struct MainView: View {
                     guard
                         let identity = session.windows.first?.panes.first?.workspaceIdentity,
                         windowManager.setCLISessionState(newState, forSession: session.sessionName, expectedWorkspacePane: identity) else {
-                        attachError = "The room changed. Select the restored room and try again."
+                        attachError = "The folder changed. Select the restored folder and try again."
                         return
                     }
                     // A pin that lowers the pending count has no notification;
@@ -3100,7 +3101,7 @@ public struct MainView: View {
                 Button(role: .destructive) {
                     requestCloseRoom(session.sessionName)
                 } label: {
-                    Label("Close Room", symbol: .rectangleStackBadgeMinus)
+                    Label("Close Folder", symbol: .folderBadgeMinus)
                 }
 
                 Divider()
@@ -3567,7 +3568,7 @@ public struct MainView: View {
             }
         } else if tmuxService.panes.isEmpty && !settings.hasRemoteHosts {
             NewRoomContent(
-                title: "New Room",
+                title: "Start in Folder",
                 projects: projects,
                 isLoadingProjects: isLoadingProjects,
                 creatingSelection: creatingSelection,
@@ -3586,9 +3587,9 @@ public struct MainView: View {
                 HStack {
                     Spacer()
                     ContentUnavailableView(
-                        "Select a Room",
+                        "Select a Room or Folder",
                         symbol: .terminal,
-                        description: "Choose a room from the sidebar to open its workspace."
+                        description: "Choose a room or folder from the sidebar to open its workspace."
                     )
                     Spacer()
                 }
@@ -5328,7 +5329,7 @@ public struct MainView: View {
         let resolvedSessionID = coordinator.resourceRooms.sessions.first(where: { $0.name == sessionName })?.id
             ?? tmuxService.panes.first(where: { $0.sessionName == sessionName })?.workspaceIdentity?.sessionID
         if sessionHasClaimedPanes(hostID: nil, sessionID: resolvedSessionID, sessionName: sessionName) {
-            attachError = "This directory still contains Agents belonging to a Room and cannot be closed as a whole. Close individual unassigned tabs instead."
+            attachError = "This folder still contains Agents belonging to a Room and cannot be closed as a whole. Close individual unassigned tabs instead."
             return
         }
         let confirmedPaneIDs: [String] = Array(
@@ -5363,7 +5364,7 @@ public struct MainView: View {
                 return
             }
             guard !sessionHasClaimedPanes(hostID: nil, sessionID: identity.sessionID, sessionName: sessionName) else {
-                attachError = "This directory now contains Agents belonging to a Room and cannot be closed as a whole."
+                attachError = "This folder now contains Agents belonging to a Room and cannot be closed as a whole."
                 return
             }
             if processes.isEmpty {
@@ -5385,10 +5386,11 @@ public struct MainView: View {
         expectedSourceToken: WorkspaceRoomSourceToken? = nil
     ) {
         let liveSourceToken = coordinator.workspaceRoomStore.captureSourceToken()
-        if let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
-            expected: expectedSourceToken,
-            current: liveSourceToken
-        ) {
+        if
+            let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
+                expected: expectedSourceToken,
+                current: liveSourceToken
+            ) {
             attachError = sourceError
             return
         }
@@ -5399,7 +5401,7 @@ public struct MainView: View {
             guard
                 let visible = visibleLocalRoomWindows(sessionName: window.sessionName).first(where: { $0.stableId == window.stableId }),
                 !visible.panes.isEmpty else {
-                attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                attachError = "This Agent now belongs to a Room and cannot be closed from this folder."
                 repairLocalLeftSelection(sessionName: window.sessionName)
                 return
             }
@@ -5429,7 +5431,7 @@ public struct MainView: View {
                 }
                 guard ownsTerminal(hostID: nil, windowID: effectiveWindow.stableId) else { return }
                 guard !isPaneClaimedByWorkspaceRoom(hostID: nil, paneID: paneIdentity.paneID) else {
-                    attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                    attachError = "This Agent now belongs to a Room and cannot be closed from this folder."
                     return
                 }
                 if processes.isEmpty {
@@ -6310,7 +6312,7 @@ public struct MainView: View {
                         claimedAgentIDs: claimedWorkspaceAgentIDs,
                         promotedRoomIDs: promotedWorkspaceRoomIDs
                     ) else {
-                    attachError = "The target directory is no longer available."
+                    attachError = "The target folder is no longer available."
                     return
                 }
                 let data = RoomSidebarData(
@@ -6340,7 +6342,7 @@ public struct MainView: View {
                         claimedAgentIDs: claimedWorkspaceAgentIDs,
                         promotedRoomIDs: promotedWorkspaceRoomIDs
                     ) else {
-                    attachError = "The target directory is no longer available."
+                    attachError = "The target folder is no longer available."
                     return
                 }
                 let paneIDs = session.windows.flatMap(\.panes).compactMap { $0.workspaceIdentity?.paneID }
@@ -6765,11 +6767,12 @@ public struct MainView: View {
     private var forkShortcutAction: (@MainActor () -> Void)? {
         guard forkShortcutTarget != nil else { return nil }
         return AgentForkShortcut.action(resolve: { forkShortcutTarget }) { target, request in
-            guard let active = QuickForkProgressState.begin(
-                current: quickForkProgress,
-                sourceTabName: target.tabName,
-                opensInSplit: target.opensInSplit
-            ) else { return }
+            guard
+                let active = QuickForkProgressState.begin(
+                    current: quickForkProgress,
+                    sourceTabName: target.tabName,
+                    opensInSplit: target.opensInSplit
+                ) else { return }
             recordUserTabSelection()
             let origin = target.origin
             let scope = quickForkScope(hostID: origin.hostID, source: target.source)
@@ -7416,10 +7419,11 @@ public struct MainView: View {
         expectedSourceToken: WorkspaceRoomSourceToken? = nil
     ) {
         let liveSourceToken = coordinator.workspaceRoomStore.captureSourceToken()
-        if let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
-            expected: expectedSourceToken,
-            current: liveSourceToken
-        ) {
+        if
+            let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
+                expected: expectedSourceToken,
+                current: liveSourceToken
+            ) {
             attachError = sourceError
             return
         }
@@ -7437,7 +7441,7 @@ public struct MainView: View {
                 return
             }
         } else if isPaneClaimedByWorkspaceRoom(hostID: hostID, paneID: expectedIdentity.paneID) {
-            attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+            attachError = "This Agent now belongs to a Room and cannot be closed from this folder."
             return
         }
 
@@ -7673,10 +7677,11 @@ public struct MainView: View {
         }
         var closeItems: [ContextMenuItem] = []
         let closeClickedTarget: (Bool, String?, WorkspaceRoomSourceToken?) -> Void = { skipArchive, archiveNote, expectedSourceToken in
-            if let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
-                expected: expectedSourceToken,
-                current: coordinator.workspaceRoomStore.captureSourceToken()
-            ) {
+            if
+                let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
+                    expected: expectedSourceToken,
+                    current: coordinator.workspaceRoomStore.captureSourceToken()
+                ) {
                 attachError = sourceError
                 return
             }
@@ -7862,11 +7867,12 @@ public struct MainView: View {
         guard let memberPane = workspaceRoomMemberPane(for: route) else { return }
         let hostID: String? = route.host == .local ? nil : route.pairID
         let supportsHandoff = hostSupportsAgentHandoff(hostID: hostID)
-        guard !AgentForkConfiguration.orderedSources(
-            panes: [memberPane],
-            focusedPaneID: memberPane.paneId,
-            hostSupportsHandoff: supportsHandoff
-        ).isEmpty else {
+        guard
+            !AgentForkConfiguration.orderedSources(
+                panes: [memberPane],
+                focusedPaneID: memberPane.paneId,
+                hostSupportsHandoff: supportsHandoff
+            ).isEmpty else {
             return
         }
         pendingAgentFork = agentForkConfiguration(
@@ -7911,11 +7917,12 @@ public struct MainView: View {
     private func workspaceRoomForkShortcutAction(for roomID: UUID) -> (@MainActor () -> Void)? {
         guard workspaceRoomForkShortcutTarget(for: roomID) != nil else { return nil }
         return AgentForkShortcut.action(resolve: { workspaceRoomForkShortcutTarget(for: roomID) }) { target, request in
-            guard let active = QuickForkProgressState.begin(
-                current: quickForkProgress,
-                sourceTabName: target.tabName,
-                opensInSplit: target.opensInSplit
-            ) else { return }
+            guard
+                let active = QuickForkProgressState.begin(
+                    current: quickForkProgress,
+                    sourceTabName: target.tabName,
+                    opensInSplit: target.opensInSplit
+                ) else { return }
             recordUserTabSelection()
             let origin = target.origin
             let scope = quickForkScope(hostID: origin.hostID, source: target.source)
@@ -8303,7 +8310,9 @@ public struct MainView: View {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .flatMap { $0.isEmpty ? nil : HostDirectoryPath.canonicalize($0) }
             eligibleRooms = options.rooms.filter { room in
-                if room.id == options.source.sessionID { return true }
+                if room.id == options.source.sessionID {
+                    return true
+                }
                 guard let sourceCanonical else { return false }
                 let trimmed = room.directory.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return false }
@@ -8316,7 +8325,9 @@ public struct MainView: View {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let normalizedSource = rawSourceDir.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).standardizedFileURL.path }
             eligibleRooms = options.rooms.filter { room in
-                if room.id == options.source.sessionID { return true }
+                if room.id == options.source.sessionID {
+                    return true
+                }
                 guard let normalizedSource else { return false }
                 let trimmed = room.directory.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return false }
@@ -8332,12 +8343,12 @@ public struct MainView: View {
             }
         }
         items.append(.divider)
-        items.append(.button(title: "New Room…", symbol: .plus) {
+        items.append(.button(title: "New Folder Session…", symbol: .folderBadgePlus) {
             moveAgentTabToRoom(options, pairID: pairID, roomID: nil)
         })
         items.append(.divider)
         items.append(.button(title: options.explanation, isEnabled: false) { })
-        return .submenu(title: "Move to Room…", isEnabled: !movingAgentTab, items: items)
+        return .submenu(title: "Move to Folder…", isEnabled: !movingAgentTab, items: items)
     }
 
     private func moveAgentTab(_ request: MoveAgentTab, pairID: String?) {
@@ -8356,7 +8367,7 @@ public struct MainView: View {
                 guard
                     let pane, let identity = pane.workspaceIdentity,
                     request.matchesDestination(identity, name: pane.sessionName) else {
-                    throw TmuxError.commandFailed(message: "The Agent moved again. Check its current room.")
+                    throw TmuxError.commandFailed(message: "The Agent moved again. Check its current folder.")
                 }
                 let windows = coordinator.detachedWindows
                 if let target = DetachedTerminalTarget(hostID: pairID, windowID: pane.stableWindowId) {
@@ -8579,7 +8590,7 @@ public struct MainView: View {
                                 pane.paneId == paneID
                                     && (expectedRoutedServerID == nil || pane.workspaceIdentity?.serverID == expectedRoutedServerID)
                             }) else {
-                            throw ViewerRelayClientError.commandFailed("The directory changed while creating the terminal. Select the restored directory.")
+                            throw ViewerRelayClientError.commandFailed("The folder changed while creating the terminal. Select the restored folder.")
                         }
                     } else {
                         guard
@@ -8589,7 +8600,7 @@ public struct MainView: View {
                                 }
                                 return pane.workspaceIdentity?.sessionID == resourceID
                             }) else {
-                            throw ViewerRelayClientError.commandFailed("The room changed while creating the terminal. Select the restored room.")
+                            throw ViewerRelayClientError.commandFailed("The folder changed while creating the terminal. Select the restored folder.")
                         }
                     }
                     newWindowID = window.stableId
@@ -10406,7 +10417,7 @@ public struct MainView: View {
         guard let identity = tmuxService.panes.first(where: { $0.sessionName == sessionName })?.workspaceIdentity else {
             tabs.tabOrder = rollbackOrder
             tabs.isWindowReorderPending = false
-            attachError = "The room is still being discovered. Try reordering again."
+            attachError = "The folder is still being discovered. Try reordering again."
             return
         }
         let fullOrder = tmuxService.windows.filter { $0.sessionName == sessionName }.map(\.stableId)
@@ -10652,13 +10663,13 @@ public struct MainView: View {
                 let session = client.resourceRooms.first(where: { $0.name == sessionName }) else {
                 throw FileBrowserError.message("Refresh the Host room list before opening a tab.")
             }
-            guard expectedSessionID == nil || session.id == expectedSessionID else { throw FileBrowserError.message("The room changed. Reopen its terminal menu.") }
+            guard expectedSessionID == nil || session.id == expectedSessionID else { throw FileBrowserError.message("The folder changed. Reopen its terminal menu.") }
             return try await ResourceTabClient.request(.init(sessionID: session.id, operation: .open(kind: kind, location: location)), client: client)
         }
         guard let session = coordinator.resourceRooms.sessions.first(where: { $0.name == sessionName }) else {
             throw FileBrowserError.message("The room is still being discovered. Try again shortly.")
         }
-        guard expectedSessionID == nil || session.id == expectedSessionID else { throw FileBrowserError.message("The room changed. Reopen its terminal menu.") }
+        guard expectedSessionID == nil || session.id == expectedSessionID else { throw FileBrowserError.message("The folder changed. Reopen its terminal menu.") }
         return try await coordinator.handleResourceTab(.init(sessionID: session.id, operation: .open(kind: kind, location: location)))
     }
 
@@ -11912,10 +11923,11 @@ public struct MainView: View {
         expectedSourceToken: WorkspaceRoomSourceToken? = nil
     ) {
         let liveSourceToken = coordinator.workspaceRoomStore.captureSourceToken()
-        if let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
-            expected: expectedSourceToken,
-            current: liveSourceToken
-        ) {
+        if
+            let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
+                expected: expectedSourceToken,
+                current: liveSourceToken
+            ) {
             attachError = sourceError
             return
         }
@@ -11927,7 +11939,7 @@ public struct MainView: View {
             guard
                 let visible = remoteRoomWindows(hostId: hostId, sessionName: window.sessionName).first(where: { $0.stableId == window.stableId }),
                 !visible.panes.isEmpty else {
-                attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                attachError = "This Agent now belongs to a Room and cannot be closed from this folder."
                 return
             }
             effectiveWindow = visible
@@ -11963,7 +11975,7 @@ public struct MainView: View {
                 }
                 guard ownsTerminal(hostID: hostId, windowID: effectiveWindow.stableId) else { return }
                 guard !isPaneClaimedByWorkspaceRoom(hostID: hostId, paneID: onlyPane.workspaceIdentity?.paneID) else {
-                    attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                    attachError = "This Agent now belongs to a Room and cannot be closed from this folder."
                     return
                 }
                 switch result {
@@ -12038,7 +12050,7 @@ public struct MainView: View {
         let resolvedResource = coordinator.viewerConnectionManager?.connection(for: hostId)?.relayClient.resourceRooms.first(where: { $0.name == sessionName })
         let resolvedSessionID = resolvedResource?.id ?? binding.workspaceIdentity?.sessionID
         if sessionHasClaimedPanes(hostID: hostId, sessionID: resolvedSessionID, sessionName: sessionName) {
-            attachError = "This directory still contains Agents belonging to a Room and cannot be closed as a whole. Close individual unassigned tabs instead."
+            attachError = "This folder still contains Agents belonging to a Room and cannot be closed as a whole. Close individual unassigned tabs instead."
             return
         }
         let confirmedPaneIDs: [String] = {
@@ -12073,7 +12085,7 @@ public struct MainView: View {
                 return
             }
             guard !sessionHasClaimedPanes(hostID: hostId, sessionID: binding.workspaceIdentity?.sessionID, sessionName: sessionName) else {
-                attachError = "This directory now contains Agents belonging to a Room and cannot be closed as a whole."
+                attachError = "This folder now contains Agents belonging to a Room and cannot be closed as a whole."
                 return
             }
             switch result {
@@ -12111,7 +12123,7 @@ public struct MainView: View {
                 switch target {
                 case let .resourceRoom(session, hostID, confirmedPaneIDs):
                     guard !sessionHasClaimedPanes(hostID: hostID, sessionID: session.id, sessionName: session.name) else {
-                        attachError = "This directory contains Agents belonging to a Room and cannot be closed as a whole."
+                        attachError = "This folder contains Agents belonging to a Room and cannot be closed as a whole."
                         return
                     }
                     if let hostID, let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient {
@@ -12138,7 +12150,7 @@ public struct MainView: View {
                     }
                 case let .session(sessionName, identity, confirmedPaneIDs):
                     guard !sessionHasClaimedPanes(hostID: nil, sessionID: identity.sessionID, sessionName: sessionName) else {
-                        attachError = "This directory contains Agents belonging to a Room and cannot be closed as a whole."
+                        attachError = "This folder contains Agents belonging to a Room and cannot be closed as a whole."
                         return
                     }
                     let guards = coordinator.makeCloseMembershipGuards(
@@ -12226,7 +12238,7 @@ public struct MainView: View {
                     } else {
                         guard ownsTerminal(hostID: nil, windowID: window.stableId) else { return }
                         guard !isPaneClaimedByWorkspaceRoom(hostID: nil, paneID: identity.paneID) else {
-                            attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                            attachError = "This Agent now belongs to a Room and cannot be closed from this folder."
                             repairLocalLeftSelection(sessionName: window.sessionName)
                             return
                         }
@@ -12326,7 +12338,7 @@ public struct MainView: View {
                     } else {
                         guard ownsTerminal(hostID: hostId, windowID: window.stableId) else { return }
                         if case let .pane(_, _, identity) = binding, isPaneClaimedByWorkspaceRoom(hostID: hostId, paneID: identity.paneID) {
-                            attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                            attachError = "This Agent now belongs to a Room and cannot be closed from this folder."
                             return
                         }
                     }
@@ -12369,7 +12381,7 @@ public struct MainView: View {
                     }
                 case let .remoteSession(sessionName, hostId, binding, confirmedPaneIDs):
                     guard !sessionHasClaimedPanes(hostID: hostId, sessionID: binding.workspaceIdentity?.sessionID, sessionName: sessionName) else {
-                        attachError = "This directory contains Agents belonging to a Room and cannot be closed as a whole."
+                        attachError = "This folder contains Agents belonging to a Room and cannot be closed as a whole."
                         return
                     }
                     guard let manager = coordinator.viewerConnectionManager else { return }
@@ -12434,7 +12446,7 @@ public struct MainView: View {
 
     private var localNewRoomPopover: some View {
         NewRoomContent(
-            title: "New Room",
+            title: "Start in Folder",
             projects: projects,
             isLoadingProjects: isLoadingProjects,
             creatingSelection: creatingSelection,
@@ -12840,7 +12852,7 @@ public struct MainView: View {
                     if let bindToWorkspaceRoomID {
                         if
                             let hostUUID = coordinator.remoteRoomStore?.workspaceCatalogsByHost[hostID]?.scope.hostID
-                                ?? response.createdPaneScope?.hostID,
+                            ?? response.createdPaneScope?.hostID,
                             let paneState = window.panes.first(where: { $0.paneId == paneID }),
                             let identity = paneState.workspaceIdentity,
                             {
@@ -12909,7 +12921,7 @@ public struct MainView: View {
                 )
             }
             guard let identity = request.source.workspaceIdentity else {
-                throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
+                throw AgentForkError("The folder changed while creating the Fork. Select the restored folder.")
             }
             let routedToDirectorySession = forkReceipt?.routedToDirectorySession == true
                 || (forkReceipt != nil && forkReceipt?.sessionName != request.source.sessionName)
@@ -12964,13 +12976,13 @@ public struct MainView: View {
                     existingPaneID: existingPaneForPresentation
                 )
             case .sessionChanged:
-                throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
+                throw AgentForkError("The folder changed while creating the Fork. Select the restored folder.")
             case .identityMissing:
                 if bindToWorkspaceRoomID != nil {
                     attachError = "Fork created on this Mac, but its pane identity was not received in time. Move it into this Room."
                     return .notVisibleYet
                 }
-                throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
+                throw AgentForkError("The folder changed while creating the Fork. Select the restored folder.")
             case .windowNotFound:
                 break
             }
@@ -13197,7 +13209,7 @@ public struct MainView: View {
                             }
                             return pane.workspaceIdentity?.sessionID == resourceID
                         }) else {
-                        throw NewAgentTabConfiguration.LaunchError("The room changed while creating the Agent. Select the restored room.")
+                        throw NewAgentTabConfiguration.LaunchError("The folder changed while creating the Agent. Select the restored folder.")
                     }
                 }
                 adoptCreatedWindow(hostID: nil, windowID: window.stableId)
@@ -14032,11 +14044,11 @@ public struct MainView: View {
                     } else {
                         // The pane never surfaced within the retry budget — surface it
                         // rather than leaving the user on a silent "Select a Window".
-                        attachError = "Room created but its window didn't appear in time. Try selecting it from the sidebar."
+                        attachError = "Folder opened, but its window didn't appear in time. Try selecting it from the sidebar."
                     }
                 }
             } catch {
-                attachError = "Failed to create room: \(preparation?.failureDescription(error) ?? error.localizedDescription)"
+                attachError = "Failed to open folder: \(preparation?.failureDescription(error) ?? error.localizedDescription)"
             }
         }
     }
@@ -14063,7 +14075,7 @@ public struct MainView: View {
                 // renames initiated on another Viewer or directly on the Host.
                 await manager.requestSessionState(for: host.id)
             case let .failure(error):
-                attachError = "Failed to rename room on \(host.displayName): \(error.localizedDescription)"
+                attachError = "Failed to rename folder label on \(host.displayName): \(error.localizedDescription)"
             }
         }
     }
@@ -14179,7 +14191,7 @@ public struct MainView: View {
                     if let bindToWorkspaceRoomID {
                         if
                             let hostUUID = coordinator.remoteRoomStore?.workspaceCatalogsByHost[host.id]?.scope.hostID
-                                ?? response.createdPaneScope?.hostID,
+                            ?? response.createdPaneScope?.hostID,
                             let paneUUID = paneState.workspaceIdentity?.paneID {
                             await bindCreatedAgentToWorkspaceRoom(
                                 hostID: hostUUID,
@@ -14204,7 +14216,7 @@ public struct MainView: View {
                     attachError = "Agent created on \(host.displayName), but its pane identity was not received in time. Move it into this Room."
                 }
             } else {
-                attachError = "Room created but its current window is unavailable. Select it from the sidebar after reconnecting."
+                attachError = "Folder opened, but its current window is unavailable. Select it from the sidebar after reconnecting."
             }
         case let .failure(error):
             let projectContext = project?.name ?? "terminal"

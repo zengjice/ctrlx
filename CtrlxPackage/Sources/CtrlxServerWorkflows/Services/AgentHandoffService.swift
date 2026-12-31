@@ -1,6 +1,6 @@
-import CtrlxServerCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import CtrlxServerCore
 #if os(macOS)
     import CtrlxVaultProtocol
 #endif
@@ -348,8 +348,9 @@ final package class AgentHandoffService {
         // the user actually selects Cross-Agent Handoff or Context Fork.
         if !includePreview, source.supportsFork {
             var result = PreparationResult(targets: targets, preview: nil, unavailableReason: nil)
-            if let ancestors = try? await store.ancestors(pluginID: source.pluginID, conversationID: source.sessionID),
-               !ancestors.isEmpty {
+            if
+                let ancestors = try? await store.ancestors(pluginID: source.pluginID, conversationID: source.sessionID),
+                !ancestors.isEmpty {
                 for record in ancestors {
                     let issue: String?
                     do {
@@ -600,7 +601,7 @@ final package class AgentHandoffService {
             providerID: request.targetProviderID
         )
         guard let resolvedTargetDir = prepared.workingDirectory else {
-            throw AgentForkError("The target working directory could not be resolved.")
+            throw AgentForkError("The target working folder could not be resolved.")
         }
 
         // 4. Final render + durable persistence BEFORE launching target window.

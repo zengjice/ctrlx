@@ -1,7 +1,7 @@
-import CtrlxServerCore
 import CtrlxCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import CtrlxServerCore
 import Foundation
 
 package struct OrbiterDraft: Codable, Equatable, Sendable {
@@ -43,7 +43,7 @@ package struct OrbiterDraft: Codable, Equatable, Sendable {
             title.utf8.count <= 128, !title.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
             throw AgentWorkflowError("Enter a short Orbiter name without line breaks or control characters.")
         }
-        guard RoomDirectoryPath.isValid(directory) else { throw AgentWorkflowError("Choose an absolute project directory or ~/… on this Mac.") }
+        guard RoomDirectoryPath.isValid(directory) else { throw AgentWorkflowError("Choose an absolute project folder or ~/… on this Mac.") }
     }
 }
 

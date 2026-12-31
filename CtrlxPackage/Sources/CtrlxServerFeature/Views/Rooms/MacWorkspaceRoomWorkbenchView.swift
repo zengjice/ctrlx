@@ -1,9 +1,9 @@
 #if os(macOS)
-    import CtrlxServerCore
-    import CtrlxServerRuntime
     import AppKit
     import CtrlxCommon
     import CtrlxNetworking
+    import CtrlxServerCore
+    import CtrlxServerRuntime
     import SwiftUI
 
     enum WorkspaceRoomCompanionTabKind: String, Hashable, Sendable {
@@ -163,7 +163,7 @@
             } else {
                 ContentUnavailableView(
                     "Room Not Found",
-                    symbol: .folder,
+                    symbol: .rectangleStack,
                     description: "This Room was deleted or belongs to another account."
                 )
             }
@@ -184,7 +184,7 @@
                         RoomEmojiBadge(emoji: emoji)
                             .font(.caption)
                     } else {
-                        Symbols.folderFill.image
+                        Symbols.rectangleStackFill.image
                             .font(.caption)
                             .foregroundStyle(color?.swiftUIColor ?? Color.accentColor)
                     }

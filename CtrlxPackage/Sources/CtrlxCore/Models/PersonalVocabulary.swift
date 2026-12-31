@@ -127,7 +127,7 @@ public struct PersonalVocabulary: Codable, Equatable, Sendable {
     private static func directory(_ path: String?) throws -> String? {
         guard let path else { return nil }
         guard path.hasPrefix("/"), path.utf8.count <= 4_096, !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-            throw VocabularyError("Project scope must be an absolute directory.")
+            throw VocabularyError("Project scope must be an absolute folder.")
         }
         return URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
     }

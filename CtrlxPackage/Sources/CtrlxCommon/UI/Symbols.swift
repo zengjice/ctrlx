@@ -72,6 +72,7 @@ public enum Symbols: String {
     case flowchart
     case folder
     case folderBadgeGearshape = "folder.badge.gearshape"
+    case folderBadgeMinus = "folder.badge.minus"
     case folderBadgePlus = "folder.badge.plus"
     case folderFill = "folder.fill"
     case forkKnife = "fork.knife"
@@ -136,6 +137,8 @@ public enum Symbols: String {
     case rectangleSplit2x1Fill = "rectangle.split.2x1.fill"
     case rectangleStack = "rectangle.stack"
     case rectangleStackBadgeMinus = "rectangle.stack.badge.minus"
+    case rectangleStackBadgePlus = "rectangle.stack.badge.plus"
+    case rectangleStackFill = "rectangle.stack.fill"
     case shield
     case sidebarLeft = "sidebar.left"
     case sliderHorizontal3 = "slider.horizontal.3"
