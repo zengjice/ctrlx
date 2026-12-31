@@ -138,8 +138,20 @@ package actor AgentWorkflowCompletionMonitor {
         guard
             let run = archive.runs.first(where: { $0.id == expected.id }), [.running, .finishing].contains(run.status),
             run.controlRevision == expected.controlRevision else { return }
-        for call in run.invocations where call.round == run.round && call.status == .running && call.interruptionContinued == true {
-            guard let instance = run.instance(for: call) else { continue }
+        for call in run.invocations where call.round == run.round && call.status == .running {
+            guard
+                let instance = run.instance(for: call),
+                instance.hostID == store.hostID,
+                let turnID = call.resultTurnID, !turnID.isEmpty,
+                let transcriptPath = call.resultTranscriptPath, !transcriptPath.isEmpty else { continue }
+            let isExplicitUnrequested = run.definition.nodes.first(where: { $0.id == call.nodeID })?.completion == .explicit
+                && call.stepTurn?.completionRequested != true
+            let native = PluginWorkflowTurn(nativeTurnID: turnID, transcriptPath: transcriptPath)
+            let receipt = archive.pendingReceipts?[call.id]
+            let completion = receipt?.completion(for: native)
+            if isExplicitUnrequested, call.stepTurn?.stopped == true, completion == nil, call.interruptionContinued != true {
+                continue
+            }
             guard let plugin = await provider(instance.pluginID) else {
                 throw AgentWorkflowError("The Agent's workflow plugin is no longer available.")
             }
@@ -148,17 +160,21 @@ package actor AgentWorkflowCompletionMonitor {
                 let current = latest.runs.first(where: { $0.id == run.id }), [.running, .finishing].contains(current.status),
                 current.controlRevision == run.controlRevision,
                 let selected = current.invocations.first(where: { $0.id == call.id }),
-                selected.round == current.round, selected.status == .running, selected.interruptionContinued == true,
-                let turn = selected.stepTurn, let writer = current.instance(for: selected),
+                selected.round == current.round, selected.status == .running,
+                let latestTurnID = selected.resultTurnID, !latestTurnID.isEmpty,
+                let latestPath = selected.resultTranscriptPath, !latestPath.isEmpty,
+                let writer = current.instance(for: selected),
+                writer.hostID == store.hostID,
                 writer.pluginID == instance.pluginID else { continue }
-            let native = PluginWorkflowTurn(nativeTurnID: turn.id, transcriptPath: turn.transcriptPath)
-            let receipt = latest.pendingReceipts?[call.id]
-            let completion = receipt?.completion(for: native)
+            let latestNative = PluginWorkflowTurn(nativeTurnID: latestTurnID, transcriptPath: latestPath)
+            let latestReceipt = latest.pendingReceipts?[call.id]
+            let latestCompletion = latestReceipt?.completion(for: latestNative)
+            let prompt = selected.stepTurn?.prompt ?? selected.submissionText(pluginID: writer.pluginID)
             await verify(.init(
                 runID: run.id, invocation: selected, instance: writer,
-                candidate: completion ?? .init(kind: .submitted, nativeTurnID: turn.id, transcriptPath: turn.transcriptPath, text: turn.prompt),
-                hookStartedAt: completion == nil ? nil : receipt?.completionHookStartedAt,
-                previousStop: receipt?.resumedHookStartedAt == nil ? nil : receipt?.stopBoundary
+                candidate: latestCompletion ?? .init(kind: .submitted, nativeTurnID: latestTurnID, transcriptPath: latestPath, text: prompt),
+                hookStartedAt: latestCompletion == nil ? nil : latestReceipt?.completionHookStartedAt,
+                previousStop: latestReceipt?.resumedHookStartedAt == nil ? nil : latestReceipt?.stopBoundary
             ), provider: plugin, restarting: true)
         }
     }

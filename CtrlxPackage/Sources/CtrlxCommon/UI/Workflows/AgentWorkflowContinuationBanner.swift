@@ -29,7 +29,8 @@ public struct AgentWorkflowContinuationBanner: View {
     }
 
     public static func shouldDisplay(for status: AgentWorkflowPaneStatus) -> Bool {
-        status.canContinueInterruptedStep == true
+        guard status.isRestartRecovering != true else { return false }
+        return status.canContinueInterruptedStep == true
             || (status.status == .running && status.awaitingStepCompletion == true)
             || ([.running, .finishing].contains(status.status) && status.stalled == true)
             || (status.status == .paused && status.needsAttention)

@@ -731,6 +731,167 @@
             #expect(!containsText(loadError, in: [window]))
         }
 
+        @Test("Restart recovering run displays Recovering with Pause/End instead of Continue and hides attention prompts")
+        func recoveringRunShowsRecoveringStatusAndPauseEndControlsWithoutContinue() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            var fixture = WorkflowContinueFixture()
+            fixture.run.restartRecoveryPending = true
+            fixture.run.issue = "Host restarted. Recovering workflow…"
+            let callID = fixture.run.invocations[0].id
+
+            let summary = AgentWorkflowRunSummary(fixture.run)
+            #expect(summary.isRestartRecovering == true)
+            let state = AgentWorkflowRunState(fixture.run, currentInstances: [fixture.instance])
+            #expect(state.progressTitle == "Recovering")
+            #expect(WorkflowToolbarBadge(run: state, viewedCompletion: false) == .running)
+
+            let paneStatus = AgentWorkflowPaneStatus(run: fixture.run, hostID: fixture.hostID, needsAttention: true)
+            #expect(paneStatus.isRestartRecovering == true)
+            #expect(paneStatus.needsAttention == false)
+            #expect(paneStatus.canContinueInterruptedStep == nil)
+            #expect(paneStatus.title == "Recovering")
+            #expect(WorkflowPaneStatusLabel.badge(for: paneStatus) == .running)
+            #expect(WorkflowPaneStatusLabel.displayText(for: paneStatus).contains("Recovering"))
+            #expect(!AgentWorkflowContinuationBanner.shouldDisplay(for: paneStatus))
+
+            // Older Host payload omitting `isRestartRecovering` decodes cleanly as `nil`.
+            let summaryData = try JSONEncoder().encode(summary)
+            var rawObject = try #require(JSONSerialization.jsonObject(with: summaryData) as? [String: Any])
+            #expect(rawObject["isRestartRecovering"] as? Bool == true)
+            rawObject.removeValue(forKey: "isRestartRecovering")
+            let legacyData = try JSONSerialization.data(withJSONObject: rawObject)
+            let decodedLegacy = try JSONDecoder().decode(AgentWorkflowRunSummary.self, from: legacyData)
+            #expect(decodedLegacy.isRestartRecovering == nil)
+            #expect(decodedLegacy.status == .paused)
+
+            var pausedCalls = 0
+            var endedCalls = 0
+            var resumedCalls = 0
+            let endpoint = AgentWorkflowEndpoint(id: "recovering-ui", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: fixture.hostID)
+                response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                response.recoverableUncertainInvocationIDs = [callID]
+                response.latestReplyInvocationIDs = [callID]
+                switch request.operation {
+                case .terminal, .run: break
+                case .runDefinition: response.definition = fixture.run.definition
+                case .invocations: response.invocations = .init(items: fixture.run.invocations.map(AgentWorkflowInvocationSummary.init), nextOffset: nil)
+                case .text: response.text = .init(text: "Task", nextOffset: nil, totalBytes: 4)
+                case .attachments: response.attachments = []
+                case let .pause(run, rev):
+                    #expect(run == fixture.run.id && rev == fixture.run.revision)
+                    pausedCalls += 1
+                    fixture.run.restartRecoveryPending = nil
+                    fixture.run.issue = "Paused by operator."
+                    fixture.run.revision += 1
+                    response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                case let .end(run, rev):
+                    #expect(run == fixture.run.id && rev == fixture.run.revision)
+                    endedCalls += 1
+                    fixture.run.status = .ended
+                    fixture.run.restartRecoveryPending = nil
+                    fixture.run.revision += 1
+                    response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                case .resume:
+                    resumedCalls += 1
+                default:
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                return response
+            }
+            let view = NavigationStack {
+                AgentWorkflowRunView(endpoint: endpoint, hostID: fixture.hostID, runID: fixture.run.id, openAgent: { _ in })
+            }
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 720, height: 860), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: view.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            window.orderBack(nil)
+            defer { window.close() }
+
+            let pauseButton = try await waitForElement("workflow-pause")
+            #expect(visibleElement("workflow-run-continue") == nil)
+            #expect(visibleElement("workflow-mark-retry-\(callID)") == nil)
+            #expect(visibleElement("workflow-review-latest-\(callID)") == nil)
+            #expect(containsText("Recovering", in: [window]))
+
+            _ = press(pauseButton)
+            for _ in 0..<100 where pausedCalls == 0 {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(pausedCalls == 1 && resumedCalls == 0)
+            // After operator Pause completes, the run transitions out of Recovering and exposes Continue (and clears `changing`).
+            _ = try await waitForElement("workflow-run-continue")
+
+            let endButton = try await waitForElement("workflow-end")
+            _ = press(endButton)
+            let confirmEnd = try await waitForElement("workflow-confirm-end")
+            _ = press(confirmEnd)
+            for _ in 0..<100 where endedCalls == 0 {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(endedCalls == 1 && resumedCalls == 0)
+        }
+
+        @Test("R1: Clicking Pause from Agent List during Recovering sends .pause while preserving regular paused idempotency")
+        func agentListPauseDuringRecoveringSendsPauseAndPreservesIdempotency() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            var fixture = WorkflowContinueFixture()
+            fixture.run.restartRecoveryPending = true
+            fixture.run.issue = "Host restarted. Recovering workflow…"
+            var pauseCalls = 0
+            var resumeCalls = 0
+            let endpoint = AgentWorkflowEndpoint(id: "r1-agent-list", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: fixture.hostID)
+                response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                response.backgroundResultInvocationIDs = []
+                switch request.operation {
+                case .definitions: response.definitions = .init(items: [], nextOffset: nil)
+                case .runs: response.runs = .init(items: [.init(fixture.run, includingAgents: true)], nextOffset: nil)
+                case .terminal, .run: break
+                case let .pause(run, rev):
+                    #expect(run == fixture.run.id && rev == fixture.run.revision)
+                    pauseCalls += 1
+                    fixture.run.restartRecoveryPending = nil
+                    fixture.run.issue = "Paused by a workflow operator."
+                    fixture.run.revision += 1
+                    response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                case .resume:
+                    resumeCalls += 1
+                default:
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                return response
+            }
+
+            // Direct endpoint contract: setWorkflowPaused(false) on Recovering must NOT send .resume.
+            let noopResume = try await endpoint.setWorkflowPaused(false, runID: fixture.run.id, hostID: fixture.hostID)
+            #expect(noopResume.summary.isRestartRecovering == true && resumeCalls == 0 && pauseCalls == 0)
+
+            let view = NavigationStack {
+                AgentWorkflowAgentListView(endpoint: endpoint, pane: fixture.instance.workspacePane, navigation: .init(), openAgent: { _ in }, createAgent: nil)
+            }
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 720, height: 860), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: view.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            window.orderBack(nil)
+            defer { window.close() }
+
+            let control = try await waitForElement("workflow-agent-control")
+            _ = press(control)
+            for _ in 0..<100 where pauseCalls == 0 {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(pauseCalls == 1 && resumeCalls == 0)
+            #expect(fixture.run.restartRecoveryPending == nil)
+
+            // Preserved path: calling setWorkflowPaused(true) again on a regular paused run stays idempotent (no duplicate .pause).
+            let idempotent = try await endpoint.setWorkflowPaused(true, runID: fixture.run.id, hostID: fixture.hostID)
+            #expect(idempotent.summary.status == .paused && idempotent.summary.isRestartRecovering == nil)
+            #expect(pauseCalls == 1 && resumeCalls == 0)
+        }
+
         private func waitForClockSuspension(_ clock: TestClock<Duration>) async {
             for _ in 0..<50 {
                 do {

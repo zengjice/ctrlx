@@ -956,7 +956,7 @@ private struct AgentWorkflowHostView: View {
         if [.running, .finishing].contains(run.status), run.awaitingStepCompletion == true || run.stalledStep == true {
             return 1
         }
-        if run.status == .paused {
+        if run.status == .paused, run.isRestartRecovering != true {
             return 2
         }
         return 3
@@ -1001,11 +1001,14 @@ private struct AgentWorkflowHostView: View {
     }
 
     private func runStatusLabel(_ run: AgentWorkflowRunSummary) -> some View {
+        let isRecovering = run.isRestartRecovering == true
         let needsApproval = run.pendingApprovalID != nil
         let awaitingReply = run.status == .running && run.awaitingStepCompletion == true
         let stalled = [.running, .finishing].contains(run.status) && run.stalledStep == true
         let waitingOnBackground = [.running, .finishing].contains(run.status) && run.waitingForBackgroundWork == true
-        let (symbol, color, title): (Symbols, Color, String) = if needsApproval {
+        let (symbol, color, title): (Symbols, Color, String) = if isRecovering {
+            (.arrowClockwise, .blue, "Recovering")
+        } else if needsApproval {
             (.shield, .orange, "Needs approval")
         } else if awaitingReply {
             (.bubbleLeftAndExclamationmarkBubbleRight, .orange, "Waiting for reply")
@@ -1022,7 +1025,7 @@ private struct AgentWorkflowHostView: View {
             case .ended: (.stopFill, .secondary, run.status.title)
             }
         }
-        let highlighted = needsApproval || awaitingReply || stalled || run.status == .paused
+        let highlighted = !isRecovering && (needsApproval || awaitingReply || stalled || run.status == .paused)
         return HStack(spacing: 6) {
             symbol.image
                 .frame(minWidth: 12)
@@ -1064,7 +1067,10 @@ private struct AgentWorkflowHostView: View {
                                 AgentWorkflowRetryLabel(status: retry).font(.caption)
                             }
                             if let issue = run.issue {
-                                Text(issue).font(.caption).foregroundStyle(.orange).lineLimit(2)
+                                Text(issue)
+                                    .font(.caption)
+                                    .foregroundStyle(run.isRestartRecovering == true ? Color.secondary : Color.orange)
+                                    .lineLimit(2)
                             }
                             if let task = run.initialTaskPreview, !task.isEmpty {
                                 Text(verbatim: task)
@@ -1090,7 +1096,10 @@ private struct AgentWorkflowHostView: View {
                                     AgentWorkflowRetryLabel(status: retry).font(.caption)
                                 }
                                 if let issue = run.issue {
-                                    Text(issue).font(.caption).foregroundStyle(.orange).lineLimit(2)
+                                    Text(issue)
+                                        .font(.caption)
+                                        .foregroundStyle(run.isRestartRecovering == true ? Color.secondary : Color.orange)
+                                        .lineLimit(2)
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1342,7 +1351,12 @@ private struct AgentWorkflowHostView: View {
             }
             let active = activeRuns
             let history = historyRuns
-            let attentionCount = active.count { $0.pendingApprovalID != nil || $0.awaitingStepCompletion == true || $0.stalledStep == true || $0.status == .paused }
+            let attentionCount = active.count {
+                $0.pendingApprovalID != nil
+                    || $0.awaitingStepCompletion == true
+                    || $0.stalledStep == true
+                    || ($0.status == .paused && $0.isRestartRecovering != true)
+            }
             if selectionMode.isSplit {
                 List(selection: Binding<AgentWorkflowNavigation.Destination?>(
                     get: { selectionMode.selectedDestination },

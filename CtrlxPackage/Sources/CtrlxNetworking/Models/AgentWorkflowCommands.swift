@@ -325,6 +325,8 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     public let awaitingStepCompletion: Bool?
     public let stalledStep: Bool?
     public let waitingForBackgroundWork: Bool?
+    /// True while Host is automatically verifying and recovering this run after Host restart.
+    public let isRestartRecovering: Bool?
     /// Names from this run's bindings; absent in summaries from older Hosts.
     public let agentNames: [String]?
     public let agentIDs: [AgentID]?
@@ -369,6 +371,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
                 && backgroundWaitingInvocationIDs.contains($0.id)
         }
         self.waitingForBackgroundWork = isWaitingForBackground ? true : nil
+        self.isRestartRecovering = (run.status == .paused && run.restartRecoveryPending == true) ? true : nil
         let pendingAutoCreateNames = run.definition.agents.compactMap { role -> String? in
             guard
                 run.definition.agentInstanceIDs.contains(role.id),

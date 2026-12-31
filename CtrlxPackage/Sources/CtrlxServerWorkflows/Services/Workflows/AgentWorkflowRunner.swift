@@ -170,6 +170,10 @@ package actor AgentWorkflowRunner {
                     verifiedResult.candidateVerified = true
                 }
             } catch {
+                if run.hasRemoteCandidatePublisher(fedBy: call.nodeID),
+                   AgentWorkflowResultRecovery.isTransientRemoteVerificationError(error) {
+                    throw AgentWorkflowInspectionUnavailable()
+                }
                 guard let turnID = result.nativeTurnID, !turnID.isEmpty else { throw error }
                 try await failed(
                     runID: runID,

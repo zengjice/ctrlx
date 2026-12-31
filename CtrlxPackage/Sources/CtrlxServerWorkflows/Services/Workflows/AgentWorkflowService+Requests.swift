@@ -395,7 +395,7 @@ extension AgentWorkflowService {
         if let runID = response.run?.summary.id {
             let current = try await snapshot()
             response.run?.notification = current.notification(for: runID)
-            if let run = current.runs.first(where: { $0.id == runID }), run.status == .paused {
+            if let run = current.runs.first(where: { $0.id == runID }), run.status == .paused, run.restartRecoveryPending != true {
                 if let backgroundRecovery {
                     let backgroundStatuses = await backgroundRecovery.backgroundReplyStatuses(in: run, archive: current)
                     let verifiableBackgroundIDs = await backgroundRecovery.verifiableBackgroundResultInvocationIDs(

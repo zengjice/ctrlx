@@ -579,6 +579,8 @@ extension AppCoordinator {
                 try await synchronizeAgentIngress()
             }, transcriptPath: { instance in
                 await recoveryTranscripts.transcriptPath(processID: String(instance.processID), runtimeID: instance.processRuntimeID, conversationID: instance.conversationID)
+            }, verifyRemoteCandidate: { targetHostID, roomID, directory, manifestText in
+                try await remotePeerClient.verifyCandidate(targetHostID, roomID, directory, manifestText)
             })
             let automaticResume = AgentWorkflowAutoResume(store: store, gate: gate, restart: { [weak self] call, instance, claim, authorizeTrust, validate in
                 guard let self else { throw CancellationError() }
@@ -682,7 +684,9 @@ extension AppCoordinator {
             }, skipRetryFeedback: { [weak self] instance, claim, authorize in
                 guard let self else { throw CancellationError() }
                 return try await skipWorkflowRetryFeedback(instance, gate: gate, claim: claim, authorize: authorize)
-            }, flushNotifications: { try await notifications.flush() }, onFailure: { workflowLogger.error("\($0)") })
+            }, flushNotifications: { try await notifications.flush() }, onFailure: { workflowLogger.error("\($0)") }, deferRestartRecoveryUntilReady: true, isIngressReady: { [weak self] in
+                await MainActor.run { self?.isAgentIngressReady == true }
+            })
             await agentWorkflowService?.startMonitoring()
             agentWorkflowEvents = AgentWorkflowEventRouter(store: store, runner: runner, catalog: agentRuntimeCatalog, inspect: { [weak self] instance in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }

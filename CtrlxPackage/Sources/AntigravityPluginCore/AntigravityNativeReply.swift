@@ -144,6 +144,60 @@ extension AntigravityPluginCore: AgentNativeReplyVerifying {
         return Self.matchesActiveBackgroundReply(snapshot, savedReplyText: savedReplyText)
     }
 
+    public func verifyLiveTurnIntact(
+        conversationID: String,
+        nativeTurnID: String,
+        transcriptPath: String,
+        allowIdle: Bool
+    ) async throws -> Bool? {
+        guard AntigravityNativeReplyReader.nativeStepsDatabaseURL(forTranscriptPath: transcriptPath) != nil else {
+            return nil
+        }
+        @Dependency(AntigravityNativeReplyClient.self) var native
+        let snapshot: AntigravityNativeReplySnapshot? = if let readAllowingActive = native.readAllowingActive {
+            try await readAllowingActive(conversationID, nativeTurnID, transcriptPath)
+        } else {
+            try await native.read(conversationID, nativeTurnID, transcriptPath)
+        }
+        guard let snapshot else { return false }
+        if snapshot.endedWithError {
+            return false
+        }
+        if snapshot.isLatestTurn, await isTerminalInterrupted(conversationID: conversationID) {
+            return false
+        }
+        return Self.matchesIntactLiveTurn(snapshot, allowIdle: allowIdle)
+    }
+
+    public nonisolated func isLiveTurnIntactSync(
+        conversationID: String,
+        nativeTurnID: String,
+        transcriptPath: String,
+        allowIdle: Bool
+    ) -> Bool {
+        guard AntigravityNativeReplyReader.nativeStepsDatabaseURL(forTranscriptPath: transcriptPath) != nil else {
+            return true
+        }
+        guard
+            let snapshot = try? AntigravityNativeReplyReader.read(
+                id: conversationID,
+                turn: nativeTurnID,
+                path: transcriptPath,
+                allowActive: true
+            ) else {
+            return false
+        }
+        return Self.matchesIntactLiveTurn(snapshot, allowIdle: allowIdle)
+    }
+
+    private static func matchesIntactLiveTurn(_ snapshot: AntigravityNativeReplySnapshot, allowIdle: Bool) -> Bool {
+        guard !snapshot.endedWithError else { return false }
+        if !snapshot.idle {
+            return snapshot.isRunning && snapshot.isLatestTurn
+        }
+        return allowIdle
+    }
+
     private static func matchesActiveBackgroundReply(_ snapshot: AntigravityNativeReplySnapshot, savedReplyText: String) -> Bool {
         guard !snapshot.idle, snapshot.isLatestTurn, !snapshot.endedWithError else {
             return false

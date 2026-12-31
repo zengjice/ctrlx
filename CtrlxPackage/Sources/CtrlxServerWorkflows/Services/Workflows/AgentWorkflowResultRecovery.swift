@@ -1,3 +1,4 @@
+import CtrlxCore
 import CtrlxServerCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -15,6 +16,7 @@ package struct AgentWorkflowResultRecovery: Sendable {
     package var synchronizeIngress: @Sendable () async throws -> Void = { }
     package let readers = AgentWorkflowTranscriptReaders()
     package var transcriptPath: @Sendable (AgentWorkflowInstance) async throws -> String? = { _ in nil }
+    package var verifyRemoteCandidate: (@Sendable (_ hostID: UUID, _ roomID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)? = nil
     package var originalProcessHasExited: @Sendable (AgentWorkflowInstance) -> Bool = { instance in
         @Dependency(AgentProcessExitClient.self) var process
         return process.hasExited(instance.processID, instance.processRuntimeID)
@@ -29,6 +31,7 @@ package struct AgentWorkflowResultRecovery: Sendable {
         provider: @escaping @Sendable (String) async -> (any AgentWorkflowProviding)?,
         synchronizeIngress: @escaping @Sendable () async throws -> Void = { },
         transcriptPath: @escaping @Sendable (AgentWorkflowInstance) async throws -> String? = { _ in nil },
+        verifyRemoteCandidate: (@Sendable (_ hostID: UUID, _ roomID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)? = nil,
         originalProcessHasExited: @escaping @Sendable (AgentWorkflowInstance) -> Bool = { instance in
             @Dependency(AgentProcessExitClient.self) var process
             return process.hasExited(instance.processID, instance.processRuntimeID)
@@ -42,6 +45,7 @@ package struct AgentWorkflowResultRecovery: Sendable {
         self.provider = provider
         self.synchronizeIngress = synchronizeIngress
         self.transcriptPath = transcriptPath
+        self.verifyRemoteCandidate = verifyRemoteCandidate
         self.originalProcessHasExited = originalProcessHasExited
     }
 
@@ -82,6 +86,9 @@ package struct AgentWorkflowResultRecovery: Sendable {
         /// reviewed right now (e.g. live process busy/awaiting input, approval node
         /// awaiting process exit, or conversation tab not restored). Blocks retry.
         case temporarilyUnreviewable
+        /// Native status reports active background work, but live active-session inspection
+        /// is temporarily unavailable (e.g. during post-restart discovery grace).
+        case inspectionUnavailable
         /// Native transcript or metadata is missing, unreadable, truncated, or incomplete.
         /// Fail-closed: blocks retry and does not advertise an unusable review button.
         case unavailableOrIncomplete
@@ -327,9 +334,26 @@ package struct AgentWorkflowResultRecovery: Sendable {
                 }
                 guard
                     !originalProcessHasExited(bound),
-                    !originalProcessHasExited(owner),
-                    let candidate = archive.instances.first(where: { $0.matchesBinding(owner) }),
-                    let live = try? await liveActiveSession(candidate),
+                    !originalProcessHasExited(owner) else {
+                    return .unavailableOrIncomplete
+                }
+                guard let candidate = archive.instances.first(where: { $0.matchesBinding(owner) }) else {
+                    // R12: While original processes are alive, an initial empty/partial startup
+                    // catalog (no entry yet for `owner.agentID`) stays transient within grace;
+                    // a catalog entry for `owner.agentID` with mismatched binding fails immediately.
+                    return archive.instances.contains(where: { $0.agentID == owner.agentID })
+                        ? .unavailableOrIncomplete
+                        : .inspectionUnavailable
+                }
+                let live: AgentWorkflowInstance
+                do {
+                    live = try await liveActiveSession(candidate)
+                } catch is AgentWorkflowInspectionUnavailable {
+                    return .inspectionUnavailable
+                } catch {
+                    return .unavailableOrIncomplete
+                }
+                guard
                     live.matchesBinding(owner),
                     live.capabilityIssue == nil,
                     await canVerifyActiveBackgroundTurn(
@@ -495,6 +519,485 @@ package struct AgentWorkflowResultRecovery: Sendable {
         ) == .liveBackgroundWorkActive
     }
 
+    package func makeActiveSessionCommitGuard(for live: AgentWorkflowInstance) async -> (@Sendable () -> Bool) {
+        if let activeSessionCommitGuard {
+            return await activeSessionCommitGuard(live)
+        }
+        return {
+            if live.pluginID == "antigravity" {
+                @Dependency(AntigravityProcessSessionClient.self) var antigravity
+                switch antigravity.livePresenceAtLaunch(String(live.processID), live.processRuntimeID, nil) {
+                case let .verified(liveID, _):
+                    return liveID.caseInsensitiveCompare(live.conversationID) == .orderedSame
+                case .absent,
+                     .unknown:
+                    return false
+                case .unavailable:
+                    return true
+                }
+            }
+            return true
+        }
+    }
+
+    package enum RestartRecoveryCallDecision: Sendable {
+        case background(AgentWorkflowStore.ResumedBackgroundMonitoring)
+        case liveTurn(AgentWorkflowStore.ResumedLiveTurnMonitoring)
+        case transientUnavailable(String)
+        case mustPause(String)
+    }
+
+    package enum RetryClaimVerificationResult: Sendable {
+        case verified(
+            live: AgentWorkflowInstance,
+            snapshot: AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot?,
+            verifyAtCommit: @Sendable () -> Bool
+        )
+        case transient(String)
+        case manualContinuation
+        case blocked(String)
+    }
+
+    package func verifyFailedTurnForRetryClaim(
+        for failedCall: AgentWorkflowInvocation,
+        in run: AgentWorkflowRun,
+        archive: AgentWorkflowArchive,
+        allowUnavailableForFeedbackSkip: Bool
+    ) async -> RetryClaimVerificationResult {
+        guard let bound = run.instance(for: failedCall), bound.hostID == store.hostID else {
+            return .blocked("The failed Agent's binding is unavailable after Host restart.")
+        }
+        guard failedCall.automaticResumeAttempted != true else {
+            return .blocked("Automatic Exit and Resume was already attempted for this failure.")
+        }
+        guard !run.hasAskedQuestion(for: bound) else {
+            return .blocked("\(bound.displayName) has an open question awaiting your input.")
+        }
+        guard !originalProcessHasExited(bound) else {
+            return .blocked("\(bound.displayName)'s original process exited while Host restarted.")
+        }
+        guard let candidate = archive.instances.first(where: { $0.matchesBinding(bound) }) else {
+            if archive.instances.contains(where: { $0.agentID == bound.agentID }) {
+                return .blocked("\(bound.displayName)'s process or conversation changed during Host restart.")
+            }
+            return .transient("Waiting for \(bound.displayName) to appear after Host restart.")
+        }
+        if let issue = candidate.capabilityIssue {
+            return .blocked(issue)
+        }
+        let live: AgentWorkflowInstance
+        do {
+            live = try await liveActiveSession(candidate)
+        } catch is AgentWorkflowInspectionUnavailable {
+            return .transient("Waiting for \(bound.displayName) inspection after Host restart.")
+        } catch {
+            return .blocked("\(bound.displayName): \(error.localizedDescription)")
+        }
+        guard live.matchesBinding(bound), live.capabilityIssue == nil else {
+            return .blocked("\(bound.displayName)'s active session changed during Host restart.")
+        }
+        switch live.readiness {
+        case .draft:
+            return .blocked("\(live.displayName) has an unsent draft.")
+        case .awaitingHuman:
+            return .blocked("\(live.displayName) needs your input.")
+        case .unavailable where !allowUnavailableForFeedbackSkip:
+            return .transient(live.inputIssue ?? "Waiting for \(live.displayName) to accept input.")
+        case .ready, .busy, .unavailable:
+            break
+        }
+        let latestStoreTurn = await store.latestConversationTurn(for: bound)
+        let storeHasDifferentTurn = latestStoreTurn.map {
+            $0.nativeTurnID != failedCall.resultTurnID || $0.transcriptPath != failedCall.resultTranscriptPath
+        } ?? false
+        var snapshot: AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot?
+        if
+            let turnID = failedCall.resultTurnID, !turnID.isEmpty,
+            let path = failedCall.resultTranscriptPath, !path.isEmpty {
+            let plugin = await provider(live.pluginID)
+            let turn = PluginWorkflowTurn(nativeTurnID: turnID, transcriptPath: path)
+            let prompt = failedCall.stepTurn?.prompt ?? failedCall.submissionText(pluginID: live.pluginID)
+            switch await AgentWorkflowTranscriptFile.checkRetryContinuation(
+                failedTurn: turn,
+                failedPrompt: prompt,
+                instance: live,
+                latestStoreTurn: latestStoreTurn,
+                pendingCheckInPrompt: failedCall.pendingCheckInPrompt,
+                lastCheckInAt: failedCall.lastCheckInAt,
+                provider: plugin
+            ) {
+            case let .clear(verifiedSnapshot):
+                snapshot = verifiedSnapshot
+            case .unstable:
+                return .transient("Waiting for \(live.displayName)'s transcript to stabilize.")
+            case .manualContinuation:
+                return .manualContinuation
+            }
+        } else if storeHasDifferentTurn {
+            return .manualContinuation
+        }
+        let sessionGuard = await makeActiveSessionCommitGuard(for: live)
+        return .verified(live: live, snapshot: snapshot, verifyAtCommit: sessionGuard)
+    }
+
+    /// Verifies an unfinished local invocation after Host restart for passive re-attach
+    /// (zero resends / zero reminders). Rejects dead/replaced processes, switched sessions,
+    /// superseded turns, terminal errors, and unconfirmed deliveries.
+    package func verifyRestartRecoveryCall(
+        for invocation: AgentWorkflowInvocation,
+        in run: AgentWorkflowRun,
+        archive: AgentWorkflowArchive
+    ) async -> RestartRecoveryCallDecision {
+        guard let bound = run.instance(for: invocation), bound.hostID == store.hostID else {
+            return .mustPause("Missing local Agent binding after Host restart.")
+        }
+        if invocation.interruptedTurnID != nil, invocation.interruptionContinued != true {
+            return .mustPause(invocation.issue ?? "\(bound.displayName) was interrupted and requires human review before continuing.")
+        }
+        let receipt = archive.pendingReceipts?[invocation.id]
+        if receipt?.continuationFailure != nil || receipt?.continuations?.contains(where: { $0.isRetired != true }) == true {
+            return .mustPause("\(bound.displayName) has unresolved continuation activity. Check its terminal before continuing; nothing was resent.")
+        }
+        if archive.hasPendingFinalCompletion(for: invocation),
+           !archive.isObservedExplicitTurnStop(for: invocation, in: run) {
+            return .transientUnavailable("Waiting for \(bound.displayName)'s pending completion receipt to settle.")
+        }
+
+        // Branch A: Accepted turn with an unresolved background-work interim reply.
+        if let backgroundTurn = archive.unresolvedBackgroundTurn(for: invocation) {
+            guard
+                let receipt,
+                invocation.nativeTurnID != nil,
+                backgroundTurn.nativeTurnID == invocation.resultTurnID,
+                backgroundTurn.transcriptPath == invocation.resultTranscriptPath,
+                !archive.hasActiveApproval(for: invocation, in: run) else {
+                return .mustPause("\(bound.displayName)'s background task could not be verified after Host restart. Check its terminal before continuing; nothing was resent.")
+            }
+            switch await backgroundReplyStatus(
+                for: invocation, in: run, receipt: receipt, turn: backgroundTurn, bound: bound, archive: archive
+            ) {
+            case .liveBackgroundWorkActive:
+                do {
+                    let proof = try await verifyActiveBackgroundMonitoringBeforeCommit(
+                        for: invocation, in: run, receipt: receipt, turn: backgroundTurn, bound: bound
+                    )
+                    return .background(proof)
+                } catch is AgentWorkflowInspectionUnavailable {
+                    return .transientUnavailable("Waiting for \(bound.displayName) inspection after Host restart.")
+                } catch {
+                    return .mustPause(error.localizedDescription)
+                }
+            case .inspectionUnavailable:
+                return .transientUnavailable("Waiting for \(bound.displayName) inspection after Host restart.")
+            case .verifiable:
+                return .mustPause("\(bound.displayName) already sent a reply while background work remained active. Open run details to review the saved reply; nothing was resent.")
+            case .temporarilyUnreviewable, .unavailableOrIncomplete, .provenSuperseded:
+                return .mustPause("\(bound.displayName)'s background task could not be confirmed active after Host restart. Check its terminal before continuing; nothing was resent.")
+            }
+        }
+
+        let allowMultiTurn = run.isMultiTurnStep(for: invocation) && invocation.stepTurn?.completionRequested != true
+
+        // Branch B: Unaccepted call (`.writing` / `.awaitingAcceptance` converted to `.uncertain`).
+        // Zero blind resends: recover ONLY when the original submission is positively proven.
+        if invocation.nativeTurnID == nil {
+            guard [.awaitingAcceptance, .uncertain].contains(invocation.status) else {
+                return .mustPause("\(bound.displayName): Delivery was not confirmed before Host restart. Verify its terminal before continuing; nothing was resent.")
+            }
+            guard !originalProcessHasExited(bound) else {
+                return .mustPause("\(bound.displayName)'s original process exited before delivery was confirmed. Verify its terminal before continuing; nothing was resent.")
+            }
+            guard let candidate = archive.instances.first(where: { candidate in
+                candidate.matchesProcess(bound)
+                    && !candidate.conversationID.isEmpty
+                    && (bound.conversationID.isEmpty || bound.conversationID == candidate.conversationID
+                        || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: candidate.pluginID))
+            }) else {
+                if archive.instances.contains(where: { $0.agentID == bound.agentID }) {
+                    return .mustPause("\(bound.displayName)'s process or conversation changed before delivery was confirmed. Verify its terminal before continuing; nothing was resent.")
+                }
+                return .transientUnavailable("Waiting for \(bound.displayName) to appear after Host restart.")
+            }
+            if let issue = candidate.capabilityIssue {
+                return .mustPause("\(bound.displayName): \(issue)")
+            }
+            let live: AgentWorkflowInstance
+            do {
+                live = try await liveActiveSession(candidate)
+            } catch is AgentWorkflowInspectionUnavailable {
+                return .transientUnavailable("Waiting for \(bound.displayName) inspection after Host restart.")
+            } catch {
+                return .mustPause("\(bound.displayName): \(error.localizedDescription)")
+            }
+            guard
+                live.matchesProcess(bound),
+                !live.conversationID.isEmpty,
+                bound.conversationID.isEmpty || bound.conversationID == live.conversationID
+                    || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: live.pluginID),
+                live.capabilityIssue == nil else {
+                return .mustPause("\(bound.displayName)'s active session changed before delivery was confirmed. Verify its terminal before continuing; nothing was resent.")
+            }
+            guard let plugin = await provider(live.pluginID) else {
+                return .mustPause("\(bound.displayName)'s workflow plugin is unavailable after Host restart.")
+            }
+            let prompt = invocation.submissionText(pluginID: live.pluginID)
+            let turn: PluginWorkflowTurn
+            var snapshot: AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot
+            var verifiedNativeStart: AgentWorkflowTranscriptFile.SubmissionBoundary?
+            if let receipt {
+                guard receipt.conversationID == live.conversationID else {
+                    return .mustPause("\(bound.displayName)'s conversation no longer matches its saved submission receipt. Nothing was resent.")
+                }
+                turn = receipt.turn
+                let anchor = receipt.originalSubmissionStart.map {
+                    AgentWorkflowTranscriptFile.SubmissionAnchor(
+                        turnID: turn.nativeTurnID,
+                        boundary: $0,
+                        hookStartedAt: receipt.submittedHookStartedAt
+                    )
+                }
+                do {
+                    let reader = try await readers.reader(
+                        turn: turn, instance: live, prompt: prompt, provider: plugin, anchor: anchor, forDelivery: true
+                    )
+                    guard let proof = try await reader.verifyDelivery(turn, input: prompt) else {
+                        return .transientUnavailable("Waiting for \(bound.displayName)'s native transcript to record the submitted turn.")
+                    }
+                    if let expectedStart = receipt.originalSubmissionStart {
+                        guard let actual = proof.nativeStart, expectedStart.identifies(actual) else {
+                            return .mustPause("\(bound.displayName)'s native transcript no longer matches its saved submission receipt. Nothing was resent.")
+                        }
+                    }
+                    snapshot = proof.snapshot
+                    verifiedNativeStart = receipt.originalSubmissionStart ?? proof.nativeStart
+                } catch CocoaError.fileNoSuchFile {
+                    return .transientUnavailable("Waiting for \(bound.displayName)'s native transcript file.")
+                } catch {
+                    return .mustPause("\(bound.displayName): Could not verify the saved submission receipt (\(error.localizedDescription)). Nothing was resent.")
+                }
+            } else {
+                guard archive.earlyCompletions?[invocation.id]?.isEmpty != false else {
+                    return .transientUnavailable("Waiting for early completion evidence on \(bound.displayName) to settle.")
+                }
+                do {
+                    guard let path = try await transcriptPath(live) else {
+                        return .mustPause("\(bound.displayName): No verified native transcript is available to confirm delivery after Host restart. Nothing was resent.")
+                    }
+                    let file = try AgentWorkflowTranscriptFile(
+                        path: path,
+                        parser: plugin.workflowTranscript(
+                            conversationID: live.conversationID, nativeTurnID: "", prompt: prompt, candidate: ""
+                        )
+                    )
+                    guard let proof = try await file.findSubmission(prompt: prompt, notBefore: invocation.createdAt, path: path) else {
+                        return .mustPause("\(bound.displayName): The original task input was not confirmed in the native transcript after Host restart. Verify its terminal before continuing; nothing was resent.")
+                    }
+                    turn = proof.turn
+                    snapshot = proof.snapshot
+                    verifiedNativeStart = proof.nativeStart
+                } catch {
+                    return .mustPause("\(bound.displayName): Could not verify whether the task reached the native transcript (\(error.localizedDescription)). Nothing was resent.")
+                }
+            }
+            guard !turn.nativeTurnID.isEmpty, !turn.transcriptPath.isEmpty else {
+                return .mustPause("\(bound.displayName): Missing verified native turn metadata. Nothing was resent.")
+            }
+            guard !(await store.isConversationSuperseded(for: live, expectedTurnID: turn.nativeTurnID, expectedPath: turn.transcriptPath)) else {
+                return .mustPause("\(bound.displayName)'s conversation was superseded by a newer turn during Host restart. Nothing was resent.")
+            }
+            let parser = plugin.workflowTranscript(
+                conversationID: live.conversationID, nativeTurnID: turn.nativeTurnID, prompt: prompt, candidate: ""
+            )
+            if !parser.startMarkers.isEmpty {
+                do {
+                    let ownershipFile = try AgentWorkflowTranscriptFile(path: turn.transcriptPath, parser: parser)
+                    guard
+                        case let .intact(hasLaterTurns) = try await ownershipFile.verifyBackgroundTurnOwnership(
+                            of: turn,
+                            hookStartedAt: receipt?.submittedHookStartedAt,
+                            nativeStart: verifiedNativeStart
+                        ),
+                        allowMultiTurn || !hasLaterTurns,
+                        let verifiedSnapshot = await ownershipFile.verifiedSnapshot(at: turn.transcriptPath) else {
+                        return .mustPause("\(bound.displayName)'s turn was superseded or invalidated during Host restart. Nothing was resent.")
+                    }
+                    snapshot = verifiedSnapshot
+                } catch {
+                    return .mustPause("\(bound.displayName): Could not verify turn ownership in the native transcript. Nothing was resent.")
+                }
+            }
+            if let native = plugin as? any AgentNativeReplyVerifying {
+                let intact = (try? await native.verifyLiveTurnIntact(
+                    conversationID: live.conversationID,
+                    nativeTurnID: turn.nativeTurnID,
+                    transcriptPath: turn.transcriptPath,
+                    allowIdle: allowMultiTurn
+                ))
+                if intact == false {
+                    return .mustPause("\(bound.displayName)'s native turn could not be confirmed active after Host restart. Check its terminal before continuing; nothing was resent.")
+                }
+            }
+            let sessionGuard = await makeActiveSessionCommitGuard(for: live)
+            let nativeVerifier = plugin as? any AgentNativeReplyVerifying
+            let expectedConversationID = live.conversationID
+            let expectedTurnID = turn.nativeTurnID
+            let expectedPath = turn.transcriptPath
+            let verifyAtCommit: @Sendable () -> Bool = {
+                guard sessionGuard() else { return false }
+                return nativeVerifier?.isLiveTurnIntactSync(
+                    conversationID: expectedConversationID,
+                    nativeTurnID: expectedTurnID,
+                    transcriptPath: expectedPath,
+                    allowIdle: allowMultiTurn
+                ) ?? true
+            }
+            let confirmed = AgentWorkflowExecution.ConfirmedRestartSubmission(
+                invocationID: invocation.id,
+                instance: live,
+                turn: turn,
+                allowFirstConversationBinding: bound.conversationID.isEmpty || bound.conversationID != live.conversationID
+            )
+            return .liveTurn(.init(
+                turn: turn,
+                bound: bound,
+                writer: live,
+                expectedReceipt: receipt,
+                transcriptSnapshot: snapshot,
+                confirmedSubmission: confirmed,
+                verifyAtCommit: verifyAtCommit
+            ))
+        }
+
+        // Branch C: Accepted non-background live turn (`nativeTurnID != nil`).
+        // Covers normal single-turn, explicit multi-turn, and accepted protected approval steps.
+        guard
+            let turnID = invocation.resultTurnID, !turnID.isEmpty,
+            let path = invocation.resultTranscriptPath, !path.isEmpty else {
+            return .mustPause("\(bound.displayName): No verified native transcript path is available to resume monitoring after Host restart. Nothing was resent.")
+        }
+        guard !originalProcessHasExited(bound) else {
+            return .mustPause("\(bound.displayName)'s original process exited while Host restarted. Check its terminal before continuing; nothing was resent.")
+        }
+        guard let candidate = archive.instances.first(where: { $0.matchesBinding(bound) }) else {
+            if archive.instances.contains(where: { $0.agentID == bound.agentID }) {
+                return .mustPause("\(bound.displayName)'s process or conversation changed during Host restart. Check its terminal before continuing; nothing was resent.")
+            }
+            return .transientUnavailable("Waiting for \(bound.displayName) to appear after Host restart.")
+        }
+        if let issue = candidate.capabilityIssue {
+            return .mustPause("\(bound.displayName): \(issue)")
+        }
+        let live: AgentWorkflowInstance
+        do {
+            live = try await liveActiveSession(candidate)
+        } catch is AgentWorkflowInspectionUnavailable {
+            return .transientUnavailable("Waiting for \(bound.displayName) inspection after Host restart.")
+        } catch {
+            return .mustPause("\(bound.displayName): \(error.localizedDescription)")
+        }
+        guard live.matchesBinding(bound), live.capabilityIssue == nil else {
+            return .mustPause("\(bound.displayName)'s active session changed during Host restart. Check its terminal before continuing; nothing was resent.")
+        }
+        guard let plugin = await provider(live.pluginID) else {
+            return .mustPause("\(bound.displayName)'s workflow plugin is unavailable after Host restart.")
+        }
+        let turn = PluginWorkflowTurn(nativeTurnID: turnID, transcriptPath: path)
+        guard !(await store.isConversationSuperseded(for: live, expectedTurnID: turnID, expectedPath: path)) else {
+            return .mustPause("\(bound.displayName)'s conversation was superseded by a newer turn during Host restart. Check its terminal before continuing; nothing was resent.")
+        }
+        let prompt = invocation.stepTurn?.prompt ?? invocation.submissionText(pluginID: live.pluginID)
+        let boundary = receipt.flatMap {
+            invocation.isOriginalDelivery(turn, receipt: $0, pluginID: live.pluginID)
+                ? $0.originalSubmissionStart : $0.selectedSubmission?.nativeStart
+        }
+        let hookStartedAt = receipt?.selectedSubmission?.submittedAt ?? receipt?.submittedHookStartedAt
+        let anchor = boundary.map {
+            AgentWorkflowTranscriptFile.SubmissionAnchor(turnID: turnID, boundary: $0, hookStartedAt: hookStartedAt)
+        }
+        var snapshot: AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot
+        do {
+            let reader = try await readers.reader(
+                turn: turn, instance: live, prompt: prompt, provider: plugin, anchor: anchor, forDelivery: true
+            )
+            guard let input = try await reader.verifyDelivery(turn, input: prompt) else {
+                return .mustPause("\(bound.displayName)'s original task input could not be verified in the native transcript after Host restart. Nothing was resent.")
+            }
+            if let boundary {
+                guard let actual = input.nativeStart, boundary.identifies(actual) else {
+                    return .mustPause("\(bound.displayName)'s native transcript no longer matches its original submission boundary. Nothing was resent.")
+                }
+            }
+            snapshot = input.snapshot
+            let parser = plugin.workflowTranscript(
+                conversationID: live.conversationID, nativeTurnID: turnID, prompt: prompt, candidate: ""
+            )
+            if !parser.startMarkers.isEmpty {
+                let ownershipFile = try AgentWorkflowTranscriptFile(path: path, parser: parser)
+                guard
+                    case let .intact(hasLaterTurns) = try await ownershipFile.verifyBackgroundTurnOwnership(
+                        of: turn,
+                        hookStartedAt: hookStartedAt,
+                        nativeStart: boundary ?? input.nativeStart
+                    ),
+                    allowMultiTurn || !hasLaterTurns,
+                    let verifiedSnapshot = await ownershipFile.verifiedSnapshot(at: path) else {
+                    return .mustPause("\(bound.displayName)'s turn was superseded or invalidated during Host restart. Check its terminal before continuing; nothing was resent.")
+                }
+                snapshot = verifiedSnapshot
+            }
+            let outcomeFile = try AgentWorkflowTranscriptFile(path: path, parser: parser)
+            if let (outcome, _) = try await outcomeFile.verifiedOutcome(for: input, hasStop: false) {
+                switch outcome {
+                case .failed, .interrupted:
+                    return .mustPause("\(bound.displayName)'s native turn failed or was interrupted during Host restart. Check its terminal before continuing; nothing was resent.")
+                case .succeeded:
+                    if !allowMultiTurn {
+                        return .transientUnavailable("Waiting for \(bound.displayName)'s completed native reply to settle.")
+                    }
+                case nil:
+                    break
+                }
+            }
+        } catch {
+            return .mustPause("\(bound.displayName): Could not verify the native transcript after Host restart (\(error.localizedDescription)). Nothing was resent.")
+        }
+        if let native = plugin as? any AgentNativeReplyVerifying {
+            let intact = (try? await native.verifyLiveTurnIntact(
+                conversationID: live.conversationID,
+                nativeTurnID: turnID,
+                transcriptPath: path,
+                allowIdle: allowMultiTurn
+            ))
+            if intact == false {
+                return .mustPause("\(bound.displayName)'s native turn could not be confirmed active after Host restart. Check its terminal before continuing; nothing was resent.")
+            }
+        }
+        guard snapshot.isCurrent else {
+            return .transientUnavailable("Waiting for \(bound.displayName)'s native transcript to stabilize.")
+        }
+        let sessionGuard = await makeActiveSessionCommitGuard(for: live)
+        let nativeVerifier = plugin as? any AgentNativeReplyVerifying
+        let expectedConversationID = live.conversationID
+        let verifyAtCommit: @Sendable () -> Bool = {
+            guard sessionGuard() else { return false }
+            return nativeVerifier?.isLiveTurnIntactSync(
+                conversationID: expectedConversationID,
+                nativeTurnID: turnID,
+                transcriptPath: path,
+                allowIdle: allowMultiTurn
+            ) ?? true
+        }
+        return .liveTurn(.init(
+            turn: turn,
+            bound: bound,
+            writer: live,
+            expectedReceipt: receipt,
+            transcriptSnapshot: snapshot,
+            confirmedSubmission: nil,
+            verifyAtCommit: verifyAtCommit
+        ))
+    }
+
     /// Re-synchronizes ingress and re-verifies live identity, receipt, and active
     /// native background evidence immediately before handing off to `store.resume`.
     package func verifyActiveBackgroundMonitoringBeforeCommit(
@@ -512,7 +1015,7 @@ package struct AgentWorkflowResultRecovery: Sendable {
             latestRun.controlRevision == run.controlRevision,
             latestRun.status == .paused,
             let latestCall = latestRun.invocations.first(where: { $0.id == invocation.id }),
-            latestCall.status == .uncertain,
+            [.uncertain, .running].contains(latestCall.status),
             latestCall.round == latestRun.round,
             latestCall.resultTurnID == turn.nativeTurnID,
             latestCall.resultTranscriptPath == turn.transcriptPath,
@@ -553,25 +1056,7 @@ package struct AgentWorkflowResultRecovery: Sendable {
             ) else {
             throw AgentWorkflowError("The workflow changed. Reload before continuing.")
         }
-        let sessionCommitGuard: @Sendable () -> Bool = if let activeSessionCommitGuard {
-            await activeSessionCommitGuard(live)
-        } else {
-            {
-                if live.pluginID == "antigravity" {
-                    @Dependency(AntigravityProcessSessionClient.self) var antigravity
-                    switch antigravity.livePresenceAtLaunch(String(live.processID), live.processRuntimeID, nil) {
-                    case let .verified(liveID, _):
-                        return liveID.caseInsensitiveCompare(live.conversationID) == .orderedSame
-                    case .absent,
-                         .unknown:
-                        return false
-                    case .unavailable:
-                        return true
-                    }
-                }
-                return true
-            }
-        }
+        let sessionCommitGuard = await makeActiveSessionCommitGuard(for: live)
         let expectedConversationID = latestBound.conversationID
         let expectedTurnID = turn.nativeTurnID
         let expectedPath = turn.transcriptPath
@@ -609,6 +1094,37 @@ package struct AgentWorkflowResultRecovery: Sendable {
             guard call.round == run.round, resolved[call.id] == .verifiable else { return nil }
             return call.id
         }
+    }
+
+    /// Classifies transient network / Relay / offline RPC errors from `verifyRemoteCandidate`
+    /// so they retry verification instead of marking an already-succeeded Agent step `.failed`.
+    package static func isTransientRemoteVerificationError(_ error: any Error) -> Bool {
+        if error is AgentWorkflowInspectionUnavailable || error is URLError {
+            return true
+        }
+        if let relayError = error as? ViewerRelayClientError {
+            switch relayError {
+            case .notConnected, .timeout, .transportFailed:
+                return true
+            case .commandFailed:
+                break
+            }
+        }
+        let message = error.localizedDescription.lowercased()
+        if
+            message.contains("offline")
+            || message.contains("not paired")
+            || message.contains("disconnected")
+            || message.contains("not connected")
+            || message.contains("shutting down")
+            || message.contains("relay transport failed")
+            || message.contains("unable to send relay message") {
+            return true
+        }
+        return AgentWorkflowRetryPolicy.matchingRule(
+            error.localizedDescription,
+            configuration: AgentWorkflowRetryConfiguration(enabledRules: [.connection, .timeout, .temporaryService, .rateLimit])
+        ) != nil
     }
 
     package func recover(_ original: AgentWorkflowRun) async throws -> AgentWorkflowRun {
@@ -739,9 +1255,9 @@ package struct AgentWorkflowResultRecovery: Sendable {
                 && !run.definition.requiresApproval(invocation.nodeID)
                 && invocation.interruptedTurnID == nil
                 && [.uncertain, .running].contains(invocation.status)
-            // Operator pause keeps accepted work running. Continue can check a
-            // missing Stop without first forcing the delivery into uncertainty.
-            let missingStop = original.automaticRetrySuppressed == true && !needsAcceptance
+            // Operator pause keeps accepted work running. Continue (or restart recovery)
+            // can check a missing Stop without first forcing the delivery into uncertainty.
+            let missingStop = (original.automaticRetrySuppressed == true || original.restartRecoveryPending == true) && !needsAcceptance
                 && completion == nil && invocation.interruptedTurnID == nil && invocation.hasAskedQuestion != true
             guard
                 invocation.status == .uncertain || (invocation.status == .awaitingAcceptance && receipt != nil) || receipt?.needsResultRecovery == true || knownFailure || knownInterruption || missingStop,
@@ -801,9 +1317,16 @@ package struct AgentWorkflowResultRecovery: Sendable {
                 result = nil
             } else if case let .succeeded(answer) = outcome {
                 do {
-                    candidateVerified = try await run.verifyCandidateResult(answer, fromNode: invocation.nodeID, invocationID: invocation.id)
+                    candidateVerified = try await run.verifyCandidateResult(
+                        answer, fromNode: invocation.nodeID, invocationID: invocation.id,
+                        verifyRemote: verifyRemoteCandidate
+                    )
                     result = outcome
                 } catch {
+                    if Self.isTransientRemoteVerificationError(error),
+                       run.hasRemoteCandidatePublisher(fedBy: invocation.nodeID) {
+                        throw AgentWorkflowInspectionUnavailable()
+                    }
                     result = .failed(error.localizedDescription)
                 }
             } else {

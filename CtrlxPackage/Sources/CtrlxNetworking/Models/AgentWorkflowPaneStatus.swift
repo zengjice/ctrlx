@@ -21,6 +21,7 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
     public let waitingForBackgroundWork: Bool?
     public let requiresApproval: Bool?
     public let canCheckStalledProgress: Bool?
+    public let isRestartRecovering: Bool?
 
     public init(
         run: AgentWorkflowRun,
@@ -56,9 +57,11 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
         self.canCheckStalledProgress = isStalled
             ? matchingStalled.contains(where: { run.canCheckProgress(for: $0) })
             : nil
-        self.needsAttention = needsAttention || awaiting || isStalled
+        let isRecovering = run.status == .paused && run.restartRecoveryPending == true
+        self.isRestartRecovering = isRecovering ? true : nil
+        self.needsAttention = isRecovering ? false : (needsAttention || awaiting || isStalled)
         let current = run.invocations.filter { $0.round == run.round }
-        self.canContinueInterruptedStep = run.status == .paused && current.contains { call in
+        self.canContinueInterruptedStep = run.status == .paused && !isRecovering && current.contains { call in
             !run.definition.requiresApproval(call.nodeID)
                 && call.status == .running && call.interruptedTurnID != nil && call.interruptionResumeRequested != true
                 && (paneID == nil || run.instance(for: call)?.workspacePane.paneID == paneID)
@@ -97,7 +100,12 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
             } else {
                 status == .finishing ? "Finishing" : "Running"
             }
-        case .paused: needsAttention ? "Needs attention" : "Paused"
+        case .paused:
+            if isRestartRecovering == true {
+                "Recovering"
+            } else {
+                needsAttention ? "Needs attention" : "Paused"
+            }
         case .completed: "Completed"
         case .ended: "Ended"
         }

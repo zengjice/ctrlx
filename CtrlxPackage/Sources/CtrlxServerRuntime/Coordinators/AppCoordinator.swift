@@ -1274,6 +1274,9 @@
             await setupConnectedViewerManager()
             reconcilePendingArchivesAfterStartup()
             workspaceAgentDiscoveryComplete = true
+            if let agentWorkflowService {
+                Task { await agentWorkflowService.markHostStartupReady() }
+            }
             await handleOrbieStartupFolderTrust()
             // Start update triggers only now: setupConnectedViewerManager's
             // initial refreshPanes/detectAgentPanes pass has populated the pane
@@ -1286,6 +1289,9 @@
             startAgentCLICheck()
             await setupViewerConnectionManager()
             await autoConnectIfConfigured()
+            if let agentWorkflowService {
+                Task { await agentWorkflowService.notifyStartupConnectivityReady() }
+            }
 
             // Probe whether the user's rc files clobber CtrlX's `$VISUAL`
             // (issue #591). Detached so the ~1–10s probe never blocks launch; any
@@ -1812,11 +1818,12 @@
                     }
                 }
             )
-            ingressSocketServer = server
             do {
                 try await server.start()
+                ingressSocketServer = server
                 logger.info("Plugin ingress socket listening at \(paths.ingressSocketPath.path)")
             } catch {
+                ingressSocketServer = nil
                 logger.error("Failed to start plugin ingress socket: \(error)")
             }
 
@@ -1833,6 +1840,10 @@
                     seedE2EDeterministicProjects()
                 }
             #endif
+        }
+
+        package var isAgentIngressReady: Bool {
+            ingressSocketServer != nil
         }
 
         package func synchronizeAgentIngress() async throws {

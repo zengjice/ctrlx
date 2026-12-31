@@ -75,7 +75,7 @@ package actor AgentWorkflowAutoResume {
     }
 
     private nonisolated static func failures(in run: AgentWorkflowRun) -> [AgentWorkflowInvocation]? {
-        guard run.status == .paused, run.pendingApproval == nil, !run.hasUnresolvedApprovedAction, run.automaticRetrySuppressed != true else { return nil }
+        guard run.status == .paused, run.restartRecoveryPending != true, run.pendingApproval == nil, !run.hasUnresolvedApprovedAction, run.automaticRetrySuppressed != true else { return nil }
         var latest: [UUID: UUID] = [:]
         for call in run.invocations where call.round == run.round && run.activeNodeIDs.contains(call.nodeID) {
             latest[call.nodeID] = call.id

@@ -820,13 +820,17 @@ struct AgentWorkflowServiceTests {
         case "end": _ = try await f.service.end(runID: run.id, expectedRevision: failed.revision)
         case "expired": clock.withValue { $0 = $0.addingTimeInterval(3_601) }
         case "restart":
-            let restarted = AgentWorkflowStore(fileURL: await f.store.fileURL, hostID: run.definition.hostID)
-            let service = AgentWorkflowService(store: restarted, scan: { _ in await f.backend.observations }, schedule: { _ in Issue.record("Restart must require manual Continue") }, now: { clock.value }, retryConfiguration: { configuration })
+            let restarted = AgentWorkflowStore(fileURL: f.store.fileURL, hostID: run.definition.hostID)
+            let beforeCheck = try #require(try await restarted.snapshot().runs.first)
+            #expect(beforeCheck.status == .paused)
+            #expect(beforeCheck.issue == "Connection failed")
+            #expect(beforeCheck.restartRecoveryPending == nil)
+            let service = AgentWorkflowService(store: restarted, scan: { _ in await f.backend.observations }, schedule: { _ in Issue.record("Restart without inputGate must require manual Continue") }, now: { clock.value }, retryConfiguration: { configuration })
+            try await service.checkActiveRuns()
             clock.withValue { $0 = $0.addingTimeInterval(300) }
             try await service.checkActiveRuns()
-            try await service.checkActiveRuns()
             #expect(try await restarted.snapshot().runs[0].status == .paused)
-            #expect(try await restarted.snapshot().runs[0].issue?.contains("Host restarted") == true)
+            #expect(try await restarted.snapshot().runs[0].automaticRetrySuppressed == true)
             return
         default: break
         }
@@ -887,8 +891,9 @@ struct AgentWorkflowServiceTests {
         let call = try #require(accepted.invocations.first)
         let store: AgentWorkflowStore
         if restart {
-            store = AgentWorkflowStore(fileURL: await f.store.fileURL, hostID: run.definition.hostID)
-            _ = try await store.snapshot()
+            store = AgentWorkflowStore(fileURL: f.store.fileURL, hostID: run.definition.hostID, inputGate: AgentWorkflowInputGate())
+            let restored = try #require(try await store.snapshot().runs.first)
+            #expect(restored.restartRecoveryPending == true && restored.automaticRetrySuppressed == nil)
         } else {
             store = f.store
             _ = try await f.service.pause(runID: run.id, expectedRevision: accepted.revision)
@@ -901,12 +906,20 @@ struct AgentWorkflowServiceTests {
         try await service.checkActiveRuns()
         clock.withValue { $0 = $0.addingTimeInterval(300) }
         try await service.checkActiveRuns()
-        let paused = try await store.snapshot().runs[0]
-        #expect(paused.status == .paused && paused.issue == "Connection failed" && paused.automaticRetrySuppressed == true)
-        #expect(scheduled.value.isEmpty)
-        let resumed = try await service.resume(runID: run.id, expectedRevision: paused.revision)
-        #expect(resumed.status == .running && resumed.automaticRetrySuppressed == nil)
-        #expect(scheduled.value == [run.id])
+        if restart {
+            // D3: A newly discovered transient failure during restart recovery keeps
+            // automatic retry eligibility (separate from temporary recovery isolation).
+            let retried = try await store.snapshot().runs[0]
+            #expect(retried.status == .running && retried.restartRecoveryPending == nil && retried.automaticRetrySuppressed == nil)
+            #expect(scheduled.value == [run.id])
+        } else {
+            let paused = try await store.snapshot().runs[0]
+            #expect(paused.status == .paused && paused.issue == "Connection failed" && paused.automaticRetrySuppressed == true)
+            #expect(scheduled.value.isEmpty)
+            let resumed = try await service.resume(runID: run.id, expectedRevision: paused.revision)
+            #expect(resumed.status == .running && resumed.automaticRetrySuppressed == nil)
+            #expect(scheduled.value == [run.id])
+        }
     }
 
     @Test(arguments: ["busy", "draft", "awaitingHuman", "unavailable", "replacement"])

@@ -558,7 +558,10 @@ extension AgentWorkflowEndpoint {
         guard let state = current.run else { throw AgentWorkflowError("The Host did not return this workflow.") }
         guard !state.summary.status.isTerminal else { return state }
         // Keep the clicked intent and run identity when another operator changes state.
-        if (state.summary.status == .paused) == paused {
+        // A restart-recovering run stores `.paused` with `isRestartRecovering == true`;
+        // clicking Pause must still send `.pause`, while Continue must not bypass recovery.
+        let isOperatorPaused = state.summary.status == .paused && state.summary.isRestartRecovering != true
+        if isOperatorPaused == paused {
             return state
         }
         if state.summary.requiresActionReview {
