@@ -781,7 +781,7 @@
                     #expect(part == .result)
                     response.text = .init(text: "Succeeded", nextOffset: nil, totalBytes: 9)
                 case .invocations:
-                    var history = oldHistory
+                    var history = servedRun.invocations.map(AgentWorkflowInvocationSummary.init)
                     if holdHistory {
                         let index = waiting.count
                         history = await withCheckedContinuation { waiting.append($0) }
@@ -823,6 +823,9 @@
             servedRun = newer
             _ = try press(#require(element("workflow-run-refresh", in: window)))
             try await waitUntil("Newer history request") { waiting.count == 2 }
+            // Keep waiting[0] held for the late-arrival check while allowing any follow-up
+            // revision-consistency `.invocations` read for `newer` to complete immediately.
+            holdHistory = false
             release(1, history: newHistory)
             try await waitUntil("Newer history displayed") { element(newIdentifier, in: window) != nil }
             if newerFirst {

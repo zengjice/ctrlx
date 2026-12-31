@@ -882,6 +882,8 @@ struct AgentWorkflowRunView: View {
             }
             syncInlineRoundLimit(with: updated, force: !hadState || updated.summary.status != .paused)
             var invocations = try await invocationsTask
+            try Task.checkCancellation()
+            guard !changing, continuePrompt == nil, updated.summary.revision >= (state?.summary.revision ?? 0) else { return }
             let invocationsByID = Dictionary(invocations.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
             let historyMayLagRun = (previousRevision != nil && updated.summary.revision != previousRevision)
                 || updated.nodes.contains { node in
