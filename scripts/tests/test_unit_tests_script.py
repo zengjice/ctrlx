@@ -93,6 +93,8 @@ with open(os.environ["CTRLX_TEST_HELPER_LOG"], "a", encoding="utf-8") as handle:
         "arguments": args,
         "dyld_framework": os.environ.get("DYLD_FRAMEWORK_PATH", ""),
         "dyld_library": os.environ.get("DYLD_LIBRARY_PATH", ""),
+        "lease_id": os.environ.get("CTRLX_BUILD_LEASE_ID", ""),
+        "target_phase_env": os.environ.get("_CTRLX_UNIT_TESTS_TARGET_PHASE", ""),
     }) + "\\n")
 
 status_map = json.loads(os.environ.get("CTRLX_TEST_HELPER_STATUS_MAP", "{}"))
@@ -223,7 +225,7 @@ sys.exit(rc)
             if key in self.environment:
                 queue_env[key] = ""
 
-        # 1. --target mode wraps `swift build` with workspace-key == project root (even though invoked from parent dir!).
+        # 1. --target mode wraps build + test under ONE lease with workspace-key == project root (even though invoked from parent dir!).
         res_target = self.run_script("--target", "CtrlxNetworkingTests", extra_env=queue_env)
         self.assertEqual(res_target.returncode, 0, res_target.stderr)
         records = self.read_jsonl(queue_log)
@@ -232,7 +234,9 @@ sys.exit(rc)
         self.assertIn("--fallback-if-unavailable", records[0]["wrapper_args"])
         ws_idx = records[0]["wrapper_args"].index("--workspace-key")
         self.assertEqual(records[0]["wrapper_args"][ws_idx + 1], str(self.root.resolve()))
-        self.assertEqual(records[0]["command"][:4], ["swift", "build", "--target", "CtrlxNetworkingTests"])
+        label_idx = records[0]["wrapper_args"].index("--label")
+        self.assertEqual(records[0]["wrapper_args"][label_idx + 1], "unit-tests (CtrlxNetworkingTests)")
+        self.assertEqual(records[0]["command"][:2], ["bash", str(self.root / "scripts/unit-tests.sh")])
 
         # 2. Default mode wraps `swift test` when not `--skip-build`.
         queue_log.unlink()
@@ -242,14 +246,177 @@ sys.exit(rc)
         self.assertEqual(len(records_default), 1)
         self.assertEqual(records_default[0]["command"][:2], ["swift", "test"])
 
-        # 3. --skip-build MUST NOT invoke the build queue wrapper (both --target and default mode).
+        # 3. --skip-build MUST NOT invoke the build queue wrapper (single/multi --target and default mode).
         queue_log.unlink()
         res_skip = self.run_script("--skip-build", "--target", "CtrlxNetworkingTests", extra_env=queue_env)
         self.assertEqual(res_skip.returncode, 0, res_skip.stderr)
         self.assertEqual(self.read_jsonl(queue_log), [])
+        self.prebuild_bundle("CtrlxCommonTests")
+        res_skip_multi = self.run_script(
+            "--skip-build",
+            "--target", "CtrlxNetworkingTests",
+            "--target", "CtrlxCommonTests",
+            extra_env=queue_env,
+        )
+        self.assertEqual(res_skip_multi.returncode, 0, res_skip_multi.stderr)
+        self.assertEqual(self.read_jsonl(queue_log), [])
         res_skip_default = self.run_script("--skip-build", "--", "--filter", "SomeSuite", extra_env=queue_env)
         self.assertEqual(res_skip_default.returncode, 0, res_skip_default.stderr)
         self.assertEqual(self.read_jsonl(queue_log), [])
+
+    def test_target_mode_holds_single_lease_across_build_and_tests_and_respects_compiler_jobs(self):
+        queue_log = self.root / "ctrlx-build-queue-multi.jsonl"
+        fake_sock = self.root / "fake-ctrlx-multi.sock"
+        fake_sock.write_text("sock")
+        fake_cli = self.root / "test-tools/fake-ctrlx-multi"
+        fake_cli.write_text(
+            '''#!/usr/bin/env python3
+import json, os, subprocess, sys
+args = sys.argv[1:]
+if args == ["build", "run", "--help"]:
+    print("USAGE: ctrlx build run [--fallback-if-unavailable] -- <command...>")
+    sys.exit(0)
+sep = args.index("--")
+env = dict(os.environ)
+env["CTRLX_BUILD_LEASE_ID"] = "lease-multi-1"
+env["CTRLX_BUILD_JOBS"] = "6"
+with open(os.environ["CTRLX_TEST_QUEUE_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({
+        "event": "acquire",
+        "wrapper_args": args[:sep],
+        "command": args[sep + 1:],
+        "lock_fd_open": os.environ.get("CTRLX_BUILD_LOCK_FD") is not None,
+    }) + "\\n")
+rc = subprocess.run(args[sep + 1:], env=env).returncode
+with open(os.environ["CTRLX_TEST_QUEUE_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({"event": "release", "rc": rc}) + "\\n")
+sys.exit(rc)
+''',
+            encoding="utf-8",
+        )
+        fake_cli.chmod(0o755)
+        queue_env = {
+            "CTRLX_BUILD_QUEUE": "1",
+            "CTRLX_BUILD_CLI": str(fake_cli),
+            "CTRLX_SOCKET": str(fake_sock),
+            "CTRLX_TEST_QUEUE_LOG": str(queue_log),
+        }
+        for key in ("CTRLX_BUILD_LEASE_ID", "CTRLX_BUILD_JOBS", "XCODE_VERSION_ACTUAL"):
+            if key in self.environment:
+                queue_env[key] = ""
+
+        # 1. Multiple --target values acquire ONE lease covering BOTH builds and tests,
+        #    forward CTRLX_BUILD_JOBS as -j 6, and do not duplicate outer banners.
+        res = self.run_script(
+            "--target", "CtrlxNetworkingTests",
+            "--target", "CtrlxCommonTests",
+            "--", "--skip-update",
+            extra_env=queue_env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        q_records = self.read_jsonl(queue_log)
+        acquires = [r for r in q_records if r["event"] == "acquire"]
+        releases = [r for r in q_records if r["event"] == "release"]
+        self.assertEqual(len(acquires), 1)
+        self.assertEqual(len(releases), 1)
+        self.assertEqual(releases[0]["rc"], 0)
+        self.assertTrue(acquires[0]["lock_fd_open"])
+        label_idx = acquires[0]["wrapper_args"].index("--label")
+        self.assertEqual(acquires[0]["wrapper_args"][label_idx + 1], "unit-tests (CtrlxNetworkingTests CtrlxCommonTests)")
+        ws_idx = acquires[0]["wrapper_args"].index("--workspace-key")
+        self.assertEqual(acquires[0]["wrapper_args"][ws_idx + 1], str(self.root.resolve()))
+
+        swift_calls = self.read_jsonl(self.log)
+        self.assertEqual(len(swift_calls), 2)
+        for call, target in zip(swift_calls, ("CtrlxNetworkingTests", "CtrlxCommonTests")):
+            self.assertEqual(
+                call["arguments"][:6],
+                ["build", "--target", target, "--build-system", "swiftbuild", "--disable-index-store"],
+            )
+            self.assertIn("-j", call["arguments"])
+            j_idx = call["arguments"].index("-j")
+            self.assertEqual(call["arguments"][j_idx + 1], "6")
+            self.assertIn("--skip-update", call["arguments"])
+        helper_calls = self.read_jsonl(self.helper_log)
+        self.assertEqual([c["target"] for c in helper_calls], ["CtrlxNetworkingTests", "CtrlxCommonTests"])
+        self.assertTrue(all(c["lease_id"] == "lease-multi-1" for c in helper_calls))
+        self.assertTrue(all(c["target_phase_env"] == "" for c in helper_calls))
+        self.assertEqual(res.stdout.count(">>> Running unit tests for target(s):"), 1)
+        self.assertEqual(res.stdout.count("All unit tests passed."), 1)
+
+        # 2. Single --target also holds the lease across both build and test and forwards CTRLX_BUILD_JOBS.
+        queue_log.unlink()
+        self.log.unlink()
+        self.helper_log.unlink()
+        res_single = self.run_script("--target", "CtrlxNetworkingTests", extra_env=queue_env)
+        self.assertEqual(res_single.returncode, 0, res_single.stderr)
+        self.assertEqual(len([r for r in self.read_jsonl(queue_log) if r["event"] == "acquire"]), 1)
+        single_swift = self.read_jsonl(self.log)
+        self.assertEqual(len(single_swift), 1)
+        self.assertIn("-j", single_swift[0]["arguments"])
+        self.assertEqual(single_swift[0]["arguments"][single_swift[0]["arguments"].index("-j") + 1], "6")
+        single_helpers = self.read_jsonl(self.helper_log)
+        self.assertEqual(len(single_helpers), 1)
+        self.assertEqual(single_helpers[0]["lease_id"], "lease-multi-1")
+
+        # 3. Explicit --jobs overrides CTRLX_BUILD_JOBS without adding a duplicate -j.
+        queue_log.unlink()
+        self.log.unlink()
+        self.helper_log.unlink()
+        res_explicit = self.run_script(
+            "--target", "CtrlxNetworkingTests",
+            "--target", "CtrlxCommonTests",
+            "--", "--jobs", "2",
+            extra_env=queue_env,
+        )
+        self.assertEqual(res_explicit.returncode, 0, res_explicit.stderr)
+        self.assertEqual(len([r for r in self.read_jsonl(queue_log) if r["event"] == "acquire"]), 1)
+        for call in self.read_jsonl(self.log):
+            self.assertNotIn("-j", call["arguments"])
+            j_idx = call["arguments"].index("--jobs")
+            self.assertEqual(call["arguments"][j_idx + 1], "2")
+
+        # 4. Build failure stops immediately inside the single lease and skips tests.
+        queue_log.unlink()
+        self.log.unlink()
+        self.helper_log.unlink()
+        native = self.file("CtrlxPackage/.build/arm64-apple-macosx/debug/object.o")
+        res_fail = self.run_script(
+            "--target", "CtrlxNetworkingTests",
+            "--target", "CtrlxCommonTests",
+            "--target", "StopFinalityEvaluations",
+            build_status_map={"CtrlxNetworkingTests": 0, "CtrlxCommonTests": 4, "StopFinalityEvaluations": 0},
+            extra_env=queue_env,
+        )
+        self.assertEqual(res_fail.returncode, 4, res_fail.stderr)
+        q_fail = self.read_jsonl(queue_log)
+        self.assertEqual(len([r for r in q_fail if r["event"] == "acquire"]), 1)
+        self.assertEqual([r["rc"] for r in q_fail if r["event"] == "release"], [4])
+        self.assertEqual(
+            [c["arguments"][2] for c in self.read_jsonl(self.log)],
+            ["CtrlxNetworkingTests", "CtrlxCommonTests"],
+        )
+        self.assertEqual(self.read_jsonl(self.helper_log), [])
+        self.assertTrue(native.exists())
+
+        # 5. Test failure propagates exit code through the single lease, skips cleanup, and prints banner once.
+        queue_log.unlink(missing_ok=True)
+        self.log.unlink(missing_ok=True)
+        self.helper_log.unlink(missing_ok=True)
+        native = self.file("CtrlxPackage/.build/arm64-apple-macosx/debug/object.o")
+        res_test_fail = self.run_script(
+            "--target", "CtrlxNetworkingTests",
+            "--target", "CtrlxCommonTests",
+            helper_status_map={"CtrlxNetworkingTests": 3, "CtrlxCommonTests": 0},
+            extra_env=queue_env,
+        )
+        self.assertEqual(res_test_fail.returncode, 3, res_test_fail.stderr)
+        q_test_fail = self.read_jsonl(queue_log)
+        self.assertEqual(len([r for r in q_test_fail if r["event"] == "acquire"]), 1)
+        self.assertEqual([r["rc"] for r in q_test_fail if r["event"] == "release"], [3])
+        self.assertTrue(all(c["lease_id"] == "lease-multi-1" for c in self.read_jsonl(self.helper_log)))
+        self.assertEqual(res_test_fail.stdout.count("Unit tests failed (exit code: 3)."), 1)
+        self.assertTrue(native.exists())
 
     def test_save_space_only_cleans_after_tests_succeed(self):
         for status in (0, 7):

@@ -9,6 +9,7 @@ set -eo pipefail
 # CONFIGURATION
 # =====================================================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 PACKAGE_DIR="$PROJECT_ROOT/CtrlxPackage"
 SAVE_SPACE=false
@@ -171,7 +172,9 @@ ATTACHMENTS_PATH=""
 DEV_DIR=""
 
 if [ "${#TARGETS[@]}" -gt 0 ]; then
-    validate_declared_test_targets
+    if [ "${_CTRLX_UNIT_TESTS_TARGET_PHASE:-}" != "1" ]; then
+        validate_declared_test_targets
+    fi
 
     idx=0
     while [ "$idx" -lt "${#PASSTHROUGH_ARGS[@]}" ]; do
@@ -344,9 +347,17 @@ if [ "${#TARGETS[@]}" -gt 0 ]; then
     fi
 fi
 
+IN_TARGET_LEASE=false
+if [ "${#TARGETS[@]}" -gt 0 ] && [ "$SKIP_BUILD" = false ] && [ "${_CTRLX_UNIT_TESTS_TARGET_PHASE:-}" = "1" ]; then
+    IN_TARGET_LEASE=true
+fi
+unset _CTRLX_UNIT_TESTS_TARGET_PHASE
+
 # Share the worktree lock with packaging, installs and destructive cleanup.
 source "$SCRIPT_DIR/common.sh"
-with_worktree_lock "${LOCAL_BUILD_ARGUMENTS[@]}"
+if [ "$IN_TARGET_LEASE" = false ]; then
+    with_worktree_lock "${LOCAL_BUILD_ARGUMENTS[@]}"
+fi
 
 # =====================================================
 # TERMINAL COLORS
@@ -364,17 +375,19 @@ fi
 # =====================================================
 # RUN TESTS
 # =====================================================
-echo ""
-if [ "${#TARGETS[@]}" -gt 0 ]; then
-    if [ "$LIST_TESTS" = true ]; then
-        echo "${_CYAN}${_BOLD}>>> Listing unit tests for target(s): ${TARGETS[*]}${_RESET}"
+if [ "$IN_TARGET_LEASE" = false ]; then
+    echo ""
+    if [ "${#TARGETS[@]}" -gt 0 ]; then
+        if [ "$LIST_TESTS" = true ]; then
+            echo "${_CYAN}${_BOLD}>>> Listing unit tests for target(s): ${TARGETS[*]}${_RESET}"
+        else
+            echo "${_CYAN}${_BOLD}>>> Running unit tests for target(s): ${TARGETS[*]}${_RESET}"
+        fi
     else
-        echo "${_CYAN}${_BOLD}>>> Running unit tests for target(s): ${TARGETS[*]}${_RESET}"
+        echo "${_CYAN}${_BOLD}>>> Running unit tests${_RESET}"
     fi
-else
-    echo "${_CYAN}${_BOLD}>>> Running unit tests${_RESET}"
+    echo ""
 fi
-echo ""
 
 cd "$PACKAGE_DIR"
 # Override the deployment target used by swiftc when building the SPM
@@ -396,131 +409,147 @@ if [ "${#TARGETS[@]}" -gt 0 ]; then
         exit 1
     fi
 
-    if [ "$SKIP_BUILD" = true ]; then
-        echo "NOTE: --skip-build reuses existing compiled test products without rebuilding current source."
-        if [ "${#BUILD_ARGS[@]}" -gt 0 ]; then
-            echo "NOTE: --skip-build skips building; build-only flags not applied: ${BUILD_ARGS[*]}"
-        fi
+    if [ "$SKIP_BUILD" = false ] && [ "$IN_TARGET_LEASE" = false ]; then
+        # Hold one build-queue lease across both compilation and parallel test execution
+        # so concurrent worktrees neither interleave mid-batch nor run tests against builds.
+        export _CTRLX_UNIT_TESTS_TARGET_PHASE=1
+        run_queued_build --label "unit-tests (${TARGETS[*]})" -- \
+            bash "$SCRIPT_PATH" "${LOCAL_BUILD_ARGUMENTS[@]}" || EXIT_CODE=$?
+        unset _CTRLX_UNIT_TESTS_TARGET_PHASE
     else
-        for target in "${TARGETS[@]}"; do
-            echo "${_CYAN}>>> Building target: $target${_RESET}"
-            run_queued_build --label "unit-tests ($target)" -- \
-                swift build --target "$target" --build-system swiftbuild --disable-index-store \
-                -Xswiftc -target -Xswiftc "${HOST_ARCH}-apple-macos15.0" \
-                "${BUILD_ARGS[@]}" || EXIT_CODE=$?
-            if [ "$EXIT_CODE" -ne 0 ]; then
-                break
+        if [ "$SKIP_BUILD" = true ]; then
+            echo "NOTE: --skip-build reuses existing compiled test products without rebuilding current source."
+            if [ "${#BUILD_ARGS[@]}" -gt 0 ]; then
+                echo "NOTE: --skip-build skips building; build-only flags not applied: ${BUILD_ARGS[*]}"
             fi
-        done
-    fi
-
-    PRODUCTS_DIR="$PACKAGE_DIR/.build/out/Products/Debug"
-    if [ "$EXIT_CODE" -eq 0 ]; then
-        for target in "${TARGETS[@]}"; do
-            BUNDLE_BIN="$PRODUCTS_DIR/${target}.xctest/Contents/MacOS/${target}"
-            if [ ! -x "$BUNDLE_BIN" ]; then
-                if [ "$SKIP_BUILD" = true ]; then
-                    echo "Missing compiled test product for target '$target': $BUNDLE_BIN (re-run without --skip-build)." >&2
-                else
-                    echo "Target '$target' did not produce an executable test bundle at: $BUNDLE_BIN" >&2
-                fi
-                EXIT_CODE=1
-                break
-            fi
-        done
-    fi
-
-    if [ "$EXIT_CODE" -eq 0 ]; then
-        HELPER_ARGS=()
-        if [ "$LIST_TESTS" = true ]; then
-            HELPER_ARGS+=(--list-tests)
         else
-            if [ "$PARALLEL_MODE" = false ]; then
-                HELPER_ARGS+=(--no-parallel)
+            TARGET_BUILD_ARGS=("${BUILD_ARGS[@]}")
+            if [ -z "$JOBS_VALUE" ] && [[ "${CTRLX_BUILD_JOBS:-}" =~ ^[1-9][0-9]*$ ]]; then
+                TARGET_BUILD_ARGS=(-j "$CTRLX_BUILD_JOBS" "${TARGET_BUILD_ARGS[@]}")
             fi
-            if [ "${#FILTER_ARGS[@]}" -gt 0 ]; then
-                HELPER_ARGS+=("${FILTER_ARGS[@]}")
-            fi
-            if [ -n "$REPETITIONS" ]; then
-                HELPER_ARGS+=(--repetitions "$REPETITIONS")
-            fi
-            if [ -n "$REPEAT_UNTIL" ]; then
-                HELPER_ARGS+=(--repeat-until "$REPEAT_UNTIL")
-            fi
-            if [ -n "$XUNIT_OUTPUT" ]; then
-                HELPER_ARGS+=(--xunit-output "$XUNIT_OUTPUT")
-            fi
-            if [ -n "$ATTACHMENTS_PATH" ]; then
-                HELPER_ARGS+=(--attachments-path "$ATTACHMENTS_PATH")
-            fi
+            for target in "${TARGETS[@]}"; do
+                echo "${_CYAN}>>> Building target: $target${_RESET}"
+                swift build --target "$target" --build-system swiftbuild --disable-index-store \
+                    -Xswiftc -target -Xswiftc "${HOST_ARCH}-apple-macos15.0" \
+                    "${TARGET_BUILD_ARGS[@]}" || EXIT_CODE=$?
+                if [ "$EXIT_CODE" -ne 0 ]; then
+                    break
+                fi
+            done
         fi
 
-        if [ -z "$DEV_DIR" ]; then
-            DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
-        fi
-        PLAT_DEV="${DEV_DIR:+$DEV_DIR/Platforms/MacOSX.platform/Developer}"
-        RUN_DYLD_FRAMEWORK_PATH="$PRODUCTS_DIR"
-        RUN_DYLD_LIBRARY_PATH="$PRODUCTS_DIR"
-        if [ -n "$PLAT_DEV" ]; then
-            RUN_DYLD_FRAMEWORK_PATH="$PLAT_DEV/Library/Frameworks:$RUN_DYLD_FRAMEWORK_PATH"
-            RUN_DYLD_LIBRARY_PATH="$PLAT_DEV/usr/lib:$RUN_DYLD_LIBRARY_PATH"
-        fi
-        if [ -n "${DYLD_FRAMEWORK_PATH:-}" ]; then
-            RUN_DYLD_FRAMEWORK_PATH="$RUN_DYLD_FRAMEWORK_PATH:$DYLD_FRAMEWORK_PATH"
-        fi
-        if [ -n "${DYLD_LIBRARY_PATH:-}" ]; then
-            RUN_DYLD_LIBRARY_PATH="$RUN_DYLD_LIBRARY_PATH:$DYLD_LIBRARY_PATH"
+        PRODUCTS_DIR="$PACKAGE_DIR/.build/out/Products/Debug"
+        if [ "$EXIT_CODE" -eq 0 ]; then
+            for target in "${TARGETS[@]}"; do
+                BUNDLE_BIN="$PRODUCTS_DIR/${target}.xctest/Contents/MacOS/${target}"
+                if [ ! -x "$BUNDLE_BIN" ]; then
+                    if [ "$SKIP_BUILD" = true ]; then
+                        echo "Missing compiled test product for target '$target': $BUNDLE_BIN (re-run without --skip-build)." >&2
+                    else
+                        echo "Target '$target' did not produce an executable test bundle at: $BUNDLE_BIN" >&2
+                    fi
+                    EXIT_CODE=1
+                    break
+                fi
+            done
         fi
 
-        PASSED_TARGETS=()
-        LISTED_TARGETS=()
-        NO_MATCH_TARGETS=()
-        FAILED_TARGETS=()
-        FIRST_FAILURE_CODE=0
-
-        for target in "${TARGETS[@]}"; do
-            BUNDLE_BIN="$PRODUCTS_DIR/${target}.xctest/Contents/MacOS/${target}"
+        if [ "$EXIT_CODE" -eq 0 ]; then
+            HELPER_ARGS=()
             if [ "$LIST_TESTS" = true ]; then
-                echo "${_CYAN}>>> Listing tests for target: $target${_RESET}"
+                HELPER_ARGS+=(--list-tests)
             else
-                echo "${_CYAN}>>> Testing target: $target${_RESET}"
+                if [ "$PARALLEL_MODE" = false ]; then
+                    HELPER_ARGS+=(--no-parallel)
+                fi
+                if [ "${#FILTER_ARGS[@]}" -gt 0 ]; then
+                    HELPER_ARGS+=("${FILTER_ARGS[@]}")
+                fi
+                if [ -n "$REPETITIONS" ]; then
+                    HELPER_ARGS+=(--repetitions "$REPETITIONS")
+                fi
+                if [ -n "$REPEAT_UNTIL" ]; then
+                    HELPER_ARGS+=(--repeat-until "$REPEAT_UNTIL")
+                fi
+                if [ -n "$XUNIT_OUTPUT" ]; then
+                    HELPER_ARGS+=(--xunit-output "$XUNIT_OUTPUT")
+                fi
+                if [ -n "$ATTACHMENTS_PATH" ]; then
+                    HELPER_ARGS+=(--attachments-path "$ATTACHMENTS_PATH")
+                fi
             fi
-            TARGET_RC=0
-            DYLD_FRAMEWORK_PATH="$RUN_DYLD_FRAMEWORK_PATH" \
-            DYLD_LIBRARY_PATH="$RUN_DYLD_LIBRARY_PATH" \
-                "$SWIFT_PM_HELPER" --test-bundle-path "$BUNDLE_BIN" --testing-library swift-testing \
-                "${HELPER_ARGS[@]}" || TARGET_RC=$?
 
-            if [ "$TARGET_RC" -eq 0 ]; then
+            if [ -z "$DEV_DIR" ]; then
+                DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+            fi
+            PLAT_DEV="${DEV_DIR:+$DEV_DIR/Platforms/MacOSX.platform/Developer}"
+            RUN_DYLD_FRAMEWORK_PATH="$PRODUCTS_DIR"
+            RUN_DYLD_LIBRARY_PATH="$PRODUCTS_DIR"
+            if [ -n "$PLAT_DEV" ]; then
+                RUN_DYLD_FRAMEWORK_PATH="$PLAT_DEV/Library/Frameworks:$RUN_DYLD_FRAMEWORK_PATH"
+                RUN_DYLD_LIBRARY_PATH="$PLAT_DEV/usr/lib:$RUN_DYLD_LIBRARY_PATH"
+            fi
+            if [ -n "${DYLD_FRAMEWORK_PATH:-}" ]; then
+                RUN_DYLD_FRAMEWORK_PATH="$RUN_DYLD_FRAMEWORK_PATH:$DYLD_FRAMEWORK_PATH"
+            fi
+            if [ -n "${DYLD_LIBRARY_PATH:-}" ]; then
+                RUN_DYLD_LIBRARY_PATH="$RUN_DYLD_LIBRARY_PATH:$DYLD_LIBRARY_PATH"
+            fi
+
+            PASSED_TARGETS=()
+            LISTED_TARGETS=()
+            NO_MATCH_TARGETS=()
+            FAILED_TARGETS=()
+            FIRST_FAILURE_CODE=0
+
+            for target in "${TARGETS[@]}"; do
+                BUNDLE_BIN="$PRODUCTS_DIR/${target}.xctest/Contents/MacOS/${target}"
                 if [ "$LIST_TESTS" = true ]; then
-                    LISTED_TARGETS+=("$target")
+                    echo "${_CYAN}>>> Listing tests for target: $target${_RESET}"
                 else
-                    PASSED_TARGETS+=("$target")
+                    echo "${_CYAN}>>> Testing target: $target${_RESET}"
                 fi
-            elif [ "$LIST_TESTS" = false ] && [ "$HAS_TEST_FILTER" = true ] && [ "$TARGET_RC" -eq 69 ]; then
-                NO_MATCH_TARGETS+=("$target")
-            else
-                FAILED_TARGETS+=("${target}(exit ${TARGET_RC})")
-                if [ "$FIRST_FAILURE_CODE" -eq 0 ]; then
-                    FIRST_FAILURE_CODE=$TARGET_RC
+                TARGET_RC=0
+                DYLD_FRAMEWORK_PATH="$RUN_DYLD_FRAMEWORK_PATH" \
+                DYLD_LIBRARY_PATH="$RUN_DYLD_LIBRARY_PATH" \
+                    "$SWIFT_PM_HELPER" --test-bundle-path "$BUNDLE_BIN" --testing-library swift-testing \
+                    "${HELPER_ARGS[@]}" || TARGET_RC=$?
+
+                if [ "$TARGET_RC" -eq 0 ]; then
+                    if [ "$LIST_TESTS" = true ]; then
+                        LISTED_TARGETS+=("$target")
+                    else
+                        PASSED_TARGETS+=("$target")
+                    fi
+                elif [ "$LIST_TESTS" = false ] && [ "$HAS_TEST_FILTER" = true ] && [ "$TARGET_RC" -eq 69 ]; then
+                    NO_MATCH_TARGETS+=("$target")
+                else
+                    FAILED_TARGETS+=("${target}(exit ${TARGET_RC})")
+                    if [ "$FIRST_FAILURE_CODE" -eq 0 ]; then
+                        FIRST_FAILURE_CODE=$TARGET_RC
+                    fi
+                fi
+            done
+
+            if [ "${#TARGETS[@]}" -gt 1 ] || [ "${#NO_MATCH_TARGETS[@]}" -gt 0 ] || [ "${#FAILED_TARGETS[@]}" -gt 0 ]; then
+                echo ""
+                if [ "$LIST_TESTS" = true ]; then
+                    echo "Target summary — listed: ${LISTED_TARGETS[*]:-none} | failed: ${FAILED_TARGETS[*]:-none}"
+                else
+                    echo "Target summary — passed: ${PASSED_TARGETS[*]:-none} | no-match: ${NO_MATCH_TARGETS[*]:-none} | failed: ${FAILED_TARGETS[*]:-none}"
                 fi
             fi
-        done
 
-        if [ "${#TARGETS[@]}" -gt 1 ] || [ "${#NO_MATCH_TARGETS[@]}" -gt 0 ] || [ "${#FAILED_TARGETS[@]}" -gt 0 ]; then
-            echo ""
-            if [ "$LIST_TESTS" = true ]; then
-                echo "Target summary — listed: ${LISTED_TARGETS[*]:-none} | failed: ${FAILED_TARGETS[*]:-none}"
-            else
-                echo "Target summary — passed: ${PASSED_TARGETS[*]:-none} | no-match: ${NO_MATCH_TARGETS[*]:-none} | failed: ${FAILED_TARGETS[*]:-none}"
+            if [ "${#FAILED_TARGETS[@]}" -gt 0 ]; then
+                EXIT_CODE=$FIRST_FAILURE_CODE
+            elif [ "$LIST_TESTS" = false ] && [ "${#PASSED_TARGETS[@]}" -eq 0 ]; then
+                echo "No tests matched across target(s): ${NO_MATCH_TARGETS[*]}" >&2
+                EXIT_CODE=69
             fi
         fi
 
-        if [ "${#FAILED_TARGETS[@]}" -gt 0 ]; then
-            EXIT_CODE=$FIRST_FAILURE_CODE
-        elif [ "$LIST_TESTS" = false ] && [ "${#PASSED_TARGETS[@]}" -eq 0 ]; then
-            echo "No tests matched across target(s): ${NO_MATCH_TARGETS[*]}" >&2
-            EXIT_CODE=69
+        if [ "$IN_TARGET_LEASE" = true ]; then
+            exit $EXIT_CODE
         fi
     fi
 else
