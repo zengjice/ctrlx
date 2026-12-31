@@ -1,5 +1,6 @@
 #if canImport(AppKit)
     #if DEBUG
+        import CtrlxServerCore
         import AppKit
         import CtrlxCommon
         import CtrlxNetworking

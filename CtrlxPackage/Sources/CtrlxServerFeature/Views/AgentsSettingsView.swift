@@ -1,4 +1,6 @@
 #if os(macOS)
+    import CtrlxServerCore
+    import CtrlxServerRuntime
     import AntigravityPluginCore
     import AppKit
     import ClaudeCodePluginCore

@@ -1,5 +1,9 @@
+@testable import CtrlxCore
 import CoreGraphics
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @Suite("PromptEditorSizing")

@@ -1,10 +1,14 @@
 #if os(macOS)
+    @testable import CtrlxCore
     import AppKit
     import ConcurrencyExtras
     import CtrlxCommon
     import CtrlxNetworking
     import Dependencies
     import Testing
+    @testable import CtrlxServerCore
+    @testable import CtrlxServerWorkflows
+    @testable import CtrlxServerRuntime
     @testable import CtrlxServerFeature
 
     /// The CLI test process has no foreground app; only window activation is supplied.

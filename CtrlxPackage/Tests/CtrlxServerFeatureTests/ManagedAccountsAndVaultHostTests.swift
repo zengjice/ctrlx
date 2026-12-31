@@ -1,9 +1,11 @@
 #if os(macOS)
+    import CtrlxLoopbackTestSupport
     import AntigravityPluginCore
     import AppKit
     import ClaudeCodePluginCore
     @testable import CodexPluginCore
     @testable import CtrlxCommon
+    @testable import CtrlxCore
     import CtrlxEncryption
     import CtrlxNetworking
     import CtrlxPluginProtocol
@@ -13,6 +15,9 @@
     import Foundation
     import SwiftUI
     import Testing
+    @testable import CtrlxServerCore
+    @testable import CtrlxServerWorkflows
+    @testable import CtrlxServerRuntime
     @testable import CtrlxServerFeature
 
     @MainActor

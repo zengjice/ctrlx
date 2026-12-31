@@ -1,4 +1,4 @@
-import CtrlxServerFeature
+import CtrlxServerCore
 import Foundation
 
 /// One root for injected scripts, driver launch environments and test artifacts.

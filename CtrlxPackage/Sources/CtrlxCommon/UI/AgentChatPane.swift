@@ -118,22 +118,6 @@ public extension View {
     }
 }
 
-extension AgentChatSnapshot {
-    var composerNotice: String? {
-        guard let pendingMessage else { return inputIssue }
-        // Older Hosts sent this placeholder even for an ordinary running turn.
-        // Only suppress the display text. The pending ID still blocks sends.
-        if let inputIssue, inputIssue != "This Agent has an unfinished message. Open its terminal for questions or approvals." {
-            return inputIssue
-        }
-        guard pendingMessage.instance.matchesBinding(instance) else {
-            return "A previous message is still pending."
-        }
-        guard instance.readiness != .busy, form == nil, (pendingQuestionCount ?? 0) == 0 else { return nil }
-        return "Waiting for the Agent to finish the previous message."
-    }
-}
-
 @MainActor
 struct AgentChatConversationView: View {
     let endpoint: AgentChatEndpoint

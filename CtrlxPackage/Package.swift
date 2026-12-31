@@ -44,10 +44,32 @@ func macOnlyTargetDependencies(for target: String) -> [Target.Dependency] {
     #if os(macOS)
         switch target {
         case "CtrlxCommon":
-            return [.sfSymbolsMacro, .swiftTerm, .textual]
+            return [.sfSymbolsMacro, .swiftTerm]
         case "CtrlxFeature",
              "OpenCodePluginCore":
             return [.swiftTerm]
+        case "CtrlxServerCore":
+            return [
+                .target(name: "CtrlxBrowserBridge", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxSimulatorBridge", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxSimulatorProtocol", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultProtocol", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultCore", condition: .when(platforms: [.macOS])),
+                .swiftTerm,
+                .product(name: "ZIPFoundation", package: "ZIPFoundation", condition: .when(platforms: [.macOS])),
+            ]
+        case "CtrlxServerWorkflows":
+            return [
+                .target(name: "CtrlxVaultProtocol", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultCore", condition: .when(platforms: [.macOS])),
+            ]
+        case "CtrlxServerRuntime":
+            return [
+                .target(name: "CtrlxBrowserBridge", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxSimulatorProtocol", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultProtocol", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultCore", condition: .when(platforms: [.macOS])),
+            ]
         case "CtrlxServerFeature":
             return [
                 .target(name: "CtrlxBrowserBridge", condition: .when(platforms: [.macOS])),
@@ -58,15 +80,42 @@ func macOnlyTargetDependencies(for target: String) -> [Target.Dependency] {
                 .swiftTerm, .textual, .projectNavigator, .files, .gitWorkbench, .gitWorkbenchGitKit,
                 .product(name: "ZIPFoundation", package: "ZIPFoundation", condition: .when(platforms: [.macOS])),
             ]
-        case "CtrlxServerFeatureTests":
+        case "CtrlxCoreTests",
+             "CtrlxCommonTests":
+            return [.target(name: "CtrlxLoopbackTestSupport", condition: .when(platforms: [.macOS, .iOS]))]
+        case "CtrlxServerCoreTests":
             return [
+                .target(name: "CtrlxLoopbackTestSupport", condition: .when(platforms: [.macOS])),
                 .target(name: "CtrlxVaultProtocol", condition: .when(platforms: [.macOS])),
                 .target(name: "CtrlxVaultCore", condition: .when(platforms: [.macOS])),
                 .swiftTerm,
                 .product(name: "ZIPFoundation", package: "ZIPFoundation", condition: .when(platforms: [.macOS])),
             ]
+        case "CtrlxServerWorkflowsTests":
+            return [
+                .target(name: "CtrlxLoopbackTestSupport", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxServerWorkflowsTestSupport", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultProtocol", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultCore", condition: .when(platforms: [.macOS])),
+            ]
+        case "CtrlxServerRuntimeTests":
+            return [
+                .target(name: "CtrlxLoopbackTestSupport", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxServerWorkflowsTestSupport", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultProtocol", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultCore", condition: .when(platforms: [.macOS])),
+            ]
+        case "CtrlxServerFeatureTests":
+            return [
+                .target(name: "CtrlxLoopbackTestSupport", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxServerWorkflowsTestSupport", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultProtocol", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultCore", condition: .when(platforms: [.macOS])),
+                .swiftTerm, .projectNavigator, .files, .gitWorkbench, .gitWorkbenchGitKit,
+                .product(name: "ZIPFoundation", package: "ZIPFoundation", condition: .when(platforms: [.macOS])),
+            ]
         case "CtrlxExternalServerTests":
-            return [.swiftTerm, "CtrlxCommon", "CtrlxServerFeature", .dependenciesTestSupport]
+            return [.swiftTerm, "CtrlxCore", "CtrlxServerCore", .dependenciesTestSupport]
         case "CtrlxE2E":
             return [.argumentParser]
         case "CtrlxCLI":
@@ -213,6 +262,10 @@ extension Target.Dependency {
         "PiPluginCore"
     }
 
+    static var ctrlxCore: Self {
+        "CtrlxCore"
+    }
+
     static var ctrlxCommon: Self {
         "CtrlxCommon"
     }
@@ -235,6 +288,18 @@ extension Target.Dependency {
 
     static var ctrlxFeature: Self {
         "CtrlxFeature"
+    }
+
+    static var ctrlxServerCore: Self {
+        "CtrlxServerCore"
+    }
+
+    static var ctrlxServerWorkflows: Self {
+        "CtrlxServerWorkflows"
+    }
+
+    static var ctrlxServerRuntime: Self {
+        "CtrlxServerRuntime"
     }
 
     static var ctrlxServerFeature: Self {
@@ -279,6 +344,10 @@ var products: [Product] = [
         targets: ["CodexPluginCore"]
     ),
     .library(
+        name: "CtrlxCore",
+        targets: ["CtrlxCore"]
+    ),
+    .library(
         name: "CtrlxCommon",
         targets: ["CtrlxCommon"]
     ),
@@ -293,6 +362,18 @@ var products: [Product] = [
     .library(
         name: "CtrlxFeature",
         targets: ["CtrlxFeature"]
+    ),
+    .library(
+        name: "CtrlxServerCore",
+        targets: ["CtrlxServerCore"]
+    ),
+    .library(
+        name: "CtrlxServerWorkflows",
+        targets: ["CtrlxServerWorkflows"]
+    ),
+    .library(
+        name: "CtrlxServerRuntime",
+        targets: ["CtrlxServerRuntime"]
     ),
     .library(
         name: "CtrlxServerFeature",
@@ -370,9 +451,21 @@ var targets: [Target] = [
             .crypto,
         ]
     ),
+    // Shared non-UI foundation services, models, and utilities. Zero SwiftUI/AppKit/UIKit/SwiftTerm/Textual.
+    .target(
+        name: "CtrlxCore",
+        dependencies: [
+            .ctrlxNetworking,
+            .ctrlxEncryption,
+            .logging,
+            .dependencies,
+            .dependenciesMacros,
+        ]
+    ),
     .target(
         name: "CtrlxCommon",
         dependencies: [
+            .ctrlxCore,
             .ctrlxNetworking,
             .ctrlxEncryption,
             .ctrlxEmoji,
@@ -395,7 +488,7 @@ var targets: [Target] = [
         dependencies: [
             .ctrlxPluginProtocol,
             .ctrlxNetworking,
-            .ctrlxCommon,
+            .ctrlxCore,
             .ctrlxEncryption,
             .dependencies,
             .dependenciesMacros,
@@ -407,7 +500,7 @@ var targets: [Target] = [
             "CSQLite",
             .ctrlxPluginProtocol,
             .ctrlxNetworking,
-            .ctrlxCommon,
+            .ctrlxCore,
             .ctrlxEncryption,
             // Shares the migrated Claude hook-parsing types (HookAction/HookEvent
             // /*Body/ClaudeCodeTool/AnyCodable + AskUserQuestion keystroke helper);
@@ -420,17 +513,17 @@ var targets: [Target] = [
     ),
     .target(
         name: "OpenCodePluginCore",
-        dependencies: ["CSQLite", .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]
+        dependencies: ["CSQLite", .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCore, .dependencies, .dependenciesMacros]
             + macOnlyTargetDependencies(for: "OpenCodePluginCore")
     ),
     .target(
         name: "AntigravityPluginCore",
-        dependencies: ["CSQLite", .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .ctrlxEncryption, .dependencies, .dependenciesMacros]
+        dependencies: ["CSQLite", .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCore, .ctrlxEncryption, .dependencies, .dependenciesMacros]
             + macOnlyTargetDependencies(for: "AntigravityPluginCore")
     ),
     .target(
         name: "PiPluginCore",
-        dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]
+        dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCore, .dependencies, .dependenciesMacros]
     ),
     // End-to-end encryption module using CryptoKit (Apple) / Swift Crypto (Linux)
     .target(
@@ -453,10 +546,77 @@ var targets: [Target] = [
             .clocks,
         ] + macOnlyTargetDependencies(for: "CtrlxFeature")
     ),
+    // Layer 1: Mac Host foundation services (tmux, streaming, plugins, egress,
+    // browser/simulator bridges, files/notes/recovery core). Zero UI or CSQLite.
+    .target(
+        name: "CtrlxServerCore",
+        dependencies: [
+            .ctrlxCore,
+            .ctrlxEncryption,
+            .ctrlxPluginProtocol,
+            .claudeCodePluginCore,
+            .codexPluginCore,
+            .piPluginCore,
+            .antigravityPluginCore,
+            .openCodePluginCore,
+            .dependencies,
+            .dependenciesMacros,
+            .clocks,
+        ] + macOnlyTargetDependencies(for: "CtrlxServerCore"),
+        resources: [
+            // Bundled plugin manifests/assets, copied verbatim so the per-plugin
+            // directory structure (plugins/<id>/plugin.json + assets) survives
+            // into CtrlX.app/Contents/Resources (spec §9). `.copy` (not
+            // `.process`) keeps the tree and avoids flattening same-named files.
+            .copy("PluginBundles/plugins"),
+        ]
+    ),
+    // Layer 2: Agent workflows, chat/message interaction, Orbie/Orbiters,
+    // handoff, and Feishu channel. Isolates CSQLite; zero UI.
+    .target(
+        name: "CtrlxServerWorkflows",
+        dependencies: [
+            "CSQLite",
+            .ctrlxServerCore,
+            .ctrlxCore,
+            .ctrlxEncryption,
+            .ctrlxPluginProtocol,
+            .claudeCodePluginCore,
+            .codexPluginCore,
+            .antigravityPluginCore,
+            .dependencies,
+            .dependenciesMacros,
+            .clocks,
+        ] + macOnlyTargetDependencies(for: "CtrlxServerWorkflows")
+    ),
+    // Layer 3: AppCoordinator orchestration, shutdown/lifecycle, and CLI/API
+    // services. Zero SwiftUI/CtrlxCommon UI or CSQLite.
+    .target(
+        name: "CtrlxServerRuntime",
+        dependencies: [
+            .ctrlxServerWorkflows,
+            .ctrlxServerCore,
+            .ctrlxCore,
+            .ctrlxEncryption,
+            .ctrlxPluginProtocol,
+            .claudeCodePluginCore,
+            .codexPluginCore,
+            .piPluginCore,
+            .antigravityPluginCore,
+            .openCodePluginCore,
+            .dependencies,
+            .dependenciesMacros,
+            .clocks,
+        ] + macOnlyTargetDependencies(for: "CtrlxServerRuntime")
+    ),
+    // Layer 4: Top-level Mac SwiftUI/AppKit UI shell. Re-exports the three
+    // lower Mac layers so CtrlxServerApp and Xcode linkage stay unchanged.
     .target(
         name: "CtrlxServerFeature",
         dependencies: [
-            "CSQLite",
+            .ctrlxServerRuntime,
+            .ctrlxServerWorkflows,
+            .ctrlxServerCore,
             .ctrlxCommon,
             .ctrlxEncryption,
             .ctrlxPluginProtocol,
@@ -465,18 +625,12 @@ var targets: [Target] = [
             .piPluginCore,
             .antigravityPluginCore,
             .openCodePluginCore,
-            .vapor,
             .dependencies,
             .dependenciesMacros,
             .clocks,
         ] + macOnlyTargetDependencies(for: "CtrlxServerFeature"),
         resources: [
             .process("Resources"),
-            // Bundled plugin manifests/assets, copied verbatim so the per-plugin
-            // directory structure (plugins/<id>/plugin.json + assets) survives
-            // into CtrlX.app/Contents/Resources (spec §9). `.copy` (not
-            // `.process`) keeps the tree and avoids flattening same-named files.
-            .copy("PluginBundles/plugins"),
         ]
     ),
     // External server library (all business logic, importable by tests and E2E)
@@ -511,7 +665,7 @@ var targets: [Target] = [
         name: "CtrlxE2ELib",
         dependencies: [
             .ctrlxNetworking,
-            .ctrlxServerFeature,
+            .ctrlxServerCore,
             .ctrlxExternalServerLib,
             // The DSL hook-delivery step builds length-prefixed `IngressFrame`s
             // (and, for the round-trip scenarios, `EchoDirective` payloads) to
@@ -530,7 +684,7 @@ var targets: [Target] = [
         name: "CtrlxE2E",
         dependencies: [
             .ctrlxE2ELib,
-            .ctrlxServerFeature,
+            .ctrlxServerCore,
         ] + macOnlyTargetDependencies(for: "CtrlxE2E")
     ),
     // CLI for controlling CtrlX from the command line (API + editor).
@@ -591,6 +745,7 @@ var targets: [Target] = [
         dependencies: [
             .claudeCodePluginCore,
             .ctrlxPluginProtocol,
+            .ctrlxCore,
             .ctrlxEncryption,
             .dependenciesTestSupport,
         ] + macOnlyTargetDependencies(for: "ClaudeCodePluginCoreTests")
@@ -617,19 +772,20 @@ var targets: [Target] = [
             .codexPluginCore,
             .claudeCodePluginCore,
             .ctrlxPluginProtocol,
+            .ctrlxCore,
             .ctrlxEncryption,
             .dependenciesTestSupport,
         ] + macOnlyTargetDependencies(for: "CodexPluginCoreTests")
     ),
-    .testTarget(name: "OpenCodePluginCoreTests", dependencies: ["CSQLite", .openCodePluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]),
+    .testTarget(name: "OpenCodePluginCoreTests", dependencies: ["CSQLite", .openCodePluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCore, .dependenciesTestSupport]),
     .testTarget(
         name: "AntigravityPluginCoreTests",
-        dependencies: ["CSQLite", .antigravityPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .ctrlxEncryption, .dependenciesTestSupport]
+        dependencies: ["CSQLite", .antigravityPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCore, .ctrlxEncryption, .dependenciesTestSupport]
             + macOnlyTargetDependencies(for: "AntigravityPluginCoreTests")
     ),
     .testTarget(
         name: "PiPluginCoreTests",
-        dependencies: [.piPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]
+        dependencies: [.piPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCore, .dependenciesTestSupport]
     ),
     .testTarget(
         name: "CtrlxEmojiTests",
@@ -638,16 +794,25 @@ var targets: [Target] = [
         ]
     ),
     .testTarget(
-        name: "CtrlxCommonTests",
+        name: "CtrlxCoreTests",
         dependencies: [
-            "CtrlxCommon",
+            .ctrlxCore,
             .ctrlxEncryption,
             .dependenciesTestSupport,
             .clocks,
             .concurrencyExtras,
-            // Stands up a mute WebSocket server for the half-open liveness watchdog test.
-            .vapor,
-        ]
+        ] + macOnlyTargetDependencies(for: "CtrlxCoreTests")
+    ),
+    .testTarget(
+        name: "CtrlxCommonTests",
+        dependencies: [
+            "CtrlxCommon",
+            .ctrlxCore,
+            .ctrlxEncryption,
+            .dependenciesTestSupport,
+            .clocks,
+            .concurrencyExtras,
+        ] + macOnlyTargetDependencies(for: "CtrlxCommonTests")
     ),
     .testTarget(
         name: "CtrlxEncryptionTests",
@@ -666,16 +831,79 @@ var targets: [Target] = [
         ]
     ),
     .testTarget(
-        name: "CtrlxServerFeatureTests",
+        name: "CtrlxServerCoreTests",
         dependencies: [
-            "CtrlxServerFeature",
+            .ctrlxServerCore,
+            .ctrlxCore,
+            .ctrlxEncryption,
+            .ctrlxPluginProtocol,
+            .claudeCodePluginCore,
+            .codexPluginCore,
             .piPluginCore,
             .antigravityPluginCore,
             .openCodePluginCore,
             .dependenciesTestSupport,
             .clocks,
             .concurrencyExtras,
-            .vapor,
+        ] + macOnlyTargetDependencies(for: "CtrlxServerCoreTests")
+    ),
+    .testTarget(
+        name: "CtrlxServerWorkflowsTests",
+        dependencies: [
+            "CSQLite",
+            .ctrlxServerWorkflows,
+            .ctrlxServerCore,
+            .ctrlxCore,
+            .ctrlxEncryption,
+            .ctrlxPluginProtocol,
+            .claudeCodePluginCore,
+            .codexPluginCore,
+            .piPluginCore,
+            .antigravityPluginCore,
+            .openCodePluginCore,
+            .dependenciesTestSupport,
+            .clocks,
+            .concurrencyExtras,
+        ] + macOnlyTargetDependencies(for: "CtrlxServerWorkflowsTests")
+    ),
+    .testTarget(
+        name: "CtrlxServerRuntimeTests",
+        dependencies: [
+            .ctrlxServerRuntime,
+            .ctrlxServerWorkflows,
+            .ctrlxServerCore,
+            .ctrlxCore,
+            .ctrlxEncryption,
+            .ctrlxPluginProtocol,
+            .claudeCodePluginCore,
+            .codexPluginCore,
+            .piPluginCore,
+            .antigravityPluginCore,
+            .openCodePluginCore,
+            .dependenciesTestSupport,
+            .clocks,
+            .concurrencyExtras,
+        ] + macOnlyTargetDependencies(for: "CtrlxServerRuntimeTests")
+    ),
+    .testTarget(
+        name: "CtrlxServerFeatureTests",
+        dependencies: [
+            .ctrlxServerFeature,
+            .ctrlxServerRuntime,
+            .ctrlxServerWorkflows,
+            .ctrlxServerCore,
+            .ctrlxCommon,
+            .ctrlxCore,
+            .ctrlxEncryption,
+            .ctrlxPluginProtocol,
+            .claudeCodePluginCore,
+            .codexPluginCore,
+            .piPluginCore,
+            .antigravityPluginCore,
+            .openCodePluginCore,
+            .dependenciesTestSupport,
+            .clocks,
+            .concurrencyExtras,
         ] + macOnlyTargetDependencies(for: "CtrlxServerFeatureTests")
     ),
     .testTarget(
@@ -699,6 +927,14 @@ var targets: [Target] = [
 #if os(macOS)
     products.append(.executable(name: "CtrlxSimulatorHost", targets: ["CtrlxSimulatorHost"]))
     products.append(.executable(name: "CtrlxVault", targets: ["CtrlxVault"]))
+    targets.append(.target(
+        name: "CtrlxLoopbackTestSupport",
+        dependencies: [.ctrlxCore, .ctrlxEncryption, .ctrlxNetworking, .ctrlxPluginProtocol]
+    ))
+    targets.append(.target(
+        name: "CtrlxServerWorkflowsTestSupport",
+        dependencies: [.ctrlxServerWorkflows, .ctrlxServerCore, .ctrlxCore, .ctrlxNetworking, .ctrlxPluginProtocol]
+    ))
     targets.append(.target(name: "CtrlxBrowserBridge"))
     targets.append(.target(name: "CtrlxSimulatorProtocol"))
     targets.append(.target(name: "CtrlxSimulatorBridge", exclude: ["ThirdParty"], linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("Foundation"), .linkedFramework("IOSurface"), .linkedFramework("Metal"), .linkedFramework("CoreGraphics"), .linkedFramework("Accelerate"), .linkedFramework("ImageIO")]))

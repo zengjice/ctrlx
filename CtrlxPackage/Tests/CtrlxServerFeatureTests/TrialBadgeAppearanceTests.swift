@@ -1,6 +1,8 @@
 #if os(macOS)
+    @testable import CtrlxCore
     import CtrlxNetworking
     import Testing
+    @testable import CtrlxServerCore
     @testable import CtrlxServerFeature
 
     @Suite("trialBadgeAppearance")

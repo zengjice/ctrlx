@@ -1,4 +1,5 @@
 #if os(macOS)
+    @testable import CtrlxCore
     import ConcurrencyExtras
     import CtrlxCommon
     import CtrlxEncryption
@@ -8,6 +9,9 @@
     import Foundation
     import Testing
     @testable import AntigravityPluginCore
+    @testable import CtrlxServerCore
+    @testable import CtrlxServerWorkflows
+    @testable import CtrlxServerRuntime
     @testable import CtrlxServerFeature
     @testable import OpenCodePluginCore
 

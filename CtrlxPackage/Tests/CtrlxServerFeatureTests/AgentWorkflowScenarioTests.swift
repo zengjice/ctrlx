@@ -1,3 +1,4 @@
+@testable import CtrlxCore
 import AntigravityPluginCore
 import CodexPluginCore
 import ConcurrencyExtras
@@ -8,6 +9,9 @@ import CtrlxPluginProtocol
 import Dependencies
 import Foundation
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 struct AgentWorkflowScenarioTests {

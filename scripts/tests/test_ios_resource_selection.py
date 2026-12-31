@@ -10,7 +10,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "CtrlxPackage/Sources/CtrlxFeature/Views/WindowLayoutView.swift"
 MODELS = ROOT / "CtrlxPackage/Sources/CtrlxFeature/Models"
-FILE_LINK = ROOT / "CtrlxPackage/Sources/CtrlxCommon/UI/TerminalFileLinkAction.swift"
+FILE_LINK = ROOT / "CtrlxPackage/Sources/CtrlxCore/Models/TerminalFileLinkRequest.swift"
 
 
 def block(source, marker):

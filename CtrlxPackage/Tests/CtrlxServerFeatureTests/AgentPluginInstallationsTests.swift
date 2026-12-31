@@ -1,4 +1,6 @@
 #if os(macOS)
+    import CtrlxLoopbackTestSupport
+    @testable import CtrlxCore
     import AntigravityPluginCore
     import AppKit
     import CtrlxCommon
@@ -11,6 +13,9 @@
     import Testing
     @testable import ClaudeCodePluginCore
     @testable import CodexPluginCore
+    @testable import CtrlxServerCore
+    @testable import CtrlxServerWorkflows
+    @testable import CtrlxServerRuntime
     @testable import CtrlxServerFeature
 
     @Suite("Agent plugin installation state") @MainActor

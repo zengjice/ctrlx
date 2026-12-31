@@ -1,6 +1,7 @@
 import CoreGraphics
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @Suite("File browser preview swipe-back priority")
 struct FileBrowserPreviewSwipePolicyTests {

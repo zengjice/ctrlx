@@ -5,8 +5,9 @@ import Dependencies
 import DependenciesTestSupport
 import Foundation
 import Testing
-import Vapor
+import CtrlxLoopbackTestSupport
 @testable import CtrlxCommon
+@testable import CtrlxCore
 @testable import CtrlxEncryption
 
 /// Regression coverage for the client half of issue #642: a network switch leaves
@@ -1171,43 +1172,26 @@ struct ViewerRelayClientLivenessTests {
 
 // MARK: - Mute relay
 
-/// A minimal Vapor server that accepts the relay's `/api/ws` upgrade and then
-/// stays silent — the client's constructed URL is `<serverURL>/api/ws`, so the
-/// route path must match. Each successful upgrade bumps the counter.
+/// A minimal loopback WebSocket server that accepts WebSocket upgrades and then
+/// stays silent — never replying to pings or application frames so the client
+/// half-open liveness watchdog fires. Each successful upgrade bumps the counter.
 private struct MuteRelay {
-    let app: Application
-    let port: Int
+    let server: LoopbackWebSocketServer
+    var port: Int { server.port }
 
     static func start(countingUpgradesInto counter: UpgradeCounter) async throws -> MuteRelay {
-        let app = try await Application.make(.testing)
-        app.webSocket("api", "ws") { _, ws in
+        let server = try await LoopbackWebSocketServer.start(autoReplyPing: false) { ws in
             counter.increment(socket: ws)
             // Deliberately never send a pong or any frame: model a half-open socket.
             // Swallow inbound frames so nothing echoes back to clear `awaitingPong`.
             ws.onText { _, _ in counter.incrementInboundFrames() }
             ws.onBinary { _, _ in counter.incrementInboundFrames() }
         }
-        do {
-            try await app.asyncBoot()
-            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
-            guard let port = app.http.server.shared.localAddress?.port else {
-                await app.server.shutdown()
-                try await app.asyncShutdown()
-                throw MuteRelayError.noPort
-            }
-            return MuteRelay(app: app, port: port)
-        } catch {
-            try? await app.asyncShutdown()
-            throw error
-        }
+        return MuteRelay(server: server)
     }
 
     func stop() {
-        let app = app
-        Task {
-            await app.server.shutdown()
-            try? await app.asyncShutdown()
-        }
+        server.stop()
     }
 }
 
@@ -1215,15 +1199,14 @@ private enum MuteRelayError: Error {
     case noPort
 }
 
-/// Thread-safe counter of successful WebSocket upgrades (the route closure runs
-/// on a NIO event loop).
+/// Thread-safe counter of successful WebSocket upgrades.
 final private class UpgradeCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
     private var frameCount = 0
-    private var socket: WebSocket?
+    private var socket: LoopbackWebSocket?
 
-    func increment(socket: WebSocket) {
+    func increment(socket: LoopbackWebSocket) {
         lock.lock()
         count += 1
         self.socket = socket

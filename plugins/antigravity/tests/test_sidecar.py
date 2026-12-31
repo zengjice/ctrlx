@@ -428,7 +428,7 @@ class AntigravityTests(unittest.TestCase):
                     stage = Path(arguments[-1])
                     version = json.loads((stage/'.antigravity-plugin/plugin.json').read_text())['version']
                     self.assertEqual(version, json.loads((ROOT/'plugin.json').read_text())['version'])
-                    bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'
+                    bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerCore/PluginBundles/plugins/antigravity'
                     self.assertEqual(version, json.loads((bundled/'plugin.json').read_text())['version'])
                     rule_path = stage/'rules/AGENTS.md'
                     rule = rule_path.read_text()
@@ -1745,7 +1745,7 @@ class AntigravityTests(unittest.TestCase):
             summary_db.close()
 
     def test_bundle_matches_canonical_plugin(self):
-        bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'
+        bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerCore/PluginBundles/plugins/antigravity'
         for name in ('plugin.json','bin/sidecar','scripts/hook.py','README.md'):
             self.assertEqual((ROOT/name).read_bytes(),(bundled/name).read_bytes())
 

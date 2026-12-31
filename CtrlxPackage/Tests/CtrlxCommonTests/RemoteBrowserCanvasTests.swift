@@ -3,6 +3,7 @@ import AppKit
 import CtrlxNetworking
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @Suite("Remote browser Mac pointer") @MainActor
 struct RemoteBrowserCanvasTests {

@@ -1,3 +1,4 @@
+@testable import CtrlxCore
 import AppKit
 import CryptoKit
 import CSQLite
@@ -9,6 +10,9 @@ import Dependencies
 import Foundation
 import Testing
 @testable import AntigravityPluginCore
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 struct CrossHostRoomWorkflowTests {

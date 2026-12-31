@@ -5,6 +5,7 @@
     import SwiftUI
     import Testing
     @testable import CtrlxCommon
+    @testable import CtrlxCore
 
     @MainActor
     struct AgentWorkflowImagePasteTests {

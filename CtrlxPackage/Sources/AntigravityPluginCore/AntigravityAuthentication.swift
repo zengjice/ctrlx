@@ -1,5 +1,5 @@
 import CoreFoundation
-import CtrlxCommon
+import CtrlxCore
 import CtrlxEncryption
 import CtrlxNetworking
 import CtrlxPluginProtocol

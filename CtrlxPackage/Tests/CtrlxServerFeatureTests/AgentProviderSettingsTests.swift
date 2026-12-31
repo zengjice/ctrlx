@@ -1,4 +1,6 @@
 #if os(macOS)
+    import CtrlxLoopbackTestSupport
+    @testable import CtrlxCore
     import AppKit
     import ClaudeCodePluginCore
     import CodexPluginCore
@@ -10,6 +12,9 @@
     import Foundation
     import SwiftUI
     import Testing
+    @testable import CtrlxServerCore
+    @testable import CtrlxServerWorkflows
+    @testable import CtrlxServerRuntime
     @testable import CtrlxServerFeature
 
     @Suite("Agent Provider settings") @MainActor

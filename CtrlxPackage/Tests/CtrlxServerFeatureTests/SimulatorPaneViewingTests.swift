@@ -1,4 +1,5 @@
 #if os(macOS)
+    @testable import CtrlxCore
     import AppKit
     import CtrlxCommon
     import CtrlxNetworking
@@ -11,6 +12,9 @@
     import SwiftUI
     import Synchronization
     import Testing
+    @testable import CtrlxServerCore
+    @testable import CtrlxServerWorkflows
+    @testable import CtrlxServerRuntime
     @testable import CtrlxServerFeature
 
     final private class PreviewTestConnection: CXSimulatorConnection, @unchecked Sendable {

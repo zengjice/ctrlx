@@ -1,6 +1,10 @@
+@testable import CtrlxCore
 import CtrlxNetworking
 import Foundation
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 /// Reconciles saved IDs against live tabs, including legacy interleaved layouts.

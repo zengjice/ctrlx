@@ -1,4 +1,5 @@
 #if os(macOS)
+    @testable import CtrlxCore
     import AppKit
     import ConcurrencyExtras
     import CtrlxCommon
@@ -6,6 +7,9 @@
     import Dependencies
     import Foundation
     import Testing
+    @testable import CtrlxServerCore
+    @testable import CtrlxServerWorkflows
+    @testable import CtrlxServerRuntime
     @testable import CtrlxServerFeature
 
     @Suite("Codex question expansion")

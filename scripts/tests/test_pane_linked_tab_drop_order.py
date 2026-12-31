@@ -170,8 +170,10 @@ struct Failure: Error { let message: String }
             probe.write_text(source)
             executable = build / "probe"
             result = subprocess.run(
-                ["xcrun", "swiftc", "-parse-as-library", "-swift-version", "6",
-                 "-module-cache-path", str(build / "ModuleCache"), str(probe), "-o", str(executable)],
+                ["xcrun", "swiftc", "-parse-as-library", "-swift-version", "6", "-package-name", "CtrlxPackage",
+                 "-module-cache-path", str(build / "ModuleCache"),
+                 str(ROOT / "CtrlxPackage/Sources/CtrlxServerCore/Services/RoomWindowOrderMerger.swift"),
+                 str(probe), "-o", str(executable)],
                 capture_output=True, text=True, timeout=90,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

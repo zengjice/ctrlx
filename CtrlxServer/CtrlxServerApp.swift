@@ -412,6 +412,7 @@ struct TmuxPaneMirrorApp: App {
         let ipaFiles = IPAFileIntegration()
         _ipaFiles = State(initialValue: ipaFiles)
         let coord = AppCoordinator()
+        coord.installWorkbenchPresentation()
         _coordinator = State(initialValue: coord)
         let statusBar = MacStatusBarController(coordinator: coord, ipaFiles: ipaFiles)
         _statusBarController = State(initialValue: statusBar)

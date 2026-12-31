@@ -1,4 +1,5 @@
 #if os(macOS)
+    import CtrlxServerRuntime
     import CtrlxCommon
     import SwiftUI
 

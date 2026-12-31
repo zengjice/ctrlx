@@ -23,7 +23,7 @@ class IPADefaultPromptUITests(unittest.TestCase):
                 SOURCES / "Views/IPAFileIntegrationViews.swift",
             ):
                 code = source.read_text()
-                for module in ("CtrlxCommon", "Dependencies", "Logging"):
+                for module in ("CtrlxCommon", "CtrlxCore", "CtrlxServerCore", "CtrlxServerWorkflows", "CtrlxServerRuntime", "Dependencies", "Logging"):
                     code = code.replace(f"import {module}\n", "")
                 target = build / source.name
                 target.write_text(code)

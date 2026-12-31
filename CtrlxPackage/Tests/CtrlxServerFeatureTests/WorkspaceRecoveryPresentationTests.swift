@@ -1,8 +1,13 @@
+@testable import CtrlxCore
 import AppKit
 import CtrlxCommon
 import CtrlxNetworking
 import Foundation
+import CtrlxServerWorkflowsTestSupport
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @Suite(.serialized)
@@ -33,7 +38,7 @@ struct WorkspaceRecoveryPresentationTests {
         let edited = SharedTerminalLayout(
             leftWindowId: left, rightWindowIds: right, selectedRightWindowId: edit == .selection ? "@4" : right.first, splitRatio: 0.58, revision: 2
         )
-        var snapshot = WorkspaceRecoveryStoreTests.snapshot()
+        var snapshot = WorkspaceRecoveryTestFixture.snapshot()
         snapshot.sessions = [session]
         snapshot.scenes = WorkspaceRecoveryPresentationMapper.captureLocal(
             windows: owner, sessions: [session], mainID: owner.mainSceneID, sharedLayouts: [session.name: old]
@@ -74,7 +79,7 @@ struct WorkspaceRecoveryPresentationTests {
         }
         let owner = DetachedTerminalWindows()
         let original = SharedTerminalLayout(leftWindowId: "@4", rightWindowIds: ["@1", "@2", "@3"], selectedRightWindowId: "@2", revision: 1)
-        var snapshot = WorkspaceRecoveryStoreTests.snapshot()
+        var snapshot = WorkspaceRecoveryTestFixture.snapshot()
         snapshot.sessions = [session]
         snapshot.scenes = WorkspaceRecoveryPresentationMapper.captureLocal(
             windows: owner, sessions: [session], mainID: owner.mainSceneID, sharedLayouts: [session.name: original]
@@ -127,7 +132,7 @@ struct WorkspaceRecoveryPresentationTests {
         tabs.rightSide = [.window(late.runtimeID)]
         tabs.locallySplitTerminalID = late.runtimeID
 
-        var source = WorkspaceRecoveryStoreTests.snapshot()
+        var source = WorkspaceRecoveryTestFixture.snapshot()
         source.sessions = [session]
         source.scenes = WorkspaceRecoveryPresentationMapper.captureLocal(windows: owner, sessions: [session], mainID: owner.mainSceneID)
         source.recovery = .init(bootID: "boot", pendingAgentPaneIDs: [])
@@ -277,7 +282,7 @@ struct WorkspaceRecoveryPresentationTests {
             let key = AgentModelPreferences.Key(hostID: "local", windowID: window.id)
             preferences.tabs[key]?.models.insert(session.name)
         }
-        var snapshot = WorkspaceRecoveryStoreTests.snapshot()
+        var snapshot = WorkspaceRecoveryTestFixture.snapshot()
         snapshot.sessions = old
         snapshot.scenes = WorkspaceRecoveryPresentationMapper.captureLocal(windows: owner, sessions: old, mainID: owner.mainSceneID, modelPreferences: preferences, serverID: "old")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-model-recovery-\(UUID())")
@@ -306,8 +311,8 @@ struct WorkspaceRecoveryPresentationTests {
 
     @Test("Partial recovery retains missing window shortcuts and ignores recycled runtime IDs")
     func pendingModelShortcuts() {
-        var source = WorkspaceRecoveryStoreTests.snapshot()
-        var second = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+        var source = WorkspaceRecoveryTestFixture.snapshot()
+        var second = WorkspaceRecoveryTestFixture.snapshot().sessions[0].windows[0]
         second.index = 1
         second.runtimeID = "@2"
         source.sessions[0].windows.append(second)
@@ -339,7 +344,7 @@ struct WorkspaceRecoveryPresentationTests {
 
     @Test("Legacy workspace snapshots omit shortcuts; saved preferences must belong to an owned window")
     func modelShortcutCompatibility() throws {
-        var snapshot = WorkspaceRecoveryStoreTests.snapshot()
+        var snapshot = WorkspaceRecoveryTestFixture.snapshot()
         let windows = DetachedTerminalWindows()
         snapshot.scenes = WorkspaceRecoveryPresentationMapper.captureLocal(windows: windows, sessions: snapshot.sessions, mainID: windows.mainSceneID)
         let data = try JSONEncoder().encode(snapshot)
@@ -413,9 +418,9 @@ struct WorkspaceRecoveryPresentationTests {
     }
 
     private func sessions() -> [WorkspaceRecoverySession] {
-        var first = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
+        var first = WorkspaceRecoveryTestFixture.snapshot().sessions[0]
         first.name = "one"
-        var second = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
+        var second = WorkspaceRecoveryTestFixture.snapshot().sessions[0]
         second.name = "two"
         second.runtimeID = "$2"
         second.windows[0].runtimeID = "@2"
@@ -490,7 +495,7 @@ struct WorkspaceRecoveryPresentationTests {
     func partiallyRestoredLocalOnlySplit() throws {
         var session = sessions()[0]
         let first = try #require(session.windows.first)
-        var second = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+        var second = WorkspaceRecoveryTestFixture.snapshot().sessions[0].windows[0]
         second.index = first.index + 1
         second.runtimeID = "@9"
         session.windows.append(second)
@@ -573,7 +578,7 @@ struct WorkspaceRecoveryPresentationTests {
         saved.layout.selectedRight = .window(index: terminal.index)
         saved.layout.splitRatio = 0.70
         let scene = WorkspaceRecoveryScene(id: UUID(), isMain: true, sessions: [saved], selectedSessionID: session.id)
-        var source = WorkspaceRecoveryStoreTests.snapshot()
+        var source = WorkspaceRecoveryTestFixture.snapshot()
         source.sessions = [session]
         source.scenes = [scene]
         source.fileTabs = WorkspaceRecoveryPresentationMapper.captureFiles([host], sessions: [session])
@@ -648,7 +653,7 @@ struct WorkspaceRecoveryPresentationTests {
         saved.layout.rightSide = [fallback, file]
         saved.layout.selectedRight = file
         let scene = WorkspaceRecoveryScene(id: UUID(), isMain: true, sessions: [saved], selectedSessionID: session.id)
-        var source = WorkspaceRecoveryStoreTests.snapshot()
+        var source = WorkspaceRecoveryTestFixture.snapshot()
         source.sessions = [session]
         source.scenes = [scene]
         source.fileTabs = WorkspaceRecoveryPresentationMapper.captureFiles(availableFiles + [host], sessions: [session])
@@ -728,7 +733,7 @@ struct WorkspaceRecoveryPresentationTests {
     @Test("A partial retry adds the missing terminal without replaying selection or closed files")
     func partialRetry() throws {
         var session = sessions()[0]
-        var extra = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+        var extra = WorkspaceRecoveryTestFixture.snapshot().sessions[0].windows[0]
         extra.index = 1
         extra.runtimeID = "@9"
         session.windows.append(extra)
@@ -775,7 +780,7 @@ struct WorkspaceRecoveryPresentationTests {
     @Test("An unavailable Host Files source is retained without routing through another pane")
     func missingFilesSource() throws {
         var session = sessions()[0]
-        var extra = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+        var extra = WorkspaceRecoveryTestFixture.snapshot().sessions[0].windows[0]
         extra.index = 1
         extra.runtimeID = "@9"
         extra.panes[0].runtimeID = "%9"
@@ -787,7 +792,7 @@ struct WorkspaceRecoveryPresentationTests {
         saved.layout.tabOrder.append(.file(id: host.id))
         saved.layout.rightSide = [.file(id: host.id)]
         let scene = WorkspaceRecoveryScene(id: UUID(), isMain: true, sessions: [saved], selectedSessionID: session.id)
-        var source = WorkspaceRecoveryStoreTests.snapshot()
+        var source = WorkspaceRecoveryTestFixture.snapshot()
         source.sessions = [session]
         source.scenes = [scene]
         source.fileTabs = WorkspaceRecoveryPresentationMapper.captureFiles([host], sessions: [session])

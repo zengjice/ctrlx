@@ -5,6 +5,7 @@ import Foundation
 import ImageIO
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 #if os(macOS)
     import AppKit

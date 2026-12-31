@@ -1,9 +1,11 @@
 import ConcurrencyExtras
-import CtrlxCommon
+import CtrlxCore
 import CtrlxNetworking
 import Dependencies
 import Foundation
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxCommon
 @testable import CtrlxServerFeature
 
 struct RepositoryFileLinkTests {

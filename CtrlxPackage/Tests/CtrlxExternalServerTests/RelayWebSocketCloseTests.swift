@@ -1,3 +1,4 @@
+import Foundation
 import NIOCore
 import NIOWebSocket
 import Testing
@@ -24,5 +25,32 @@ struct RelayWebSocketCloseTests {
         try channel.writeOutbound(WebSocketFrame(fin: true, opcode: .connectionClose, data: channel.allocator.buffer(capacity: 0)))
         channel.embeddedEventLoop.advanceTime(by: .seconds(1))
         #expect(!channel.isActive)
+    }
+}
+
+extension EnvSerializedSuites {
+    @Suite("Relay WebSocket route path contract", .serialized)
+    struct RelayWebSocketRoutePathTests {
+        @Test("Relay exposes WebSocket upgrade only at /api/ws and rejects wrong paths with 404")
+        func rejectsWrongWebSocketPathsAndAcceptsCanonicalPath() async throws {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-ws-route-tests-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            try await withApp(configure: { app in
+                try await configure(app, env: ["DATA_DIRECTORY": tempDir.path])
+            }) { app in
+                try await app.testing().test(.GET, "ws") { res in
+                    #expect(res.status == .notFound)
+                }
+                try await app.testing().test(.GET, "api/wrong-ws") { res in
+                    #expect(res.status == .notFound)
+                }
+                try await app.testing().test(.GET, "api/ws") { res in
+                    #expect(res.status == .switchingProtocols)
+                }
+            }
+        }
     }
 }

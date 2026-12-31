@@ -5,6 +5,7 @@
     import Testing
     import UIKit
     @testable import CtrlxCommon
+    @testable import CtrlxCore
 
     @MainActor @Suite(.serialized)
     struct RoomNoteEditorScrollingTests {

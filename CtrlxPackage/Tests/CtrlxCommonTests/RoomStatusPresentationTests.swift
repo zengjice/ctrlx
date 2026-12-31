@@ -2,6 +2,7 @@ import CtrlxNetworking
 import Foundation
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 struct RoomStatusPresentationTests {
     @Test("Async questions survive working updates, viewing and snapshot round trips")

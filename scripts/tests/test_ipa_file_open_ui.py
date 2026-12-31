@@ -33,7 +33,7 @@ class IPAFileOpenUITests(unittest.TestCase):
             production = []
             for relative in ["Models/IPAFileIntegration.swift", "Views/IPAFileIntegrationViews.swift"]:
                 source = (SOURCES / relative).read_text()
-                for module in ["CtrlxCommon", "Dependencies", "Logging"]:
+                for module in ["CtrlxCommon", "CtrlxCore", "CtrlxServerCore", "CtrlxServerWorkflows", "CtrlxServerRuntime", "Dependencies", "Logging"]:
                     source = source.replace(f"import {module}", "")
                 path = root / pathlib.Path(relative).name
                 path.write_text(source)
@@ -42,7 +42,7 @@ class IPAFileOpenUITests(unittest.TestCase):
             scene = scene[scene.index("    public struct IPAInstallerScene:"):scene.index("    public struct IPAInstallerCommands:")]
             scene_path = root / "IPAInstallerScene.swift"
             scene_path.write_text("import SwiftUI\n" + scene)
-            delegate = (SOURCES / "Coordinators/AppShutdownDelegate.swift").read_text()
+            delegate = (ROOT / "CtrlxPackage/Sources/CtrlxServerRuntime/Coordinators/AppShutdownDelegate.swift").read_text()
             start = delegate.index("        public var onOpenFiles:")
             end = delegate.index("        /// Async cleanup", start)
             fixture = (ROOT / "scripts/tests/fixtures/ipa_file_open.swift").read_text().replace("/// PRODUCTION_DELEGATE", delegate[start:end])

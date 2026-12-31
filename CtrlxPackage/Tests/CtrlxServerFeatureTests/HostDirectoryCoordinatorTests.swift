@@ -1,4 +1,6 @@
 #if os(macOS)
+    import CtrlxLoopbackTestSupport
+    @testable import CtrlxCore
     import CtrlxCommon
     import CtrlxEncryption
     import CtrlxNetworking
@@ -6,6 +8,9 @@
     import Dependencies
     import Foundation
     import Testing
+    @testable import CtrlxServerCore
+    @testable import CtrlxServerWorkflows
+    @testable import CtrlxServerRuntime
     @testable import CtrlxServerFeature
 
     @Suite("HostDirectoryCoordinator, local pane isolation, Room Notes protection & schema 17->18 upgrade")

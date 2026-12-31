@@ -1,3 +1,4 @@
+import CtrlxServerWorkflows
 import SwiftUI
 
 /// Menu actions belong to the key workbench, never every open MainView.

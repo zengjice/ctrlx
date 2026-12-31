@@ -1,6 +1,4 @@
-// Re-export CtrlxNetworking so consumers of CtrlxCommon
-// automatically get access to all networking types
-@_exported import CtrlxNetworking
-
-// Re-export Logging so consumers can create loggers
-@_exported import Logging
+// Re-export CtrlxCore (which also re-exports CtrlxNetworking and Logging)
+// so UI consumers importing CtrlxCommon retain full access to shared
+// foundation models and services without import churn.
+@_exported import CtrlxCore

@@ -1,4 +1,4 @@
-import CtrlxCommon
+import CtrlxCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
 

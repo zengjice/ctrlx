@@ -1,3 +1,5 @@
+import CtrlxServerWorkflowsTestSupport
+@testable import CtrlxCore
 import AppKit
 import ClaudeCodePluginCore
 import CodexPluginCore
@@ -11,6 +13,9 @@ import Foundation
 import SwiftUI
 import Testing
 import WebKit
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @MainActor

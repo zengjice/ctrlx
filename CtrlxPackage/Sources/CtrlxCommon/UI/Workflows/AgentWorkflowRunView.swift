@@ -1342,18 +1342,6 @@ private struct AgentWorkflowInvocationView: View {
     }
 }
 
-extension AgentWorkflowRunStatus {
-    var title: String {
-        switch self {
-        case .running: "Running"
-        case .paused: "Paused"
-        case .finishing: "Waiting for final answer"
-        case .completed: "Completed"
-        case .ended: "Ended"
-        }
-    }
-}
-
 extension AgentWorkflowInvocationStatus {
     var title: String {
         switch self {

@@ -6,9 +6,9 @@
     import Foundation
     import Testing
     import VaporTesting
-    @testable import CtrlxCommon
+    @testable import CtrlxCore
     @testable import CtrlxExternalServerLib
-    @testable import CtrlxServerFeature
+    @testable import CtrlxServerCore
 
     extension EnvSerializedSuites {
         @Suite(

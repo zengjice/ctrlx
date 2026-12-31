@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 struct RoomNoteCardNavigationTests {
     @Test("Grid navigation moves across rows and columns cleanly", arguments: [1, 2, 3])

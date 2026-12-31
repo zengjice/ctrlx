@@ -1,10 +1,15 @@
+@testable import CtrlxCore
 import AppKit
 import CtrlxCommon
 import Dependencies
 import Foundation
 import GitWorkbench
 import GitWorkbenchGitKit
+import CtrlxServerWorkflowsTestSupport
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @MainActor
@@ -258,12 +263,12 @@ struct WorkspaceGitRecoveryTests {
             let first = entry.snapshot
             entry.store.setCommitMessage("second")
             let second = entry.snapshot
-            var a = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
-            var b = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
+            var a = WorkspaceRecoveryTestFixture.snapshot().sessions[0]
+            var b = WorkspaceRecoveryTestFixture.snapshot().sessions[0]
             a.name = "one"
             b.name = "two"
             b.windows[0].runtimeID = "@2"
-            var backingWindow = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+            var backingWindow = WorkspaceRecoveryTestFixture.snapshot().sessions[0].windows[0]
             backingWindow.runtimeID = "@3"
             backingWindow.index = 1
             a.windows.append(backingWindow)

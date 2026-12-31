@@ -2,6 +2,7 @@
     import Testing
     import UIKit
     @testable import CtrlxCommon
+    @testable import CtrlxCore
 
     @Suite("Local preview zoom") @MainActor
     struct LocalImagePreviewTests {

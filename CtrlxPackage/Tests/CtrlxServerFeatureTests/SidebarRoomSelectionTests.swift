@@ -1,5 +1,9 @@
 #if os(macOS)
+    @testable import CtrlxCore
     import Testing
+    @testable import CtrlxServerCore
+    @testable import CtrlxServerWorkflows
+    @testable import CtrlxServerRuntime
     @testable import CtrlxServerFeature
 
     @Suite("Sidebar session selection")

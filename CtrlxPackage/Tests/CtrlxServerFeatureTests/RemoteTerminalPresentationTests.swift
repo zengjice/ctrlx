@@ -1,3 +1,4 @@
+@testable import CtrlxCore
 import AppKit
 import ConcurrencyExtras
 import CtrlxCommon
@@ -8,7 +9,10 @@ import DependenciesTestSupport
 import Observation
 import SwiftUI
 import Testing
-import Vapor
+import CtrlxLoopbackTestSupport
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @MainActor
@@ -258,16 +262,13 @@ struct RemoteTerminalPresentationTests {
             _ = NSApplication.shared
             try await TestAppVersionOverride.withVersion("3.1.51") {
                 let relay = PhraseTestRelay()
-                let app = try await Application.make(.testing)
-                app.webSocket("api", "ws") { _, socket in
-                    socket.onBinary { socket, bytes in
-                        let data = Data(bytes.readableBytesView)
+                let server = try await LoopbackWebSocketServer.start { socket in
+                    socket.onBinary { socket, data in
                         Task { await relay.receive(data, from: socket) }
                     }
-                    socket.onClose.whenComplete { _ in Task { await relay.closed(socket) } }
+                    socket.onClose { socket in Task { await relay.closed(socket) } }
                 }
-                try await app.asyncBoot()
-                try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+                defer { server.stop() }
 
                 let hostCrypto = try await E2EEService()
                 let viewerCrypto = try await E2EEService()
@@ -380,8 +381,7 @@ struct RemoteTerminalPresentationTests {
                 window.orderBack(nil)
 
                 do {
-                    let port = try #require(app.http.server.shared.localAddress?.port)
-                    let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                    let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
                     await host.connect(
                         serverURL: url,
                         deviceId: "host",
@@ -470,15 +470,11 @@ struct RemoteTerminalPresentationTests {
                     window.contentView = nil
                     window.close()
                     await connection.disconnect()
-                    await app.server.shutdown()
-                    try await app.asyncShutdown()
                 } catch {
                     window.contentView = nil
                     window.close()
                     await connection.disconnect()
                     await host.disconnect()
-                    await app.server.shutdown()
-                    try await app.asyncShutdown()
                     throw error
                 }
             }

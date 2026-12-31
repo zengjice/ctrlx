@@ -221,7 +221,14 @@
         private static let storageKey = "macKeyboardShortcuts.v1"
         @ObservationIgnored private let preferences: PreferencesService
         private var overrides: [String: Override]
-        public var isRecording = false
+        public var isRecording = false {
+            didSet {
+                if oldValue != isRecording {
+                    onRecordingChanged?(isRecording)
+                }
+            }
+        }
+        @ObservationIgnored public var onRecordingChanged: (@MainActor (Bool) -> Void)?
         public var globalBinding: MacKeyBinding?
 
         public init(preferences: PreferencesService? = nil) {

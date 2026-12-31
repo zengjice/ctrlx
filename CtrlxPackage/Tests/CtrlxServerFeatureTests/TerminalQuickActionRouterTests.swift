@@ -1,3 +1,4 @@
+@testable import CtrlxCore
 import AppKit
 import CtrlxCommon
 import CtrlxNetworking
@@ -5,6 +6,9 @@ import Dependencies
 import Foundation
 import SwiftUI
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @MainActor

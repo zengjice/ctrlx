@@ -1,5 +1,5 @@
 import CryptoKit
-import CtrlxCommon
+import CtrlxCore
 import Dependencies
 import DependenciesMacros
 import Foundation

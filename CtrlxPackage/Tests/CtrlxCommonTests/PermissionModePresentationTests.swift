@@ -1,5 +1,6 @@
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 /// Covers the permission-mode chip presentation (issue #597). A *known* mode —
 /// including `default` — always yields a chip; only an unknown/unset mode is

@@ -20,14 +20,16 @@ class WorkbenchTitlebarUITests(unittest.TestCase):
             for name in (
                 "CtrlxNetworking/Models/UsageOverview.swift",
                 "CtrlxNetworking/Models/Dashboard.swift",
-                "CtrlxCommon/Models/DashboardOverview.swift",
-                "CtrlxCommon/Models/DashboardQuotaAlerts.swift",
-                "CtrlxCommon/Models/DashboardToolbarAccount.swift",
+                "CtrlxCore/Models/DashboardOverview.swift",
+                "CtrlxCore/Models/DashboardQuotaAlerts.swift",
+                "CtrlxCore/Models/DashboardToolbarAccount.swift",
                 "CtrlxServerFeature/Views/MainViewComponents/DashboardQuotaToolbar.swift",
                 "CtrlxServerFeature/Views/MainViewComponents/DashboardQuotaPopover.swift",
             ):
                 source = ROOT / "CtrlxPackage/Sources" / name
-                code = source.read_text().replace("import CtrlxNetworking\n", "").replace("import CtrlxCommon\n", "")
+                code = source.read_text()
+                for module in ("CtrlxNetworking", "CtrlxCommon", "CtrlxCore", "CtrlxServerCore", "CtrlxServerWorkflows", "CtrlxServerRuntime"):
+                    code = code.replace(f"import {module}\n", "")
                 identifier = '\\(item.isProviderGroup ? item.representative.account.pluginID : item.representative.account.id)'
                 code = code.replace(f'.accessibilityIdentifier("dashboard-quota-{identifier}")',
                     f'.accessibilityIdentifier("dashboard-quota-{identifier}")\n.background(TitlebarAnchor(id: "quota-{identifier}"))')
@@ -43,7 +45,7 @@ class WorkbenchTitlebarUITests(unittest.TestCase):
                 target.write_text(code)
                 inputs.append(str(target))
             result = subprocess.run(
-                ["xcrun", "swiftc", "-parse-as-library", "-swift-version", "6",
+                ["xcrun", "swiftc", "-parse-as-library", "-swift-version", "6", "-package-name", "CtrlxPackage",
                  "-module-cache-path", str(build / "ModuleCache"),
                  *inputs,
                  str(ROOT / "CtrlxPackage/Sources/CtrlxServerFeature/Views/MainViewComponents/WorkbenchWindowTitle.swift"),

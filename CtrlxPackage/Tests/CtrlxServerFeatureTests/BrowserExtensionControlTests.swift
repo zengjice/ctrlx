@@ -1,9 +1,13 @@
+@testable import CtrlxCore
 import CryptoKit
 import CtrlxCommon
 import CtrlxNetworking
 import Foundation
 import Testing
 import ZIPFoundation
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @Suite("Browser extension control") @MainActor

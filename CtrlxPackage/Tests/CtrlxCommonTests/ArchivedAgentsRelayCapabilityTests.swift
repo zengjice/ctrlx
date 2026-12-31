@@ -1,12 +1,13 @@
 import CryptoKit
 import CtrlxEncryption
+import CtrlxLoopbackTestSupport
 import CtrlxNetworking
 import Dependencies
 import DependenciesTestSupport
 import Foundation
 import Testing
-import Vapor
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @MainActor
 @Suite(
@@ -19,9 +20,9 @@ struct ArchivedAgentsRelayCapabilityTests {
         private let lock = NSLock()
         private var upgradeCount = 0
         private var frameCount = 0
-        private var socket: WebSocket?
+        private var socket: LoopbackWebSocket?
 
-        func recordUpgrade(socket: WebSocket) {
+        func recordUpgrade(socket: LoopbackWebSocket) {
             lock.withLock {
                 upgradeCount += 1
                 self.socket = socket
@@ -49,28 +50,20 @@ struct ArchivedAgentsRelayCapabilityTests {
     }
 
     private struct LoopbackRelay {
-        let app: Application
-        let port: Int
+        let server: LoopbackWebSocketServer
+        var port: Int { server.port }
 
         static func start(spy: RelaySpy) async throws -> LoopbackRelay {
-            let app = try await Application.make(.testing)
-            app.webSocket("api", "ws") { _, ws in
+            let server = try await LoopbackWebSocketServer.start { ws in
                 spy.recordUpgrade(socket: ws)
                 ws.onText { _, _ in spy.recordInboundFrame() }
                 ws.onBinary { _, _ in spy.recordInboundFrame() }
             }
-            try await app.asyncBoot()
-            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
-            let port = try #require(app.http.server.shared.localAddress?.port)
-            return LoopbackRelay(app: app, port: port)
+            return LoopbackRelay(server: server)
         }
 
         func stop() {
-            let app = app
-            Task {
-                await app.server.shutdown()
-                try? await app.asyncShutdown()
-            }
+            server.stop()
         }
     }
 

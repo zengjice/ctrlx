@@ -1,6 +1,11 @@
+@testable import CtrlxCore
 import CtrlxNetworking
 import Foundation
+import CtrlxServerWorkflowsTestSupport
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @MainActor
@@ -109,7 +114,7 @@ struct WorkspaceRecoveryControllerTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let backend = Backend(store: .diskBacked(directory: directory))
-        let original = try await backend.store.save(WorkspaceRecoveryStoreTests.snapshot())
+        let original = try await backend.store.save(WorkspaceRecoveryTestFixture.snapshot())
         backend.state = .init(serverID: original.serverID, sessions: original.sessions)
         let recovery = controller(backend, boot: original.bootID)
         await recovery.start(periodic: false)
@@ -143,7 +148,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test
     func completionCallbackRunsAfterRecoveryAndNotOnCheckpoints() async {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let backend = Backend(store: .inMemory(original))
         let recovery = controller(backend, boot: "new-boot")
         var completed = 0
@@ -162,7 +167,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("A restored deferred slot cannot undo a user move before the next checkpoint")
     func checkpointConsumesRestoredDeferredSlot() async throws {
-        var original = WorkspaceRecoveryStoreTests.snapshot()
+        var original = WorkspaceRecoveryTestFixture.snapshot()
         var session = original.sessions[0]
         for index in 1...3 {
             let pane = WorkspaceRecoveryPane(id: UUID(), runtimeID: "%\(index + 1)", directory: "/tmp")
@@ -215,7 +220,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("A reboot checkpoints recovery intent then completes against the new server")
     func reboot() async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let backend = Backend(store: .inMemory(original))
         let recovery = controller(backend, boot: "new-boot")
         await recovery.start(periodic: false)
@@ -250,7 +255,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test
     func conflictingHostIdentityPreservesRecoverySource() async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let backend = Backend(store: .inMemory(original))
         let other = UUID()
         let recovery = controller(backend, boot: "new-boot", resolveHostID: { _ in other })
@@ -263,7 +268,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Only new or stopped shell placeholders remain pending; their original directory survives capture", arguments: ["bootstrap", "stopped", "kept"])
     func pendingShellDirectory(state: String) async throws {
-        var original = WorkspaceRecoveryStoreTests.snapshot()
+        var original = WorkspaceRecoveryTestFixture.snapshot()
         original.sessions[0].windows[0].panes[0].directory = "/unmounted/project"
         let pane = original.sessions[0].windows[0].panes[0]
         let backend = Backend(store: .inMemory(original))
@@ -288,7 +293,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("An explicit Retry waits for an in-flight checkpoint instead of losing the click")
     func retryDuringCheckpoint() async {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let backend = Backend(store: .inMemory(original))
         backend.restoreResult = .init(
             state: .init(serverID: "new-server", sessions: original.sessions),
@@ -322,7 +327,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("App restart and periodic capture never recreate a session closed in the surviving server")
     func liveServer() async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let backend = Backend(store: .inMemory(original))
         backend.state = .init(serverID: original.serverID, sessions: original.sessions)
         let recovery = controller(backend, boot: original.bootID)
@@ -337,7 +342,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Unfinished recovery still reconstructs a changed server or incomplete structure", arguments: ["server", "boot", "missing-pane", "incomplete-window", "orbie-owner"])
     func unfinishedStructure(change: String) async {
-        var original = WorkspaceRecoveryStoreTests.snapshot()
+        var original = WorkspaceRecoveryTestFixture.snapshot()
         if change == "orbie-owner" {
             original.sessions[0].orbieHostID = original.hostID
         }
@@ -361,7 +366,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("A disappearing tmux server preserves the last workspace, including during shutdown")
     func disappearingServer() async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let backend = Backend(store: .inMemory(original))
         backend.state = .init(serverID: original.serverID, sessions: original.sessions)
         let recovery = controller(backend, boot: original.bootID)
@@ -378,7 +383,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Explicitly closing the last pane saves the empty workspace")
     func explicitLastClosure() async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let backend = Backend(store: .inMemory(original))
         backend.state = .init(serverID: original.serverID, sessions: original.sessions)
         let recovery = controller(backend, boot: original.bootID)
@@ -393,7 +398,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Older capture, presentation and journal writes cannot put a closed pane back", arguments: ["capture", "extras", "write"])
     func closureDuringCapture(stage: String) async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let gate = Gate()
         let disk = WorkspaceRecoveryStore.inMemory(original)
         let store = WorkspaceRecoveryStore(load: { try await disk.load() }, save: { proposed in
@@ -443,7 +448,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Close waits for tmux restoration, presentation and Agent progress before mutating", arguments: ["tmux", "presentation", "agent"])
     func closureDuringRecovery(stage: String) async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let gate = Gate()
         gate.armed = true
         let backend = Backend(store: .inMemory(original))
@@ -487,14 +492,14 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("A failed move checkpoint preserves other windows, selection and the moved Agent's metadata")
     func agentTabMoveExistingRoom() async throws {
-        var original = WorkspaceRecoveryStoreTests.snapshot()
+        var original = WorkspaceRecoveryTestFixture.snapshot()
         original.sessions[0].windows[0].panes[0].unavailableAgentReason = "pending verification"
-        var other = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+        var other = WorkspaceRecoveryTestFixture.snapshot().sessions[0].windows[0]
         other.index = 3
         other.runtimeID = "@3"
         other.panes[0].runtimeID = "%3"
         original.sessions[0].windows.append(other)
-        var target = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
+        var target = WorkspaceRecoveryTestFixture.snapshot().sessions[0]
         target.name = "target"
         target.runtimeID = "$2"
         target.windows[0].runtimeID = "@2"
@@ -520,7 +525,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("A move reports a failed recovery write and keeps its confirmed location in memory", arguments: [false, true])
     func agentTabMoveWriteFailure(failCapture: Bool) async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let disk = WorkspaceRecoveryStore.inMemory(original)
         let destination = UUID()
         let store = WorkspaceRecoveryStore(load: { try await disk.load() }, save: { proposed in
@@ -551,7 +556,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("An accepted close remains durable when the following tmux read fails", arguments: [false, true])
     func closureWithReadFailure(unknownIdentity: Bool) async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let backend = Backend(store: .inMemory(original))
         backend.state = .init(serverID: original.serverID, sessions: original.sessions)
         let recovery = controller(backend, boot: original.bootID)
@@ -569,7 +574,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Shutdown waits for an accepted close and refuses subsequent mutations")
     func shutdownDuringClose() async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let backend = Backend(store: .inMemory(original))
         backend.state = .init(serverID: original.serverID, sessions: original.sessions)
         let recovery = controller(backend, boot: original.bootID)
@@ -608,7 +613,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("A failed close leaves the journal intact and releases the transaction")
     func failedClose() async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let backend = Backend(store: .inMemory(original))
         backend.state = .init(serverID: original.serverID, sessions: original.sessions)
         let recovery = controller(backend, boot: original.bootID)
@@ -625,7 +630,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Cancelling a queued close prevents its later tmux mutation")
     func cancelledQueuedClose() async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let backend = Backend(store: .inMemory(original))
         backend.state = .init(serverID: original.serverID, sessions: original.sessions)
         let recovery = controller(backend, boot: original.bootID)
@@ -657,7 +662,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Closing a session preserves shared panes and their pending Agent recovery in the surviving link")
     func closeLinkedSession() async throws {
-        var source = WorkspaceRecoveryStoreTests.snapshot()
+        var source = WorkspaceRecoveryTestFixture.snapshot()
         let pane = source.sessions[0].windows[0].panes[0]
         source.sessions[0].windows[0].panes[0].unavailableAgentReason = "Waiting for native history"
         var linked = source.sessions[0]
@@ -683,7 +688,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Closing an incomplete session or window also discards its uncreated panes", arguments: [false, true])
     func closeIncompleteTarget(session: Bool) async throws {
-        var source = WorkspaceRecoveryStoreTests.snapshot()
+        var source = WorkspaceRecoveryTestFixture.snapshot()
         var first = source.sessions[0]
         let pending = WorkspaceRecoveryPane(id: UUID(), runtimeID: "%88", directory: "/missing", unavailableAgentReason: "Directory unavailable")
         first.windows[0].panes.append(pending)
@@ -691,7 +696,7 @@ struct WorkspaceRecoveryControllerTests {
             .pane(first.windows[0].panes[0].id, width: 59, height: 40),
             .pane(pending.id, width: 60, height: 40),
         ], width: 120, height: 40)
-        var other = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
+        var other = WorkspaceRecoveryTestFixture.snapshot().sessions[0]
         other.runtimeID = "$2"
         other.name = "other"
         other.windows[0].runtimeID = "@2"
@@ -723,7 +728,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("A failed restore keeps its source and resumes after App restart in the same boot")
     func interruptedRecovery() async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let backend = Backend(store: .inMemory(original))
         backend.failRestore = true
         let first = controller(backend, boot: "new-boot")
@@ -743,7 +748,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Failure to save recovery intent prevents tmux mutation")
     func journalFailure() async {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let store = WorkspaceRecoveryStore(load: { original }, save: { _ in throw WorkspaceRecoveryError("Disk full") })
         let backend = Backend(store: store)
         let recovery = controller(backend, boot: "new-boot")
@@ -756,7 +761,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Disabled recovery preserves the existing snapshot without reconstructing it")
     func disabled() async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let backend = Backend(store: .inMemory(original))
         let recovery = controller(backend, boot: "new-boot", mode: .disabled)
         await recovery.start(periodic: false)
@@ -768,7 +773,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Partial recovery preserves unresolved layouts while saving edits to completed windows")
     func partialEdits() {
-        var original = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
+        var original = WorkspaceRecoveryTestFixture.snapshot().sessions[0]
         let first = original.windows[0]
         var second = first
         second.id = UUID()
@@ -786,14 +791,14 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Partial checkpoints keep live indices unique while retaining unresolved windows", arguments: [false, true])
     func partialIndexCollision(incompleteWindow: Bool) throws {
-        var source = WorkspaceRecoveryStoreTests.snapshot()
-        var pending = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+        var source = WorkspaceRecoveryTestFixture.snapshot()
+        var pending = WorkspaceRecoveryTestFixture.snapshot().sessions[0].windows[0]
         pending.index = 1
         source.sessions[0].windows.append(pending)
         var live = source.sessions[0]
         live.windows.removeLast()
         live.windows[0].index = 1
-        var added = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+        var added = WorkspaceRecoveryTestFixture.snapshot().sessions[0].windows[0]
         added.index = 0
         live.windows.append(added)
         let state = WorkspaceTmuxState(serverID: "new", sessions: [live], incompleteSessionIDs: [live.id], incompleteWindowIDs: incompleteWindow ? [live.windows[0].id] : [])
@@ -807,11 +812,11 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Recovery persists relocated window indices before presenting and saving progress")
     func relocatedRecoveryWindow() async throws {
-        let original = WorkspaceRecoveryStoreTests.snapshot()
+        let original = WorkspaceRecoveryTestFixture.snapshot()
         let backend = Backend(store: .inMemory(original))
         var live = original.sessions[0]
         live.windows[0].index = 1
-        live.windows.append(WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0])
+        live.windows.append(WorkspaceRecoveryTestFixture.snapshot().sessions[0].windows[0])
         backend.restoreResult = .init(state: .init(serverID: "new", sessions: [live]), failures: [], createdPaneIDs: [])
         let recovery = controller(backend, boot: "new-boot", present: { source, _ in
             #expect(source.sessions[0].windows[0].index == 1)
@@ -825,9 +830,9 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Checkpoints clear recovered structure errors while retaining genuinely missing windows", arguments: [false, true])
     func resolvedStructureFailures(linked: Bool) async throws {
-        var original = WorkspaceRecoveryStoreTests.snapshot()
+        var original = WorkspaceRecoveryTestFixture.snapshot()
         for index in 1...2 {
-            var window = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+            var window = WorkspaceRecoveryTestFixture.snapshot().sessions[0].windows[0]
             window.index = index
             original.sessions[0].windows.append(window)
         }
@@ -878,7 +883,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Partial checkpoints keep linked window contents consistent even while one session is missing", arguments: [false, true])
     func sharedPartialEdits(incomplete: Bool) throws {
-        var source = WorkspaceRecoveryStoreTests.snapshot()
+        var source = WorkspaceRecoveryTestFixture.snapshot()
         var linked = source.sessions[0]
         linked.id = UUID()
         linked.runtimeID = "$2"
@@ -904,7 +909,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Closing a recovered pane removes only that saved slot and leaves pending siblings recoverable")
     func pruneClosedPartialPane() throws {
-        var source = WorkspaceRecoveryStoreTests.snapshot()
+        var source = WorkspaceRecoveryTestFixture.snapshot()
         let original = source.sessions[0].windows[0].panes[0]
         var pending = original
         pending.id = UUID()
@@ -924,7 +929,7 @@ struct WorkspaceRecoveryControllerTests {
 
     @Test("Viewer checkpoints continue while local tmux is unavailable without changing the local recovery source", arguments: ["missing", "disappeared", "readFailure", "initialReadFailure"])
     func independentViewerCheckpoint(failure: String) async throws {
-        var original = WorkspaceRecoveryStoreTests.snapshot()
+        var original = WorkspaceRecoveryTestFixture.snapshot()
         let localDraft = WorkspaceRecoveryDraft(id: UUID(), paneID: original.sessions[0].windows[0].panes[0].id, text: "local draft")
         original.drafts = [localDraft]
         let backend = Backend(store: .inMemory(original))

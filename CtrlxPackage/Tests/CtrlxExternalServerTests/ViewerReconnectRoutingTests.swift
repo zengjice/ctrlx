@@ -4,7 +4,7 @@ import Testing
 import VaporTesting
 @testable import CtrlxExternalServerLib
 #if os(macOS)
-    import CtrlxCommon
+    import CtrlxCore
     import SwiftTerm
 #endif
 

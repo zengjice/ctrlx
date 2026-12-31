@@ -24,10 +24,10 @@ class ReviewInvitationTransportTests(unittest.TestCase):
             self.assertEqual(len(prefix), 2)
             methods.append(prefix[0].replace('private func', 'func', 1)
                            .replace(' -> PairingResponse', '') + 'sentRequests += 1\n}')
-        helper = block((SOURCES / 'CtrlxCommon/Services/RelayAccessClient.swift').read_text(),
+        helper = block((SOURCES / 'CtrlxCore/Services/RelayAccessClient.swift').read_text(),
                        'public static func requireSecureTransport(')
         declarations = '\n'.join((SOURCES / path).read_text() for path in (
-            'CtrlxNetworking/Models/ReviewInvitation.swift', 'CtrlxCommon/Utilities/String+URL.swift'))
+            'CtrlxNetworking/Models/ReviewInvitation.swift', 'CtrlxCore/Utilities/String+URL.swift'))
         fixture = (ROOT / 'scripts/tests/fixtures/review_invitation_transport.swift').read_text()
         fixture = fixture.replace('// PRODUCTION_METHODS', '\n'.join(methods))
         fixture = fixture.replace('// PRODUCTION_TRANSPORT', helper)

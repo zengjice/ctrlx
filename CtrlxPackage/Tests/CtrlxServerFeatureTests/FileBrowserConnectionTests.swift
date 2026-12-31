@@ -6,12 +6,16 @@ import Dependencies
 import DependenciesTestSupport
 import Foundation
 import Testing
-import Vapor
+import CtrlxLoopbackTestSupport
 #if os(macOS)
     import AppKit
     import WebKit
 #endif
 @testable import CtrlxCommon
+@testable import CtrlxCore
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @MainActor
@@ -25,18 +29,14 @@ struct FileBrowserConnectionTests {
     func retiredFilesOpen(operation: FileBrowserOperation) async throws {
         try await TestAppVersionOverride.withVersion("3.1.51") {
             let relay = PhraseTestRelay()
-            let app = try await Application.make(.testing)
-            app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
-                ws.onBinary { ws, bytes in
-                    let data = Data(bytes.readableBytesView)
+            let server = try await LoopbackWebSocketServer.start(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes) { ws in
+                ws.onBinary { ws, data in
                     Task { await relay.receive(data, from: ws) }
                 }
             }
-            try await app.asyncBoot()
-            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+            defer { server.stop() }
             do {
-                let port = try #require(app.http.server.shared.localAddress?.port)
-                let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
                 let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
                 let host = ConnectedViewer(pairedViewer: .init(
                     id: "pair", deviceName: "Viewer", partnerPublicKey: viewerEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: viewerEncryption.keyId
@@ -177,13 +177,7 @@ struct FileBrowserConnectionTests {
                 }
                 await viewer.disconnect()
                 await host.disconnect()
-            } catch {
-                await app.server.shutdown()
-                try await app.asyncShutdown()
-                throw error
             }
-            await app.server.shutdown()
-            try await app.asyncShutdown()
         }
     }
 
@@ -191,18 +185,14 @@ struct FileBrowserConnectionTests {
     func remoteAppUpdateCheckCapability() async throws {
         try await TestAppVersionOverride.withVersion("3.1.51") {
             let relay = PhraseTestRelay()
-            let app = try await Application.make(.testing)
-            app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
-                ws.onBinary { ws, bytes in
-                    let data = Data(bytes.readableBytesView)
+            let server = try await LoopbackWebSocketServer.start(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes) { ws in
+                ws.onBinary { ws, data in
                     Task { await relay.receive(data, from: ws) }
                 }
             }
-            try await app.asyncBoot()
-            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+            defer { server.stop() }
             do {
-                let port = try #require(app.http.server.shared.localAddress?.port)
-                let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
                 let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
                 let host = ConnectedViewer(
                     pairedViewer: .init(
@@ -292,13 +282,7 @@ struct FileBrowserConnectionTests {
                 }
                 await viewer.disconnect()
                 await host.disconnect()
-            } catch {
-                await app.server.shutdown()
-                try await app.asyncShutdown()
-                throw error
             }
-            await app.server.shutdown()
-            try await app.asyncShutdown()
         }
     }
 
@@ -309,19 +293,15 @@ struct FileBrowserConnectionTests {
             #expect(!ConnectedViewer.canCaptureBrowserFrame(.init(depth: 3, oldestWaitMilliseconds: 1)))
             #expect(!ConnectedViewer.canCaptureBrowserFrame(.init(depth: 1, oldestWaitMilliseconds: 100)))
             let relay = PhraseTestRelay()
-            let app = try await Application.make(.testing)
-            app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
-                ws.onBinary { ws, bytes in
-                    let data = Data(bytes.readableBytesView)
+            let server = try await LoopbackWebSocketServer.start(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes) { ws in
+                ws.onBinary { ws, data in
                     Task { await relay.receive(data, from: ws) }
                 }
-                ws.onClose.whenComplete { _ in Task { await relay.closed(ws) } }
+                ws.onClose { ws in Task { await relay.closed(ws) } }
             }
-            try await app.asyncBoot()
-            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+            defer { server.stop() }
             do {
-                let port = try #require(app.http.server.shared.localAddress?.port)
-                let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
                 let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
                 let host = ConnectedViewer(
                     pairedViewer: .init(
@@ -499,13 +479,7 @@ struct FileBrowserConnectionTests {
                 }
                 await viewer.disconnect()
                 await host.disconnect()
-            } catch {
-                await app.server.shutdown()
-                try await app.asyncShutdown()
-                throw error
             }
-            await app.server.shutdown()
-            try await app.asyncShutdown()
         }
     }
 
@@ -537,18 +511,14 @@ struct FileBrowserConnectionTests {
     func backgroundRequestsLeaveKeyboardCommandsResponsive(duringAppUpdate: Bool) async throws {
         try await TestAppVersionOverride.withVersion("3.1.51") {
             let relay = PhraseTestRelay()
-            let app = try await Application.make(.testing)
-            app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
-                ws.onBinary { ws, bytes in
-                    let data = Data(bytes.readableBytesView)
+            let server = try await LoopbackWebSocketServer.start(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes) { ws in
+                ws.onBinary { ws, data in
                     Task { await relay.receive(data, from: ws) }
                 }
             }
-            try await app.asyncBoot()
-            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+            defer { server.stop() }
             do {
-                let port = try #require(app.http.server.shared.localAddress?.port)
-                let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
                 let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
                 let host = ConnectedViewer(
                     pairedViewer: .init(
@@ -652,13 +622,7 @@ struct FileBrowserConnectionTests {
                 }
                 await viewer.disconnect()
                 await host.disconnect()
-            } catch {
-                await app.server.shutdown()
-                try await app.asyncShutdown()
-                throw error
             }
-            await app.server.shutdown()
-            try await app.asyncShutdown()
         }
     }
 
@@ -666,18 +630,14 @@ struct FileBrowserConnectionTests {
     func forkRequestsLeaveKeyboardCommandsResponsive(preparing: Bool) async throws {
         try await TestAppVersionOverride.withVersion("3.1.51") {
             let relay = PhraseTestRelay()
-            let app = try await Application.make(.testing)
-            app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
-                ws.onBinary { ws, bytes in
-                    let data = Data(bytes.readableBytesView)
+            let server = try await LoopbackWebSocketServer.start(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes) { ws in
+                ws.onBinary { ws, data in
                     Task { await relay.receive(data, from: ws) }
                 }
             }
-            try await app.asyncBoot()
-            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+            defer { server.stop() }
             do {
-                let port = try #require(app.http.server.shared.localAddress?.port)
-                let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
                 let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
                 let host = ConnectedViewer(pairedViewer: .init(
                     id: "pair", deviceName: "Viewer", partnerPublicKey: viewerEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: viewerEncryption.keyId
@@ -751,13 +711,7 @@ struct FileBrowserConnectionTests {
                 }
                 await viewer.disconnect()
                 await host.disconnect()
-            } catch {
-                await app.server.shutdown()
-                try await app.asyncShutdown()
-                throw error
             }
-            await app.server.shutdown()
-            try await app.asyncShutdown()
         }
     }
 
@@ -769,19 +723,15 @@ struct FileBrowserConnectionTests {
         let uploadID = UUID()
         try await TestAppVersionOverride.withVersion("3.1.51") {
             let relay = PhraseTestRelay()
-            let app = try await Application.make(.testing)
-            app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
-                ws.onBinary { ws, bytes in
-                    let data = Data(bytes.readableBytesView)
+            let server = try await LoopbackWebSocketServer.start(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes) { ws in
+                ws.onBinary { ws, data in
                     Task { await relay.receive(data, from: ws) }
                 }
-                ws.onClose.whenComplete { _ in Task { await relay.closed(ws) } }
+                ws.onClose { ws in Task { await relay.closed(ws) } }
             }
-            try await app.asyncBoot()
-            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+            defer { server.stop() }
             do {
-                let port = try #require(app.http.server.shared.localAddress?.port)
-                let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
                 let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
                 let host = ConnectedViewer(
                     pairedViewer: .init(
@@ -945,13 +895,7 @@ struct FileBrowserConnectionTests {
                 }
                 await viewer.disconnect()
                 await host.disconnect()
-            } catch {
-                await app.server.shutdown()
-                try await app.asyncShutdown()
-                throw error
             }
-            await app.server.shutdown()
-            try await app.asyncShutdown()
         }
     }
 
@@ -960,18 +904,14 @@ struct FileBrowserConnectionTests {
         func markdownGalleriesOverlapFileIO(previewCount: Int) async throws {
             try await TestAppVersionOverride.withVersion("3.1.51") {
                 let relay = PhraseTestRelay()
-                let app = try await Application.make(.testing)
-                app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
-                    ws.onBinary { ws, bytes in
-                        let data = Data(bytes.readableBytesView)
+                let server = try await LoopbackWebSocketServer.start(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes) { ws in
+                    ws.onBinary { ws, data in
                         Task { await relay.receive(data, from: ws) }
                     }
                 }
-                try await app.asyncBoot()
-                try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+                defer { server.stop() }
                 do {
-                    let port = try #require(app.http.server.shared.localAddress?.port)
-                    let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                    let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
                     let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
                     let host = ConnectedViewer(pairedViewer: .init(id: "pair", deviceName: "Viewer", partnerPublicKey: viewerEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: viewerEncryption.keyId), e2eeService: hostEncryption)
                     let connection = ViewerConnection(pairedDevice: .init(id: "pair", hostName: "Host", username: "test", partnerPublicKey: hostEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: hostEncryption.keyId), e2eeService: viewerEncryption)
@@ -1085,13 +1025,7 @@ struct FileBrowserConnectionTests {
                     }
                     await viewer.disconnect()
                     await host.disconnect()
-                } catch {
-                    await app.server.shutdown()
-                    try await app.asyncShutdown()
-                    throw error
                 }
-                await app.server.shutdown()
-                try await app.asyncShutdown()
             }
         }
 
@@ -1099,18 +1033,14 @@ struct FileBrowserConnectionTests {
         func slowDirectoryListingDoesNotHeadOfLineBlockOtherCommands() async throws {
             try await TestAppVersionOverride.withVersion("3.1.51") {
                 let relay = PhraseTestRelay()
-                let app = try await Application.make(.testing)
-                app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
-                    ws.onBinary { ws, bytes in
-                        let data = Data(bytes.readableBytesView)
+                let server = try await LoopbackWebSocketServer.start(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes) { ws in
+                    ws.onBinary { ws, data in
                         Task { await relay.receive(data, from: ws) }
                     }
                 }
-                try await app.asyncBoot()
-                try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+                defer { server.stop() }
                 do {
-                    let port = try #require(app.http.server.shared.localAddress?.port)
-                    let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                    let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
                     let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
                     let host = ConnectedViewer(pairedViewer: .init(
                         id: "pair", deviceName: "Viewer", partnerPublicKey: viewerEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: viewerEncryption.keyId
@@ -1172,13 +1102,7 @@ struct FileBrowserConnectionTests {
                     }
                     await viewer.disconnect()
                     await host.disconnect()
-                } catch {
-                    await app.server.shutdown()
-                    try await app.asyncShutdown()
-                    throw error
                 }
-                await app.server.shutdown()
-                try await app.asyncShutdown()
             }
         }
 
@@ -1189,18 +1113,14 @@ struct FileBrowserConnectionTests {
         func hungDirectoryScansDoNotExhaustSharedFileRequests(expandedConcurrency: Bool) async throws {
             try await TestAppVersionOverride.withVersion("3.1.51") {
                 let relay = PhraseTestRelay()
-                let app = try await Application.make(.testing)
-                app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
-                    ws.onBinary { ws, bytes in
-                        let data = Data(bytes.readableBytesView)
+                let server = try await LoopbackWebSocketServer.start(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes) { ws in
+                    ws.onBinary { ws, data in
                         Task { await relay.receive(data, from: ws) }
                     }
                 }
-                try await app.asyncBoot()
-                try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+                defer { server.stop() }
                 do {
-                    let port = try #require(app.http.server.shared.localAddress?.port)
-                    let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                    let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
                     let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
                     let host = ConnectedViewer(pairedViewer: .init(
                         id: "pair", deviceName: "Viewer", partnerPublicKey: viewerEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: viewerEncryption.keyId
@@ -1340,13 +1260,7 @@ struct FileBrowserConnectionTests {
                     }
                     await viewer.disconnect()
                     await host.disconnect()
-                } catch {
-                    await app.server.shutdown()
-                    try await app.asyncShutdown()
-                    throw error
                 }
-                await app.server.shutdown()
-                try await app.asyncShutdown()
             }
         }
 
@@ -1354,18 +1268,14 @@ struct FileBrowserConnectionTests {
         func expiredHungDirectoryScansReleaseHostSlotsWithoutReconnect() async throws {
             try await TestAppVersionOverride.withVersion("3.1.51") {
                 let relay = PhraseTestRelay()
-                let app = try await Application.make(.testing)
-                app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
-                    ws.onBinary { ws, bytes in
-                        let data = Data(bytes.readableBytesView)
+                let server = try await LoopbackWebSocketServer.start(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes) { ws in
+                    ws.onBinary { ws, data in
                         Task { await relay.receive(data, from: ws) }
                     }
                 }
-                try await app.asyncBoot()
-                try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+                defer { server.stop() }
                 do {
-                    let port = try #require(app.http.server.shared.localAddress?.port)
-                    let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                    let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
                     let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
                     let host = ConnectedViewer(pairedViewer: .init(
                         id: "pair", deviceName: "Viewer", partnerPublicKey: viewerEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: viewerEncryption.keyId
@@ -1433,13 +1343,7 @@ struct FileBrowserConnectionTests {
                     }
                     await viewer.disconnect()
                     await host.disconnect()
-                } catch {
-                    await app.server.shutdown()
-                    try await app.asyncShutdown()
-                    throw error
                 }
-                await app.server.shutdown()
-                try await app.asyncShutdown()
             }
         }
 
@@ -1487,18 +1391,14 @@ struct FileBrowserConnectionTests {
             // End-to-end check: 6 concurrent uncancelled requests for the same path share 1 Host scan and all 6 succeed.
             try await TestAppVersionOverride.withVersion("3.1.51") {
                 let relay = PhraseTestRelay()
-                let app = try await Application.make(.testing)
-                app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
-                    ws.onBinary { ws, bytes in
-                        let data = Data(bytes.readableBytesView)
+                let server = try await LoopbackWebSocketServer.start(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes) { ws in
+                    ws.onBinary { ws, data in
                         Task { await relay.receive(data, from: ws) }
                     }
                 }
-                try await app.asyncBoot()
-                try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+                defer { server.stop() }
                 do {
-                    let port = try #require(app.http.server.shared.localAddress?.port)
-                    let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                    let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
                     let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
                     let host = ConnectedViewer(pairedViewer: .init(
                         id: "pair", deviceName: "Viewer", partnerPublicKey: viewerEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: viewerEncryption.keyId
@@ -1571,13 +1471,7 @@ struct FileBrowserConnectionTests {
                     }
                     await viewer.disconnect()
                     await host.disconnect()
-                } catch {
-                    await app.server.shutdown()
-                    try await app.asyncShutdown()
-                    throw error
                 }
-                await app.server.shutdown()
-                try await app.asyncShutdown()
             }
         }
 
@@ -1585,18 +1479,14 @@ struct FileBrowserConnectionTests {
         func slowOrdinaryCommandDoesNotHeadOfLineBlockDirectoryListing() async throws {
             try await TestAppVersionOverride.withVersion("3.1.51") {
                 let relay = PhraseTestRelay()
-                let app = try await Application.make(.testing)
-                app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
-                    ws.onBinary { ws, bytes in
-                        let data = Data(bytes.readableBytesView)
+                let server = try await LoopbackWebSocketServer.start(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes) { ws in
+                    ws.onBinary { ws, data in
                         Task { await relay.receive(data, from: ws) }
                     }
                 }
-                try await app.asyncBoot()
-                try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+                defer { server.stop() }
                 do {
-                    let port = try #require(app.http.server.shared.localAddress?.port)
-                    let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                    let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
                     let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
                     let host = ConnectedViewer(pairedViewer: .init(
                         id: "pair", deviceName: "Viewer", partnerPublicKey: viewerEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: viewerEncryption.keyId
@@ -1689,13 +1579,7 @@ struct FileBrowserConnectionTests {
                     }
                     await viewer.disconnect()
                     await host.disconnect()
-                } catch {
-                    await app.server.shutdown()
-                    try await app.asyncShutdown()
-                    throw error
                 }
-                await app.server.shutdown()
-                try await app.asyncShutdown()
             }
         }
     #endif

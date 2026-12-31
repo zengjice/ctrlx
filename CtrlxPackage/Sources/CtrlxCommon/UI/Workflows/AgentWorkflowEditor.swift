@@ -1351,26 +1351,6 @@ private struct AgentWorkflowEditorDisclosureStyle: DisclosureGroupStyle {
 }
 
 extension AgentWorkflowReadiness {
-    var title: String {
-        switch self {
-        case .ready: "Ready"
-        case .busy: "Agent is working; wait before starting."
-        case .draft: "The Agent has an unsent draft."
-        case .awaitingHuman: "Resolve the Agent’s question or permission request first."
-        case .unavailable: "Agent identity or input cannot be verified."
-        }
-    }
-
-    var shortTitle: String {
-        switch self {
-        case .ready: "Ready"
-        case .busy: "Busy"
-        case .draft: "Draft"
-        case .awaitingHuman: "Needs reply"
-        case .unavailable: "Unavailable"
-        }
-    }
-
     var badgeColor: Color {
         switch self {
         case .ready: .green

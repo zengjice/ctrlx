@@ -1,3 +1,5 @@
+import CtrlxServerWorkflows
+import CtrlxServerRuntime
 import AppKit
 import CtrlxCommon
 import CtrlxNetworking
@@ -111,18 +113,6 @@ extension AppCoordinator {
             source: .userSelection,
             openWindow: openWindow
         )
-    }
-
-    func resolveOrbiterPane(_ id: String) async throws -> PaneState {
-        guard let orbiters else { throw AgentWorkflowError("Orbiters are still starting on this Mac.") }
-        windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
-        let task = try await orbiters.recordForNavigation(id)
-        guard
-            let identity = task.binding?.workspacePane ?? task.pane,
-            let pane = windowManager.paneStates.values.first(where: { $0.workspaceIdentity?.isSamePane(as: identity) == true }) else {
-            throw AgentWorkflowError("This Orbiter’s original terminal is unavailable. Open its saved details and use the Resume or Use Shell controls. No message was resent.")
-        }
-        return pane
     }
 }
 

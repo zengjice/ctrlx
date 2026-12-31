@@ -1,9 +1,13 @@
 #if os(macOS)
+    @testable import CtrlxCore
     import AppKit
     import CtrlxBrowserBridge
     import CtrlxNetworking
     import Foundation
     import Testing
+    @testable import CtrlxServerCore
+    @testable import CtrlxServerWorkflows
+    @testable import CtrlxServerRuntime
     @testable import CtrlxServerFeature
 
     @Suite("Remote browser control") @MainActor

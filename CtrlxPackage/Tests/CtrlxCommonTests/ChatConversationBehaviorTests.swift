@@ -8,6 +8,7 @@ import Foundation
 import SwiftUI
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @MainActor
 @Suite("Shared conversation behavior across Tab and Role adapters", .serialized)

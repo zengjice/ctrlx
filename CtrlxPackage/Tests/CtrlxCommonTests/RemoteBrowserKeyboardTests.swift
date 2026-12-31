@@ -3,6 +3,7 @@
     import Testing
     import UIKit
     @testable import CtrlxCommon
+    @testable import CtrlxCore
 
     @MainActor
     @Suite("Remote browser keyboard", .serialized)

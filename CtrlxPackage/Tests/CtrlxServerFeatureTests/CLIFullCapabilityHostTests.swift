@@ -1,3 +1,6 @@
+import CtrlxLoopbackTestSupport
+import CtrlxServerWorkflowsTestSupport
+@testable import CtrlxCore
 import CodexPluginCore
 import CoreGraphics
 import CryptoKit
@@ -12,6 +15,9 @@ import Foundation
 import ImageIO
 import Testing
 import UniformTypeIdentifiers
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 struct CLIFullCapabilityHostTests {
