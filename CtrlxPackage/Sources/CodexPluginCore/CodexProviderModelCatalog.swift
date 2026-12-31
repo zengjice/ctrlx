@@ -1,4 +1,4 @@
-import CtrlxCommon
+import CtrlxCore
 import Dependencies
 import Foundation
 #if canImport(Darwin)

@@ -16,6 +16,8 @@ class WorkspaceRecoveryUITests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="ctrlx-recovery-ui-") as directory:
             build = Path(directory)
             source = (ROOT / "CtrlxPackage/Sources/CtrlxServerFeature/Views/WorkspaceRecoveryStatusView.swift").read_text()
+            for module in ("CtrlxCommon", "CtrlxCore", "CtrlxServerCore", "CtrlxServerWorkflows", "CtrlxServerRuntime"):
+                source = source.replace(f"import {module}\n", "")
             source = source.split("struct WorkspaceRecoveryWindowAnchor:")[0]
             # Begin expanded; all layout and button actions remain production code.
             initial = "@State private var expanded = false"

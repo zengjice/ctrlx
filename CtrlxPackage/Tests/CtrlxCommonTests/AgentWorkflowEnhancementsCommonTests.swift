@@ -1,7 +1,8 @@
+@testable import CtrlxCommon
+@testable import CtrlxCore
 import CtrlxNetworking
 import Foundation
 import Testing
-@testable import CtrlxCommon
 
 struct AgentWorkflowEnhancementsCommonTests {
     @Test

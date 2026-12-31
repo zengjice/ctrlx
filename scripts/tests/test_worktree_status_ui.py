@@ -19,7 +19,7 @@ class WorktreeStatusUITests(unittest.TestCase):
             inputs = []
             for name in (
                 "CtrlxNetworking/Models/RepositoryWorktreeStatus.swift",
-                "CtrlxCommon/Models/WorktreeStatusSelection.swift",
+                "CtrlxCore/Models/WorktreeStatusSelection.swift",
                 "CtrlxCommon/UI/WorktreeStatusView.swift",
             ):
                 source = SOURCES / name

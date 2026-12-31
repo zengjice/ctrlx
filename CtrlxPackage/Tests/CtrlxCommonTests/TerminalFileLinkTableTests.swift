@@ -2,6 +2,7 @@ import Foundation
 import SwiftTerm
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @MainActor
 struct TerminalFileLinkTableTests {

@@ -1,3 +1,4 @@
+@testable import CtrlxCore
 import AVFoundation
 import ConcurrencyExtras
 import CtrlxCommon
@@ -7,6 +8,9 @@ import Dependencies
 import DependenciesTestSupport
 import Foundation
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @Suite(.dependencies {

@@ -8,6 +8,7 @@
     import Vision
     import WebKit
     @testable import CtrlxCommon
+    @testable import CtrlxCore
 
     @MainActor
     @Suite(.serialized)

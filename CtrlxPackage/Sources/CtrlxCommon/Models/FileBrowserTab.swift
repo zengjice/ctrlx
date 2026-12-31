@@ -6,14 +6,7 @@ import UniformTypeIdentifiers
 /// Client-private navigation/preview state; only the Host's initial route is shared.
 @MainActor @Observable
 final public class FileBrowserTab: Identifiable {
-    public struct Snapshot: Codable, Sendable, Hashable {
-        public let id: UUID
-        public let path: String
-        public let includeHidden: Bool
-        public let expanded: [String]
-        public let selectedFile: String?
-        public var hostOwned: Bool? = nil
-    }
+    public typealias Snapshot = FileBrowserTabSnapshot
 
     public let id: UUID
     public private(set) var hostTab: HostFileTab?

@@ -1,4 +1,5 @@
 #if os(macOS)
+    import CtrlxServerCore
     import Dependencies
     import Foundation
     import Logging

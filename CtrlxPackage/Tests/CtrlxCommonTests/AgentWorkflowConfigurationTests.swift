@@ -1,11 +1,13 @@
 #if os(macOS)
     import AppKit
     import Clocks
+    import CtrlxLoopbackTestSupport
     import CtrlxNetworking
     import Dependencies
     import SwiftUI
     import Testing
     @testable import CtrlxCommon
+    @testable import CtrlxCore
 
     @MainActor
     struct AgentWorkflowConfigurationTests {

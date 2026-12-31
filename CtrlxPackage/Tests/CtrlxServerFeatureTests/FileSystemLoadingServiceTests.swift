@@ -1,7 +1,11 @@
 #if os(macOS)
+    @testable import CtrlxCore
     import Files
     import Foundation
     import Testing
+    @testable import CtrlxServerCore
+    @testable import CtrlxServerWorkflows
+    @testable import CtrlxServerRuntime
     @testable import CtrlxServerFeature
 
     @Suite("File browser refresh on disk changes")

@@ -1,3 +1,4 @@
+@testable import CtrlxCore
 import AppKit
 import ConcurrencyExtras
 import CtrlxCommon
@@ -7,7 +8,10 @@ import Dependencies
 import DependenciesTestSupport
 import SwiftUI
 import Testing
-import Vapor
+import CtrlxLoopbackTestSupport
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @MainActor
@@ -18,16 +22,13 @@ struct RemoteTerminalRetentionTransportTests {
         _ = NSApplication.shared
         try await TestAppVersionOverride.withVersion("3.1.51") {
             let relay = PhraseTestRelay()
-            let app = try await Application.make(.testing)
-            app.webSocket("api", "ws") { _, socket in
-                socket.onBinary { socket, bytes in
-                    let data = Data(bytes.readableBytesView)
+            let server = try await LoopbackWebSocketServer.start { socket in
+                socket.onBinary { socket, data in
                     Task { await relay.receive(data, from: socket) }
                 }
-                socket.onClose.whenComplete { _ in Task { await relay.closed(socket) } }
+                socket.onClose { socket in Task { await relay.closed(socket) } }
             }
-            try await app.asyncBoot()
-            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+            defer { server.stop() }
             let hostCrypto = try await E2EEService(), viewerCrypto = try await E2EEService()
             let host = ConnectedViewer(pairedViewer: .init(id: "retention-pair", deviceName: "Viewer", partnerPublicKey: viewerCrypto.publicKey.base64EncodedString(), partnerPublicKeyId: viewerCrypto.keyId), e2eeService: hostCrypto)
             let connection = ViewerConnection(pairedDevice: .init(id: "retention-pair", hostName: "Host", username: "test", partnerPublicKey: hostCrypto.publicKey.base64EncodedString(), partnerPublicKeyId: hostCrypto.keyId), e2eeService: viewerCrypto)
@@ -64,8 +65,7 @@ struct RemoteTerminalRetentionTransportTests {
                 return .success(for: command.id)
             }
             do {
-                let port = try #require(app.http.server.shared.localAddress?.port)
-                let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
                 await host.connect(serverURL: url, deviceId: "host", deviceName: "Host", username: "test", publicKey: hostCrypto.publicKey.base64EncodedString(), publicKeyId: hostCrypto.keyId)
                 await connection.connect(serverURL: url, deviceId: "viewer", deviceName: "Viewer", publicKey: viewerCrypto.publicKey.base64EncodedString(), publicKeyId: viewerCrypto.keyId)
                 try await wait { RemoteTerminalRetentionKey.current(connection: connection, paneID: "%1") != nil }
@@ -114,14 +114,10 @@ struct RemoteTerminalRetentionTransportTests {
                 await host.disconnect()
                 window.contentView = nil
                 window.close()
-                await app.server.shutdown()
-                try await app.asyncShutdown()
                 throw error
             }
             window.contentView = nil
             window.close()
-            await app.server.shutdown()
-            try await app.asyncShutdown()
         }
     }
 

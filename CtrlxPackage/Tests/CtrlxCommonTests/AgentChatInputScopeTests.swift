@@ -3,6 +3,7 @@ import Foundation
 import SwiftUI
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 struct AgentChatInputScopeTests {
     @Test(arguments: ["codex", "claude-code", "antigravity"])

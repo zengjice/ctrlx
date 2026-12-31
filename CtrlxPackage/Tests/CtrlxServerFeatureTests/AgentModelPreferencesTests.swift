@@ -1,3 +1,4 @@
+@testable import CtrlxCore
 import AppKit
 import ConcurrencyExtras
 import CtrlxCommon
@@ -8,6 +9,9 @@ import Foundation
 import Observation
 import SwiftUI
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @MainActor

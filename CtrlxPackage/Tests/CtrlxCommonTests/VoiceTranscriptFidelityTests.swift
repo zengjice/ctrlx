@@ -1,5 +1,6 @@
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @Suite("Voice transcript fidelity")
 struct VoiceTranscriptFidelityTests {

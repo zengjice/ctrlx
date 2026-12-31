@@ -1,6 +1,7 @@
 import SwiftTerm
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @MainActor
 @Suite("Shared terminal voice context")

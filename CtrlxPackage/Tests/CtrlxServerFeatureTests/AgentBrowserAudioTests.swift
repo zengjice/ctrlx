@@ -1,9 +1,12 @@
 #if os(macOS)
     import AppKit
-    import CtrlxCommon
+    import CtrlxCore
     import CtrlxNetworking
     import Foundation
     import Testing
+    @testable import CtrlxServerCore
+    @testable import CtrlxServerWorkflows
+    @testable import CtrlxServerRuntime
     @testable import CtrlxServerFeature
 
     @Suite("Host browser audio") @MainActor

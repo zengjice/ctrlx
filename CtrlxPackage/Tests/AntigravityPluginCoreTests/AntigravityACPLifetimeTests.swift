@@ -1,5 +1,5 @@
 #if os(macOS)
-    import CtrlxCommon
+    import CtrlxCore
     import Darwin
     import Dependencies
     import Foundation

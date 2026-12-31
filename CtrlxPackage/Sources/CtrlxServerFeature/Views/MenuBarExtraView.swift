@@ -1,3 +1,5 @@
+import CtrlxServerCore
+import CtrlxServerRuntime
 import CtrlxCommon
 import CtrlxNetworking
 import SwiftUI
@@ -218,14 +220,7 @@ public struct MenuBarExtraView: View {
     /// SwiftUI's openWindow/openSettings defer window creation, so we
     /// schedule a delayed force-front to catch windows after they appear.
     public static func bringAppToFront() {
-        NSApp.activate()
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(200))
-            NSApp.activate()
-            for window in NSApp.windows where window.isVisible && window.level == .normal {
-                window.orderFrontRegardless()
-            }
-        }
+        bringCtrlxAppToFront()
     }
 
     // MARK: - Session Rows

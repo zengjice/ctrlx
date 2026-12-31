@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 #if os(macOS)
 import AppKit

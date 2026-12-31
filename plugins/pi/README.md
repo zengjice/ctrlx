@@ -43,7 +43,7 @@ observes pi through an extension. Three pieces:
 3. **`CtrlxPackage/Sources/PiPluginCore/`** — optional native capabilities around
    `SidecarPluginCore`; the shared runtime still uses the plugin protocols.
    Canonical assets in this folder are mirrored into
-   `CtrlxServerFeature/PluginBundles/plugins/pi/`. The resource parity test
+   `CtrlxServerCore/PluginBundles/plugins/pi/`. The resource parity test
    prevents the shipped bridge from drifting from this source.
 
 Unlike opencode, **no synthetic lifecycle frames are needed**: pi fires real

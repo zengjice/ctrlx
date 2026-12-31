@@ -1,3 +1,5 @@
+import CtrlxLoopbackTestSupport
+@testable import CtrlxCore
 import ClaudeCodePluginCore
 import CodexPluginCore
 import ConcurrencyExtras
@@ -9,6 +11,9 @@ import Dependencies
 import Foundation
 import OpenCodePluginCore
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 private actor StubLaunchPluginCore: PluginCore {

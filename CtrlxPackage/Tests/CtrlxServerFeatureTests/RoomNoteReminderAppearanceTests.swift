@@ -1,9 +1,11 @@
+@testable import CtrlxServerFeature
 import AppKit
 import ConcurrencyExtras
 import CtrlxNetworking
 import SwiftUI
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @MainActor
 @Suite(.serialized)

@@ -1,4 +1,5 @@
 @testable import CtrlxCommon
+@testable import CtrlxCore
 import Testing
 
 @Suite("OSC 8 payload detection")

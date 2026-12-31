@@ -1,4 +1,4 @@
-import CtrlxCommon
+import CtrlxCore
 import CtrlxPluginProtocol
 import Dependencies
 import Foundation
@@ -126,6 +126,7 @@ struct AntigravityForkTests {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
             let command = root.appendingPathComponent("fixture-agy-err")
+            // swiftlint:disable custom_no_number_decimals - JSON-RPC protocol version string.
             let script = #"""
             #!/usr/bin/python3
             import json, sys
@@ -137,6 +138,7 @@ struct AntigravityForkTests {
                     resp = {'jsonrpc': '2.0', 'id': req['id'], 'error': {'code': -32000, 'message': 'Conversation is currently running'}}
                 print(json.dumps(resp), flush=True)
             """#
+            // swiftlint:enable custom_no_number_decimals
             try Data(script.utf8).write(to: command)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: command.path)
 
@@ -273,6 +275,7 @@ struct AntigravityForkTests {
                 return url
             }
 
+            // swiftlint:disable custom_no_number_decimals - JSON-RPC protocol version string.
             // 1. ACP `initialize` failure keeps tracker at `.beforeCopy` (never `.copyDispatched`).
             let initFailBin = try writeScript("agy-init-fail", body: #"""
             #!/usr/bin/python3
@@ -281,6 +284,7 @@ struct AntigravityForkTests {
                 req = json.loads(line)
                 print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'error': {'code': -32000, 'message': 'ACP init unavailable'}}), flush=True)
             """#)
+            // swiftlint:enable custom_no_number_decimals
             let initFailTracker = AgentForkCopyTracker()
             await withDependencies {
                 $0.continuousClock = ContinuousClock()
@@ -306,6 +310,7 @@ struct AntigravityForkTests {
                 Issue.record("Expected `.beforeCopy` after ACP initialize failure, got \(initFailTracker.stage)")
             }
 
+            // swiftlint:disable custom_no_number_decimals - JSON-RPC protocol version string.
             // 2. Revocation after `initialize` and before `session/fork` aborts with 0 `session/fork` calls.
             let revokeBin = try writeScript("agy-revoke", body: """
             #!/usr/bin/python3
@@ -320,6 +325,7 @@ struct AntigravityForkTests {
                     resp = {'jsonrpc': '2.0', 'id': req['id'], 'result': {'sessionId': \(String(reflecting: childID))}}
                 print(json.dumps(resp), flush=True)
             """)
+            // swiftlint:enable custom_no_number_decimals
             let verifyCalls = LockIsolated(0)
             let revokeTracker = AgentForkCopyTracker(beforeMutatingCopy: {
                 let count = verifyCalls.withValue {
@@ -361,6 +367,7 @@ struct AntigravityForkTests {
             #expect(loggedMethods.contains("initialize"))
             #expect(!loggedMethods.contains("session/fork"))
 
+            // swiftlint:disable custom_no_number_decimals - JSON-RPC protocol version string.
             // 3. Valid child UUID returned, then subprocess hangs during exit cleanup -> timeout STILL
             //    preserves `childID` and recovery command in both the thrown error and `tracker.stage`!
             let slowExitBin = try writeScript("agy-slow-exit", body: """
@@ -376,6 +383,7 @@ struct AntigravityForkTests {
                     print(json.dumps(resp), flush=True)
                     time.sleep(10)
             """)
+            // swiftlint:enable custom_no_number_decimals
             let slowExitTracker = AgentForkCopyTracker()
             await withDependencies {
                 $0.continuousClock = ContinuousClock()

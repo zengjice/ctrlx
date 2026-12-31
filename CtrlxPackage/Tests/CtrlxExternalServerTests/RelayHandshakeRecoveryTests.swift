@@ -8,9 +8,9 @@
     import NIOCore
     import Testing
     import Vapor
-    @testable import CtrlxCommon
+    @testable import CtrlxCore
     @testable import CtrlxExternalServerLib
-    @testable import CtrlxServerFeature
+    @testable import CtrlxServerCore
 
     extension EnvSerializedSuites {
         @Suite(.serialized, .dependency(SecretsService.inMemory()), .dependency(RelayCredentials.inMemory()), .dependency(PreferencesService.inMemory()), .dependency(DeviceNameClient(current: { "Test Host" })))

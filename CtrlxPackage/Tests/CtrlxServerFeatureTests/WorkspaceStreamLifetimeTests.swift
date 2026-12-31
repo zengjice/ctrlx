@@ -1,3 +1,4 @@
+@testable import CtrlxCore
 import ConcurrencyExtras
 import CtrlxCommon
 import CtrlxEncryption
@@ -5,6 +6,9 @@ import CtrlxNetworking
 import Dependencies
 import Foundation
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @MainActor

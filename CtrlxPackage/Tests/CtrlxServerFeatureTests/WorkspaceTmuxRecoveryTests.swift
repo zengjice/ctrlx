@@ -1,9 +1,14 @@
+@testable import CtrlxCore
 import ConcurrencyExtras
 import CtrlxCommon
 import CtrlxNetworking
 import Dependencies
 import Foundation
+import CtrlxServerWorkflowsTestSupport
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 struct WorkspaceTmuxRecoveryTests {
@@ -113,7 +118,7 @@ struct WorkspaceTmuxRecoveryTests {
     @Test("First recovery checks ownership even when discovery found no tmux server")
     func ownerAppearingAfterEmptyDiscovery() async throws {
         try await withTmux { recovery, run, directory in
-            var source = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
+            var source = WorkspaceRecoveryTestFixture.snapshot().sessions[0]
             let hostID = UUID()
             source.orbieHostID = hostID
             source.name = "TeamRoom"
@@ -180,7 +185,7 @@ struct WorkspaceTmuxRecoveryTests {
     @Test("Stopped recovery panes, independent Files and model shortcuts checkpoint together")
     func stoppedPaneResourceCheckpoint() async throws {
         try await withTmux { recovery, run, directory in
-            var source = WorkspaceRecoveryStoreTests.snapshot()
+            var source = WorkspaceRecoveryTestFixture.snapshot()
             source.sessions[0].windows[0].panes[0].directory = directory.path
             source.sessions[0].windows[0].panes[0].unavailableAgentReason = "No saved conversation in this fixture"
             let restored = try await recovery.restore(source.sessions)
@@ -372,7 +377,7 @@ struct WorkspaceTmuxRecoveryTests {
     func identityWithoutCheckpoints(corruptJournal: Bool) async throws {
         try await withTmux { tmux, run, directory in
             #expect(try await run(["new-session", "-d", "-s", "project", "/bin/cat"]).isSuccess)
-            let original = WorkspaceRecoveryStoreTests.snapshot()
+            let original = WorkspaceRecoveryTestFixture.snapshot()
             let saved = LockIsolated(original)
             let writes = LockIsolated(0)
             let store = WorkspaceRecoveryStore(load: {
@@ -901,7 +906,7 @@ struct WorkspaceTmuxRecoveryTests {
     @Test("A missing directory retains its original split as a stopped placeholder")
     func partialFailure() async throws {
         try await withTmux { recovery, run, directory in
-            var saved = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
+            var saved = WorkspaceRecoveryTestFixture.snapshot().sessions[0]
             let missing = directory.appendingPathComponent("not-mounted")
             let extra = WorkspaceRecoveryPane(id: UUID(), runtimeID: "%88", directory: missing.path)
             saved.windows[0].panes.append(extra)
@@ -929,7 +934,7 @@ struct WorkspaceTmuxRecoveryTests {
     func missingDirectoryRestart(interruptedBeforeCheckpoint: Bool) async throws {
         try await withTmux { tmux, run, directory in
             let missing = directory.appendingPathComponent("not-mounted")
-            var source = WorkspaceRecoveryStoreTests.snapshot()
+            var source = WorkspaceRecoveryTestFixture.snapshot()
             source.sessions[0].windows[0].panes[0].directory = missing.path
             let first = source.sessions[0].windows[0].panes[0]
             let available = WorkspaceRecoveryPane(id: UUID(), runtimeID: "%88", directory: directory.path)
@@ -1093,7 +1098,7 @@ struct WorkspaceTmuxRecoveryTests {
                 }
                 return try await run(args)
             }, shell: { ("exec /bin/sh", []) }, system: .liveValue)
-            var alpha = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
+            var alpha = WorkspaceRecoveryTestFixture.snapshot().sessions[0]
             let missing = directory.appendingPathComponent("not-mounted")
             let extra = WorkspaceRecoveryPane(id: UUID(), runtimeID: "%88", directory: missing.path)
             alpha.windows[0].panes.append(extra)
@@ -1134,9 +1139,9 @@ struct WorkspaceTmuxRecoveryTests {
                 }
                 return try await run(args)
             }, shell: { ("exec /bin/sh", []) }, system: .liveValue)
-            var saved = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
+            var saved = WorkspaceRecoveryTestFixture.snapshot().sessions[0]
             for index in 1...2 {
-                var window = WorkspaceRecoveryStoreTests.snapshot().sessions[0].windows[0]
+                var window = WorkspaceRecoveryTestFixture.snapshot().sessions[0].windows[0]
                 window.index = index
                 saved.windows.append(window)
             }
@@ -1164,7 +1169,7 @@ struct WorkspaceTmuxRecoveryTests {
             #expect(Set(room.windows.map(\.id)) == Set(saved.windows.map(\.id) + [added.id]))
             #expect(room.windows.first { $0.id == added.id } == added)
             #expect(try await run(["display-message", "-p", "-t", added.runtimeID, "#{pane_pid}"]).stdoutString == pid)
-            var snapshot = WorkspaceRecoveryStoreTests.snapshot()
+            var snapshot = WorkspaceRecoveryTestFixture.snapshot()
             snapshot.sessions = WorkspaceRecoveryController.mergingPartial(source: sources, live: restored.state)
             try snapshot.validate()
             let retried = try await recovery.restore(snapshot.sessions)
@@ -1178,7 +1183,7 @@ struct WorkspaceTmuxRecoveryTests {
         try await withTmux { recovery, run, _ in
             _ = try await run(["new-session", "-d", "-s", "project", "-n", "terminal", "/bin/sh"])
             let existing = try await recovery.capture()
-            let result = try await recovery.restore(WorkspaceRecoveryStoreTests.snapshot().sessions)
+            let result = try await recovery.restore(WorkspaceRecoveryTestFixture.snapshot().sessions)
             #expect(result.failures.count == 1)
             #expect(result.createdPaneIDs.isEmpty)
             #expect(result.state == existing)
@@ -1190,7 +1195,7 @@ struct WorkspaceTmuxRecoveryTests {
         try await withTmux { recovery, run, directory in
             let cwd = directory.appendingPathComponent("space 'quote' $literal")
             try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
-            var saved = WorkspaceRecoveryStoreTests.snapshot().sessions[0]
+            var saved = WorkspaceRecoveryTestFixture.snapshot().sessions[0]
             saved.windows[0].panes[0].directory = cwd.path
             saved.windows[0].panes[0].unavailableAgentReason = "Fixture pending agent"
             let restored = try await recovery.restore([saved])

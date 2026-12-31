@@ -6,6 +6,7 @@ import SwiftUI
 import Testing
 import UniformTypeIdentifiers
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @MainActor
 @Suite("Remote browser frame presentation", .serialized)

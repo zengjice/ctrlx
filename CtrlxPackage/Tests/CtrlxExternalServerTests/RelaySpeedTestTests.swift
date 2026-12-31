@@ -4,7 +4,7 @@
     import Foundation
     import Testing
     import Vapor
-    @testable import CtrlxCommon
+    @testable import CtrlxCore
     @testable import CtrlxExternalServerLib
 
     @Suite(.serialized, .timeLimit(.minutes(1)))

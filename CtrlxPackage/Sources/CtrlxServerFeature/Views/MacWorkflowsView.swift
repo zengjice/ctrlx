@@ -1,4 +1,7 @@
 #if os(macOS)
+    import CtrlxServerCore
+    import CtrlxServerWorkflows
+    import CtrlxServerRuntime
     import CtrlxCommon
     import CtrlxNetworking
     import SwiftUI

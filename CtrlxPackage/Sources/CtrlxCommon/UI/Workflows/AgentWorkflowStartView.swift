@@ -1918,7 +1918,7 @@ struct AgentWorkflowStartView: View {
                 into: base
             )
             definition = mergedRoles.definition
-            unfilledRoleIDs = mergedRoles.definition.usesRoles == true
+            unfilledRoleIDs = base.usesRoles == true
                 ? mergedRoles.unfilledRoleIDs.union(AgentWorkflowRoleMatcher.unassignedActiveRoleIDs(in: mergedRoles.definition, instances: instances))
                 : mergedRoles.unfilledRoleIDs
             modifiedRoleIDs = existing.modifiedRoleIDs
@@ -2261,7 +2261,7 @@ struct AgentWorkflowStartView: View {
                 initialPreparedDefinition = nil
                 initialPreparedUnfilledRoleIDs = []
                 blockedByPrebindConflict = false
-                unfilledRoleIDs = mergedRoles.definition.usesRoles == true
+                unfilledRoleIDs = baseSaved.usesRoles == true
                     ? mergedRoles.unfilledRoleIDs.union(
                         AgentWorkflowRoleMatcher.unassignedActiveRoleIDs(
                             in: mergedRoles.definition,

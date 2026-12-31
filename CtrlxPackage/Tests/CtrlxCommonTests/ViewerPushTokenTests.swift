@@ -3,8 +3,9 @@ import Dependencies
 import DependenciesTestSupport
 import Foundation
 import Testing
-import Vapor
+import CtrlxLoopbackTestSupport
 @testable import CtrlxCommon
+@testable import CtrlxCore
 @testable import CtrlxEncryption
 
 @Suite(
@@ -113,8 +114,8 @@ struct ViewerPushTokenTests {
 }
 
 private struct PushTokenRelay {
-    let app: Application
-    let port: Int
+    let server: LoopbackWebSocketServer
+    var port: Int { server.port }
     let recorder: PushTokenRecorder
 
     static func start(acknowledge: Bool = true) async throws -> PushTokenRelay {
@@ -122,39 +123,25 @@ private struct PushTokenRelay {
         let acknowledgement = try JSONEncoder().encode(
             WebSocketMessage.viewerRegistered(ViewerRegisteredMessage(success: true))
         )
-        let app = try await Application.make(.testing)
-        app.webSocket("api", "ws") { _, socket in
+        let ackText = try #require(String(bytes: acknowledgement, encoding: .utf8))
+        let server = try await LoopbackWebSocketServer.start { socket in
             let connection = recorder.openConnection()
-            socket.onText { _, text in
+            socket.onText { socket, text in
                 if recorder.receive(Data(text.utf8), connection: connection) {
-                    socket.send(String(decoding: acknowledgement, as: UTF8.self))
+                    socket.send(ackText)
                 }
             }
-            socket.onBinary { _, buffer in
-                if recorder.receive(Data(buffer.readableBytesView), connection: connection) {
-                    socket.send(String(decoding: acknowledgement, as: UTF8.self))
+            socket.onBinary { socket, data in
+                if recorder.receive(data, connection: connection) {
+                    socket.send(ackText)
                 }
             }
         }
-        do {
-            try await app.asyncBoot()
-            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
-            guard let port = app.http.server.shared.localAddress?.port else {
-                throw URLError(.cannotConnectToHost)
-            }
-            return PushTokenRelay(app: app, port: port, recorder: recorder)
-        } catch {
-            try? await app.asyncShutdown()
-            throw error
-        }
+        return PushTokenRelay(server: server, recorder: recorder)
     }
 
     func stop() {
-        let app = app
-        Task {
-            await app.server.shutdown()
-            try? await app.asyncShutdown()
-        }
+        server.stop()
     }
 }
 

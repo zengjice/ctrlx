@@ -6,6 +6,7 @@ import ImageIO
 import Testing
 import UniformTypeIdentifiers
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @MainActor
 struct RoomNoteImageImportTests {

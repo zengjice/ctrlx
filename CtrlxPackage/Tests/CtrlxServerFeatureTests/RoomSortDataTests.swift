@@ -1,8 +1,10 @@
 #if os(macOS)
-    import CtrlxCommon
+    import CtrlxCore
     import CtrlxNetworking
     import Foundation
     import Testing
+    @testable import CtrlxServerCore
+    @testable import CtrlxCommon
     @testable import CtrlxServerFeature
 
     @Suite("RoomSortData.forLocalRoom")

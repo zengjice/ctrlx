@@ -5,8 +5,9 @@ import Dependencies
 import DependenciesTestSupport
 import Foundation
 import Testing
-import Vapor
+import CtrlxLoopbackTestSupport
 @testable import CtrlxCommon
+@testable import CtrlxCore
 @testable import CtrlxEncryption
 
 @Suite(
@@ -166,43 +167,29 @@ struct RoomNoteRemotePasteTests {
 }
 
 private struct CommandRespondingRelay {
-    let app: Application
-    let port: Int
+    let server: LoopbackWebSocketServer
+    var port: Int { server.port }
     private let state: State
 
     static func start(
         hostE2EE: E2EEService,
         onCommand: @escaping @Sendable (CommandMessage) async -> CommandResponseMessage
     ) async throws -> CommandRespondingRelay {
-        let app = try await Application.make(.testing)
         let state = State()
-        app.webSocket("api", "ws") { _, ws in
+        let server = try await LoopbackWebSocketServer.start { ws in
             state.attach(ws)
             ws.onText { ws, text in
                 Task {
                     await handleFrame(Data(text.utf8), on: ws, hostE2EE: hostE2EE, onCommand: onCommand)
                 }
             }
-            ws.onBinary { ws, buffer in
-                let data = Data(buffer: buffer)
+            ws.onBinary { ws, data in
                 Task {
                     await handleFrame(data, on: ws, hostE2EE: hostE2EE, onCommand: onCommand)
                 }
             }
         }
-        do {
-            try await app.asyncBoot()
-            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
-            guard let port = app.http.server.shared.localAddress?.port else {
-                await app.server.shutdown()
-                try await app.asyncShutdown()
-                throw RelayError.noPort
-            }
-            return CommandRespondingRelay(app: app, port: port, state: state)
-        } catch {
-            try? await app.asyncShutdown()
-            throw error
-        }
+        return CommandRespondingRelay(server: server, state: state)
     }
 
     var isConnected: Bool {
@@ -217,16 +204,12 @@ private struct CommandRespondingRelay {
     }
 
     func stop() {
-        let app = app
-        Task {
-            await app.server.shutdown()
-            try? await app.asyncShutdown()
-        }
+        server.stop()
     }
 
     private static func handleFrame(
         _ data: Data,
-        on ws: WebSocket,
+        on ws: LoopbackWebSocket,
         hostE2EE: E2EEService,
         onCommand: @escaping @Sendable (CommandMessage) async -> CommandResponseMessage
     ) async {
@@ -251,15 +234,11 @@ private struct CommandRespondingRelay {
         try? await ws.send(raw: encoded, opcode: .text)
     }
 
-    private enum RelayError: Error {
-        case noPort
-    }
-
     final private class State: @unchecked Sendable {
         private let lock = NSLock()
-        private var currentSocket: WebSocket?
+        private var currentSocket: LoopbackWebSocket?
 
-        func attach(_ ws: WebSocket) {
+        func attach(_ ws: LoopbackWebSocket) {
             lock.withLock { currentSocket = ws }
         }
 
@@ -267,7 +246,7 @@ private struct CommandRespondingRelay {
             lock.withLock { currentSocket != nil }
         }
 
-        var socket: WebSocket? {
+        var socket: LoopbackWebSocket? {
             lock.withLock { currentSocket }
         }
     }

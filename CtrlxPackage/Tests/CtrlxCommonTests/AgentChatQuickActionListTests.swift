@@ -4,6 +4,7 @@
     import SwiftUI
     import Testing
     @testable import CtrlxCommon
+    @testable import CtrlxCore
 
     @MainActor @Suite(.serialized)
     struct AgentChatQuickActionListTests {

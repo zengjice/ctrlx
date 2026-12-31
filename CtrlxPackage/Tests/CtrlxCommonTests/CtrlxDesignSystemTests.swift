@@ -2,6 +2,7 @@ import CoreGraphics
 import SwiftUI
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @Suite("CtrlX Design System")
 struct CtrlxDesignSystemTests {

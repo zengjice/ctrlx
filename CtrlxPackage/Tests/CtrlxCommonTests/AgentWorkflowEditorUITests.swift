@@ -1,9 +1,11 @@
 #if os(macOS)
     import AppKit
+    import CtrlxLoopbackTestSupport
     import CtrlxNetworking
     import SwiftUI
     import Testing
     @testable import CtrlxCommon
+    @testable import CtrlxCore
 
     @MainActor
     @Suite(.serialized)

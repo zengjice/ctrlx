@@ -1,6 +1,10 @@
+@testable import CtrlxCore
 import Foundation
 import Testing
 import WebKit
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @Suite("BrowserNavigationPolicy")

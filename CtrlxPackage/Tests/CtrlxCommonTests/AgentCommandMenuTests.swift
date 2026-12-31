@@ -1,6 +1,7 @@
 import CtrlxNetworking
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @Suite("Agent command panel")
 struct AgentCommandMenuTests {

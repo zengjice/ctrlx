@@ -933,7 +933,7 @@ class InstallTests(unittest.TestCase):
 
     def test_bundled_mirror_matches_manifest_bridge_and_sidecar_versions(self):
         repo_root = os.path.dirname(os.path.dirname(ROOT))
-        bundled = os.path.join(repo_root, "CtrlxPackage", "Sources", "CtrlxServerFeature", "PluginBundles", "plugins", "opencode")
+        bundled = os.path.join(repo_root, "CtrlxPackage", "Sources", "CtrlxServerCore", "PluginBundles", "plugins", "opencode")
         with open(os.path.join(ROOT, "plugin.json"), encoding="utf-8") as manifest:
             expected = json.load(manifest)["version"]
         self.assertEqual(expected, "0.3.2")

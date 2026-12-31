@@ -1,3 +1,4 @@
+@testable import CtrlxCore
 import CFNetwork
 import CryptoKit
 import CtrlxCommon
@@ -8,7 +9,10 @@ import Dependencies
 import Foundation
 import Network
 import Testing
-import Vapor
+import CtrlxLoopbackTestSupport
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @Suite("Egress Proxy Security, Policies and End-to-End Dual Protocol", .serialized)
@@ -7615,15 +7619,11 @@ final private class ProxyRouterBox: @unchecked Sendable {
 /// blindly forwards `CXR2` binary chunks with per-chunk ACKs (zero payload inspection)
 /// and legacy JSON frames between one Host and one Viewer.
 private struct LoopbackRelayBridge {
-    private enum BridgeError: Error {
-        case noPort
-    }
-
     final private class Hub: @unchecked Sendable {
         private let lock = NSLock()
         let advertiseTransportV2: Bool
-        var hostSocket: Vapor.WebSocket?
-        var viewerSocket: Vapor.WebSocket?
+        var hostSocket: LoopbackWebSocket?
+        var viewerSocket: LoopbackWebSocket?
         var hostInfo: (publicKey: String, publicKeyId: String, deviceName: String, connectionID: UUID)?
         var viewerInfo: (publicKey: String, publicKeyId: String, deviceName: String, connectionID: UUID)?
         var forwardedTextCount = 0
@@ -7651,12 +7651,12 @@ private struct LoopbackRelayBridge {
             workerTask.cancel()
         }
 
-        func handleFrame(_ data: Data, from socket: Vapor.WebSocket) {
+        func handleFrame(_ data: Data, from socket: LoopbackWebSocket) {
             if RelayTransportFrame.recognizes(data) {
                 guard let frame = try? RelayTransportFrame(decoding: data, maxChunkBytes: RelayTransportConfig.maximumChunkBytes) else {
                     return
                 }
-                let peer: Vapor.WebSocket? = lock.withLock {
+                let peer: LoopbackWebSocket? = lock.withLock {
                     if hostSocket === socket {
                         return viewerSocket
                     }
@@ -7683,7 +7683,7 @@ private struct LoopbackRelayBridge {
 
             switch msg {
             case let .registerHost(reg):
-                let (hostConnID, viewerInfoSnapshot): (UUID, (Vapor.WebSocket, (publicKey: String, publicKeyId: String, deviceName: String, connectionID: UUID))?) = lock.withLock {
+                let (hostConnID, viewerInfoSnapshot): (UUID, (LoopbackWebSocket, (publicKey: String, publicKeyId: String, deviceName: String, connectionID: UUID))?) = lock.withLock {
                     let connID = (hostSocket === socket ? hostInfo?.connectionID : nil) ?? UUID()
                     hostSocket = socket
                     hostInfo = (reg.publicKey, reg.publicKeyId, reg.deviceName, connID)
@@ -7701,7 +7701,7 @@ private struct LoopbackRelayBridge {
                 }
 
             case let .registerViewer(reg):
-                let (viewerConnID, hostInfoSnapshot): (UUID, (Vapor.WebSocket, (publicKey: String, publicKeyId: String, deviceName: String, connectionID: UUID))?) = lock.withLock {
+                let (viewerConnID, hostInfoSnapshot): (UUID, (LoopbackWebSocket, (publicKey: String, publicKeyId: String, deviceName: String, connectionID: UUID))?) = lock.withLock {
                     let connID = (viewerSocket === socket ? viewerInfo?.connectionID : nil) ?? UUID()
                     viewerSocket = socket
                     viewerInfo = (reg.publicKey, reg.publicKeyId, reg.deviceName, connID)
@@ -7725,7 +7725,7 @@ private struct LoopbackRelayBridge {
                 break
 
             default:
-                let peer: Vapor.WebSocket? = lock.withLock {
+                let peer: LoopbackWebSocket? = lock.withLock {
                     forwardedTextCount += 1
                     if hostSocket === socket {
                         return viewerSocket
@@ -7741,8 +7741,8 @@ private struct LoopbackRelayBridge {
             }
         }
 
-        func handleClose(_ socket: Vapor.WebSocket) {
-            let (notifyViewer, notifyHost): (Vapor.WebSocket?, Vapor.WebSocket?) = lock.withLock {
+        func handleClose(_ socket: LoopbackWebSocket) {
+            let (notifyViewer, notifyHost): (LoopbackWebSocket?, LoopbackWebSocket?) = lock.withLock {
                 if hostSocket === socket {
                     hostSocket = nil
                     return (viewerSocket, nil)
@@ -7769,7 +7769,7 @@ private struct LoopbackRelayBridge {
             lock.withLock { onViewerDisconnectedSentToHost = handler }
         }
 
-        private static func sendJSON(_ message: WebSocketMessage, to socket: Vapor.WebSocket) async throws {
+        private static func sendJSON(_ message: WebSocketMessage, to socket: LoopbackWebSocket) async throws {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(message)
@@ -7777,8 +7777,8 @@ private struct LoopbackRelayBridge {
         }
     }
 
-    let app: Application
-    let port: Int
+    let server: LoopbackWebSocketServer
+    var port: Int { server.port }
     private let hub: Hub
 
     var forwardedTextCount: Int {
@@ -7790,43 +7790,24 @@ private struct LoopbackRelayBridge {
     }
 
     static func start(advertiseTransportV2: Bool) async throws -> Self {
-        let app = try await Application.make(.testing)
         let hub = Hub(advertiseTransportV2: advertiseTransportV2)
-
-        app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
-            ws.onBinary { ws, buffer in
-                hub.handleFrame(Data(buffer.readableBytesView), from: ws)
+        let server = try await LoopbackWebSocketServer.start(maxFrameSize: RelayPayloadLimits.maxWebSocketFrameBytes) { ws in
+            ws.onBinary { ws, data in
+                hub.handleFrame(data, from: ws)
             }
             ws.onText { ws, text in
                 hub.handleFrame(Data(text.utf8), from: ws)
             }
-            ws.onClose.whenComplete { _ in
+            ws.onClose { ws in
                 hub.handleClose(ws)
             }
         }
-
-        do {
-            try await app.asyncBoot()
-            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
-            guard let port = app.http.server.shared.localAddress?.port else {
-                await app.server.shutdown()
-                try await app.asyncShutdown()
-                throw BridgeError.noPort
-            }
-            return Self(app: app, port: port, hub: hub)
-        } catch {
-            try? await app.asyncShutdown()
-            throw error
-        }
+        return Self(server: server, hub: hub)
     }
 
     func stop() {
         hub.shutdown()
-        let app = app
-        Task {
-            await app.server.shutdown()
-            try? await app.asyncShutdown()
-        }
+        server.stop()
     }
 }
 

@@ -1,6 +1,10 @@
+@testable import CtrlxCore
 import CtrlxCommon
 import CtrlxNetworking
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 struct RoomSidebarDataTests {

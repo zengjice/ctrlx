@@ -34,7 +34,7 @@ class SharedPhotoCancellationUITests(unittest.TestCase):
             "private func setAttachmentSelectionActive(", "private func publishAttachmentPresentation()",
         ))
         reservation = "@MainActor\n" + declaration(source, "final private class SharedPhotoImport")
-        context = (SOURCES / "CtrlxCommon/Models/TerminalPhraseContext.swift").read_text()
+        context = (SOURCES / "CtrlxCore/Models/TerminalPhraseContext.swift").read_text()
         context = context.split("package struct TerminalPhraseRequest", 1)[0]
         context = context.replace("import CtrlxNetworking\n", "").replace("package ", "")
         store = (SOURCES / "CtrlxShare/ShareInboxStore.swift").read_text().replace(

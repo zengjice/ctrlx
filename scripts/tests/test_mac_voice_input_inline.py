@@ -17,8 +17,8 @@ class MacVoiceInputInlineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="ctrlx-mic-inline-") as directory:
             build = pathlib.Path(directory)
             sources = [
-                SOURCES / "CtrlxCommon/Models/VoiceInputPhase.swift",
-                SOURCES / "CtrlxCommon/Models/VoiceInputStage.swift",
+                SOURCES / "CtrlxCore/Models/VoiceInputPhase.swift",
+                SOURCES / "CtrlxCore/Models/VoiceInputStage.swift",
                 SOURCES / "CtrlxCommon/UI/VoiceInputPreview.swift",
                 SOURCES / "CtrlxServerFeature/Views/MacVoiceInputButton.swift",
                 SOURCES / "CtrlxServerFeature/Views/MacVoiceInputPress.swift",
@@ -30,7 +30,9 @@ class MacVoiceInputInlineTests(unittest.TestCase):
             inputs = []
             for source in sources:
                 target = build / source.name
-                code = source.read_text().replace("import CtrlxCommon\n", "")
+                code = source.read_text()
+                for module in ("CtrlxCommon", "CtrlxCore", "CtrlxServerCore", "CtrlxServerWorkflows", "CtrlxServerRuntime"):
+                    code = code.replace(f"import {module}\n", "")
                 for identifier in ("voice-input-preview", "voice-preview-cancel"):
                     marker = f'.accessibilityIdentifier("{identifier}")'
                     code = code.replace(marker, marker + f'\n.background {{ ProbeAnchor(id: "{identifier}") }}')

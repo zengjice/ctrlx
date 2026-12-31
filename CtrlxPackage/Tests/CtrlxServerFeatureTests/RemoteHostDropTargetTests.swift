@@ -1,6 +1,10 @@
 #if os(macOS)
+    @testable import CtrlxCore
     import Foundation
     import Testing
+    @testable import CtrlxServerCore
+    @testable import CtrlxServerWorkflows
+    @testable import CtrlxServerRuntime
     @testable import CtrlxServerFeature
 
     @Suite("Remote host drop target")

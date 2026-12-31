@@ -4,6 +4,7 @@ import Dependencies
 import Foundation
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @MainActor
 struct FileBrowserOfficeDocumentTests {

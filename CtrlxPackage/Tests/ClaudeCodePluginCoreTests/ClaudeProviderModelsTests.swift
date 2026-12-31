@@ -1,4 +1,4 @@
-import CtrlxCommon
+import CtrlxCore
 import CtrlxEncryption
 import CtrlxPluginProtocol
 import Dependencies

@@ -34,7 +34,7 @@ def digest_files(root, files):
 def source_fingerprint(root):
     folders = ['Ctrlx', 'CtrlxNotificationExtension', 'CtrlxShareExtension']
     folders += ['CtrlxPackage/Sources/' + name for name in (
-        'CtrlxCommon', 'CtrlxFeature', 'CtrlxEncryption', 'CtrlxNetworking', 'CtrlxEmoji', 'CtrlxShare')]
+        'CtrlxCore', 'CtrlxCommon', 'CtrlxFeature', 'CtrlxEncryption', 'CtrlxNetworking', 'CtrlxEmoji', 'CtrlxShare')]
     folders += ['Ctrlx.xcworkspace/xcshareddata', 'Ctrlx.xcodeproj/xcshareddata', 'Config']
     files = {p for folder in folders for p in (root / folder).rglob('*') if p.is_file() and p.name != '.DS_Store'}
     files.update(root / name for name in ('CtrlxPackage/Package.swift', 'CtrlxPackage/Package.resolved',

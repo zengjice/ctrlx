@@ -7,6 +7,7 @@
     import Testing
     import WebKit
     @testable import CtrlxCommon
+    @testable import CtrlxCore
 
     @Suite(.serialized)
     @MainActor

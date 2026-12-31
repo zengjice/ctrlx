@@ -3,8 +3,13 @@ import CtrlxEncryption
 import CtrlxNetworking
 import Dependencies
 import Foundation
+import CtrlxServerWorkflowsTestSupport
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @MainActor
@@ -348,7 +353,7 @@ struct WorkspaceViewerRecoveryTests {
         tabs.scrollOffsets[fileID] = 84
         let snapshot = recovery.capture(windows: owner)
         #expect(snapshot.flatMap(\.sessions).allSatisfy { $0.remoteReference?.hostID == root })
-        var journal = WorkspaceRecoveryStoreTests.snapshot()
+        var journal = WorkspaceRecoveryTestFixture.snapshot()
         journal.viewerScenes = snapshot
         try journal.validate()
         let decoded = try JSONDecoder().decode(WorkspaceRecoverySnapshot.self, from: JSONEncoder().encode(journal))
@@ -541,7 +546,7 @@ struct WorkspaceViewerRecoveryTests {
         recovery.restore(nil, windows: windows)
         recovery.update(state(), windows: windows)
         windows.syncFileTabs(hostID: "pair", descriptors: state().fileTabs ?? [], sessionWindows: ["project": ["@0", "@1"]])
-        var journal = WorkspaceRecoveryStoreTests.snapshot()
+        var journal = WorkspaceRecoveryTestFixture.snapshot()
         journal.viewerScenes = recovery.capture(windows: windows)
         try journal.validate()
         let saved = try #require(journal.viewerScenes?.first?.sessions.first)

@@ -1,8 +1,12 @@
+@testable import CtrlxCore
 import CtrlxCommon
 import CtrlxNetworking
 import Dependencies
 import Foundation
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @MainActor

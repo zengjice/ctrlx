@@ -2,6 +2,7 @@ import CtrlxNetworking
 import Foundation
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @Suite("Remote extension surface") @MainActor
 struct RemoteBrowserExtensionSessionTests {

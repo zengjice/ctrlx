@@ -1,3 +1,4 @@
+import CtrlxServerCore
 import CtrlxCommon
 import CtrlxNetworking
 import SwiftUI
@@ -810,10 +811,7 @@ enum TabDragPayload: Codable, Hashable, Transferable {
 
     /// Reorder this native window's subset without moving tabs owned by another scene.
     static func mergingWindowOrder(_ subset: [String], into all: [String]) -> [String]? {
-        let members = Set(subset)
-        guard members.count == subset.count, members.isSubset(of: Set(all)) else { return nil }
-        var replacement = subset.makeIterator()
-        return all.map { members.contains($0) ? (replacement.next() ?? $0) : $0 }
+        RoomWindowOrderMerger.mergingWindowOrder(subset, into: all)
     }
 
     /// Moves one entry immediately before another. Re-finding the target after

@@ -5,6 +5,7 @@
     import Testing
     import WebKit
     @testable import CtrlxCommon
+    @testable import CtrlxCore
 
     @MainActor @Suite(.serialized)
     struct FileBrowserMarkdownPreviewTests {

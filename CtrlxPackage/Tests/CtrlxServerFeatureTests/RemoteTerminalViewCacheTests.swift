@@ -1,3 +1,4 @@
+@testable import CtrlxCore
 import AppKit
 import Clocks
 import ConcurrencyExtras
@@ -6,6 +7,9 @@ import CtrlxNetworking
 import Dependencies
 import DependenciesTestSupport
 import Testing
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @MainActor @Suite(.serialized, .dependency(\.continuousClock, ContinuousClock()))

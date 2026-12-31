@@ -2,6 +2,7 @@ import CtrlxNetworking
 import Foundation
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @Suite("Remote browser popup selection") @MainActor
 struct RemoteBrowserPopupSelectionTests {

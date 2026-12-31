@@ -5,6 +5,7 @@ import Foundation
 import Speech
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @Suite("Voice context provenance and correction outcomes")
 struct VoiceInputProvenanceTests {

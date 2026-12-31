@@ -22,25 +22,29 @@ class WorkbenchTabDropUITests(unittest.TestCase):
             drag_source = (COMPONENTS / "WorkbenchTabDrag.swift").read_text()
             shared_layout_marker = "\n@MainActor\nstruct SharedWorkbenchTabLayout {"
             self.assertIn(shared_layout_marker, drag_source)
-            drag_source = (
-                drag_source[:drag_source.index(shared_layout_marker)]
-                .replace("import CtrlxCommon\n", "")
-                .replace("import CtrlxNetworking\n", "")
-            )
+            def strip_internal_imports(text):
+                for module in ("CtrlxCommon", "CtrlxNetworking", "CtrlxCore", "CtrlxServerCore", "CtrlxServerWorkflows", "CtrlxServerRuntime"):
+                    text = text.replace(f"import {module}\n", "")
+                return text
+
+            drag_source = strip_internal_imports(drag_source[:drag_source.index(shared_layout_marker)])
             marker = '.accessibilityIdentifier("workbench-tab-drop-notice")'
             self.assertEqual(drag_source.count(marker), 1)
             drag = build / "WorkbenchTabDrag.swift"
             drag.write_text(drag_source.replace(marker, marker + "\n.background(TabDropNoticeAnchor())"))
             return_button = build / "TabReturnToMainButton.swift"
-            return_source = (COMPONENTS / "TabReturnToMainButton.swift").read_text().replace("import CtrlxCommon\n", "")
+            return_source = strip_internal_imports((COMPONENTS / "TabReturnToMainButton.swift").read_text())
             return_marker = r'.accessibilityLabel("Return tab to main window: \(name)")'
             self.assertEqual(return_source.count(return_marker), 1)
             return_button.write_text(return_source.replace(return_marker, return_marker + '\n.background(TabDropNoticeAnchor(identifier: "rendered-return-button"))'))
+            drag_source_view = build / "WindowTabDragSource.swift"
+            drag_source_view.write_text(strip_internal_imports((COMPONENTS / "WindowTabDragSource.swift").read_text()))
             executable = build / "probe"
             result = subprocess.run(
-                ["xcrun", "swiftc", "-parse-as-library", "-swift-version", "6",
+                ["xcrun", "swiftc", "-parse-as-library", "-swift-version", "6", "-package-name", "CtrlxPackage",
                  "-module-cache-path", str(build / "ModuleCache"), str(payload),
-                 str(drag), str(return_button), str(COMPONENTS / "WindowTabDragSource.swift"),
+                 str(ROOT / "CtrlxPackage/Sources/CtrlxServerCore/Services/RoomWindowOrderMerger.swift"),
+                 str(drag), str(return_button), str(drag_source_view),
                  str(ROOT / "CtrlxPackage/Sources/CtrlxCommon/UI/StableContextMenu.swift"),
                  str(ROOT / "scripts/tests/fixtures/workbench_tab_drop_ui.swift"), "-o", str(executable)],
                 capture_output=True, text=True, timeout=90,

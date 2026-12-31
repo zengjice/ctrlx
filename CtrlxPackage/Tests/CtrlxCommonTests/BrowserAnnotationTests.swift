@@ -3,6 +3,7 @@ import CtrlxNetworking
 import Foundation
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
 
 @Suite("Browser annotation")
 struct BrowserAnnotationTests {

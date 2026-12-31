@@ -6,6 +6,7 @@
     import SwiftUI
     import Testing
     @testable import CtrlxCommon
+    @testable import CtrlxCore
 
     @Suite(.serialized)
     @MainActor

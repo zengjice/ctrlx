@@ -1,3 +1,6 @@
+import CtrlxLoopbackTestSupport
+import CtrlxServerWorkflowsTestSupport
+@testable import CtrlxCore
 import AppKit
 import CtrlxCommon
 import CtrlxEncryption
@@ -6,6 +9,9 @@ import Dependencies
 import SwiftUI
 import Testing
 import WebKit
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @MainActor

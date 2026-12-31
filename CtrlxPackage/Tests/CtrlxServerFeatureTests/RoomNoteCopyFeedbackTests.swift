@@ -6,6 +6,10 @@ import Dependencies
 import SwiftUI
 import Testing
 @testable import CtrlxCommon
+@testable import CtrlxCore
+@testable import CtrlxServerCore
+@testable import CtrlxServerWorkflows
+@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
 
 @MainActor @Suite(.serialized)

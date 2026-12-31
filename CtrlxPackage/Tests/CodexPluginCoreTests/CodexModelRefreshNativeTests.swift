@@ -1,5 +1,5 @@
 import CodexPluginCore
-import CtrlxCommon
+import CtrlxCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
