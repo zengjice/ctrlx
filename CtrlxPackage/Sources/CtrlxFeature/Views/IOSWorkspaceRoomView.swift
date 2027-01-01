@@ -239,6 +239,7 @@
         @Environment(IOSSettings.self) private var settings
         @Environment(WorkspaceRoomStore.self) private var workspaceRoomStore: WorkspaceRoomStore?
         @Environment(\.roomNotesSheetPresenter) private var notesSheetPresenter
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @Environment(\.scenePhase) private var scenePhase
 
         @State private var selectedAgentID: AgentID?
@@ -266,6 +267,10 @@
         @State private var newRoomName = ""
         @State private var pendingNotesHostChoice: (room: WorkspaceRoom, options: [WorkspaceRoomNotesHostOption], newNote: Bool)?
         @State private var fallbackNotesPresentation: RoomNotesSheetPresenter.Presentation?
+        @State private var tabSwitchFeedback = 0
+        @State private var offlineEdgeBounceFeedback = 0
+        @State private var offlineSwipePreview = FluidSwipePreview.idle
+        @State private var offlineSwipeSession: IOSWorkspaceRoomTabNavigation.SwipeSession?
 
         private struct RouteAvailability: Equatable {
             let agentID: AgentID
@@ -301,15 +306,82 @@
             workspaceRoomStore?.pendingBinds.filter { $0.roomID == roomID } ?? []
         }
 
+        private var isPresentingRoomOverlay: Bool {
+            hostForNewAgent != nil
+                || fallbackNotesPresentation != nil
+                || pendingNotesHostChoice != nil
+                || creatingRoomForAgent != nil
+                || actionError != nil
+                || showsRoomTabsSheet
+                || showingOfflineRoomTabs
+                || notesSheetPresenter?.isPresented == true
+        }
+
+        private func currentRoutes(for room: WorkspaceRoom) -> [WorkspaceRoomPaneRoute] {
+            IOSWorkspaceRoomRouteResolver.routes(
+                for: room,
+                roomStore: roomStore,
+                connectionManager: connectionManager,
+                settings: settings,
+                workspaceRoomStore: workspaceRoomStore
+            )
+        }
+
+        private func resolvedActiveRoute(
+            in routes: [WorkspaceRoomPaneRoute],
+            panesByAgent: [AgentID: PaneState]? = nil
+        ) -> WorkspaceRoomPaneRoute? {
+            let panes = panesByAgent ?? panesByAgentID(for: routes)
+            let fallbackSelectedID = IOSWorkspaceRoomSelectionPolicy.mostRecentlyVisitedAgentID(
+                in: routes,
+                panesByAgentID: panes,
+                localVisit: settings.lastVisitedAgent
+            )
+            return routes.first(where: { $0.agentID == selectedAgentID })
+                ?? routes.first(where: { $0.agentID == fallbackSelectedID })
+                ?? routes.first(where: \.isOnline)
+                ?? routes.first
+        }
+
+        private func resolveRoomTabSwipe(
+            _ session: IOSWorkspaceRoomTabNavigation.SwipeSession
+        ) -> IOSWorkspaceRoomTabNavigation.Resolution {
+            guard !isPresentingRoomOverlay, let liveRoom = room else { return .cancelled }
+            let liveRoutes = currentRoutes(for: liveRoom)
+            let liveSource = resolvedActiveRoute(in: liveRoutes)?.agentID
+            return IOSWorkspaceRoomTabNavigation.resolve(
+                session: session,
+                currentSourceAgentID: liveSource,
+                currentRoutes: liveRoutes
+            )
+        }
+
+        private func commitRoomTabSwipe(
+            _ session: IOSWorkspaceRoomTabNavigation.SwipeSession
+        ) -> IOSWorkspaceRoomTabNavigation.Resolution {
+            let resolution = resolveRoomTabSwipe(session)
+            if case let .switchTo(target) = resolution {
+                selectMemberByUser(target.agentID, isOnline: target.isOnline)
+                tabSwitchFeedback &+= 1
+            }
+            return resolution
+        }
+
+        private func makeRoomTabSwipeBridge(
+            for route: WorkspaceRoomPaneRoute,
+            routes: [WorkspaceRoomPaneRoute]
+        ) -> WorkspaceRoomTabSwipeBridge {
+            WorkspaceRoomTabSwipeBridge(
+                frozenSourceAgentID: route.agentID,
+                frozenRoutes: routes,
+                resolveLive: { resolveRoomTabSwipe($0) },
+                commitLive: { commitRoomTabSwipe($0) }
+            )
+        }
+
         var body: some View {
             if let room {
-                let routes = IOSWorkspaceRoomRouteResolver.routes(
-                    for: room,
-                    roomStore: roomStore,
-                    connectionManager: connectionManager,
-                    settings: settings,
-                    workspaceRoomStore: workspaceRoomStore
-                )
+                let routes = currentRoutes(for: room)
                 let resources = IOSWorkspaceRoomRouteResolver.resources(
                     for: room,
                     routes: routes,
@@ -328,10 +400,7 @@
                     panesByAgentID: panesByAgent,
                     localVisit: settings.lastVisitedAgent
                 )
-                let activeRoute = routes.first(where: { $0.agentID == selectedAgentID })
-                    ?? routes.first(where: { $0.agentID == fallbackSelectedID })
-                    ?? routes.first(where: \.isOnline)
-                    ?? routes.first
+                let activeRoute = resolvedActiveRoute(in: routes, panesByAgent: panesByAgent)
                 let activeTab: WorkspaceRoomTabID? = {
                     if let current = selectedTab, strip.catalog.contains(current) {
                         return current
@@ -387,6 +456,8 @@
                 }
                 .onPreferenceChange(BrowserAnnotationEditingPreference.self) { isResourceAnnotating = $0 }
                 .sensoryFeedback(.selection, trigger: resourceNavigationFeedback)
+                .sensoryFeedback(.selection, trigger: tabSwitchFeedback)
+                .sensoryFeedback(.impact(weight: .light), trigger: offlineEdgeBounceFeedback)
                 .navigationTitle(room.name)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -445,10 +516,20 @@
                     )
                 }
                 .onDisappear {
+                    offlineSwipeSession = nil
+                    offlineSwipePreview = .idle
                     settings.recordRoomVisit(
                         hostID: WorkspaceRoomActivityAggregate.visitHostKey.storageKey,
                         sessionName: room.id.uuidString
                     )
+                }
+                .onChange(of: activeRoute?.agentID) { _, _ in
+                    offlineSwipeSession = nil
+                    offlineSwipePreview = .idle
+                }
+                .onChange(of: activeRoute?.isOnline) { _, _ in
+                    offlineSwipeSession = nil
+                    offlineSwipePreview = .idle
                 }
                 .onChange(of: routeAvailability, initial: true) { _, _ in
                     let reconciled = IOSWorkspaceRoomSelectionPolicy.reconcile(
@@ -666,114 +747,136 @@
             resourcesByID: [WorkspaceRoomResourceTabID: WorkspaceRoomResourceEntry],
             activeTab: WorkspaceRoomTabID?
         ) -> some View {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(strip.entries) { entry in
-                        switch entry {
-                        case let .tab(tab):
-                            if case let .agent(agentID) = tab, let route = routesByID[agentID] {
-                                let isSelected = activeTab == tab
-                                Button {
-                                    selectRoomTab(tab, routesByID: routesByID)
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Circle()
-                                            .fill(statusDotColor(for: route))
-                                            .frame(width: 7, height: 7)
-                                        Text(route.title)
-                                            .font(.caption.weight(isSelected ? .semibold : .medium))
-                                            .lineLimit(1)
-                                        Text(route.hostDisplayName)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
+            let activeEntryID = activeTab.flatMap { current in
+                strip.entries.first(where: { $0.tabs.contains(current) })?.id
+            }
+            return ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(strip.entries) { entry in
+                            switch entry {
+                            case let .tab(tab):
+                                if case let .agent(agentID) = tab, let route = routesByID[agentID] {
+                                    let isSelected = activeTab == tab
+                                    Button {
+                                        selectRoomTab(tab, routesByID: routesByID)
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Circle()
+                                                .fill(statusDotColor(for: route))
+                                                .frame(width: 7, height: 7)
+                                            Text(route.title)
+                                                .font(.caption.weight(isSelected ? .semibold : .medium))
+                                                .lineLimit(1)
+                                            Text(route.hostDisplayName)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            isSelected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.10),
+                                            in: Capsule()
+                                        )
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1)
+                                        )
                                     }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
+                                    .buttonStyle(.plain)
+                                    .id(entry.id)
+                                    .accessibilityIdentifier("ios-workspace-room-tab-\(route.agentID.paneID.uuidString)")
+                                }
+                            case let .group(groupID, members):
+                                if let first = members.first {
+                                    let displayed = RoomTabEntry.titleMember(
+                                        in: members,
+                                        selected: activeTab,
+                                        lastSelected: lastSelectedGroupTabs[groupID]
+                                    ) ?? first
+                                    let isSelected = activeTab.map(members.contains) ?? false
+                                    let color: Color = switch groupID {
+                                    case let .resource(kind): PaneTabGroupStyle.color(for: kind)
+                                    case let .manual(uuid): PaneTabGroupStyle.color(for: uuid.uuidString)
+                                    }
+                                    let title: String = {
+                                        switch displayed {
+                                        case let .agent(id): return routesByID[id]?.title ?? "Agent"
+                                        case let .resource(ref): return resourcesByID[ref]?.title ?? ref.kind.displayName
+                                        }
+                                    }()
+                                    HStack(spacing: 0) {
+                                        Button {
+                                            selectRoomTab(displayed, routesByID: routesByID)
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                if case let .resource(kind) = groupID {
+                                                    PaneTabGroupStyle.symbol(for: kind).image
+                                                        .font(.caption2)
+                                                }
+                                                Text(title)
+                                                    .font(.caption.weight(isSelected ? .semibold : .medium))
+                                                    .lineLimit(1)
+                                                Text(members.count.formatted())
+                                                    .font(.caption2)
+                                                    .monospacedDigit()
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .padding(.leading, 10)
+                                            .padding(.trailing, 4)
+                                            .padding(.vertical, 6)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityIdentifier("ios-workspace-room-group-select-\(groupID)")
+
+                                        Button {
+                                            initialExpandedSheetGroup = groupID
+                                            showsRoomTabsSheet = true
+                                        } label: {
+                                            Symbols.chevronDown.image
+                                                .font(.caption2)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 6)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("Show Tabs in \(title)")
+                                        .accessibilityIdentifier("ios-workspace-room-group-expand-\(groupID)")
+                                    }
+                                    .foregroundStyle(color)
                                     .background(
-                                        isSelected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.10),
+                                        color.opacity(isSelected ? 0.18 : 0.08),
                                         in: Capsule()
                                     )
                                     .overlay(
                                         Capsule()
-                                            .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1)
+                                            .strokeBorder(color.opacity(isSelected ? 1 : 0.5), lineWidth: isSelected ? 1.5 : 1)
                                     )
+                                    .id(entry.id)
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("ios-workspace-room-tab-\(route.agentID.paneID.uuidString)")
-                            }
-                        case let .group(groupID, members):
-                            if let first = members.first {
-                                let displayed = RoomTabEntry.titleMember(
-                                    in: members,
-                                    selected: activeTab,
-                                    lastSelected: lastSelectedGroupTabs[groupID]
-                                ) ?? first
-                                let isSelected = activeTab.map(members.contains) ?? false
-                                let color: Color = switch groupID {
-                                case let .resource(kind): PaneTabGroupStyle.color(for: kind)
-                                case let .manual(uuid): PaneTabGroupStyle.color(for: uuid.uuidString)
-                                }
-                                let title: String = {
-                                    switch displayed {
-                                    case let .agent(id): return routesByID[id]?.title ?? "Agent"
-                                    case let .resource(ref): return resourcesByID[ref]?.title ?? ref.kind.displayName
-                                    }
-                                }()
-                                HStack(spacing: 0) {
-                                    Button {
-                                        selectRoomTab(displayed, routesByID: routesByID)
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            if case let .resource(kind) = groupID {
-                                                PaneTabGroupStyle.symbol(for: kind).image
-                                                    .font(.caption2)
-                                            }
-                                            Text(title)
-                                                .font(.caption.weight(isSelected ? .semibold : .medium))
-                                                .lineLimit(1)
-                                            Text(members.count.formatted())
-                                                .font(.caption2)
-                                                .monospacedDigit()
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .padding(.leading, 10)
-                                        .padding(.trailing, 4)
-                                        .padding(.vertical, 6)
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityIdentifier("ios-workspace-room-group-select-\(groupID)")
-
-                                    Button {
-                                        initialExpandedSheetGroup = groupID
-                                        showsRoomTabsSheet = true
-                                    } label: {
-                                        Symbols.chevronDown.image
-                                            .font(.caption2)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 6)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("Show Tabs in \(title)")
-                                    .accessibilityIdentifier("ios-workspace-room-group-expand-\(groupID)")
-                                }
-                                .foregroundStyle(color)
-                                .background(
-                                    color.opacity(isSelected ? 0.18 : 0.08),
-                                    in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(color.opacity(isSelected ? 1 : 0.5), lineWidth: isSelected ? 1.5 : 1)
-                                )
                             }
                         }
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .onAppear {
+                    if let targetID = activeEntryID {
+                        proxy.scrollTo(targetID, anchor: .center)
+                    }
+                }
+                .onChange(of: activeEntryID) { _, targetID in
+                    guard let targetID else { return }
+                    if reduceMotion {
+                        proxy.scrollTo(targetID, anchor: .center)
+                    } else {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            proxy.scrollTo(targetID, anchor: .center)
+                        }
+                    }
+                }
             }
         }
 
@@ -910,6 +1013,7 @@
                 )
                 .id(entry.id)
             } else if case let .agent(agentID) = activeTab, let route = routesByID[agentID] {
+                let swipeBridge = makeRoomTabSwipeBridge(for: route, routes: routes)
                 if
                     route.isOnline,
                     let pairID = route.pairID,
@@ -970,22 +1074,13 @@
                             onSelectAgent: { agentID in
                                 selectAgentFromTabs(agentID)
                             }
-                        )
+                        ),
+                        roomTabSwipe: swipeBridge
                     )
                     .id(route.viewIdentity)
                 } else {
-                    ContentUnavailableView {
-                        Label(route.title, symbol: .wifiSlash)
-                    } description: {
-                        Text(route.subtitle ?? "\(route.hostDisplayName) is currently offline.")
-                    } actions: {
-                        if workspaceRoomStore?.canMutate == true {
-                            let capturedSource = WorkspaceRoomStore.ExpectedMemberSource(roomID: room.id, revision: room.revision)
-                            Button("Remove from Room", role: .destructive) {
-                                Task { await moveMember(route.agentID, expectedSource: capturedSource, to: nil) }
-                            }
-                        }
-                    }
+                    offlineRoutePlaceholder(room: room, route: route, routes: routes, swipeBridge: swipeBridge)
+                        .id(route.viewIdentity)
                 }
             } else {
                 ContentUnavailableView {
@@ -1276,6 +1371,131 @@
             _ = try await store.updateRoomTabLayout(roomID: roomID) { current, _ in
                 try strip.applyingOrThrowing(edit, to: current)
             }
+        }
+
+        private func offlineRoutePlaceholder(
+            room: WorkspaceRoom,
+            route: WorkspaceRoomPaneRoute,
+            routes: [WorkspaceRoomPaneRoute],
+            swipeBridge: WorkspaceRoomTabSwipeBridge
+        ) -> some View {
+            ContentUnavailableView {
+                Label(route.title, symbol: .wifiSlash)
+            } description: {
+                Text(route.subtitle ?? "\(route.hostDisplayName) is currently offline.")
+            } actions: {
+                if workspaceRoomStore?.canMutate == true {
+                    let capturedSource = WorkspaceRoomStore.ExpectedMemberSource(roomID: room.id, revision: room.revision)
+                    Button("Remove from Room", role: .destructive) {
+                        Task { await moveMember(route.agentID, expectedSource: capturedSource, to: nil) }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .overlay(alignment: .center) {
+                FluidSwipePreviewPill(preview: offlineSwipePreview, reduceMotion: reduceMotion)
+            }
+            .gesture(WorkspaceRoomContentSwipe(
+                isEnabled: routes.count > 1 && scenePhase == .active && !isPresentingRoomOverlay,
+                onProgress: { [frozenBridge = swipeBridge] translationX, direction, velocityX in
+                    updateOfflineSwipePreview(
+                        translationX: translationX,
+                        direction: direction,
+                        velocityX: velocityX,
+                        startBridge: frozenBridge
+                    )
+                },
+                onSwitch: { [frozenBridge = swipeBridge] direction in
+                    commitOfflineSwipe(direction: direction, startBridge: frozenBridge)
+                }
+            ))
+        }
+
+        private func updateOfflineSwipePreview(
+            translationX: CGFloat,
+            direction: TerminalWindowSwipePolicy.Direction?,
+            velocityX: CGFloat,
+            startBridge: WorkspaceRoomTabSwipeBridge
+        ) {
+            guard let direction else {
+                offlineSwipeSession = nil
+                if offlineSwipePreview != .idle {
+                    let remaining = max(24, abs(offlineSwipePreview.offset))
+                    CtrlxMotion.withMomentumAnimation(
+                        gestureVelocity: -velocityX,
+                        remainingDistance: remaining,
+                        reduceMotion: reduceMotion
+                    ) {
+                        offlineSwipePreview = .idle
+                    }
+                }
+                return
+            }
+            if offlineSwipeSession == nil || offlineSwipeSession?.direction != direction {
+                offlineSwipeSession = startBridge.beginSession(direction: direction)
+            }
+            guard abs(translationX) > 6 else {
+                if offlineSwipePreview != .idle {
+                    let remaining = max(24, abs(offlineSwipePreview.offset))
+                    CtrlxMotion.withMomentumAnimation(
+                        gestureVelocity: -velocityX,
+                        remainingDistance: remaining,
+                        reduceMotion: reduceMotion
+                    ) {
+                        offlineSwipePreview = .idle
+                    }
+                }
+                return
+            }
+            guard let session = offlineSwipeSession else {
+                if offlineSwipePreview != .idle {
+                    offlineSwipePreview = .idle
+                }
+                return
+            }
+            let step = direction == .next ? 1 : -1
+            let hasTarget: Bool
+            let targetTitle: String
+            switch startBridge.resolveLive(session) {
+            case let .switchTo(target):
+                hasTarget = true
+                targetTitle = target.title
+            case .boundary:
+                hasTarget = false
+                targetTitle = step > 0 ? "Last Tab" : "First Tab"
+            case .cancelled,
+                 .fallbackToFolderResources:
+                if offlineSwipePreview != .idle {
+                    offlineSwipePreview = .idle
+                }
+                return
+            }
+            if !hasTarget, !offlineSwipePreview.isRubberBanding {
+                offlineEdgeBounceFeedback &+= 1
+            }
+            let shifted = FluidPhysics.previewOffset(
+                translation: translationX,
+                hasTargetInDirection: hasTarget,
+                dimension: 240,
+                maxFreeShift: 48
+            )
+            offlineSwipePreview = FluidSwipePreview(
+                offset: shifted,
+                direction: step,
+                targetTitle: targetTitle,
+                isRubberBanding: !hasTarget,
+                isReadyToCommit: hasTarget && abs(translationX) >= TerminalWindowSwipePolicy.commitDistance
+            )
+        }
+
+        private func commitOfflineSwipe(
+            direction: TerminalWindowSwipePolicy.Direction,
+            startBridge: WorkspaceRoomTabSwipeBridge
+        ) {
+            let locked = offlineSwipeSession?.direction == direction ? offlineSwipeSession : nil
+            guard let session = locked ?? startBridge.beginSession(direction: direction) else { return }
+            _ = startBridge.commitLive(session)
         }
 
         private func unifiedNotesOverride(for room: WorkspaceRoom) -> UnifiedRoomNotesOverride {

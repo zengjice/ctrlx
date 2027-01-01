@@ -132,12 +132,13 @@ struct AgentWorkflowRunView: View {
                     ForEach(state.nodes) { node in
                         stepRow(node, state: state)
                         if let call = node.invocation, state.summary.status == .paused, state.summary.isRestartRecovering != true {
-                            if backgroundResultIDs.contains(call.id) {
+                            let missingAcceptanceDecision = node.requiresAcceptanceDecision == true && call.acceptanceDecision == nil
+                            if !missingAcceptanceDecision, backgroundResultIDs.contains(call.id) {
                                 Button("Review saved background reply…") { reviewingBackgroundResult = call }
                                     .disabled(changing || !endpoint.isReady)
                                     .accessibilityIdentifier("workflow-review-background-\(call.id)")
                             }
-                            if latestReplyIDs.contains(call.id) {
+                            if !missingAcceptanceDecision, latestReplyIDs.contains(call.id) {
                                 Button("Review latest reply…") { reviewingLatestReply = call }
                                     .disabled(changing || !endpoint.isReady)
                                     .accessibilityIdentifier("workflow-review-latest-\(call.id)")
@@ -601,7 +602,11 @@ struct AgentWorkflowRunView: View {
                                     .disabled(changing || !endpoint.isReady)
                                     .accessibilityIdentifier("workflow-check-in-step-\(invocation.id)")
                                 }
-                                if let invocation = node.invocation, invocation.waitingForBackgroundWork == true, node.requiresApproval != true {
+                                if
+                                    let invocation = node.invocation,
+                                    invocation.waitingForBackgroundWork == true,
+                                    node.requiresApproval != true,
+                                    !(node.requiresAcceptanceDecision == true && invocation.acceptanceDecision == nil) {
                                     Button("Pause & review saved reply…") {
                                         pauseAndReviewBackground(invocation: invocation, expectedRevision: state.summary.revision)
                                     }
@@ -632,7 +637,10 @@ struct AgentWorkflowRunView: View {
                                         .buttonStyle(.bordered)
                                         .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
                                 }
-                                if let invocation = node.invocation, node.requiresApproval != true {
+                                if
+                                    let invocation = node.invocation,
+                                    node.requiresApproval != true,
+                                    !(node.requiresAcceptanceDecision == true && invocation.acceptanceDecision == nil) {
                                     Button("Pause & review saved reply…") {
                                         pauseAndReviewBackground(invocation: invocation, expectedRevision: state.summary.revision)
                                     }
@@ -1157,6 +1165,7 @@ struct AgentWorkflowRunView: View {
             && !invocation.awaitingStepCompletion
             && node.requiresApproval != true
             && invocation.completionRequested != true
+            && invocation.acceptanceDecision == nil
             && state.finishRequest?.invocationID != invocation.id
             && state.loopExitRequest?.invocationID != invocation.id
     }

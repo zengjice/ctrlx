@@ -139,6 +139,9 @@ struct AgentWorkflowDiagram: View {
     }
 
     static func statusTitle(_ node: AgentWorkflowRunState.Node, in state: AgentWorkflowRunState) -> String {
+        if node.invocation?.status == .succeeded, node.invocation?.acceptanceDecision?.outcome == .returnToLoop {
+            return "Returned to loop"
+        }
         if node.waitsForLoopExit == true {
             return "Waiting for loop approval"
         }

@@ -105,7 +105,7 @@
             }
             if
                 [
-                    "workflow.finish", "workflow.exitLoop", "workflow.completeStep",
+                    "workflow.finish", "workflow.exitLoop", "workflow.returnToLoop", "workflow.completeStep",
                     "workflow.attachments", "workflow.status", "handoff.read",
                 ].contains(method) {
                 return true

@@ -4,6 +4,7 @@ public enum AgentWorkflowWire {
     public static let version = 16
     public static let roomWorkflowVersion = 1
     public static let enhancementsVersion = 1
+    public static let acceptanceVersion = 1
     public static let maximumEncodedBytes = 256 * 1_024
     public static let imageEncodedBytes = 576 * 1_024
     public static let maximumDefinitionBytes = 128 * 1_024
@@ -241,6 +242,19 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
             }
         }
 
+        public var requiresAcceptanceCapability: Bool {
+            switch self {
+            case let .save(definition, _, _):
+                definition.usesAcceptanceFeature
+            case let .start(_, _, _, _, _, _, _, _, _, _, _, presetOptions, _):
+                presetOptions?.acceptance == true
+            case let .remoteWorkflow(remote):
+                remote.requiresAcceptanceCapability
+            default:
+                false
+            }
+        }
+
         public var requiresRemoteWorkflowModelsCapability: Bool {
             switch self {
             case .remoteLaunchModelCatalog,
@@ -281,6 +295,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
     public let expectedHostID: UUID?
     public let roomWorkflowVersion: Int?
     public let workflowEnhancementsVersion: Int?
+    public let workflowAcceptanceVersion: Int?
     public let operation: Operation
 
     public init(
@@ -288,12 +303,14 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         expectedHostID: UUID? = nil,
         version: Int = AgentWorkflowWire.version,
         roomWorkflowVersion: Int? = nil,
-        workflowEnhancementsVersion: Int? = AgentWorkflowWire.enhancementsVersion
+        workflowEnhancementsVersion: Int? = AgentWorkflowWire.enhancementsVersion,
+        workflowAcceptanceVersion: Int? = AgentWorkflowWire.acceptanceVersion
     ) {
         self.version = version
         self.expectedHostID = expectedHostID
         self.roomWorkflowVersion = roomWorkflowVersion
         self.workflowEnhancementsVersion = workflowEnhancementsVersion
+        self.workflowAcceptanceVersion = workflowAcceptanceVersion
         self.operation = operation
     }
 
@@ -469,6 +486,7 @@ public struct AgentWorkflowInvocationSummary: Codable, Equatable, Identifiable, 
     public let stallReason: String?
     public let waitingForBackgroundWork: Bool?
     public let completionRequested: Bool?
+    public let acceptanceDecision: AgentWorkflowAcceptanceDecision?
     public let createdAt: Date
     public let completedAt: Date?
     public let operatorConfirmedAt: Date?
@@ -493,6 +511,7 @@ public struct AgentWorkflowInvocationSummary: Codable, Equatable, Identifiable, 
         self.stallReason = invocation.stallReason
         self.waitingForBackgroundWork = (waitingForBackgroundWork && invocation.status == .running && invocation.stepTurn?.stopped != true) ? true : nil
         self.completionRequested = invocation.stepTurn?.completionRequested == true ? true : nil
+        self.acceptanceDecision = invocation.acceptanceDecision
         self.createdAt = invocation.createdAt
         self.completedAt = invocation.result?.completedAt
         self.operatorConfirmedAt = invocation.result?.operatorConfirmedAt
@@ -516,6 +535,7 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
         public let modelSelection: AgentModelSelection?
         public let autoCreateSummary: String?
         public let requiresApproval: Bool?
+        public let requiresAcceptanceDecision: Bool?
     }
 
     public struct AutoRecycleOutcome: Codable, Equatable, Identifiable, Sendable {
@@ -597,7 +617,8 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
                 participantName: (current ?? bound)?.displayName ?? node.agentInstanceID.flatMap { id in run.definition.agents.first { $0.id == id }?.name },
                 modelSelection: node.modelSelection,
                 autoCreateSummary: autoCreateSummary,
-                requiresApproval: run.definition.requiresApproval(node.id) ? true : nil
+                requiresApproval: run.definition.requiresApproval(node.id) ? true : nil,
+                requiresAcceptanceDecision: run.definition.isLoopReentrySource(node.id) ? true : nil
             )
         }
         if let provisionedRoles = run.provisionedRoles {
@@ -894,6 +915,7 @@ public struct RemoteWorkflowDispatchRequest: Codable, Equatable, Sendable {
     public let nodeCompletion: AgentWorkflowNode.Completion
     public let allowsFinish: Bool
     public let allowsLoopExit: Bool
+    public let allowsLoopReentry: Bool?
     public let modelSelection: AgentModelSelection?
     public let authorizationExpiresAt: Date
     public let stagedAttachmentIDs: [UUID]?
@@ -907,6 +929,7 @@ public struct RemoteWorkflowDispatchRequest: Codable, Equatable, Sendable {
         nodeCompletion: AgentWorkflowNode.Completion,
         allowsFinish: Bool,
         allowsLoopExit: Bool,
+        allowsLoopReentry: Bool? = nil,
         modelSelection: AgentModelSelection?,
         authorizationExpiresAt: Date,
         stagedAttachmentIDs: [UUID]? = nil
@@ -919,6 +942,7 @@ public struct RemoteWorkflowDispatchRequest: Codable, Equatable, Sendable {
         self.nodeCompletion = nodeCompletion
         self.allowsFinish = allowsFinish
         self.allowsLoopExit = allowsLoopExit
+        self.allowsLoopReentry = allowsLoopReentry
         self.modelSelection = modelSelection
         self.authorizationExpiresAt = authorizationExpiresAt
         self.stagedAttachmentIDs = stagedAttachmentIDs
@@ -1091,6 +1115,15 @@ public enum RemoteWorkflowRequest: Codable, Equatable, Sendable {
             false
         }
     }
+
+    public var requiresAcceptanceCapability: Bool {
+        switch self {
+        case let .dispatchInvocation(request):
+            request.allowsLoopReentry == true
+        default:
+            false
+        }
+    }
 }
 
 public struct RemoteWorkflowInvocationSnapshot: Codable, Equatable, Sendable {
@@ -1103,6 +1136,7 @@ public struct RemoteWorkflowInvocationSnapshot: Codable, Equatable, Sendable {
     public let stepTurn: AgentWorkflowStepTurn?
     public let finishRequest: AgentWorkflowFinishRequest?
     public let loopExitRequest: AgentWorkflowFinishRequest?
+    public let acceptanceDecision: AgentWorkflowAcceptanceDecision?
     public let hasAskedQuestion: Bool
     public let issue: String?
     public let resultCompletedAt: Date?
@@ -1120,6 +1154,7 @@ public struct RemoteWorkflowInvocationSnapshot: Codable, Equatable, Sendable {
         stepTurn: AgentWorkflowStepTurn? = nil,
         finishRequest: AgentWorkflowFinishRequest? = nil,
         loopExitRequest: AgentWorkflowFinishRequest? = nil,
+        acceptanceDecision: AgentWorkflowAcceptanceDecision? = nil,
         hasAskedQuestion: Bool = false,
         issue: String? = nil,
         resultCompletedAt: Date? = nil,
@@ -1136,6 +1171,7 @@ public struct RemoteWorkflowInvocationSnapshot: Codable, Equatable, Sendable {
         self.stepTurn = stepTurn
         self.finishRequest = finishRequest
         self.loopExitRequest = loopExitRequest
+        self.acceptanceDecision = acceptanceDecision
         self.hasAskedQuestion = hasAskedQuestion
         self.issue = issue
         self.resultCompletedAt = resultCompletedAt

@@ -50,6 +50,7 @@ struct AgentWorkflowStartView: View {
     @State private var initialPreparedDefinition: AgentWorkflowDefinition?
     @State private var initialPreparedUnfilledRoleIDs: Set<UUID> = []
     @State private var presetCommit = false
+    @State private var presetAcceptance = false
     @State private var presetPublish = false
     @State private var presetRequiresArtifacts = true
     @State private var presetMaxRoundsText = ""
@@ -259,6 +260,7 @@ struct AgentWorkflowStartView: View {
         if scenario.group == .development {
             options = AgentWorkflowPresetOptions(
                 commit: presetCommit ? true : nil,
+                acceptance: presetAcceptance ? true : nil,
                 maximumRounds: presetMaxRoundsOverride
             )
         } else if scenario == .release {
@@ -956,6 +958,14 @@ struct AgentWorkflowStartView: View {
         syncInternalSheetRegistration()
     }
 
+    private func setUserPresetAcceptance(_ isEnabled: Bool) {
+        guard presetAcceptance != isEnabled else { return }
+        presetAcceptance = isEnabled
+        rebuildBuiltInDefinition()
+        syncActiveStartDraft()
+        syncInternalSheetRegistration()
+    }
+
     private func setUserPresetPublish(_ isPublishing: Bool) {
         guard presetPublish != isPublishing else { return }
         presetPublish = isPublishing
@@ -1149,6 +1159,16 @@ struct AgentWorkflowStartView: View {
                     if hasOptions {
                         Section("Preset options") {
                             if scenario.group == .development {
+                                let supportsAcceptanceOption = endpoint.supportsAcceptance && (savedDefinition?.revision ?? 0) >= 9
+                                Toggle(
+                                    "Acceptance testing (Design & Verify test cases)",
+                                    isOn: Binding(
+                                        get: { presetAcceptance },
+                                        set: { setUserPresetAcceptance($0) }
+                                    )
+                                )
+                                .disabled(busy || pendingStart != nil || !endpoint.supportsEnhancements || !supportsAcceptanceOption)
+                                .accessibilityIdentifier("workflow-start-preset-acceptance")
                                 Toggle(
                                     "Commit reviewed changes locally",
                                     isOn: Binding(
@@ -1156,8 +1176,14 @@ struct AgentWorkflowStartView: View {
                                         set: { setUserPresetCommit($0) }
                                     )
                                 )
-                                    .disabled(busy || pendingStart != nil || !endpoint.supportsEnhancements)
-                                    .accessibilityIdentifier("workflow-start-preset-commit")
+                                .disabled(busy || pendingStart != nil || !endpoint.supportsEnhancements)
+                                .accessibilityIdentifier("workflow-start-preset-commit")
+                                if endpoint.supportsEnhancements, !supportsAcceptanceOption {
+                                    Text("Update CtrlX on this Host Mac to use acceptance testing (Design & Verify test cases).")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                        .accessibilityIdentifier("workflow-start-preset-acceptance-unsupported")
+                                }
                             } else if scenario == .release {
                                 Toggle(
                                     "Publish after human approval",
@@ -2308,11 +2334,8 @@ struct AgentWorkflowStartView: View {
         let previousRoomID = selectedStartRoomID
         selectedStartRoomID = existing.startRoomID
         if var base = savedDefinition ?? definition {
-            if base.isReadOnlyBuiltIn, let scenario = base.builtInScenario {
-                let normalized = try? existing.presetOptions?.normalized(for: scenario)
-                if let rebuilt = try? scenario.builtInDefinition(hostID: base.hostID, options: normalized) {
-                    base = rebuilt
-                }
+            if base.isReadOnlyBuiltIn, let rebuilt = Self.expandedBuiltInDefinition(from: base, options: existing.presetOptions) {
+                base = rebuilt
             }
             let roleIDs = Set(base.agents.map(\.id))
             let draftModifiedRoles = existing.modifiedRoleIDs.union(roleIDs)
@@ -2707,11 +2730,8 @@ struct AgentWorkflowStartView: View {
                 initialPreparedStartRoomID = effectivePersistedRoomID
                 preboundUngroupedRoomNotice = false
                 var baseSaved = resolvedSaved
-                if baseSaved.isReadOnlyBuiltIn, let scenario = baseSaved.builtInScenario {
-                    let normalized = try? persisted.presetOptions?.normalized(for: scenario)
-                    if let rebuilt = try? scenario.builtInDefinition(hostID: baseSaved.hostID, options: normalized) {
-                        baseSaved = rebuilt
-                    }
+                if baseSaved.isReadOnlyBuiltIn, let rebuilt = Self.expandedBuiltInDefinition(from: baseSaved, options: persisted.presetOptions) {
+                    baseSaved = rebuilt
                 }
                 let draftModifiedRoles = persisted.hasUnconfirmedStart
                     ? persisted.modifiedRoleIDs.union(Set(baseSaved.agents.map(\.id)))
@@ -3365,6 +3385,7 @@ struct AgentWorkflowStartView: View {
         scenario overrideScenario: AgentWorkflowScenario? = nil
     ) {
         presetCommit = options?.commit == true
+        presetAcceptance = options?.acceptance == true
         presetPublish = options?.publish == true
         presetRequiresArtifacts = options?.requiresArtifacts ?? true
         let scenario = overrideScenario ?? builtInScenario
@@ -3379,9 +3400,20 @@ struct AgentWorkflowStartView: View {
         }
     }
 
+    static func expandedBuiltInDefinition(
+        from saved: AgentWorkflowDefinition,
+        options: AgentWorkflowPresetOptions?
+    ) -> AgentWorkflowDefinition? {
+        guard saved.isReadOnlyBuiltIn, let scenario = saved.builtInScenario else { return nil }
+        let normalized = try? options?.normalized(for: scenario)
+        guard var rebuilt = try? scenario.builtInDefinition(hostID: saved.hostID, options: normalized) else { return nil }
+        rebuilt.revision = saved.revision
+        return rebuilt
+    }
+
     private func rebuildBuiltInDefinition() {
-        guard let scenario = builtInScenario, let saved = savedDefinition, pendingStart == nil else { return }
-        guard var rebuilt = try? scenario.builtInDefinition(hostID: saved.hostID, options: currentPresetOptions) else { return }
+        guard let saved = savedDefinition, pendingStart == nil else { return }
+        guard var rebuilt = Self.expandedBuiltInDefinition(from: saved, options: currentPresetOptions) else { return }
         let validRoleIDs = Set(rebuilt.agents.map(\.id))
         if let current = definition {
             if let targets = current.agentTargets {
@@ -3389,11 +3421,18 @@ struct AgentWorkflowStartView: View {
                 rebuilt.agentTargets = kept.isEmpty ? nil : kept
             }
             if let specs = current.agentLaunchSpecs {
-                let kept = specs.filter { validRoleIDs.contains($0.key) }
+                let kept = specs.filter { roleID, spec in
+                    guard validRoleIDs.contains(roleID) else { return false }
+                    if spec.effectiveMode == .fork, case let .role(sourceRoleID) = spec.forkSource {
+                        return validRoleIDs.contains(sourceRoleID)
+                    }
+                    return true
+                }
                 rebuilt.agentLaunchSpecs = kept.isEmpty ? nil : kept
             }
             rebuilt.initialInput = current.initialInput
         }
+        explicitSelectedAgentIDsByRoleID = explicitSelectedAgentIDsByRoleID.filter { validRoleIDs.contains($0.key) }
         definition = rebuilt
         unfilledRoleIDs = Set(AgentWorkflowRoleMatcher.unassignedActiveRoleIDs(in: rebuilt, instances: scopedInstances))
         reconcileModifiedRoleIDs()
@@ -3643,7 +3682,7 @@ struct AgentWorkflowStartView: View {
         }
         let attempt = pendingStart ?? .start(
             definitionID: definition.id,
-            expectedRevision: definition.revision,
+            expectedRevision: savedDefinition?.revision ?? definition.revision,
             requestID: UUID(),
             authorizationExpiresAt: expiresAt,
             initialInput: input,

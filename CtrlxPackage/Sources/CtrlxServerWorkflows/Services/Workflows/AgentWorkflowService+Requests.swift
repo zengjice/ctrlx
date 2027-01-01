@@ -26,6 +26,7 @@ extension AgentWorkflowService {
         response.supportsNotificationRead = true
         let supportsRoomWorkflows = request.roomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion
         let supportsEnhancements = request.workflowEnhancementsVersion == AgentWorkflowWire.enhancementsVersion
+        let supportsAcceptance = request.workflowAcceptanceVersion == AgentWorkflowWire.acceptanceVersion
         switch request.operation {
         case let .roomCatalog(roomID):
             try Self.requireRoomWorkflowVersion(request)
@@ -121,7 +122,8 @@ extension AgentWorkflowService {
         case let .definitions(offset):
             let allDefinitions = archive.allDefinitions
             let visibleDefinitions = allDefinitions.filter { definition in
-                supportsEnhancements || (!definition.isReadOnlyBuiltIn && !definition.usesEnhancementsFeature)
+                (supportsEnhancements || (!definition.isReadOnlyBuiltIn && !definition.usesEnhancementsFeature))
+                    && (supportsAcceptance || !definition.usesAcceptanceFeature)
             }
             let total = visibleDefinitions.count
             guard (0...total).contains(offset) else { throw AgentWorkflowError("The workflow list changed. Reload it.") }
@@ -139,6 +141,9 @@ extension AgentWorkflowService {
             if definition.isReadOnlyBuiltIn || definition.usesEnhancementsFeature {
                 try Self.requireEnhancementsVersion(request)
             }
+            if definition.usesAcceptanceFeature {
+                try Self.requireAcceptanceVersion(request)
+            }
             response.definition = definition
         case let .save(definition, expectedRevision, clearWorkingDirectory):
             let existing = archive.definition(id: definition.id)
@@ -152,11 +157,17 @@ extension AgentWorkflowService {
                     || existing?.usesEnhancementsFeature == true {
                 try Self.requireEnhancementsVersion(request)
             }
+            if definition.usesAcceptanceFeature || existing?.usesAcceptanceFeature == true {
+                try Self.requireAcceptanceVersion(request)
+            }
             response.definition = try await save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory)
         case let .deleteDefinition(id, expectedRevision):
             let existing = archive.definition(id: id)
             if existing?.isReadOnlyBuiltIn == true || existing?.usesEnhancementsFeature == true {
                 try Self.requireEnhancementsVersion(request)
+            }
+            if existing?.usesAcceptanceFeature == true {
+                try Self.requireAcceptanceVersion(request)
             }
             try await deleteDefinition(id: id, expectedRevision: expectedRevision)
         case let .start(definitionID, expectedRevision, requestID, authorizationExpiresAt, initialInput, roleBindings, roleLaunchSpecs, notifyOnAgentCompletion, additionalAttachmentIDs, allowDirectoryMismatch, confirmedDirectoryFingerprint, presetOptions, startRoomID):
@@ -172,6 +183,9 @@ extension AgentWorkflowService {
                     || presetOptions?.isEmpty == false
                     || roleLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true {
                 try Self.requireEnhancementsVersion(request)
+            }
+            if existing?.usesAcceptanceFeature == true || presetOptions?.acceptance == true {
+                try Self.requireAcceptanceVersion(request)
             }
             let run: AgentWorkflowRun
             do {
@@ -439,6 +453,12 @@ extension AgentWorkflowService {
     private static func requireEnhancementsVersion(_ request: ManageAgentWorkflows) throws {
         guard request.workflowEnhancementsVersion == AgentWorkflowWire.enhancementsVersion else {
             throw AgentWorkflowError("Update CtrlX to use built-in preset configurations, auto-recycle, or Fork auto-create workflows.")
+        }
+    }
+
+    private static func requireAcceptanceVersion(_ request: ManageAgentWorkflows) throws {
+        guard request.workflowAcceptanceVersion == AgentWorkflowWire.acceptanceVersion else {
+            throw AgentWorkflowError("Update CtrlX to use workflow acceptance testing (Design/Verify test cases and return-to-loop).")
         }
     }
 

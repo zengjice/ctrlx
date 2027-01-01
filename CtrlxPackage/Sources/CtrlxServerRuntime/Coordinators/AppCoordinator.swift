@@ -5014,7 +5014,7 @@
                 if request.method == "simulator.action" {
                     return await agentSimulator.handle(request)
                 }
-                if ["workflow.finish", "workflow.exitLoop", "workflow.completeStep", "workflow.attachments", "workflow.status"].contains(request.method) {
+                if ["workflow.finish", "workflow.exitLoop", "workflow.returnToLoop", "workflow.completeStep", "workflow.attachments", "workflow.status"].contains(request.method) {
                     guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
                     return await self.handleWorkflowAgentCommand(request, peer: peer)
                 }
@@ -6279,6 +6279,7 @@
                     roomWorkflowProtocolVersion: AgentWorkflowWire.roomWorkflowVersion,
                     supportsRemoteWorkflowModels: true,
                     supportsWorkflowEnhancements: true,
+                    supportsWorkflowAcceptance: true,
                     supportsRequiredStartRoomID: true,
                     supportsPresetMaxRounds: true
                 ).fittingUnreadCompletedWorkflows(unreadCompletedWorkflows, watermark: unreadCompletedWorkflowWatermark)

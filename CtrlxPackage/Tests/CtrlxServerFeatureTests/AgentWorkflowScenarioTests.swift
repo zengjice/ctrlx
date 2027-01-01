@@ -183,7 +183,7 @@ struct AgentWorkflowScenarioTests {
              .investigation,
              .codeReview: nil
         }
-        #expect(AgentWorkflowScenario.currentVersion == 8)
+        #expect(AgentWorkflowScenario.currentVersion == 9)
         #expect(scenario.defaultMaximumRounds() == expectedRounds)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("ledger.json")
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
@@ -436,7 +436,7 @@ struct AgentWorkflowScenarioTests {
         for item in definitions {
             let entry = try #require(item.objectValue)
             #expect(entry["isBuiltIn"] == .bool(true))
-            #expect(entry["revision"] == .int(8))
+            #expect(entry["revision"] == .int(AgentWorkflowScenario.currentVersion))
         }
 
         for scenario in AgentWorkflowScenario.allCases {
@@ -446,7 +446,7 @@ struct AgentWorkflowScenarioTests {
             let rawDef = try #require(response.result?["definition"])
             let draft = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(rawDef))
             let expected = try #require(expectedListRounds[scenario.id])
-            #expect(draft.id == presetID && draft.isBuiltIn == true && draft.template?.version == 8)
+            #expect(draft.id == presetID && draft.isBuiltIn == true && draft.template?.version == AgentWorkflowScenario.currentVersion)
             #expect(draft.loop?.maximumRounds == expected)
         }
     }

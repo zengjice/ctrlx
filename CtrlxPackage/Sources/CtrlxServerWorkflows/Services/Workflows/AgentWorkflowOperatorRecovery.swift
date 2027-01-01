@@ -164,10 +164,14 @@ extension AgentWorkflowResultRecovery {
             let backgroundBlocksRetry = if hasBackground {
                 if call.nativeTurnID == nil || call.status != .uncertain {
                     true
-                } else if case .provenSuperseded = backgroundStatuses[call.id] {
-                    false
                 } else {
-                    true
+                    switch backgroundStatuses[call.id] {
+                    case .provenSuperseded,
+                         .unadoptableRequiresRetry:
+                        false
+                    default:
+                        true
+                    }
                 }
             } else {
                 false
@@ -212,6 +216,10 @@ extension AgentWorkflowResultRecovery {
                 original.hostID == store.hostID,
                 !archive.hasActiveApproval(for: call.id, agentID: original.agentID, in: run) else { continue }
             let requiresApproval = run.definition.requiresApproval(node.id)
+            let requiresAcceptanceDecision = run.definition.isLoopReentrySource(node.id)
+            if requiresAcceptanceDecision, call.acceptanceDecision == nil || call.stepTurn?.completionRequested != true {
+                continue
+            }
             if requiresApproval, node.completion == .explicit, call.stepTurn?.completionRequested != true {
                 continue
             }
@@ -221,10 +229,11 @@ extension AgentWorkflowResultRecovery {
                 case .provenSuperseded:
                     break
                 case .verifiable:
-                    guard !requiresApproval else { continue }
+                    guard !requiresApproval, !requiresAcceptanceDecision else { continue }
                     requiresFollowUpOnly = true
                 case .liveBackgroundWorkActive,
                      .temporarilyUnreviewable,
+                     .unadoptableRequiresRetry,
                      .inspectionUnavailable,
                      .unavailableOrIncomplete,
                      nil:
@@ -264,7 +273,7 @@ extension AgentWorkflowResultRecovery {
             if requiresFollowUpOnly, !reply.isFollowUpTurn {
                 continue
             }
-            if requiresApproval, reply.isFollowUpTurn {
+            if requiresApproval || requiresAcceptanceDecision, reply.isFollowUpTurn {
                 continue
             }
             eligible.append(call.id)
@@ -295,7 +304,11 @@ extension AgentWorkflowResultRecovery {
             throw AgentWorkflowError("Resolve the pending approval before adopting a latest reply.")
         }
         let requiresApproval = run.definition.requiresApproval(node.id)
+        let requiresAcceptanceDecision = run.definition.isLoopReentrySource(node.id)
         let completionNotRequested = node.completion == .explicit && call.stepTurn?.completionRequested != true
+        if requiresAcceptanceDecision, call.acceptanceDecision == nil || completionNotRequested {
+            throw AgentWorkflowError("Acceptance verification requires an explicit pass (complete-step) or failure (return-to-loop) decision from the QA Agent before its latest reply can be adopted.")
+        }
         if requiresApproval, completionNotRequested {
             throw AgentWorkflowError("Protected approval actions require an explicit completion request from the Agent before their reply can be adopted.")
         }
@@ -328,9 +341,14 @@ extension AgentWorkflowResultRecovery {
                 guard !requiresApproval else {
                     throw AgentWorkflowError("Protected approval actions can only review the saved background reply after the original process exits.")
                 }
+                guard !requiresAcceptanceDecision else {
+                    throw AgentWorkflowError("Acceptance verification cannot adopt a cross-turn reply without an explicit pass or return-to-loop decision on that turn.")
+                }
                 requiresFollowUpOnly = true
             case .liveBackgroundWorkActive:
                 throw AgentWorkflowError("The Agent still has active background work in progress. Wait for it to finish before reviewing its latest reply.")
+            case .unadoptableRequiresRetry:
+                throw AgentWorkflowError("This acceptance verification step stopped without a verified pass or return-to-loop decision. Mark this step for retry instead of adopting its reply.")
             case .temporarilyUnreviewable,
                  .inspectionUnavailable,
                  .unavailableOrIncomplete:
@@ -393,6 +411,9 @@ extension AgentWorkflowResultRecovery {
         }
         if requiresFollowUpOnly, !reply.isFollowUpTurn {
             throw AgentWorkflowError("Review the saved background reply instead of adopting the same turn as a latest reply.")
+        }
+        if requiresAcceptanceDecision, reply.isFollowUpTurn {
+            throw AgentWorkflowError("Acceptance verification cannot adopt a cross-turn reply without an explicit pass or return-to-loop decision on that turn.")
         }
         if requiresApproval, reply.isFollowUpTurn {
             throw AgentWorkflowError("Protected approval actions can only verify the original task's original turn. Cross-turn replies cannot be adopted.")

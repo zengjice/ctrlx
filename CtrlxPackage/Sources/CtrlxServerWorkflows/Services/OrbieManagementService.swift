@@ -316,7 +316,7 @@ final package class OrbieManagementService {
             let saved = try await service.save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory)
             return try ["definition": OrbieAPIParameters.encode(AgentWorkflowDefinitionSummary(saved))]
         }
-        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings", "roleLaunchSpecs", "parentMessageID", "summarize", "notify", "allowDirectoryMismatch", "presetOptions", "commit", "publish", "requiresArtifacts", "maximumRounds", "roomID"] : ["id", "revision", "requestID", "expiresAt"])
+        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings", "roleLaunchSpecs", "parentMessageID", "summarize", "notify", "allowDirectoryMismatch", "presetOptions", "commit", "acceptance", "publish", "requiresArtifacts", "maximumRounds", "roomID"] : ["id", "revision", "requestID", "expiresAt"])
         let id = try OrbieAPIParameters.uuid(p, "id")
         guard let revision = p["revision"]?.intValue, revision >= 1 else { throw AgentWorkflowError("Use the latest revision from workflows show or run.") }
         let run: AgentWorkflowRun
@@ -332,12 +332,13 @@ final package class OrbieManagementService {
             }
             let allowDirectoryMismatch: Bool? = nil
             let hasNestedPresetOptions = p["presetOptions"] != nil && p["presetOptions"] != .null
-            let hasFlatPresetOption = ["commit", "publish", "requiresArtifacts", "maximumRounds"].contains {
+            let topLevelOptionKeys = ["commit", "acceptance", "publish", "requiresArtifacts"]
+            let hasFlatPresetOption = (topLevelOptionKeys + ["maximumRounds"]).contains {
                 p[$0] != nil && p[$0] != .null
             }
             if hasNestedPresetOptions, hasFlatPresetOption {
                 throw AgentWorkflowError(
-                    "Specify either presetOptions or top-level preset option flags (commit, publish, requiresArtifacts, maximumRounds), not both."
+                    "Specify either presetOptions or top-level preset option flags (commit, acceptance, publish, requiresArtifacts, maximumRounds), not both."
                 )
             }
             let presetOptions: AgentWorkflowPresetOptions?
@@ -345,7 +346,7 @@ final package class OrbieManagementService {
                 guard case let .object(dict) = rawOptions else {
                     throw AgentWorkflowError("Expected a JSON object for presetOptions.")
                 }
-                let allowedKeys: Set<String> = ["commit", "publish", "requiresArtifacts", "maximumRounds"]
+                let allowedKeys: Set<String> = ["commit", "acceptance", "publish", "requiresArtifacts", "maximumRounds"]
                 let unknownKeys = Set(dict.keys).subtracting(allowedKeys)
                 guard unknownKeys.isEmpty else {
                     throw AgentWorkflowError("Unknown presetOptions key(s): \(unknownKeys.sorted().joined(separator: ", ")).")
@@ -353,7 +354,7 @@ final package class OrbieManagementService {
                 let decoded = try JSONDecoder().decode(AgentWorkflowPresetOptions.self, from: JSONEncoder().encode(rawOptions))
                 presetOptions = decoded.isEmpty ? nil : decoded
             } else {
-                guard ["commit", "publish", "requiresArtifacts"].allSatisfy({ p[$0] == nil || p[$0] == .null || p[$0]?.boolValue != nil }) else {
+                guard topLevelOptionKeys.allSatisfy({ p[$0] == nil || p[$0] == .null || p[$0]?.boolValue != nil }) else {
                     throw AgentWorkflowError("Expected boolean preset option flags.")
                 }
                 let maximumRounds: Int?
@@ -367,6 +368,7 @@ final package class OrbieManagementService {
                 }
                 let built = AgentWorkflowPresetOptions(
                     commit: p["commit"]?.boolValue,
+                    acceptance: p["acceptance"]?.boolValue,
                     publish: p["publish"]?.boolValue,
                     requiresArtifacts: p["requiresArtifacts"]?.boolValue,
                     maximumRounds: maximumRounds
@@ -587,7 +589,7 @@ final package class OrbieManagementService {
         // Canonicalize all built-in preset option shapes (top-level flags, empty presetOptions,
         // explicit default maximumRounds, and nested presetOptions) into one representation.
         var base = params
-        for key in ["commit", "publish", "requiresArtifacts", "maximumRounds", "presetOptions"] {
+        for key in ["commit", "acceptance", "publish", "requiresArtifacts", "maximumRounds", "presetOptions"] {
             base.removeValue(forKey: key)
         }
         var canonical = base
@@ -671,7 +673,7 @@ final package class OrbieManagementService {
         normalized: AgentWorkflowPresetOptions?
     ) -> [[String: JSONValue]] {
         if let normalized {
-            if scenario.group == .development, normalized.commit == true {
+            if scenario.group == .development, normalized.commit == true, normalized.acceptance == nil {
                 return [["commit": .bool(true)]]
             }
             if scenario == .release, normalized.publish == true {

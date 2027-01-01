@@ -111,6 +111,23 @@ public struct AgentWorkflowStepTurn: Codable, Equatable, Sendable {
     }
 }
 
+public struct AgentWorkflowAcceptanceDecision: Codable, Equatable, Sendable {
+    public enum Outcome: String, Codable, Equatable, Sendable {
+        case passed
+        case returnToLoop
+    }
+
+    public let outcome: Outcome
+    public let reason: String?
+    public let decidedAt: Date
+
+    public init(outcome: Outcome, reason: String? = nil, decidedAt: Date) {
+        self.outcome = outcome
+        self.reason = reason
+        self.decidedAt = decidedAt
+    }
+}
+
 public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendable {
     public enum RetryFeedbackSkipState: String, Codable, Equatable, Sendable {
         case notAttempted
@@ -144,6 +161,10 @@ public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendabl
     public var checkInCount: Int?
     /// Number of automatic progress check-ins sent for this invocation (separate from manual check-ins).
     public var automaticCheckInCount: Int?
+    /// Consecutive automatic progress check-ins sent since the last verified independent
+    /// progress or confirmed manual check-in. Explicit `0` after reset distinguishes
+    /// reset invocations from legacy records (`nil`), which fall back to `automaticCheckInCount`.
+    public var consecutiveAutomaticCheckInCount: Int?
     /// Timestamp of the latest progress check-in written to this invocation's Agent.
     public var lastCheckInAt: Date?
     /// True while a written progress check-in is waiting for the Agent's follow-up turn.
@@ -155,6 +176,9 @@ public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendabl
     /// Human-readable reason explaining why this running invocation was flagged as stalled.
     public var stallReason: String?
     public var approval: AgentWorkflowApproval?
+    /// Explicit acceptance verification outcome recorded for a loop-reentry source step
+    /// (`passed` via `complete-step` or `returnToLoop` via `return-to-loop`).
+    public var acceptanceDecision: AgentWorkflowAcceptanceDecision?
 
     public var resultTurnID: String? {
         stepTurn?.id ?? nativeTurnID
@@ -162,6 +186,10 @@ public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendabl
 
     public var resultTranscriptPath: String? {
         stepTurn?.transcriptPath ?? nativeTranscriptPath
+    }
+
+    public var effectiveConsecutiveAutomaticCheckInCount: Int {
+        max(0, consecutiveAutomaticCheckInCount ?? automaticCheckInCount ?? 0)
     }
 
     /// Older in-flight calls received attachment lookup instructions as text.
@@ -440,6 +468,51 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
         return invocations.contains { $0.id == request.invocationID && $0.status == .succeeded }
     }
 
+    /// Verified succeeded `Verify test cases` invocation in `round` that decided `.returnToLoop`.
+    public func loopReentryInvocation(inRound round: Int) -> AgentWorkflowInvocation? {
+        guard let sourceID = definition.loopReentrySourceNodeID else { return nil }
+        return invocations.last {
+            $0.nodeID == sourceID
+                && $0.round == round
+                && $0.status == .succeeded
+                && $0.acceptanceDecision?.outcome == .returnToLoop
+        }
+    }
+
+    /// All rounds strictly before `round` (ascending, deduplicated) in which `Verify test cases`
+    /// succeeded with `.returnToLoop`.
+    public func acceptanceReentryRounds(beforeRound round: Int) -> [Int] {
+        guard let sourceID = definition.loopReentrySourceNodeID else { return [] }
+        let rounds = Set(
+            invocations.compactMap { call -> Int? in
+                guard
+                    call.nodeID == sourceID,
+                    call.round < round,
+                    call.status == .succeeded,
+                    call.acceptanceDecision?.outcome == .returnToLoop else { return nil }
+                return call.round
+            }
+        )
+        return rounds.sorted()
+    }
+
+    /// Most recent round strictly before `round` in which `Verify test cases` returned to the loop.
+    public func lastAcceptanceReentryRound(beforeRound round: Int) -> Int? {
+        acceptanceReentryRounds(beforeRound: round).last
+    }
+
+    /// Whether the acceptance verification step has already succeeded in any earlier round.
+    public func hasCompletedAcceptanceVerification(beforeRound round: Int) -> Bool {
+        guard let sourceID = definition.loopReentrySourceNodeID else { return false }
+        return invocations.contains {
+            $0.nodeID == sourceID && $0.round < round && $0.status == .succeeded
+        }
+    }
+
+    public var usesAcceptanceFeature: Bool {
+        definition.usesAcceptanceFeature || presetOptions?.acceptance == true
+    }
+
     public var activeNodeIDs: Set<UUID> {
         hasExitedLoop ? definition.afterLoopNodeIDs : definition.activeNodeIDs(round: round)
     }
@@ -477,6 +550,7 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
             && invocation.hasAskedQuestion != true
             && !definition.requiresApproval(invocation.nodeID)
             && invocation.stepTurn?.completionRequested != true
+            && invocation.acceptanceDecision == nil
             && finishRequest?.invocationID != invocation.id
             && loopExitRequest?.invocationID != invocation.id
     }
@@ -533,6 +607,15 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
 
     public func instance(for invocation: AgentWorkflowInvocation) -> AgentWorkflowInstance? {
         invocation.instance ?? instances.first { $0.id == invocation.delivery.toAgentID }
+    }
+
+    /// Cumulative automatic progress check-ins across all invocations of the same node
+    /// in the same round (including failed retries), enforcing the step-level hard cap.
+    public func automaticCheckInCount(forNodeID nodeID: UUID, round: Int) -> Int {
+        invocations.reduce(0) { total, invocation in
+            guard invocation.nodeID == nodeID, invocation.round == round else { return total }
+            return total + max(0, invocation.automaticCheckInCount ?? 0)
+        }
     }
 
     public init(

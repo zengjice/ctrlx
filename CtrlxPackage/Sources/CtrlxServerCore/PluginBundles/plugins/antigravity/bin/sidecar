@@ -175,7 +175,9 @@ def _verify_omitted_native_error_steps(connection, artifact, conversation_id, lo
         rows = connection.execute('SELECT idx,step_type,status FROM native.steps WHERE idx>=? AND idx<=?', (low, high)).fetchall()
         seen = set()
         for idx, step_type, status in rows:
-            if type(idx) is not int or idx < low or idx > high or step_type != 17 or status not in (3, 5):
+            if type(idx) is not int or idx < low or idx > high:
+                return False
+            if not ((step_type == 17 and status in (3, 5)) or (step_type == 132 and status == 6)):
                 return False
             seen.add(idx)
         return len(seen) == (high - low + 1)

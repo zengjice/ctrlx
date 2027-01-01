@@ -121,10 +121,10 @@ struct WorkflowSettingsView: View {
                 .disabled(!settings.workflowStallCheckInEnabled)
 
                 HStack {
-                    Text("Max automatic check-ins per step")
+                    Text("Max consecutive automatic check-ins")
                     Spacer()
                     TextField(
-                        "Max automatic check-ins",
+                        "Max consecutive automatic check-ins",
                         value: Binding(
                             get: { settings.workflowStallMaxCheckIns },
                             set: { settings.workflowStallMaxCheckIns = $0 }
@@ -136,7 +136,7 @@ struct WorkflowSettingsView: View {
                     .frame(width: 72)
                     .accessibilityIdentifier("workflow-stall-max-checkins")
                     Stepper(
-                        "Max automatic check-ins",
+                        "Max consecutive automatic check-ins",
                         value: Binding(
                             get: { settings.workflowStallMaxCheckIns },
                             set: { settings.workflowStallMaxCheckIns = $0 }
@@ -154,7 +154,7 @@ struct WorkflowSettingsView: View {
             } header: {
                 Text("Stall Detection & Progress Check-In")
             } footer: {
-                Text("Resets automatically on hook events, transcript updates, or user activity. Set max check-ins to 0 to alert without sending automatic messages. After the limit or if the Agent prompt is locked, CtrlX keeps the workflow running and alerts you to open the Agent tab.")
+                Text("Automatic check-ins step up at 1x, 2x, 4x, and 6x the base silence interval (capped at 30 minutes unless your base silence is higher). Consecutive check-ins reset after verified independent progress or a confirmed manual Check progress, up to a safety limit of max(4x consecutive limit, 20) automatic check-ins per step in a round. Set max check-ins to 0 to alert without sending automatic messages. After the limit or if the Agent prompt is locked, CtrlX keeps the workflow running and alerts you to open the Agent tab.")
             }
         }
         .formStyle(.grouped)

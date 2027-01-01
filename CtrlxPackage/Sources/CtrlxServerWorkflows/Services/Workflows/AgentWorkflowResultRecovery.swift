@@ -94,6 +94,23 @@ package struct AgentWorkflowResultRecovery: Sendable {
         case unavailableOrIncomplete
         /// Positive native evidence proves later records superseded or interrupted the reply.
         case provenSuperseded(interruptedReason: String?)
+        /// Saved background reply belongs to an undecided acceptance verification step whose
+        /// reply can never be adopted without an explicit pass or return-to-loop decision,
+        /// and whose original/emitting process is proven idle or exited with no active background work.
+        /// Adoption and silent Continue remain blocked; explicit Mark-for-retry is allowed.
+        case unadoptableRequiresRetry
+    }
+
+    private func isUndecidedAcceptanceStep(_ invocation: AgentWorkflowInvocation, in run: AgentWorkflowRun) -> Bool {
+        run.definition.isLoopReentrySource(invocation.nodeID)
+            && (invocation.acceptanceDecision == nil || invocation.stepTurn?.completionRequested != true)
+    }
+
+    private func isOwnerIdleOrExited(exited: Bool, owner: AgentWorkflowInstance, in archive: AgentWorkflowArchive) async -> Bool {
+        if exited {
+            return true
+        }
+        return await verifyLiveProcessIdleForInterruption(owner, in: archive)
     }
 
     private func verifyLiveProcessIdleForInterruption(_ bound: AgentWorkflowInstance, in archive: AgentWorkflowArchive) async -> Bool {
@@ -264,6 +281,10 @@ package struct AgentWorkflowResultRecovery: Sendable {
             return nil
         }
         let requiresApproval = run.definition.requiresApproval(invocation.nodeID)
+        let requiresAcceptanceDecision = run.definition.isLoopReentrySource(invocation.nodeID)
+        if requiresAcceptanceDecision, invocation.acceptanceDecision == nil || invocation.stepTurn?.completionRequested != true {
+            return nil
+        }
         if requiresApproval, node.completion == .explicit, invocation.stepTurn?.completionRequested != true {
             return nil
         }
@@ -304,6 +325,7 @@ package struct AgentWorkflowResultRecovery: Sendable {
         let resolved = receipt.resolvedCompletionEvidence(for: turn)
         let owner = resolved?.writer ?? bound
         let exited = originalProcessHasExited(bound) && originalProcessHasExited(owner)
+        let undecidedAcceptance = isUndecidedAcceptanceStep(invocation, in: run)
         guard let plugin = await provider(bound.pluginID) else { return .unavailableOrIncomplete }
         let savedText = resolved?.event.text ?? ""
         if let native = plugin as? any AgentNativeReplyVerifying {
@@ -386,6 +408,9 @@ package struct AgentWorkflowResultRecovery: Sendable {
                         for: invocation, in: run, receipt: receipt, turn: turn,
                         bound: bound, owner: owner, exited: exited, archive: archive
                     ) else {
+                    if undecidedAcceptance, await isOwnerIdleOrExited(exited: exited, owner: owner, in: archive) {
+                        return .unadoptableRequiresRetry
+                    }
                     return .temporarilyUnreviewable
                 }
                 let ok = await canVerifyBackgroundTranscript(
@@ -470,7 +495,13 @@ package struct AgentWorkflowResultRecovery: Sendable {
                         for: invocation, in: run, receipt: receipt, turn: turn,
                         bound: bound, owner: owner, exited: exited, archive: archive
                     )
-                    return target != nil ? .verifiable : .temporarilyUnreviewable
+                    if target != nil {
+                        return .verifiable
+                    }
+                    if undecidedAcceptance, await isOwnerIdleOrExited(exited: exited, owner: owner, in: archive) {
+                        return .unadoptableRequiresRetry
+                    }
+                    return .temporarilyUnreviewable
                 }
                 return .temporarilyUnreviewable
             case nil:
@@ -691,6 +722,8 @@ package struct AgentWorkflowResultRecovery: Sendable {
                 return .transientUnavailable("Waiting for \(bound.displayName) inspection after Host restart.")
             case .verifiable:
                 return .mustPause("\(bound.displayName) already sent a reply while background work remained active. Open run details to review the saved reply; nothing was resent.")
+            case .unadoptableRequiresRetry:
+                return .mustPause("\(bound.displayName) stopped without a verified pass or return-to-loop decision. Mark this step for retry or inspect its terminal before continuing; nothing was resent.")
             case .temporarilyUnreviewable, .unavailableOrIncomplete, .provenSuperseded:
                 return .mustPause("\(bound.displayName)'s background task could not be confirmed active after Host restart. Check its terminal before continuing; nothing was resent.")
             }
@@ -1243,7 +1276,9 @@ package struct AgentWorkflowResultRecovery: Sendable {
                     return run
                 }
             }
-            let canSucceed = node.completion != .explicit || invocation.stepTurn?.completionRequested == true
+            let canSucceed = node.completion != .explicit
+                || (invocation.stepTurn?.completionRequested == true
+                    && (!run.definition.isLoopReentrySource(invocation.nodeID) || invocation.acceptanceDecision != nil))
             let completion = receipt?.resolvedCompletion(for: turn)
             if let completion, AgentWorkflowArchive.isSettledInterruption(completion, for: invocation) {
                 continue

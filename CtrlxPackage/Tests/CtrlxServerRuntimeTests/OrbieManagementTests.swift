@@ -177,6 +177,56 @@ struct OrbieManagementTests {
         try await x.f.cleanup()
     }
 
+    @Test
+    func orbieWorkflowsShowAndStartSupportAcceptanceOptionAndRejectUnsupportedPreset() async throws {
+        let x = try await Fixture()
+        defer { Task { try? await x.f.cleanup() } }
+        let hotfixID = AgentWorkflowScenario.hotfix.presetID
+
+        // 1. orbie.workflows.show with acceptance: true expands 3rd QA role with deterministic qaRoleID.
+        let shown = await x.call("workflows.show", ["id": .string(hotfixID.uuidString), "acceptance": .bool(true)])
+        #expect(shown.ok, "\(shown.error?.message ?? "")")
+        let rawDef = try #require(shown.result?["definition"])
+        let decoded = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(rawDef))
+        #expect(decoded.agents.count == 3)
+        #expect(decoded.agents[2] == AgentWorkflowParticipant(agentInstanceID: AgentWorkflowScenario.hotfix.qaRoleID, name: "QA"))
+        #expect(decoded.usesAcceptanceFeature)
+
+        // 2. Non-development preset rejects acceptance: true on show.
+        let badShow = await x.call("workflows.show", ["id": .string(AgentWorkflowScenario.release.presetID.uuidString), "acceptance": .bool(true)])
+        #expect(!badShow.ok)
+
+        // 3. orbie.workflows.start with acceptance: true accepts 3rd QA role launch spec and starts 3-role run.
+        let workDir = x.f.root.appendingPathComponent("work-acceptance").path
+        let launchSpecs: JSONValue = .object([
+            AgentWorkflowScenario.hotfix.leadRoleID.uuidString: .object([
+                "pluginID": .string("codex"), "destination": .string("newRoom"), "workingDirectory": .string(workDir),
+            ]),
+            AgentWorkflowScenario.hotfix.reviewerRoleID.uuidString: .object([
+                "pluginID": .string("codex"), "destination": .string("newRoom"), "workingDirectory": .string(workDir),
+            ]),
+            AgentWorkflowScenario.hotfix.qaRoleID.uuidString: .object([
+                "pluginID": .string("codex"), "destination": .string("newRoom"), "workingDirectory": .string(workDir),
+            ]),
+        ])
+        let started = await x.call("workflows.start", [
+            "id": .string(hotfixID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_600))),
+            "roomID": .string(UUID().uuidString),
+            "acceptance": .bool(true),
+            "commit": .bool(true),
+            "roleLaunchSpecs": launchSpecs,
+        ])
+        #expect(started.ok, "\(started.error?.message ?? "")")
+        let run = try #require(try await x.workflow.snapshot().runs.first)
+        #expect(run.definition.agents.count == 3)
+        #expect(run.definition.usesAcceptanceFeature)
+        #expect(run.definition.nodes.last?.name == "Commit")
+        #expect(run.presetOptions == .init(commit: true, acceptance: true))
+    }
+
     @Test(arguments: ["none", "native-failure", "auth-reply"])
     func builtInVocabularyOwnsInstructionsAndVerifiesResultBeforeApplying(recoveryMode: String) async throws {
         let x = try await Fixture()
@@ -2306,6 +2356,39 @@ struct OrbieManagementTests {
         conflictRelNoArtToTrue["presetOptions"] = .object(["publish": .bool(true), "maximumRounds": .int(10)])
         #expect(await !x.call("workflows.start", conflictRelNoArtToTrue).ok)
         _ = try await x.workflowStore.update(runID: reqLegacyRelNoArt) { $0.end() }
+    }
+
+    @Test
+    func orbieWorkflowShowAndStartRejectMixedPresetOptions() async throws {
+        let x = try await Fixture()
+        let featureID = AgentWorkflowScenario.feature.presetID.uuidString
+        let mixedShow = await x.call("workflows.show", [
+            "id": .string(featureID),
+            "presetOptions": .object(["commit": .bool(true)]),
+            "acceptance": .bool(true),
+        ])
+        #expect(!mixedShow.ok)
+        #expect(mixedShow.error?.message.contains("not both") == true)
+
+        let mixedStart = await x.call("workflows.start", [
+            "id": .string(featureID),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))),
+            "roomID": .string(UUID().uuidString),
+            "presetOptions": .object(["commit": .bool(true)]),
+            "acceptance": .bool(true),
+        ])
+        #expect(!mixedStart.ok)
+        #expect(mixedStart.error?.message.contains("not both") == true)
+
+        // Preserved path: standalone top-level acceptance succeeds cleanly on workflows.show.
+        let standaloneShow = await x.call("workflows.show", [
+            "id": .string(featureID),
+            "acceptance": .bool(true),
+        ])
+        #expect(standaloneShow.ok, "\(standaloneShow.error?.message ?? "")")
+        try await x.f.cleanup()
     }
 }
 

@@ -2757,13 +2757,16 @@ struct AgentWorkflowOperatorRecoveryTests {
     }
 
     @Test(
-        "Paused background-wait Antigravity run unlocks Review latest reply, Mark for retry, and Continue across verified omitted step_type=17 errors while keeping unverified gaps and mid-turn truncated replies blocked",
+        "Paused background-wait Antigravity run unlocks Review latest reply, Mark for retry, and Continue across verified omitted step_type=17 errors and canceled tool steps while keeping unverified gaps and mid-turn truncated replies blocked",
         arguments: [
             "adoptLatestReply",
             "continueRecoversSuperseded",
+            "canceledToolBeforeErrorUnlocksRecovery",
+            "canceledToolBeforeErrorContinueRecovers",
             "tailErrorUnlocksRetryAndContinue",
             "midTurnErrorTruncatedStaysBlocked",
             "unverifiedGapRemainsBlocked",
+            "unverifiedDoneToolGapRemainsBlocked",
         ]
     )
     func pausedBackgroundRunRecoversAcrossAntigravityOmittedNativeErrorSteps(scenario: String) async throws {
@@ -2777,6 +2780,24 @@ struct AgentWorkflowOperatorRecoveryTests {
         let stepCount: Int
         let nativeSteps: [(Int, Int, Int)]
         switch scenario {
+        case "canceledToolBeforeErrorUnlocksRecovery",
+             "canceledToolBeforeErrorContinueRecovers",
+             "unverifiedDoneToolGapRemainsBlocked":
+            rows = [
+                ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt)\n</USER_REQUEST>"],
+                ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": interim, "tool_calls": []],
+                ["step_index": 2, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "Background task finished"],
+                ["step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "", "tool_calls": [["name": "edit_file"], ["name": "run_command"]]],
+                ["step_index": 4, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "Made 1 replacement"],
+                // step_index 5 omitted: (132, 6) CANCELED run_command (or (132, 3) DONE negative control)
+                // step_index 6 omitted: (17, 3) terminal executor error
+                ["step_index": 7, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"],
+                ["step_index": 8, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": finalReply, "tool_calls": []],
+            ]
+            stepCount = 9
+            nativeSteps = scenario == "unverifiedDoneToolGapRemainsBlocked"
+                ? [(5, 132, 3), (6, 17, 3)]
+                : [(5, 132, 6), (6, 17, 3)]
         case "tailErrorUnlocksRetryAndContinue":
             rows = [
                 ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n\(prompt)\n</USER_REQUEST>"],
@@ -2847,14 +2868,16 @@ struct AgentWorkflowOperatorRecoveryTests {
         } operation: {
             let detail = try await service.handle(.init(.run(f.run.id), expectedHostID: f.hostID))
             switch scenario {
-            case "adoptLatestReply":
+            case "adoptLatestReply",
+                 "canceledToolBeforeErrorUnlocksRecovery":
+                let expectedTurnID = scenario == "canceledToolBeforeErrorUnlocksRecovery" ? "step-7" : "step-9"
                 #expect(detail.backgroundResultInvocationIDs == [])
                 #expect(detail.latestReplyInvocationIDs == [f.call.id])
                 #expect(detail.recoverableUncertainInvocationIDs == [f.call.id])
 
                 let preview = try await service.handle(.init(.latestReply(runID: f.run.id, invocationID: f.call.id, offset: 0), expectedHostID: f.hostID))
                 let desc = try #require(preview.latestReply)
-                #expect(desc.turnID == "step-9")
+                #expect(desc.turnID == expectedTurnID)
                 #expect(desc.isFollowUpTurn)
                 #expect(preview.text?.text == finalReply)
 
@@ -2866,13 +2889,14 @@ struct AgentWorkflowOperatorRecoveryTests {
                 #expect(updatedRun.summary.status == .paused)
                 let savedCall = try #require(try await f.store.snapshot().runs.first(where: { $0.id == f.run.id })?.invocations.first(where: { $0.id == f.call.id }))
                 #expect(savedCall.status == .succeeded)
-                #expect(savedCall.result?.nativeTurnID == "step-9")
+                #expect(savedCall.result?.nativeTurnID == expectedTurnID)
                 #expect(savedCall.result?.text == finalReply)
                 let continued = try await service.resume(runID: f.run.id, expectedRevision: updatedRun.summary.revision)
                 #expect(continued.status == .running)
                 #expect(scheduled.value == 1)
 
-            case "continueRecoversSuperseded":
+            case "continueRecoversSuperseded",
+                 "canceledToolBeforeErrorContinueRecovers":
                 #expect(detail.latestReplyInvocationIDs == [f.call.id])
                 #expect(detail.recoverableUncertainInvocationIDs == [f.call.id])
                 let resumed = try await service.resume(runID: f.run.id, expectedRevision: f.run.revision)

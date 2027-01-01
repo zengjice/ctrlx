@@ -449,28 +449,31 @@ struct AgentWorkflowStallWatchdogTests {
         try await service.checkActiveRuns()
         #expect(checkInCount.value == 1)
 
-        // Agent responds to check-in #1 with a new turn.
+        // Agent responds to check-in #1 (exact matching check-in prompt -> does not reset backoff).
         clock.advance(minutes: 1)
         _ = try await fixture.store.observeStepTurn(
             runID: fixture.run.id,
             invocationID: call.id,
             instance: dev,
-            turn: .init(id: UUID().uuidString, transcriptPath: fixture.transcriptURL.path, prompt: "check-in-1")
+            turn: .init(id: UUID().uuidString, transcriptPath: fixture.transcriptURL.path, prompt: "check-in")
         )
         try await service.checkActiveRuns()
 
-        // Silent another 10m -> check-in #2.
+        // 10m is not enough for check-in #2 (2x backoff = 20m); another 10m triggers check-in #2.
+        clock.advance(minutes: 10)
+        try await service.checkActiveRuns()
+        #expect(checkInCount.value == 1)
         clock.advance(minutes: 10)
         try await service.checkActiveRuns()
         #expect(checkInCount.value == 2)
 
-        // Agent responds to check-in #2, then goes silent again for 10m -> escalates to stalled (no #3).
+        // Agent responds to check-in #2, then goes silent again for 10m (base alert window) -> escalates to stalled (no #3).
         clock.advance(minutes: 1)
         _ = try await fixture.store.observeStepTurn(
             runID: fixture.run.id,
             invocationID: call.id,
             instance: dev,
-            turn: .init(id: UUID().uuidString, transcriptPath: fixture.transcriptURL.path, prompt: "check-in-2")
+            turn: .init(id: UUID().uuidString, transcriptPath: fixture.transcriptURL.path, prompt: "check-in")
         )
         try await service.checkActiveRuns()
         clock.advance(minutes: 10)
@@ -2239,8 +2242,11 @@ struct AgentWorkflowStallWatchdogTests {
         let afterFirst = try #require(try await store.snapshot().runs.first?.invocations.first)
         #expect(afterFirst.resultTurnID == "turn-2" && afterFirst.checkInPending == nil)
 
-        // Second silence on turn-2 -> automatic check-in #2 MUST succeed with updated boundary.
+        // Second silence on turn-2 -> 10m is inside 2x backoff (20m); at 20m automatic check-in #2 MUST succeed with updated boundary.
         try await service.checkActiveRuns()
+        clock.advance(minutes: 10)
+        try await service.checkActiveRuns()
+        #expect(prompts.value.count == 1)
         clock.advance(minutes: 10)
         try await service.checkActiveRuns()
         let afterSecond = try #require(try await store.snapshot().runs.first?.invocations.first)
@@ -3379,5 +3385,1780 @@ struct AgentWorkflowStallWatchdogTests {
         #expect(remoteCatalogCalls.value >= 1)
         #expect(run1Writes.value == 0)
         #expect(run2Writes.value == 1)
+    }
+
+    // MARK: - Stepped Backoff, Independent Progress Reset & Step Hard Cap (AC1-AC5 / D1-D5)
+
+    @Test
+    func stallConfigurationSteppedBackoffHardCapAndCustomBaseAboveThirtyMinutes() {
+        let defaults = AgentWorkflowStallConfiguration()
+        #expect(defaults.maxCheckIns == 4)
+        #expect(defaults.effectiveMaxCheckIns == 4)
+        #expect(defaults.effectiveHardMaxCheckIns == 20)
+
+        // Default background (5m): 5m -> 10m -> 20m -> 30m, then base 5m alert.
+        #expect(defaults.silenceThreshold(isBackgroundWait: true, consecutiveAutomaticCheckIns: 0, canSendAutomaticCheckIn: true) == 5 * 60)
+        #expect(defaults.silenceThreshold(isBackgroundWait: true, consecutiveAutomaticCheckIns: 1, canSendAutomaticCheckIn: true) == 10 * 60)
+        #expect(defaults.silenceThreshold(isBackgroundWait: true, consecutiveAutomaticCheckIns: 2, canSendAutomaticCheckIn: true) == 20 * 60)
+        #expect(defaults.silenceThreshold(isBackgroundWait: true, consecutiveAutomaticCheckIns: 3, canSendAutomaticCheckIn: true) == 30 * 60)
+        #expect(defaults.silenceThreshold(isBackgroundWait: true, consecutiveAutomaticCheckIns: 4, canSendAutomaticCheckIn: false) == 5 * 60)
+
+        // Default general (10m): 10m -> 20m -> 30m -> 30m, then base 10m alert.
+        #expect(defaults.silenceThreshold(isBackgroundWait: false, consecutiveAutomaticCheckIns: 0, canSendAutomaticCheckIn: true) == 10 * 60)
+        #expect(defaults.silenceThreshold(isBackgroundWait: false, consecutiveAutomaticCheckIns: 1, canSendAutomaticCheckIn: true) == 20 * 60)
+        #expect(defaults.silenceThreshold(isBackgroundWait: false, consecutiveAutomaticCheckIns: 2, canSendAutomaticCheckIn: true) == 30 * 60)
+        #expect(defaults.silenceThreshold(isBackgroundWait: false, consecutiveAutomaticCheckIns: 3, canSendAutomaticCheckIn: true) == 30 * 60)
+        #expect(defaults.silenceThreshold(isBackgroundWait: false, consecutiveAutomaticCheckIns: 4, canSendAutomaticCheckIn: false) == 10 * 60)
+
+        // Custom base > 30m never shrinks below user's base threshold.
+        let longBase = AgentWorkflowStallConfiguration(
+            isEnabled: true,
+            backgroundSilenceSeconds: 45 * 60,
+            generalSilenceSeconds: 60 * 60,
+            maxCheckIns: 6
+        )
+        #expect(longBase.effectiveHardMaxCheckIns == 24)
+        for consecutive in 0...5 {
+            #expect(longBase.silenceThreshold(isBackgroundWait: true, consecutiveAutomaticCheckIns: consecutive, canSendAutomaticCheckIn: true) == 45 * 60)
+            #expect(longBase.silenceThreshold(isBackgroundWait: false, consecutiveAutomaticCheckIns: consecutive, canSendAutomaticCheckIn: true) == 60 * 60)
+        }
+
+        // Alert-only (maxCheckIns == 0) has hard cap 0 and always uses base silence.
+        let alertOnly = AgentWorkflowStallConfiguration(maxCheckIns: 0)
+        #expect(alertOnly.effectiveHardMaxCheckIns == 0)
+        #expect(alertOnly.silenceThreshold(isBackgroundWait: true, consecutiveAutomaticCheckIns: 3, canSendAutomaticCheckIn: false) == 5 * 60)
+    }
+
+    @Test
+    func defaultBackgroundAndGeneralTimelinesStepUpAndEscalateAtBaseWindow() async throws {
+        // 1) Default background timeline: 5m, 15m, 35m, 65m, alert at 70m.
+        let bgFixture = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: bgFixture.directory) }
+        let bgClock = bgFixture.clock
+        let bgDev = bgFixture.developer
+        let bgCall = bgFixture.invocation
+        let bgInitialTurnID = try #require(bgCall.resultTurnID)
+        let bgPrompt = "check-in-bg"
+        let bgSentAt = Box<[Int]>([])
+        let bgStart = bgClock.current
+
+        _ = try await bgFixture.store.recordCompletionEvidence(.init(
+            runID: bgFixture.run.id,
+            invocation: bgCall,
+            instance: bgDev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: bgInitialTurnID, transcriptPath: bgFixture.transcriptURL.path, text: "waiting", hasPendingWork: true),
+            hookStartedAt: bgClock.current
+        ))
+
+        let bgService = AgentWorkflowService(
+            store: bgFixture.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(bgDev)
+                obs.readiness = .busy
+                return [obs]
+            },
+            schedule: { _ in },
+            performCheckIn: { inv, inst, req in
+                switch try await bgFixture.store.authorizeCheckIn(
+                    inv, instance: inst, prompt: bgPrompt,
+                    isAutomatic: req.isAutomatic,
+                    maxAutomaticCheckIns: req.maxAutomaticCheckIns,
+                    hardMaxAutomaticCheckIns: req.hardMaxAutomaticCheckIns,
+                    expectedTurn: req.expectedTurn,
+                    now: req.now
+                ) {
+                case let .authorized(auth):
+                    bgSentAt.value.append(Int((bgClock.current.timeIntervalSince(bgStart) / 60).rounded()))
+                    try await bgFixture.store.finishCheckIn(inv, authorization: auth, written: true)
+                    return .sent
+                case .stale:
+                    return .stale
+                case .superseded:
+                    return .superseded
+                }
+            },
+            now: { bgClock.current },
+            stallConfiguration: { .init() }
+        )
+
+        try await bgService.checkActiveRuns()
+        let expectedBgSteps = [5, 10, 20, 30]
+        for (idx, waitMinutes) in expectedBgSteps.enumerated() {
+            bgClock.advance(minutes: Double(waitMinutes - 1))
+            try await bgService.checkActiveRuns()
+            #expect(bgSentAt.value.count == idx)
+
+            bgClock.advance(minutes: 1)
+            try await bgService.checkActiveRuns()
+            #expect(bgSentAt.value.count == idx + 1)
+
+            // Agent replies immediately with check-in turn + its own Stop(hasPendingWork=true) -> settles without resetting.
+            let replyTurnID = "bg-reply-\(idx + 1)"
+            _ = try await bgFixture.store.observeStepTurn(
+                runID: bgFixture.run.id,
+                invocationID: bgCall.id,
+                instance: bgDev,
+                turn: .init(id: replyTurnID, transcriptPath: bgFixture.transcriptURL.path, prompt: bgPrompt)
+            )
+            let updatedCall = try #require(try await bgFixture.store.snapshot().runs.first { $0.id == bgFixture.run.id }?.invocations.first)
+            _ = try await bgFixture.store.recordCompletionEvidence(.init(
+                runID: bgFixture.run.id,
+                invocation: updatedCall,
+                instance: bgDev,
+                candidate: .init(kind: .stopCandidate, nativeTurnID: replyTurnID, transcriptPath: bgFixture.transcriptURL.path, text: "Still running", hasPendingWork: true),
+                hookStartedAt: bgClock.current
+            ))
+            try await bgService.checkActiveRuns()
+        }
+        #expect(bgSentAt.value == [5, 15, 35, 65])
+
+        // After 4th check-in settles, alert waits 1x base (5m -> total 70m), never sends #5.
+        bgClock.advance(minutes: 4)
+        try await bgService.checkActiveRuns()
+        let beforeAlert = try #require(try await bgFixture.store.snapshot().runs.first { $0.id == bgFixture.run.id })
+        #expect(!beforeAlert.hasStalledStep)
+
+        bgClock.advance(minutes: 1)
+        try await bgService.checkActiveRuns()
+        let afterAlert = try #require(try await bgFixture.store.snapshot().runs.first { $0.id == bgFixture.run.id })
+        #expect(bgSentAt.value.count == 4)
+        #expect(afterAlert.hasStalledStep)
+        #expect(afterAlert.stalledCalls.first?.stallReason?.contains("4 automatic progress check-ins") == true)
+        #expect(Int((bgClock.current.timeIntervalSince(bgStart) / 60).rounded()) == 70)
+
+        // 2) Default general timeline: 10m, 30m, 60m, 90m, alert at 100m.
+        let genFixture = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: genFixture.directory) }
+        let genClock = genFixture.clock
+        let genDev = genFixture.developer
+        let genCall = genFixture.invocation
+        let genPrompt = "check-in-gen"
+        let genSentAt = Box<[Int]>([])
+        let genStart = genClock.current
+
+        let genService = AgentWorkflowService(
+            store: genFixture.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(genDev)
+                obs.readiness = .busy
+                return [obs]
+            },
+            schedule: { _ in },
+            performCheckIn: { inv, inst, req in
+                switch try await genFixture.store.authorizeCheckIn(
+                    inv, instance: inst, prompt: genPrompt,
+                    isAutomatic: req.isAutomatic,
+                    maxAutomaticCheckIns: req.maxAutomaticCheckIns,
+                    hardMaxAutomaticCheckIns: req.hardMaxAutomaticCheckIns,
+                    expectedTurn: req.expectedTurn,
+                    now: req.now
+                ) {
+                case let .authorized(auth):
+                    genSentAt.value.append(Int((genClock.current.timeIntervalSince(genStart) / 60).rounded()))
+                    try await genFixture.store.finishCheckIn(inv, authorization: auth, written: true)
+                    return .sent
+                case .stale:
+                    return .stale
+                case .superseded:
+                    return .superseded
+                }
+            },
+            now: { genClock.current },
+            stallConfiguration: { .init() }
+        )
+
+        try await genService.checkActiveRuns()
+        let expectedGenSteps = [10, 20, 30, 30]
+        for (idx, waitMinutes) in expectedGenSteps.enumerated() {
+            genClock.advance(minutes: Double(waitMinutes - 1))
+            try await genService.checkActiveRuns()
+            #expect(genSentAt.value.count == idx)
+
+            genClock.advance(minutes: 1)
+            try await genService.checkActiveRuns()
+            #expect(genSentAt.value.count == idx + 1)
+
+            _ = try await genFixture.store.observeStepTurn(
+                runID: genFixture.run.id,
+                invocationID: genCall.id,
+                instance: genDev,
+                turn: .init(id: "gen-reply-\(idx + 1)", transcriptPath: genFixture.transcriptURL.path, prompt: genPrompt)
+            )
+            try await genService.checkActiveRuns()
+        }
+        #expect(genSentAt.value == [10, 30, 60, 90])
+
+        genClock.advance(minutes: 9)
+        try await genService.checkActiveRuns()
+        #expect(try await genFixture.store.snapshot().runs.first { $0.id == genFixture.run.id }?.hasStalledStep == false)
+
+        genClock.advance(minutes: 1)
+        try await genService.checkActiveRuns()
+        let genStalled = try #require(try await genFixture.store.snapshot().runs.first { $0.id == genFixture.run.id })
+        #expect(genSentAt.value.count == 4)
+        #expect(genStalled.hasStalledStep)
+        #expect(Int((genClock.current.timeIntervalSince(genStart) / 60).rounded()) == 100)
+    }
+
+    @Test
+    func backgroundWaitAntiLoopVsIndependentWakeupReset() async throws {
+        let fixture = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let clock = fixture.clock
+        let dev = fixture.developer
+        let call = fixture.invocation
+        let initialTurnID = try #require(call.resultTurnID)
+        let prompt = "check-in-bg-progress"
+        let sentCount = Box(0)
+
+        _ = try await fixture.store.recordCompletionEvidence(.init(
+            runID: fixture.run.id,
+            invocation: call,
+            instance: dev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: initialTurnID, transcriptPath: fixture.transcriptURL.path, text: "running tests", hasPendingWork: true),
+            hookStartedAt: clock.current
+        ))
+
+        let service = AgentWorkflowService(
+            store: fixture.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(dev)
+                obs.readiness = .busy
+                return [obs]
+            },
+            schedule: { _ in },
+            performCheckIn: { inv, inst, req in
+                switch try await fixture.store.authorizeCheckIn(
+                    inv, instance: inst, prompt: prompt,
+                    isAutomatic: req.isAutomatic,
+                    maxAutomaticCheckIns: req.maxAutomaticCheckIns,
+                    hardMaxAutomaticCheckIns: req.hardMaxAutomaticCheckIns,
+                    expectedTurn: req.expectedTurn,
+                    now: req.now
+                ) {
+                case let .authorized(auth):
+                    sentCount.value += 1
+                    try await fixture.store.finishCheckIn(inv, authorization: auth, written: true)
+                    return .sent
+                case .stale:
+                    return .stale
+                case .superseded:
+                    return .superseded
+                }
+            },
+            now: { clock.current },
+            stallConfiguration: { .init(isEnabled: true, backgroundSilenceSeconds: 300, generalSilenceSeconds: 600, maxCheckIns: 4) }
+        )
+
+        // Baseline + 5m -> check-in #1.
+        try await service.checkActiveRuns()
+        clock.advance(minutes: 5)
+        try await service.checkActiveRuns()
+        #expect(sentCount.value == 1)
+
+        // Agent replies "Still running" and settles first Stop(hasPendingWork=true) -> consecutive stays 1.
+        let reply1ID = "reply-1"
+        _ = try await fixture.store.observeStepTurn(
+            runID: fixture.run.id, invocationID: call.id, instance: dev,
+            turn: .init(id: reply1ID, transcriptPath: fixture.transcriptURL.path, prompt: prompt)
+        )
+        let afterReply1 = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(afterReply1.effectiveConsecutiveAutomaticCheckInCount == 1)
+
+        let stop1At = clock.current
+        let stop1Event = PluginWorkflowEvent(
+            kind: .stopCandidate, nativeTurnID: reply1ID,
+            transcriptPath: fixture.transcriptURL.path, text: "Still running", hasPendingWork: true
+        )
+        _ = try await fixture.store.recordCompletionEvidence(.init(
+            runID: fixture.run.id, invocation: afterReply1, instance: dev, candidate: stop1Event, hookStartedAt: stop1At
+        ))
+        try await service.checkActiveRuns()
+
+        // Duplicate Stop receipt + trailing flush within < 15s + mtime-only touch must NOT reset consecutive.
+        _ = try await fixture.store.recordCompletionEvidence(.init(
+            runID: fixture.run.id, invocation: afterReply1, instance: dev, candidate: stop1Event, hookStartedAt: stop1At
+        ))
+        clock.advance(seconds: 5)
+        let existingData = try Data(contentsOf: fixture.transcriptURL)
+        try (existingData + Data("{\"flush\":1}\n".utf8)).write(to: fixture.transcriptURL)
+        try await service.checkActiveRuns()
+
+        clock.advance(minutes: 1)
+        try FileManager.default.setAttributes([.modificationDate: clock.current], ofItemAtPath: fixture.transcriptURL.path)
+        try await service.checkActiveRuns()
+
+        let stillConsecutive1 = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(stillConsecutive1.consecutiveAutomaticCheckInCount == 1)
+
+        // Wait 10m (2x backoff) -> check-in #2 fires; settle its Stop -> consecutive == 2.
+        clock.advance(minutes: 9)
+        try await service.checkActiveRuns()
+        #expect(sentCount.value == 1)
+        clock.advance(minutes: 1)
+        try await service.checkActiveRuns()
+        #expect(sentCount.value == 2)
+
+        let reply2ID = "reply-2"
+        _ = try await fixture.store.observeStepTurn(
+            runID: fixture.run.id, invocationID: call.id, instance: dev,
+            turn: .init(id: reply2ID, transcriptPath: fixture.transcriptURL.path, prompt: prompt)
+        )
+        let afterReply2 = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        _ = try await fixture.store.recordCompletionEvidence(.init(
+            runID: fixture.run.id, invocation: afterReply2, instance: dev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: reply2ID, transcriptPath: fixture.transcriptURL.path, text: "Restarted batch 1", hasPendingWork: true),
+            hookStartedAt: clock.current
+        ))
+        try await service.checkActiveRuns()
+        #expect(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first?.consecutiveAutomaticCheckInCount == 2)
+
+        // Genuine independent background wakeup: batch 1 completes, Agent wakes up and emits a newer Stop(hasPendingWork=true) for batch 2.
+        clock.advance(minutes: 3)
+        let dataBeforeWake = try Data(contentsOf: fixture.transcriptURL)
+        try (dataBeforeWake + Data("{\"batch\":1,\"passed\":767}\n".utf8)).write(to: fixture.transcriptURL)
+        _ = try await fixture.store.recordCompletionEvidence(.init(
+            runID: fixture.run.id, invocation: afterReply2, instance: dev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: reply2ID, transcriptPath: fixture.transcriptURL.path, text: "Batch 1 passed; running batch 2", hasPendingWork: true),
+            hookStartedAt: clock.current
+        ))
+        try await service.checkActiveRuns()
+
+        let resetCall = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(resetCall.consecutiveAutomaticCheckInCount == 0)
+        #expect(resetCall.automaticCheckInCount == 2)
+
+        // Batch 2 now genuinely hangs: check-in #3 fires at 1x (5m), NOT 4x (20m).
+        clock.advance(minutes: 5)
+        try await service.checkActiveRuns()
+        #expect(sentCount.value == 3)
+        let afterCheckIn3 = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(afterCheckIn3.consecutiveAutomaticCheckInCount == 1)
+        #expect(afterCheckIn3.automaticCheckInCount == 3)
+    }
+
+    @Test
+    func foregroundContinuousGrowthResetsWhileDelayedWriteTruncationAndMtimeJitterDoNot() async throws {
+        let fixture = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let clock = fixture.clock
+        let dev = fixture.developer
+        let call = fixture.invocation
+        let prompt = "check-in-fg"
+        let sentCount = Box(0)
+
+        let service = AgentWorkflowService(
+            store: fixture.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(dev)
+                obs.readiness = .busy
+                return [obs]
+            },
+            schedule: { _ in },
+            performCheckIn: { inv, inst, req in
+                switch try await fixture.store.authorizeCheckIn(
+                    inv, instance: inst, prompt: prompt,
+                    isAutomatic: req.isAutomatic,
+                    maxAutomaticCheckIns: req.maxAutomaticCheckIns,
+                    hardMaxAutomaticCheckIns: req.hardMaxAutomaticCheckIns,
+                    expectedTurn: req.expectedTurn,
+                    now: req.now
+                ) {
+                case let .authorized(auth):
+                    sentCount.value += 1
+                    try await fixture.store.finishCheckIn(inv, authorization: auth, written: true)
+                    return .sent
+                case .stale:
+                    return .stale
+                case .superseded:
+                    return .superseded
+                }
+            },
+            now: { clock.current },
+            stallConfiguration: { .init(isEnabled: true, backgroundSilenceSeconds: 300, generalSilenceSeconds: 600, maxCheckIns: 4) }
+        )
+
+        // Trigger check-in #1 at 10m.
+        try await service.checkActiveRuns()
+        clock.advance(minutes: 10)
+        try await service.checkActiveRuns()
+        #expect(sentCount.value == 1)
+
+        // Agent accepts check-in prompt -> consecutive stays 1.
+        _ = try await fixture.store.observeStepTurn(
+            runID: fixture.run.id, invocationID: call.id, instance: dev,
+            turn: .init(id: "fg-reply-1", transcriptPath: fixture.transcriptURL.path, prompt: prompt)
+        )
+        try await service.checkActiveRuns()
+
+        // 1) Initial multi-chunk streaming check-in reply write (within 15s -> counts as 1 burst, not 2).
+        func appendLine(_ line: String) throws {
+            let current = try Data(contentsOf: fixture.transcriptURL)
+            try (current + Data("\(line)\n".utf8)).write(to: fixture.transcriptURL)
+        }
+        clock.advance(seconds: 10)
+        try appendLine("{\"msg\":\"still working\"}")
+        try await service.checkActiveRuns()
+        clock.advance(seconds: 5)
+        try appendLine("{\"msg\":\"part 2\"}")
+        try await service.checkActiveRuns()
+        #expect(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first?.consecutiveAutomaticCheckInCount == 1)
+
+        // 1b) Single delayed write 9m55s later (< 10m gap, total span >= 10m) still only gives 2 bursts (< 3) -> MUST NOT reset!
+        clock.advance(seconds: 9 * 60 + 55)
+        try appendLine("{\"msg\":\"delayed single write\"}")
+        try await service.checkActiveRuns()
+        #expect(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first?.consecutiveAutomaticCheckInCount == 1)
+
+        // 2) Mtime-only jitter does not count as growth.
+        clock.advance(minutes: 6)
+        try FileManager.default.setAttributes([.modificationDate: clock.current], ofItemAtPath: fixture.transcriptURL.path)
+        try await service.checkActiveRuns()
+        #expect(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first?.consecutiveAutomaticCheckInCount == 1)
+
+        // 3) Single delayed write after >= 10m silence gap breaks continuity and does NOT reset.
+        clock.advance(minutes: 5)
+        try appendLine("{\"msg\":\"single delayed heartbeat\"}")
+        try await service.checkActiveRuns()
+        #expect(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first?.consecutiveAutomaticCheckInCount == 1)
+
+        // 4) File replacement / truncation resets the foreground chain and does NOT reset consecutive.
+        clock.advance(minutes: 4)
+        try Data("{\"small\":1}\n".utf8).write(to: fixture.transcriptURL)
+        try await service.checkActiveRuns()
+        #expect(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first?.consecutiveAutomaticCheckInCount == 1)
+
+        // 5) Genuine continuous foreground transcript growth across a full 10m base window (gaps < 10m, 3+ strict growths).
+        clock.advance(minutes: 1)
+        try appendLine("{\"tool\":\"step1\"}")
+        try await service.checkActiveRuns()
+        #expect(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first?.consecutiveAutomaticCheckInCount == 1)
+
+        clock.advance(minutes: 5)
+        try appendLine("{\"tool\":\"step2\"}")
+        try await service.checkActiveRuns()
+        #expect(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first?.consecutiveAutomaticCheckInCount == 1)
+
+        clock.advance(minutes: 5)
+        try appendLine("{\"tool\":\"step3\"}")
+        try await service.checkActiveRuns()
+        let resetCall = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(resetCall.consecutiveAutomaticCheckInCount == 0)
+        #expect(resetCall.automaticCheckInCount == 1)
+
+        // Next stall fires check-in #2 at 1x (10m) rather than 2x (20m).
+        clock.advance(minutes: 10)
+        try await service.checkActiveRuns()
+        #expect(sentCount.value == 2)
+    }
+
+    @Test
+    func stepHardCapSharedAcrossSameRoundRetriesResetsConsecutiveAndIsolatesNextRoundAndParallelNodes() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-hardcap-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let transcriptA = dir.appendingPathComponent("a.jsonl")
+        let transcriptB = dir.appendingPathComponent("b.jsonl")
+        try Data("{\"t\":\"a\"}\n".utf8).write(to: transcriptA)
+        try Data("{\"t\":\"b\"}\n".utf8).write(to: transcriptB)
+
+        let hostID = UUID()
+        let start = Date()
+        let clock = MutableClock(start)
+        let store = AgentWorkflowStore(fileURL: dir.appendingPathComponent("ledger.json"), hostID: hostID)
+
+        let obsA = AgentWorkflowObservation(
+            pluginID: "codex", processID: 201, processRuntimeID: "rt-a",
+            workspacePane: .init(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%21", conversationID: "conv-a", displayName: "Worker A",
+            workingDirectory: dir.path, capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+        )
+        let obsB = AgentWorkflowObservation(
+            pluginID: "codex", processID: 202, processRuntimeID: "rt-b",
+            workspacePane: .init(serverID: "srv", sessionID: obsA.workspacePane.sessionID, windowID: UUID(), paneID: UUID()),
+            paneID: "%22", conversationID: "conv-b", displayName: "Worker B",
+            workingDirectory: dir.path, capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+        )
+        let instances = try await store.reconcile([obsA, obsB])
+        let workerA = instances[0]
+        let workerB = instances[1]
+
+        let nodeA = AgentWorkflowNode(name: "Node A", agentInstanceID: workerA.id, completion: .explicit)
+        let nodeB = AgentWorkflowNode(name: "Node B", agentInstanceID: workerB.id, completion: .explicit)
+        let nodeMerge = AgentWorkflowNode(name: "Merge", agentInstanceID: workerA.id, completion: .replyEnded)
+        var definition = AgentWorkflowDefinition(
+            name: "Parallel Loop Hard Cap",
+            hostID: hostID,
+            nodes: [nodeA, nodeB, nodeMerge],
+            edges: [
+                .init(source: nodeA.id, target: nodeB.id),
+                .init(source: nodeB.id, target: nodeMerge.id),
+            ],
+            entryNodeID: nodeA.id
+        )
+        definition.loop = .init(finalNodeID: nodeMerge.id, maximumRounds: 2)
+        // Also test parallel independent node in a separate parallel run.
+        let parallelNodeA = AgentWorkflowNode(name: "Parallel A", agentInstanceID: workerA.id, completion: .explicit)
+        let parallelNodeB = AgentWorkflowNode(name: "Parallel B", agentInstanceID: workerB.id, completion: .explicit)
+        let parallelStart = AgentWorkflowNode(name: "Start", content: .init(text: "Start parallel work"))
+        let parallelDef = AgentWorkflowDefinition(
+            name: "Parallel Nodes",
+            hostID: hostID,
+            nodes: [parallelStart, parallelNodeA, parallelNodeB],
+            edges: [
+                .init(source: parallelStart.id, target: parallelNodeA.id),
+                .init(source: parallelStart.id, target: parallelNodeB.id),
+            ],
+            entryNodeID: parallelStart.id
+        )
+        let savedParallelDef = try await store.saveDefinition(parallelDef, expectedRevision: nil)
+        let roomID = UUID(uuidString: "00000000-0000-0000-0000-000000000010")!
+        let parallelRun = try await store.start(
+            definitionID: savedParallelDef.id, expectedRevision: savedParallelDef.revision,
+            requestID: UUID(), now: start, authorizationExpiresAt: start.addingTimeInterval(24 * 3_600), startRoomID: roomID
+        )
+        // Prepare Start + parallelNodeA (attempt 1: 12 check-ins then fails; attempt 2: 8 check-ins = 20 total) + parallelNodeB (0 check-ins).
+        let afterRetries = try await store.update(runID: parallelRun.id) { exec in
+            _ = try exec.prepareInvocation(nodeID: parallelStart.id, now: start)
+            let a1 = try exec.prepareInvocation(nodeID: parallelNodeA.id, now: start)
+            try exec.beginWriting(invocationID: a1.id, instance: workerA, now: start)
+            try exec.didWrite(invocationID: a1.id)
+            try exec.accept(invocationID: a1.id, instance: workerA, nativeTurnID: "a1-t0", transcriptPath: transcriptA.path)
+            for idx in 1...12 {
+                _ = try exec.beginCheckIn(invocationID: a1.id, instance: workerA, prompt: "ci-\(idx)", isAutomatic: true, maxAutomaticCheckIns: 4, now: start.addingTimeInterval(Double(idx)))
+                _ = try exec.observeStepTurn(
+                    invocationID: a1.id, instance: workerA,
+                    turn: .init(id: "a1-ind-\(idx)", transcriptPath: transcriptA.path, prompt: "independent-\(idx)")
+                )
+            }
+            try exec.fail(invocationID: a1.id, instance: workerA, nativeTurnID: "a1-ind-12", reason: "transient failure")
+            try exec.resume(instances: [workerA, workerB], now: start.addingTimeInterval(20))
+
+            let a2 = try exec.prepareInvocation(nodeID: parallelNodeA.id, now: start.addingTimeInterval(21))
+            try exec.beginWriting(invocationID: a2.id, instance: workerA, now: start.addingTimeInterval(21))
+            try exec.didWrite(invocationID: a2.id)
+            try exec.accept(invocationID: a2.id, instance: workerA, nativeTurnID: "a2-t0", transcriptPath: transcriptA.path)
+            // Retry starts with consecutive == 0, while round+node cumulative is already 12.
+            #expect(a2.effectiveConsecutiveAutomaticCheckInCount == 0)
+            for idx in 1...8 {
+                _ = try exec.beginCheckIn(invocationID: a2.id, instance: workerA, prompt: "ci2-\(idx)", isAutomatic: true, maxAutomaticCheckIns: 4, now: start.addingTimeInterval(Double(30 + idx)))
+                _ = try exec.observeStepTurn(
+                    invocationID: a2.id, instance: workerA,
+                    turn: .init(id: "a2-ind-\(idx)", transcriptPath: transcriptA.path, prompt: "independent2-\(idx)")
+                )
+            }
+
+            let b1 = try exec.prepareInvocation(nodeID: parallelNodeB.id, now: start.addingTimeInterval(40))
+            try exec.beginWriting(invocationID: b1.id, instance: workerB, now: start.addingTimeInterval(40))
+            try exec.didWrite(invocationID: b1.id)
+            try exec.accept(invocationID: b1.id, instance: workerB, nativeTurnID: "b1-t0", transcriptPath: transcriptB.path)
+        }
+        let a2Call = try #require(afterRetries.invocations.last { $0.nodeID == parallelNodeA.id })
+        let b1Call = try #require(afterRetries.invocations.last { $0.nodeID == parallelNodeB.id })
+        #expect(a2Call.consecutiveAutomaticCheckInCount == 0)
+        #expect(afterRetries.automaticCheckInCount(forNodeID: parallelNodeA.id, round: 1) == 20)
+        #expect(afterRetries.automaticCheckInCount(forNodeID: parallelNodeB.id, round: 1) == 0)
+
+        // Direct store authorization rejects 21st check-in for Node A even though consecutive == 0.
+        await #expect(throws: Error.self) {
+            _ = try await store.authorizeCheckIn(
+                a2Call, instance: workerA, prompt: "over-limit",
+                isAutomatic: true, maxAutomaticCheckIns: 4, hardMaxAutomaticCheckIns: 20, now: start.addingTimeInterval(50)
+            )
+        }
+
+        // Service watchdog: Node A escalates at 1x base (10m) with step limit message (0 sends);
+        // parallel Node B still receives automatic check-in #1!
+        let autoCallsByNode = Box<[UUID: Int]>([:])
+        let service = AgentWorkflowService(
+            store: store,
+            scan: { _ in
+                var oA = obsA
+                var oB = obsB
+                oA.readiness = .busy
+                oB.readiness = .busy
+                return [oA, oB]
+            },
+            schedule: { _ in },
+            performCheckIn: { inv, inst, req in
+                switch try await store.authorizeCheckIn(
+                    inv, instance: inst, prompt: "auto",
+                    isAutomatic: req.isAutomatic,
+                    maxAutomaticCheckIns: req.maxAutomaticCheckIns,
+                    hardMaxAutomaticCheckIns: req.hardMaxAutomaticCheckIns,
+                    expectedTurn: req.expectedTurn,
+                    now: req.now
+                ) {
+                case let .authorized(auth):
+                    autoCallsByNode.value[inv.nodeID, default: 0] += 1
+                    try await store.finishCheckIn(inv, authorization: auth, written: true)
+                    return .sent
+                case .stale:
+                    return .stale
+                case .superseded:
+                    return .superseded
+                }
+            },
+            now: { clock.current },
+            stallConfiguration: { .init(isEnabled: true, backgroundSilenceSeconds: 300, generalSilenceSeconds: 600, maxCheckIns: 4) }
+        )
+
+        try await service.checkActiveRuns()
+        clock.advance(minutes: 10)
+        try await service.checkActiveRuns()
+
+        #expect(autoCallsByNode.value[parallelNodeA.id, default: 0] == 0)
+        #expect(autoCallsByNode.value[parallelNodeB.id, default: 0] == 1)
+        let stalledRun = try #require(try await store.snapshot().runs.first { $0.id == parallelRun.id })
+        let stalledA = try #require(stalledRun.invocations.first { $0.id == a2Call.id })
+        #expect(stalledA.stalledSince != nil)
+        #expect(stalledA.stallReason?.contains("reaching the step limit of 20 automatic progress check-ins") == true)
+        _ = b1Call
+
+        // End parallelRun and reconcile workers back to `.ready` so the same Agents can start loopRun cleanly.
+        _ = try await store.update(runID: parallelRun.id) { $0.end() }
+        _ = try await store.reconcile([obsA, obsB])
+
+        // Next round (round 2) gets a fresh 20 budget for Node A!
+        let savedLoopDef = try await store.saveDefinition(definition, expectedRevision: nil)
+        let loopRun = try await store.start(
+            definitionID: savedLoopDef.id, expectedRevision: savedLoopDef.revision,
+            requestID: UUID(), now: start, authorizationExpiresAt: start.addingTimeInterval(24 * 3_600), startRoomID: roomID
+        )
+        let round2Run = try await store.update(runID: loopRun.id) { exec in
+            let r1A = try exec.prepareInvocation(nodeID: nodeA.id, now: start)
+            try exec.beginWriting(invocationID: r1A.id, instance: workerA, now: start)
+            try exec.didWrite(invocationID: r1A.id)
+            try exec.accept(invocationID: r1A.id, instance: workerA, nativeTurnID: "r1a", transcriptPath: transcriptA.path)
+            for idx in 1...20 {
+                _ = try exec.beginCheckIn(invocationID: r1A.id, instance: workerA, prompt: "r1-\(idx)", isAutomatic: true, maxAutomaticCheckIns: 4, now: start.addingTimeInterval(Double(idx)))
+                _ = try exec.observeStepTurn(
+                    invocationID: r1A.id, instance: workerA,
+                    turn: .init(id: "r1a-\(idx)", transcriptPath: transcriptA.path, prompt: "ind-\(idx)")
+                )
+            }
+            try exec.requestStepCompletion(invocationID: r1A.id, instance: workerA, turnID: "r1a-20", now: start.addingTimeInterval(25))
+            _ = try exec.succeed(.init(invocationID: r1A.id, nativeTurnID: "r1a-20", text: "done A", attachmentIDs: [], completedAt: start.addingTimeInterval(26)), instance: workerA, now: start.addingTimeInterval(26))
+
+            let r1B = try exec.prepareInvocation(nodeID: nodeB.id, now: start.addingTimeInterval(27))
+            try exec.beginWriting(invocationID: r1B.id, instance: workerB, now: start.addingTimeInterval(27))
+            try exec.didWrite(invocationID: r1B.id)
+            try exec.accept(invocationID: r1B.id, instance: workerB, nativeTurnID: "r1b", transcriptPath: transcriptB.path)
+            _ = try exec.observeStepTurn(invocationID: r1B.id, instance: workerB, turn: .init(id: "r1b-done", transcriptPath: transcriptB.path, prompt: "done"))
+            try exec.requestStepCompletion(invocationID: r1B.id, instance: workerB, turnID: "r1b-done", now: start.addingTimeInterval(28))
+            _ = try exec.succeed(.init(invocationID: r1B.id, nativeTurnID: "r1b-done", text: "done B", attachmentIDs: [], completedAt: start.addingTimeInterval(29)), instance: workerB, now: start.addingTimeInterval(29))
+
+            let r1M = try exec.prepareInvocation(nodeID: nodeMerge.id, now: start.addingTimeInterval(30))
+            try exec.beginWriting(invocationID: r1M.id, instance: workerA, now: start.addingTimeInterval(30))
+            try exec.didWrite(invocationID: r1M.id)
+            try exec.accept(invocationID: r1M.id, instance: workerA, nativeTurnID: "r1m", transcriptPath: transcriptA.path)
+            _ = try exec.succeed(.init(invocationID: r1M.id, nativeTurnID: "r1m", text: "loop again", attachmentIDs: [], completedAt: start.addingTimeInterval(31)), instance: workerA, now: start.addingTimeInterval(31))
+
+            // Round 2 Node A: fresh budget!
+            let r2A = try exec.prepareInvocation(nodeID: nodeA.id, now: start.addingTimeInterval(32))
+            try exec.beginWriting(invocationID: r2A.id, instance: workerA, now: start.addingTimeInterval(32))
+            try exec.didWrite(invocationID: r2A.id)
+            try exec.accept(invocationID: r2A.id, instance: workerA, nativeTurnID: "r2a", transcriptPath: transcriptA.path)
+            _ = try exec.beginCheckIn(invocationID: r2A.id, instance: workerA, prompt: "r2-ci", isAutomatic: true, maxAutomaticCheckIns: 4, now: start.addingTimeInterval(33))
+        }
+        #expect(round2Run.round == 2)
+        #expect(round2Run.automaticCheckInCount(forNodeID: nodeA.id, round: 1) == 20)
+        #expect(round2Run.automaticCheckInCount(forNodeID: nodeA.id, round: 2) == 1)
+    }
+
+    @Test
+    func manualCheckInResetsOnlyOnConfirmedWriteAndPreservesOnRejectOrUncertain() async throws {
+        let fixture = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let clock = fixture.clock
+        let dev = fixture.developer
+        let call = fixture.invocation
+
+        // Pre-seed 2 consecutive automatic check-ins.
+        let seeded = try await fixture.store.update(runID: fixture.run.id) { exec in
+            for idx in 1...2 {
+                _ = try exec.beginCheckIn(
+                    invocationID: call.id, instance: dev, prompt: "auto-\(idx)",
+                    isAutomatic: true, maxAutomaticCheckIns: 4, now: clock.current
+                )
+                _ = try exec.observeStepTurn(
+                    invocationID: call.id, instance: dev,
+                    turn: .init(id: "auto-turn-\(idx)", transcriptPath: fixture.transcriptURL.path, prompt: "auto-\(idx)")
+                )
+                clock.advance(minutes: 1)
+            }
+        }
+        let seededCall = try #require(seeded.invocations.first)
+        #expect(seededCall.automaticCheckInCount == 2)
+        #expect(seededCall.consecutiveAutomaticCheckInCount == 2)
+
+        // 1) Manual check-in rejected (not written) -> refunds checkInCount, keeps consecutive == 2.
+        let rejectedAuth = try await fixture.store.authorizeCheckIn(
+            seededCall, instance: dev, prompt: "manual-reject",
+            isAutomatic: false, maxAutomaticCheckIns: nil, now: clock.current
+        )
+        guard case let .authorized(auth1) = rejectedAuth else {
+            Issue.record("Expected manual authorization")
+            return
+        }
+        try await fixture.store.finishCheckIn(seededCall, authorization: auth1, written: false, confirmedWritten: false)
+        let afterReject = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(afterReject.checkInCount == 2)
+        #expect(afterReject.consecutiveAutomaticCheckInCount == 2)
+        #expect(afterReject.checkInPending == nil)
+
+        // 2) Manual check-in uncertain (written == true, confirmedWritten == false) -> conservative, keeps consecutive == 2.
+        clock.advance(minutes: 1)
+        let uncertainAuth = try await fixture.store.authorizeCheckIn(
+            afterReject, instance: dev, prompt: "manual-uncertain",
+            isAutomatic: false, maxAutomaticCheckIns: nil, now: clock.current
+        )
+        guard case let .authorized(auth2) = uncertainAuth else {
+            Issue.record("Expected manual authorization")
+            return
+        }
+        try await fixture.store.finishCheckIn(afterReject, authorization: auth2, written: true, confirmedWritten: false)
+        let afterUncertain = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(afterUncertain.checkInCount == 3)
+        #expect(afterUncertain.checkInPending == true)
+        #expect(afterUncertain.consecutiveAutomaticCheckInCount == 2)
+
+        // 3) Manual check-in confirmed written -> resets consecutiveAutomaticCheckInCount to explicit 0!
+        clock.advance(minutes: 1)
+        let confirmedAuth = try await fixture.store.authorizeCheckIn(
+            afterUncertain, instance: dev, prompt: "manual-confirmed",
+            isAutomatic: false, maxAutomaticCheckIns: nil, now: clock.current
+        )
+        guard case let .authorized(auth3) = confirmedAuth else {
+            Issue.record("Expected manual authorization")
+            return
+        }
+        try await fixture.store.finishCheckIn(afterUncertain, authorization: auth3, written: true, confirmedWritten: true)
+        let afterConfirmed = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(afterConfirmed.checkInCount == 4)
+        #expect(afterConfirmed.automaticCheckInCount == 2)
+        #expect(afterConfirmed.consecutiveAutomaticCheckInCount == 0)
+    }
+
+    @Test
+    func rollbackNeverClobbersConcurrentProgressOrNewTurn() async throws {
+        let fixture = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let clock = fixture.clock
+        let dev = fixture.developer
+        let call = fixture.invocation
+
+        // Start from 1 consecutive auto check-in.
+        let seeded = try await fixture.store.update(runID: fixture.run.id) { exec in
+            _ = try exec.beginCheckIn(invocationID: call.id, instance: dev, prompt: "auto-1", isAutomatic: true, maxAutomaticCheckIns: 4, now: clock.current)
+            _ = try exec.observeStepTurn(
+                invocationID: call.id, instance: dev,
+                turn: .init(id: "auto-turn-1", transcriptPath: fixture.transcriptURL.path, prompt: "auto-1")
+            )
+        }
+        let call1 = try #require(seeded.invocations.first)
+        #expect(call1.automaticCheckInCount == 1 && call1.consecutiveAutomaticCheckInCount == 1)
+
+        // Begin auto check-in #2 (pre-deducts auto=2, consecutive=2).
+        clock.advance(minutes: 10)
+        let authRes = try await fixture.store.authorizeCheckIn(
+            call1, instance: dev, prompt: "auto-2",
+            isAutomatic: true, maxAutomaticCheckIns: 4, now: clock.current
+        )
+        guard case let .authorized(auth) = authRes else {
+            Issue.record("Expected authorization")
+            return
+        }
+
+        // Before #2 finishes/rolls back, a concurrent independent human turn arrives -> resets consecutive to 0!
+        _ = try await fixture.store.observeStepTurn(
+            runID: fixture.run.id, invocationID: call.id, instance: dev,
+            turn: .init(id: "human-turn-2", transcriptPath: fixture.transcriptURL.path, prompt: "human follow-up")
+        )
+        let midCall = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(midCall.consecutiveAutomaticCheckInCount == 0)
+
+        // Now #2 is confirmed not written -> refunds total/auto counts, MUST NOT clobber consecutive back to 1!
+        try await fixture.store.finishCheckIn(call1, authorization: auth, written: false, confirmedWritten: false)
+        let finalCall = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(finalCall.checkInCount == 1)
+        #expect(finalCall.automaticCheckInCount == 1)
+        #expect(finalCall.consecutiveAutomaticCheckInCount == 0)
+        #expect(finalCall.resultTurnID == "human-turn-2")
+    }
+
+    @Test
+    func remoteManualCheckInResetsOnSuccessStaysConservativeOnUncertainAndReportsRollbackFailure() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-remote-ci-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let localHostID = UUID()
+        let remoteHostID = UUID()
+        let roomID = UUID(uuidString: "00000000-0000-0000-0000-000000000022")!
+        let start = Date()
+        let clock = MutableClock(start)
+        let ledgerURL = dir.appendingPathComponent("ledger.json")
+        let store = AgentWorkflowStore(fileURL: ledgerURL, hostID: localHostID)
+
+        let remoteWorker = AgentWorkflowInstance(
+            hostID: remoteHostID, pluginID: "codex", processID: 501, processRuntimeID: "rt-rem",
+            workspacePane: .init(serverID: "srv-rem", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%51", conversationID: "conv-rem", displayName: "Remote Dev", workingDirectory: "/work/rem",
+            capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+        )
+        _ = try await store.reconcileRemote(hostID: remoteHostID, roomID: roomID, instances: [remoteWorker], scopedAgentIDs: [remoteWorker.agentID])
+
+        let roleID = UUID()
+        let node = AgentWorkflowNode(name: "Remote Work", agentInstanceID: roleID, completion: .explicit)
+        var def = AgentWorkflowDefinition(
+            name: "Remote Manual CheckIn",
+            hostID: localHostID,
+            nodes: [node],
+            edges: [],
+            entryNodeID: node.id,
+            participants: [.init(agentInstanceID: roleID, name: "Remote Dev")]
+        )
+        def.usesRoles = true
+        let savedDef = try await store.saveDefinition(def, expectedRevision: nil)
+        let startedRun = try await store.start(
+            definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
+            now: start, authorizationExpiresAt: start.addingTimeInterval(3_600),
+            roleBindings: [roleID: remoteWorker.target], startRoomID: roomID
+        )
+        let seededRun = try await store.update(runID: startedRun.id) { exec in
+            let call = try exec.prepareInvocation(nodeID: node.id, now: start)
+            try exec.beginWriting(invocationID: call.id, instance: remoteWorker, now: start)
+            try exec.didWrite(invocationID: call.id)
+            try exec.accept(invocationID: call.id, instance: remoteWorker, nativeTurnID: "rem-t1", transcriptPath: "/work/rem/t.jsonl")
+            _ = try exec.beginCheckIn(invocationID: call.id, instance: remoteWorker, prompt: "auto-1", isAutomatic: true, maxAutomaticCheckIns: 4, now: start.addingTimeInterval(1))
+            _ = try exec.observeStepTurn(invocationID: call.id, instance: remoteWorker, turn: .init(id: "rem-t2", transcriptPath: "/work/rem/t.jsonl", prompt: "auto-1"))
+        }
+        let callID = try #require(seededRun.invocations.first?.id)
+
+        enum RemoteMode { case uncertainError, notWrittenWithRollbackWriteFailure, succeed }
+        let mode = Box<RemoteMode>(.uncertainError)
+        let failures = Box<[String]>([])
+        let remotePeer = RemoteWorkflowPeerClient(
+            catalog: { _, _, _ in .init(instances: [remoteWorker], homeDirectory: "/Users/rem") },
+            reserve: { _, _, _, _, _ in },
+            releaseReservation: { _, _ in },
+            dispatchInvocation: { _, _ in throw AgentWorkflowError("unused") },
+            invocationStatus: { _, _, _ in throw AgentWorkflowError("unused") },
+            invocationResultText: { _, _, _, _ in throw AgentWorkflowError("unused") },
+            controlInvocation: { _, _, _, _, _ in
+                switch mode.value {
+                case .uncertainError:
+                    throw AgentWorkflowError("Relay transport timed out")
+                case .notWrittenWithRollbackWriteFailure:
+                    // Make ledger directory read-only so rollback commit fails and must be reported!
+                    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+                    throw AgentWorkflowInputNotWritten(reason: "Composer rejected input")
+                case .succeed:
+                    return .init(
+                        runID: startedRun.id,
+                        invocationID: callID,
+                        status: .running,
+                        instance: remoteWorker,
+                        nativeTurnID: "rem-t2",
+                        transcriptPath: "/work/rem/t.jsonl",
+                        hasAskedQuestion: false
+                    )
+                }
+            },
+            provisionRole: { _, _ in throw AgentWorkflowError("unused") },
+            verifyCandidate: { _, _, _, _ in }
+        )
+        let service = AgentWorkflowService(
+            store: store,
+            scan: { _ in [] },
+            schedule: { _ in },
+            remotePeerClient: remotePeer,
+            now: { clock.current },
+            onFailure: { failures.value.append($0) }
+        )
+
+        // 1) Uncertain remote error -> consecutive remains 1 (conservative).
+        let rev1 = try #require(try await store.snapshot().runs.first { $0.id == startedRun.id }?.revision)
+        await #expect(throws: Error.self) {
+            _ = try await service.checkInStep(runID: startedRun.id, invocationID: callID, expectedRevision: rev1)
+        }
+        let afterUncertain = try #require(try await store.snapshot().runs.first { $0.id == startedRun.id }?.invocations.first)
+        #expect(afterUncertain.consecutiveAutomaticCheckInCount == 1)
+
+        // 2) Confirmed remote success -> resets consecutive to explicit 0!
+        clock.advance(minutes: 1)
+        mode.value = .succeed
+        let rev2 = try #require(try await store.snapshot().runs.first { $0.id == startedRun.id }?.revision)
+        let afterSuccess = try await service.checkInStep(runID: startedRun.id, invocationID: callID, expectedRevision: rev2)
+        let successCall = try #require(afterSuccess.invocations.first)
+        #expect(successCall.consecutiveAutomaticCheckInCount == 0)
+
+        // 3) Remote not-written + rollback persistence failure -> explicitly reported via onFailure and thrown error!
+        clock.advance(minutes: 1)
+        mode.value = .notWrittenWithRollbackWriteFailure
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path) }
+        let rev3 = try #require(try await store.snapshot().runs.first { $0.id == startedRun.id }?.revision)
+        do {
+            _ = try await service.checkInStep(runID: startedRun.id, invocationID: callID, expectedRevision: rev3)
+            Issue.record("Expected rollback persistence error")
+        } catch {
+            #expect(error.localizedDescription.contains("rollback failed"))
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        #expect(failures.value.contains { $0.contains("rolled-back workflow check-in state") })
+    }
+
+    @Test
+    func legacyLedgerFallbackConsecutiveRestartsAndDelayedCheckInAdoption() async throws {
+        let fixture = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let clock = fixture.clock
+        let dev = fixture.developer
+        let call = fixture.invocation
+        let initialTurnID = try #require(call.resultTurnID)
+        let ledgerURL = fixture.directory.appendingPathComponent("ledger.json")
+
+        // Simulate legacy ledger: automaticCheckInCount = 2, consecutiveAutomaticCheckInCount omitted (nil).
+        _ = try await fixture.store.recordCompletionEvidence(.init(
+            runID: fixture.run.id, invocation: call, instance: dev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: initialTurnID, transcriptPath: fixture.transcriptURL.path, text: "waiting", hasPendingWork: true),
+            hookStartedAt: clock.current
+        ))
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        var legacyArchive = try decoder.decode(AgentWorkflowArchive.self, from: Data(contentsOf: ledgerURL))
+        legacyArchive.runs[0].invocations[0].checkInCount = 2
+        legacyArchive.runs[0].invocations[0].automaticCheckInCount = 2
+        legacyArchive.runs[0].invocations[0].consecutiveAutomaticCheckInCount = nil
+        legacyArchive.runs[0].invocations[0].lastCheckInAt = clock.current
+        try encoder.encode(legacyArchive).write(to: ledgerURL)
+
+        // Restart #1: fresh store + fresh service.
+        let store1 = AgentWorkflowStore(fileURL: ledgerURL, hostID: fixture.hostID)
+        let loaded1 = try #require(try await store1.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(loaded1.consecutiveAutomaticCheckInCount == nil)
+        #expect(loaded1.effectiveConsecutiveAutomaticCheckInCount == 2)
+
+        let sentCount = Box(0)
+        func makeService(for store: AgentWorkflowStore) -> AgentWorkflowService {
+            AgentWorkflowService(
+                store: store,
+                scan: { _ in
+                    var obs = AgentWorkflowObservation(dev)
+                    obs.readiness = .busy
+                    return [obs]
+                },
+                schedule: { _ in },
+                performCheckIn: { inv, inst, req in
+                    switch try await store.authorizeCheckIn(
+                        inv, instance: inst, prompt: "restart-ci",
+                        isAutomatic: req.isAutomatic,
+                        maxAutomaticCheckIns: req.maxAutomaticCheckIns,
+                        hardMaxAutomaticCheckIns: req.hardMaxAutomaticCheckIns,
+                        expectedTurn: req.expectedTurn,
+                        now: req.now
+                    ) {
+                    case let .authorized(auth):
+                        sentCount.value += 1
+                        try await store.finishCheckIn(inv, authorization: auth, written: true)
+                        return .sent
+                    case .stale:
+                        return .stale
+                    case .superseded:
+                        return .superseded
+                    }
+                },
+                now: { clock.current },
+                stallConfiguration: { .init(isEnabled: true, backgroundSilenceSeconds: 300, generalSilenceSeconds: 600, maxCheckIns: 4) }
+            )
+        }
+
+        // First scan after Restart #1 establishes baseline without resetting consecutive == 2.
+        let service1 = makeService(for: store1)
+        try await service1.checkActiveRuns()
+        clock.advance(minutes: 10)
+        try await service1.checkActiveRuns()
+        #expect(sentCount.value == 0)
+
+        // Restart #2 (consecutive restart before threshold): fresh store + fresh service.
+        let store2 = AgentWorkflowStore(fileURL: ledgerURL, hostID: fixture.hostID)
+        let service2 = makeService(for: store2)
+        try await service2.checkActiveRuns()
+        // Must wait full 4x backoff (20m) from restart baseline, never falsely reset!
+        clock.advance(minutes: 19)
+        try await service2.checkActiveRuns()
+        #expect(sentCount.value == 0)
+        clock.advance(minutes: 1)
+        try await service2.checkActiveRuns()
+        #expect(sentCount.value == 1)
+
+        let afterCheckIn3 = try #require(try await store2.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(afterCheckIn3.automaticCheckInCount == 3)
+        #expect(afterCheckIn3.consecutiveAutomaticCheckInCount == 3)
+
+        // Delayed check-in adoption after Turn 1 failure preserves consecutive == 3 (does NOT reset).
+        _ = try await store2.update(runID: fixture.run.id) { exec in
+            try exec.fail(invocationID: call.id, instance: dev, nativeTurnID: initialTurnID, reason: "transient failure")
+            let adopted = try exec.adoptDelayedCheckInAfterFailure(
+                invocationID: call.id,
+                instance: dev,
+                turn: .init(id: "adopted-ci-turn", transcriptPath: fixture.transcriptURL.path, prompt: "restart-ci")
+            )
+            #expect(adopted)
+        }
+        let afterAdopt = try #require(try await store2.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(afterAdopt.status == .running)
+        #expect(afterAdopt.consecutiveAutomaticCheckInCount == 3)
+
+        // Reopening a stopped turn with a non-check-in human continuation resets consecutive to explicit 0 and persists across reload!
+        _ = try await store2.update(runID: fixture.run.id) { exec in
+            try exec.stopStepTurn(invocationID: call.id, turnID: "adopted-ci-turn")
+            _ = try exec.observeStepTurn(
+                invocationID: call.id,
+                instance: dev,
+                turn: .init(id: "adopted-ci-turn", transcriptPath: fixture.transcriptURL.path, prompt: "human continuation"),
+                confirmsContinuation: true
+            )
+        }
+        let store3 = AgentWorkflowStore(fileURL: ledgerURL, hostID: fixture.hostID)
+        let afterReopenReload = try #require(try await store3.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(afterReopenReload.consecutiveAutomaticCheckInCount == 0)
+        #expect(afterReopenReload.effectiveConsecutiveAutomaticCheckInCount == 0)
+        #expect(afterReopenReload.automaticCheckInCount == 3)
+    }
+
+    // MARK: - Review Round 1 Regressions (R1-R5)
+
+    @Test
+    func r1DuplicateBackgroundStopWithDifferentWriterReadinessDoesNotDoubleCount() async throws {
+        let fixture = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let clock = fixture.clock
+        let dev = fixture.developer
+        let call = fixture.invocation
+        let initialTurnID = try #require(call.resultTurnID)
+        let prompt = "r1-check-in"
+        let sentCount = Box(0)
+
+        _ = try await fixture.store.recordCompletionEvidence(.init(
+            runID: fixture.run.id, invocation: call, instance: dev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: initialTurnID, transcriptPath: fixture.transcriptURL.path, text: "waiting", hasPendingWork: true),
+            hookStartedAt: clock.current
+        ))
+
+        let service = AgentWorkflowService(
+            store: fixture.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(dev)
+                obs.readiness = .busy
+                return [obs]
+            },
+            schedule: { _ in },
+            performCheckIn: { inv, inst, req in
+                switch try await fixture.store.authorizeCheckIn(
+                    inv, instance: inst, prompt: prompt,
+                    isAutomatic: req.isAutomatic,
+                    maxAutomaticCheckIns: req.maxAutomaticCheckIns,
+                    hardMaxAutomaticCheckIns: req.hardMaxAutomaticCheckIns,
+                    expectedTurn: req.expectedTurn,
+                    now: req.now
+                ) {
+                case let .authorized(auth):
+                    sentCount.value += 1
+                    try await fixture.store.finishCheckIn(inv, authorization: auth, written: true)
+                    return .sent
+                case .stale:
+                    return .stale
+                case .superseded:
+                    return .superseded
+                }
+            },
+            now: { clock.current },
+            stallConfiguration: { .init(isEnabled: true, backgroundSilenceSeconds: 300, generalSilenceSeconds: 600, maxCheckIns: 4) }
+        )
+
+        try await service.checkActiveRuns()
+        clock.advance(minutes: 5)
+        try await service.checkActiveRuns()
+        #expect(sentCount.value == 1)
+
+        // Check-in reply turn accepted.
+        let replyTurnID = "r1-reply-1"
+        _ = try await fixture.store.observeStepTurn(
+            runID: fixture.run.id, invocationID: call.id, instance: dev,
+            turn: .init(id: replyTurnID, transcriptPath: fixture.transcriptURL.path, prompt: prompt)
+        )
+        let activeCall = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        let stopAt = clock.current
+        let stopEvent = PluginWorkflowEvent(
+            kind: .stopCandidate, nativeTurnID: replyTurnID,
+            transcriptPath: fixture.transcriptURL.path, text: "Still running", hasPendingWork: true
+        )
+
+        // Record the exact same Stop twice with different writer readiness (.ready then .busy),
+        // matching buffered continuation persistence followed by live inspection recording.
+        var readyWriter = dev
+        readyWriter.readiness = .ready
+        var busyWriter = dev
+        busyWriter.readiness = .busy
+        _ = try await fixture.store.recordCompletionEvidence(.init(
+            runID: fixture.run.id, invocation: activeCall, instance: readyWriter, candidate: stopEvent, hookStartedAt: stopAt
+        ))
+        _ = try await fixture.store.recordCompletionEvidence(.init(
+            runID: fixture.run.id, invocation: activeCall, instance: busyWriter, candidate: stopEvent, hookStartedAt: stopAt
+        ))
+        let receipt = try #require(try await fixture.store.snapshot().pendingReceipts?[call.id])
+        #expect((receipt.continuationCompletions ?? []).filter { $0.event.nativeTurnID == replyTurnID }.count == 2)
+
+        // First poll MUST treat the duplicate writer entries as a single Stop and keep consecutive == 1!
+        try await service.checkActiveRuns()
+        let afterPoll = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(afterPoll.consecutiveAutomaticCheckInCount == 1)
+
+        // Next check-in still waits full 2x backoff (10m), not 1x (5m).
+        clock.advance(minutes: 5)
+        try await service.checkActiveRuns()
+        #expect(sentCount.value == 1)
+
+        // A genuinely later Stop resets consecutive to 0 cleanly.
+        clock.advance(minutes: 1)
+        _ = try await fixture.store.recordCompletionEvidence(.init(
+            runID: fixture.run.id, invocation: afterPoll, instance: busyWriter,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: replyTurnID, transcriptPath: fixture.transcriptURL.path, text: "Next batch", hasPendingWork: true),
+            hookStartedAt: clock.current
+        ))
+        try await service.checkActiveRuns()
+        let afterRealWake = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(afterRealWake.consecutiveAutomaticCheckInCount == 0)
+    }
+
+    @Test
+    func r2TrailingFlushWithinGraceObservedOnLaterPollDoesNotReset() async throws {
+        let fixture = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let clock = fixture.clock
+        let dev = fixture.developer
+        let call = fixture.invocation
+        let initialTurnID = try #require(call.resultTurnID)
+        let prompt = "r2-check-in"
+
+        try FileManager.default.setAttributes([.modificationDate: clock.current], ofItemAtPath: fixture.transcriptURL.path)
+        _ = try await fixture.store.recordCompletionEvidence(.init(
+            runID: fixture.run.id, invocation: call, instance: dev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: initialTurnID, transcriptPath: fixture.transcriptURL.path, text: "waiting", hasPendingWork: true),
+            hookStartedAt: clock.current
+        ))
+
+        let service = AgentWorkflowService(
+            store: fixture.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(dev)
+                obs.readiness = .busy
+                return [obs]
+            },
+            schedule: { _ in },
+            performCheckIn: { inv, inst, req in
+                switch try await fixture.store.authorizeCheckIn(
+                    inv, instance: inst, prompt: prompt,
+                    isAutomatic: req.isAutomatic,
+                    maxAutomaticCheckIns: req.maxAutomaticCheckIns,
+                    hardMaxAutomaticCheckIns: req.hardMaxAutomaticCheckIns,
+                    expectedTurn: req.expectedTurn,
+                    now: req.now
+                ) {
+                case let .authorized(auth):
+                    try await fixture.store.finishCheckIn(inv, authorization: auth, written: true)
+                    return .sent
+                case .stale:
+                    return .stale
+                case .superseded:
+                    return .superseded
+                }
+            },
+            now: { clock.current },
+            stallConfiguration: { .init(isEnabled: true, backgroundSilenceSeconds: 300, generalSilenceSeconds: 600, maxCheckIns: 4) }
+        )
+
+        // Baseline + 5m -> check-in #1.
+        try await service.checkActiveRuns()
+        clock.advance(minutes: 5)
+        try await service.checkActiveRuns()
+
+        // Check-in #1 settles at t0 (mtime = t0).
+        let replyTurnID = "r2-reply"
+        _ = try await fixture.store.observeStepTurn(
+            runID: fixture.run.id, invocationID: call.id, instance: dev,
+            turn: .init(id: replyTurnID, transcriptPath: fixture.transcriptURL.path, prompt: prompt)
+        )
+        let activeCall = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        try FileManager.default.setAttributes([.modificationDate: clock.current], ofItemAtPath: fixture.transcriptURL.path)
+        _ = try await fixture.store.recordCompletionEvidence(.init(
+            runID: fixture.run.id, invocation: activeCall, instance: dev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: replyTurnID, transcriptPath: fixture.transcriptURL.path, text: "Still running", hasPendingWork: true),
+            hookStartedAt: clock.current
+        ))
+        try await service.checkActiveRuns()
+
+        // Poll at +10s (no change).
+        clock.advance(seconds: 10)
+        try await service.checkActiveRuns()
+
+        // Trailing flush happens at +12s (within 15s of Stop), but is not observed until the +20s poll!
+        clock.advance(seconds: 2)
+        let flushTime = clock.current
+        let originalData = try Data(contentsOf: fixture.transcriptURL)
+        try (originalData + Data("{\"trailing\":true}\n".utf8)).write(to: fixture.transcriptURL)
+        try FileManager.default.setAttributes([.modificationDate: flushTime], ofItemAtPath: fixture.transcriptURL.path)
+
+        clock.advance(seconds: 8) // now +20s (>= 15s poll elapsed, but write mtime is +12s < 15s!)
+        try await service.checkActiveRuns()
+        let afterDelayedPoll = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(afterDelayedPoll.consecutiveAutomaticCheckInCount == 1)
+
+        // Real post-grace growth at +60s (both poll and mtime elapsed >= 15s) DOES reset to 0.
+        clock.advance(seconds: 40)
+        let realWakeData = try Data(contentsOf: fixture.transcriptURL)
+        try (realWakeData + Data("{\"wakeup\":true}\n".utf8)).write(to: fixture.transcriptURL)
+        try FileManager.default.setAttributes([.modificationDate: clock.current], ofItemAtPath: fixture.transcriptURL.path)
+        try await service.checkActiveRuns()
+        let afterRealWake = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(afterRealWake.consecutiveAutomaticCheckInCount == 0)
+
+        // Round 2 R2 regression: continuous 10s appends after Stop settle MUST NOT keep pushing out the 15s grace anchor!
+        let contFixture = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: contFixture.directory) }
+        let contClock = contFixture.clock
+        let contDev = contFixture.developer
+        let contCall = contFixture.invocation
+        let contSent = Box(0)
+
+        let contSeeded = try await contFixture.store.update(runID: contFixture.run.id) { exec in
+            for idx in 1...2 {
+                _ = try exec.beginCheckIn(invocationID: contCall.id, instance: contDev, prompt: prompt, isAutomatic: true, maxAutomaticCheckIns: 4, now: contClock.current)
+                _ = try exec.observeStepTurn(invocationID: contCall.id, instance: contDev, turn: .init(id: "r2-cont-\(idx)", transcriptPath: contFixture.transcriptURL.path, prompt: prompt))
+                contClock.advance(minutes: 1)
+            }
+        }
+        let contSeededCall = try #require(contSeeded.invocations.first)
+        try FileManager.default.setAttributes([.modificationDate: contClock.current], ofItemAtPath: contFixture.transcriptURL.path)
+        _ = try await contFixture.store.recordCompletionEvidence(.init(
+            runID: contFixture.run.id, invocation: contSeededCall, instance: contDev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: "r2-cont-2", transcriptPath: contFixture.transcriptURL.path, text: "Still running", hasPendingWork: true),
+            hookStartedAt: contClock.current
+        ))
+
+        let contService = AgentWorkflowService(
+            store: contFixture.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(contDev)
+                obs.readiness = .busy
+                return [obs]
+            },
+            schedule: { _ in },
+            performCheckIn: { inv, inst, req in
+                switch try await contFixture.store.authorizeCheckIn(
+                    inv, instance: inst, prompt: prompt,
+                    isAutomatic: req.isAutomatic,
+                    maxAutomaticCheckIns: req.maxAutomaticCheckIns,
+                    hardMaxAutomaticCheckIns: req.hardMaxAutomaticCheckIns,
+                    expectedTurn: req.expectedTurn,
+                    now: req.now
+                ) {
+                case let .authorized(auth):
+                    contSent.value += 1
+                    try await contFixture.store.finishCheckIn(inv, authorization: auth, written: true)
+                    return .sent
+                case .stale:
+                    return .stale
+                case .superseded:
+                    return .superseded
+                }
+            },
+            now: { contClock.current },
+            stallConfiguration: { .init(isEnabled: true, backgroundSilenceSeconds: 300, generalSilenceSeconds: 600, maxCheckIns: 4) }
+        )
+
+        // Establish settled baseline at t = 0s (consecutive == 2).
+        try await contService.checkActiveRuns()
+
+        // First append at +10s is still within 15s grace -> absorbed, consecutive stays 2.
+        contClock.advance(seconds: 10)
+        let append1 = try Data(contentsOf: contFixture.transcriptURL) + Data("{\"step\":1}\n".utf8)
+        try append1.write(to: contFixture.transcriptURL)
+        try FileManager.default.setAttributes([.modificationDate: contClock.current], ofItemAtPath: contFixture.transcriptURL.path)
+        try await contService.checkActiveRuns()
+        #expect(try await contFixture.store.snapshot().runs.first { $0.id == contFixture.run.id }?.invocations.first?.consecutiveAutomaticCheckInCount == 2)
+
+        // Second append at +20s (10s later, 20s since original settle) crosses the fixed 15s anchor -> resets to 0!
+        contClock.advance(seconds: 10)
+        let append2 = try Data(contentsOf: contFixture.transcriptURL) + Data("{\"step\":2}\n".utf8)
+        try append2.write(to: contFixture.transcriptURL)
+        try FileManager.default.setAttributes([.modificationDate: contClock.current], ofItemAtPath: contFixture.transcriptURL.path)
+        try await contService.checkActiveRuns()
+        let afterContProgress = try #require(try await contFixture.store.snapshot().runs.first { $0.id == contFixture.run.id }?.invocations.first)
+        #expect(afterContProgress.consecutiveAutomaticCheckInCount == 0)
+
+        // Subsequent hang fires check-in at 1x (5m), NOT 4x (20m).
+        contClock.advance(minutes: 5)
+        try await contService.checkActiveRuns()
+        #expect(contSent.value == 1)
+    }
+
+    @Test
+    func r3ProgressDuringSendStaleAndStallRecheckIsNotSwallowed() async throws {
+        // 1) Progress arriving during performCheckIn causes `.stale` -> MUST immediately reset consecutive to 0
+        // so next hang checks in at 1x (5m), not 4x (20m).
+        let fixture = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let clock = fixture.clock
+        let dev = fixture.developer
+        let call = fixture.invocation
+        let prompt = "r3-check-in"
+        let sentCount = Box(0)
+        let injectProgressOnNextSend = Box(false)
+
+        // Seed 2 consecutive automatic check-ins + settled background Stop baseline.
+        let seeded = try await fixture.store.update(runID: fixture.run.id) { exec in
+            for idx in 1...2 {
+                _ = try exec.beginCheckIn(invocationID: call.id, instance: dev, prompt: prompt, isAutomatic: true, maxAutomaticCheckIns: 4, now: clock.current)
+                _ = try exec.observeStepTurn(invocationID: call.id, instance: dev, turn: .init(id: "r3-turn-\(idx)", transcriptPath: fixture.transcriptURL.path, prompt: prompt))
+                clock.advance(minutes: 1)
+            }
+        }
+        let seededCall = try #require(seeded.invocations.first)
+        _ = try await fixture.store.recordCompletionEvidence(.init(
+            runID: fixture.run.id, invocation: seededCall, instance: dev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: "r3-turn-2", transcriptPath: fixture.transcriptURL.path, text: "Still running", hasPendingWork: true),
+            hookStartedAt: clock.current
+        ))
+
+        let service = AgentWorkflowService(
+            store: fixture.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(dev)
+                obs.readiness = .busy
+                return [obs]
+            },
+            schedule: { _ in },
+            performCheckIn: { inv, inst, req in
+                if injectProgressOnNextSend.value {
+                    injectProgressOnNextSend.value = false
+                    // Concurrent genuine background wakeup arrives during send verification!
+                    _ = try await fixture.store.recordCompletionEvidence(.init(
+                        runID: fixture.run.id, invocation: inv, instance: inst,
+                        candidate: .init(kind: .stopCandidate, nativeTurnID: "r3-turn-2", transcriptPath: fixture.transcriptURL.path, text: "Batch completed", hasPendingWork: true),
+                        hookStartedAt: clock.current
+                    ))
+                }
+                switch try await fixture.store.authorizeCheckIn(
+                    inv, instance: inst, prompt: prompt,
+                    isAutomatic: req.isAutomatic,
+                    maxAutomaticCheckIns: req.maxAutomaticCheckIns,
+                    hardMaxAutomaticCheckIns: req.hardMaxAutomaticCheckIns,
+                    expectedTurn: req.expectedTurn,
+                    now: req.now
+                ) {
+                case let .authorized(auth):
+                    sentCount.value += 1
+                    try await fixture.store.finishCheckIn(inv, authorization: auth, written: true)
+                    return .sent
+                case .stale:
+                    return .stale
+                case .superseded:
+                    return .superseded
+                }
+            },
+            now: { clock.current },
+            stallConfiguration: { .init(isEnabled: true, backgroundSilenceSeconds: 300, generalSilenceSeconds: 600, maxCheckIns: 4) }
+        )
+
+        // Establish settled baseline at consecutive == 2.
+        try await service.checkActiveRuns()
+        // Advance 20m (4x backoff) -> performCheckIn runs, concurrent Stop causes `.stale`,
+        // and `.stale` reconciliation MUST evaluate the new Stop and reset consecutive to 0!
+        injectProgressOnNextSend.value = true
+        clock.advance(minutes: 20)
+        try await service.checkActiveRuns()
+        #expect(sentCount.value == 0)
+        let afterStale = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(afterStale.consecutiveAutomaticCheckInCount == 0)
+
+        // Subsequent hang now fires check-in at 1x (5m), NOT 4x (20m)!
+        clock.advance(minutes: 5)
+        try await service.checkActiveRuns()
+        #expect(sentCount.value == 1)
+
+        // 2) Progress arriving during `recordStall` re-check (after consecutive cap exhausted) is ALSO evaluated and resets consecutive to 0!
+        let fixture2 = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: fixture2.directory) }
+        let clock2 = fixture2.clock
+        let dev2 = fixture2.developer
+        let call2 = fixture2.invocation
+        let seeded2 = try await fixture2.store.update(runID: fixture2.run.id) { exec in
+            for idx in 1...2 {
+                _ = try exec.beginCheckIn(invocationID: call2.id, instance: dev2, prompt: prompt, isAutomatic: true, maxAutomaticCheckIns: 2, now: clock2.current)
+                _ = try exec.observeStepTurn(invocationID: call2.id, instance: dev2, turn: .init(id: "r3b-turn-\(idx)", transcriptPath: fixture2.transcriptURL.path, prompt: prompt))
+                clock2.advance(minutes: 1)
+            }
+        }
+        let seededCall2 = try #require(seeded2.invocations.first)
+        try FileManager.default.setAttributes([.modificationDate: clock2.current], ofItemAtPath: fixture2.transcriptURL.path)
+        _ = try await fixture2.store.recordCompletionEvidence(.init(
+            runID: fixture2.run.id, invocation: seededCall2, instance: dev2,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: "r3b-turn-2", transcriptPath: fixture2.transcriptURL.path, text: "Still running", hasPendingWork: true),
+            hookStartedAt: clock2.current
+        ))
+
+        let sampleCallIndex = Box(0)
+        let service2 = AgentWorkflowService(
+            store: fixture2.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(dev2)
+                obs.readiness = .busy
+                return [obs]
+            },
+            schedule: { _ in },
+            sampleActivity: { invocation, _, fingerprint in
+                sampleCallIndex.value += 1
+                // Call 1 = baseline, Call 2 = 5m silence tick, Call 3 = recordStall re-check!
+                if sampleCallIndex.value == 3 {
+                    let existing = (try? Data(contentsOf: fixture2.transcriptURL)) ?? Data()
+                    try? (existing + Data("{\"progress_during_stall_recheck\":true}\n".utf8)).write(to: fixture2.transcriptURL)
+                    try? FileManager.default.setAttributes([.modificationDate: clock2.current], ofItemAtPath: fixture2.transcriptURL.path)
+                }
+                let stats = AgentWorkflowActivitySample.transcriptStats(atPath: invocation.resultTranscriptPath)
+                return AgentWorkflowActivitySample(
+                    transcriptByteCount: stats.byteCount,
+                    transcriptModifiedAt: stats.modifiedAt,
+                    transcriptFileID: stats.fileID,
+                    stateFingerprint: fingerprint
+                )
+            },
+            now: { clock2.current },
+            stallConfiguration: { .init(isEnabled: true, backgroundSilenceSeconds: 300, generalSilenceSeconds: 600, maxCheckIns: 2) }
+        )
+
+        try await service2.checkActiveRuns() // sample #1 (baseline, consecutive=2)
+        clock2.advance(minutes: 5)
+        try await service2.checkActiveRuns() // sample #2 -> enters recordStall -> sample #3 injects post-grace growth!
+        let afterRecheck = try #require(try await fixture2.store.snapshot().runs.first { $0.id == fixture2.run.id }?.invocations.first)
+        #expect(afterRecheck.stalledSince == nil)
+        #expect(afterRecheck.consecutiveAutomaticCheckInCount == 0)
+
+        // 3) Round 2 R3 regression: manual `checkInStep` encountering `.stale` due to concurrent background Stop
+        //    MUST NOT delete the tracker or swallow independent progress -> 0 writes, consecutive resets to 0, next auto check-in at 5m!
+        let fixture3 = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: fixture3.directory) }
+        let clock3 = fixture3.clock
+        let dev3 = fixture3.developer
+        let call3 = fixture3.invocation
+        let writes3 = Box(0)
+        let injectStopOnManualCheckIn = Box(false)
+
+        let seeded3 = try await fixture3.store.update(runID: fixture3.run.id) { exec in
+            for idx in 1...2 {
+                _ = try exec.beginCheckIn(invocationID: call3.id, instance: dev3, prompt: prompt, isAutomatic: true, maxAutomaticCheckIns: 4, now: clock3.current)
+                _ = try exec.observeStepTurn(invocationID: call3.id, instance: dev3, turn: .init(id: "r3c-turn-\(idx)", transcriptPath: fixture3.transcriptURL.path, prompt: prompt))
+                clock3.advance(minutes: 1)
+            }
+        }
+        let seededCall3 = try #require(seeded3.invocations.first)
+        _ = try await fixture3.store.recordCompletionEvidence(.init(
+            runID: fixture3.run.id, invocation: seededCall3, instance: dev3,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: "r3c-turn-2", transcriptPath: fixture3.transcriptURL.path, text: "Still running", hasPendingWork: true),
+            hookStartedAt: clock3.current
+        ))
+
+        let service3 = AgentWorkflowService(
+            store: fixture3.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(dev3)
+                obs.readiness = .busy
+                return [obs]
+            },
+            schedule: { _ in },
+            performCheckIn: { inv, inst, req in
+                if injectStopOnManualCheckIn.value {
+                    injectStopOnManualCheckIn.value = false
+                    _ = try await fixture3.store.recordCompletionEvidence(.init(
+                        runID: fixture3.run.id, invocation: inv, instance: inst,
+                        candidate: .init(kind: .stopCandidate, nativeTurnID: "r3c-turn-2", transcriptPath: fixture3.transcriptURL.path, text: "Batch finished", hasPendingWork: true),
+                        hookStartedAt: clock3.current
+                    ))
+                }
+                switch try await fixture3.store.authorizeCheckIn(
+                    inv, instance: inst, prompt: prompt,
+                    isAutomatic: req.isAutomatic,
+                    maxAutomaticCheckIns: req.maxAutomaticCheckIns,
+                    hardMaxAutomaticCheckIns: req.hardMaxAutomaticCheckIns,
+                    expectedTurn: req.expectedTurn,
+                    now: req.now
+                ) {
+                case let .authorized(auth):
+                    writes3.value += 1
+                    try await fixture3.store.finishCheckIn(inv, authorization: auth, written: true)
+                    return .sent
+                case .stale:
+                    return .stale
+                case .superseded:
+                    return .superseded
+                }
+            },
+            now: { clock3.current },
+            stallConfiguration: { .init(isEnabled: true, backgroundSilenceSeconds: 300, generalSilenceSeconds: 600, maxCheckIns: 4) }
+        )
+
+        // Establish settled background Stop baseline at consecutive == 2.
+        try await service3.checkActiveRuns()
+        clock3.advance(minutes: 2)
+        injectStopOnManualCheckIn.value = true
+        let rev3 = try #require(try await fixture3.store.snapshot().runs.first { $0.id == fixture3.run.id }?.revision)
+        await #expect(throws: Error.self) {
+            _ = try await service3.checkInStep(runID: fixture3.run.id, invocationID: call3.id, expectedRevision: rev3)
+        }
+        #expect(writes3.value == 0)
+        let afterManualStale = try #require(try await fixture3.store.snapshot().runs.first { $0.id == fixture3.run.id }?.invocations.first)
+        #expect(afterManualStale.consecutiveAutomaticCheckInCount == 0)
+
+        // Next stall resumes automatic check-in at 1x (5m), NOT 4x (20m).
+        clock3.advance(minutes: 5)
+        try await service3.checkActiveRuns()
+        #expect(writes3.value == 1)
+    }
+
+    @Test
+    func r4SamePathLargerReplacementAndUnreadableFirstSampleRecovery() async throws {
+        // 1) Background wait: atomic replacement with LARGER file (new inode) at the exact same path MUST NOT reset consecutive;
+        //    and when initial Stop settle could not stat the file (nil), becoming readable backfills baseline so subsequent real growth resets!
+        let fixture = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let clock = fixture.clock
+        let dev = fixture.developer
+        let call = fixture.invocation
+        let prompt = "r4-bg"
+
+        let seeded = try await fixture.store.update(runID: fixture.run.id) { exec in
+            _ = try exec.beginCheckIn(invocationID: call.id, instance: dev, prompt: prompt, isAutomatic: true, maxAutomaticCheckIns: 4, now: clock.current)
+            _ = try exec.observeStepTurn(invocationID: call.id, instance: dev, turn: .init(id: "r4-turn-1", transcriptPath: fixture.transcriptURL.path, prompt: prompt))
+        }
+        let seededCall = try #require(seeded.invocations.first)
+        try FileManager.default.setAttributes([.modificationDate: clock.current], ofItemAtPath: fixture.transcriptURL.path)
+        _ = try await fixture.store.recordCompletionEvidence(.init(
+            runID: fixture.run.id, invocation: seededCall, instance: dev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: "r4-turn-1", transcriptPath: fixture.transcriptURL.path, text: "Still running", hasPendingWork: true),
+            hookStartedAt: clock.current
+        ))
+
+        let service = AgentWorkflowService(
+            store: fixture.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(dev)
+                obs.readiness = .busy
+                return [obs]
+            },
+            schedule: { _ in },
+            now: { clock.current },
+            stallConfiguration: { .init(isEnabled: true, backgroundSilenceSeconds: 300, generalSilenceSeconds: 600, maxCheckIns: 4) }
+        )
+
+        // Baseline captured with original inode.
+        try await service.checkActiveRuns()
+
+        // Atomically replace transcript at the SAME path with a LARGER file (different inode) past 15s grace -> MUST NOT reset!
+        clock.advance(minutes: 2)
+        let replacementURL = fixture.directory.appendingPathComponent("replacement-larger.jsonl")
+        let largerPayload = Data(String(repeating: "{\"replaced\":true}\n", count: 20).utf8)
+        try largerPayload.write(to: replacementURL)
+        try FileManager.default.setAttributes([.modificationDate: clock.current], ofItemAtPath: replacementURL.path)
+        _ = try FileManager.default.replaceItemAt(fixture.transcriptURL, withItemAt: replacementURL)
+        try FileManager.default.setAttributes([.modificationDate: clock.current], ofItemAtPath: fixture.transcriptURL.path)
+        try await service.checkActiveRuns()
+
+        let afterReplacement = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(afterReplacement.consecutiveAutomaticCheckInCount == 1)
+
+        // 2) Foreground mode: repeated larger atomic replacements across >= 10m MUST NOT reset consecutive!
+        let fgFixture = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: fgFixture.directory) }
+        let fgClock = fgFixture.clock
+        let fgDev = fgFixture.developer
+        let fgCall = fgFixture.invocation
+        _ = try await fgFixture.store.update(runID: fgFixture.run.id) { exec in
+            _ = try exec.beginCheckIn(invocationID: fgCall.id, instance: fgDev, prompt: "r4-fg", isAutomatic: true, maxAutomaticCheckIns: 4, now: fgClock.current)
+            _ = try exec.observeStepTurn(invocationID: fgCall.id, instance: fgDev, turn: .init(id: "r4-fg-turn", transcriptPath: fgFixture.transcriptURL.path, prompt: "r4-fg"))
+        }
+        let fgService = AgentWorkflowService(
+            store: fgFixture.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(fgDev)
+                obs.readiness = .busy
+                return [obs]
+            },
+            schedule: { _ in },
+            now: { fgClock.current },
+            stallConfiguration: { .init(isEnabled: true, backgroundSilenceSeconds: 300, generalSilenceSeconds: 600, maxCheckIns: 4) }
+        )
+        try await fgService.checkActiveRuns()
+        for step in 1...4 {
+            fgClock.advance(minutes: 4)
+            let tmp = fgFixture.directory.appendingPathComponent("fg-replace-\(step).jsonl")
+            try Data(String(repeating: "x", count: step * 200).utf8).write(to: tmp)
+            _ = try FileManager.default.replaceItemAt(fgFixture.transcriptURL, withItemAt: tmp)
+            try await fgService.checkActiveRuns()
+        }
+        let afterFgReplacements = try #require(try await fgFixture.store.snapshot().runs.first { $0.id == fgFixture.run.id }?.invocations.first)
+        #expect(afterFgReplacements.consecutiveAutomaticCheckInCount == 1)
+
+        // 3) Background wait: initial Stop settle has unreadable transcript (attributesOfItem returns nil);
+        //    becoming readable backfills baseline without resetting, then real growth past grace resets to 0!
+        let missingDir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r4-missing-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: missingDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: missingDir) }
+        let missingTranscript = missingDir.appendingPathComponent("delayed.jsonl")
+
+        let recFixture = try await makeFixture(completion: .explicit, readiness: .busy, transcriptPath: missingTranscript.path)
+        defer { try? FileManager.default.removeItem(at: recFixture.directory) }
+        // Remove file before settling so initial sample yields nil stats!
+        try? FileManager.default.removeItem(at: missingTranscript)
+        let recClock = recFixture.clock
+        let recDev = recFixture.developer
+        let recCall = recFixture.invocation
+
+        let recSeeded = try await recFixture.store.update(runID: recFixture.run.id) { exec in
+            _ = try exec.beginCheckIn(invocationID: recCall.id, instance: recDev, prompt: "r4-rec", isAutomatic: true, maxAutomaticCheckIns: 4, now: recClock.current)
+            _ = try exec.observeStepTurn(invocationID: recCall.id, instance: recDev, turn: .init(id: "r4-rec-turn", transcriptPath: missingTranscript.path, prompt: "r4-rec"))
+        }
+        let recSeededCall = try #require(recSeeded.invocations.first)
+        _ = try await recFixture.store.recordCompletionEvidence(.init(
+            runID: recFixture.run.id, invocation: recSeededCall, instance: recDev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: "r4-rec-turn", transcriptPath: missingTranscript.path, text: "Still running", hasPendingWork: true),
+            hookStartedAt: recClock.current
+        ))
+
+        let recService = AgentWorkflowService(
+            store: recFixture.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(recDev)
+                obs.readiness = .busy
+                return [obs]
+            },
+            schedule: { _ in },
+            now: { recClock.current },
+            stallConfiguration: { .init(isEnabled: true, backgroundSilenceSeconds: 300, generalSilenceSeconds: 600, maxCheckIns: 4) }
+        )
+
+        // First poll: file missing -> settled with nil byteCount.
+        try await recService.checkActiveRuns()
+
+        // File recovers readable -> backfills baseline ONLY (must NOT reset yet!).
+        recClock.advance(minutes: 1)
+        try Data("{\"initial\":1}\n".utf8).write(to: missingTranscript)
+        try FileManager.default.setAttributes([.modificationDate: recClock.current], ofItemAtPath: missingTranscript.path)
+        try await recService.checkActiveRuns()
+        let afterReadable = try #require(try await recFixture.store.snapshot().runs.first { $0.id == recFixture.run.id }?.invocations.first)
+        #expect(afterReadable.consecutiveAutomaticCheckInCount == 1)
+
+        // Subsequent genuine append to the SAME file past 15s grace -> MUST reset to 0!
+        recClock.advance(minutes: 1)
+        let handle = try FileHandle(forWritingTo: missingTranscript)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("{\"real_wakeup\":2}\n".utf8))
+        try handle.close()
+        try FileManager.default.setAttributes([.modificationDate: recClock.current], ofItemAtPath: missingTranscript.path)
+        try await recService.checkActiveRuns()
+        let afterRealAppend = try #require(try await recFixture.store.snapshot().runs.first { $0.id == recFixture.run.id }?.invocations.first)
+        #expect(afterRealAppend.consecutiveAutomaticCheckInCount == 0)
+    }
+
+    @Test
+    func r5ManualCheckInConfirmedAfterDelayedFailurePreservesResetAcrossAdoption() async throws {
+        // 1) Confirmed manual write racing with delayed failure of original turn -> adopted turn MUST have consecutive == 0.
+        let fixture = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let clock = fixture.clock
+        let dev = fixture.developer
+        let call = fixture.invocation
+
+        let seeded = try await fixture.store.update(runID: fixture.run.id) { exec in
+            for idx in 1...2 {
+                _ = try exec.beginCheckIn(invocationID: call.id, instance: dev, prompt: "auto-\(idx)", isAutomatic: true, maxAutomaticCheckIns: 4, now: clock.current)
+                _ = try exec.observeStepTurn(invocationID: call.id, instance: dev, turn: .init(id: "r5-turn-\(idx)", transcriptPath: fixture.transcriptURL.path, prompt: "auto-\(idx)"))
+                clock.advance(minutes: 1)
+            }
+        }
+        let seededCall = try #require(seeded.invocations.first)
+        #expect(seededCall.consecutiveAutomaticCheckInCount == 2)
+
+        let manualPrompt = "manual-r5-check-in"
+        let authRes = try await fixture.store.authorizeCheckIn(
+            seededCall, instance: dev, prompt: manualPrompt,
+            isAutomatic: false, maxAutomaticCheckIns: nil, now: clock.current
+        )
+        guard case let .authorized(auth) = authRes else {
+            Issue.record("Expected manual authorization")
+            return
+        }
+
+        // Delayed failure for the previous turn commits BEFORE finishCheckIn!
+        _ = try await fixture.store.update(runID: fixture.run.id) { exec in
+            try exec.fail(invocationID: call.id, instance: dev, nativeTurnID: "r5-turn-2", reason: "transient failure")
+        }
+
+        // Terminal write confirmed -> finishCheckIn MUST reset consecutive to 0 even though status is currently `.failed` with matching pendingCheckInPrompt.
+        try await fixture.store.finishCheckIn(seededCall, authorization: auth, written: true, confirmedWritten: true)
+
+        // Delayed check-in adoption restores `.running` on the manual check-in turn -> consecutive MUST remain 0!
+        _ = try await fixture.store.update(runID: fixture.run.id) { exec in
+            let adopted = try exec.adoptDelayedCheckInAfterFailure(
+                invocationID: call.id,
+                instance: dev,
+                turn: .init(id: "r5-adopted-manual", transcriptPath: fixture.transcriptURL.path, prompt: manualPrompt)
+            )
+            #expect(adopted)
+        }
+        let recovered = try #require(try await fixture.store.snapshot().runs.first { $0.id == fixture.run.id }?.invocations.first)
+        #expect(recovered.status == .running)
+        #expect(recovered.consecutiveAutomaticCheckInCount == 0)
+        #expect(recovered.automaticCheckInCount == 2)
+
+        // 2) Negative control: uncertain manual write (confirmedWritten == false) + delayed failure + adoption stays conservative (consecutive stays 2)!
+        let fixture2 = try await makeFixture(completion: .explicit, readiness: .busy)
+        defer { try? FileManager.default.removeItem(at: fixture2.directory) }
+        let clock2 = fixture2.clock
+        let dev2 = fixture2.developer
+        let call2 = fixture2.invocation
+        let seeded2 = try await fixture2.store.update(runID: fixture2.run.id) { exec in
+            for idx in 1...2 {
+                _ = try exec.beginCheckIn(invocationID: call2.id, instance: dev2, prompt: "auto-\(idx)", isAutomatic: true, maxAutomaticCheckIns: 4, now: clock2.current)
+                _ = try exec.observeStepTurn(invocationID: call2.id, instance: dev2, turn: .init(id: "r5b-turn-\(idx)", transcriptPath: fixture2.transcriptURL.path, prompt: "auto-\(idx)"))
+                clock2.advance(minutes: 1)
+            }
+        }
+        let seededCall2 = try #require(seeded2.invocations.first)
+        let authRes2 = try await fixture2.store.authorizeCheckIn(
+            seededCall2, instance: dev2, prompt: manualPrompt,
+            isAutomatic: false, maxAutomaticCheckIns: nil, now: clock2.current
+        )
+        guard case let .authorized(auth2) = authRes2 else {
+            Issue.record("Expected manual authorization")
+            return
+        }
+        _ = try await fixture2.store.update(runID: fixture2.run.id) { exec in
+            try exec.fail(invocationID: call2.id, instance: dev2, nativeTurnID: "r5b-turn-2", reason: "transient failure")
+        }
+        try await fixture2.store.finishCheckIn(seededCall2, authorization: auth2, written: true, confirmedWritten: false)
+        _ = try await fixture2.store.update(runID: fixture2.run.id) { exec in
+            let adopted = try exec.adoptDelayedCheckInAfterFailure(
+                invocationID: call2.id,
+                instance: dev2,
+                turn: .init(id: "r5b-adopted-manual", transcriptPath: fixture2.transcriptURL.path, prompt: manualPrompt)
+            )
+            #expect(adopted)
+        }
+        let conservative = try #require(try await fixture2.store.snapshot().runs.first { $0.id == fixture2.run.id }?.invocations.first)
+        #expect(conservative.status == .running)
+        #expect(conservative.consecutiveAutomaticCheckInCount == 2)
     }
 }

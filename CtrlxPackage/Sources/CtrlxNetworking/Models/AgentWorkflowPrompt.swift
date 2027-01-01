@@ -28,7 +28,8 @@ public enum AgentWorkflowPrompt {
     public static func compose(
         definition: AgentWorkflowDefinition, node: AgentWorkflowNode,
         answers: [Answer], invocationReference: String,
-        round: Int = 1, workingDirectory: String? = nil, publisherWorkingDirectory: String? = nil
+        round: Int = 1, workingDirectory: String? = nil, publisherWorkingDirectory: String? = nil,
+        isFirstAcceptanceVerification: Bool = true
     ) -> AgentWorkflowInput {
         if node.kind != .agent {
             var input = contentOutput(definition: definition, node: node, answers: answers, round: round)
@@ -73,7 +74,16 @@ public enum AgentWorkflowPrompt {
             publisherWorkingDirectory: publisherWorkingDirectory
         )
         context.append("[CtrlX workflow invocation: \(invocationReference)]")
-        if node.completion == .explicit {
+        if definition.isLoopReentrySource(node.id) {
+            context.append(
+                acceptanceVerificationInstructions(
+                    definition: definition,
+                    node: node,
+                    invocation: invocationReference,
+                    isFirstAcceptanceVerification: isFirstAcceptanceVerification
+                )
+            )
+        } else if node.completion == .explicit {
             context.append("This step may span multiple replies. When its task is complete, run: ctrlx workflow complete-step --invocation \(invocationReference). Then provide the final result. Discussion or a proposal alone does not hand off the step.")
         }
         if let exit = definition.loopExit, exit.source == node.id {
@@ -92,7 +102,9 @@ public enum AgentWorkflowPrompt {
     public static func continuation(definition: AgentWorkflowDefinition, nodeID: UUID, invocationID: UUID) -> String {
         let invocation = invocationID.uuidString
         let completion: String
-        if let exit = definition.loopExit, exit.source == nodeID {
+        if definition.isLoopReentrySource(nodeID) {
+            completion = acceptanceVerificationShortInstructions(definition: definition, nodeID: nodeID, invocation: invocation)
+        } else if let exit = definition.loopExit, exit.source == nodeID {
             let next = definition.nodes.first(where: { $0.id == nodeID })?.completion == .explicit
                 ? "If the task is complete and the approval condition is not met, run ctrlx workflow complete-step --invocation \(invocation), then provide the final result."
                 : "If the approval condition is not met, provide the findings to continue the round."
@@ -126,7 +138,9 @@ public enum AgentWorkflowPrompt {
             "Checking on the current workflow step's progress."
         }
         let completion: String
-        if let exit = definition.loopExit, exit.source == nodeID {
+        if definition.isLoopReentrySource(nodeID) {
+            completion = acceptanceVerificationShortInstructions(definition: definition, nodeID: nodeID, invocation: invocation)
+        } else if let exit = definition.loopExit, exit.source == nodeID {
             let next = node?.completion == .explicit
                 ? "When the task is complete and the approval condition is not met, run ctrlx workflow complete-step --invocation \(invocation), then provide the final result."
                 : "Do not end your reply with a bare status update while work remains unfinished; resolve or recover any stuck task first, then provide the findings once the step is complete (or report the blocking error)."
@@ -150,6 +164,46 @@ public enum AgentWorkflowPrompt {
         return """
         When this step's approval condition is met, use ctrlx workflow exit-loop --invocation \(invocation) --reason "<reason>" to continue to \(target). Then provide the final result for that step. Use this route for any approval instructions above that say to end the workflow. If approval conditions are not met, complete this step normally to continue the round.
         """
+    }
+
+    private static func acceptanceVerificationInstructions(
+        definition: AgentWorkflowDefinition,
+        node: AgentWorkflowNode,
+        invocation: String,
+        isFirstAcceptanceVerification: Bool
+    ) -> String {
+        let nextTarget = definition.edges
+            .first(where: { $0.source == node.id })
+            .flatMap { edge in definition.nodes.first(where: { $0.id == edge.target })?.name }
+            ?? "the next step"
+        let reentryTarget = definition.loopReentryTargetNodeID
+            .flatMap { id in definition.nodes.first(where: { $0.id == id })?.name }
+            ?? "the loop triage step"
+        let scopeNote = isFirstAcceptanceVerification
+            ? "This is the first acceptance verification run for this workflow (even if code review took multiple rounds). Execute all mandatory test cases completely."
+            : "This is a re-verification run after a prior acceptance pass. Retest all previously failed cases, all cases affected by the latest changes, and at least one preserved passing path; cite unchanged prior passing evidence explicitly."
+        return """
+        \(scopeNote)
+        This step may span multiple replies. Discussion or a proposal alone does not hand off the step.
+        - If all mandatory test cases pass (or have an explicit user waiver; Judge's Reject alone is not a waiver), run: ctrlx workflow complete-step --invocation \(invocation). Then provide the final report to continue to \(nextTarget).
+        - If any mandatory test case fails (including P3), run: ctrlx workflow return-to-loop --invocation \(invocation) --reason "<reason>". Then provide the structured failure report to return to \(reentryTarget) in the same round.
+        - If blocked on environment, login, unexecuted cases, or unclear expectations, do not run either command; explain the blocker clearly and ask the user to clarify.
+        """
+    }
+
+    private static func acceptanceVerificationShortInstructions(
+        definition: AgentWorkflowDefinition,
+        nodeID: UUID,
+        invocation: String
+    ) -> String {
+        let nextTarget = definition.edges
+            .first(where: { $0.source == nodeID })
+            .flatMap { edge in definition.nodes.first(where: { $0.id == edge.target })?.name }
+            ?? "the next step"
+        let reentryTarget = definition.loopReentryTargetNodeID
+            .flatMap { id in definition.nodes.first(where: { $0.id == id })?.name }
+            ?? "the loop triage step"
+        return "If all mandatory test cases pass (or have an explicit user waiver; Judge's Reject alone is not a waiver), run ctrlx workflow complete-step --invocation \(invocation) and provide the final report to advance to \(nextTarget). If any mandatory test case fails (including P3), run ctrlx workflow return-to-loop --invocation \(invocation) --reason \"<reason>\" and provide the failure report to return to \(reentryTarget) in the same round. If blocked on environment, login, unexecuted cases, or unclear expectations, do not run either command—explain the blocker clearly and stop."
     }
 
     /// Content nodes forward task material only. Invocation helper commands
@@ -182,16 +236,14 @@ public enum AgentWorkflowPrompt {
     /// exist. The UI labels these placeholders instead of claiming an exact task.
     public static func preview(definition: AgentWorkflowDefinition, node: AgentWorkflowNode, round: Int) -> AgentWorkflowInput {
         guard definition.activeNodeIDs(round: round).contains(node.id) || definition.afterLoopNodeIDs.contains(node.id) else { return .init() }
-        let sources: [AgentWorkflowNode]
-        let sourceRound: Int
-        if node.id == definition.entryNodeID(round: round), round > 1, let loop = definition.loop {
-            sources = definition.nodes.filter { $0.id == loop.finalNodeID && loop.includesResult }
-            sourceRound = round - 1
-        } else {
-            let sourceIDs = Set(definition.edges.filter { $0.target == node.id && $0.includesResult }.map(\.source))
-            sources = definition.nodes.filter { sourceIDs.contains($0.id) }
-            sourceRound = round
-        }
+        let nodesByID = Dictionary(uniqueKeysWithValues: definition.nodes.map { ($0.id, $0) })
+        let reentryRounds = (definition.isLoopReentrySource(node.id) && round > 1) ? [round - 1] : []
+        let plannedSources = definition.expectedContextSources(
+            for: node.id,
+            round: round,
+            hasCompletedAcceptanceBeforeRound: round > 1,
+            acceptanceReentryRounds: reentryRounds
+        ).filter(\.includesResult)
         let placeholder = node.kind == .approval || node.approvalID != nil
             ? "<The full text will be inserted here without attachments.>"
             : "<Full output and attachments will be inserted here after this node completes.>"
@@ -206,10 +258,12 @@ public enum AgentWorkflowPrompt {
         }
         return compose(
             definition: definition, node: node,
-            answers: sources.map {
-                .init(role: $0.name, round: sourceRound, text: placeholder, kind: $0.kind)
+            answers: plannedSources.compactMap { plan in
+                guard let sourceNode = nodesByID[plan.nodeID] else { return nil }
+                return .init(role: sourceNode.name, round: plan.round, text: placeholder, kind: sourceNode.kind)
             }, invocationReference: "<assigned when this task is created>",
-            round: round, workingDirectory: previewDirectory, publisherWorkingDirectory: publisherDirectory
+            round: round, workingDirectory: previewDirectory, publisherWorkingDirectory: publisherDirectory,
+            isFirstAcceptanceVerification: round == 1
         )
     }
 

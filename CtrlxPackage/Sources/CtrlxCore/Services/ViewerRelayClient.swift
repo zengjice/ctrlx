@@ -147,6 +147,7 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsRemoteWorkflowModels = false
     public private(set) var hostSupportsWorkflowEnhancements = false
     public private(set) var hostSupportsPresetMaxRounds = false
+    public private(set) var hostSupportsWorkflowAcceptance = false
     public var onRoomsChanged: (@MainActor @Sendable (Int) -> Void)?
 
     public private(set) var hostSupportsIndependentResources = false
@@ -531,6 +532,7 @@ final public class ViewerRelayClient {
             hostSupportsRemoteWorkflowModels = false
             hostSupportsWorkflowEnhancements = false
             hostSupportsPresetMaxRounds = false
+            hostSupportsWorkflowAcceptance = false
             hostSupportsIndependentResources = false
             hostSupportsResourceAuthorization = false
             hostSupportsResourceRoomAttribution = false
@@ -895,6 +897,8 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use workflow auto-create Fork, auto-recycle, built-in preset options, or start-time Room selection."))
         case let .manageAgentWorkflows(spec) where spec.operation.requiresPresetMaxRoundsCapability && !hostSupportsPresetMaxRounds:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to customize max rounds for built-in workflows."))
+        case let .manageAgentWorkflows(spec) where spec.operation.requiresAcceptanceCapability && !hostSupportsWorkflowAcceptance:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use workflow acceptance testing (Design/Verify test cases and return-to-loop)."))
         case .trustAgentHooks where !hostSupportsAgentHookTrust:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to approve hooks from CtrlX."))
         case .setAgentModelShortcuts where !hostSupportsSharedAgentModelShortcuts:
@@ -1914,6 +1918,7 @@ final public class ViewerRelayClient {
             hostSupportsRemoteWorkflowModels = sessionState.supportsRemoteWorkflowModels == true
             hostSupportsWorkflowEnhancements = sessionState.supportsWorkflowEnhancements == true
             hostSupportsPresetMaxRounds = sessionState.supportsPresetMaxRounds == true
+            hostSupportsWorkflowAcceptance = sessionState.supportsWorkflowAcceptance == true
             hostSupportsIndependentResources = sessionState.independentResources != nil
             hostSupportsResourceAuthorization = sessionState.supportsResourceAuthorization == true
             hostSupportsResourceRoomAttribution = sessionState.supportsResourceRoomAttribution == true
@@ -2745,6 +2750,7 @@ final public class ViewerRelayClient {
             hostSupportsRemoteWorkflowModels = false
             hostSupportsWorkflowEnhancements = false
             hostSupportsPresetMaxRounds = false
+            hostSupportsWorkflowAcceptance = false
             hostSupportsResourceRoomAttribution = false
             sharedReads.reset()
             readCache.reset()

@@ -40,6 +40,7 @@
         var onOpenRoomTabs: (() -> Void)?
         var onSelectUnifiedResource: ((WorkspaceRoomResourceTabID) -> Void)?
         var unifiedTabsOverride: UnifiedRoomTabsOverride?
+        var roomTabSwipe: WorkspaceRoomTabSwipeBridge?
         @Environment(RoomStore.self) private var roomStore
         @Environment(WorkspaceRoomStore.self) private var workspaceRoomStore: WorkspaceRoomStore?
         @State private var pendingMove: MoveAgentTab?
@@ -68,7 +69,8 @@
             unifiedNotesOverride: UnifiedRoomNotesOverride? = nil,
             onOpenRoomTabs: (() -> Void)? = nil,
             onSelectUnifiedResource: ((WorkspaceRoomResourceTabID) -> Void)? = nil,
-            unifiedTabsOverride: UnifiedRoomTabsOverride? = nil
+            unifiedTabsOverride: UnifiedRoomTabsOverride? = nil,
+            roomTabSwipe: WorkspaceRoomTabSwipeBridge? = nil
         ) {
             self.destination = destination
             self.onMoved = onMoved
@@ -81,6 +83,7 @@
             self.onOpenRoomTabs = onOpenRoomTabs
             self.onSelectUnifiedResource = onSelectUnifiedResource
             self.unifiedTabsOverride = unifiedTabsOverride
+            self.roomTabSwipe = roomTabSwipe
             self._initialSessionFit = initialSessionFit
             self.automaticallyFitOnEntry = automaticallyFitOnEntry
             self._initialPaneSelection = State(initialValue: .init(paneID: destination.paneSelection?.paneID))
@@ -167,7 +170,8 @@
                         unifiedNotesOverride: unifiedNotesOverride,
                         onOpenRoomTabs: onOpenRoomTabs,
                         onSelectUnifiedResource: onSelectUnifiedResource,
-                        unifiedTabsOverride: unifiedTabsOverride
+                        unifiedTabsOverride: unifiedTabsOverride,
+                        roomTabSwipe: roomTabSwipe
                     )
                     .id(workspace.recoveryID)
                 } else {
