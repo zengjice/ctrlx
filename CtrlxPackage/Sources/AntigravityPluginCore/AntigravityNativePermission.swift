@@ -1,4 +1,5 @@
 import CSQLite
+import Darwin
 import Dependencies
 import DependenciesMacros
 import Foundation
@@ -36,30 +37,70 @@ enum AntigravityNativeStepState: Sendable, Equatable {
     case pending(generation: Int, visiblePrompt: AntigravityNativePromptMatch)
 }
 
+struct AntigravityNativePermissionInspection: Sendable, Equatable {
+    let stepState: AntigravityNativeStepState?
+    let isAutoReview: Bool
+}
+
 @DependencyClient
 struct AntigravityNativePermissionClient: Sendable {
     var isAutoReview: @Sendable (AntigravityNativePermissionContext, [String]) async -> Bool = { _, _ in false }
     var isSettled: @Sendable (AntigravityNativePermissionContext) async -> Bool = { _ in false }
     var stepState: @Sendable (AntigravityNativePermissionContext, [String]) async -> AntigravityNativeStepState? = { _, _ in nil }
+    /// Optional single-open read returning both step state and auto-review
+    /// eligibility without holding a WAL connection open across calls.
+    var inspect: (@Sendable (AntigravityNativePermissionContext, [String]) async -> AntigravityNativePermissionInspection)?
 }
 
 extension AntigravityNativePermissionClient: DependencyKey {
-    static let testValue = Self(isAutoReview: { _, _ in false }, isSettled: { _ in false }, stepState: { _, _ in nil })
-    static let liveValue = Self(isAutoReview: { context, lines in
-        guard let payload = readStep(context, solePendingPermission: true) else { return false }
-        return AntigravityNativePermission.isAutoReview(payload, context: context, lines: lines)
-    }, isSettled: { context in
-        guard let payload = readStep(context) else { return false }
-        return AntigravityNativePermission.isSettled(payload, context: context)
-    }, stepState: { context, lines in
-        guard let payload = readStep(context) else { return nil }
-        return AntigravityNativePermission.stepState(payload, context: context, lines: lines)
-    })
+    static let testValue = Self(isAutoReview: { _, _ in false }, isSettled: { _ in false }, stepState: { _, _ in nil }, inspect: nil)
+    static let liveValue: Self = liveMeasured(onOpen: nil)
 
-    private static func readStep(_ context: AntigravityNativePermissionContext, solePendingPermission: Bool = false) -> Data? {
+    /// Opens `conversations/<id>.db` for a single read and closes it before returning
+    /// so WAL-mode `SQLITE_LOCK_SHARED` never blocks Antigravity's exclusive locks.
+    static func liveMeasured(onOpen: (@Sendable () -> Void)?) -> Self {
+        Self(
+            isAutoReview: { context, lines in
+                guard let read = readStep(context, includePendingCount: true, onOpen: onOpen), read.solePendingPermission else { return false }
+                return AntigravityNativePermission.isAutoReview(read.payload, context: context, lines: lines)
+            },
+            isSettled: { context in
+                guard let read = readStep(context, includePendingCount: false, onOpen: onOpen) else { return false }
+                return AntigravityNativePermission.isSettled(read.payload, context: context)
+            },
+            stepState: { context, lines in
+                guard let read = readStep(context, includePendingCount: false, onOpen: onOpen) else { return nil }
+                return AntigravityNativePermission.stepState(read.payload, context: context, lines: lines)
+            },
+            inspect: { context, lines in
+                guard let read = readStep(context, includePendingCount: true, onOpen: onOpen) else {
+                    return AntigravityNativePermissionInspection(stepState: nil, isAutoReview: false)
+                }
+                let state = AntigravityNativePermission.stepState(read.payload, context: context, lines: lines)
+                let autoReview = read.solePendingPermission
+                    && AntigravityNativePermission.isAutoReview(read.payload, context: context, lines: lines)
+                return AntigravityNativePermissionInspection(stepState: state, isAutoReview: autoReview)
+            }
+        )
+    }
+
+    private struct StepReadResult {
+        let payload: Data
+        let solePendingPermission: Bool
+    }
+
+    private static func readStep(
+        _ context: AntigravityNativePermissionContext,
+        includePendingCount: Bool,
+        onOpen: (@Sendable () -> Void)?
+    ) -> StepReadResult? {
+        var info = stat()
+        guard stat(context.database.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        onOpen?()
         var database: OpaquePointer?
         // As with native state reads, SQLite needs WAL shared-memory access.
-        // Open an existing database and prohibit writes before querying it.
+        // Open an existing database and prohibit writes before querying it, then
+        // close immediately on return so WAL shared locks never outlive the read.
         guard sqlite3_open_v2(context.database.path, &database, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let database else {
             if let database {
                 sqlite3_close(database)
@@ -70,8 +111,8 @@ extension AntigravityNativePermissionClient: DependencyKey {
         _ = sqlite3_busy_timeout(database, 250)
         guard sqlite3_exec(database, "PRAGMA query_only=ON", nil, nil, nil) == SQLITE_OK else { return nil }
         var statement: OpaquePointer?
-        let query = "SELECT status,step_payload FROM steps WHERE idx=? AND step_type=132 AND step_format=0 AND length(step_payload)<=4194304"
-            + (solePendingPermission ? " AND (SELECT count(*) FROM steps WHERE step_type=132 AND status=9)=1" : "")
+        let pendingColumn = includePendingCount ? ", (SELECT count(*) FROM steps WHERE step_type=132 AND status=9)" : ""
+        let query = "SELECT status,step_payload\(pendingColumn) FROM steps WHERE idx=? AND step_type=132 AND step_format=0 AND length(step_payload)<=4194304"
         guard sqlite3_prepare_v2(database, query, -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
         defer { sqlite3_finalize(statement) }
         guard
@@ -80,7 +121,8 @@ extension AntigravityNativePermissionClient: DependencyKey {
             let bytes = sqlite3_column_blob(statement, 1) else { return nil }
         let payload = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 1)))
         guard let status = UInt64(exactly: sqlite3_column_int64(statement, 0)), AntigravityNativePermission.status(payload) == status else { return nil }
-        return payload
+        let solePending = includePendingCount ? sqlite3_column_int64(statement, 2) == 1 : false
+        return StepReadResult(payload: payload, solePendingPermission: solePending)
     }
 }
 

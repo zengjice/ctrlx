@@ -1,11 +1,183 @@
-import CtrlxServerCore
-import CtrlxServerWorkflows
 import CtrlxCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import CtrlxServerCore
+import CtrlxServerWorkflows
+import Darwin
 import Dependencies
 import Foundation
 import Logging
+
+/// Exponential retry backoff (`2 → 4 → 8 → 16 → 30s`) for non-blocking
+/// recovery descriptor lookup failures after identity verification succeeds.
+package struct RecoveryDescriptorRetryBackoff: Sendable {
+    package struct Entry: Equatable, Sendable {
+        package let source: AgentForkSource
+        package let runtimeID: String
+        package let failureCount: Int
+        package let retryAfter: ContinuousClock.Instant
+        package let lastError: String
+    }
+
+    private var entries: [UUID: Entry] = [:]
+
+    package init() { }
+
+    package static func delay(forFailureCount count: Int) -> Duration {
+        switch count {
+        case ...1: .seconds(2)
+        case 2: .seconds(4)
+        case 3: .seconds(8)
+        case 4: .seconds(16)
+        default: .seconds(30)
+        }
+    }
+
+    package func activeFailure(
+        paneID: UUID,
+        source: AgentForkSource,
+        runtimeID: String,
+        now: ContinuousClock.Instant
+    ) -> Entry? {
+        guard
+            let entry = entries[paneID],
+            entry.source == source,
+            entry.runtimeID == runtimeID,
+            now < entry.retryAfter else {
+            return nil
+        }
+        return entry
+    }
+
+    @discardableResult
+    package mutating func recordFailure(
+        paneID: UUID,
+        source: AgentForkSource,
+        runtimeID: String,
+        error: String,
+        now: ContinuousClock.Instant
+    ) -> Entry {
+        let nextCount: Int
+        if let existing = entries[paneID], existing.source == source, existing.runtimeID == runtimeID {
+            nextCount = existing.failureCount + 1
+        } else {
+            nextCount = 1
+        }
+        let entry = Entry(
+            source: source,
+            runtimeID: runtimeID,
+            failureCount: nextCount,
+            retryAfter: now.advanced(by: Self.delay(forFailureCount: nextCount)),
+            lastError: error
+        )
+        entries[paneID] = entry
+        return entry
+    }
+
+    package mutating func clear(paneID: UUID) {
+        entries.removeValue(forKey: paneID)
+    }
+
+    package mutating func retainOnly(paneIDs: Set<UUID>) {
+        entries = entries.filter { paneIDs.contains($0.key) }
+    }
+
+    package func entry(for paneID: UUID) -> Entry? {
+        entries[paneID]
+    }
+}
+
+/// Stat-validated role-list cache scoped to workspace recovery capture paths.
+/// Preserves `OrbieStore` and `OrbiterStore` validation, migration, and error semantics.
+package struct RecoveryRoleListCache: Sendable {
+    package enum FileStamp: Equatable, Sendable {
+        case missing
+        case present(device: dev_t, inode: ino_t, size: off_t, mtimeSec: Int, mtimeNsec: Int, ctimeSec: Int, ctimeNsec: Int)
+        case unreadable
+
+        static func read(path: String) -> Self {
+            var info = stat()
+            guard stat(path, &info) == 0 else {
+                return errno == ENOENT ? .missing : .unreadable
+            }
+            return .present(
+                device: info.st_dev,
+                inode: info.st_ino,
+                size: info.st_size,
+                mtimeSec: info.st_mtimespec.tv_sec,
+                mtimeNsec: info.st_mtimespec.tv_nsec,
+                ctimeSec: info.st_ctimespec.tv_sec,
+                ctimeNsec: info.st_ctimespec.tv_nsec
+            )
+        }
+    }
+
+    package struct StampSnapshot: Equatable, Sendable {
+        let hostID: UUID
+        let orbiePath: String
+        let orbiterPath: String
+        let orbieStamp: FileStamp
+        let orbiterStamp: FileStamp
+    }
+
+    package enum LookupResult: Equatable, Sendable {
+        case hit(Set<AgentID>)
+        case miss(StampSnapshot?)
+    }
+
+    private struct Entry: Equatable {
+        let snapshot: StampSnapshot
+        let roles: Set<AgentID>
+    }
+
+    private var cached: Entry?
+    package private(set) var diskLoadCount = 0
+
+    package init() { }
+
+    package func lookup(paths: CtrlxPaths, hostID: UUID) -> LookupResult {
+        let orbiePath = paths.orbieBinding.path
+        let orbiterPath = paths.orbiterIndex.path
+        let orbieStamp = FileStamp.read(path: orbiePath)
+        let orbiterStamp = FileStamp.read(path: orbiterPath)
+        guard orbieStamp != .unreadable, orbiterStamp != .unreadable else {
+            return .miss(nil)
+        }
+        let snapshot = StampSnapshot(
+            hostID: hostID,
+            orbiePath: orbiePath,
+            orbiterPath: orbiterPath,
+            orbieStamp: orbieStamp,
+            orbiterStamp: orbiterStamp
+        )
+        if let cached, cached.snapshot == snapshot {
+            return .hit(cached.roles)
+        }
+        return .miss(snapshot)
+    }
+
+    package mutating func recordDiskLoad() {
+        diskLoadCount += 1
+    }
+
+    package mutating func commit(roles: Set<AgentID>, before: StampSnapshot?) {
+        guard let before else {
+            cached = nil
+            return
+        }
+        let afterOrbie = FileStamp.read(path: before.orbiePath)
+        let afterOrbiter = FileStamp.read(path: before.orbiterPath)
+        if afterOrbie == before.orbieStamp, afterOrbiter == before.orbiterStamp {
+            cached = Entry(snapshot: before, roles: roles)
+        } else {
+            cached = nil
+        }
+    }
+
+    package mutating func clear() {
+        cached = nil
+    }
+}
 
 extension AppCoordinator {
     package func setupWorkspaceRecovery() async {
@@ -112,10 +284,37 @@ extension AppCoordinator {
             let savedPanes = Set(source.sessions.flatMap(\.windows).flatMap(\.panes).map(\.id))
             snapshot.fileTabs += source.fileTabs.filter { savedPanes.contains($0.paneID) && !livePanes.contains($0.paneID) }
         }
-        return try await captureAgentRecovery(snapshot)
+        return try await captureAgentRecovery(
+            snapshot,
+            bypassBackoff: workspaceRecovery?.isStopping == true,
+            pruneMissingPanes: true
+        )
     }
 
-    private func captureAgentRecovery(_ source: WorkspaceRecoverySnapshot) async throws -> WorkspaceRecoverySnapshot {
+    package func recoveryRoleAgentIDs(paths: CtrlxPaths, hostID: UUID) async throws -> Set<AgentID> {
+        switch recoveryRoleListCache.lookup(paths: paths, hostID: hostID) {
+        case let .hit(roles):
+            return roles
+        case let .miss(beforeSnapshot):
+            recoveryRoleListCache.recordDiskLoad()
+            do {
+                let main = try await OrbieStore(paths: paths, hostID: hostID).load()
+                let orbiters = try await OrbiterStore(paths: paths, hostID: hostID).load()
+                let roles = Set(orbiters.agents.compactMap(\.agentID) + [main.target?.agentID].compactMap { $0 })
+                recoveryRoleListCache.commit(roles: roles, before: beforeSnapshot)
+                return roles
+            } catch {
+                recoveryRoleListCache.clear()
+                throw error
+            }
+        }
+    }
+
+    package func captureAgentRecovery(
+        _ source: WorkspaceRecoverySnapshot,
+        bypassBackoff: Bool = false,
+        pruneMissingPanes: Bool = true
+    ) async throws -> WorkspaceRecoverySnapshot {
         var snapshot = source
         guard workspaceAgentDiscoveryComplete else { return snapshot }
         @Dependency(AgentSessionIdentityClient.self) var identities
@@ -144,6 +343,7 @@ extension AppCoordinator {
                     }
                     guard let state = windowManager.paneStates[pane.runtimeID] else { continue }
                     guard state.workspaceIdentity?.paneID == pane.id else {
+                        recoveryDescriptorRetryBackoff.clear(paneID: pane.id)
                         if pane.agent != nil || state.agentSession != nil {
                             WorkspaceAgentCapture.recordFailure("The persistent terminal identity could not be verified at the last capture.", in: &pane)
                         }
@@ -152,59 +352,98 @@ extension AppCoordinator {
                     let scannedPlugin = pane.agent.map { processNames[$0.pluginID] != nil } ?? true
                     if WorkspaceAgentCapture.invalidateChangedAgent(&pane, state: state, detected: detected?[pane.runtimeID], scanAvailable: detected != nil && scannedPlugin, runtimeID: identities.runtimeID) {
                         recoveryAgentDescriptors.removeValue(forKey: pane.id)
+                        recoveryDescriptorRetryBackoff.clear(paneID: pane.id)
                         await windowManager.invalidateSavedConversation(forPane: pane.runtimeID, unlessCurrent: true)?.value
                     }
                     if let identity = AgentForkSource(pane: state), let core = pluginRegistry?.core(identity.pluginID) as? any AgentSessionResuming {
                         guard
                             let candidate = detected?[pane.runtimeID],
                             let proof = await identities.currentIdentity(in: state, detected: candidate) else {
+                            recoveryDescriptorRetryBackoff.clear(paneID: pane.id)
                             WorkspaceAgentCapture.recordFailure("The Agent process identity could not be verified at the last capture.", in: &pane)
                             continue
                         }
+                        guard
+                            windowManager.paneStates[pane.runtimeID].flatMap(AgentForkSource.init(pane:)) == identity,
+                            proof.matches(pane: state, detected: candidate, runtimeID: identities.runtimeID(proof.processID)) else {
+                            recoveryDescriptorRetryBackoff.clear(paneID: pane.id)
+                            WorkspaceAgentCapture.recordFailure("The Agent process ownership could not be verified at the last capture.", in: &pane)
+                            continue
+                        }
+                        WorkspaceAgentCapture.recordIdentity(proof, in: &pane)
+                        if let cached = recoveryAgentDescriptors[pane.id], cached.source == identity, cached.runtimeID == proof.runtimeID {
+                            recoveryDescriptorRetryBackoff.clear(paneID: pane.id)
+                            WorkspaceAgentCapture.record(cached.descriptor, identity: proof, in: &pane)
+                            archivedAgentTracker.observeLivePane(state, descriptor: cached.descriptor, autoFollowTitle: autoFollowTitleState(for: state))
+                            continue
+                        }
+                        if
+                            !bypassBackoff,
+                            let activeFailure = recoveryDescriptorRetryBackoff.activeFailure(
+                                paneID: pane.id,
+                                source: identity,
+                                runtimeID: proof.runtimeID,
+                                now: recoveryClockNow()
+                            ) {
+                            WorkspaceAgentCapture.recordFailure(activeFailure.lastError, in: &pane)
+                            continue
+                        }
                         do {
+                            @Dependency(WorkspaceAgentProcessClient.self) var processes
+                            let invocation = try await processes.invocation(proof.processID, proof.runtimeID)
+                            let descriptor = try await core.recoveryDescriptor(sessionID: identity.sessionID, projectPath: identity.workingDirectory, invocation: invocation)
                             guard
                                 windowManager.paneStates[pane.runtimeID].flatMap(AgentForkSource.init(pane:)) == identity,
-                                proof.matches(pane: state, detected: candidate, runtimeID: identities.runtimeID(proof.processID)) else {
-                                throw WorkspaceRecoveryError("The Agent process ownership could not be verified at the last capture.")
+                                identities.runtimeID(proof.processID) == proof.runtimeID else {
+                                recoveryDescriptorRetryBackoff.clear(paneID: pane.id)
+                                continue
                             }
-                            WorkspaceAgentCapture.recordIdentity(proof, in: &pane)
-                            if let cached = recoveryAgentDescriptors[pane.id], cached.source == identity, cached.runtimeID == proof.runtimeID {
-                                WorkspaceAgentCapture.record(cached.descriptor, identity: proof, in: &pane)
-                                archivedAgentTracker.observeLivePane(state, descriptor: cached.descriptor, autoFollowTitle: autoFollowTitleState(for: state))
-                            } else {
-                                @Dependency(WorkspaceAgentProcessClient.self) var processes
-                                let invocation = try await processes.invocation(proof.processID, proof.runtimeID)
-                                let descriptor = try await core.recoveryDescriptor(sessionID: identity.sessionID, projectPath: identity.workingDirectory, invocation: invocation)
-                                guard
-                                    windowManager.paneStates[pane.runtimeID].flatMap(AgentForkSource.init(pane:)) == identity,
-                                    identities.runtimeID(proof.processID) == proof.runtimeID else { continue }
-                                recoveryAgentDescriptors[pane.id] = (identity, proof.runtimeID, descriptor)
-                                archivedAgentTracker.observeLivePane(state, descriptor: descriptor, autoFollowTitle: autoFollowTitleState(for: state))
-                                WorkspaceAgentCapture.record(descriptor, identity: proof, in: &pane)
-                            }
+                            recoveryAgentDescriptors[pane.id] = (identity, proof.runtimeID, descriptor)
+                            recoveryDescriptorRetryBackoff.clear(paneID: pane.id)
+                            archivedAgentTracker.observeLivePane(state, descriptor: descriptor, autoFollowTitle: autoFollowTitleState(for: state))
+                            WorkspaceAgentCapture.record(descriptor, identity: proof, in: &pane)
                         } catch is CancellationError {
                             throw CancellationError()
                         } catch let error as AgentResumeConfigurationError where error.blocksManualResume {
                             recoveryAgentDescriptors.removeValue(forKey: pane.id)
+                            recoveryDescriptorRetryBackoff.clear(paneID: pane.id)
                             WorkspaceAgentCapture.recordManualResumeBlocked(error.localizedDescription, in: &pane)
                         } catch {
-                            // Native history can appear after SessionStart. A failed
-                            // read must be retried by the next checkpoint.
+                            // Native history can appear after SessionStart. Retry with
+                            // bounded backoff while periodic checkpoints run.
+                            if
+                                windowManager.paneStates[pane.runtimeID].flatMap(AgentForkSource.init(pane:)) == identity,
+                                identities.runtimeID(proof.processID) == proof.runtimeID {
+                                recoveryDescriptorRetryBackoff.recordFailure(
+                                    paneID: pane.id,
+                                    source: identity,
+                                    runtimeID: proof.runtimeID,
+                                    error: error.localizedDescription,
+                                    now: recoveryClockNow()
+                                )
+                            } else {
+                                recoveryDescriptorRetryBackoff.clear(paneID: pane.id)
+                            }
                             WorkspaceAgentCapture.recordFailure(error.localizedDescription, in: &pane)
                         }
                     } else if state.agentSession != nil {
+                        recoveryDescriptorRetryBackoff.clear(paneID: pane.id)
                         WorkspaceAgentCapture.recordFailure("The Agent conversation or recovery capability could not be verified at the last capture.", in: &pane)
                     } else if pane.agent != nil || detected?[pane.runtimeID] != nil {
+                        recoveryDescriptorRetryBackoff.clear(paneID: pane.id)
                         WorkspaceAgentCapture.recordFailure("Agent discovery was incomplete at the last capture.", in: &pane)
+                    } else {
+                        recoveryDescriptorRetryBackoff.clear(paneID: pane.id)
                     }
                 }
             }
         }
+        if pruneMissingPanes {
+            recoveryDescriptorRetryBackoff.retainOnly(paneIDs: Set(capturedPanes.keys))
+        }
         do {
             if let roleRecovery = agentRoleRecovery, let paths = ctrlxPaths, let hostID = agentRuntimeCatalog?.hostID {
-                let main = try await OrbieStore(paths: paths, hostID: hostID).load()
-                let orbiters = try await OrbiterStore(paths: paths, hostID: hostID).load()
-                let roles = Set(orbiters.agents.compactMap(\.agentID) + [main.target?.agentID].compactMap { $0 })
+                let roles = try await recoveryRoleAgentIDs(paths: paths, hostID: hostID)
                 for pane in capturedPanes.values {
                     let id = AgentID(hostID: hostID, paneID: pane.id)
                     if roles.contains(id) {
@@ -229,9 +468,7 @@ extension AppCoordinator {
     private func captureRolesBeforeClose() async {
         guard let roleRecovery = agentRoleRecovery, let paths = ctrlxPaths, let hostID = agentRuntimeCatalog?.hostID else { return }
         do {
-            let main = try await OrbieStore(paths: paths, hostID: hostID).load()
-            let orbiters = try await OrbiterStore(paths: paths, hostID: hostID).load()
-            let roles = Set(orbiters.agents.compactMap(\.agentID) + [main.target?.agentID].compactMap { $0 })
+            let roles = try await recoveryRoleAgentIDs(paths: paths, hostID: hostID)
             guard !roles.isEmpty else { return }
             let live = try await tmuxService.workspaceRecoveryClient().capture()
             var source = WorkspaceRecoverySnapshot(hostID: hostID, bootID: "role-capture", serverID: live.serverID)
@@ -247,7 +484,7 @@ extension AppCoordinator {
                     }
                 }
             }
-            _ = try await captureAgentRecovery(source)
+            _ = try await captureAgentRecovery(source, bypassBackoff: true, pruneMissingPanes: false)
         } catch { Logger(label: "com.jicezeng.ctrlx.orbie").error("Could not capture role evidence before closing: \(error.localizedDescription)") }
     }
 

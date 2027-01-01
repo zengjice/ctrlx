@@ -85,6 +85,8 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     var lsEndpointsByPane: [String: [RegisteredLSEndpoint]] = [:]
     private var lsEndpointOrder: UInt64 = 0
     private let pluginVersion: String?
+    private let summaryHierarchyCache: AntigravitySummaryHierarchyCache
+    private let nativeReplyCache: AntigravityNativeReplyCache
     var settings = AntigravitySettings()
     var settingsLoadError: String?
     var command = "agy"
@@ -320,99 +322,12 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     /// Detects non-top-level Antigravity conversations (subagents / Best-of-N arms)
     /// via native summary metadata or live kernel presence lock contradiction on the
     /// sending process so they never hijack pane bindings, LS endpoints, or pending Stops.
-    static func summaryMarksNonTopLevel(databasePath: String, conversationID: String) -> Bool {
-        var info = stat()
-        guard lstat(databasePath, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return false }
-        var handle: OpaquePointer?
-        var openStatus = sqlite3_open_v2(databasePath, &handle, SQLITE_OPEN_READWRITE, nil)
-        if openStatus != SQLITE_OK {
-            if let handle {
-                sqlite3_close(handle)
-            }
-            handle = nil
-            openStatus = sqlite3_open_v2(databasePath, &handle, SQLITE_OPEN_READONLY, nil)
-        }
-        guard openStatus == SQLITE_OK, let handle else {
-            if let handle {
-                sqlite3_close(handle)
-            }
-            return false
-        }
-        defer { sqlite3_close(handle) }
-        sqlite3_busy_timeout(handle, 50)
-        guard sqlite3_exec(handle, "PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;", nil, nil, nil) == SQLITE_OK else {
-            return false
-        }
-
-        let candidateSet: Set<String> = [
-            "parent_conversation_id",
-            "spawner_conversation_id",
-            "nesting_depth",
-            "non_top_level",
-            "battle_id",
-        ]
-        var availableColumns: [String] = []
-        do {
-            var infoStmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, "PRAGMA table_info(conversation_summaries);", -1, &infoStmt, nil) == SQLITE_OK, let infoStmt else {
-                return false
-            }
-            defer { sqlite3_finalize(infoStmt) }
-            while sqlite3_step(infoStmt) == SQLITE_ROW {
-                if let namePtr = sqlite3_column_text(infoStmt, 1) {
-                    let name = String(cString: namePtr)
-                    if candidateSet.contains(name) {
-                        availableColumns.append(name)
-                    }
-                }
-            }
-        }
-        guard !availableColumns.isEmpty else { return false }
-
-        let sql = "SELECT \(availableColumns.joined(separator: ", ")) FROM conversation_summaries WHERE LOWER(conversation_id) = LOWER(?)"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return false
-        }
-        defer { sqlite3_finalize(stmt) }
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        guard conversationID.withCString({ sqlite3_bind_text(stmt, 1, $0, -1, transient) }) == SQLITE_OK else {
-            return false
-        }
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return false }
-
-        for (index, column) in availableColumns.enumerated() {
-            let col = Int32(index)
-            let type = sqlite3_column_type(stmt, col)
-            guard type != SQLITE_NULL else { continue }
-            switch column {
-            case "parent_conversation_id",
-                 "spawner_conversation_id",
-                 "battle_id":
-                if let ptr = sqlite3_column_text(stmt, col) {
-                    let value = String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !value.isEmpty {
-                        return true
-                    }
-                }
-            default:
-                if type == SQLITE_INTEGER {
-                    if sqlite3_column_int64(stmt, col) > 0 {
-                        return true
-                    }
-                } else if type == SQLITE_FLOAT {
-                    if sqlite3_column_double(stmt, col) > 0 {
-                        return true
-                    }
-                } else if let ptr = sqlite3_column_text(stmt, col) {
-                    let value = String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if value == "true" || value == "yes" || (Int(value) ?? 0) > 0 {
-                        return true
-                    }
-                }
-            }
-        }
-        return false
+    static func summaryMarksNonTopLevel(
+        databasePath: String,
+        conversationID: String,
+        cache: AntigravitySummaryHierarchyCache = .shared
+    ) -> Bool {
+        cache.isNonTopLevel(databasePath: databasePath, conversationID: conversationID)
     }
 
     private enum IngressConversationDisposition {
@@ -929,6 +844,20 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     public init(sidecar: any PluginCore, pluginVersion: String? = nil) {
         self.sidecar = sidecar
         self.pluginVersion = pluginVersion
+        self.summaryHierarchyCache = .shared
+        self.nativeReplyCache = .shared
+    }
+
+    init(
+        sidecar: any PluginCore,
+        pluginVersion: String? = nil,
+        summaryHierarchyCache: AntigravitySummaryHierarchyCache,
+        nativeReplyCache: AntigravityNativeReplyCache
+    ) {
+        self.sidecar = sidecar
+        self.pluginVersion = pluginVersion
+        self.summaryHierarchyCache = summaryHierarchyCache
+        self.nativeReplyCache = nativeReplyCache
     }
 
     public func initialize(_ env: PluginEnv, host: any PluginHost) async throws {
@@ -1234,6 +1163,8 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         }
         supersededStops.removeAll()
         await chatHistory.clear()
+        summaryHierarchyCache.clear()
+        nativeReplyCache.clear()
         await sidecar.shutdown()
     }
 

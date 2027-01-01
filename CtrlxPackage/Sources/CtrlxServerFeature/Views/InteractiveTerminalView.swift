@@ -924,15 +924,34 @@
             let mouseModeActive: Bool
         }
 
+        private struct URLUnderlineDescriptor: Equatable {
+            let frame: CGRect
+            let isFileLink: Bool
+        }
+
         /// OSC 8 hyperlink payload cache, mirrored from SwiftTerm cells before
         /// we clear them to suppress SwiftTerm's own dashed underline rendering.
         /// See `TerminalPayloadCache` for the full rationale.
         private let payloadCache = TerminalPayloadCache()
-        private static let urlUnderlineRefreshInterval = Duration.milliseconds(100)
+        private static let urlUnderlineRefreshInterval = Duration.milliseconds(250)
         private var urlContentGeneration: UInt64 = 0
         private var renderedURLContentGeneration: UInt64?
         private var renderedURLLayoutSignature: URLUnderlineLayoutSignature?
+        private var renderedURLUnderlineDescriptors: [URLUnderlineDescriptor] = []
         private var urlUnderlineUpdateTask: Task<Void, Never>?
+
+        /// Testable window-visibility predicate for URL/file-link underline refreshes.
+        var isWindowVisibleForURLUnderlines: @MainActor (NSWindow) -> Bool = {
+            $0.occlusionState.contains(.visible) && !$0.isMiniaturized
+        }
+
+        private(set) var urlUnderlineRefreshCount = 0
+        private(set) var urlUnderlineLayerRebuildCount = 0
+
+        private var isVisibleForURLUnderlines: Bool {
+            guard !isEffectivelyHidden, let window else { return false }
+            return isWindowVisibleForURLUnderlines(window)
+        }
 
         /// ANSI base colors used when copying terminal content as rich text.
         /// Updated together with SwiftTerm by `applyTheme(_:)`.
@@ -1104,6 +1123,7 @@
                 if isHidden {
                     isHidden = false
                 }
+                scheduleURLUnderlineUpdate()
                 return
             }
 
@@ -1111,6 +1131,7 @@
             isFocused = false
             scrollOverlay?.cancelContentClick()
             cancelQuestionCheck()
+            cancelURLUnderlineUpdate()
 
             if isHidden {
                 return
@@ -1274,6 +1295,7 @@
                 pendingFocusRestoration = false
                 cancelVoiceInputPress()
                 cancelQuestionCheck()
+                cancelURLUnderlineUpdate()
                 return
             }
 
@@ -1336,6 +1358,35 @@
                     self?.isFocused = false
                 }
             })
+
+            // Pause underline scans while the window is occluded or minimized, and
+            // catch up once visible again.
+            for name in [
+                NSWindow.didChangeOcclusionStateNotification,
+                NSWindow.didMiniaturizeNotification,
+                NSWindow.didDeminiaturizeNotification,
+            ] {
+                windowObservers.append(NotificationCenter.default.addObserver(
+                    forName: name,
+                    object: window,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.handleURLUnderlineVisibilityChanged()
+                    }
+                })
+            }
+            handleURLUnderlineVisibilityChanged()
+        }
+
+        override func viewDidHide() {
+            super.viewDidHide()
+            cancelURLUnderlineUpdate()
+        }
+
+        override func viewDidUnhide() {
+            super.viewDidUnhide()
+            scheduleURLUnderlineUpdate()
         }
 
         // MARK: - Copy Support
@@ -2172,6 +2223,7 @@
         /// repaints immediately. In practice TUIs always redraw when toggling
         /// mouse tracking, so the latency isn't user-visible.
         private func updateURLUnderlinesIfNeeded() {
+            guard isVisibleForURLUnderlines else { return }
             let terminal = terminalView.getTerminal()
             let signature = currentURLUnderlineLayoutSignature
             let contentNeedsRefresh = renderedURLContentGeneration != urlContentGeneration
@@ -2180,65 +2232,91 @@
             lastMouseGridPosition = nil
             renderedURLContentGeneration = urlContentGeneration
             renderedURLLayoutSignature = signature
+            urlUnderlineRefreshCount += 1
+
+            var descriptors: [URLUnderlineDescriptor] = []
+            if cellSize.width > 0, cellSize.height > 0 {
+                if onOpenPath != nil {
+                    let start = terminal.buffer.yDisp
+                    let links = currentFileLinks()
+                    for span in links.flatMap(\.spans) where (start..<(start + terminal.rows)).contains(span.row) {
+                        let frame = CGRect(
+                            x: CGFloat(span.columns.lowerBound) * cellSize.width - horizontalOffset,
+                            y: terminalView.frame.height - CGFloat(span.row - start + 1) * cellSize.height,
+                            width: CGFloat(span.columns.count) * cellSize.width,
+                            height: 1
+                        )
+                        descriptors.append(URLUnderlineDescriptor(frame: frame, isFileLink: true))
+                    }
+                }
+                if !isMouseModeActive {
+                    urlRowCache.retainViewportRows(in: 0..<terminal.rows)
+                    let closures = urlClosures(for: terminal)
+                    for row in 0..<terminal.rows {
+                        guard let line = terminal.getLine(row: row) else { continue }
+                        let urls = urlRowCache.urls(
+                            forViewportRow: row,
+                            absoluteRow: terminal.buffer.yDisp + row,
+                            line: line,
+                            cols: terminal.cols
+                        ) {
+                            TerminalURLDetector.detectURLs(
+                                row: row,
+                                cols: terminal.cols,
+                                lineText: closures.lineText,
+                                cellPayload: closures.cellPayload
+                            )
+                        }
+                        for url in urls {
+                            let frame = CGRect(
+                                x: CGFloat(url.startCol) * cellSize.width - horizontalOffset,
+                                y: terminalView.frame.height - CGFloat(row + 1) * cellSize.height,
+                                width: CGFloat(url.endCol - url.startCol) * cellSize.width,
+                                height: 2
+                            )
+                            descriptors.append(URLUnderlineDescriptor(frame: frame, isFileLink: false))
+                        }
+                    }
+                }
+            }
+
+            if descriptors == renderedURLUnderlineDescriptors, urlUnderlineLayers.count == descriptors.count {
+                return
+            }
+
+            renderedURLUnderlineDescriptors = descriptors
+            urlUnderlineLayerRebuildCount += 1
 
             for layer in urlUnderlineLayers {
                 layer.removeFromSuperlayer()
             }
-            urlUnderlineLayers.removeAll()
+            urlUnderlineLayers.removeAll(keepingCapacity: true)
+            guard !descriptors.isEmpty else { return }
 
-            guard cellSize.width > 0, cellSize.height > 0 else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             defer { CATransaction.commit() }
-            if onOpenPath != nil {
-                let start = terminal.buffer.yDisp
-                let links = currentFileLinks()
-                for span in links.flatMap(\.spans) where (start..<(start + terminal.rows)).contains(span.row) {
-                    let underline = CALayer()
-                    underline.backgroundColor = NSColor.linkColor.withAlphaComponent(0.6).cgColor
-                    underline.frame = CGRect(
-                        x: CGFloat(span.columns.lowerBound) * cellSize.width - horizontalOffset,
-                        y: terminalView.frame.height - CGFloat(span.row - start + 1) * cellSize.height,
-                        width: CGFloat(span.columns.count) * cellSize.width,
-                        height: 1
-                    )
-                    terminalView.layer?.addSublayer(underline)
-                    urlUnderlineLayers.append(underline)
-                }
+            let fileLinkColor = NSColor.linkColor.withAlphaComponent(0.6).cgColor
+            let webLinkColor = NSColor.linkColor.withAlphaComponent(0.9).cgColor
+            for descriptor in descriptors {
+                let underline = CALayer()
+                underline.backgroundColor = descriptor.isFileLink ? fileLinkColor : webLinkColor
+                underline.frame = descriptor.frame
+                terminalView.layer?.addSublayer(underline)
+                urlUnderlineLayers.append(underline)
             }
-            if isMouseModeActive {
-                return
-            }
-            urlRowCache.retainViewportRows(in: 0..<terminal.rows)
+        }
 
-            let closures = urlClosures(for: terminal)
-            for row in 0..<terminal.rows {
-                guard let line = terminal.getLine(row: row) else { continue }
-                let urls = urlRowCache.urls(
-                    forViewportRow: row,
-                    absoluteRow: terminal.buffer.yDisp + row,
-                    line: line,
-                    cols: terminal.cols
-                ) {
-                    TerminalURLDetector.detectURLs(
-                        row: row,
-                        cols: terminal.cols,
-                        lineText: closures.lineText,
-                        cellPayload: closures.cellPayload
-                    )
-                }
-                for url in urls {
-                    let x = CGFloat(url.startCol) * cellSize.width - horizontalOffset
-                    // Position underline near cell bottom (NSView: origin at bottom-left)
-                    let y = terminalView.frame.height - CGFloat(row + 1) * cellSize.height
-                    let width = CGFloat(url.endCol - url.startCol) * cellSize.width
+        private func cancelURLUnderlineUpdate() {
+            urlUnderlineUpdateTask?.cancel()
+            urlUnderlineUpdateTask = nil
+        }
 
-                    let underline = CALayer()
-                    underline.backgroundColor = NSColor.linkColor.withAlphaComponent(0.9).cgColor
-                    underline.frame = CGRect(x: x, y: y, width: width, height: 2)
-                    terminalView.layer?.addSublayer(underline)
-                    urlUnderlineLayers.append(underline)
-                }
+        func handleURLUnderlineVisibilityChanged() {
+            if isVisibleForURLUnderlines {
+                scheduleURLUnderlineUpdate()
+            } else {
+                cancelURLUnderlineUpdate()
             }
         }
 
@@ -2248,6 +2326,10 @@
         private func scheduleURLUnderlineUpdate(contentChanged: Bool = false) {
             if contentChanged {
                 urlContentGeneration &+= 1
+            }
+            guard isVisibleForURLUnderlines else {
+                cancelURLUnderlineUpdate()
+                return
             }
             guard urlUnderlineUpdateTask == nil else { return }
             let contentNeedsRefresh = renderedURLContentGeneration != urlContentGeneration

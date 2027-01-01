@@ -87,6 +87,10 @@ final package class LocalPaneStreamDelivery {
         worker = Task { await self.drain() }
     }
 
+    package var isActivated: Bool {
+        activated
+    }
+
     package func activate() {
         activated = true
         start()
@@ -140,9 +144,9 @@ final package class LocalPaneStreamDelivery {
     }
 }
 
-extension PaneStreamManager {
+package extension PaneStreamManager {
     @MainActor
-    package func subscribeLocal(
+    func subscribeLocal(
         paneId: String, target: String, expectedWorkspacePane: WorkspacePaneIdentity?,
         onData: @escaping @MainActor @Sendable (Data) -> Bool,
         onDimensionChange: @escaping @MainActor @Sendable (Int, Int) -> Void,
@@ -165,7 +169,11 @@ extension PaneStreamManager {
         return result
     }
 
-    package func activateLocalSubscription(_ id: UUID) {
-        localDeliveries[id]?.activate()
+    func activateLocalSubscription(_ id: UUID) {
+        if let delivery = localDeliveries[id] {
+            delivery.activate()
+        } else if let failed = pendingFailedLocalDeliveries.removeValue(forKey: id) {
+            failed.activate()
+        }
     }
 }
