@@ -2141,10 +2141,7 @@
                     .accessibilityIdentifier("room-row-new-note-\(host.id)-\(session.sessionName)")
                 }
             }
-            .modifier(RoomWorktreeStatusModifier(
-                repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [],
-                paths: Set(session.windows.flatMap(\.panes).compactMap(\.gitWorktreePath))
-            ))
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, 16)
             .padding(.bottom, 16)
             .overlay(alignment: .leading) {
@@ -2306,8 +2303,6 @@
                     } else if hasAlert {
                         EmptyView()
                     } else if hasContent {
-                        WorktreeStatusButton(repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [])
-                            .moveDisabled(true)
                         if let overview = roomStore.usageOverview(for: host.id), !overview.isEmpty {
                             UsageOverviewView(overview: overview)
                                 .moveDisabled(true)

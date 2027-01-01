@@ -2032,28 +2032,12 @@ old Viewers ignore them, and no new command or Relay change is required.
 `RoomStore` scopes this metadata by Host pair ID and clears it on downgrade
 or disconnect. Viewers never inspect those paths on their own filesystem.
 
-Mac local/Viewer sidebars and the iOS session list show a compact status button
-at the trailing edge of each session: an orange branch for pending commits, a
-secondary checkmark when all selected worktrees are in their own local base,
-or a dash when comparison is unavailable. Sessions without Git metadata omit
-the button. Mac hovering shows the status/count without increasing row height;
-iOS keeps a 44-point tap target within the session row. These buttons are
-independent of configured sidebar fields and notification state.
-A session's terminal panes select worktrees by their current directory, including
-ordinary repositories' primary checkouts. Non-Git paths contribute no status;
-sessions with only those paths omit the icon. Several panes in one worktree count
-it once. Different worktrees and repositories compare independently. Any pending
-worktree takes icon priority, with a tooltip note if other comparisons are
-unavailable; without pending commits, any unavailable comparison takes priority
-over the merged checkmark. The detail list names each repository's base.
-Session status buttons list only worktrees referenced by terminal panes across
-that session's tabs, with each worktree shown once. The Host section's Worktrees
-entry shows the complete repository list and remains available when everything
-is merged. The local Mac Git page's Worktrees entry shows its complete associated
-repository. Mac uses a popover and iOS a sheet; their contents follow
-incoming snapshots. A missing comparison shows its reason instead of claiming
-that the branch is merged. “No commits pending merge” is not a clean-worktree or
-safe-to-delete assertion.
+The Mac sidebar/Git-tab and iOS session-list Worktrees status browser UI
+controls (`WorktreeStatusButton`, `RoomWorktreeStatusModifier`, and
+`WorktreeStatusList`) have been removed. Host-side scanning (including visible
+local Git-tab directory registration via `MirrorWindowManager.trackGitDirectory`),
+`SessionStateMessage.worktreeRepositories` synchronization, `RoomStore`
+storage, and `WorktreeStatusSelection` remain intact.
 
 ## Shared Viewer services (Mac and iOS)
 

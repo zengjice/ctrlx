@@ -98,7 +98,6 @@ struct RemoteHostSidebarSection: View {
                         .foregroundStyle(.orange)
                         .accessibilityIdentifier("relay-access-restriction")
                 } else if hasContent {
-                    WorktreeStatusButton(repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [])
                     // The remote host's cross-session usage rollup (issue #598),
                     // from its SessionStateMessage — same collapsible cell the
                     // local section and the iOS list show.
@@ -370,10 +369,6 @@ struct RemoteRoomSidebarButton: View {
                 RoomProgressAccessibilityProxy(progress: data.progress)
             }
         }
-        .modifier(RoomWorktreeStatusModifier(
-            repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [],
-            paths: Set(session.windows.flatMap(\.panes).compactMap(\.gitWorktreePath))
-        ))
         .modifier(DescriptionEditingModifier(
             sessionName: session.sessionName,
             currentDescription: data.customDescription,

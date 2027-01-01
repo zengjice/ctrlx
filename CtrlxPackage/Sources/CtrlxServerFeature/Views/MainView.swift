@@ -2580,7 +2580,6 @@ public struct MainView: View {
         let isExpanded = settings.isSidebarHostExpanded("local")
         return Section {
             if isExpanded {
-                WorktreeStatusButton(repositories: windowManager.worktreeRepositories)
                 // Host's own cross-session usage rollup (issue #598), collapsed to
                 // the "Today" line until the disclosure chevron expands it.
                 if let overview = coordinator.usageOverview, !overview.isEmpty {
@@ -2960,10 +2959,6 @@ public struct MainView: View {
             }
         }
         .id(usesScrollID ? session.sessionName : renameKey)
-        .modifier(RoomWorktreeStatusModifier(
-            repositories: windowManager.worktreeRepositories,
-            paths: Set(session.windows.flatMap(\.panes).compactMap { paneStates[$0.paneId]?.gitWorktreePath })
-        ))
         .modifier(DescriptionEditingModifier(
             sessionName: session.sessionName,
             currentDescription: data.customDescription,
