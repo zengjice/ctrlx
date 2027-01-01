@@ -57,6 +57,24 @@ final class IOSFileBrowserWorkspaceStore {
         workspaces[Key(hostID: hostID, sessionName: sessionName)]
     }
 
+    @discardableResult
+    func adopt(_ file: HostFileTab, hostID: String, selectedFile: String? = nil) -> FileBrowserTab {
+        let key = Key(hostID: hostID, sessionName: file.sessionName)
+        let workspace: IOSFileBrowserWorkspace
+        if let existing = workspaces[key] {
+            workspace = existing
+        } else {
+            workspace = IOSFileBrowserWorkspace()
+            workspaces[key] = workspace
+        }
+        let tab = workspace.adopt(file)
+        if let selectedFile {
+            tab.selectedFile = selectedFile
+        }
+        tab.lastSelectedAt = Date()
+        return tab
+    }
+
     func prepareForEntry(_ workspace: IOSFileBrowserWorkspace, restoresSelection: Bool) {
         guard !restoresSelection else { return }
         workspace.selectedID = nil

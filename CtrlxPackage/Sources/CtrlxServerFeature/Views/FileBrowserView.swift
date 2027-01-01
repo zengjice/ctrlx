@@ -54,6 +54,11 @@ struct OpenFileTab: Identifiable, Equatable {
     var isDeleted: Bool
     var origin: FileTabOrigin?
     var isDirectory: Bool
+    /// Frozen source attribution captured when the tab is opened so later tmux pane switches
+    /// never move a private open file tab into another unified Room.
+    var sourcePaneID: String?
+    var sourcePaneUUID: UUID?
+    var sourceRoomID: UUID?
 
     init(
         id: UUID = UUID(),
@@ -61,7 +66,10 @@ struct OpenFileTab: Identifiable, Equatable {
         directoryPath: String,
         isDeleted: Bool = false,
         origin: FileTabOrigin? = nil,
-        isDirectory: Bool = false
+        isDirectory: Bool = false,
+        sourcePaneID: String? = nil,
+        sourcePaneUUID: UUID? = nil,
+        sourceRoomID: UUID? = nil
     ) {
         self.id = id
         self.path = path
@@ -69,6 +77,9 @@ struct OpenFileTab: Identifiable, Equatable {
         self.isDeleted = isDeleted
         self.origin = origin
         self.isDirectory = isDirectory
+        self.sourcePaneID = sourcePaneID
+        self.sourcePaneUUID = sourcePaneUUID
+        self.sourceRoomID = sourceRoomID
     }
 
     var name: String {
@@ -422,16 +433,19 @@ final class RoomFileTabsState {
         isGitSelected = true
     }
 
-    /// Apply the default position once on creation; later drag order is retained.
+    /// Apply the default position once on creation, keeping the Files tab inside the
+    /// automatic Files group rather than jumping ahead of terminal windows.
     func placeNewHumanFilesTab(_ id: UUID) {
         let payload = TabDragPayload.file(id)
-        let files = tabOrder.filter { tab in
-            guard case let .file(fileID) = tab, fileID != id, let file = directoryTabs[fileID] else { return false }
-            return file.sourcePaneID == nil && manualTabGroups[tab] == nil && sharedManualTabGroups[tab] == nil
-        } + [payload]
-        let members = Set(files)
-        tabOrder.removeAll { members.contains($0) }
-        tabOrder.insert(contentsOf: files, at: tabOrder.first == .git ? 1 : 0)
+        tabOrder.removeAll { $0 == payload }
+        if let lastUngroupedFileIndex = tabOrder.lastIndex(where: { tab in
+            guard case .file = tab else { return false }
+            return manualTabGroups[tab] == nil && sharedManualTabGroups[tab] == nil
+        }) {
+            tabOrder.insert(payload, at: lastUngroupedFileIndex + 1)
+        } else {
+            tabOrder.append(payload)
+        }
     }
 
     func closeGit() {
@@ -596,7 +610,9 @@ final class RoomFileTabsState {
                 url: URL(string: value.url) ?? URL(staticString: "about:blank"),
                 displayTitle: "\(value.title.isEmpty ? "Browser" : value.title) · Host",
                 originWindowId: value.windowID,
-                parentTabId: value.parentID
+                sourcePaneID: value.sourcePaneID,
+                parentTabId: value.parentID,
+                sourceRoomID: value.sourceRoomID
             )
             tab.isAgentBrowser = true
             if let index = openBrowserTabs.firstIndex(where: { $0.id == value.id }) {
@@ -659,7 +675,9 @@ final class RoomFileTabsState {
                 id: value.id,
                 url: URL(staticString: "about:blank"),
                 displayTitle: "\(value.title) · Host",
-                originWindowId: value.windowID
+                originWindowId: value.windowID,
+                sourcePaneID: value.sourcePaneID,
+                sourceRoomID: value.sourceRoomID
             )
             tab.isSimulator = true
             tab.canClose = false

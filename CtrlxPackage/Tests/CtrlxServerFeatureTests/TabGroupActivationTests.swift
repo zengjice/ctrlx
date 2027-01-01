@@ -182,7 +182,7 @@ struct TabGroupActivationTests {
             let first = FileBrowserTab(path: "/first", sourcePaneID: "%1")
             let second = FileBrowserTab(path: "/second", sourcePaneID: "%1")
             self.members = terminalGroup ? [.window("@1"), .window("@2")] : [.file(first.id), .file(second.id)]
-            self.group = manual ? .manual(UUID()) : .pane("%1")
+            self.group = manual ? .manual(UUID()) : .resource(.files)
             tabs.directoryTabs = [first.id: first, second.id: second]
             if case let .manual(id) = group {
                 tabs.manualTabGroups = [members[0]: id, members[1]: id]

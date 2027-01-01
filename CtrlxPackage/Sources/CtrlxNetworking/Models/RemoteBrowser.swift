@@ -16,6 +16,8 @@ public struct RemoteBrowserTab: Codable, Sendable, Equatable, Identifiable {
     public let sourceAgent: AgentImageTarget?
     /// Display association, not an Agent control grant. Also set for plain terminals.
     public let sourcePaneID: String?
+    /// Optional unified `WorkspaceRoom.id` attribution when opened manually from a Room (inherited by child popups).
+    public let sourceRoomID: UUID?
     /// Native Chrome UI has a separate control scope from the page viewport.
     public let isExtensionWindow: Bool?
     /// Optional display-only result. Launch requests never come from Viewers.
@@ -41,7 +43,8 @@ public struct RemoteBrowserTab: Codable, Sendable, Equatable, Identifiable {
         networkPermission: BrowserNetworkPermission? = nil,
         downloads: [BrowserDownloadItem]? = nil,
         resourceSessionID: UUID? = nil,
-        grant: ResourceTabGrant? = nil
+        grant: ResourceTabGrant? = nil,
+        sourceRoomID: UUID? = nil
     ) {
         self.id = id
         self.resourceSessionID = resourceSessionID
@@ -56,6 +59,7 @@ public struct RemoteBrowserTab: Codable, Sendable, Equatable, Identifiable {
         self.isControlled = isControlled
         self.sourceAgent = sourceAgent
         self.sourcePaneID = sourcePaneID
+        self.sourceRoomID = sourceRoomID
         self.isExtensionWindow = isExtensionWindow
         self.externalApplicationNotice = externalApplicationNotice
         self.networkPermission = networkPermission

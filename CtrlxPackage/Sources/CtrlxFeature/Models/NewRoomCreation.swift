@@ -77,6 +77,17 @@ struct NewRoomCreation: Equatable, Sendable {
         return takeDestination(paneStates: paneStates, isConnected: isConnected)
     }
 
+    /// Releases an in-flight creation attempt; returns `true` when the attempt was abandoned
+    /// without receiving a `paneID` (e.g. failure or routing elsewhere) so callers can restore
+    /// resource-only Folder selection after the `inout` write completes.
+    @discardableResult
+    mutating func finishAttempt(revision: Int, isCreatingWindow: inout Bool) -> Bool {
+        isCreatingWindow = false
+        guard self.revision == revision, paneID == nil else { return false }
+        cancel()
+        return true
+    }
+
     mutating func cancel() {
         revision += 1
         hostID = nil

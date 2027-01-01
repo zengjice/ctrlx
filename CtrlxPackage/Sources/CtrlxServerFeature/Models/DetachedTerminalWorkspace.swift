@@ -41,7 +41,7 @@ final class WorkbenchTabStore {
     var restoredLocalSessions: Set<String> = []
     var seededFolders: [String: String] = [:]
     @ObservationIgnored var pendingFolderLayouts: [String: [String: PendingFolderLayout]] = [:]
-    @ObservationIgnored var closedEditorPaths: [String: [String: Set<String>]] = [:]
+    @ObservationIgnored var closedEditorPaths: [String: [String: Set<LayoutSnapshotMapper.FileAttributionKey>]] = [:]
     var recoveryFileTrees: [String: SavedFileTree] = [:]
     var recoveryGitPaths: [String: String] = [:]
     var recoveryGitStates: [String: WorkspaceGitState] = [:]

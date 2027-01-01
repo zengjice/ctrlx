@@ -471,13 +471,11 @@ struct DetachedTerminalWindowsTests {
         #expect(manager.owner(hostID: nil, windowID: "@1") == nil)
     }
 
-    @Test("A returning shared Files tab previews the dissolution of its source group", arguments: [false, true], [nil, 1, 3] as [Int?])
-    func returningSharedFilePreviewsGroupRemoval(atEnd: Bool, sourcePane: Int?) throws {
+    @Test("A returning shared Files tab previews returning to the Files resource group", arguments: [false, true])
+    func returningSharedFilePreviewsGroupRemoval(atEnd: Bool) throws {
         let manager = DetachedTerminalWindows()
         let linked = HostFileTab(sessionName: "work", windowID: "@2", sourcePaneID: "%2", initialDirectory: "/linked")
-        let returning = HostFileTab(
-            sessionName: "work", windowID: sourcePane.map { "@\($0)" }, sourcePaneID: sourcePane.map { "%\($0)" }, initialDirectory: "/returning"
-        )
+        let returning = HostFileTab(sessionName: "work", windowID: "@3", sourcePaneID: "%3", initialDirectory: "/returning")
         let session: (DetachedTerminalTarget) -> String? = { _ in "work" }
         manager.syncFileTabs(hostID: nil, descriptors: [linked, returning], sessionWindows: ["work": ["@1", "@2", "@3"]])
         let tabs = manager.mainTabs.tabs(hostID: nil, session: "work")
@@ -502,8 +500,8 @@ struct DetachedTerminalWindowsTests {
         let context = WorkbenchTabContext(
             workspaceID: nil, hostID: nil, sessionName: "work", onRejected: { },
             sharedTabLayout: destination,
-            sourcePaneGroup: { sourceTabs($0)?.groupID(for: $0.tab)?.paneID },
-            sourcePaneID: { sourceTabs($0)?.sourcePaneID(for: $0.tab) },
+            sourcePaneGroup: { sourceTabs($0)?.groupID(for: $0.tab)?.autoGroupKey },
+            sourcePaneID: { sourceTabs($0)?.resourceKind(for: $0.tab)?.autoGroupKey },
             incomingSharedTabID: manager.sharedResourceTabID(for:),
             canTransfer: { manager.canTransfer($0, to: nil, session: session) },
             receive: { drag, placement, _ in
@@ -524,20 +522,15 @@ struct DetachedTerminalWindowsTests {
         )
         let drag = WorkbenchTabDrag(workspaceID: detached.id, hostID: nil, sessionName: "work", tab: z)
         let placement = atEnd ? WorkbenchTabDropPlacement.end([x]) : .after(x)
-        let panes = (1...3).map { index in
-            PaneState(paneId: "%\(index)", sessionName: "work", windowIndex: index, tmuxWindowId: "@\(index)", paneIndex: 0)
-        }
         let hover = try #require(context.hover(drag, at: placement))
         #expect(hover.sharedTabID == zID)
-        let insertAfter = sourcePane == 3
-        let marker = TabStripInsertion.resolve(hover, order: tabs.tabOrder, tabs: tabs, paneOrder: panes.map(\.paneId), shared: destination)
-        #expect(marker == .init(row: .tab(x), side: insertAfter ? .after : .before))
+        let marker = TabStripInsertion.resolve(hover, order: tabs.tabOrder, tabs: tabs, paneOrder: ResourceTabKind.canonicalGroupKeys, shared: destination)
+        #expect(marker == .init(row: .tab(x), side: .before))
 
         #expect(context.drop(drag, at: placement, rightSide: false) { _ in false })
-        let displayed = tabs.presentedTabOrder(tabs.tabOrder, panes: panes, layout: .init(ids: [x: xID, z: zID], layout: layout))
-        let xRow = RoomTabEntry<TabDragPayload>.ID.group(.pane("%2"))
-        let zRow = sourcePane.map { RoomTabEntry<TabDragPayload>.ID.group(.pane("%\($0)")) } ?? .tab(z)
-        #expect(tabs.tabStripEntries(displayed).map(\.id) == (insertAfter ? [xRow, zRow] : [zRow, xRow]))
+        let displayed = tabs.presentedTabOrder(tabs.tabOrder, panes: [], layout: .init(ids: [x: xID, z: zID], layout: layout))
+        #expect(tabs.tabStripEntries(displayed).map(\.id) == [.group(.resource(.files))])
+        #expect(tabs.tabStripEntries(displayed).first?.tabs == [x, z])
     }
 
     @Test

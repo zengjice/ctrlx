@@ -49,6 +49,9 @@ public struct PeerHelloMessage: Codable, Sendable {
 public struct SessionStateMessage: Codable, Sendable {
     public let independentResources: IndependentResourceCatalog?
     public let supportsResourceAuthorization: Bool?
+    /// Additive capability advertised by Hosts that persist and echo `ResourceTabRequest.sourceRoomID`
+    /// on created Files, Browser, and Simulator tabs for unified Room attribution.
+    public let supportsResourceRoomAttribution: Bool?
     public let pairId: String
     /// Absent on older Hosts. Presence enables persistent workspace references.
     public let workspaceIdentity: WorkspaceIdentityScope?
@@ -229,6 +232,7 @@ public struct SessionStateMessage: Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case independentResources
         case supportsResourceAuthorization
+        case supportsResourceRoomAttribution
         case pairId
         case workspaceIdentity
         case hasAuthoritativePaneSnapshot
@@ -401,6 +405,7 @@ public struct SessionStateMessage: Codable, Sendable {
         ctrlXAppUpdate: CtrlXAppUpdateState? = nil,
         independentResources: IndependentResourceCatalog? = nil,
         supportsResourceAuthorization: Bool? = nil,
+        supportsResourceRoomAttribution: Bool? = nil,
         agentTabMoves: AgentTabMoveCatalog? = nil,
         sessionTabLayouts: [UUID: RoomTabLayout]? = nil,
         roomNotesRevision: UUID? = nil,
@@ -436,6 +441,7 @@ public struct SessionStateMessage: Codable, Sendable {
     ) {
         self.independentResources = independentResources
         self.supportsResourceAuthorization = supportsResourceAuthorization
+        self.supportsResourceRoomAttribution = supportsResourceRoomAttribution
         self.pairId = pairId
         self.workspaceIdentity = workspaceIdentity
         self.hasAuthoritativePaneSnapshot = hasAuthoritativePaneSnapshot
@@ -769,6 +775,7 @@ public struct SessionStateMessage: Codable, Sendable {
             ctrlXAppUpdate: ctrlXAppUpdate,
             independentResources: independentResources,
             supportsResourceAuthorization: supportsResourceAuthorization,
+            supportsResourceRoomAttribution: supportsResourceRoomAttribution,
             agentTabMoves: agentTabMoves,
             sessionTabLayouts: sessionTabLayouts,
             roomNotesRevision: roomNotesRevision,

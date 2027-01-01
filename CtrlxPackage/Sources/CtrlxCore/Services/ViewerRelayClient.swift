@@ -151,6 +151,7 @@ final public class ViewerRelayClient {
 
     public private(set) var hostSupportsIndependentResources = false
     public private(set) var hostSupportsResourceAuthorization = false
+    public private(set) var hostSupportsResourceRoomAttribution = false
     public private(set) var fileTabs: [HostFileTab] = []
     public private(set) var hostSupportsRepositoryFileLinks = false
     public private(set) var hostSupportsFileDownloads = false
@@ -532,6 +533,7 @@ final public class ViewerRelayClient {
             hostSupportsPresetMaxRounds = false
             hostSupportsIndependentResources = false
             hostSupportsResourceAuthorization = false
+            hostSupportsResourceRoomAttribution = false
         }
         self.serverURL = serverURL
         self.pairId = pairId
@@ -865,6 +867,8 @@ final public class ViewerRelayClient {
             }
         case .resourceTab where !hostSupportsIndependentResources:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use independent resource tabs."))
+        case let .resourceTab(spec) where spec.sourceRoomID != nil && !hostSupportsResourceRoomAttribution:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to open resources attributed to a unified Room."))
         case let .forkAgentSession(spec) where spec.inheritsSourceConfiguration == true && !hostSupportsAgentForkInheritance:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to Fork with the source configuration."))
         case let .forkAgentSession(spec) where spec.useContextFork == true && !hostSupportsSameAgentContextFork:
@@ -1264,7 +1268,7 @@ final public class ViewerRelayClient {
         case let .manageArchivedAgents(spec):
             return (try? await sendCommand(spec, paneId: "").get())?.success == true
         case let .resourceTab(spec):
-            guard hostSupportsIndependentResources else { return false }
+            guard hostSupportsIndependentResources, spec.sourceRoomID == nil || hostSupportsResourceRoomAttribution else { return false }
             return (try? await sendCommand(spec, paneId: "").get())?.success == true
         case let .manageAgentChat(spec):
             return (try? await sendCommand(spec, paneId: paneId).get())?.success == true
@@ -1912,6 +1916,7 @@ final public class ViewerRelayClient {
             hostSupportsPresetMaxRounds = sessionState.supportsPresetMaxRounds == true
             hostSupportsIndependentResources = sessionState.independentResources != nil
             hostSupportsResourceAuthorization = sessionState.supportsResourceAuthorization == true
+            hostSupportsResourceRoomAttribution = sessionState.supportsResourceRoomAttribution == true
             hostSupportsRepositoryFileLinks = sessionState.supportsRepositoryFileLinks == true
             hostSupportsFileDownloads = sessionState.supportsFileDownloads == true
             hostFileDownloadChunkBytes = max(
@@ -2740,6 +2745,7 @@ final public class ViewerRelayClient {
             hostSupportsRemoteWorkflowModels = false
             hostSupportsWorkflowEnhancements = false
             hostSupportsPresetMaxRounds = false
+            hostSupportsResourceRoomAttribution = false
             sharedReads.reset()
             readCache.reset()
             let retiredTransport = peerTransport

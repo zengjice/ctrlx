@@ -236,6 +236,8 @@ public struct HostFileTab: Codable, Sendable, Equatable, Identifiable {
     public var sessionName: String
     public var windowID: String?
     public let sourcePaneID: String?
+    /// Optional unified `WorkspaceRoom.id` attribution when opened manually from a Room.
+    public let sourceRoomID: UUID?
     public let group: PaneTabGroup
     public let isPrimary: Bool
     public let initialDirectory: String
@@ -248,13 +250,15 @@ public struct HostFileTab: Codable, Sendable, Equatable, Identifiable {
         group: PaneTabGroup = .human,
         isPrimary: Bool = true,
         initialDirectory: String,
-        resourceSessionID: UUID? = nil
+        resourceSessionID: UUID? = nil,
+        sourceRoomID: UUID? = nil
     ) {
         self.id = id
         self.resourceSessionID = resourceSessionID
         self.sessionName = sessionName
         self.windowID = windowID
         self.sourcePaneID = sourcePaneID
+        self.sourceRoomID = sourceRoomID
         self.group = group
         self.isPrimary = isPrimary
         self.initialDirectory = initialDirectory

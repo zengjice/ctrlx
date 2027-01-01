@@ -1,4 +1,5 @@
 import CtrlxCommon
+import CtrlxCore
 import CtrlxNetworking
 import Foundation
 import SwiftUI
@@ -6,6 +7,15 @@ import SwiftUI
 @MainActor
 struct IOSPaneLinkedTabs {
     typealias RowID = RoomTabEntry<RoomTabID>.ID
+
+    struct ResourceGroup: Identifiable, Equatable {
+        let kind: ResourceTabKind
+        let items: [PaneLinkedTabID]
+
+        var id: ResourceTabKind {
+            kind
+        }
+    }
 
     enum InsertionLine: Equatable {
         case before(RowID)
@@ -23,8 +33,23 @@ struct IOSPaneLinkedTabs {
         PaneLinkedTabs.ordered(files.map { .file($0.id) } + browsers.map { .browser($0.id) } + simulators.map { .simulator($0.id) }, stored: storedOrder)
     }
 
+    /// Automatic resource-kind groups in canonical order (`Files → Browser → Simulator`).
+    /// Even a single resource folds into its kind group.
+    var resourceGroups: [ResourceGroup] {
+        let byKind = Dictionary(grouping: items, by: \.resourceKind)
+        return ResourceTabKind.canonicalGroupOrder.compactMap { kind in
+            guard let members = byKind[kind], !members.isEmpty else { return nil }
+            return ResourceGroup(kind: kind, items: members)
+        }
+    }
+
+    /// Legacy pane-based grouping retained solely for `sourcePaneID` navigation queries.
     var groups: [PaneLinkedTabs.Group<PaneLinkedTabID>] {
         PaneLinkedTabs.groups(items: items, paneOrder: windows.flatMap(\.panes).map(\.paneId), sourcePane: sourcePaneID)
+    }
+
+    func resourceKind(for tab: RoomTabID) -> ResourceTabKind? {
+        items.first(where: { $0.roomTabID == tab })?.resourceKind
     }
 
     func groupSelection(_ selection: RoomTabID?, layout: RoomTabLayout?, topLevelOrder: [IOSTopLevelTabID]) -> RoomTabGroupSelection<RoomTabID>? {
@@ -35,20 +60,72 @@ struct IOSPaneLinkedTabs {
         if let layout {
             return RoomTabEntry.groupSelection(selection, in: sharedEntries(layout, topLevelOrder: topLevelOrder))
         }
-        guard let resource = items.first(where: { $0.roomTabID == selection }), let pane = sourcePaneID(resource) else { return nil }
-        return .init(group: .pane(pane), tab: selection)
+        guard let resource = items.first(where: { $0.roomTabID == selection }) else { return nil }
+        return .init(group: .resource(resource.resourceKind), tab: selection)
     }
 
-    func adjacentLinkedTab(_ tab: PaneLinkedTabID, direction: Int, layout: RoomTabLayout?) -> PaneLinkedTabs.Destination<PaneLinkedTabID>? {
-        guard let layout else { return PaneLinkedTabs.adjacent(to: tab, direction: direction, groups: groups) }
-        let id = tab.roomTabID
+    func adjacentLinkedTab(
+        _ tab: PaneLinkedTabID,
+        direction: Int,
+        layout: RoomTabLayout?,
+        topLevelOrder: [IOSTopLevelTabID] = []
+    ) -> PaneLinkedTabs.Destination<PaneLinkedTabID>? {
+        guard abs(direction) == 1 else { return nil }
+        if let layout {
+            let id = tab.roomTabID
+            let entries = sharedEntries(layout, topLevelOrder: topLevelOrder)
+            guard
+                case let .group(.resource, members)? = entries.first(where: { $0.tabs.contains(id) }),
+                let index = members.firstIndex(of: id) else { return nil }
+            let next = index + direction
+            if members.indices.contains(next) {
+                return items.first { $0.roomTabID == members[next] }.map(PaneLinkedTabs.Destination.tab)
+            }
+            if
+                let paneID = sourcePaneID(tab),
+                windows.contains(where: { $0.panes.contains { $0.paneId == paneID } }) {
+                return .sourcePane(paneID)
+            }
+            let flat = entries.flatMap(\.tabs)
+            guard let flatIndex = flat.firstIndex(of: id), flat.indices.contains(flatIndex + direction) else {
+                return nil
+            }
+            return destination(for: flat[flatIndex + direction])
+        }
         guard
-            abs(direction) == 1,
-            case let .group(.pane(pane), members)? = sharedEntries(layout).first(where: { $0.tabs.contains(id) }),
-            let index = members.firstIndex(of: id) else { return nil }
+            let group = resourceGroups.first(where: { $0.items.contains(tab) }),
+            let index = group.items.firstIndex(of: tab) else { return nil }
         let next = index + direction
-        guard members.indices.contains(next) else { return .sourcePane(pane) }
-        return items.first { $0.roomTabID == members[next] }.map(PaneLinkedTabs.Destination.tab)
+        if group.items.indices.contains(next) {
+            return .tab(group.items[next])
+        }
+        if
+            let paneID = sourcePaneID(tab),
+            windows.contains(where: { $0.panes.contains { $0.paneId == paneID } }) {
+            return .sourcePane(paneID)
+        }
+        let orderedWindows = topLevel(stored: topLevelOrder).compactMap { item -> TmuxWindow? in
+            windows.first(where: { IOSTopLevelTabID(window: $0) == item })
+        }
+        let sequence: [PaneLinkedTabs.Destination<PaneLinkedTabID>] = orderedWindows.compactMap { window in
+            (window.activePane?.paneId ?? window.panes.first?.paneId).map(PaneLinkedTabs.Destination.sourcePane)
+        } + resourceGroups.flatMap(\.items).map(PaneLinkedTabs.Destination.tab)
+        guard let flatIndex = sequence.firstIndex(of: .tab(tab)), sequence.indices.contains(flatIndex + direction) else {
+            return nil
+        }
+        return sequence[flatIndex + direction]
+    }
+
+    private func destination(for tab: RoomTabID) -> PaneLinkedTabs.Destination<PaneLinkedTabID>? {
+        if let resource = items.first(where: { $0.roomTabID == tab }) {
+            return .tab(resource)
+        }
+        if
+            let window = windows.first(where: { $0.roomTabID == tab }),
+            let paneID = window.activePane?.paneId ?? window.panes.first?.paneId {
+            return .sourcePane(paneID)
+        }
+        return nil
     }
 
     func isPrivateFile(_ tab: RoomTabID) -> Bool {
@@ -63,11 +140,11 @@ struct IOSPaneLinkedTabs {
         let entries = sharedEntries(layout, topLevelOrder: topLevelOrder)
         guard let entry = entries.first(where: { $0.tabs.contains(source) }) else { return nil }
         let siblings: [RoomTabID]
-        if case let .group(.pane, members) = entry {
+        if case let .group(.resource, members) = entry {
             siblings = members
         } else {
             siblings = entries.flatMap { entry -> [RoomTabID] in
-                if case .group(.pane, _) = entry {
+                if case .group(.resource, _) = entry {
                     return []
                 }
                 return entry.tabs
@@ -93,7 +170,7 @@ struct IOSPaneLinkedTabs {
         let destination = reordered[slot]
         let currentRows = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
         if
-            destination.sourcePaneID != nil, preserveGroupPositions,
+            destination.isAutomaticGroup, preserveGroupPositions,
             RoomTabEntry.positionChanged(of: destination.id, from: current, to: reordered),
             let anchor = RoomTabEntry.insertionAnchor(for: source, from: current, to: reordered) {
             if anchor.side == .before {
@@ -121,19 +198,18 @@ struct IOSPaneLinkedTabs {
             return siblings.first.map { .before($0.id) }
         }
 
-        if destination.sourcePaneID != nil {
-            // A restored pane group can only use pane groups already visible in the list as neighbors.
-            let previous = reordered[..<slot].reversed().lazy.filter { $0.sourcePaneID != nil }.compactMap { currentRows[$0.id] }.first
+        if destination.isAutomaticGroup {
+            let previous = reordered[..<slot].reversed().lazy.filter(\.isAutomaticGroup).compactMap { currentRows[$0.id] }.first
             if let previous {
                 return .after(lastVisibleRow(in: previous, excluding: destination.tabs, expandedGroup: expandedGroup))
             }
-            if let next = reordered.dropFirst(slot + 1).first(where: { $0.sourcePaneID != nil && currentRows[$0.id] != nil }) {
+            if let next = reordered.dropFirst(slot + 1).first(where: { $0.isAutomaticGroup && currentRows[$0.id] != nil }) {
                 return .before(next.id)
             }
         }
 
         let projectedSiblings = reordered.filter {
-            $0.id != destination.id && ($0.sourcePaneID == nil || (destination.sourcePaneID == nil && currentRows[$0.id] != nil))
+            $0.id != destination.id && (!$0.isAutomaticGroup || (!destination.isAutomaticGroup && currentRows[$0.id] != nil))
         }
         let owners = Dictionary(uniqueKeysWithValues: current.flatMap { row in row.tabs.map { ($0, row.id) } })
         let remaining = Set(projectedSiblings.compactMap { row in
@@ -162,64 +238,36 @@ struct IOSPaneLinkedTabs {
 
     func sharedEntries(_ layout: RoomTabLayout, topLevelOrder: [IOSTopLevelTabID] = []) -> [RoomTabEntry<RoomTabID>] {
         let resources = Dictionary(items.map { ($0.roomTabID, $0) }, uniquingKeysWith: { first, _ in first })
-        let top = topLevel(stored: topLevelOrder).compactMap(\.roomTabID)
+        let windowTabs = topLevel(stored: topLevelOrder).compactMap(\.roomTabID)
         let privateFiles = Set(files.filter { $0.hostTab == nil }.map { RoomTabID.file($0.id) })
-        let privateTabs = privateFiles.intersection(top)
-        let linked = groups.filter { $0.id != nil }.flatMap(\.items).map(\.roomTabID)
-        let catalog = top.filter { !privateTabs.contains($0) } + linked
+        let allResourceTabs = resourceGroups.flatMap(\.items).map(\.roomTabID)
+        let sharedResourceTabs = allResourceTabs.filter { !privateFiles.contains($0) }
+        let catalog = windowTabs + sharedResourceTabs
         let sharedOrder = layout.ordered(catalog)
-        let panesByWindow = Dictionary(windows.compactMap { window in
-            window.roomTabID.map { ($0, window.panes.map(\.paneId)) }
-        }, uniquingKeysWith: { first, _ in first })
-        let paneOrder = sharedOrder.flatMap { panesByWindow[$0, default: []] } + windows.flatMap(\.panes).map(\.paneId)
-        let entries = RoomTabEntry.grouped(sharedOrder, paneOrder: paneOrder, preserveGroupPositions: layout.ordersGroups == true) { tab in
+        let combinedOrder = sharedOrder + allResourceTabs.filter(privateFiles.contains)
+        let preserveGroupPositions = layout.ordersGroups == true || ordersGroups
+        let entries = RoomTabEntry.grouped(combinedOrder, preserveGroupPositions: preserveGroupPositions) { tab in
             if !privateFiles.contains(tab), let group = layout.groups[tab] {
                 return .manual(group)
             }
-            return resources[tab].flatMap(sourcePaneID).map(RoomTabGroup.pane)
+            return resources[tab].map { RoomTabGroup.resource($0.resourceKind) }
         }.map { entry in
-            guard case let .group(.pane(pane), members) = entry, members.contains(where: privateFiles.contains) else { return entry }
+            guard case let .group(.resource(.files), members) = entry, members.contains(where: privateFiles.contains) else { return entry }
             let visible = Set(members)
             var shared = members.filter { !privateFiles.contains($0) }.makeIterator()
-            let order = linked.filter(visible.contains).map { privateFiles.contains($0) ? $0 : shared.next() ?? $0 }
-            return .group(.pane(pane), order)
+            let order = allResourceTabs.filter(visible.contains).map { privateFiles.contains($0) ? $0 : shared.next() ?? $0 }
+            return .group(.resource(.files), order)
         }
-        if ordersGroups || layout.ordersGroups == true {
-            return placingPrivateEntries(entries + top.filter(privateTabs.contains).map(RoomTabEntry.tab), stored: topLevelOrder)
+        if preserveGroupPositions, entries.contains(where: { $0.tabs.allSatisfy(isPrivateFile) }) {
+            return placingPrivateEntries(entries, stored: topLevelOrder)
         }
-        guard !privateTabs.isEmpty else { return entries }
-
-        // A manual group occupies one top-level slot. Automatic groups sit below those slots.
-        let topLevel = entries.filter { $0.sourcePaneID == nil }
-        let owners = Dictionary(uniqueKeysWithValues: topLevel.flatMap { entry in entry.tabs.map { ($0, entry.id) } })
-        let saved = topLevelOrder.compactMap(\.roomTabID)
-        let anchors = PaneLinkedTabs.ordered(top + saved.filter { owners[$0] != nil }, stored: saved)
-        var sharedSlots = Set<RoomTabEntry<RoomTabID>.ID>()
-        var privateAfter: [Int: [RoomTabEntry<RoomTabID>]] = [:]
-        for tab in anchors {
-            if privateTabs.contains(tab) {
-                privateAfter[sharedSlots.count, default: []].append(.tab(tab))
-            } else if let entry = owners[tab] {
-                sharedSlots.insert(entry)
-            }
-        }
-        var order: [RoomTabEntry<RoomTabID>] = []
-        var slot = 0
-        for entry in topLevel {
-            if sharedSlots.contains(entry.id) {
-                order.append(contentsOf: privateAfter[slot, default: []])
-                slot += 1
-            }
-            order.append(entry)
-        }
-        order.append(contentsOf: privateAfter[slot, default: []])
-        return order + entries.filter { $0.sourcePaneID != nil }
+        return entries
     }
 
     var sharedSourcePanes: [RoomTabID: String] {
         Dictionary(items.compactMap { item in
-            guard isShareable(item.roomTabID), let pane = sourcePaneID(item) else { return nil }
-            return (item.roomTabID, pane)
+            guard isShareable(item.roomTabID) else { return nil }
+            return (item.roomTabID, item.resourceKind.autoGroupKey)
         }, uniquingKeysWith: { first, _ in first })
     }
 
@@ -227,7 +275,13 @@ struct IOSPaneLinkedTabs {
         let catalog = initialSharedOrder(topLevelOrder: topLevelOrder)
         var projected = layout.reconciled(with: catalog)
         if case let .moveGroup(moving, _, _, _) = edit {
-            projected = projected.initializingGroupOrder(from: sharedEntries(layout, topLevelOrder: topLevelOrder).flatMap(\.tabs).filter(isShareable), windowOrder: windows.compactMap(\.roomTabID), moving: moving, sourcePanes: sharedSourcePanes, paneOrder: windows.flatMap(\.panes).map(\.paneId))
+            projected = projected.initializingGroupOrder(
+                from: sharedEntries(layout, topLevelOrder: topLevelOrder).flatMap(\.tabs).filter(isShareable),
+                windowOrder: windows.compactMap(\.roomTabID),
+                moving: moving,
+                sourcePanes: sharedSourcePanes,
+                paneOrder: ResourceTabKind.canonicalGroupKeys
+            )
         }
         return projected.apply(edit, catalog: catalog, sourcePanes: sharedSourcePanes) ? projected : nil
     }
@@ -297,6 +351,12 @@ struct IOSPaneLinkedTabs {
         windows.flatMap(\.panes).first { $0.paneId == source }?.workspaceIdentity?.paneID.uuidString ?? source
     }
 
+    func moving(_ source: IndexSet, to destination: Int, in group: ResourceGroup) -> [PaneLinkedTabID] {
+        var moved = group.items
+        moved.move(fromOffsets: source, toOffset: destination)
+        return mergingLinkedOrder(moved)
+    }
+
     func moving(_ source: IndexSet, to destination: Int, in group: PaneLinkedTabs.Group<PaneLinkedTabID>) -> [PaneLinkedTabID] {
         var moved = group.items
         moved.move(fromOffsets: source, toOffset: destination)
@@ -306,7 +366,7 @@ struct IOSPaneLinkedTabs {
     func movingPrivateMember(_ source: RoomTabID, before target: RoomTabID, side: InsertionSide = .before, layout: RoomTabLayout) -> [PaneLinkedTabID]? {
         guard
             source != target, isPrivateFile(source) || isPrivateFile(target),
-            case let .group(.pane, members)? = sharedEntries(layout).first(where: { $0.tabs.contains(source) }) else { return nil }
+            case let .group(.resource, members)? = sharedEntries(layout).first(where: { $0.tabs.contains(source) }) else { return nil }
         var moved = members.filter { $0 != source }
         guard let index = moved.firstIndex(of: target) else { return nil }
         moved.insert(source, at: index + (side == .after ? 1 : 0))
@@ -330,6 +390,14 @@ extension PaneLinkedTabID {
         case let .file(id): .file(id)
         case let .browser(id),
              let .simulator(id): .browser(id)
+        }
+    }
+
+    var resourceKind: ResourceTabKind {
+        switch self {
+        case .file: .files
+        case .browser: .browser
+        case .simulator: .simulator
         }
     }
 }

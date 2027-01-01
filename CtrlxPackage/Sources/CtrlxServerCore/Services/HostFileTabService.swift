@@ -16,7 +16,7 @@ final package class HostFileTabService {
 
     package init() { }
 
-    package func open(session: ResourceRoom, directory: String? = nil) throws -> HostFileTab {
+    package func open(session: ResourceRoom, directory: String? = nil, sourceRoomID: UUID? = nil) throws -> HostFileTab {
         guard tabs.filter({ $0.sessionName == session.name }).count < 30 else {
             throw FileBrowserError.message("Close a Files tab before opening another folder.")
         }
@@ -24,7 +24,13 @@ final package class HostFileTabService {
         guard path.hasPrefix("/"), !path.contains("\0") else {
             throw FileBrowserError.message("Choose an absolute folder on the Host.")
         }
-        let tab = HostFileTab(sessionName: session.name, isPrimary: false, initialDirectory: path, resourceSessionID: session.id)
+        let tab = HostFileTab(
+            sessionName: session.name,
+            isPrimary: false,
+            initialDirectory: path,
+            resourceSessionID: session.id,
+            sourceRoomID: sourceRoomID
+        )
         tabs.append(tab)
         onChange?()
         return tab

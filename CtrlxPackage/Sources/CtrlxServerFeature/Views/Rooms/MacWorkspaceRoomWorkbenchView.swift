@@ -1,48 +1,35 @@
 #if os(macOS)
     import AppKit
     import CtrlxCommon
+    import CtrlxCore
     import CtrlxNetworking
     import CtrlxServerCore
     import CtrlxServerRuntime
     import SwiftUI
+    import UniformTypeIdentifiers
 
-    enum WorkspaceRoomCompanionTabKind: String, Hashable, Sendable {
-        case files
-        case browser
-        case simulator
+    extension UTType {
+        static var ctrlxWorkspaceRoomTab: UTType {
+            UTType(exportedAs: "com.jicezeng.ctrlx.workspace-room-tab")
+        }
     }
 
-    enum WorkspaceRoomCompanionSelection: Equatable, Hashable, Sendable {
-        case terminal
-        case file(UUID)
-        case browser(UUID)
-        case simulator(UUID)
-    }
+    struct WorkspaceRoomTabDrag: Codable, Equatable, Sendable {
+        @MainActor static var active: Self?
 
-    struct WorkspaceRoomCompanionTabItem: Identifiable, Equatable, Hashable, Sendable {
-        let selection: WorkspaceRoomCompanionSelection
-        let title: String
-        let kind: WorkspaceRoomCompanionTabKind
-
-        var id: WorkspaceRoomCompanionSelection {
-            selection
-        }
-
-        var symbol: Symbols {
-            switch kind {
-            case .files: .folder
-            case .browser: .globe
-            case .simulator: .iphone
-            }
-        }
+        let roomID: UUID
+        let tab: WorkspaceRoomTabID
+        var group: [WorkspaceRoomTabID]?
+        var manualGroupID: UUID?
+        var resourceKind: ResourceTabKind?
     }
 
     /// Unified mixed-Host Room workbench on macOS.
     ///
-    /// Renders Agent tabs across Local Mac and paired Remote Hosts inside one top-level
-    /// Room workspace with pane-isolated rendering (`scopedToPane(paneID:)`), independent
-    /// per-pane routing, unified Room Notes routed via `WorkspaceRoomNotesPolicy`, and
-    /// linked Files / Browser / Simulator companion tabs keyed by `route.viewIdentity`.
+    /// Aggregates Agents AND Files / Browser / Simulator resources across Local Mac and
+    /// paired Remote Hosts inside one unified tab strip with `Files → Browser → Simulator`
+    /// automatic capsules, single-displayed-member manual merge, synced `WorkspaceRoomTabLayout`,
+    /// independent per-Host routing, and mixed-Host split views.
     @MainActor
     struct MacWorkspaceRoomWorkbenchView: View {
         let roomID: UUID
@@ -51,13 +38,13 @@
         let onOpenNotes: (WorkspaceRoom, Bool) -> Void
         let onCreateLocalAgent: (UUID) -> Void
         let onCreateRemoteAgent: (PairedHost, UUID) -> Void
-        let onOpenLocalURL: (URL, String, LocalRoom?, LocalTmuxWindow, String, BrowserLinkBehavior?) -> Bool
-        let onOpenRemoteURL: (URL, String, String, String, String, BrowserLinkBehavior?) -> Bool
-        let companionTabs: (WorkspaceRoomPaneRoute) -> [WorkspaceRoomCompanionTabItem]
-        let onOpenCompanion: (WorkspaceRoomPaneRoute, WorkspaceRoomCompanionTabKind) -> WorkspaceRoomCompanionSelection?
-        let onCloseCompanion: (WorkspaceRoomPaneRoute, WorkspaceRoomCompanionSelection) -> Void
-        let companionContent: (WorkspaceRoomPaneRoute, WorkspaceRoomCompanionSelection) -> AnyView
-        let latestOpenedCompanion: (WorkspaceRoomPaneRoute) -> WorkspaceRoomCompanionSelection?
+        let onOpenLocalURL: (URL, String, LocalRoom?, LocalTmuxWindow, String, BrowserLinkBehavior?, WorkspaceRoomPaneRoute) -> Bool
+        let onOpenRemoteURL: (URL, String, String, String, String, BrowserLinkBehavior?, WorkspaceRoomPaneRoute) -> Bool
+        let onOpenTerminalFileLink: (TerminalFileLinkRequest, WorkspaceRoomPaneRoute) -> Void
+        let roomResources: (WorkspaceRoom, [WorkspaceRoomPaneRoute]) -> [WorkspaceRoomResourceEntry]
+        let onOpenResource: (ResourceTabKind, WorkspaceRoom, WorkspaceRoomPaneRoute, @escaping (WorkspaceRoomTabID) -> Void) -> Void
+        let onCloseResource: (WorkspaceRoomResourceEntry) -> Void
+        let resourceContent: (WorkspaceRoomResourceEntry, WorkspaceRoom, [WorkspaceRoomPaneRoute]) -> AnyView
         var onUserNavigation: (() -> Void)?
 
         @Environment(AppCoordinator.self) private var coordinator
@@ -73,7 +60,7 @@
         @State private var didSnapToCenter = false
         @State private var actionError: String?
         @State private var retryingBindID: UUID?
-        @State private var selectedCompanionByAgent: [AgentID: WorkspaceRoomCompanionSelection] = [:]
+        @State private var expandedGroup: RoomTabGroup?
         @State private var creatingRoomForAgent: AgentID?
         @State private var newRoomName = ""
 
@@ -105,13 +92,30 @@
                     windowManager: windowManager,
                     settings: settings
                 )
+                let resources = roomResources(room, routes)
+                let strip = WorkspaceRoomTabStrip(routes: routes, resources: resources, layout: room.tabLayout)
+                let routesByID = Dictionary(uniqueKeysWithValues: routes.map { ($0.agentID, $0) })
+                let resourcesByID = Dictionary(uniqueKeysWithValues: resources.map { ($0.id, $0) })
                 let summary = WorkspaceRoomLiveSummary(routes: routes)
-                let leftRoute = workbenchState.resolvedLeft(in: routes)
-                let rightRoute = workbenchState.resolvedRight(in: routes)
+                let leftTab = workbenchState.resolvedLeftTab(in: routes, resources: resources)
+                let rightTab = workbenchState.resolvedRightTab(in: routes, resources: resources)
+                let activeTab = workbenchState.activeTab(in: routes, resources: resources)
                 let activeRoute = workbenchState.activeRoute(in: routes)
 
                 VStack(spacing: 0) {
-                    roomTabBar(room: room, routes: routes, summary: summary, activeRoute: activeRoute)
+                    roomTabBar(
+                        room: room,
+                        routes: routes,
+                        resources: resources,
+                        strip: strip,
+                        routesByID: routesByID,
+                        resourcesByID: resourcesByID,
+                        summary: summary,
+                        leftTab: leftTab,
+                        rightTab: rightTab,
+                        activeTab: activeTab,
+                        activeRoute: activeRoute
+                    )
                     if let banner = store.offlineReadOnlyBannerText {
                         offlineBanner(banner)
                     }
@@ -119,11 +123,27 @@
                         pendingBindsBanner
                     }
                     Divider()
-                    workbenchContent(room: room, routes: routes, left: leftRoute, right: rightRoute)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    workbenchContent(
+                        room: room,
+                        routes: routes,
+                        resources: resources,
+                        routesByID: routesByID,
+                        resourcesByID: resourcesByID,
+                        leftTab: leftTab,
+                        rightTab: rightTab
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .onChange(of: routes.map(\.agentID), initial: true) { _, _ in
-                    workbenchState.reconcile(routes: routes)
+                .onChange(of: strip.catalog, initial: true) { _, _ in
+                    workbenchState.reconcile(routes: routes, resources: resources)
+                }
+                .onChange(of: RoomTabEntry.groupSelection(activeTab, in: strip.entries), initial: true) { _, selected in
+                    if let selected {
+                        workbenchState.lastSelectedGroupTabs[selected.group] = selected.tab
+                    }
+                }
+                .onChange(of: activeTab) { _, _ in
+                    expandedGroup = nil
                 }
                 .alert("Move to New Room", isPresented: Binding(
                     get: { creatingRoomForAgent != nil },
@@ -169,13 +189,23 @@
             }
         }
 
+        // MARK: - Unified Room Tab Bar
+
         private func roomTabBar(
             room: WorkspaceRoom,
             routes: [WorkspaceRoomPaneRoute],
+            resources: [WorkspaceRoomResourceEntry],
+            strip: WorkspaceRoomTabStrip,
+            routesByID: [AgentID: WorkspaceRoomPaneRoute],
+            resourcesByID: [WorkspaceRoomResourceTabID: WorkspaceRoomResourceEntry],
             summary: WorkspaceRoomLiveSummary,
+            leftTab: WorkspaceRoomTabID?,
+            rightTab: WorkspaceRoomTabID?,
+            activeTab: WorkspaceRoomTabID?,
             activeRoute: WorkspaceRoomPaneRoute?
         ) -> some View {
             let color = room.color.flatMap(RoomColor.init(rawValue:))
+            let totalTabs = routes.count + resources.count
             return HStack(spacing: 0) {
                 HStack(spacing: 6) {
                     RoomColorBar(color: color, width: 3)
@@ -211,61 +241,53 @@
                     .frame(height: 20)
 
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 1) {
-                        ForEach(routes) { route in
-                            let isLeft = workbenchState.resolvedLeft(in: routes)?.agentID == route.agentID
-                            let isRight = workbenchState.isSplit && workbenchState.resolvedRight(in: routes)?.agentID == route.agentID
-                            let isSelected = isLeft || isRight
-
-                            Button {
-                                onUserNavigation?()
-                                workbenchState.select(route.agentID)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(statusDotColor(for: route))
-                                        .frame(width: 7, height: 7)
-                                    Text(route.title)
-                                        .font(.caption.weight(isSelected ? .semibold : .regular))
-                                        .lineLimit(1)
-                                    Text(route.hostDisplayName)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(.quaternary, in: .capsule)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .tabStripItemStyle(
-                                isSelected: isSelected,
-                                isOnRightSplit: isRight,
-                                isSplit: workbenchState.isSplit
-                            )
-                            .background {
-                                if route.isOnline, let windowStableID = route.windowStableID {
-                                    WindowTabDragSource(
-                                        windowID: windowStableID,
-                                        label: route.title,
-                                        explicitDrag: WorkbenchTabDrag(
-                                            workspaceID: nil,
-                                            hostID: route.pairID,
-                                            sessionName: route.sessionName ?? "",
-                                            tab: .window(windowStableID),
-                                            agentID: route.agentID
-                                        ),
-                                        allowsDetach: false
-                                    ) { _ in }
+                    HStack(spacing: 2) {
+                        ForEach(strip.entries) { entry in
+                            switch entry {
+                            case let .tab(tab):
+                                singleTabView(
+                                    tab,
+                                    room: room,
+                                    routes: routes,
+                                    resources: resources,
+                                    strip: strip,
+                                    routesByID: routesByID,
+                                    resourcesByID: resourcesByID,
+                                    leftTab: leftTab,
+                                    rightTab: rightTab
+                                )
+                            case let .group(groupID, members):
+                                if let first = members.first {
+                                    groupCapsuleView(
+                                        groupID: groupID,
+                                        first: first,
+                                        members: members,
+                                        room: room,
+                                        routes: routes,
+                                        resources: resources,
+                                        strip: strip,
+                                        routesByID: routesByID,
+                                        resourcesByID: resourcesByID,
+                                        leftTab: leftTab,
+                                        rightTab: rightTab,
+                                        activeTab: activeTab
+                                    )
                                 }
                             }
-                            .contextMenu {
-                                tabContextMenu(for: route, in: room, routes: routes)
-                            }
-                            .accessibilityIdentifier("workspace-room-tab-\(route.agentID.paneID.uuidString)")
                         }
+
+                        Color.clear
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                            .onDrop(of: [.ctrlxWorkspaceRoomTab], isTargeted: nil) { providers in
+                                handleRoomDrop(providers, room: room, strip: strip) { drag in
+                                    if let group = drag.group {
+                                        return .moveGroup(group, before: nil, groupID: drag.manualGroupID, resourceKind: drag.resourceKind)
+                                    }
+                                    return .moveToEnd(drag.tab, after: nil, groupMembership: .leave)
+                                }
+                            }
+                            .accessibilityIdentifier("workspace-room-trailing-drop")
                     }
                     .padding(.horizontal, 4)
                 }
@@ -274,6 +296,8 @@
                     .frame(height: 20)
 
                 HStack(spacing: 6) {
+                    openResourceMenu(room: room, routes: routes, activeRoute: activeRoute)
+
                     Button {
                         onOpenNotes(room, false)
                     } label: {
@@ -285,12 +309,12 @@
                     .help("Room Notes")
                     .accessibilityIdentifier("workspace-room-notes-button")
 
-                    if routes.count >= 2 {
+                    if totalTabs >= 2 {
                         Button {
                             if workbenchState.isSplit {
                                 workbenchState.closeSplit()
-                            } else if let target = activeRoute {
-                                workbenchState.toggleSplit(for: target.agentID, in: routes)
+                            } else if let target = activeTab {
+                                workbenchState.toggleSplit(for: target, in: routes, resources: resources)
                             }
                         } label: {
                             (workbenchState.isSplit ? Symbols.rectangleSplit2x1Fill : Symbols.rectangleSplit2x1).image
@@ -307,6 +331,580 @@
             }
             .frame(height: 34)
             .background(settings.theme.chromeBackgroundColor)
+        }
+
+        @ViewBuilder
+        private func singleTabView(
+            _ tab: WorkspaceRoomTabID,
+            room: WorkspaceRoom,
+            routes: [WorkspaceRoomPaneRoute],
+            resources: [WorkspaceRoomResourceEntry],
+            strip: WorkspaceRoomTabStrip,
+            routesByID: [AgentID: WorkspaceRoomPaneRoute],
+            resourcesByID: [WorkspaceRoomResourceTabID: WorkspaceRoomResourceEntry],
+            leftTab: WorkspaceRoomTabID?,
+            rightTab: WorkspaceRoomTabID?
+        ) -> some View {
+            let isLeft = leftTab == tab
+            let isRight = workbenchState.isSplit && rightTab == tab
+            let isSelected = isLeft || isRight
+            switch tab {
+            case let .agent(agentID):
+                if let route = routesByID[agentID] {
+                    Button {
+                        onUserNavigation?()
+                        workbenchState.selectTab(tab)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(statusDotColor(for: route))
+                                .frame(width: 7, height: 7)
+                            Text(route.title)
+                                .font(.caption.weight(isSelected ? .semibold : .regular))
+                                .lineLimit(1)
+                            Text(route.hostDisplayName)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(.quaternary, in: .capsule)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .tabStripItemStyle(
+                        isSelected: isSelected,
+                        isOnRightSplit: isRight,
+                        isSplit: workbenchState.isSplit
+                    )
+                    .onDrag {
+                        makeRoomTabProvider(
+                            roomDrag: WorkspaceRoomTabDrag(roomID: room.id, tab: tab),
+                            sidebarAgentRoute: route
+                        )
+                    } preview: {
+                        Text(route.title)
+                    }
+                    .onDrop(of: [.ctrlxWorkspaceRoomTab], isTargeted: nil) { providers in
+                        handleRoomDrop(providers, room: room, strip: strip) { drag in
+                            if let group = drag.group {
+                                guard !group.contains(tab) else { return nil }
+                                return .moveGroup(group, before: tab, groupID: drag.manualGroupID, resourceKind: drag.resourceKind)
+                            }
+                            guard drag.tab != tab else { return nil }
+                            if drag.tab.resourceKind != nil {
+                                return .group(drag.tab, with: [tab])
+                            }
+                            return .move(drag.tab, before: tab, groupMembership: .leave)
+                        }
+                    }
+                    .contextMenu {
+                        tabContextMenu(for: route, in: room, routes: routes, resources: resources)
+                    }
+                    .accessibilityIdentifier("workspace-room-tab-\(route.agentID.paneID.uuidString)")
+                }
+            case let .resource(ref):
+                if let entry = resourcesByID[ref] {
+                    Button {
+                        onUserNavigation?()
+                        workbenchState.selectTab(tab)
+                    } label: {
+                        HStack(spacing: 5) {
+                            PaneTabGroupStyle.symbol(for: entry.kind).image
+                                .font(.caption2)
+                                .foregroundStyle(PaneTabGroupStyle.color(for: entry.kind))
+                            Text(entry.title)
+                                .font(.caption.weight(isSelected ? .semibold : .regular))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .tabStripItemStyle(
+                        isSelected: isSelected,
+                        isOnRightSplit: isRight,
+                        isSplit: workbenchState.isSplit
+                    )
+                    .onDrag {
+                        makeRoomTabProvider(roomDrag: WorkspaceRoomTabDrag(roomID: room.id, tab: tab))
+                    } preview: {
+                        Text(entry.title)
+                    }
+                    .accessibilityIdentifier("workspace-room-resource-tab-\(entry.tabID.uuidString)")
+                }
+            }
+        }
+
+        private func groupCapsuleView(
+            groupID: RoomTabGroup,
+            first: WorkspaceRoomTabID,
+            members: [WorkspaceRoomTabID],
+            room: WorkspaceRoom,
+            routes: [WorkspaceRoomPaneRoute],
+            resources: [WorkspaceRoomResourceEntry],
+            strip: WorkspaceRoomTabStrip,
+            routesByID: [AgentID: WorkspaceRoomPaneRoute],
+            resourcesByID: [WorkspaceRoomResourceTabID: WorkspaceRoomResourceEntry],
+            leftTab: WorkspaceRoomTabID?,
+            rightTab: WorkspaceRoomTabID?,
+            activeTab: WorkspaceRoomTabID?
+        ) -> some View {
+            let color: Color
+            let fallbackName: String
+            let resourceSymbol: Symbols?
+            let manualUUID: UUID?
+            let resourceKind: ResourceTabKind?
+            switch groupID {
+            case let .resource(kind):
+                color = PaneTabGroupStyle.color(for: kind)
+                fallbackName = kind.displayName
+                resourceSymbol = PaneTabGroupStyle.symbol(for: kind)
+                manualUUID = nil
+                resourceKind = kind
+            case let .manual(uuid):
+                color = PaneTabGroupStyle.color(for: uuid.uuidString)
+                fallbackName = title(for: first, routesByID: routesByID, resourcesByID: resourcesByID)
+                resourceSymbol = nil
+                manualUUID = uuid
+                resourceKind = nil
+            }
+            let lastSelected = workbenchState.lastSelectedGroupTabs[groupID]
+            let displayed = RoomTabEntry.titleMember(in: members, selected: activeTab, lastSelected: lastSelected) ?? first
+            let mergeTargets = strip.mergeTargets(
+                for: .group(groupID, members),
+                selected: activeTab,
+                lastSelected: lastSelected
+            )
+            let name = title(for: displayed, routesByID: routesByID, resourcesByID: resourcesByID)
+            let label = name.isEmpty ? fallbackName : name
+            let isSelected = (leftTab.map(members.contains) ?? false) || (workbenchState.isSplit && (rightTab.map(members.contains) ?? false))
+            let countLabel = members.count == 1 ? "1 tab" : "\(members.count.formatted()) tabs"
+
+            return HStack(spacing: 0) {
+                Button {
+                    onUserNavigation?()
+                    workbenchState.selectTab(displayed)
+                } label: {
+                    HStack(spacing: 5) {
+                        if let resourceSymbol {
+                            resourceSymbol.image
+                                .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                                .foregroundStyle(isSelected ? Color.primary : color)
+                                .frame(width: 12)
+                                .accessibilityHidden(true)
+                        } else {
+                            Symbols.checkmarkCircleFill.image
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Color.primary)
+                                .frame(width: 12)
+                                .opacity(isSelected ? 1 : 0)
+                                .accessibilityHidden(true)
+                        }
+                        Text(label)
+                            .lineLimit(1)
+                            .frame(maxWidth: 125)
+                        Text(members.count.formatted())
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.leading, 8)
+                    .padding(.vertical, 4)
+                    .contentShape(.rect)
+                }
+                .help("\(label) · \(countLabel)\nClick to open the current or last selected tab.")
+                .accessibilityLabel("\(label), \(countLabel)")
+                .accessibilityIdentifier("workspace-room-group-header-\(groupAccessibilityKey(groupID))")
+
+                Button {
+                    expandedGroup = expandedGroup == groupID ? nil : groupID
+                } label: {
+                    Symbols.chevronDown.image
+                        .font(.caption2)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 6)
+                        .contentShape(.rect)
+                }
+                .help("Show Tabs")
+                .accessibilityLabel("Show Tabs in \(label)")
+                .accessibilityIdentifier("workspace-room-group-disclosure-\(groupAccessibilityKey(groupID))")
+            }
+            .buttonStyle(.plain)
+            .font(.caption.weight(isSelected ? .semibold : .regular))
+            .foregroundStyle(color)
+            .background(color.opacity(isSelected ? 0.18 : 0.08), in: .rect(cornerRadius: 6))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(color.opacity(isSelected ? 1 : 0.55), lineWidth: isSelected ? 1.5 : 1)
+                    .allowsHitTesting(false)
+            }
+            .padding(.horizontal, 2)
+            .padding(.vertical, 3)
+            .contextMenu {
+                if !groupID.isAutomatic {
+                    Button("Ungroup Tabs") {
+                        Task { await applyRoomTabLayoutEdit(.ungroup(first), strip: strip, roomID: room.id) }
+                    }
+                }
+            }
+            .onDrag {
+                makeRoomTabProvider(roomDrag: WorkspaceRoomTabDrag(
+                    roomID: room.id,
+                    tab: first,
+                    group: members,
+                    manualGroupID: manualUUID,
+                    resourceKind: resourceKind
+                ))
+            } preview: {
+                Text("\(label) (\(members.count))")
+            }
+            .onDrop(of: [.ctrlxWorkspaceRoomTab], isTargeted: nil) { providers in
+                handleRoomDrop(providers, room: room, strip: strip) { drag in
+                    if let draggingGroup = drag.group {
+                        guard Set(draggingGroup) != Set(members) else { return nil }
+                        return .moveGroup(draggingGroup, before: first, groupID: drag.manualGroupID, resourceKind: drag.resourceKind)
+                    }
+                    guard !members.contains(drag.tab), !mergeTargets.isEmpty else { return nil }
+                    return .group(drag.tab, with: mergeTargets)
+                }
+            }
+            .popover(isPresented: Binding(
+                get: { expandedGroup == groupID },
+                set: {
+                    if !$0, expandedGroup == groupID {
+                        expandedGroup = nil
+                    }
+                }
+            ), arrowEdge: .bottom) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(members, id: \.self) { member in
+                            groupPopoverRow(
+                                member: member,
+                                groupID: groupID,
+                                room: room,
+                                routes: routes,
+                                resources: resources,
+                                strip: strip,
+                                routesByID: routesByID,
+                                resourcesByID: resourcesByID,
+                                leftTab: leftTab,
+                                rightTab: rightTab
+                            )
+                        }
+                    }
+                    .padding(6)
+                }
+                .frame(minWidth: 230)
+                .frame(height: min(360, CGFloat(members.count) * 38 + 12))
+                .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+
+        @ViewBuilder
+        private func groupPopoverRow(
+            member: WorkspaceRoomTabID,
+            groupID: RoomTabGroup,
+            room: WorkspaceRoom,
+            routes: [WorkspaceRoomPaneRoute],
+            resources: [WorkspaceRoomResourceEntry],
+            strip: WorkspaceRoomTabStrip,
+            routesByID: [AgentID: WorkspaceRoomPaneRoute],
+            resourcesByID: [WorkspaceRoomResourceTabID: WorkspaceRoomResourceEntry],
+            leftTab: WorkspaceRoomTabID?,
+            rightTab: WorkspaceRoomTabID?
+        ) -> some View {
+            let isSelected = leftTab == member || (workbenchState.isSplit && rightTab == member)
+            let totalTabs = routes.count + resources.count
+            HStack(spacing: 6) {
+                Button {
+                    onUserNavigation?()
+                    workbenchState.selectTab(member)
+                    expandedGroup = nil
+                } label: {
+                    HStack(spacing: 6) {
+                        switch member {
+                        case let .agent(agentID):
+                            if let route = routesByID[agentID] {
+                                Circle()
+                                    .fill(statusDotColor(for: route))
+                                    .frame(width: 7, height: 7)
+                                Text(route.title)
+                                    .font(.caption.weight(isSelected ? .semibold : .regular))
+                                    .lineLimit(1)
+                                Text(route.hostDisplayName)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(.quaternary, in: .capsule)
+                            }
+                        case let .resource(ref):
+                            if let entry = resourcesByID[ref] {
+                                PaneTabGroupStyle.symbol(for: entry.kind).image
+                                    .font(.caption2)
+                                    .foregroundStyle(PaneTabGroupStyle.color(for: entry.kind))
+                                Text(entry.title)
+                                    .font(.caption.weight(isSelected ? .semibold : .regular))
+                                    .lineLimit(1)
+                                Text(entry.hostDisplayName)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(.quaternary, in: .capsule)
+                                if let sourceTitle = entry.sourceAgentTitle, !sourceTitle.isEmpty {
+                                    Text(sourceTitle)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if case let .resource(ref) = member, let entry = resourcesByID[ref], let sourceAgent = entry.sourceAgentID {
+                    Button {
+                        onUserNavigation?()
+                        workbenchState.selectTab(.agent(sourceAgent))
+                        expandedGroup = nil
+                    } label: {
+                        Symbols.arrowTurnLeftUp.image
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Return to source Agent")
+                }
+
+                if totalTabs >= 2 {
+                    Button {
+                        workbenchState.toggleSplit(for: member, in: routes, resources: resources)
+                        expandedGroup = nil
+                    } label: {
+                        Symbols.rectangleSplit2x1.image
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Open in Right Split")
+                }
+
+                if case let .resource(ref) = member, let entry = resourcesByID[ref], entry.kind != .simulator || entry.pairID == nil {
+                    Button {
+                        onCloseResource(entry)
+                    } label: {
+                        Symbols.xmark.image
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Close \(entry.title)")
+                }
+            }
+            .padding(.horizontal, 4)
+            .background(isSelected ? Color.accentColor.opacity(0.14) : Color.clear, in: .rect(cornerRadius: 5))
+            .onDrag {
+                makeRoomTabProvider(
+                    roomDrag: WorkspaceRoomTabDrag(roomID: room.id, tab: member),
+                    sidebarAgentRoute: member.agentID.flatMap { routesByID[$0] }
+                )
+            } preview: {
+                Text(title(for: member, routesByID: routesByID, resourcesByID: resourcesByID))
+            }
+            .onDrop(of: [.ctrlxWorkspaceRoomTab], isTargeted: nil) { providers in
+                handleRoomDrop(providers, room: room, strip: strip) { drag in
+                    guard drag.group == nil, drag.tab != member else { return nil }
+                    let membership: WorkspaceRoomTabLayout.GroupMembership = groupID.isAutomatic ? .leave : .keep
+                    return .move(drag.tab, before: member, groupMembership: membership)
+                }
+            }
+            .contextMenu {
+                if !groupID.isAutomatic {
+                    Button("Remove from Group") {
+                        Task { await applyRoomTabLayoutEdit(.moveToEnd(member, after: nil, groupMembership: .leave), strip: strip, roomID: room.id) }
+                    }
+                    Button("Ungroup All Tabs") {
+                        Task { await applyRoomTabLayoutEdit(.ungroup(member), strip: strip, roomID: room.id) }
+                    }
+                }
+            }
+        }
+
+        private func openResourceMenu(
+            room: WorkspaceRoom,
+            routes: [WorkspaceRoomPaneRoute],
+            activeRoute: WorkspaceRoomPaneRoute?
+        ) -> some View {
+            let onlineRoutes = routes.filter { $0.isOnline && $0.sessionName != nil }
+            let targetRoute = activeRoute.flatMap { $0.isOnline && $0.sessionName != nil ? $0 : nil } ?? onlineRoutes.first
+            return Menu {
+                if let targetRoute {
+                    Section(targetRoute.hostDisplayName) {
+                        Button {
+                            openResource(.files, room: room, route: targetRoute)
+                        } label: {
+                            Label("Open Files", symbol: .folder)
+                        }
+                        Button {
+                            openResource(.browser, room: room, route: targetRoute)
+                        } label: {
+                            Label("Open Browser", symbol: .globe)
+                        }
+                        Button {
+                            openResource(.simulator, room: room, route: targetRoute)
+                        } label: {
+                            Label("Open iOS Simulator", symbol: .iphone)
+                        }
+                    }
+                    let otherHostRoutes = Self.distinctHostRoutes(from: onlineRoutes, excludingHostID: targetRoute.hostID)
+                    if !otherHostRoutes.isEmpty {
+                        Divider()
+                        ForEach(otherHostRoutes) { route in
+                            Menu(route.hostDisplayName) {
+                                Button {
+                                    openResource(.files, room: room, route: route)
+                                } label: {
+                                    Label("Open Files", symbol: .folder)
+                                }
+                                Button {
+                                    openResource(.browser, room: room, route: route)
+                                } label: {
+                                    Label("Open Browser", symbol: .globe)
+                                }
+                                Button {
+                                    openResource(.simulator, room: room, route: route)
+                                } label: {
+                                    Label("Open iOS Simulator", symbol: .iphone)
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label("Open Resource", symbol: .folderBadgePlus)
+                    .labelStyle(.iconOnly)
+                    .font(.caption)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(targetRoute == nil)
+            .help(targetRoute.map { "Open Files, Browser, or iOS Simulator in \(room.name) (\($0.hostDisplayName))" } ?? "No online Agent in this Room")
+            .accessibilityIdentifier("workspace-room-open-resource-menu")
+        }
+
+        private func openResource(_ kind: ResourceTabKind, room: WorkspaceRoom, route: WorkspaceRoomPaneRoute) {
+            onOpenResource(kind, room, route) { openedTab in
+                workbenchState.selectTab(openedTab)
+            }
+        }
+
+        private static func distinctHostRoutes(
+            from routes: [WorkspaceRoomPaneRoute],
+            excludingHostID: UUID
+        ) -> [WorkspaceRoomPaneRoute] {
+            var seen: Set<UUID> = [excludingHostID]
+            return routes.filter { seen.insert($0.hostID).inserted }
+        }
+
+        private func makeRoomTabProvider(
+            roomDrag: WorkspaceRoomTabDrag,
+            sidebarAgentRoute: WorkspaceRoomPaneRoute? = nil
+        ) -> NSItemProvider {
+            WorkspaceRoomTabDrag.active = roomDrag
+            let provider = NSItemProvider()
+            provider.registerDataRepresentation(forTypeIdentifier: UTType.ctrlxWorkspaceRoomTab.identifier, visibility: .ownProcess) { complete in
+                do {
+                    complete(try JSONEncoder().encode(roomDrag), nil)
+                } catch {
+                    complete(nil, error)
+                }
+                return nil
+            }
+            if
+                let route = sidebarAgentRoute,
+                route.isOnline,
+                let windowStableID = route.windowStableID {
+                let sidebarDrag = WorkbenchTabDrag(
+                    workspaceID: nil,
+                    hostID: route.pairID,
+                    sessionName: route.sessionName ?? "",
+                    tab: .window(windowStableID),
+                    agentID: route.agentID
+                )
+                provider.registerDataRepresentation(forTypeIdentifier: UTType.ctrlxWorkbenchTab.identifier, visibility: .ownProcess) { complete in
+                    do {
+                        complete(try JSONEncoder().encode(sidebarDrag), nil)
+                    } catch {
+                        complete(nil, error)
+                    }
+                    return nil
+                }
+            }
+            return provider
+        }
+
+        private func handleRoomDrop(
+            _ providers: [NSItemProvider],
+            room: WorkspaceRoom,
+            strip: WorkspaceRoomTabStrip,
+            makeEdit: @escaping @MainActor (WorkspaceRoomTabDrag) -> WorkspaceRoomTabLayout.Edit?
+        ) -> Bool {
+            defer { WorkspaceRoomTabDrag.active = nil }
+            guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.ctrlxWorkspaceRoomTab.identifier) }) else {
+                return false
+            }
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.ctrlxWorkspaceRoomTab.identifier) { data, _ in
+                guard let data, let drag = try? JSONDecoder().decode(WorkspaceRoomTabDrag.self, from: data) else { return }
+                Task { @MainActor in
+                    guard drag.roomID == room.id, let edit = makeEdit(drag) else { return }
+                    await applyRoomTabLayoutEdit(edit, strip: strip, roomID: room.id)
+                }
+            }
+            return true
+        }
+
+        private func applyRoomTabLayoutEdit(
+            _ edit: WorkspaceRoomTabLayout.Edit,
+            strip: WorkspaceRoomTabStrip,
+            roomID: UUID
+        ) async {
+            do {
+                _ = try await store.updateRoomTabLayout(roomID: roomID) { current, _ in
+                    try strip.applyingOrThrowing(edit, to: current)
+                }
+            } catch {
+                actionError = error.localizedDescription
+            }
+        }
+
+        private func title(
+            for tab: WorkspaceRoomTabID,
+            routesByID: [AgentID: WorkspaceRoomPaneRoute],
+            resourcesByID: [WorkspaceRoomResourceTabID: WorkspaceRoomResourceEntry]
+        ) -> String {
+            switch tab {
+            case let .agent(agentID):
+                routesByID[agentID]?.title ?? "Agent"
+            case let .resource(ref):
+                resourcesByID[ref]?.title ?? ref.kind.displayName
+            }
+        }
+
+        private func groupAccessibilityKey(_ group: RoomTabGroup) -> String {
+            switch group {
+            case let .resource(kind): kind.rawValue
+            case let .manual(id): id.uuidString
+            }
         }
 
         private func newAgentMenu(roomID: UUID) -> some View {
@@ -346,12 +944,13 @@
         private func tabContextMenu(
             for route: WorkspaceRoomPaneRoute,
             in room: WorkspaceRoom,
-            routes: [WorkspaceRoomPaneRoute]
+            routes: [WorkspaceRoomPaneRoute],
+            resources: [WorkspaceRoomResourceEntry]
         ) -> some View {
-            if routes.count >= 2 {
-                let isRight = workbenchState.isSplit && workbenchState.resolvedRight(in: routes)?.agentID == route.agentID
+            if routes.count + resources.count >= 2 {
+                let isRight = workbenchState.isSplit && workbenchState.resolvedRightTab(in: routes, resources: resources) == .agent(route.agentID)
                 Button {
-                    workbenchState.toggleSplit(for: route.agentID, in: routes)
+                    workbenchState.toggleSplit(for: .agent(route.agentID), in: routes, resources: resources)
                 } label: {
                     Label(isRight ? "Close Split" : "Open in Right Split", symbol: .rectangleSplit2x1)
                 }
@@ -453,14 +1052,19 @@
             }
         }
 
+        // MARK: - Content & Split Panes
+
         @ViewBuilder
         private func workbenchContent(
             room: WorkspaceRoom,
             routes: [WorkspaceRoomPaneRoute],
-            left: WorkspaceRoomPaneRoute?,
-            right: WorkspaceRoomPaneRoute?
+            resources: [WorkspaceRoomResourceEntry],
+            routesByID: [AgentID: WorkspaceRoomPaneRoute],
+            resourcesByID: [WorkspaceRoomResourceTabID: WorkspaceRoomResourceEntry],
+            leftTab: WorkspaceRoomTabID?,
+            rightTab: WorkspaceRoomTabID?
         ) -> some View {
-            if routes.isEmpty {
+            if routes.isEmpty && resources.isEmpty {
                 ContentUnavailableView {
                     Label("No Agents in \(room.name)", symbol: .sparkles)
                 } description: {
@@ -469,39 +1073,83 @@
                     newAgentMenu(roomID: room.id)
                         .buttonStyle(.borderedProminent)
                 }
-            } else if workbenchState.isSplit, let left, let right {
+            } else if workbenchState.isSplit, let leftTab, let rightTab {
                 GeometryReader { proxy in
                     let totalWidth = proxy.size.width
                     let leftWidth = max(0, totalWidth * workbenchState.splitRatio - SplitLayout.dividerWidth / 2)
                     HStack(spacing: 0) {
-                        paneHostContainer(route: left, side: .left)
-                            .frame(width: leftWidth)
-                            .frame(maxHeight: .infinity)
+                        splitPaneContainer(
+                            tab: leftTab,
+                            side: .left,
+                            room: room,
+                            routes: routes,
+                            routesByID: routesByID,
+                            resourcesByID: resourcesByID
+                        )
+                        .frame(width: leftWidth)
+                        .frame(maxHeight: .infinity)
                         splitDivider(totalWidth: totalWidth)
-                        paneHostContainer(route: right, side: .right)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        splitPaneContainer(
+                            tab: rightTab,
+                            side: .right,
+                            room: room,
+                            routes: routes,
+                            routesByID: routesByID,
+                            resourcesByID: resourcesByID
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
-            } else if let left {
-                paneContent(for: left)
-                    .id(left.viewIdentity)
+            } else if let leftTab {
+                tabContent(
+                    for: leftTab,
+                    room: room,
+                    routes: routes,
+                    routesByID: routesByID,
+                    resourcesByID: resourcesByID
+                )
             }
         }
 
-        private func paneHostContainer(route: WorkspaceRoomPaneRoute, side: WorkspaceRoomWorkbenchState.SplitSide) -> some View {
+        private func splitPaneContainer(
+            tab: WorkspaceRoomTabID,
+            side: WorkspaceRoomWorkbenchState.SplitSide,
+            room: WorkspaceRoom,
+            routes: [WorkspaceRoomPaneRoute],
+            routesByID: [AgentID: WorkspaceRoomPaneRoute],
+            resourcesByID: [WorkspaceRoomResourceTabID: WorkspaceRoomResourceEntry]
+        ) -> some View {
             let isFocused = workbenchState.focusedSide == side
             return VStack(spacing: 0) {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(statusDotColor(for: route))
-                        .frame(width: 6, height: 6)
-                    Text(route.title)
-                        .font(.caption2.weight(.semibold))
-                        .lineLimit(1)
-                    Text(route.hostDisplayName)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    switch tab {
+                    case let .agent(agentID):
+                        if let route = routesByID[agentID] {
+                            Circle()
+                                .fill(statusDotColor(for: route))
+                                .frame(width: 6, height: 6)
+                            Text(route.title)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                            Text(route.hostDisplayName)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    case let .resource(ref):
+                        if let entry = resourcesByID[ref] {
+                            PaneTabGroupStyle.symbol(for: entry.kind).image
+                                .font(.caption2)
+                                .foregroundStyle(PaneTabGroupStyle.color(for: entry.kind))
+                            Text(entry.title)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                            Text(entry.hostDisplayName)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                     Spacer()
                     if side == .right {
                         Button {
@@ -524,151 +1172,93 @@
 
                 Divider()
 
-                paneContent(for: route)
-                    .id(route.viewIdentity)
-                    .simultaneousGesture(TapGesture().onEnded {
-                        onUserNavigation?()
-                        workbenchState.focusedSide = side
-                    })
+                tabContent(
+                    for: tab,
+                    room: room,
+                    routes: routes,
+                    routesByID: routesByID,
+                    resourcesByID: resourcesByID
+                )
+                .simultaneousGesture(TapGesture().onEnded {
+                    onUserNavigation?()
+                    workbenchState.focusedSide = side
+                })
             }
         }
 
         @ViewBuilder
-        private func paneContent(for route: WorkspaceRoomPaneRoute) -> some View {
-            if !route.isOnline {
-                offlinePanePlaceholder(for: route)
-            } else {
-                let companions = companionTabs(route)
-                let currentSelection: WorkspaceRoomCompanionSelection = {
-                    let stored = selectedCompanionByAgent[route.agentID] ?? .terminal
-                    if stored == .terminal || companions.contains(where: { $0.selection == stored }) {
-                        return stored
-                    }
-                    return .terminal
-                }()
-                VStack(spacing: 0) {
-                    companionStrip(for: route, companions: companions, selection: currentSelection)
-                    Divider()
-                    if currentSelection != .terminal {
-                        companionContent(route, currentSelection)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        private func tabContent(
+            for tab: WorkspaceRoomTabID,
+            room: WorkspaceRoom,
+            routes: [WorkspaceRoomPaneRoute],
+            routesByID: [AgentID: WorkspaceRoomPaneRoute],
+            resourcesByID: [WorkspaceRoomResourceTabID: WorkspaceRoomResourceEntry]
+        ) -> some View {
+            switch tab {
+            case let .agent(agentID):
+                if let route = routesByID[agentID] {
+                    if !route.isOnline {
+                        offlinePanePlaceholder(for: route)
                     } else {
                         terminalPaneContent(for: route)
+                            .id(route.viewIdentity)
+                    }
+                } else {
+                    ContentUnavailableView("Agent Unavailable", symbol: .exclamationmarkTriangle, description: "This Agent is no longer in the Room.")
+                }
+            case let .resource(ref):
+                if let entry = resourcesByID[ref] {
+                    VStack(spacing: 0) {
+                        resourceBanner(for: entry, room: room)
+                        Divider()
+                        resourceContent(entry, room, routes)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                }
-                .onChange(of: latestOpenedCompanion(route)) { _, opened in
-                    if let opened {
-                        selectedCompanionByAgent[route.agentID] = opened
-                    }
+                    .id(entry.id)
+                } else {
+                    ContentUnavailableView("Resource Unavailable", symbol: .exclamationmarkTriangle, description: "This resource is no longer open.")
                 }
             }
         }
 
-        private func companionStrip(
-            for route: WorkspaceRoomPaneRoute,
-            companions: [WorkspaceRoomCompanionTabItem],
-            selection: WorkspaceRoomCompanionSelection
-        ) -> some View {
-            HStack(spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        Button {
-                            selectedCompanionByAgent[route.agentID] = .terminal
-                        } label: {
-                            Label("Agent", symbol: .terminal)
-                                .font(.caption2.weight(selection == .terminal ? .semibold : .regular))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(
-                                    selection == .terminal ? Color.accentColor.opacity(0.16) : Color.clear,
-                                    in: Capsule()
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("workspace-room-companion-terminal")
-
-                        ForEach(companions) { item in
-                            let isSelected = selection == item.selection
-                            HStack(spacing: 4) {
-                                Button {
-                                    selectedCompanionByAgent[route.agentID] = item.selection
-                                } label: {
-                                    Label(item.title, symbol: item.symbol)
-                                        .font(.caption2.weight(isSelected ? .semibold : .regular))
-                                        .lineLimit(1)
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    onCloseCompanion(route, item.selection)
-                                    if isSelected {
-                                        selectedCompanionByAgent[route.agentID] = .terminal
-                                    }
-                                } label: {
-                                    Symbols.xmark.image
-                                        .font(.system(size: 8, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(
-                                isSelected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08),
-                                in: Capsule()
-                            )
-                        }
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                HStack(spacing: 4) {
+        private func resourceBanner(for entry: WorkspaceRoomResourceEntry, room: WorkspaceRoom) -> some View {
+            HStack(spacing: 8) {
+                PaneTabGroupStyle.symbol(for: entry.kind).image
+                    .font(.caption)
+                    .foregroundStyle(PaneTabGroupStyle.color(for: entry.kind))
+                Text(entry.title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Text(entry.hostDisplayName)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(.quaternary, in: .capsule)
+                if let sourceTitle = entry.sourceAgentTitle, let sourceAgentID = entry.sourceAgentID {
                     Button {
-                        onForkRoute(route)
+                        onUserNavigation?()
+                        workbenchState.selectTab(.agent(sourceAgentID))
                     } label: {
-                        Symbols.arrowTriangleBranch.image
+                        Label("Source: \(sourceTitle)", symbol: .arrowTurnLeftUp)
                             .font(.caption2)
                     }
                     .buttonStyle(.borderless)
-                    .help("Fork this Agent into this Room")
-                    .accessibilityIdentifier("workspace-room-pane-fork")
-
-                    Menu {
-                        Button {
-                            if let next = onOpenCompanion(route, .files) {
-                                selectedCompanionByAgent[route.agentID] = next
-                            }
-                        } label: {
-                            Label("Open Files", symbol: .folder)
-                        }
-                        Button {
-                            if let next = onOpenCompanion(route, .browser) {
-                                selectedCompanionByAgent[route.agentID] = next
-                            }
-                        } label: {
-                            Label("Open Browser", symbol: .globe)
-                        }
-                        Button {
-                            if let next = onOpenCompanion(route, .simulator) {
-                                selectedCompanionByAgent[route.agentID] = next
-                            }
-                        } label: {
-                            Label("Open iOS Simulator", symbol: .iphone)
-                        }
+                    .help("Return to source Agent")
+                }
+                Spacer()
+                if entry.kind != .simulator || entry.pairID == nil {
+                    Button {
+                        onCloseResource(entry)
                     } label: {
-                        Label("Resources", symbol: .plus)
-                            .labelStyle(.iconOnly)
+                        Symbols.xmark.image
                             .font(.caption2)
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .help("Open linked Files, Browser, or iOS Simulator for this Agent")
-                    .accessibilityIdentifier("workspace-room-open-companion-menu")
+                    .buttonStyle(.borderless)
+                    .help("Close \(entry.title)")
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 10)
             .padding(.vertical, 4)
             .background(settings.theme.chromeBackgroundColor.opacity(0.6))
         }
@@ -686,13 +1276,12 @@
                     WindowPaneLayoutView(
                         window: scopedWindow,
                         onOpenURL: { url, paneID, behavior in
-                            let handled = onOpenLocalURL(url, directoryPath, localRoom, scopedWindow, paneID, behavior)
-                            if handled, let opened = latestOpenedCompanion(route) {
-                                selectedCompanionByAgent[route.agentID] = opened
-                            }
-                            return handled
+                            onOpenLocalURL(url, directoryPath, localRoom, scopedWindow, paneID, behavior, route)
                         }
                     )
+                    .environment(\.openTerminalFileLink) { request in
+                        onOpenTerminalFileLink(request, route)
+                    }
                 } else {
                     offlinePanePlaceholder(for: route)
                 }
@@ -710,13 +1299,12 @@
                     connection: connection,
                     settings: settings,
                     onOpenURL: { url, paneID, behavior in
-                        let handled = onOpenRemoteURL(url, pairID, scopedRemoteWindow.sessionName, scopedRemoteWindow.id, paneID, behavior)
-                        if handled, let opened = latestOpenedCompanion(route) {
-                            selectedCompanionByAgent[route.agentID] = opened
-                        }
-                        return handled
+                        onOpenRemoteURL(url, pairID, scopedRemoteWindow.sessionName, scopedRemoteWindow.id, paneID, behavior, route)
                     }
                 )
+                .environment(\.openTerminalFileLink) { request in
+                    onOpenTerminalFileLink(request, route)
+                }
             } else {
                 offlinePanePlaceholder(for: route)
             }

@@ -17,14 +17,15 @@ struct WorkbenchTabDropTests {
         let tabs = RoomFileTabsState(), group = UUID()
         let w = TabDragPayload.window("@1"), wID = RoomTabID.window(UUID())
         let privateFile = FileBrowserTab(path: "/private"), p = TabDragPayload.file(privateFile.id)
-        let x = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/x")), yID = RoomTabID.file(UUID())
-        let xp = TabDragPayload.file(x.id), xID = RoomTabID.file(x.id), r = TabDragPayload.file(UUID()), n = TabDragPayload.file(UUID())
-        let rID = RoomTabID.file(UUID()), nID = RoomTabID.file(UUID()), hidden = RoomTabID.file(UUID())
-        let catalog = [wID, rID, hidden, nID, xID, yID], panes = [xID: "%1", yID: "%1"]
+        let xBrowserID = UUID(), yBrowserID = UUID()
+        let xp = TabDragPayload.browser(xBrowserID), xID = RoomTabID.browser(xBrowserID), yID = RoomTabID.browser(yBrowserID)
+        let r = TabDragPayload.window("@2"), rID = RoomTabID.window(UUID())
+        let n = TabDragPayload.file(UUID()), nID = RoomTabID.file(UUID()), hidden = RoomTabID.file(UUID())
+        let catalog = [wID, rID, hidden, nID, xID, yID], panes = [xID: ResourceTabKind.browser.autoGroupKey, yID: ResourceTabKind.browser.autoGroupKey]
         let ids = [w: wID, r: rID, n: nID, xp: xID]
         var layout = RoomTabLayout(order: catalog, groups: [hidden: group, nID: group], revision: 3, ordersGroups: true)
         tabs.tabOrder = [w, p, r, n, xp]
-        tabs.directoryTabs = [privateFile.id: privateFile, x.id: x]
+        tabs.directoryTabs = [privateFile.id: privateFile]
         tabs.sharedOrdersTabGroups = true
         let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: ids, layout: layout, sourcePanes: panes)
         tabs.sharedManualTabGroups = snapshot.groups
@@ -32,7 +33,7 @@ struct WorkbenchTabDropTests {
         var sent = false
         let shared = SharedWorkbenchTabLayout(snapshot: snapshot) { edit, _, _, _, done in
             sent = true
-            #expect(edit == .moveGroup([xID, yID], before: rID, sourcePaneID: "%1"))
+            #expect(edit == .moveGroup([xID, yID], before: rID, sourcePaneID: ResourceTabKind.browser.autoGroupKey))
             let applied = layout.apply(edit, catalog: catalog, sourcePanes: panes)
             #expect(applied)
             done()
@@ -91,9 +92,9 @@ struct WorkbenchTabDropTests {
         let tabs = RoomFileTabsState(), group = UUID()
         let x = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/x")), y = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/y"))
         let w = TabDragPayload.window("@1"), wID = RoomTabID.window(UUID())
-        let r = TabDragPayload.file(UUID()), n = TabDragPayload.file(UUID()), xp = TabDragPayload.file(x.id)
-        let rID = RoomTabID.file(UUID()), mID = RoomTabID.file(UUID()), nID = RoomTabID.file(UUID()), xID = RoomTabID.file(x.id), yID = RoomTabID.file(y.id)
-        let catalog = [wID, rID, mID, nID, xID, yID], panes = [xID: "%1", yID: "%1"]
+        let r = TabDragPayload.window("@2"), n = TabDragPayload.file(UUID()), xp = TabDragPayload.file(x.id)
+        let rID = RoomTabID.window(UUID()), mID = RoomTabID.file(UUID()), nID = RoomTabID.file(UUID()), xID = RoomTabID.file(x.id), yID = RoomTabID.file(y.id)
+        let catalog = [wID, rID, mID, nID, xID, yID], panes = [xID: ResourceTabKind.files.autoGroupKey, yID: ResourceTabKind.files.autoGroupKey]
         let ids = [w: wID, r: rID, n: nID, xp: xID]
         var layout = RoomTabLayout(order: catalog, groups: [mID: group, nID: group], revision: 3, ordersGroups: true)
         tabs.tabOrder = [w, r, n, xp]
@@ -105,7 +106,7 @@ struct WorkbenchTabDropTests {
         var sent = false
         let shared = SharedWorkbenchTabLayout(snapshot: snapshot) { edit, _, _, _, done in
             sent = true
-            #expect(edit == .moveGroup([xID, yID], before: rID, sourcePaneID: "%1"))
+            #expect(edit == .moveGroup([xID, yID], before: rID, sourcePaneID: ResourceTabKind.files.autoGroupKey))
             let applied = layout.apply(edit, catalog: catalog, sourcePanes: panes)
             #expect(applied)
             done()
@@ -114,7 +115,8 @@ struct WorkbenchTabDropTests {
         #expect(accepted && sent)
         #expect(layout.order == [wID, xID, yID, rID, mID, nID])
         let rows = RoomTabEntry.grouped(layout.order, preserveGroupPositions: true) { tab in
-            layout.groups[tab].map(RoomTabGroup.manual) ?? panes[tab].map(RoomTabGroup.pane)
+            layout.groups[tab].map(RoomTabGroup.manual)
+                ?? panes[tab].flatMap(ResourceTabKind.init(autoGroupKey:)).map(RoomTabGroup.resource)
         }
         #expect(rows.map(\.tabs) == [[wID], [xID, yID], [rID], [mID, nID]])
     }
@@ -151,7 +153,7 @@ struct WorkbenchTabDropTests {
         let x = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/x")), y = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/y"))
         let xp = TabDragPayload.file(x.id), yp = TabDragPayload.file(y.id), aID = RoomTabID.window(UUID()), xID = RoomTabID.file(x.id), yID = RoomTabID.file(y.id)
         let ids: [TabDragPayload: RoomTabID] = hidden ? [a: aID, xp: xID] : [a: aID, xp: xID, yp: yID]
-        let panes = [xID: "%1", yID: "%1"]
+        let panes = [xID: ResourceTabKind.files.autoGroupKey, yID: ResourceTabKind.files.autoGroupKey]
         var layout = RoomTabLayout(order: [aID, xID, yID], revision: 2, ordersGroups: true)
         tabs.directoryTabs = hidden ? [x.id: x] : [x.id: x, y.id: y]
         tabs.tabOrder = hidden ? [a, xp] : [a, xp, yp]
@@ -160,7 +162,7 @@ struct WorkbenchTabDropTests {
         var sends = 0
         let shared = SharedWorkbenchTabLayout(snapshot: .init(ids: ids, layout: layout, sourcePanes: panes)) { edit, _, _, _, done in
             sends += 1
-            #expect(edit == .moveGroup([xID, yID], before: aID, sourcePaneID: "%1"))
+            #expect(edit == .moveGroup([xID, yID], before: aID, sourcePaneID: ResourceTabKind.files.autoGroupKey))
             let applied = layout.apply(edit, catalog: layout.order, sourcePanes: panes)
             #expect(applied)
             done()
@@ -196,7 +198,7 @@ struct WorkbenchTabDropTests {
             let session = UUID(), group = UUID()
             let m = TabDragPayload.file(UUID()), n = TabDragPayload.file(UUID()), x = TabDragPayload.file(UUID())
             let mID = RoomTabID.file(UUID()), nID = RoomTabID.file(UUID()), xID = RoomTabID.file(UUID()), hidden = RoomTabID.file(UUID())
-            let ids = [m: mID, n: nID, x: xID], panes = [xID: "%1", hidden: "%1"]
+            let ids = [m: mID, n: nID, x: xID], panes = [xID: ResourceTabKind.files.autoGroupKey, hidden: ResourceTabKind.files.autoGroupKey]
             let target = hiddenFirst ? [hidden, xID] : [xID, hidden]
             let catalog = moveAfter ? [mID, nID] + target : target + [mID, nID]
             let layout = RoomTabLayout(order: catalog, groups: [mID: group, nID: group], revision: 3, ordersGroups: true)
@@ -219,27 +221,28 @@ struct WorkbenchTabDropTests {
     func unseededGroupRetainsHiddenAnchor() async throws {
         try await withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
             let session = UUID(), tabs = RoomFileTabsState(), a = TabDragPayload.window("@1")
-            let x = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/x")), z = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%2", initialDirectory: "/z"))
-            let xp = TabDragPayload.file(x.id), zp = TabDragPayload.file(z.id), aID = RoomTabID.window(UUID()), xID = RoomTabID.file(x.id), zID = RoomTabID.file(z.id), hidden = RoomTabID.browser(UUID())
-            let ids = [a: aID, xp: xID, zp: zID], panes = [xID: "%1", zID: "%2"], catalog = [aID, xID, zID, hidden]
+            let x = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/x"))
+            let zBrowserID = UUID()
+            let xp = TabDragPayload.file(x.id), zp = TabDragPayload.browser(zBrowserID), aID = RoomTabID.window(UUID()), xID = RoomTabID.file(x.id), zID = RoomTabID.browser(zBrowserID), hidden = RoomTabID.window(UUID())
+            let ids = [a: aID, xp: xID, zp: zID], panes = [xID: ResourceTabKind.files.autoGroupKey, zID: ResourceTabKind.browser.autoGroupKey], catalog = [aID, xID, zID, hidden]
             let store = HostRoomTabLayouts(), snapshot = store.snapshot(sessionID: session, catalog: catalog)
             #expect(snapshot.revision == 0 && snapshot.order == catalog)
             @Dependency(PreferencesService.self) var preferences
             #expect(preferences.data("sessionTabLayouts") == nil)
-            tabs.directoryTabs = [x.id: x, z.id: z]
+            tabs.directoryTabs = [x.id: x]
             tabs.tabOrder = [a, xp, zp]
-            let hiddenTab = TabDragPayload.browser(UUID())
+            let hiddenTab = TabDragPayload.window("@2")
             var allIDs = ids
             allIDs[hiddenTab] = hidden
             let allBefore = tabs.presentedTabOrder([a, xp, zp, hiddenTab], panes: [], layout: .init(ids: allIDs, layout: snapshot, sourcePanes: panes))
             #expect(allBefore == [a, hiddenTab, xp, zp])
             var request: EditRoomTabLayout?
-            let shared = SharedWorkbenchTabLayout(snapshot: .init(ids: ids, layout: snapshot, sourcePanes: panes)) { edit, initial, visible, _, _ in
+            let shared = SharedWorkbenchTabLayout(snapshot: .init(ids: ids, layout: snapshot, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys)) { edit, initial, visible, _, _ in
                 request = .init(sessionID: session, edit: edit, initialOrder: initial, visibleWindows: visible, initialOrderRevision: snapshot.revision)
             }
             let accepted = tabs.moveGroup([xp], at: .end(tabs.tabOrder), visible: tabs.tabOrder, sessionOrder: tabs.tabOrder, shared: shared)
             #expect(accepted)
-            try await store.apply(#require(request), catalog: catalog, sourcePanes: panes) { _ in nil }
+            try await store.apply(#require(request), catalog: catalog, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys) { _ in nil }
             #expect(HostRoomTabLayouts().snapshot(sessionID: session, catalog: catalog).order == [aID, hidden, zID, xID])
         }
     }
@@ -332,13 +335,13 @@ struct WorkbenchTabDropTests {
         var sends = 0
         let shared = SharedWorkbenchTabLayout(snapshot: .init(ids: ids, layout: layout)) { edit, _, _, _, confirm in
             sends += 1
-            #expect(edit == .moveGroup(mixedSource ? [xID] : [xID, yID], before: mixedSource ? aID : nil, groupID: mixedSource ? nil : group, sourcePaneID: mixedSource ? "%1" : nil))
-            let moved = layout.apply(edit, catalog: catalog, sourcePanes: mixedSource ? [xID: "%1"] : [:])
+            #expect(edit == .moveGroup(mixedSource ? [xID] : [xID, yID], before: mixedSource ? aID : nil, groupID: mixedSource ? nil : group, sourcePaneID: mixedSource ? ResourceTabKind.files.autoGroupKey : nil))
+            let moved = layout.apply(edit, catalog: catalog, sourcePanes: mixedSource ? [xID: ResourceTabKind.files.autoGroupKey] : [:])
             #expect(moved)
             confirm()
         }
         let before: [TabDragPayload] = mixedSource ? [a, x, p] : [x, y, peer, .git]
-        let accepted = shared.moveGroup(members, order: proposed, initialOrder: before, sourcePaneID: mixedSource ? "%1" : nil) {
+        let accepted = shared.moveGroup(members, order: proposed, initialOrder: before, sourcePaneID: mixedSource ? ResourceTabKind.files.autoGroupKey : nil) {
             tabs.ordersTabGroups = true
             tabs.recordVisibleTabOrder(proposed)
         }
@@ -401,7 +404,7 @@ struct WorkbenchTabDropTests {
         let layout = SharedWorkbenchTabLayout.Snapshot(ids: [a: aID, x: xID, y: yID], layout: .init(order: [aID, xID, yID], revision: 1, ordersGroups: true))
         let order = tabs.presentedTabOrder([x, .git, a, y], panes: [], layout: layout)
         #expect(order == [x, .git, a, y])
-        #expect(tabs.tabStripEntries(order).map(\.id) == [.group(.manual(group)), .tab(a), .tab(y)])
+        #expect(tabs.tabStripEntries(order).map(\.id) == [.group(.manual(group)), .tab(a), .group(.resource(.browser))])
     }
 
     @Test("A whole-group edit waits for Host confirmation and keeps private source members together")
@@ -426,19 +429,29 @@ struct WorkbenchTabDropTests {
         confirm?()
         #expect(completed)
         let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: ids, layout: layout)
-        let displayed = snapshot.order([a, p, x, y]) { tab in [p, x].contains(tab) ? "%1" : (tab == y ? "%2" : nil) }
+        let displayed = snapshot.order([a, p, x, y]) { tab in
+            if [p, x].contains(tab) { return ResourceTabKind.files.autoGroupKey }
+            return tab == y ? ResourceTabKind.browser.autoGroupKey : nil
+        }
         #expect(displayed == [y, a, p, x])
         #expect(layout.groups.isEmpty)
     }
 
-    @Test("Old Hosts do not receive group edits")
+    @Test("Old Hosts do not receive group edits or resource-kind automatic group moves")
     func oldHostCannotReceiveGroupMove() {
         let tab = TabDragPayload.file(UUID()), id = RoomTabID.file(UUID())
-        let shared = SharedWorkbenchTabLayout(snapshot: .init(ids: [tab: id], layout: .init(order: [id], supportsGroupReordering: nil))) { _, _, _, _, _ in
+        let shared = SharedWorkbenchTabLayout(snapshot: .init(ids: [tab: id], layout: .init(order: [id], supportsGroupReordering: nil, supportsResourceKindGroups: nil))) { _, _, _, _, _ in
             Issue.record("Sent a group edit to an older Host")
         }
-        let accepted = shared.moveGroup([tab], order: [tab], initialOrder: [tab], onSuccess: { })
-        #expect(!accepted)
+        let oldHostMoved = shared.moveGroup([tab], order: [tab], initialOrder: [tab], onSuccess: { })
+        #expect(!oldHostMoved)
+
+        // Host supporting manual group reordering but NOT resource-kind automatic groups must not receive resource:* moveGroup
+        let olderResourceHost = SharedWorkbenchTabLayout(snapshot: .init(ids: [tab: id], layout: .init(order: [id], supportsGroupReordering: true, supportsResourceKindGroups: nil))) { _, _, _, _, _ in
+            Issue.record("Sent resource-kind group move to an older Host")
+        }
+        let olderResourceMoved = olderResourceHost.moveGroup([tab], order: [tab], initialOrder: [tab], sourcePaneID: ResourceTabKind.files.autoGroupKey, onSuccess: { })
+        #expect(!olderResourceMoved)
     }
 
     @Test
@@ -589,7 +602,7 @@ struct WorkbenchTabDropTests {
         let context = WorkbenchTabContext(
             workspaceID: destinationWindow, hostID: nil, sessionName: "work", onRejected: { },
             sourcePaneGroup: { drag in
-                (drag.workspaceID == sourceWindow ? sourceTabs : targetTabs).groupID(for: drag.tab)?.paneID
+                (drag.workspaceID == sourceWindow ? sourceTabs : targetTabs).groupID(for: drag.tab)?.autoGroupKey
             },
             receive: { drag, placement, _ in shared.drop(drag.tab, at: placement, order: order) }
         )
@@ -647,7 +660,7 @@ struct WorkbenchTabDropTests {
         let workspace = UUID()
         let context = WorkbenchTabContext(
             workspaceID: workspace, hostID: nil, sessionName: "work", onRejected: { },
-            sourcePaneGroup: { $0.tab == child ? "%1" : nil },
+            sourcePaneGroup: { $0.tab == child ? ResourceTabKind.files.autoGroupKey : nil },
             receive: { _, destination, _ in apply(destination) }
         )
         let drag = WorkbenchTabDrag(workspaceID: crossWindow ? UUID() : workspace, hostID: nil, sessionName: "work", tab: a)
@@ -656,7 +669,7 @@ struct WorkbenchTabDropTests {
         let tabs = RoomFileTabsState()
         tabs.directoryTabs[file.id] = file
         let section = crossWindow ? [b, child] : [a, b, child]
-        #expect(TabStripInsertion.resolve(hover, order: section, tabs: tabs, paneOrder: ["%1"]) == .init(row: .tab(b), side: .after))
+        #expect(TabStripInsertion.resolve(hover, order: section, tabs: tabs, paneOrder: ResourceTabKind.canonicalGroupKeys) == .init(row: .tab(b), side: .after))
         #expect(context.drop(drag, at: .end([b, child]), rightSide: false, reorder: apply))
         #expect(layout.order == [bID, aID, outsideID, childID])
     }

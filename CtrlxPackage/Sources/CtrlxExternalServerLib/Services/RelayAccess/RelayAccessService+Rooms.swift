@@ -18,6 +18,7 @@ extension RelayAccessService {
         let description = try WorkspaceRoomWire.validateOptionalDescription(request.description)
         let emoji = try WorkspaceRoomWire.validateOptionalEmoji(request.emoji)
         let color = try WorkspaceRoomWire.validateOptionalColor(request.color)
+        let validatedTabLayoutJSON = try request.tabLayout.map(Self.encodeTabLayout)
         let isPinned = request.isPinned == true
         return try await perform { db in
             try db.requireEnabled(principal.accountID)
@@ -105,8 +106,8 @@ extension RelayAccessService {
             let ts = Int64(now.timeIntervalSince1970)
             try db.query(
                 """
-                INSERT INTO rooms(id,account_id,name,description,emoji,color,pinned,notes_host_id,sort_order,revision,created_at,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,1,?,?)
+                INSERT INTO rooms(id,account_id,name,description,emoji,color,pinned,notes_host_id,sort_order,revision,created_at,updated_at,tab_layout_json)
+                VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?)
                 """,
                 [
                     .text(idText),
@@ -120,6 +121,7 @@ extension RelayAccessService {
                     .integer(Int64(sortOrder)),
                     .integer(ts),
                     .integer(ts),
+                    validatedTabLayoutJSON.map(RelaySQLite.Value.text) ?? .null,
                 ]
             )
             for (index, member) in dedupedMembers.enumerated() {
@@ -164,6 +166,7 @@ extension RelayAccessService {
         let validatedDescription = try request.description.map { try WorkspaceRoomWire.validateOptionalDescription($0) }
         let validatedEmoji = try request.emoji.map { try WorkspaceRoomWire.validateOptionalEmoji($0) }
         let validatedColor = try request.color.map { try WorkspaceRoomWire.validateOptionalColor($0) }
+        let validatedTabLayoutJSON = try request.tabLayout.map(Self.encodeTabLayout)
         return try await perform { db in
             try db.requireEnabled(principal.accountID)
             guard let row = try db.query(
@@ -214,11 +217,18 @@ extension RelayAccessService {
             }
             let nextPinned = request.isPinned ?? ((Int(row["pinned"] ?? "0") ?? 0) != 0)
             let nextOrder = request.sortOrder ?? (Int(row["sort_order"] ?? "0") ?? 0)
+            let nextTabLayoutJSON: String? = if request.clearTabLayout == true {
+                nil
+            } else if let validatedTabLayoutJSON {
+                validatedTabLayoutJSON
+            } else {
+                row["tab_layout_json"]
+            }
             let ts = Int64(now.timeIntervalSince1970)
             try db.query(
                 """
                 UPDATE rooms
-                SET name=?,description=?,emoji=?,color=?,pinned=?,notes_host_id=?,sort_order=?,revision=revision+1,updated_at=?
+                SET name=?,description=?,emoji=?,color=?,pinned=?,notes_host_id=?,sort_order=?,tab_layout_json=?,revision=revision+1,updated_at=?
                 WHERE id=? AND account_id=? AND revision=?
                 """,
                 [
@@ -229,6 +239,7 @@ extension RelayAccessService {
                     .integer(nextPinned ? 1 : 0),
                     nextNotesHostID.map { RelaySQLite.Value.text($0.uuidString) } ?? .null,
                     .integer(Int64(nextOrder)),
+                    nextTabLayoutJSON.map(RelaySQLite.Value.text) ?? .null,
                     .integer(ts),
                     .text(id.uuidString),
                     .text(principal.accountID),
@@ -450,6 +461,17 @@ extension RelayAccessService {
             return WorkspaceRoomsResponse(snapshot: snapshot)
         }
     }
+
+    private static func encodeTabLayout(_ layout: WorkspaceRoomTabLayout) throws -> String {
+        let validated = try layout.validated()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let data = try encoder.encode(validated)
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw WorkspaceRoomError(code: .invalidInput, message: "Room tab layout could not be encoded.")
+        }
+        return text
+    }
 }
 
 private extension RelaySQLite {
@@ -493,7 +515,7 @@ private extension RelaySQLite {
         let revision = try accountRoomsRevision(accountID: accountID)
         let roomRows = try query(
             """
-            SELECT id,name,description,emoji,color,pinned,notes_host_id,sort_order,revision,created_at,updated_at
+            SELECT id,name,description,emoji,color,pinned,notes_host_id,sort_order,revision,created_at,updated_at,tab_layout_json
             FROM rooms
             WHERE account_id=?
             ORDER BY sort_order ASC, created_at ASC, id ASC
@@ -529,6 +551,8 @@ private extension RelaySQLite {
             guard let id = row["id"].flatMap(UUID.init(uuidString:)), let name = row["name"] else {
                 return nil
             }
+            let tabLayout: WorkspaceRoomTabLayout? = row["tab_layout_json"]
+                .flatMap { try? JSONDecoder().decode(WorkspaceRoomTabLayout.self, from: Data($0.utf8)) }
             return WorkspaceRoom(
                 id: id,
                 name: name,
@@ -541,13 +565,15 @@ private extension RelaySQLite {
                 revision: Int(row["revision"] ?? "1") ?? 1,
                 createdAt: Date(timeIntervalSince1970: TimeInterval(Int64(row["created_at"] ?? "0") ?? 0)),
                 updatedAt: Date(timeIntervalSince1970: TimeInterval(Int64(row["updated_at"] ?? "0") ?? 0)),
-                members: membersByRoom[id] ?? []
+                members: membersByRoom[id] ?? [],
+                tabLayout: tabLayout
             )
         }
         return WorkspaceRoomsSnapshot(
             accountID: accountID,
             revision: revision,
-            rooms: rooms
+            rooms: rooms,
+            supportsTabLayout: true
         )
     }
 }

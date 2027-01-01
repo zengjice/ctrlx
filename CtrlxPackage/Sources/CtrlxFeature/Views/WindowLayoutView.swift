@@ -26,6 +26,8 @@
         let scopedWorkspaceRoomID: UUID?
         let scopedAgentID: AgentID?
         let unifiedNotesOverride: UnifiedRoomNotesOverride?
+        let onOpenRoomTabs: (() -> Void)?
+        let onSelectUnifiedResource: ((WorkspaceRoomResourceTabID) -> Void)?
         @Binding private var initialPaneSelection: InitialPaneSelection
 
         @Environment(RoomStore.self) private var roomStore
@@ -248,7 +250,9 @@
             scopedPaneID: String? = nil,
             scopedWorkspaceRoomID: UUID? = nil,
             scopedAgentID: AgentID? = nil,
-            unifiedNotesOverride: UnifiedRoomNotesOverride? = nil
+            unifiedNotesOverride: UnifiedRoomNotesOverride? = nil,
+            onOpenRoomTabs: (() -> Void)? = nil,
+            onSelectUnifiedResource: ((WorkspaceRoomResourceTabID) -> Void)? = nil
         ) {
             self.sessionName = sessionName
             self.hostId = hostId
@@ -269,6 +273,8 @@
             self.scopedWorkspaceRoomID = scopedWorkspaceRoomID
             self.scopedAgentID = scopedAgentID
             self.unifiedNotesOverride = unifiedNotesOverride
+            self.onOpenRoomTabs = onOpenRoomTabs
+            self.onSelectUnifiedResource = onSelectUnifiedResource
             self._initialPaneSelection = initialPaneSelection
             self._isKeyboardActive = State(initialValue: settings.showTerminalKeyboardOnEntry)
         }
@@ -306,7 +312,11 @@
             if let layout = layouts[id], layout.revision > 0 {
                 return layout
             }
-            return .init(order: linkedTabs.initialSharedOrder(topLevelOrder: fileWorkspace.topLevelTabOrder), supportsGroupReordering: layouts[id]?.supportsGroupReordering)
+            return .init(
+                order: linkedTabs.initialSharedOrder(topLevelOrder: fileWorkspace.topLevelTabOrder),
+                supportsGroupReordering: layouts[id]?.supportsGroupReordering,
+                supportsResourceKindGroups: layouts[id]?.supportsResourceKindGroups
+            )
         }
 
         private var windowSelectionCandidates: [WindowSelectionCandidate] {
@@ -344,7 +354,7 @@
             if let tab = selectedBrowser {
                 return tab.title.isEmpty ? "Browser" : tab.title
             }
-            if let tab = fileWorkspace.selected {
+            if let tab = selectedFile {
                 return tab.title
             }
             guard let window else { return sessionName }
@@ -368,9 +378,23 @@
             return max(120, barWidth - reservedPerSide * 2)
         }
 
+        private var roomFiles: [FileBrowserTab] {
+            guard let scopedWorkspaceRoomID else { return fileWorkspace.tabs }
+            return fileWorkspace.tabs.filter { tab in
+                tab.sourceRoomID == scopedWorkspaceRoomID
+                    || (tab.sourceRoomID == nil && scopedPaneID != nil && tab.sourcePaneID == scopedPaneID)
+            }
+        }
+
+        private var selectedFile: FileBrowserTab? {
+            guard onSelectUnifiedResource == nil else { return nil }
+            guard let selected = fileWorkspace.selected else { return nil }
+            return roomFiles.contains(where: { $0.id == selected.id }) ? selected : nil
+        }
+
         private var linkedTabs: IOSPaneLinkedTabs {
             IOSPaneLinkedTabs(
-                files: fileWorkspace.tabs,
+                files: roomFiles,
                 browsers: roomBrowsers,
                 simulators: roomSimulators,
                 windows: sessionWindows,
@@ -380,13 +404,13 @@
         }
 
         private var selectedLinkedTab: PaneLinkedTabID? {
-            if let id = simulatorSelection.selectedID {
-                return .simulator(id)
+            if let tab = selectedSimulator {
+                return .simulator(tab.id)
             }
-            if let id = browserSelection.selectedID {
-                return .browser(id)
+            if let tab = selectedBrowser {
+                return .browser(tab.id)
             }
-            return fileWorkspace.selectedID.map(PaneLinkedTabID.file)
+            return selectedFile.map { .file($0.id) }
         }
 
         private var selectedRoomTab: RoomTabID? {
@@ -413,10 +437,15 @@
         }
 
         private func hasAdjacentLinkedTab(_ source: PaneLinkedTabID, direction: Int) -> Bool {
-            if linkedTabs.sourcePaneID(source) == nil || sharedTabLayout?.groups[source.roomTabID] != nil {
+            if sharedTabLayout?.groups[source.roomTabID] != nil {
                 return adjacentTopLevelTarget(from: .resource(source), direction: direction) != nil
             }
-            switch linkedTabs.adjacentLinkedTab(source, direction: direction, layout: sharedTabLayout) {
+            switch linkedTabs.adjacentLinkedTab(
+                source,
+                direction: direction,
+                layout: sharedTabLayout,
+                topLevelOrder: fileWorkspace.topLevelTabOrder
+            ) {
             case .tab:
                 return true
             case let .sourcePane(id):
@@ -428,11 +457,16 @@
 
         private func selectAdjacentLinkedTab(_ source: PaneLinkedTabID, direction: Int) {
             guard !showsTabPanel, !creationSheetIsPresented, !quickActionPresentation.suspendsTerminalInput else { return }
-            if linkedTabs.sourcePaneID(source) == nil || sharedTabLayout?.groups[source.roomTabID] != nil {
+            if sharedTabLayout?.groups[source.roomTabID] != nil {
                 selectAdjacentTopLevel(.resource(source), direction: direction)
                 return
             }
-            switch linkedTabs.adjacentLinkedTab(source, direction: direction, layout: sharedTabLayout) {
+            switch linkedTabs.adjacentLinkedTab(
+                source,
+                direction: direction,
+                layout: sharedTabLayout,
+                topLevelOrder: fileWorkspace.topLevelTabOrder
+            ) {
             case let .tab(item):
                 initialPaneSelection.cancel()
                 _ = PushNotificationService.shared.consumePendingDeepLink()
@@ -458,7 +492,7 @@
         private func adjacentTopLevelTarget(from source: IOSTopLevelTabID, direction: Int) -> (target: IOSTopLevelTabID, title: String)? {
             if let layout = sharedTabLayout, let id = source.roomTabID {
                 let tabs = linkedTabs.sharedEntries(layout, topLevelOrder: fileWorkspace.topLevelTabOrder).flatMap { entry in
-                    if case let .group(group, _) = entry, group.paneID != nil {
+                    if case let .group(group, _) = entry, group.isAutomatic {
                         return [RoomTabID]()
                     }
                     return entry.tabs
@@ -519,7 +553,7 @@
         }
 
         private var terminalIsVisible: Bool {
-            selectedBrowser == nil && selectedSimulator == nil && fileWorkspace.selected == nil
+            selectedBrowser == nil && selectedSimulator == nil && selectedFile == nil
         }
 
         private var visibleTerminalWindow: TmuxWindow? {
@@ -574,7 +608,7 @@
             if let tab = selectedBrowser {
                 return .browser(tab.id)
             }
-            if let tab = fileWorkspace.selected {
+            if let tab = selectedFile {
                 return .file(tab.id)
             }
             return nil
@@ -615,9 +649,7 @@
                         cancelCreationFollowUp()
                         isKeyboardActive = false
                         quickActionPresentation.dismiss()
-                        fileWorkspace.selectedID = nil
-                        simulatorSelection.selectedID = nil
-                        browserSelection.selectedID = opened.id
+                        selectOpenedResource(kind: .browser, tabID: opened.id, resourceSessionID: opened.resourceSessionID)
                     }
                     .environment(\.browserAnnotationContext, BrowserAnnotationContext.remote(
                         targets: sessionWindows.flatMap(\.panes).compactMap(AgentImageTarget.init(pane:)), client: relayClient,
@@ -625,13 +657,13 @@
                     ))
                     .background(Color(.systemBackground))
                     .id(tab.id)
-                } else if let tab = fileWorkspace.selected, fileWorkspace.unavailableFileSources.contains(tab.id) {
+                } else if let tab = selectedFile, fileWorkspace.unavailableFileSources.contains(tab.id) {
                     ContentUnavailableView(
                         "Files Source Unavailable",
                         symbol: .exclamationmarkTriangle,
                         description: "The saved Files tab will reconnect when its original terminal is available."
                     )
-                } else if let tab = fileWorkspace.selected {
+                } else if let tab = selectedFile {
                     WorkspaceFileBrowserView(tab: tab, source: .remote(
                         hostID: hostId,
                         paneID: tab.sourcePaneID,
@@ -798,7 +830,7 @@
             .safeAreaInset(edge: .top, spacing: 0) {
                 SharedItemsNotice(
                     showsPhotosHint: !terminalIsVisible || activeAgentPluginID == nil,
-                    showsFilesHint: fileWorkspace.selected == nil
+                    showsFilesHint: selectedFile == nil
                 )
             }
             .onPreferenceChange(BrowserAnnotationEditingPreference.self) { isResourceAnnotating = $0 }
@@ -831,19 +863,31 @@
         }
 
         private var roomBrowsers: [RemoteBrowserTab] {
-            relayClient.browserTabs.filter { $0.sessionName == sessionName }
+            let inSession = relayClient.browserTabs.filter { $0.sessionName == sessionName }
+            guard let scopedWorkspaceRoomID else { return inSession }
+            return inSession.filter { tab in
+                tab.sourceRoomID == scopedWorkspaceRoomID
+                    || (tab.sourceRoomID == nil && scopedPaneID != nil && tab.sourcePaneID == scopedPaneID)
+            }
         }
 
         private var roomSimulators: [RemoteSimulatorTab] {
-            relayClient.simulatorTabs.filter { $0.sessionName == sessionName }
+            let inSession = relayClient.simulatorTabs.filter { $0.sessionName == sessionName }
+            guard let scopedWorkspaceRoomID else { return inSession }
+            return inSession.filter { tab in
+                tab.sourceRoomID == scopedWorkspaceRoomID
+                    || (tab.sourceRoomID == nil && scopedPaneID != nil && tab.sourcePaneID == scopedPaneID)
+            }
         }
 
         private var selectedSimulator: RemoteSimulatorTab? {
-            roomSimulators.first { $0.id == simulatorSelection.selectedID }
+            guard onSelectUnifiedResource == nil else { return nil }
+            return roomSimulators.first { $0.id == simulatorSelection.selectedID }
         }
 
         private var selectedBrowser: RemoteBrowserTab? {
-            roomBrowsers.first { $0.id == browserSelection.selectedID }
+            guard onSelectUnifiedResource == nil else { return nil }
+            return roomBrowsers.first { $0.id == browserSelection.selectedID }
         }
 
         private func revealAnnotationTarget(_ target: AgentImageTarget, source: AnnotationTerminalHandoff.Source) async throws {
@@ -907,9 +951,7 @@
                         )
                         try Task.checkCancellation()
                         guard pendingSimulatorRequest == request else { return }
-                        fileWorkspace.selectedID = nil
-                        browserSelection.selectedID = nil
-                        simulatorSelection.selectedID = tab.id
+                        selectOpenedResource(kind: .simulator, tabID: tab.id, resourceSessionID: tab.resourceSessionID)
                         pendingSimulatorRequest = nil
                     } catch is CancellationError { }
                     catch {
@@ -937,9 +979,7 @@
                         cancelCreationFollowUp()
                         isKeyboardActive = false
                         quickActionPresentation.dismiss()
-                        browserSelection.selectedID = nil
-                        simulatorSelection.selectedID = nil
-                        fileWorkspace.selectedID = tab.id
+                        selectOpenedResource(kind: .files, tabID: tab.id, resourceSessionID: file.resourceSessionID)
                     } catch is CancellationError { }
                     catch { commandError = error.localizedDescription }
                 }
@@ -953,22 +993,19 @@
                             pendingResourceRequest == request,
                             origin == (window?.stableId, activePaneId, fileWorkspace.selectedID, browserSelection.selectedID, simulatorSelection.selectedID) else { return }
                         pendingResourceRequest = nil
-                        fileWorkspace.selectedID = nil
-                        browserSelection.selectedID = nil
-                        simulatorSelection.selectedID = nil
                         if let file = result.file {
                             let tab = fileWorkspace.adopt(file)
                             tab.lastSelectedAt = Date()
                             fileWorkspace.resourceReturnPanes[.file(tab.id)] = request.returnPane
-                            fileWorkspace.selectedID = tab.id
+                            selectOpenedResource(kind: .files, tabID: tab.id, resourceSessionID: file.resourceSessionID)
                         }
                         if let browser = result.browser {
                             fileWorkspace.resourceReturnPanes[.browser(browser.id)] = request.returnPane
-                            browserSelection.selectedID = browser.id
+                            selectOpenedResource(kind: .browser, tabID: browser.id, resourceSessionID: browser.resourceSessionID)
                         }
                         if let simulator = result.simulator {
                             fileWorkspace.resourceReturnPanes[.simulator(simulator.id)] = request.returnPane
-                            simulatorSelection.selectedID = simulator.id
+                            selectOpenedResource(kind: .simulator, tabID: simulator.id, resourceSessionID: simulator.resourceSessionID)
                         }
                     } catch is CancellationError { }
                     catch {
@@ -986,9 +1023,7 @@
                         try Task.checkCancellation()
                         guard pendingFilesRequest == request, sessionWindows.contains(where: { $0.panes.contains { $0.paneId == paneID } }) else { return }
                         let tab = fileWorkspace.adopt(descriptor)
-                        browserSelection.selectedID = nil
-                        simulatorSelection.selectedID = nil
-                        fileWorkspace.selectedID = tab.id
+                        selectOpenedResource(kind: .files, tabID: tab.id, resourceSessionID: descriptor.resourceSessionID)
                         pendingFilesRequest = nil
                     } catch is CancellationError { }
                     catch { commandError = error.localizedDescription
@@ -1050,6 +1085,9 @@
                 }
                 .onChange(of: fileWorkspace.recoverySnapshots) { _, _ in saveFileWorkspace() }
                 .onChange(of: fileWorkspace.selectedID) { _, _ in saveFileWorkspace() }
+                .onChange(of: roomFiles.map(\.id)) { _, _ in
+                    reconcileResourceOnlySelection()
+                }
                 .onChange(of: selectedGroupTab, initial: true) { _, selection in
                     if let selection {
                         fileWorkspace.lastSelectedGroupTabs[selection.group] = selection.tab
@@ -1057,12 +1095,14 @@
                 }
                 .onChange(of: relayClient.simulatorTabs) { _, _ in
                     let shouldFit = simulatorSelection.syncTabs(Set(roomSimulators.map(\.id)))
+                    reconcileResourceOnlySelection()
                     if shouldFit, terminalIsVisible, relayClient.isHostConnected, scenePhase == .active {
                         requestAutomaticTabFit()
                     }
                 }
                 .onChange(of: relayClient.browserTabs) { _, _ in
                     let shouldFit = browserSelection.syncTabs(Set(roomBrowsers.map(\.id)))
+                    reconcileResourceOnlySelection()
                     if shouldFit, terminalIsVisible, relayClient.isHostConnected, scenePhase == .active {
                         requestAutomaticTabFit()
                     }
@@ -1132,7 +1172,7 @@
                     WindowTabsPanel(
                         hostID: hostId,
                         windows: sessionWindows,
-                        files: fileWorkspace.tabs,
+                        files: roomFiles,
                         browsers: roomBrowsers,
                         simulators: roomSimulators,
                         selectedWindowID: window?.stableId,
@@ -1336,11 +1376,32 @@
             guard response.success else { throw FileBrowserError.message(response.error ?? "Could not update the tab layout.") }
         }
 
+        private func selectOpenedResource(kind: ResourceTabKind, tabID: UUID, resourceSessionID: UUID?) {
+            if
+                let onSelectUnifiedResource,
+                let hostUUID = scopedAgentID?.hostID ?? roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
+                let sessionUUID = resourceSessionID ?? relayClient.resourceRooms.first(where: { $0.name == sessionName })?.id {
+                onSelectUnifiedResource(.init(hostID: hostUUID, sessionID: sessionUUID, kind: kind, tabID: tabID))
+                return
+            }
+            fileWorkspace.selectedID = nil
+            browserSelection.selectedID = nil
+            simulatorSelection.selectedID = nil
+            switch kind {
+            case .files:
+                fileWorkspace.selectedID = tabID
+            case .browser:
+                browserSelection.selectedID = tabID
+            case .simulator:
+                simulatorSelection.selectedID = tabID
+            }
+        }
+
         private func resourceRequest(_ kind: ResourceTabKind, location: String? = nil) throws -> ResourceTabRequest {
             guard let session = relayClient.resourceRooms.first(where: { $0.name == sessionName }) else {
                 throw FileBrowserError.message("Refresh the Host room list before opening a tab.")
             }
-            return .init(sessionID: session.id, operation: .open(kind: kind, location: location))
+            return .init(sessionID: session.id, operation: .open(kind: kind, location: location), sourceRoomID: scopedWorkspaceRoomID)
         }
 
         private func openResource(_ kind: ResourceTabKind, returnPane: WorkspacePaneIdentity?) {
@@ -1359,7 +1420,7 @@
 
         private func fileTabForTerminalLink(paneID: String, new: Bool = false, inputBinding: ViewerWorkspaceInputBinding) async throws -> HostFileTab {
             if relayClient.hostSupportsIndependentResources {
-                if !new, let reusable = fileWorkspace.tabs.filter({ $0.hostTab?.resourceSessionID != nil }).max(by: { $0.lastSelectedAt < $1.lastSelectedAt })?.hostTab {
+                if !new, let reusable = fileWorkspace.tabs.filter({ $0.hostTab?.resourceSessionID != nil && $0.hostTab?.sourceRoomID == scopedWorkspaceRoomID }).max(by: { $0.lastSelectedAt < $1.lastSelectedAt })?.hostTab {
                     return reusable
                 }
                 let result = try await ResourceTabClient.request(resourceRequest(.files), client: relayClient)
@@ -1393,7 +1454,7 @@
                 guard
                     pendingFileLink == request, window?.id == origin.id,
                     window?.panes.contains(where: { $0.paneId == request.paneID && RepositoryFileContext(pane: $0) == fileContext }) == true,
-                    fileWorkspace.selectedID == nil, browserSelection.selectedID == nil && simulatorSelection.selectedID == nil else {
+                    selectedFile == nil, selectedBrowser == nil && selectedSimulator == nil else {
                     restorePreviewKeyboard()
                     return
                 }
@@ -1416,7 +1477,7 @@
                     if descriptor.resourceSessionID != nil {
                         fileWorkspace.resourceReturnPanes[.file(tab.id)] = pane.workspaceIdentity
                     }
-                    fileWorkspace.selectedID = tab.id
+                    selectOpenedResource(kind: .files, tabID: tab.id, resourceSessionID: descriptor.resourceSessionID)
                     cancelCreationFollowUp()
                 } else {
                     restorePreviewKeyboard()
@@ -1471,9 +1532,7 @@
                 if tab.resourceSessionID != nil {
                     fileWorkspace.resourceReturnPanes[.browser(tab.id)] = pane.workspaceIdentity
                 }
-                browserSelection.selectedID = tab.id
-                simulatorSelection.selectedID = nil
-                fileWorkspace.selectedID = nil
+                selectOpenedResource(kind: .browser, tabID: tab.id, resourceSessionID: tab.resourceSessionID)
                 cancelCreationFollowUp()
                 isKeyboardActive = false
                 quickActionPresentation.dismiss()
@@ -2115,6 +2174,10 @@
         }
 
         private func openWindowTabs() {
+            if let onOpenRoomTabs {
+                onOpenRoomTabs()
+                return
+            }
             guard !showsTabPanel else { return }
             pendingWindowTabAction = nil
             // The sheet can hide the keyboard. Keep that space from shifting the bottom-aligned terminal behind it.
@@ -2133,7 +2196,7 @@
             return ResourceTabNavigationBar(
                 sourceName: source.map { linkedTabs.title(for: $0.paneID) },
                 isAgentSource: source.map { roomStore.paneState(for: $0.paneID, hostId: hostId)?.agentSession != nil } ?? false,
-                navigatesWithinGroup: linkedTabs.sourcePaneID(tab) != nil && sharedTabLayout?.groups[tab.roomTabID] == nil,
+                navigatesWithinGroup: sharedTabLayout?.groups[tab.roomTabID] == nil,
                 canNavigatePrevious: hasAdjacentLinkedTab(tab, direction: -1),
                 canNavigateNext: hasAdjacentLinkedTab(tab, direction: 1),
                 isEnabled: resourceNavigationEnabled
@@ -2697,9 +2760,8 @@
             let sessionBinding = inputState.sessionBinding(name: sessionName)
             let revision = windowCreation.begin(hostID: hostId, automaticFit: request.returnToHandoffID == nil && settings.newSessionAutoFit, sessionBinding: sessionBinding)
             defer {
-                isCreatingWindow = false
-                if windowCreation.revision == revision, windowCreation.paneID == nil {
-                    windowCreation.cancel()
+                if windowCreation.finishAttempt(revision: revision, isCreatingWindow: &isCreatingWindow) {
+                    reconcileResourceOnlySelection()
                 }
             }
             let response = try await connectionManager.sendCommand(request, paneId: "", hostId: hostId, timeout: ForkAgentSession.commandTimeout, inputBinding: inputState.binding(paneID: request.source.paneID)).get()
@@ -2795,9 +2857,8 @@
             initialSessionFit?.cancel(hostID: hostId, sessionName: sessionName)
             let revision = windowCreation.begin(hostID: hostId, automaticFit: settings.newSessionAutoFit, sessionBinding: resourceID == nil ? binding : nil)
             defer {
-                isCreatingWindow = false
-                if windowCreation.revision == revision, windowCreation.paneID == nil {
-                    windowCreation.cancel()
+                if windowCreation.finishAttempt(revision: revision, isCreatingWindow: &isCreatingWindow) {
+                    reconcileResourceOnlySelection()
                 }
             }
             let response = try await relayClient.sendCommand(request, paneId: "", inputBinding: binding).get()
@@ -2841,6 +2902,26 @@
             }
         }
 
+        private func reconcileResourceOnlySelection() {
+            let creatingTerminal = isCreatingWindow
+                || creationSheetIsPresented
+                || windowCreation.paneID != nil
+                || fileWorkspace.hasPendingTerminalSelection
+                || pendingArchivedLaunchTarget != nil
+            guard
+                windowSelectionCandidates.isEmpty,
+                relayClient.isHostConnected,
+                fileWorkspace.isResourceOnlyRoom,
+                let next = linkedTabs.reconciledResourceOnlySelection(
+                    current: selectedLinkedTab,
+                    layout: sharedTabLayout,
+                    topLevelOrder: fileWorkspace.topLevelTabOrder,
+                    isCreatingTerminal: creatingTerminal
+                ),
+                next != selectedLinkedTab else { return }
+            selectTopLevel(.resource(next))
+        }
+
         private func reconcileWindowSelection(
             candidates: [WindowSelectionCandidate], previousCandidates: [WindowSelectionCandidate] = []
         ) {
@@ -2866,12 +2947,7 @@
             if !windowCreation.validateSessionBinding(relayClient.workspaceInputState.sessionBinding(name: sessionName)) {
                 initialSessionFit?.cancel(hostID: hostId, sessionName: sessionName)
             }
-            if
-                candidates.isEmpty, selectedLinkedTab == nil,
-                relayClient.isHostConnected, fileWorkspace.isResourceOnlyRoom,
-                let first = linkedTabs.topLevel(stored: fileWorkspace.topLevelTabOrder).first {
-                selectTopLevel(first)
-            }
+            reconcileResourceOnlySelection()
             guard !fileWorkspace.hasPendingTerminalSelection else { return }
             if
                 let restored = fileWorkspace.restoredWindowID,
@@ -3285,6 +3361,7 @@
 
         private func creationSheetDidDismiss() {
             creationSheetIsPresented = false
+            reconcileResourceOnlySelection()
             fitTerminalIfReady()
         }
 
@@ -3906,8 +3983,8 @@
             return unfilteredSessionWindows.count == 1
                 && unfilteredSessionWindows.first?.matchesActionSource(window) == true
                 && !fileWorkspace.tabs.contains { $0.hostTab?.resourceSessionID != nil }
-                && !roomBrowsers.contains { $0.resourceSessionID != nil }
-                && !roomSimulators.contains { $0.resourceSessionID != nil }
+                && !relayClient.browserTabs.contains { $0.sessionName == sessionName && $0.resourceSessionID != nil }
+                && !relayClient.simulatorTabs.contains { $0.sessionName == sessionName && $0.resourceSessionID != nil }
         }
 
         private func validateCloseTarget(_ source: TmuxWindow) -> Bool {

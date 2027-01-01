@@ -43,6 +43,7 @@ enum SidebarAgentTabDrop {
 struct SharedWorkbenchTabLayout {
     struct Layout {
         var supportsGroupReordering: Bool?
+        var supportsResourceKindGroups: Bool?
     }
 
     struct Snapshot {

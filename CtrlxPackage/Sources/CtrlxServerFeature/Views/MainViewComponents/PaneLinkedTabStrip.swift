@@ -13,10 +13,36 @@ extension RoomFileTabsState {
         let previous = presentedTabOrder(order, panes: panes, layout: shared?.snapshot)
         tabOrder = previous
         placeNewHumanFilesTab(id)
-        if
-            let shared, let index = tabOrder.firstIndex(of: .file(id)),
-            let next = tabOrder.dropFirst(index + 1).first(where: { shared.snapshot.ids[$0] != nil }) {
-            _ = shared.drop(.file(id), at: .before(next), order: previous)
+        if let shared, let index = tabOrder.firstIndex(of: .file(id)) {
+            if let preceding = tabOrder[..<index].last(where: { candidate in
+                guard case .file = candidate else { return false }
+                return shared.snapshot.ids[candidate] != nil
+                    && manualTabGroups[candidate] == nil
+                    && sharedManualTabGroups[candidate] == nil
+            }) {
+                _ = shared.drop(.file(id), at: .after(preceding), order: previous)
+            } else {
+                _ = shared.drop(.file(id), at: .end(previous.filter { $0 != .file(id) }), order: previous)
+            }
+        }
+    }
+
+    func resourceKind(for tab: TabDragPayload) -> ResourceTabKind? {
+        switch tab {
+        case .file:
+            return .files
+        case let .browser(id):
+            if
+                remoteSimulatorTabs[id] != nil
+                || simulatorStates[id] != nil
+                || openBrowserTabs.first(where: { $0.id == id })?.isSimulator == true {
+                return .simulator
+            }
+            return .browser
+        case .window,
+             .git,
+             .fileExplorer:
+            return nil
         }
     }
 
@@ -53,20 +79,42 @@ extension RoomFileTabsState {
         return presentedTabOrder(order, panes: panes, layout: layout)
     }
 
-    func groupedTabOrder(_ order: [TabDragPayload], paneOrder: [String], sourcePane: ((TabDragPayload) -> String?)? = nil, preserveGroupPositions: Bool = false) -> [TabDragPayload] {
-        let pane = sourcePane ?? { self.groupID(for: $0)?.paneID }
-        return RoomTabEntry.grouped(order, paneOrder: paneOrder, preserveGroupPositions: preserveGroupPositions || ordersTabGroups || sharedOrdersTabGroups) { pane($0).map(RoomTabGroup.pane) }
-            .flatMap(\.tabs)
+    func groupedTabOrder(
+        _ order: [TabDragPayload],
+        paneOrder: [String] = ResourceTabKind.canonicalGroupKeys,
+        sourcePane: ((TabDragPayload) -> String?)? = nil,
+        preserveGroupPositions: Bool = false
+    ) -> [TabDragPayload] {
+        let groupKey = sourcePane ?? { self.groupID(for: $0)?.autoGroupKey }
+        return RoomTabEntry.grouped(
+            order,
+            preserveGroupPositions: preserveGroupPositions || ordersTabGroups || sharedOrdersTabGroups
+        ) { tab in
+            if sourcePane == nil, let manual = manualTabGroups[tab] ?? sharedManualTabGroups[tab] {
+                return .manual(manual)
+            }
+            return groupKey(tab).flatMap(ResourceTabKind.init(autoGroupKey:)).map(RoomTabGroup.resource)
+        }
+        .flatMap(\.tabs)
     }
 
     func presentedTabOrder(_ order: [TabDragPayload], panes: [PaneState], layout: SharedWorkbenchTabLayout.Snapshot?) -> [TabDragPayload] {
         let sharedGroups = layout?.groups ?? [:]
-        func sourcePane(_ tab: TabDragPayload) -> String? {
+        func autoGroupKey(_ tab: TabDragPayload) -> String? {
             guard manualTabGroups[tab] == nil, sharedGroups[tab] == nil else { return nil }
-            return sourcePaneID(for: tab)
+            return resourceKind(for: tab)?.autoGroupKey
         }
-        let merged = layout?.order(order, localGroups: manualTabGroups, sourcePane: sourcePane) ?? order
-        return groupedTabOrder(merged, paneOrder: Self.paneOrder(for: merged, panes: panes), sourcePane: sourcePane, preserveGroupPositions: layout?.layout.ordersGroups == true)
+        let merged = layout?.order(order, localGroups: manualTabGroups, sourcePane: autoGroupKey) ?? order
+        return RoomTabEntry.grouped(
+            merged,
+            preserveGroupPositions: layout?.layout.ordersGroups == true || ordersTabGroups || sharedOrdersTabGroups
+        ) { tab in
+            if let id = manualTabGroups[tab] ?? sharedGroups[tab] {
+                return .manual(id)
+            }
+            return resourceKind(for: tab).map(RoomTabGroup.resource)
+        }
+        .flatMap(\.tabs)
     }
 
     static func paneOrder(for order: [TabDragPayload], panes: [PaneState]) -> [String] {
@@ -79,7 +127,7 @@ extension RoomFileTabsState {
         if let id = manualTabGroups[tab] ?? sharedManualTabGroups[tab] {
             return .manual(id)
         }
-        return sourcePaneID(for: tab).map(RoomTabGroup.pane)
+        return resourceKind(for: tab).map(RoomTabGroup.resource)
     }
 
     func tabStripEntries(_ order: [TabDragPayload]) -> [RoomTabEntry<TabDragPayload>] {
@@ -100,7 +148,7 @@ extension RoomFileTabsState {
         var panes: [TabDragPayload: String] = [:]
         for tab in order {
             guard
-                let pane = tab == hover.tab ? hover.sourcePaneID : sourcePaneID(for: tab),
+                let groupKey = tab == hover.tab ? hover.sourcePaneID : resourceKind(for: tab)?.autoGroupKey,
                 !hasGroupPeer(tab, excluding: leavingLocal, in: manualTabGroups) else { continue }
             let hasSharedPeer: Bool
             if let shared, let id = tab == hover.tab ? sharedSource : shared.ids[tab] {
@@ -109,7 +157,7 @@ extension RoomFileTabsState {
                 hasSharedPeer = hasGroupPeer(tab, excluding: leavesSharedGroup ? hover.tab : nil, in: sharedManualTabGroups)
             }
             if !hasSharedPeer {
-                panes[tab] = pane
+                panes[tab] = groupKey
             }
         }
         return panes
@@ -193,7 +241,7 @@ extension RoomFileTabsState {
         var replacement = moved.makeIterator()
         let proposed = sessionOrder.map { visible.contains($0) ? replacement.next() ?? $0 : $0 }
         let revision = tabs.beginTabOrderEdit()
-        let sourcePane = entries.first { Set($0.tabs) == Set(members) }?.sourcePaneID
+        let sourcePane = entries.first { Set($0.tabs) == Set(members) }?.autoGroupKey
         let boundary = placement.groupTarget(in: entries)
         let following = boundary.map { target in Array(moved.drop { $0 != target }) } ?? []
         if
@@ -232,23 +280,34 @@ extension RoomFileTabsState {
     }
 
     func canReorder(_ source: TabDragPayload, before target: TabDragPayload) -> Bool {
-        groupID(for: source)?.paneID == groupID(for: target)?.paneID
+        groupID(for: source)?.autoGroupKey == groupID(for: target)?.autoGroupKey
     }
 }
 
-extension RoomTabEntry where Tab == TabDragPayload {
+extension RoomTabEntry {
     static func navigationDestination(
-        from current: Tab, in entries: [Self], direction: Int
+        from current: Tab,
+        in entries: [Self],
+        direction: Int,
+        sourcePane: (Tab) -> String? = { _ in nil }
     ) -> PaneLinkedTabs.Destination<Tab>? {
         guard direction == -1 || direction == 1 else { return nil }
         if
-            case let .group(.pane(id), members)? = entries.first(where: { $0.tabs.contains(current) }),
+            case let .group(.resource, members)? = entries.first(where: { $0.tabs.contains(current) }),
             let index = members.firstIndex(of: current) {
             let next = index + direction
-            return members.indices.contains(next) ? .tab(members[next]) : .sourcePane(id)
+            if members.indices.contains(next) {
+                return .tab(members[next])
+            }
+            if let paneID = sourcePane(current) {
+                return .sourcePane(paneID)
+            }
+            let flat = entries.flatMap(\.tabs)
+            guard flat.count > 1, let flatIndex = flat.firstIndex(of: current) else { return nil }
+            return .tab(flat[(flatIndex + direction + flat.count) % flat.count])
         }
         let topLevel = entries.flatMap { entry in
-            if case .group(.pane, _) = entry {
+            if case .group(.resource, _) = entry {
                 return [Tab]()
             }
             return entry.tabs
@@ -403,16 +462,20 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
     private func groupButton(_ id: RoomTabGroup, first: TabDragPayload, members: [TabDragPayload]) -> some View {
         let fallbackName: String
         let color: Color
+        let resourceSymbol: Symbols?
         switch id {
-        case let .pane(paneID):
-            let pane = panes.first { $0.paneId == paneID }
-            fallbackName = groupTitle(pane: pane)
-            color = PaneTabGroupStyle.color(for: pane?.workspaceIdentity?.paneID.uuidString ?? paneID)
+        case let .resource(kind):
+            fallbackName = kind.displayName
+            color = PaneTabGroupStyle.color(for: kind)
+            resourceSymbol = PaneTabGroupStyle.symbol(for: kind)
         case let .manual(uuid):
             fallbackName = title(first)
             color = PaneTabGroupStyle.color(for: uuid.uuidString)
+            resourceSymbol = nil
         }
-        let member = RoomTabEntry.titleMember(in: members, selected: selection, lastSelected: tabs?.lastSelectedGroupTabs[rightSide]?[id])
+        let lastSelected = tabs?.lastSelectedGroupTabs[rightSide]?[id]
+        let member = RoomTabEntry.titleMember(in: members, selected: selection, lastSelected: lastSelected)
+        let mergeTargets = RoomTabEntry.mergeTargets(for: .group(id, members), selected: selection, lastSelected: lastSelected)
         let name = member.map(title) ?? fallbackName
         let isSelected = selection.map(members.contains) ?? false
         let countLabel = members.count == 1 ? "1 tab" : "\(members.count.formatted()) tabs"
@@ -423,12 +486,20 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
         return HStack(spacing: 0) {
             Button { onSelect(member ?? first) } label: {
                 HStack(spacing: 5) {
-                    Symbols.checkmarkCircleFill.image
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.primary)
-                        .frame(width: 12)
-                        .opacity(isSelected ? 1 : 0)
-                        .accessibilityHidden(true)
+                    if let resourceSymbol {
+                        resourceSymbol.image
+                            .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? Color.primary : color)
+                            .frame(width: 12)
+                            .accessibilityHidden(true)
+                    } else {
+                        Symbols.checkmarkCircleFill.image
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.primary)
+                            .frame(width: 12)
+                            .opacity(isSelected ? 1 : 0)
+                            .accessibilityHidden(true)
+                    }
                     Text(name).lineLimit(1).frame(maxWidth: 125)
                     if let attention {
                         attention.symbol.image
@@ -477,13 +548,18 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
         }
         .padding(.horizontal, 3).padding(.vertical, 3)
         .contextMenu {
-            if id.paneID == nil {
+            if !id.isAutomatic {
                 Button("Ungroup Tabs") { onUngroup(first) }
             }
         }
         .workbenchGroupDraggable(first, members: members, label: name)
         .modifier(TabGroupDropTarget(rightSide: rightSide, axis: .horizontal, placement: { position, length in
-            guard WorkbenchTabDrag.active?.context?.group != nil else { return .group(members) }
+            guard WorkbenchTabDrag.active?.context?.group != nil else {
+                if let activeTab = WorkbenchTabDrag.active?.tab, members.contains(activeTab) {
+                    return .group(members)
+                }
+                return .group(mergeTargets)
+            }
             return InsertionSide(position: position, length: length) == .before ? .before(first) : .after(members.last ?? first)
         }, onDrop: onDrop, onGroupDrop: moveGroup, onInsertionHover: { hover in
             if let hover {
@@ -500,7 +576,18 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(members, id: \.self) { tab in
-                        tabTarget(tab, members: members)
+                        HStack(spacing: 4) {
+                            tabTarget(tab, members: members)
+                            if let sourceLabel = sourceBadgeLabel(for: tab) {
+                                Text(sourceLabel)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(.quaternary, in: .capsule)
+                                    .lineLimit(1)
+                            }
+                        }
                     }
                 }.padding(6)
             }
@@ -508,6 +595,12 @@ struct PaneLinkedTabStrip<Content: View, Accessory: View>: View {
             .frame(height: min(360, CGFloat(members.count) * 39 + 12))
             .fixedSize(horizontal: true, vertical: false)
         }
+    }
+
+    private func sourceBadgeLabel(for tab: TabDragPayload) -> String? {
+        guard let paneID = tabs?.sourcePaneID(for: tab) else { return nil }
+        guard let pane = panes.first(where: { $0.paneId == paneID }) else { return "Source closed" }
+        return groupTitle(pane: pane)
     }
 
     private func groupTitle(pane: PaneState?) -> String {
@@ -545,16 +638,16 @@ struct TabStripInsertion: Equatable {
             hover.tab, at: hover.placement, order: sessionOrder ?? order, incomingID: hover.sharedTabID
         ) == true
         let panes = tabs?.panesAfterDrop(proposed, hover: hover, shared: shared?.snapshot, leavesSharedGroup: leavesSharedGroup) ?? [:]
-        if let pane = panes[hover.tab] {
+        if let autoKey = panes[hover.tab], let kind = ResourceTabKind(autoGroupKey: autoKey) {
             if tabs?.ordersTabGroups == true || tabs?.sharedOrdersTabGroups == true || shared?.snapshot.layout.ordersGroups == true {
                 let projected = RoomTabEntry.grouped(proposed, preserveGroupPositions: true) { tab in
-                    panes[tab].map(RoomTabGroup.pane) ?? tabs?.groupID(for: tab)
+                    panes[tab].flatMap(ResourceTabKind.init(autoGroupKey:)).map(RoomTabGroup.resource) ?? tabs?.groupID(for: tab)
                 }
-                if RoomTabEntry.positionChanged(of: .group(.pane(pane)), from: entries, to: projected) {
+                if RoomTabEntry.positionChanged(of: .group(.resource(kind)), from: entries, to: projected) {
                     return RoomTabEntry.insertionAnchor(for: hover.tab, from: entries, to: projected).map { .init(row: $0.row, side: $0.side) }
                 }
             }
-            return paneInsertion(pane, entries: entries, proposed: proposed, panes: panes, paneOrder: paneOrder)
+            return resourceInsertion(kind, entries: entries, proposed: proposed, panes: panes)
         }
 
         switch hover.placement {
@@ -577,27 +670,29 @@ struct TabStripInsertion: Equatable {
         return entries.first.map { .init(row: $0.id, side: .before) }
     }
 
-    private static func paneInsertion(
-        _ pane: String, entries: [RoomTabEntry<TabDragPayload>],
-        proposed: [TabDragPayload], panes: [TabDragPayload: String], paneOrder: [String]
+    private static func resourceInsertion(
+        _ kind: ResourceTabKind,
+        entries: [RoomTabEntry<TabDragPayload>],
+        proposed: [TabDragPayload],
+        panes: [TabDragPayload: String]
     ) -> Self? {
-        let restored = RoomTabGroup.pane(pane)
+        let restored = RoomTabGroup.resource(kind)
         if entries.contains(where: { $0.id == .group(restored) }) {
             return .init(row: .group(restored), side: .after)
         }
         let lastTopLevel = entries.lastIndex { $0.tabs.contains { panes[$0] == nil } }
-        let paneRows = lastTopLevel.map { entries.suffix(from: $0 + 1) } ?? entries[...]
-        func visibleEntry(for pane: String) -> RoomTabEntry<TabDragPayload>? {
-            paneRows.first { entry in entry.tabs.contains { panes[$0] == pane } }
+        let autoRows = lastTopLevel.map { entries.suffix(from: $0 + 1) } ?? entries[...]
+        func visibleEntry(for targetKind: ResourceTabKind) -> RoomTabEntry<TabDragPayload>? {
+            autoRows.first { entry in entry.tabs.contains { panes[$0] == targetKind.autoGroupKey } }
         }
-        let automatic = PaneLinkedTabs.ordered(proposed.compactMap { panes[$0] }, stored: paneOrder)
-        if let index = automatic.firstIndex(of: pane) {
-            let existingPanes = Set(paneRows.compactMap(\.sourcePaneID))
-            if let previous = automatic[..<index].last(where: existingPanes.contains) {
-                return .init(row: .group(.pane(previous)), side: .after)
+        let automatic = ResourceTabKind.canonicalGroupOrder
+        if let index = automatic.firstIndex(of: kind) {
+            let existingKinds = Set(autoRows.compactMap(\.resourceKind))
+            if let previous = automatic[..<index].last(where: existingKinds.contains) {
+                return .init(row: .group(.resource(previous)), side: .after)
             }
-            if let next = automatic.dropFirst(index + 1).first(where: existingPanes.contains) {
-                return .init(row: .group(.pane(next)), side: .before)
+            if let next = automatic.dropFirst(index + 1).first(where: existingKinds.contains) {
+                return .init(row: .group(.resource(next)), side: .before)
             }
             if index > 0, let previous = visibleEntry(for: automatic[index - 1]) {
                 return .init(row: previous.id, side: .after)

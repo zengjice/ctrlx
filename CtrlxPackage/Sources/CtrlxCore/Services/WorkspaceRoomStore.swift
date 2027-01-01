@@ -1078,6 +1078,18 @@ public final class WorkspaceRoomStore {
         }
     }
 
+    public var supportsRoomTabLayout: Bool {
+        switch source {
+        case .localHost:
+            return true
+        case .relayAccount,
+             .primaryRemoteHost:
+            return snapshot.supportsTabLayout == true
+        case .unconfigured:
+            return false
+        }
+    }
+
     public func updateRoom(
         id: UUID,
         name: String? = nil,
@@ -1090,7 +1102,10 @@ public final class WorkspaceRoomStore {
         isPinned: Bool? = nil,
         notesHostID: UUID? = nil,
         sortOrder: Int? = nil,
-        expectedRevision: Int
+        tabLayout: WorkspaceRoomTabLayout? = nil,
+        clearTabLayout: Bool? = nil,
+        expectedRevision: Int,
+        expectedSourceGeneration: UInt64? = nil
     ) async throws -> WorkspaceRoom {
         let request = UpdateWorkspaceRoomRequest(
             name: name,
@@ -1103,16 +1118,61 @@ public final class WorkspaceRoomStore {
             isPinned: isPinned,
             notesHostID: notesHostID,
             sortOrder: sortOrder,
+            tabLayout: tabLayout,
+            clearTabLayout: clearTabLayout,
             expectedRevision: expectedRevision
         )
         let response = try await mutate(
             relay: { auth in try await self.relayClient.update(id, request, auth) },
-            hostOperation: .update(roomID: id, request)
+            hostOperation: .update(roomID: id, request),
+            expectedSourceGeneration: expectedSourceGeneration
         )
         guard let updated = response.room ?? response.snapshot.room(id: id) else {
             throw WorkspaceRoomError(code: .notFound, message: "This Room no longer exists.")
         }
         return updated
+    }
+
+    /// Updates a unified Room's synced cross-Host tab layout under `expectedRevision` and
+    /// `sourceGeneration` isolation. Fails explicitly before send when the active Room service
+    /// does not advertise `supportsTabLayout` or when `transform` throws/rejects a stale edit,
+    /// and refreshes authoritative state on `.conflict`.
+    public func updateRoomTabLayout(
+        roomID: UUID,
+        transform: @MainActor (WorkspaceRoomTabLayout, WorkspaceRoom) throws -> WorkspaceRoomTabLayout?
+    ) async throws -> WorkspaceRoom {
+        guard supportsRoomTabLayout else {
+            throw WorkspaceRoomError(
+                code: .unsupported,
+                message: "Update the Room service or Primary Host to sync cross-Host Room tab layouts.",
+                isBeforeSend: true
+            )
+        }
+        let capturedGeneration = sourceGeneration
+        guard let current = room(id: roomID) else {
+            throw WorkspaceRoomError(code: .notFound, message: "This Room no longer exists.", isBeforeSend: true)
+        }
+        guard let nextLayout = try transform(current.tabLayout ?? WorkspaceRoomTabLayout(), current) else {
+            throw WorkspaceRoomError(
+                code: .conflict,
+                message: "The Room tabs changed before this edit could be saved. Refresh and try again.",
+                isBeforeSend: true
+            )
+        }
+        let validated = try nextLayout.validated()
+        do {
+            return try await updateRoom(
+                id: roomID,
+                tabLayout: validated,
+                expectedRevision: current.revision,
+                expectedSourceGeneration: capturedGeneration
+            )
+        } catch let error as WorkspaceRoomError where error.code == .conflict {
+            if sourceGeneration == capturedGeneration {
+                _ = await refresh(forceFresh: true)
+            }
+            throw error
+        }
     }
 
     /// Fixes a Room's `notesHostID` on first write under `expectedRevision`.

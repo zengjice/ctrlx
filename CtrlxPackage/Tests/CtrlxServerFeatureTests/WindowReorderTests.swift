@@ -43,31 +43,32 @@ struct WindowReorderTests {
         }
     }
 
-    @Test("Detaching an earlier terminal cannot swap untouched source groups during the first group move", arguments: [false, true], [1, 2])
-    func detachedTerminalKeepsDisplayedSourceOrder(detached: Bool, membersPerPane: Int) async throws {
+    @Test("Detaching an earlier terminal cannot swap untouched resource groups during the first group move", arguments: [false, true], [1, 2])
+    func detachedTerminalKeepsDisplayedSourceOrder(detached: Bool, membersPerKind: Int) async throws {
         try await withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
             let session = UUID(), group = UUID(), tabs = RoomFileTabsState()
             let early = TabDragPayload.window("@1"), current = TabDragPayload.window("@2")
             let earlyID = RoomTabID.window(UUID()), currentID = RoomTabID.window(UUID())
-            let firstFiles = (0..<membersPerPane).map { FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/first-\($0)")) }
-            let secondFiles = (0..<membersPerPane).map { FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%2", initialDirectory: "/second-\($0)")) }
+            let fileItems = (0..<membersPerKind).map { FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/first-\($0)")) }
+            let browserIDs = (0..<membersPerKind).map { _ in UUID() }
             let m = FileBrowserTab(hostTab: .init(sessionName: "work", initialDirectory: "/m")), n = FileBrowserTab(hostTab: .init(sessionName: "work", initialDirectory: "/n"))
             let mp = TabDragPayload.file(m.id), np = TabDragPayload.file(n.id), mID = RoomTabID.file(m.id), nID = RoomTabID.file(n.id)
-            let resources = firstFiles + secondFiles + [m, n]
-            let catalog = [earlyID, currentID] + resources.map { RoomTabID.file($0.id) }
-            let panes = Dictionary(uniqueKeysWithValues: firstFiles.map { (RoomTabID.file($0.id), "%1") } + secondFiles.map { (RoomTabID.file($0.id), "%2") })
+            let catalog = [earlyID, currentID] + fileItems.map { RoomTabID.file($0.id) } + browserIDs.map(RoomTabID.browser) + [mID, nID]
+            let panes = Dictionary(uniqueKeysWithValues:
+                fileItems.map { (RoomTabID.file($0.id), ResourceTabKind.files.autoGroupKey) }
+                    + browserIDs.map { (RoomTabID.browser($0), ResourceTabKind.browser.autoGroupKey) }
+            )
             let layout = RoomTabLayout(order: catalog, groups: [mID: group, nID: group], revision: 3)
-            var ids = Dictionary(uniqueKeysWithValues: resources.map { (TabDragPayload.file($0.id), RoomTabID.file($0.id)) })
-            ids[early] = earlyID
-            ids[current] = currentID
-            let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: ids, layout: layout, sourcePanes: panes, paneOrder: ["%1", "%2"])
-            tabs.directoryTabs = Dictionary(uniqueKeysWithValues: resources.map { ($0.id, $0) })
+            var ids: [TabDragPayload: RoomTabID] = [early: earlyID, current: currentID, mp: mID, np: nID]
+            for file in fileItems { ids[.file(file.id)] = .file(file.id) }
+            for bid in browserIDs { ids[.browser(bid)] = .browser(bid) }
+            let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: ids, layout: layout, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys)
+            tabs.directoryTabs = Dictionary(uniqueKeysWithValues: (fileItems + [m, n]).map { ($0.id, $0) })
             tabs.sharedManualTabGroups = snapshot.groups
-            tabs.tabOrder = (detached ? [current] : [early, current]) + [mp, np] + (firstFiles + secondFiles).map { .file($0.id) }
-            let states = [PaneState(paneId: "%1", sessionName: "work", windowIndex: 0, tmuxWindowId: "@1", paneIndex: 0), PaneState(paneId: "%2", sessionName: "work", windowIndex: 1, tmuxWindowId: "@2", paneIndex: 0)]
-            let before = tabs.presentedTabOrder(tabs.tabOrder, panes: states, layout: snapshot)
-            let originalSources = tabs.tabStripEntries(before).compactMap(\.sourcePaneID)
-            #expect(originalSources == (detached ? ["%2", "%1"] : ["%1", "%2"]))
+            tabs.tabOrder = (detached ? [current] : [early, current]) + [mp, np] + fileItems.map { .file($0.id) } + browserIDs.map(TabDragPayload.browser)
+            let before = tabs.presentedTabOrder(tabs.tabOrder, panes: [], layout: snapshot)
+            let originalKinds = tabs.tabStripEntries(before).compactMap(\.resourceKind)
+            #expect(originalKinds == [.files, .browser])
             var request: EditRoomTabLayout?, confirmation: (@MainActor () -> Void)?
             let shared = SharedWorkbenchTabLayout(snapshot: snapshot) { edit, initial, windows, _, done in
                 request = .init(sessionID: session, edit: edit, initialOrder: initial, visibleWindows: windows, initialOrderRevision: layout.revision)
@@ -77,54 +78,57 @@ struct WindowReorderTests {
             @Dependency(PreferencesService.self) var preferences
             try preferences.setData(JSONEncoder().encode([session: layout]), "sessionTabLayouts")
             let store = HostRoomTabLayouts()
-            try await store.apply(#require(request), catalog: catalog, sourcePanes: panes, paneOrder: ["%1", "%2"]) { _ in nil }
+            try await store.apply(#require(request), catalog: catalog, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys) { _ in nil }
             let saved = HostRoomTabLayouts().snapshot(sessionID: session, catalog: catalog)
             let rows = RoomTabEntry.grouped(saved.order, preserveGroupPositions: true) { tab in
-                saved.groups[tab].map(RoomTabGroup.manual) ?? panes[tab].map(RoomTabGroup.pane)
+                saved.groups[tab].map(RoomTabGroup.manual)
+                    ?? panes[tab].flatMap(ResourceTabKind.init(autoGroupKey:)).map(RoomTabGroup.resource)
             }
-            #expect(rows.compactMap(\.sourcePaneID) == originalSources)
+            #expect(rows.compactMap(\.resourceKind) == originalKinds)
             #expect(Array(rows.prefix(3).map(\.tabs)) == [[earlyID], [mID, nID], [currentID]])
             tabs.sharedOrdersTabGroups = true
             confirmation?()
-            let after = tabs.presentedTabOrder(tabs.tabOrder, panes: states, layout: .init(ids: ids, layout: saved, sourcePanes: panes))
-            #expect(tabs.tabStripEntries(after).compactMap(\.sourcePaneID) == originalSources)
+            let after = tabs.presentedTabOrder(tabs.tabOrder, panes: [], layout: .init(ids: ids, layout: saved, sourcePanes: panes))
+            #expect(tabs.tabStripEntries(after).compactMap(\.resourceKind) == originalKinds)
         }
     }
 
-    @Test("A first source-group move preserves a detached Files row before untouched source groups", arguments: [false, true], [false, true])
-    func unseededSourceMoveKeepsHiddenRows(savedLayout: Bool, fileVisible: Bool) async throws {
+    @Test("A first resource-group move preserves a detached window before untouched resource groups", arguments: [false, true], [false, true])
+    func unseededSourceMoveKeepsHiddenRows(savedLayout: Bool, windowVisible: Bool) async throws {
         try await withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
-            @MainActor
-            func file(_ path: String, pane: String? = nil) -> FileBrowserTab {
-                FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: pane, initialDirectory: path))
-            }
-            let session = UUID(), tabs = RoomFileTabsState(), w = TabDragPayload.window("@1"), wID = RoomTabID.window(UUID())
-            let r = file("/target"), d = file("/detached"), s = file("/source", pane: "%1"), x = file("/x", pane: "%2"), y = file("/y", pane: "%2")
-            let rp = TabDragPayload.file(r.id), dp = TabDragPayload.file(d.id), sp = TabDragPayload.file(s.id), xp = TabDragPayload.file(x.id), yp = TabDragPayload.file(y.id)
-            let rID = RoomTabID.file(r.id), dID = RoomTabID.file(d.id), sID = RoomTabID.file(s.id), xID = RoomTabID.file(x.id), yID = RoomTabID.file(y.id)
-            let catalog = [wID, rID, sID, dID, xID, yID], panes = [sID: "%1", xID: "%2", yID: "%2"]
+            let session = UUID(), tabs = RoomFileTabsState()
+            let w = TabDragPayload.window("@1"), wID = RoomTabID.window(UUID())
+            let r = TabDragPayload.window("@2"), rID = RoomTabID.window(UUID())
+            let d = TabDragPayload.window("@3"), dID = RoomTabID.window(UUID())
+            let s = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/source"))
+            let xID = UUID(), yID = UUID()
+            let sp = TabDragPayload.file(s.id), xp = TabDragPayload.browser(xID), yp = TabDragPayload.browser(yID)
+            let sID = RoomTabID.file(s.id), bxID = RoomTabID.browser(xID), byID = RoomTabID.browser(yID)
+            let catalog = [wID, rID, sID, dID, bxID, byID]
+            let panes = [sID: ResourceTabKind.files.autoGroupKey, bxID: ResourceTabKind.browser.autoGroupKey, byID: ResourceTabKind.browser.autoGroupKey]
             @Dependency(PreferencesService.self) var preferences
             if savedLayout {
                 try preferences.setData(JSONEncoder().encode([session: RoomTabLayout(order: catalog, revision: 3)]), "sessionTabLayouts")
             }
             let store = HostRoomTabLayouts(), layout = store.snapshot(sessionID: session, catalog: catalog)
-            let allIDs = [w: wID, rp: rID, dp: dID, sp: sID, xp: xID, yp: yID]
-            let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: allIDs.filter { fileVisible || $0.key != dp }, layout: layout, sourcePanes: panes, paneOrder: ["%1", "%2"])
-            tabs.directoryTabs = Dictionary(uniqueKeysWithValues: [r, d, s, x, y].map { ($0.id, $0) })
-            tabs.tabOrder = [w, rp, sp, xp, yp] + (fileVisible ? [dp] : [])
-            let states = [PaneState(paneId: "%1", sessionName: "work", windowIndex: 0, tmuxWindowId: "@1", paneIndex: 0), PaneState(paneId: "%2", sessionName: "work", windowIndex: 0, tmuxWindowId: "@1", paneIndex: 1)]
-            let allBefore = tabs.presentedTabOrder([w, rp, sp, dp, xp, yp], panes: states, layout: .init(ids: allIDs, layout: layout, sourcePanes: panes))
-            #expect(tabs.tabStripEntries(allBefore).map(\.tabs) == [[w], [rp], [dp], [sp], [xp, yp]])
-            let before = tabs.presentedTabOrder(tabs.tabOrder, panes: states, layout: snapshot)
+            let allIDs: [TabDragPayload: RoomTabID] = [w: wID, r: rID, d: dID, sp: sID, xp: bxID, yp: byID]
+            let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: allIDs.filter { windowVisible || $0.key != d }, layout: layout, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys)
+            tabs.directoryTabs = [s.id: s]
+            tabs.tabOrder = [w, r, sp, xp, yp] + (windowVisible ? [d] : [])
+            let allBefore = tabs.presentedTabOrder([w, r, sp, d, xp, yp], panes: [], layout: .init(ids: allIDs, layout: layout, sourcePanes: panes))
+            #expect(tabs.tabStripEntries(allBefore).map(\.tabs) == [[w], [r], [d], [sp], [xp, yp]])
+            let before = tabs.presentedTabOrder(tabs.tabOrder, panes: [], layout: snapshot)
             var request: EditRoomTabLayout?
             let shared = SharedWorkbenchTabLayout(snapshot: snapshot) { edit, initial, windows, _, _ in
                 request = .init(sessionID: session, edit: edit, initialOrder: initial, visibleWindows: windows, initialOrderRevision: layout.revision)
             }
-            #expect(tabs.moveGroup([xp, yp], at: .before(rp), visible: before, sessionOrder: before, shared: shared))
-            try await store.apply(#require(request), catalog: catalog, sourcePanes: panes, paneOrder: ["%1", "%2"]) { _ in nil }
+            #expect(tabs.moveGroup([xp, yp], at: .before(r), visible: before, sessionOrder: before, shared: shared))
+            try await store.apply(#require(request), catalog: catalog, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys) { _ in nil }
             let saved = HostRoomTabLayouts().snapshot(sessionID: session, catalog: catalog)
-            let rows = RoomTabEntry.grouped(saved.order, preserveGroupPositions: true) { panes[$0].map(RoomTabGroup.pane) }
-            #expect(rows.map(\.tabs) == [[wID], [xID, yID], [rID], [dID], [sID]])
+            let rows = RoomTabEntry.grouped(saved.order, preserveGroupPositions: true) {
+                panes[$0].flatMap(ResourceTabKind.init(autoGroupKey:)).map(RoomTabGroup.resource)
+            }
+            #expect(rows.map(\.tabs) == [[wID], [bxID, byID], [rID], [dID], [sID]])
         }
     }
 
@@ -134,27 +138,31 @@ struct WindowReorderTests {
     ])
     func localGroupingPreservesSharedMemberOrder(automatic: Bool, locallyGrouped: Bool, privateBeforeTerminal: Bool) async throws {
         try await withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
-            @MainActor
-            func file(_ path: String, pane: String? = nil) -> FileBrowserTab {
-                FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: pane, initialDirectory: path))
-            }
             let session = UUID(), group = UUID(), tabs = RoomFileTabsState(), w = TabDragPayload.window("@1"), wID = RoomTabID.window(UUID())
-            let a = file("/a", pane: automatic ? "%1" : nil), b = file("/b", pane: automatic ? "%1" : nil), x = file("/x", pane: "%2"), y = file("/y", pane: "%2"), p = FileBrowserTab(path: "/private")
-            let s = file("/unmoved-source", pane: "%0"), sp = TabDragPayload.file(s.id), sID = RoomTabID.file(s.id)
-            let ap = TabDragPayload.file(a.id), bp = TabDragPayload.file(b.id), xp = TabDragPayload.file(x.id), yp = TabDragPayload.file(y.id), pp = TabDragPayload.file(p.id)
-            let aID = RoomTabID.file(a.id), bID = RoomTabID.file(b.id), xID = RoomTabID.file(x.id), yID = RoomTabID.file(y.id)
-            let catalog = [wID, sID, bID, aID, xID, yID], groups = automatic ? [:] : [aID: group, bID: group]
-            let panes = automatic ? [sID: "%0", aID: "%1", bID: "%1", xID: "%2", yID: "%2"] : [sID: "%0", xID: "%2", yID: "%2"]
+            let aIDVal = UUID(), bIDVal = UUID(), xSimID = UUID(), ySimID = UUID()
+            let s = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%0", initialDirectory: "/unmoved"))
+            let p = FileBrowserTab(path: "/private")
+            let sp = TabDragPayload.file(s.id), sID = RoomTabID.file(s.id), pp = TabDragPayload.file(p.id)
+            let ap = TabDragPayload.browser(aIDVal), bp = TabDragPayload.browser(bIDVal)
+            let xp = TabDragPayload.browser(xSimID), yp = TabDragPayload.browser(ySimID)
+            let aID = RoomTabID.browser(aIDVal), bID = RoomTabID.browser(bIDVal)
+            let xID = RoomTabID.browser(xSimID), yID = RoomTabID.browser(ySimID)
+            let catalog = [wID, sID, bID, aID, xID, yID]
+            let groups = automatic ? [:] : [aID: group, bID: group]
+            let panes = automatic
+                ? [sID: ResourceTabKind.files.autoGroupKey, aID: ResourceTabKind.browser.autoGroupKey, bID: ResourceTabKind.browser.autoGroupKey, xID: ResourceTabKind.simulator.autoGroupKey, yID: ResourceTabKind.simulator.autoGroupKey]
+                : [sID: ResourceTabKind.files.autoGroupKey, xID: ResourceTabKind.simulator.autoGroupKey, yID: ResourceTabKind.simulator.autoGroupKey]
             let layout = RoomTabLayout(order: catalog, groups: groups, revision: 3)
-            let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: [w: wID, ap: aID, bp: bID, xp: xID, yp: yID, sp: sID], layout: layout, sourcePanes: panes, paneOrder: ["%0", "%1", "%2"])
-            tabs.directoryTabs = Dictionary(uniqueKeysWithValues: [a, b, x, y, p, s].map { ($0.id, $0) })
+            let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: [w: wID, ap: aID, bp: bID, xp: xID, yp: yID, sp: sID], layout: layout, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys)
+            tabs.directoryTabs = [s.id: s, p.id: p]
+            tabs.remoteSimulatorTabs[xSimID] = .init(id: xSimID, sessionName: "work", title: "Sim X", runtime: "iOS", isPrimary: false)
+            tabs.remoteSimulatorTabs[ySimID] = .init(id: ySimID, sessionName: "work", title: "Sim Y", runtime: "iOS", isPrimary: false)
             tabs.tabOrder = privateBeforeTerminal ? [pp, w, ap, sp, bp, xp, yp] : [w, ap, pp, sp, bp, xp, yp]
             tabs.sharedManualTabGroups = snapshot.groups
             if locallyGrouped {
                 #expect(tabs.mergeTab(ap, into: [pp], visible: tabs.tabOrder))
             }
-            let states = (0..<3).map { PaneState(paneId: "%\($0)", sessionName: "work", windowIndex: 0, tmuxWindowId: "@1", paneIndex: $0) }
-            let before = tabs.presentedTabOrder(tabs.tabOrder, panes: states, layout: snapshot)
+            let before = tabs.presentedTabOrder(tabs.tabOrder, panes: [], layout: snapshot)
             let aIndex = try #require(before.firstIndex(of: ap)), bIndex = try #require(before.firstIndex(of: bp))
             let terminalIndex = try #require(before.firstIndex(of: w))
             #expect((aIndex < bIndex) == locallyGrouped)
@@ -167,43 +175,49 @@ struct WindowReorderTests {
             @Dependency(PreferencesService.self) var preferences
             try preferences.setData(JSONEncoder().encode([session: layout]), "sessionTabLayouts")
             let store = HostRoomTabLayouts()
-            try await store.apply(#require(request), catalog: catalog, sourcePanes: panes, paneOrder: ["%0", "%1", "%2"]) { _ in nil }
+            try await store.apply(#require(request), catalog: catalog, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys) { _ in nil }
             let saved = HostRoomTabLayouts().snapshot(sessionID: session, catalog: catalog)
             #expect(saved.order.filter { $0 == aID || $0 == bID } == [bID, aID])
             #expect(saved.groups == groups)
             let rows = RoomTabEntry.grouped(saved.order, preserveGroupPositions: true) { tab in
-                saved.groups[tab].map(RoomTabGroup.manual) ?? panes[tab].map(RoomTabGroup.pane)
+                saved.groups[tab].map(RoomTabGroup.manual)
+                    ?? panes[tab].flatMap(ResourceTabKind.init(autoGroupKey:)).map(RoomTabGroup.resource)
             }
             #expect(rows.map(\.tabs) == (automatic ? [[xID, yID], [wID], [sID], [bID, aID]] : [[xID, yID], [wID], [bID, aID], [sID]]))
         }
     }
 
-    @Test("A detached ordinary Files row stays before an untouched source group", arguments: [false, true], [false, true])
-    func hiddenFileRemainsBeforeSourceGroup(fileVisible: Bool, windowGrouped: Bool) async throws {
+    @Test("A detached top-level row stays before an untouched resource group", arguments: [false, true], [false, true])
+    func hiddenFileRemainsBeforeSourceGroup(rowVisible: Bool, windowGrouped: Bool) async throws {
         try await withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
-            let session = UUID(), group = UUID(), tabs = RoomFileTabsState()
+            let session = UUID(), group = UUID(), detachedGroup = UUID(), tabs = RoomFileTabsState()
             let w = TabDragPayload.window("@1"), wID = RoomTabID.window(UUID())
-            let m = TabDragPayload.file(UUID()), n = TabDragPayload.file(UUID()), d = TabDragPayload.file(UUID())
-            let mID = RoomTabID.file(UUID()), nID = RoomTabID.file(UUID()), dID = RoomTabID.file(UUID())
+            let d1 = TabDragPayload.file(UUID()), d2 = TabDragPayload.file(UUID())
+            let d1ID = RoomTabID.file(UUID()), d2ID = RoomTabID.file(UUID())
+            let m = TabDragPayload.file(UUID()), n = TabDragPayload.file(UUID())
+            let mID = RoomTabID.file(UUID()), nID = RoomTabID.file(UUID())
             let source = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/source")), sourceTab = TabDragPayload.file(source.id), sourceID = RoomTabID.file(source.id), peer = RoomTabID.file(UUID())
-            let target = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: windowGrouped ? "%2" : nil, initialDirectory: "/target")), r = TabDragPayload.file(target.id), rID = RoomTabID.file(target.id)
-            let catalog = windowGrouped ? [wID, mID, nID, sourceID, dID, rID, peer] : [wID, rID, sourceID, dID, mID, nID, peer]
-            var groups = [mID: group, nID: group], panes = [sourceID: "%1", peer: "%1"]
+            let targetBrowserID = UUID()
+            let r = windowGrouped ? TabDragPayload.browser(targetBrowserID) : TabDragPayload.window("@2")
+            let rID = windowGrouped ? RoomTabID.browser(targetBrowserID) : RoomTabID.window(UUID())
+            let catalog = windowGrouped ? [wID, mID, nID, sourceID, d1ID, d2ID, rID, peer] : [wID, rID, sourceID, d1ID, d2ID, mID, nID, peer]
+            var groups = [mID: group, nID: group, d1ID: detachedGroup, d2ID: detachedGroup]
+            var panes = [sourceID: ResourceTabKind.files.autoGroupKey, peer: ResourceTabKind.files.autoGroupKey]
             if windowGrouped {
                 groups[wID] = group
-                panes[rID] = "%2"
+                panes[rID] = ResourceTabKind.browser.autoGroupKey
             }
             let layout = RoomTabLayout(order: catalog, groups: groups, revision: 3)
             var ids = [w: wID, r: rID, m: mID, n: nID, sourceTab: sourceID]
-            if fileVisible {
-                ids[d] = dID
+            if rowVisible {
+                ids[d1] = d1ID
+                ids[d2] = d2ID
             }
-            tabs.tabOrder = [w, r, m, n, sourceTab] + (fileVisible ? [d] : [])
-            tabs.directoryTabs = [source.id: source, target.id: target]
-            let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: ids, layout: layout, sourcePanes: panes, paneOrder: ["%1", "%2"])
+            tabs.tabOrder = [w, r, m, n, sourceTab] + (rowVisible ? [d1, d2] : [])
+            tabs.directoryTabs = [source.id: source]
+            let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: ids, layout: layout, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys)
             tabs.sharedManualTabGroups = snapshot.groups
-            let states = [PaneState(paneId: "%1", sessionName: "work", windowIndex: 0, tmuxWindowId: "@1", paneIndex: 0), PaneState(paneId: "%2", sessionName: "work", windowIndex: 0, tmuxWindowId: "@1", paneIndex: 1)]
-            let before = tabs.presentedTabOrder(tabs.tabOrder, panes: states, layout: snapshot)
+            let before = tabs.presentedTabOrder(tabs.tabOrder, panes: [], layout: snapshot)
             var request: EditRoomTabLayout?
             let shared = SharedWorkbenchTabLayout(snapshot: snapshot) { edit, initial, windows, _, _ in
                 request = .init(sessionID: session, edit: edit, initialOrder: initial, visibleWindows: windows, initialOrderRevision: layout.revision)
@@ -213,37 +227,37 @@ struct WindowReorderTests {
             @Dependency(PreferencesService.self) var preferences
             try preferences.setData(JSONEncoder().encode([session: layout]), "sessionTabLayouts")
             let store = HostRoomTabLayouts()
-            try await store.apply(#require(request), catalog: catalog, sourcePanes: panes, paneOrder: ["%1", "%2"]) { _ in nil }
+            try await store.apply(#require(request), catalog: catalog, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys) { _ in nil }
             let saved = HostRoomTabLayouts().snapshot(sessionID: session, catalog: catalog)
             let rows = RoomTabEntry.grouped(saved.order, preserveGroupPositions: true) { tab in
-                saved.groups[tab].map(RoomTabGroup.manual) ?? panes[tab].map(RoomTabGroup.pane)
+                saved.groups[tab].map(RoomTabGroup.manual)
+                    ?? panes[tab].flatMap(ResourceTabKind.init(autoGroupKey:)).map(RoomTabGroup.resource)
             }
-            let expected: [[RoomTabID]] = windowGrouped ? [[dID], [sourceID, peer], [wID, mID, nID], [rID]] : [[wID], [mID, nID], [rID], [dID], [sourceID, peer]]
+            let expected: [[RoomTabID]] = windowGrouped ? [[d1ID, d2ID], [sourceID, peer], [wID, mID, nID], [rID]] : [[wID], [mID, nID], [rID], [d1ID, d2ID], [sourceID, peer]]
             #expect(rows.map(\.tabs) == expected)
         }
     }
 
-    @Test("First source-group ordering preserves the displayed Browser and Files member order", arguments: [false, true], [false, true])
-    func initialGroupRetainsDisplayedMemberOrder(savedOrder: Bool, browserFirst: Bool) async throws {
+    @Test("First resource-group ordering preserves the displayed Browser member order", arguments: [false, true], [false, true])
+    func initialGroupRetainsDisplayedMemberOrder(savedOrder: Bool, secondFirst: Bool) async throws {
         try await withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
             let session = UUID(), tabs = RoomFileTabsState(), w = TabDragPayload.window("@1"), wID = RoomTabID.window(UUID())
-            let file = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/files")), f = TabDragPayload.file(file.id), fID = RoomTabID.file(file.id)
-            let browserID = UUID(), b = TabDragPayload.browser(browserID), bID = RoomTabID.browser(browserID)
-            let catalog = [wID, fID, bID], panes = [fID: "%1", bID: "%1"], store = HostRoomTabLayouts()
+            let firstBrowser = UUID(), secondBrowser = UUID()
+            let f = TabDragPayload.browser(firstBrowser), fID = RoomTabID.browser(firstBrowser)
+            let b = TabDragPayload.browser(secondBrowser), bID = RoomTabID.browser(secondBrowser)
+            let catalog = [wID, fID, bID], panes = [fID: ResourceTabKind.browser.autoGroupKey, bID: ResourceTabKind.browser.autoGroupKey], store = HostRoomTabLayouts()
             @Dependency(PreferencesService.self) var preferences
             if savedOrder {
                 try preferences.setData(JSONEncoder().encode([session: RoomTabLayout(order: catalog, revision: 3, ordersGroups: true)]), "sessionTabLayouts")
             }
             let activeStore = savedOrder ? HostRoomTabLayouts() : store
             let layout = activeStore.snapshot(sessionID: session, catalog: catalog)
-            tabs.tabOrder = [w] + (browserFirst ? [b, f] : [f, b])
-            tabs.directoryTabs[file.id] = file
-            tabs.remoteBrowserTabs[browserID] = .init(id: browserID, sessionName: "work", windowID: "@1", title: "Browser", url: "about:blank", isLoading: false, isAgentOwned: false, sourcePaneID: "%1")
+            tabs.tabOrder = [w] + (secondFirst ? [b, f] : [f, b])
             tabs.sharedOrdersTabGroups = savedOrder
-            let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: [w: wID, f: fID, b: bID], layout: layout, sourcePanes: panes, paneOrder: ["%1"])
+            let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: [w: wID, f: fID, b: bID], layout: layout, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys)
             let before = tabs.presentedTabOrder(tabs.tabOrder, panes: [], layout: snapshot)
-            let members = try #require(tabs.tabStripEntries(before).first { $0.sourcePaneID == "%1" }?.tabs)
-            let expectedMembers: [TabDragPayload] = !savedOrder && browserFirst ? [b, f] : [f, b]
+            let members = try #require(tabs.tabStripEntries(before).first { $0.resourceKind == .browser }?.tabs)
+            let expectedMembers: [TabDragPayload] = !savedOrder && secondFirst ? [b, f] : [f, b]
             #expect(members == expectedMembers)
             var request: EditRoomTabLayout?, confirmation: (@MainActor () -> Void)?
             let shared = SharedWorkbenchTabLayout(snapshot: snapshot) { edit, initial, windows, _, done in
@@ -252,7 +266,7 @@ struct WindowReorderTests {
             }
             let accepted = tabs.moveGroup(members, at: .before(w), visible: before, sessionOrder: before, shared: shared)
             #expect(accepted)
-            try await activeStore.apply(#require(request), catalog: catalog, sourcePanes: panes, paneOrder: ["%1"]) { _ in nil }
+            try await activeStore.apply(#require(request), catalog: catalog, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys) { _ in nil }
             let saved = HostRoomTabLayouts().snapshot(sessionID: session, catalog: catalog)
             confirmation?()
             #expect(saved.order == expectedMembers.compactMap { snapshot.ids[$0] } + [wID])
@@ -260,23 +274,23 @@ struct WindowReorderTests {
         }
     }
 
-    @Test("An unseeded source-group move preserves a hidden shared Files row")
+    @Test("An unseeded source-group move preserves a hidden shared window row")
     func unseededGroupPreservesHiddenOrdinaryFile() async throws {
         try await withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
-            let session = UUID(), w = RoomTabID.window(UUID()), d = RoomTabID.file(UUID()), r = RoomTabID.file(UUID()), x = RoomTabID.file(UUID()), y = RoomTabID.file(UUID())
-            let catalog = [w, x, d, r, y], panes = [x: "%1", y: "%1"], store = HostRoomTabLayouts()
-            try await store.apply(.init(sessionID: session, edit: .moveGroup([x, y], before: r, sourcePaneID: "%1"), initialOrder: [w, r, x, y], initialOrderRevision: 0), catalog: catalog, sourcePanes: panes) { _ in nil }
+            let session = UUID(), w = RoomTabID.window(UUID()), d = RoomTabID.window(UUID()), r = RoomTabID.window(UUID()), x = RoomTabID.file(UUID()), y = RoomTabID.file(UUID())
+            let catalog = [w, x, d, r, y], panes = [x: ResourceTabKind.files.autoGroupKey, y: ResourceTabKind.files.autoGroupKey], store = HostRoomTabLayouts()
+            try await store.apply(.init(sessionID: session, edit: .moveGroup([x, y], before: r, sourcePaneID: ResourceTabKind.files.autoGroupKey), initialOrder: [w, r, x, y], initialOrderRevision: 0), catalog: catalog, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys) { _ in nil }
             let saved = HostRoomTabLayouts().snapshot(sessionID: session, catalog: catalog)
             #expect(saved.order == [w, d, x, y, r])
         }
     }
 
-    @Test("A first partial-group move preserves two untouched shared Files", arguments: [false, true], [false, true])
+    @Test("A first partial-group move preserves two untouched shared terminals", arguments: [false, true], [false, true])
     func firstGroupPreservesHiddenOrdinaryFile(fileVisible: Bool, sourceFirst: Bool) async throws {
         try await withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
             let session = UUID(), group = UUID(), tabs = RoomFileTabsState()
-            let d = TabDragPayload.file(UUID()), r = TabDragPayload.file(UUID()), m = TabDragPayload.file(UUID()), n = TabDragPayload.file(UUID())
-            let leader = RoomTabID.file(UUID()), dID = RoomTabID.file(UUID()), rID = RoomTabID.file(UUID()), mID = RoomTabID.file(UUID()), nID = RoomTabID.file(UUID())
+            let d = TabDragPayload.window("@1"), r = TabDragPayload.window("@2"), m = TabDragPayload.file(UUID()), n = TabDragPayload.file(UUID())
+            let leader = RoomTabID.file(UUID()), dID = RoomTabID.window(UUID()), rID = RoomTabID.window(UUID()), mID = RoomTabID.file(UUID()), nID = RoomTabID.file(UUID())
             let source = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/source")), sourceID = RoomTabID.file(source.id), sourceTab = TabDragPayload.file(source.id)
             let top = [leader, dID, rID, mID, nID], catalog = sourceFirst ? [sourceID] + top : top + [sourceID]
             let layout = RoomTabLayout(order: catalog, groups: [leader: group, mID: group, nID: group], revision: 3)
@@ -286,7 +300,7 @@ struct WindowReorderTests {
             }
             tabs.tabOrder = (fileVisible ? [d] : []) + [r, m, n, sourceTab]
             tabs.directoryTabs[source.id] = source
-            let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: ids, layout: layout, sourcePanes: [sourceID: "%1"])
+            let snapshot = SharedWorkbenchTabLayout.Snapshot(ids: ids, layout: layout, sourcePanes: [sourceID: ResourceTabKind.files.autoGroupKey], paneOrder: ResourceTabKind.canonicalGroupKeys)
             tabs.sharedManualTabGroups = snapshot.groups
             let before = tabs.presentedTabOrder(tabs.tabOrder, panes: [], layout: snapshot)
             var request: EditRoomTabLayout?
@@ -298,73 +312,78 @@ struct WindowReorderTests {
             @Dependency(PreferencesService.self) var preferences
             try preferences.setData(JSONEncoder().encode([session: layout]), "sessionTabLayouts")
             let store = HostRoomTabLayouts()
-            try await store.apply(#require(request), catalog: catalog, sourcePanes: [sourceID: "%1"]) { _ in nil }
+            try await store.apply(#require(request), catalog: catalog, sourcePanes: [sourceID: ResourceTabKind.files.autoGroupKey], paneOrder: ResourceTabKind.canonicalGroupKeys) { _ in nil }
             let saved = HostRoomTabLayouts().snapshot(sessionID: session, catalog: catalog)
             let rows = RoomTabEntry.grouped(saved.order, preserveGroupPositions: true) { tab in
-                saved.groups[tab].map(RoomTabGroup.manual) ?? (tab == sourceID ? .pane("%1") : nil)
+                saved.groups[tab].map(RoomTabGroup.manual) ?? (tab == sourceID ? .resource(.files) : nil)
             }
             #expect(rows.map(\.tabs) == [[dID], [leader, mID, nID], [rID], [sourceID]])
         }
     }
 
-    @Test("First ordering keeps hidden source rows in pane order", arguments: [0, 1, 2])
+    @Test("First ordering keeps hidden resource rows in canonical order", arguments: [0, 1, 2])
     func hiddenSourceRowsKeepPaneOrder(visibleSources: Int) async throws {
         try await withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
-            let session = UUID(), group = UUID(), file = RoomTabID.file(UUID())
+            let session = UUID(), group = UUID(), window = RoomTabID.window(UUID())
             let m = RoomTabID.file(UUID()), n = RoomTabID.file(UUID())
-            let a = RoomTabID.file(UUID()), aa = RoomTabID.file(UUID()), b = RoomTabID.file(UUID()), bb = RoomTabID.file(UUID())
-            let panes = [a: "%1", aa: "%1", b: "%2", bb: "%2"], catalog = [b, bb, a, aa, file, m, n]
+            let a = RoomTabID.file(UUID()), aa = RoomTabID.file(UUID()), b = RoomTabID.browser(UUID()), bb = RoomTabID.browser(UUID())
+            let panes = [a: ResourceTabKind.files.autoGroupKey, aa: ResourceTabKind.files.autoGroupKey, b: ResourceTabKind.browser.autoGroupKey, bb: ResourceTabKind.browser.autoGroupKey]
+            let catalog = [b, bb, a, aa, window, m, n]
             let layout = RoomTabLayout(order: catalog, groups: [m: group, n: group], revision: 3)
-            let visible = [file, m, n] + (visibleSources == 2 ? [a, b] : visibleSources == 1 ? [b] : [])
+            let visible = [window, m, n] + (visibleSources == 2 ? [a, b] : visibleSources == 1 ? [b] : [])
             @Dependency(PreferencesService.self) var preferences
             try preferences.setData(JSONEncoder().encode([session: layout]), "sessionTabLayouts")
             let store = HostRoomTabLayouts()
-            try await store.apply(.init(sessionID: session, edit: .moveGroup([m, n], before: file, groupID: group), initialOrder: visible, initialOrderRevision: layout.revision), catalog: catalog, sourcePanes: panes, paneOrder: ["%1", "%2"]) { _ in nil }
+            try await store.apply(.init(sessionID: session, edit: .moveGroup([m, n], before: window, groupID: group), initialOrder: visible, initialOrderRevision: layout.revision), catalog: catalog, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys) { _ in nil }
             let saved = HostRoomTabLayouts().snapshot(sessionID: session, catalog: catalog)
             let rows = RoomTabEntry.grouped(saved.order, preserveGroupPositions: true) { tab in
-                saved.groups[tab].map(RoomTabGroup.manual) ?? panes[tab].map(RoomTabGroup.pane)
+                saved.groups[tab].map(RoomTabGroup.manual)
+                    ?? panes[tab].flatMap(ResourceTabKind.init(autoGroupKey:)).map(RoomTabGroup.resource)
             }
-            #expect(rows.map(\.tabs) == [[m, n], [file], [a, aa], [b, bb]])
+            #expect(rows.map(\.tabs) == [[m, n], [window], [a, aa], [b, bb]])
         }
     }
 
-    @Test("First group ordering keeps hidden source members with their displayed row", arguments: [false, true])
+    @Test("First group ordering keeps hidden resource members with their displayed row", arguments: [false, true])
     func firstGroupKeepsHiddenSourceMembers(fullyHidden: Bool) async throws {
         try await withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
             let session = UUID(), group = UUID()
-            let m = RoomTabID.file(UUID()), n = RoomTabID.file(UUID()), file = RoomTabID.file(UUID())
-            let visible = RoomTabID.file(UUID()), hidden = RoomTabID.file(UUID()), panes = [visible: "%1", hidden: "%1"]
-            let catalog = [hidden, m, n, file, visible]
+            let m = RoomTabID.file(UUID()), n = RoomTabID.file(UUID()), window = RoomTabID.window(UUID())
+            let visible = RoomTabID.file(UUID()), hidden = RoomTabID.file(UUID())
+            let panes = [visible: ResourceTabKind.files.autoGroupKey, hidden: ResourceTabKind.files.autoGroupKey]
+            let catalog = [hidden, m, n, window, visible]
             let layout = RoomTabLayout(order: catalog, groups: [m: group, n: group], revision: 3)
             @Dependency(PreferencesService.self) var preferences
             try preferences.setData(JSONEncoder().encode([session: layout]), "sessionTabLayouts")
             let store = HostRoomTabLayouts()
-            try await store.apply(.init(sessionID: session, edit: .moveGroup([m, n], before: nil, groupID: group), initialOrder: fullyHidden ? [m, n, file] : [m, n, file, visible], initialOrderRevision: layout.revision), catalog: catalog, sourcePanes: panes) { _ in nil }
+            try await store.apply(.init(sessionID: session, edit: .moveGroup([m, n], before: nil, groupID: group), initialOrder: fullyHidden ? [m, n, window] : [m, n, window, visible], initialOrderRevision: layout.revision), catalog: catalog, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys) { _ in nil }
             let saved = HostRoomTabLayouts().snapshot(sessionID: session, catalog: catalog)
             let rows = RoomTabEntry.grouped(saved.order, preserveGroupPositions: true) { tab in
-                saved.groups[tab].map(RoomTabGroup.manual) ?? panes[tab].map(RoomTabGroup.pane)
+                saved.groups[tab].map(RoomTabGroup.manual)
+                    ?? panes[tab].flatMap(ResourceTabKind.init(autoGroupKey:)).map(RoomTabGroup.resource)
             }
-            #expect(rows.map(\.tabs) == [[file], [hidden, visible], [m, n]])
+            #expect(rows.map(\.tabs) == [[window], [hidden, visible], [m, n]])
         }
     }
 
-    @Test("A first group move keeps a completely detached source group after untouched Files")
+    @Test("A first group move keeps a completely detached resource group after untouched terminals")
     func fullyHiddenSourceGroupKeepsDisplayedPosition() async throws {
         try await withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
             let session = UUID(), group = UUID(), window = RoomTabID.window(UUID())
-            let file = RoomTabID.file(UUID()), m = RoomTabID.file(UUID()), n = RoomTabID.file(UUID())
-            let x = RoomTabID.file(UUID()), y = RoomTabID.file(UUID()), panes = [x: "%1", y: "%1"]
-            let catalog = [window, x, y, file, m, n]
+            let other = RoomTabID.window(UUID()), m = RoomTabID.file(UUID()), n = RoomTabID.file(UUID())
+            let x = RoomTabID.file(UUID()), y = RoomTabID.file(UUID()), panes = [x: ResourceTabKind.files.autoGroupKey, y: ResourceTabKind.files.autoGroupKey]
+            let catalog = [window, x, y, other, m, n]
             let layout = RoomTabLayout(order: catalog, groups: [m: group, n: group], revision: 3)
             @Dependency(PreferencesService.self) var preferences
             try preferences.setData(JSONEncoder().encode([session: layout]), "sessionTabLayouts")
             let store = HostRoomTabLayouts()
-            try await store.apply(.init(sessionID: session, edit: .moveGroup([m, n], before: file, groupID: group), initialOrder: [window, file, m, n], initialOrderRevision: layout.revision), catalog: catalog, sourcePanes: panes) { _ in nil }
+            try await store.apply(.init(sessionID: session, edit: .moveGroup([m, n], before: other, groupID: group), initialOrder: [window, other, m, n], initialOrderRevision: layout.revision), catalog: catalog, sourcePanes: panes, paneOrder: ResourceTabKind.canonicalGroupKeys) { _ in nil }
             let saved = HostRoomTabLayouts().snapshot(sessionID: session, catalog: catalog)
             let rows = RoomTabEntry.grouped(saved.order, preserveGroupPositions: true) { tab in
-                saved.groups[tab].map(RoomTabGroup.manual) ?? panes[tab].map(RoomTabGroup.pane)
+                saved.groups[tab].map(RoomTabGroup.manual)
+                    ?? panes[tab].flatMap(ResourceTabKind.init(autoGroupKey:)).map(RoomTabGroup.resource)
             }
-            #expect(rows.map(\.tabs) == [[window], [m, n], [file], [x, y]])
+            #expect(rows.map(\.tabs) == [[window], [m, n], [other], [x, y]])
         }
     }
 
@@ -373,25 +392,25 @@ struct WindowReorderTests {
         try await withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
             let session = UUID(), group = UUID()
             let a = RoomTabID.window(UUID()), b = RoomTabID.window(UUID()), c = RoomTabID.window(UUID())
-            let file = RoomTabID.file(UUID()), source = RoomTabID.file(UUID())
-            let catalog = [a, b, c, file, source]
-            let layout = RoomTabLayout(order: [a, file, b, c, source], groups: [a: group, c: group], revision: 2)
+            let d = RoomTabID.window(UUID()), source = RoomTabID.file(UUID())
+            let catalog = [a, d, b, c, source]
+            let layout = RoomTabLayout(order: [a, d, b, c, source], groups: [a: group, c: group], revision: 2)
             @Dependency(PreferencesService.self) var preferences
             try preferences.setData(JSONEncoder().encode([session: layout]), "sessionTabLayouts")
             let store = HostRoomTabLayouts()
-            try await store.apply(.init(sessionID: session, edit: .moveGroup([source], before: a, sourcePaneID: "%1"), initialOrder: [a, c, file, b, source], initialOrderRevision: layout.revision), catalog: catalog, sourcePanes: [source: "%1"]) { projected in
+            try await store.apply(.init(sessionID: session, edit: .moveGroup([source], before: a, sourcePaneID: ResourceTabKind.files.autoGroupKey), initialOrder: [a, c, d, b, source], initialOrderRevision: layout.revision), catalog: catalog, sourcePanes: [source: ResourceTabKind.files.autoGroupKey], paneOrder: ResourceTabKind.canonicalGroupKeys) { projected in
                 #expect(projected.order.filter {
                     if case .window = $0 {
                         true
                     } else {
                         false
                     }
-                } == [a, b, c])
+                } == [a, d, b, c])
                 return nil
             }
             let saved = HostRoomTabLayouts().snapshot(sessionID: session, catalog: catalog)
             let rows = RoomTabEntry.grouped(saved.order, preserveGroupPositions: true) { saved.groups[$0].map(RoomTabGroup.manual) }
-            #expect(rows.map(\.tabs) == [[source], [a, c], [file], [b]])
+            #expect(rows.map(\.tabs) == [[source], [a, c], [d], [b]])
         }
     }
 

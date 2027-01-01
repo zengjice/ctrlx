@@ -43,9 +43,9 @@ extension AppCoordinator {
             }
         }
         let sourcePanes = Dictionary(
-            hostFileTabs.tabs.compactMap { tab in tab.sourcePaneID.map { (RoomTabID.file(tab.id), $0) } }
-                + agentBrowser.sharedBrowserTabs.compactMap { tab in tab.sourcePaneID.map { (RoomTabID.browser(tab.id), $0) } }
-                + agentSimulator.sharedSimulatorTabs.compactMap { tab in tab.sourcePaneID.map { (RoomTabID.browser(tab.id), $0) } },
+            hostFileTabs.tabs.map { (RoomTabID.file($0.id), ResourceTabKind.files.autoGroupKey) }
+                + agentBrowser.sharedBrowserTabs.map { (RoomTabID.browser($0.id), ResourceTabKind.browser.autoGroupKey) }
+                + agentSimulator.sharedSimulatorTabs.map { (RoomTabID.browser($0.id), ResourceTabKind.simulator.autoGroupKey) },
             uniquingKeysWith: { first, _ in first }
         )
         let baseCatalog = roomTabCatalogs[request.sessionID] ?? []
@@ -57,7 +57,7 @@ extension AppCoordinator {
                 true
             }
         }
-        let paneOrder = original.flatMap { route in windows.first { $0.stableId == route }?.panes.map(\.paneId) ?? [] }
+        let paneOrder = ResourceTabKind.canonicalGroupKeys
         try await sessionTabLayouts.apply(request, catalog: catalog, sourcePanes: sourcePanes, paneOrder: paneOrder) { layout in
             guard !sourceWindows.isEmpty else { return nil }
             let visible = request.visibleWindows.map(Set.init) ?? Set(routes.keys)

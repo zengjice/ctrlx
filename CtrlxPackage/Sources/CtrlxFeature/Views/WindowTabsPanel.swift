@@ -206,56 +206,37 @@
         }
 
         @ViewBuilder private var legacyTabs: some View {
-            if canCreateIndependentResources {
-                Section("Tabs") {
-                    ForEach(linkedTabs.topLevel(stored: topLevelTabOrder), id: \.self) { item in
-                        switch item {
-                        case let .resource(id): linkedRow(id)
-                        default:
-                            if let window = orderedWindows.first(where: { IOSTopLevelTabID(window: $0) == item }) {
-                                windowRow(window)
-                            }
-                        }
-                    }
-                    .onMove { source, destination in
-                        onReorderTopLevel(linkedTabs.movingTopLevel(source, to: destination, stored: topLevelTabOrder))
-                    }
+            Section("Windows") {
+                ForEach(orderedWindows, id: \.stableId) { window in
+                    windowRow(window).moveDisabled(!isConnected || pendingWindowOrder != nil)
                 }
-            } else {
-                Section("Windows") {
-                    ForEach(orderedWindows, id: \.stableId) { window in
-                        windowRow(window).moveDisabled(!isConnected || pendingWindowOrder != nil)
+                .onMove { source, destination in
+                    guard isConnected, pendingWindowOrder == nil else { return }
+                    let ids = windows.map(\.stableId)
+                    let reordered = RemoteRoomOrder.moving(ids, fromOffsets: source, toOffset: destination)
+                    if reordered != ids {
+                        pendingWindowOrder = reordered
                     }
-                    .onMove { source, destination in
-                        guard isConnected, pendingWindowOrder == nil else { return }
-                        let ids = windows.map(\.stableId)
-                        let reordered = RemoteRoomOrder.moving(ids, fromOffsets: source, toOffset: destination)
-                        if reordered != ids {
-                            pendingWindowOrder = reordered
-                        }
-                    }
-                }
-                if let independent = linkedTabs.groups.first(where: { $0.id == nil }) {
-                    Section("Resources") { ForEach(independent.items, id: \.self) { linkedRow($0) } }
                 }
             }
-            ForEach(linkedTabs.groups.filter { $0.id != nil }) { group in
-                if let pane = group.id {
-                    let id = RoomTabGroup.pane(pane)
-                    let members = group.items.map(\.roomTabID)
-                    let member = groupTitleMember(id, members: members)
-                    let title = member.flatMap { id in group.items.first { $0.roomTabID == id } }.map(resourceTitle)
-                        ?? linkedTabs.title(for: pane)
-                    Section {
-                        IOSTabGroupHeader(isExpanded: expansion(id)) {
-                            groupLabel(title, count: group.items.count, colorKey: linkedTabs.colorKey(for: pane))
-                        }
-                        if expandedGroup == id {
-                            ForEach(group.items, id: \.self) { linkedRow($0) }
-                                .onMove { source, destination in
-                                    onReorderLinkedTabs(linkedTabs.moving(source, to: destination, in: group))
-                                }
-                        }
+            ForEach(linkedTabs.resourceGroups) { group in
+                let id = RoomTabGroup.resource(group.kind)
+                let members = group.items.map(\.roomTabID)
+                let displayedID = groupTitleMember(id, members: members) ?? members.first
+                let displayedItem = displayedID.flatMap { target in group.items.first { $0.roomTabID == target } } ?? group.items.first
+                let title = displayedItem.map(resourceTitle) ?? group.kind.displayName
+                Section {
+                    IOSTabGroupHeader(
+                        isExpanded: expansion(id),
+                        onSelect: displayedItem.map { item in { selectResource(item) } }
+                    ) {
+                        resourceGroupLabel(title, kind: group.kind, count: group.items.count)
+                    }
+                    if expandedGroup == id {
+                        ForEach(group.items, id: \.self) { linkedRow($0) }
+                            .onMove { source, destination in
+                                onReorderLinkedTabs(linkedTabs.moving(source, to: destination, in: group))
+                            }
                     }
                 }
             }
@@ -287,44 +268,53 @@
                     case let .group(group, tabs):
                         if let first = tabs.first {
                             VStack(spacing: 0) {
-                                let title = groupTitleMember(group, members: tabs).map { tabTitle($0, windows: windows, resources: resources) }
-                                    ?? group.paneID.map { linkedTabs.title(for: $0) }
-                                    ?? tabTitle(first, windows: windows, resources: resources)
-                                let key = group.paneID.flatMap { linkedTabs.colorKey(for: $0) } ?? String(describing: group)
+                                let displayed = groupTitleMember(group, members: tabs) ?? first
+                                let mergeTargets = RoomTabEntry.mergeTargets(
+                                    for: entry,
+                                    selected: selectedRoomTab,
+                                    lastSelected: lastSelectedGroupTabs[group]
+                                )
+                                let title: String = switch group {
+                                case let .resource(kind):
+                                    groupTitleMember(group, members: tabs).map { tabTitle($0, windows: windows, resources: resources) }
+                                        ?? kind.displayName
+                                case .manual:
+                                    tabTitle(displayed, windows: windows, resources: resources)
+                                }
                                 let panes = tabs.compactMap { windows[$0] }.flatMap(\.panes)
                                 let attention = AgentAttention(panes: panes)
+                                let canDragGroup: Bool = {
+                                    if tabs.allSatisfy(linkedTabs.isPrivateFile) {
+                                        return true
+                                    }
+                                    guard isConnected, layout.supportsGroupReordering == true else { return false }
+                                    if group.isAutomatic {
+                                        return layout.supportsResourceKindGroups == true
+                                    }
+                                    return true
+                                }()
                                 IOSTabGroupHeader(
-                                    isExpanded: expansion(group), progress: panes.effectiveProgress, canUngroup: isConnected,
-                                    onUngroup: group.paneID == nil ? { edit(.ungroup(first)) } : nil
+                                    isExpanded: expansion(group),
+                                    progress: panes.effectiveProgress,
+                                    canUngroup: isConnected,
+                                    onSelect: { selectRoomTab(displayed, windows: windows, resources: resources) },
+                                    onUngroup: group.isAutomatic ? nil : { edit(.ungroup(first)) }
                                 ) {
-                                    groupLabel(title, count: tabs.count, colorKey: key, attention: attention)
-                                }
-                                .contextMenu {
-                                    if
-                                        let paneID = group.paneID, let window = tabs.compactMap({ windows[$0] }).first(where: {
-                                            $0.panes.contains { $0.paneId == paneID }
-                                        }) {
-                                        if
-                                            let hostUUID = resolvedHostUUID,
-                                            let paneUUID = window.panes.first(where: { $0.paneId == paneID })?.workspaceIdentity?.paneID ?? window.activePane?.workspaceIdentity?.paneID,
-                                            let workspaceRoomStore,
-                                            workspaceRoomStore.allowsRemoteHost(pairID: hostID) {
-                                            workspaceRoomMoveMenu(hostUUID: hostUUID, paneUUID: paneUUID, store: workspaceRoomStore)
-                                        } else if let options = moveOptions?(window) {
-                                            moveMenu(options)
-                                        }
+                                    switch group {
+                                    case let .resource(kind):
+                                        resourceGroupLabel(title, kind: kind, count: tabs.count, attention: attention)
+                                    case let .manual(uuid):
+                                        groupLabel(title, count: tabs.count, colorKey: uuid.uuidString, attention: attention)
                                     }
                                 }
                                 .onDrag {
-                                    guard
-                                        let sessionID = sharedSessionID,
-                                        tabs.allSatisfy(linkedTabs.isPrivateFile) || (isConnected && layout.supportsGroupReordering == true) else { return NSItemProvider() }
+                                    guard let sessionID = sharedSessionID, canDragGroup else { return NSItemProvider() }
                                     return IOSRoomTabDrag.provider(hostID: hostID, sessionID: sessionID, tab: first, group: tabs)
                                 }
-                                .accessibilityHint("Drag to reorder this tab group.")
+                                .accessibilityHint("Tap to open the current tab, or drag to reorder this group.")
                                 .tabSeparator()
                                 .tabInsertionLine(dropInsertion?.line, at: entry.id)
-                                .modifier(dropTarget(at: entry.id, layout: layout, destination: .group(tabs)))
+                                .modifier(dropTarget(at: entry.id, layout: layout, destination: .group(tabs, mergeTargets: mergeTargets)))
 
                                 if expandedGroup == group {
                                     ForEach(tabs, id: \.self) { tab in
@@ -397,6 +387,48 @@
 
         private func groupTitleMember(_ group: RoomTabGroup, members: [RoomTabID]) -> RoomTabID? {
             RoomTabEntry.titleMember(in: members, selected: selectedRoomTab, lastSelected: lastSelectedGroupTabs[group])
+        }
+
+        private func selectRoomTab(
+            _ tab: RoomTabID,
+            windows: [RoomTabID: TmuxWindow],
+            resources: [RoomTabID: PaneLinkedTabID]
+        ) {
+            if let window = windows[tab] {
+                choose(.window(stableID: window.stableId, operation: .select))
+            } else if let resource = resources[tab] {
+                selectResource(resource)
+            }
+        }
+
+        private func selectResource(_ resource: PaneLinkedTabID) {
+            switch resource {
+            case let .file(id): choose(.selectFiles(id))
+            case let .browser(id): choose(.selectBrowser(id))
+            case let .simulator(id): choose(.selectSimulator(id))
+            }
+        }
+
+        private func resourceGroupLabel(
+            _ title: String,
+            kind: ResourceTabKind,
+            count: Int,
+            attention: AgentAttention? = nil
+        ) -> some View {
+            HStack(spacing: 8) {
+                PaneTabGroupStyle.symbol(for: kind).image
+                    .font(.subheadline)
+                Text(title).lineLimit(1)
+                Spacer()
+                if let attention {
+                    attention.symbol.image
+                        .foregroundStyle(.orange)
+                        .accessibilityLabel(attention.accessibilityLabel)
+                }
+                Text(count.formatted()).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7).frame(width: IOSTabRowMetrics.indicatorWidth)
+            }
+            .foregroundStyle(PaneTabGroupStyle.color(for: kind))
+            .accessibilityElement(children: .combine)
         }
 
         private func groupLabel(_ title: String, count: Int, colorKey: String?, attention: AgentAttention? = nil) -> some View {
@@ -510,10 +542,11 @@
 
         @ViewBuilder
         private func linkedRow(_ item: PaneLinkedTabID) -> some View {
+            let sourceBadge = linkedTabs.sourcePaneID(item).map { linkedTabs.title(for: $0) }
             switch item {
             case let .file(id):
                 if let tab = files.first(where: { $0.id == id }) {
-                    fileRow(tab)
+                    fileRow(tab, sourceBadge: sourceBadge)
                 }
             case let .simulator(id):
                 if let tab = simulators.first(where: { $0.id == id }) {
@@ -524,7 +557,12 @@
                         select: { choose(.selectSimulator(id)) },
                         close: { choose(.closeSimulator(id)) }
                     ) {
-                        Label(tab.title, symbol: .iphone).lineLimit(1)
+                        HStack(spacing: 6) {
+                            Label(tab.title, symbol: .iphone).lineLimit(1)
+                            if let sourceBadge {
+                                sourceBadgeView(sourceBadge)
+                            }
+                        }
                     }
                 }
             case let .browser(id):
@@ -536,10 +574,25 @@
                         select: { choose(.selectBrowser(id)) },
                         close: { choose(.closeBrowser(id)) }
                     ) {
-                        Label(tab.title.isEmpty ? "Browser" : tab.title, symbol: .globe).lineLimit(1)
+                        HStack(spacing: 6) {
+                            Label(tab.title.isEmpty ? "Browser" : tab.title, symbol: .globe).lineLimit(1)
+                            if let sourceBadge {
+                                sourceBadgeView(sourceBadge)
+                            }
+                        }
                     }
                 }
             }
+        }
+
+        private func sourceBadgeView(_ label: String) -> some View {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(.quaternary, in: Capsule())
+                .lineLimit(1)
         }
 
         @ViewBuilder
@@ -674,7 +727,7 @@
             }
         }
 
-        private func fileRow(_ tab: FileBrowserTab) -> some View {
+        private func fileRow(_ tab: FileBrowserTab, sourceBadge: String? = nil) -> some View {
             IOSTabSelectionRow(
                 id: "select-files-\(tab.id)",
                 isSelected: selectedFileID == tab.id,
@@ -682,7 +735,12 @@
                 select: { choose(.selectFiles(tab.id)) },
                 close: { choose(.closeFiles(tab.id)) }
             ) {
-                Label(tab.title, symbol: .folder).lineLimit(1)
+                HStack(spacing: 6) {
+                    Label(tab.title, symbol: .folder).lineLimit(1)
+                    if let sourceBadge {
+                        sourceBadgeView(sourceBadge)
+                    }
+                }
             }
         }
 

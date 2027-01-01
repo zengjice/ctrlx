@@ -167,5 +167,74 @@
             #expect(okResp.snapshot.room(id: roomQ.id)?.contains(hostID: hostID, paneID: paneU1) == true)
             #expect(okResp.snapshot.room(id: roomP.id)?.contains(hostID: remoteHostID, paneID: paneD) == false)
         }
+
+        @Test("Persists tabLayout, advertises supportsTabLayout even after legacy disk load, and preserves tabLayout on metadata-only updates")
+        func tabLayoutPersistenceLegacyLoadAndMetadataPreservation() async throws {
+            let fileURL = tempFileURL()
+            defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+            let hostID = UUID()
+            let roomID = UUID()
+            let agent = WorkspaceRoomTabID.agent(AgentID(hostID: hostID, paneID: UUID()))
+            let browser = WorkspaceRoomTabID.resource(.init(hostID: hostID, sessionID: UUID(), kind: .browser, tabID: UUID()))
+            let groupID = UUID()
+            let layout = WorkspaceRoomTabLayout(order: [browser, agent], groups: [browser: groupID, agent: groupID], ordersGroups: true)
+
+            // Seed legacy on-disk JSON without supportsTabLayout or tabLayout
+            let legacy = """
+            {"revision":1,"rooms":[{"id":"\(roomID.uuidString)","name":"Legacy","isPinned":false,"sortOrder":0,"revision":1,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","members":[]}]}
+            """
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(legacy.utf8).write(to: fileURL)
+
+            let store = HostWorkspaceRoomStore(fileURL: fileURL, hostID: hostID)
+            let listed = try await store.handle(ManageWorkspaceRooms(.list))
+            #expect(listed.snapshot.supportsTabLayout == true)
+            #expect(listed.snapshot.room(id: roomID)?.tabLayout == nil)
+
+            // Update with tabLayout
+            let updated = try await store.handle(
+                ManageWorkspaceRooms(.update(roomID: roomID, .init(tabLayout: layout, expectedRevision: 1)))
+            )
+            #expect(updated.error == nil)
+            #expect(updated.room?.tabLayout == layout)
+
+            // Metadata-only update (older client omitting tabLayout) MUST preserve existing tabLayout
+            let renamed = try await store.handle(
+                ManageWorkspaceRooms(.update(roomID: roomID, .init(name: "Renamed", expectedRevision: 2)))
+            )
+            #expect(renamed.error == nil)
+            #expect(renamed.room?.name == "Renamed")
+            #expect(renamed.room?.tabLayout == layout)
+
+            // Reopen from disk retains tabLayout and supportsTabLayout == true
+            let reopened = HostWorkspaceRoomStore(fileURL: fileURL, hostID: hostID)
+            let reloaded = try await reopened.handle(ManageWorkspaceRooms(.list))
+            #expect(reloaded.snapshot.supportsTabLayout == true)
+            #expect(reloaded.snapshot.room(id: roomID)?.tabLayout == layout)
+
+            // Explicit clearTabLayout clears it cleanly
+            let cleared = try await reopened.handle(
+                ManageWorkspaceRooms(.update(roomID: roomID, .init(clearTabLayout: true, expectedRevision: 3)))
+            )
+            #expect(cleared.error == nil)
+            #expect(cleared.room?.tabLayout == nil)
+        }
+
+        @Test("HostFileTabService preserves sourceRoomID on open and restoreIndependent")
+        @MainActor
+        func hostFileTabSourceRoomIDPreservation() throws {
+            let service = HostFileTabService()
+            let roomID = UUID()
+            let session = ResourceRoom(id: UUID(), name: "main", directory: "/tmp")
+            let roomTab = try service.open(session: session, directory: "/tmp", sourceRoomID: roomID)
+            let folderTab = try service.open(session: session, directory: "/tmp")
+            #expect(roomTab.sourceRoomID == roomID)
+            #expect(folderTab.sourceRoomID == nil)
+
+            let restored = HostFileTabService()
+            restored.restoreIndependent([roomTab, folderTab], sessions: [session])
+            #expect(restored.tabs.first(where: { $0.id == roomTab.id })?.sourceRoomID == roomID)
+            #expect(restored.tabs.first(where: { $0.id == folderTab.id })?.sourceRoomID == nil)
+        }
     }
 #endif

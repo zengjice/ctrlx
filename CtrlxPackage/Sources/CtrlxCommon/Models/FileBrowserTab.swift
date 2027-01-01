@@ -11,6 +11,7 @@ final public class FileBrowserTab: Identifiable {
     public let id: UUID
     public private(set) var hostTab: HostFileTab?
     public private(set) var sourcePaneID: String?
+    public private(set) var sourceRoomID: UUID?
     public private(set) var path: String?
     private var requestedPath: String?
     public var pathInput: String
@@ -53,12 +54,13 @@ final public class FileBrowserTab: Identifiable {
     let openSession = FileBrowserOpenSession()
     let uploadSession = FileBrowserUploadSession()
 
-    public init(id: UUID = UUID(), path: String? = nil, sourcePaneID: String? = nil, includeHidden: Bool? = nil) {
+    public init(id: UUID = UUID(), path: String? = nil, sourcePaneID: String? = nil, sourceRoomID: UUID? = nil, includeHidden: Bool? = nil) {
         self.id = id
         self.path = path
         self.requestedPath = path
         self.pathInput = path ?? ""
         self.sourcePaneID = sourcePaneID
+        self.sourceRoomID = sourceRoomID
         self.includeHidden = includeHidden ?? FileOpeningPreferences.currentShowHiddenFilesByDefault()
         previewSession.onEvict = { [weak self] in
             self?.previewData = nil
@@ -91,11 +93,11 @@ final public class FileBrowserTab: Identifiable {
     }
 
     public var snapshot: Snapshot? {
-        path.map { .init(id: id, path: $0, includeHidden: includeHidden, expanded: expanded.sorted(), selectedFile: selectedFile, hostOwned: hostTab == nil ? nil : true) }
+        path.map { .init(id: id, path: $0, includeHidden: includeHidden, expanded: expanded.sorted(), selectedFile: selectedFile, hostOwned: hostTab == nil ? nil : true, sourceRoomID: sourceRoomID) }
     }
 
     public convenience init(hostTab: HostFileTab) {
-        self.init(id: hostTab.id, path: hostTab.initialDirectory, sourcePaneID: hostTab.sourcePaneID)
+        self.init(id: hostTab.id, path: hostTab.initialDirectory, sourcePaneID: hostTab.sourcePaneID, sourceRoomID: hostTab.sourceRoomID)
         self.hostTab = hostTab
     }
 
@@ -103,10 +105,11 @@ final public class FileBrowserTab: Identifiable {
         guard tab.id == id else { return }
         hostTab = tab
         sourcePaneID = tab.sourcePaneID
+        sourceRoomID = tab.sourceRoomID
     }
 
     public convenience init(snapshot: Snapshot, sourcePaneID: String? = nil) {
-        self.init(id: snapshot.id, path: snapshot.path, sourcePaneID: sourcePaneID)
+        self.init(id: snapshot.id, path: snapshot.path, sourcePaneID: sourcePaneID, sourceRoomID: snapshot.sourceRoomID)
         restoreNavigation(snapshot)
     }
 

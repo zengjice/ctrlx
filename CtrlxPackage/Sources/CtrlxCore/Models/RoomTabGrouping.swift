@@ -1,14 +1,23 @@
+import CtrlxNetworking
 import Foundation
 
 public enum RoomTabGroup: Hashable, Sendable {
-    case pane(String)
+    case resource(ResourceTabKind)
     case manual(UUID)
 
-    public var paneID: String? {
-        if case let .pane(id) = self {
-            return id
+    public var resourceKind: ResourceTabKind? {
+        if case let .resource(kind) = self {
+            return kind
         }
         return nil
+    }
+
+    public var autoGroupKey: String? {
+        resourceKind?.autoGroupKey
+    }
+
+    public var isAutomatic: Bool {
+        resourceKind != nil
     }
 }
 
@@ -23,7 +32,7 @@ package struct RoomTabGroupSelection<Tab: Hashable>: Equatable {
     }
 }
 
-public enum RoomTabEntry<Tab: Hashable>: Identifiable {
+public enum RoomTabEntry<Tab: Hashable>: Identifiable, Equatable {
     public enum ID: Hashable {
         case tab(Tab)
         case group(RoomTabGroup)
@@ -46,9 +55,17 @@ public enum RoomTabEntry<Tab: Hashable>: Identifiable {
         }
     }
 
-    public var sourcePaneID: String? {
+    public var resourceKind: ResourceTabKind? {
         guard case let .group(group, _) = self else { return nil }
-        return group.paneID
+        return group.resourceKind
+    }
+
+    public var autoGroupKey: String? {
+        resourceKind?.autoGroupKey
+    }
+
+    public var isAutomaticGroup: Bool {
+        resourceKind != nil
     }
 
     package static func groupSelection(_ selection: Tab?, in entries: [Self]) -> RoomTabGroupSelection<Tab>? {
@@ -61,14 +78,36 @@ public enum RoomTabEntry<Tab: Hashable>: Identifiable {
         return nil
     }
 
-    package static func titleMember(in members: [Tab], selected: Tab?, lastSelected: Tab?) -> Tab? {
+    public static func titleMember(in members: [Tab], selected: Tab?, lastSelected: Tab?) -> Tab? {
         if let selected, members.contains(selected) {
             return selected
         }
         return lastSelected.flatMap { members.contains($0) ? $0 : nil }
     }
 
-    public static func grouped(_ order: [Tab], paneOrder: [String] = [], preserveGroupPositions: Bool = false, groupID: (Tab) -> RoomTabGroup?) -> [Self] {
+    /// Dropping a tab onto a manual group merges into the full manual group; dropping onto an
+    /// automatic resource capsule merges ONLY with the currently displayed member of that capsule,
+    /// leaving all other members in the automatic resource group.
+    public static func mergeTargets(for entry: Self, selected: Tab?, lastSelected: Tab?) -> [Tab] {
+        switch entry {
+        case let .tab(tab):
+            [tab]
+        case let .group(.manual, members):
+            members
+        case let .group(.resource, members):
+            if let displayed = titleMember(in: members, selected: selected, lastSelected: lastSelected) ?? members.first {
+                [displayed]
+            } else {
+                []
+            }
+        }
+    }
+
+    public static func grouped(
+        _ order: [Tab],
+        preserveGroupPositions: Bool = false,
+        groupID: (Tab) -> RoomTabGroup?
+    ) -> [Self] {
         let groups = Dictionary(grouping: order.compactMap { tab in groupID(tab).map { ($0, tab) } }, by: \.0)
         let entries: [Self] = order.compactMap { tab in
             guard let id = groupID(tab), let members = groups[id] else { return .tab(tab) }
@@ -80,12 +119,11 @@ public enum RoomTabEntry<Tab: Hashable>: Identifiable {
         if preserveGroupPositions {
             return entries
         }
-        let panes = entries.compactMap(\.sourcePaneID)
         let automatic = Dictionary(uniqueKeysWithValues: entries.compactMap { entry in
-            entry.sourcePaneID.map { ($0, entry) }
+            entry.resourceKind.map { ($0, entry) }
         })
-        return entries.filter { $0.sourcePaneID == nil }
-            + PaneLinkedTabs.ordered(panes, stored: paneOrder).compactMap { automatic[$0] }
+        return entries.filter { !$0.isAutomaticGroup }
+            + ResourceTabKind.canonicalGroupOrder.compactMap { automatic[$0] }
     }
 
     public static func movingGroup(_ members: [Tab], before target: Tab?, in entries: [Self]) -> [Self]? {
@@ -132,3 +170,6 @@ public enum RoomTabEntry<Tab: Hashable>: Identifiable {
             != Set(projected.prefix { $0.id != row }.map(\.id)).intersection(retained)
     }
 }
+
+extension RoomTabEntry: Sendable where Tab: Sendable {}
+extension RoomTabEntry.ID: Sendable where Tab: Sendable {}

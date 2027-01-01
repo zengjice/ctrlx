@@ -52,7 +52,8 @@ extension AgentBrowserService {
             networkPermission: tab.networkPermission,
             downloads: tab.downloads.isEmpty ? nil : tab.downloads,
             resourceSessionID: tab.resourceSessionID,
-            grant: tab.grant
+            grant: tab.grant,
+            sourceRoomID: tab.sourceRoomID
         )
     }
 

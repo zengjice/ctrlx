@@ -286,6 +286,82 @@ struct ViewerRelayClientLivenessTests {
         #expect(!client.hostSupportsPresetMaxRounds)
     }
 
+    @Test("Resource Room attribution capability resets on disconnect/switch and blocks sourceRoomID on older Hosts")
+    func resourceRoomAttributionCapabilityLifecycleAndFailClosed() async throws {
+        let upgrades = UpgradeCounter()
+        let server = try await MuteRelay.start(countingUpgradesInto: upgrades)
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let client = ViewerRelayClient()
+        let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
+        await client.connect(serverURL: url, pairId: "pair-a", deviceId: "viewer-room-attr", deviceName: "Viewer", publicKey: e2ee.publicKey.base64EncodedString(), publicKeyId: e2ee.keyId, e2eeService: e2ee)
+        defer { Task { await client.disconnect() } }
+        try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.80", minRequiredPartnerVersion: "")))
+        try #require(await waitUntil { client.isHostConnected })
+
+        let session = ResourceRoom(id: UUID(), name: "work", directory: "/tmp")
+        let catalog = IndependentResourceCatalog(rooms: [session], files: [], browsers: [], simulators: [])
+
+        // 1. Updated Host advertises supportsResourceRoomAttribution == true.
+        try await upgrades.send(.sessionState(.init(
+            pairId: "pair-a",
+            paneStates: [:],
+            independentResources: catalog,
+            supportsResourceRoomAttribution: true
+        )))
+        try #require(await waitUntil { client.hostSupportsIndependentResources && client.hostSupportsResourceRoomAttribution })
+
+        // 2. Host disconnect resets hostSupportsResourceRoomAttribution immediately.
+        try await upgrades.send(.hostDisconnected)
+        try #require(await waitUntil { !client.isHostConnected })
+        #expect(!client.hostSupportsResourceRoomAttribution)
+
+        // 3. Older Host with independentResources != nil but supportsResourceRoomAttribution == nil fails closed on sourceRoomID.
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.79", minRequiredPartnerVersion: "")))
+        try #require(await waitUntil { client.isHostConnected })
+        try await upgrades.send(.sessionState(.init(
+            pairId: "pair-a",
+            paneStates: [:],
+            independentResources: catalog,
+            supportsResourceRoomAttribution: nil
+        )))
+        try #require(await waitUntil { client.hasReceivedSessionState && client.hostSupportsIndependentResources })
+        #expect(!client.hostSupportsResourceRoomAttribution)
+
+        let roomRequest = ResourceTabRequest(
+            sessionID: session.id,
+            operation: .open(kind: .browser, location: "https://example.com"),
+            sourceRoomID: UUID()
+        )
+        do {
+            _ = try await ResourceTabClient.request(roomRequest, client: client)
+            Issue.record("Expected ResourceTabClient to reject sourceRoomID on older Host")
+        } catch {
+            #expect(error.localizedDescription.contains("Update the Host Mac"))
+        }
+
+        let commandResult = await client.sendCommand(roomRequest, paneId: "")
+        if case let .failure(error) = commandResult {
+            #expect(error.localizedDescription.contains("Update the Host Mac"))
+        } else {
+            Issue.record("Expected ViewerRelayClient.sendCommand to reject sourceRoomID on older Host")
+        }
+
+        // 4. Re-enable on pair-a, then disconnect & switch to pair-b -> resets to false.
+        try await upgrades.send(.sessionState(.init(
+            pairId: "pair-a",
+            paneStates: [:],
+            independentResources: catalog,
+            supportsResourceRoomAttribution: true
+        )))
+        try #require(await waitUntil { client.hostSupportsResourceRoomAttribution })
+        await client.disconnect()
+        #expect(!client.hostSupportsResourceRoomAttribution)
+        await client.connect(serverURL: url, pairId: "pair-b", deviceId: "viewer-room-attr", deviceName: "Viewer", publicKey: e2ee.publicKey.base64EncodedString(), publicKeyId: e2ee.keyId, e2eeService: e2ee)
+        #expect(!client.hostSupportsResourceRoomAttribution)
+    }
+
     @Test("Room notes are gated on Host capability and reset on disconnect")
     func roomNotesCapability() async throws {
         let upgrades = UpgradeCounter()

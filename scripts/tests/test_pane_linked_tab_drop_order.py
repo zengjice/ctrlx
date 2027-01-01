@@ -40,12 +40,21 @@ struct RoomTabEntry<Tab: Hashable>: Identifiable {
         nil
     }
 }
+enum ResourceTabKind: String, Hashable {
+    case files
+    case browser
+    case simulator
+
+    var autoGroupKey: String {
+        "resource:\\(rawValue)"
+    }
+}
 enum RoomTabGroup: Hashable {
-    case pane(String)
+    case resource(ResourceTabKind)
     case manual(UUID)
 
-    var paneID: String? {
-        if case let .pane(id) = self { return id }
+    var autoGroupKey: String? {
+        if case let .resource(kind) = self { return kind.autoGroupKey }
         return nil
     }
 }
@@ -66,7 +75,14 @@ enum RoomTabGroup: Hashable {
     var manualTabGroups: [TabDragPayload: UUID] = [:]
     var sharedManualTabGroups: [TabDragPayload: UUID] = [:]
     var isWindowReorderPending = false
-    // All fixture children belong to the same source pane.
+    // Map each fixture tab to its automatic resource kind.
+    func resourceKind(for tab: TabDragPayload) -> ResourceTabKind? {
+        switch tab {
+        case .file: .files
+        case .browser: .browser
+        default: nil
+        }
+    }
     func sourcePaneID(for tab: TabDragPayload) -> String? { "%1" }
     func beginTabOrderEdit() {}
     func updateLocalGroup(for _: TabDragPayload, at _: WorkbenchTabDropPlacement) {}

@@ -54,7 +54,7 @@ struct IOSRoomTabDrag: Codable, Sendable, Transferable {
 struct IOSRoomTabDrop {
     enum Destination {
         case row(RoomTabID, members: [RoomTabID]?)
-        case group([RoomTabID])
+        case group([RoomTabID], mergeTargets: [RoomTabID]? = nil)
         case end
     }
 
@@ -88,8 +88,8 @@ struct IOSRoomTabDrop {
             case .differentSession: "Tabs can only be dragged within the same Host session."
             case .outsideGroup: "Member rows sort tabs within the group. Drop on the group header to join it."
             case .privateFiles: "Adding tabs to a group requires Host-owned tabs. The dragged tab or group contains a private Files tab."
-            case .groupUnavailable: "Joining a group requires a connected Host and tabs that are still in the session."
-            case .cannotReorder: "This tab can’t be reordered here. To reorder tabs in a pane group, drag them within that group."
+            case .groupUnavailable: "Joining or moving a group requires a connected updated Host and tabs that are still in the session."
+            case .cannotReorder: "This tab can’t be reordered here. To reorder tabs in a resource group, drag them within that group."
             }
         }
     }
@@ -119,8 +119,11 @@ struct IOSRoomTabDrop {
             targets = [target]
             members = group
             side = group == nil ? .tabEdge(position: position, length: height) : .init(position: position, length: height)
-        case let .group(group):
-            targets = group
+        case let .group(group, mergeTargets):
+            if group.contains(source) {
+                return .success(nil)
+            }
+            targets = mergeTargets ?? group
             members = nil
             side = nil
         case .end:
@@ -165,7 +168,7 @@ struct IOSRoomTabDrop {
         let side = InsertionSide(position: position, length: height)
         switch destination {
         case let .row(tab, nil): target = tab
-        case let .group(group): target = group.first
+        case let .group(group, _): target = group.first
         case .end: target = nil
         case .row: return .failure(.cannotReorder)
         }
@@ -195,7 +198,11 @@ struct IOSRoomTabDrop {
             reordered.drop { !$0.tabs.contains(anchor) }.flatMap(\.tabs).first(where: tabs.isShareable)
         }
         let origin = entries.first { Set($0.tabs) == Set(members) }
-        return .success(.moveGroup(.moveGroup(shared, before: nextShared, groupID: shared.lazy.compactMap { layout.groups[$0] }.first, sourcePaneID: origin?.sourcePaneID), order))
+        let manualGroupID = shared.lazy.compactMap { layout.groups[$0] }.first
+        if manualGroupID == nil, origin?.isAutomaticGroup == true, layout.supportsResourceKindGroups != true {
+            return .failure(.groupUnavailable)
+        }
+        return .success(.moveGroup(.moveGroup(shared, before: nextShared, groupID: manualGroupID, sourcePaneID: manualGroupID == nil ? origin?.autoGroupKey : nil), order))
     }
 
     private func contains(_ tab: RoomTabID) -> Bool {

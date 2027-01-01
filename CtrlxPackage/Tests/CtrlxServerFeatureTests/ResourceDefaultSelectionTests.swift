@@ -11,7 +11,7 @@ import Testing
 
 @MainActor
 struct ResourceDefaultSelectionTests {
-    @Test("Human Files default order is authoritative and survives a fresh layout store", arguments: [false, true])
+    @Test("Human Files default order stays in the Files group after terminals and survives a fresh layout store", arguments: [false, true])
     func humanFilesDefaultOrder(savedOrder: Bool) throws {
         try withDependencies { $0[PreferencesService.self] = .inMemory() } operation: {
             let session = UUID(), terminal = RoomTabID.window(UUID()), agentFile = RoomTabID.file(UUID())
@@ -24,11 +24,12 @@ struct ResourceDefaultSelectionTests {
             let store = HostRoomTabLayouts()
             let firstCatalog = initial + [.file(first)]
             try store.placeNewHumanFile(first, sessionID: session, catalog: firstCatalog, humanFiles: [oldFile, .file(first)])
-            #expect(store.snapshot(sessionID: session, catalog: firstCatalog).order == [oldFile, .file(first), terminal, browser, agentFile])
+            #expect(store.snapshot(sessionID: session, catalog: firstCatalog).order == [terminal, browser, agentFile, oldFile, .file(first)])
+            #expect(store.snapshot(sessionID: session, catalog: firstCatalog).supportsResourceKindGroups == true)
             let catalog = firstCatalog + [.file(second)]
             try store.placeNewHumanFile(second, sessionID: session, catalog: catalog, humanFiles: [oldFile, .file(first), .file(second)])
             let restored = HostRoomTabLayouts().snapshot(sessionID: session, catalog: catalog)
-            #expect(restored.order == [oldFile, .file(first), .file(second), terminal, browser, agentFile])
+            #expect(restored.order == [terminal, browser, agentFile, oldFile, .file(first), .file(second)])
             // Later manual moves must still win until another tab is opened.
             var dragged = restored
             let moved = dragged.apply(.move(.file(first), before: nil), catalog: catalog)

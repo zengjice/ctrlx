@@ -1021,7 +1021,7 @@ extension RelaySQLite {
             guard
                 let rawVersion = try query("PRAGMA user_version").first?["user_version"],
                 let version = Int(rawVersion),
-                (0...4).contains(version) else {
+                (0...5).contains(version) else {
                 throw Failure(description: "Unsupported Relay database schema")
             }
             try query("CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,enabled INTEGER NOT NULL DEFAULT 1,monthly_bytes INTEGER NOT NULL CHECK(monthly_bytes>=0),revision INTEGER NOT NULL DEFAULT 0)")
@@ -1039,12 +1039,18 @@ extension RelaySQLite {
                 try query("DROP TABLE IF EXISTS projects")
                 try query("DROP TABLE IF EXISTS account_project_meta")
                 try query("CREATE TABLE IF NOT EXISTS account_room_meta(account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0))")
-                try query("CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,name TEXT NOT NULL,description TEXT,emoji TEXT,color TEXT,pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),notes_host_id TEXT,sort_order INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>=1),created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)")
+                try query("CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,name TEXT NOT NULL,description TEXT,emoji TEXT,color TEXT,pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),notes_host_id TEXT,sort_order INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>=1),created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,tab_layout_json TEXT)")
                 try query("CREATE INDEX IF NOT EXISTS idx_rooms_account_order ON rooms(account_id,sort_order,created_at)")
                 try query("CREATE TABLE IF NOT EXISTS room_members(account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,host_id TEXT NOT NULL,pane_id TEXT NOT NULL,sort_order INTEGER NOT NULL DEFAULT 0,added_at INTEGER NOT NULL,PRIMARY KEY(account_id,host_id,pane_id))")
                 try query("CREATE INDEX IF NOT EXISTS idx_room_members_room ON room_members(room_id,sort_order,added_at)")
             }
-            try query("PRAGMA user_version=4")
+            if version < 5 {
+                let columns = try query("PRAGMA table_info(rooms)").compactMap { $0["name"] }
+                if !columns.contains("tab_layout_json") {
+                    try query("ALTER TABLE rooms ADD COLUMN tab_layout_json TEXT")
+                }
+            }
+            try query("PRAGMA user_version=5")
         }
     }
 

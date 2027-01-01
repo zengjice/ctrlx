@@ -6251,6 +6251,7 @@
                     ctrlXAppUpdate: await self?.ctrlXAppUpdateService.state,
                     independentResources: await self?.independentResourceCatalog,
                     supportsResourceAuthorization: await self?.agentBrowser.supportsResourceGrants,
+                    supportsResourceRoomAttribution: true,
                     agentTabMoves: authoritativePanes ? await self?.agentTabMoveCatalog : nil,
                     sessionTabLayouts: await self?.sharedSessionTabLayouts,
                     roomNotesRevision: await self?.agentNotes.revision,

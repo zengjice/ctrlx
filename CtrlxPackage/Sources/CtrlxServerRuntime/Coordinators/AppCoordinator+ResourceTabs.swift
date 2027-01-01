@@ -536,7 +536,7 @@ package extension AppCoordinator {
         case let .open(kind, location):
             switch kind {
             case .files:
-                let file = try hostFileTabs.open(session: session, directory: location)
+                let file = try hostFileTabs.open(session: session, directory: location, sourceRoomID: request.sourceRoomID)
                 do {
                     try sessionTabLayouts.placeNewHumanFile(
                         file.id, sessionID: session.id, catalog: roomTabCatalogs[session.id] ?? [],
@@ -558,7 +558,7 @@ package extension AppCoordinator {
                 } else {
                     url = nil
                 }
-                let tab = try await agentBrowser.openResourceBrowser(session: session, url: url)
+                let tab = try await agentBrowser.openResourceBrowser(session: session, url: url, sourceRoomID: request.sourceRoomID)
                 do { _ = try resourceRooms.resolve(session.id) }
                 catch {
                     agentBrowser.closeResourceRoom(session.id)
@@ -570,7 +570,7 @@ package extension AppCoordinator {
                 recordRoomUserInteraction(sessionName: session.name, sessionID: session.id)
                 return .init(browser: descriptor)
             case .simulator:
-                let tab = try await agentSimulator.openResourceSimulator(session: session) { [weak self] in
+                let tab = try await agentSimulator.openResourceSimulator(session: session, sourceRoomID: request.sourceRoomID) { [weak self] in
                     guard let self else { throw CancellationError() }
                     _ = try self.resourceRooms.resolve(session.id)
                 }

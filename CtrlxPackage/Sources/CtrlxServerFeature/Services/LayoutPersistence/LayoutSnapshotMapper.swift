@@ -55,7 +55,15 @@
                     && (includeHostFiles || tabs.directoryTabs[$0.id]?.hostTab == nil) && (!$0.isDirectory || tabs.directoryTabs[$0.id]?.snapshot != nil)
             }
             let fileTabs = liveFileTabs.map {
-                SavedFileTab(id: $0.id, path: $0.path, directoryPath: $0.directoryPath, browser: tabs.directoryTabs[$0.id]?.snapshot)
+                SavedFileTab(
+                    id: $0.id,
+                    path: $0.path,
+                    directoryPath: $0.directoryPath,
+                    browser: tabs.directoryTabs[$0.id]?.snapshot,
+                    sourcePaneID: $0.sourcePaneID,
+                    sourcePaneUUID: $0.sourcePaneUUID,
+                    sourceRoomID: $0.sourceRoomID
+                )
             }
             let browserTabs = tabs.openBrowserTabs.filter { !$0.isTransient }.map { tab in
                 SavedBrowserTab(
@@ -63,7 +71,8 @@
                     url: tab.url,
                     // Prefer the live page title the web view reported.
                     displayTitle: tabs.browserStates[tab.id]?.pageTitle ?? tab.displayTitle,
-                    parentId: tab.parentTabId
+                    parentId: tab.parentTabId,
+                    sourceRoomID: tab.sourceRoomID
                 )
             }
 
@@ -143,9 +152,35 @@
             return result
         }
 
+        struct FileAttributionKey: Hashable, Sendable {
+            let path: String
+            let sourceRoomID: UUID?
+            let sourcePaneUUID: UUID?
+
+            init(path: String, sourceRoomID: UUID? = nil, sourcePaneUUID: UUID? = nil) {
+                self.path = path
+                self.sourceRoomID = sourceRoomID
+                self.sourcePaneUUID = sourcePaneUUID
+            }
+
+            init(_ file: SavedFileTab) {
+                self.init(path: file.path, sourceRoomID: file.sourceRoomID, sourcePaneUUID: file.sourcePaneUUID)
+            }
+
+            init(_ file: OpenFileTab) {
+                self.init(path: file.path, sourceRoomID: file.sourceRoomID, sourcePaneUUID: file.sourcePaneUUID)
+            }
+        }
+
         static func excludingEditors(at paths: Set<String>, from layout: SavedFolderLayout) -> SavedFolderLayout {
-            guard !paths.isEmpty else { return layout }
-            let tabs = layout.fileTabs.filter { $0.browser == nil && paths.contains($0.path) }
+            excludingEditors(matching: Set(paths.map { FileAttributionKey(path: $0) }), from: layout)
+        }
+
+        static func excludingEditors(matching keys: Set<FileAttributionKey>, from layout: SavedFolderLayout) -> SavedFolderLayout {
+            guard !keys.isEmpty else { return layout }
+            let tabs = layout.fileTabs.filter {
+                $0.browser == nil && keys.contains(FileAttributionKey($0))
+            }
             return excluding(Set(tabs.map { .file($0.id) }), from: layout, windowIndexForId: { _ in nil })
         }
 
@@ -277,7 +312,10 @@
         }
 
         private static func matchingFile(_ file: SavedFileTab, in layout: SavedFolderLayout) -> SavedFileTab? {
-            layout.fileTabs.first { $0.id == file.id || (file.browser == nil && $0.browser == nil && $0.path == file.path) }
+            let key = FileAttributionKey(file)
+            return layout.fileTabs.first {
+                $0.id == file.id || (file.browser == nil && $0.browser == nil && FileAttributionKey($0) == key)
+            }
         }
 
         private static func applyTabOrder(from draft: SavedFolderLayout, remappedRefs: [SavedTabRef: SavedTabRef], to result: inout SavedFolderLayout) {
@@ -417,16 +455,19 @@
             let keepGitSelected = preserveLiveResources && tabs.isGitSelected && !foreignTabs.contains(.git)
             let liveSplitRatio = tabs.splitRatio
 
-            // Use the same path match as opening a file, keeping live editor state and saved references.
-            var fileIDsByPath = Dictionary(
-                liveFiles.filter { !$0.isDirectory && !$0.isDeleted }.map { ($0.path, $0.id) },
+            // Use the same attribution-scoped path match as opening a file, keeping live editor state and saved references.
+            var fileIDsByAttribution = Dictionary(
+                liveFiles.filter { !$0.isDirectory && !$0.isDeleted }.map {
+                    (FileAttributionKey($0), $0.id)
+                },
                 uniquingKeysWith: { first, _ in first }
             )
             var reusedFileIDs: [UUID: UUID] = [:]
             let privateFiles = layout.fileTabs.filter { saved in
                 guard includeHostFiles || saved.browser?.hostOwned != true else { return false }
                 if saved.browser == nil {
-                    if let id = fileIDsByPath[saved.path] {
+                    let key = FileAttributionKey(saved)
+                    if let id = fileIDsByAttribution[key] {
                         reusedFileIDs[saved.id] = id
                         // This folder already has a saved reference to the same editor.
                         if let folder {
@@ -435,7 +476,7 @@
                         return false
                     }
                     guard !liveFileIDs.contains(saved.id) else { return false }
-                    fileIDsByPath[saved.path] = saved.id
+                    fileIDsByAttribution[key] = saved.id
                 }
                 return !liveFileIDs.contains(saved.id)
             }
@@ -444,7 +485,15 @@
             let liveSelectedRight = tabs.selectedRight.flatMap { keepsLiveResource($0) && !foreignSelections.contains($0) ? $0 : nil }
             let liveSelectedFile = tabs.selectedFileTabId.flatMap { liveFileIDs.contains($0) && !foreignSelections.contains(.file($0)) ? $0 : nil }
             tabs.openFileTabs = privateFiles.map {
-                OpenFileTab(id: $0.id, path: $0.path, directoryPath: $0.directoryPath, isDirectory: $0.browser != nil)
+                OpenFileTab(
+                    id: $0.id,
+                    path: $0.path,
+                    directoryPath: $0.directoryPath,
+                    isDirectory: $0.browser != nil,
+                    sourcePaneID: $0.sourcePaneID,
+                    sourcePaneUUID: $0.sourcePaneUUID,
+                    sourceRoomID: $0.sourceRoomID
+                )
             }
             if let folder {
                 for file in privateFiles {
@@ -463,7 +512,8 @@
                     id: saved.id,
                     url: saved.url,
                     displayTitle: saved.displayTitle,
-                    parentTabId: saved.parentId
+                    parentTabId: saved.parentId,
+                    sourceRoomID: saved.sourceRoomID
                 )
                 restoredBrowserTabs.append(tab)
                 restoredStates[tab.id] = makeBrowserState(tab)

@@ -29,6 +29,8 @@
         var scopedWorkspaceRoomID: UUID?
         var scopedAgentID: AgentID?
         var unifiedNotesOverride: UnifiedRoomNotesOverride?
+        var onOpenRoomTabs: (() -> Void)?
+        var onSelectUnifiedResource: ((WorkspaceRoomResourceTabID) -> Void)?
         @Environment(RoomStore.self) private var roomStore
         @State private var pendingMove: MoveAgentTab?
         private var moving: Bool {
@@ -53,7 +55,9 @@
             scopedPaneID: String? = nil,
             scopedWorkspaceRoomID: UUID? = nil,
             scopedAgentID: AgentID? = nil,
-            unifiedNotesOverride: UnifiedRoomNotesOverride? = nil
+            unifiedNotesOverride: UnifiedRoomNotesOverride? = nil,
+            onOpenRoomTabs: (() -> Void)? = nil,
+            onSelectUnifiedResource: ((WorkspaceRoomResourceTabID) -> Void)? = nil
         ) {
             self.destination = destination
             self.onMoved = onMoved
@@ -63,6 +67,8 @@
             self.scopedWorkspaceRoomID = scopedWorkspaceRoomID
             self.scopedAgentID = scopedAgentID
             self.unifiedNotesOverride = unifiedNotesOverride
+            self.onOpenRoomTabs = onOpenRoomTabs
+            self.onSelectUnifiedResource = onSelectUnifiedResource
             self._initialSessionFit = initialSessionFit
             self.automaticallyFitOnEntry = automaticallyFitOnEntry
             self._initialPaneSelection = State(initialValue: .init(paneID: destination.paneSelection?.paneID))
@@ -122,7 +128,9 @@
                         scopedPaneID: scopedPaneID,
                         scopedWorkspaceRoomID: scopedWorkspaceRoomID,
                         scopedAgentID: scopedAgentID,
-                        unifiedNotesOverride: unifiedNotesOverride
+                        unifiedNotesOverride: unifiedNotesOverride,
+                        onOpenRoomTabs: onOpenRoomTabs,
+                        onSelectUnifiedResource: onSelectUnifiedResource
                     )
                     .id(workspace.recoveryID)
                 } else {
