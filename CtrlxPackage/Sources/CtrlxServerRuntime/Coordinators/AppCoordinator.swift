@@ -305,7 +305,7 @@
         @ObservationIgnored package var openCodeControlRuntimeByPane: [String: String] = [:]
         @ObservationIgnored package var antigravityPresenceRootByPane: [String: (runtimeID: String, root: String)] = [:]
         @ObservationIgnored package var terminalInteractionProbeTasks: [TerminalInteractionProbeKey: Task<Void, Never>] = [:]
-        @ObservationIgnored package var pendingTerminalInteractionProbes: Set<TerminalInteractionProbeKey> = []
+        @ObservationIgnored package var pendingTerminalInteractionProbes: [TerminalInteractionProbeKey: Date] = [:]
         @ObservationIgnored package let agentModelReads = AgentModelReadRequests()
         @ObservationIgnored package let agentModelDisplayCache = AgentModelDisplayCache()
         @ObservationIgnored package let agentModelSwitches = AgentModelSwitches()

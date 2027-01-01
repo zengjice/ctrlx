@@ -231,7 +231,7 @@ public struct PendingRemoteNoteUnpin: Codable, Equatable, Hashable, Sendable {
 ///   Room notes during startup, offline cache mode, or account transitions.
 @MainActor
 @Observable
-public final class WorkspaceRoomStore {
+final public class WorkspaceRoomStore {
     public private(set) var source: WorkspaceRoomSource = .unconfigured
     public private(set) var hostScope: WorkspaceRoomHostScope = .unrestricted
     public private(set) var probedRemotePairIDs: Set<String> = []
@@ -378,6 +378,19 @@ public final class WorkspaceRoomStore {
         snapshot.claimedAgentIDs
     }
 
+    /// Claimed Agent IDs that apply to a paired remote Host's unassigned Folder views.
+    /// Hosts outside the active Room account scope (`allowsRemoteHost(pairID:) == false`)
+    /// stay isolated from this store's Rooms so their Folder views never filter out their
+    /// own panes based on another account's or unverified Room claims.
+    public func claimedAgentIDs(forRemotePairID pairID: String) -> Set<AgentID> {
+        allowsRemoteHost(pairID: pairID) ? claimedAgentIDs : []
+    }
+
+    /// Promoted Room IDs that apply to a paired remote Host's unassigned Folder list.
+    public func promotedRoomIDs(forRemotePairID pairID: String) -> Set<UUID> {
+        allowsRemoteHost(pairID: pairID) ? Set(rooms.map(\.id)) : []
+    }
+
     /// Returns Room IDs whose durable Notes live on `hostID`.
     public func notesRoomIDs(ownedBy hostID: UUID) -> Set<UUID> {
         Set(snapshot.rooms.compactMap { $0.notesHostID == hostID ? $0.id : nil })
@@ -484,9 +497,10 @@ public final class WorkspaceRoomStore {
         preCredentialChangeRelayState = nil
 
         let trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let accountID = validatedAccountID?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !accountID.isEmpty,
-           !trimmedServer.isEmpty {
+        if
+            let accountID = validatedAccountID?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !accountID.isEmpty,
+            !trimmedServer.isEmpty {
             let nextSource = WorkspaceRoomSource.relayAccount(
                 accountID: accountID,
                 auth: RelayRoomsAuthContext(server: trimmedServer, pairID: nil, role: nil)
@@ -571,6 +585,31 @@ public final class WorkspaceRoomStore {
             return false
         }
         return true
+    }
+
+    /// True while source discovery, scope probing, or an authoritative Rooms
+    /// refresh is actively running.
+    public var isOwnershipRefreshInFlight: Bool {
+        activeRefreshTask != nil || isResolvingSource || inFlightResolutionPairIDs != nil
+    }
+
+    /// True when Room membership for `pairID` is not yet authoritatively confirmed
+    /// (cold-start source discovery, pending scope probe, unrefreshed/offline state,
+    /// or a newer revision hint still awaiting fetch).
+    public func needsAuthoritativeRoomOwnershipCheck(forPairID pairID: String) -> Bool {
+        if source == .unconfigured || isResolvingSource || inFlightResolutionPairIDs != nil {
+            return true
+        }
+        if needsRemoteScopeProbe(pairID: pairID) {
+            return true
+        }
+        guard allowsRemoteHost(pairID: pairID) else {
+            return false
+        }
+        return !isAuthoritativeOnline
+            || !hasCompletedAuthoritativeLoad
+            || pendingHintRevision > snapshot.revision
+            || activeRefreshTask != nil
     }
 
     @discardableResult
@@ -804,14 +843,18 @@ public final class WorkspaceRoomStore {
                         throw WorkspaceRoomError(code: .offline, message: "Primary Room Host is offline.")
                     }
                     let reply = try await transport.execute(ManageWorkspaceRooms(.list, expectedHostID: hostID))
-                    if let error = reply.error { throw error }
+                    if let error = reply.error {
+                        throw error
+                    }
                     fresh = reply.snapshot
                 case let .localHost(hostID):
                     guard let transport = self.localHostTransport else {
                         throw WorkspaceRoomError(code: .unavailable, message: "Local Room storage is unavailable.")
                     }
                     let reply = try await transport.execute(ManageWorkspaceRooms(.list, expectedHostID: hostID))
-                    if let error = reply.error { throw error }
+                    if let error = reply.error {
+                        throw error
+                    }
                     fresh = reply.snapshot
                 case .unconfigured:
                     return nil
@@ -1224,6 +1267,24 @@ public final class WorkspaceRoomStore {
         pendingBinds.removeAll { $0.roomID == id }
     }
 
+    /// Captures the Room ownership of an Agent at the moment a move/remove action
+    /// or `New Room…` dialog begins, so concurrent cross-device moves cannot be
+    /// silently overwritten when the action completes.
+    public struct ExpectedMemberSource: Equatable, Sendable {
+        public let roomID: UUID?
+        public let revision: Int?
+
+        public init(roomID: UUID?, revision: Int?) {
+            self.roomID = roomID
+            self.revision = revision
+        }
+    }
+
+    public func captureExpectedSource(for agentID: AgentID) -> ExpectedMemberSource {
+        let current = snapshot.room(containing: agentID)
+        return ExpectedMemberSource(roomID: current?.id, revision: current?.revision)
+    }
+
     /// Atomically assigns or moves `(hostID, paneID)` to `targetRoomID` (or `nil` to unassign),
     /// checking expected source/target revisions when supplied.
     public func assignMember(
@@ -1232,18 +1293,43 @@ public final class WorkspaceRoomStore {
         to targetRoomID: UUID?,
         sortOrder: Int? = nil,
         enforceCurrentSource: Bool = true,
+        expectedSource: ExpectedMemberSource? = nil,
         expectedSourceGeneration: UInt64? = nil
     ) async throws {
         let agentID = AgentID(hostID: hostID, paneID: paneID)
         let currentSource = snapshot.room(containing: agentID)
+        let sourceRoomID: UUID?
+        let sourceRevision: Int?
+        let hasExpectedSource: Bool
+        if let expectedSource {
+            guard currentSource?.id == expectedSource.roomID else {
+                throw WorkspaceRoomError(
+                    code: .conflict,
+                    message: "This Agent was moved to another Room on another device."
+                )
+            }
+            if expectedSource.roomID != nil, let expectedRevision = expectedSource.revision, currentSource?.revision != expectedRevision {
+                throw WorkspaceRoomError(
+                    code: .conflict,
+                    message: "This Agent’s Room changed on another device. Try again."
+                )
+            }
+            sourceRoomID = expectedSource.roomID
+            sourceRevision = expectedSource.revision
+            hasExpectedSource = true
+        } else {
+            sourceRoomID = currentSource?.id
+            sourceRevision = currentSource?.revision
+            hasExpectedSource = enforceCurrentSource
+        }
         let targetRoom = targetRoomID.flatMap { snapshot.room(id: $0) }
         let request = AssignWorkspaceRoomMemberRequest(
             hostID: hostID,
             paneID: paneID,
             targetRoomID: targetRoomID,
-            expectedSourceRoomID: currentSource?.id,
-            hasExpectedSourceRoom: enforceCurrentSource,
-            expectedSourceRevision: currentSource?.revision,
+            expectedSourceRoomID: sourceRoomID,
+            hasExpectedSourceRoom: hasExpectedSource,
+            expectedSourceRevision: sourceRevision,
             expectedTargetRevision: targetRoom?.revision,
             sortOrder: sortOrder
         )
@@ -1253,6 +1339,52 @@ public final class WorkspaceRoomStore {
             expectedSourceGeneration: expectedSourceGeneration
         )
         pendingBinds.removeAll { $0.hostID == hostID && $0.paneID == paneID }
+    }
+
+    /// Creates a new Room and moves `(hostID, paneID)` into it only if the Agent still
+    /// belongs to `expectedSource` both before Room creation and during assignment.
+    @discardableResult
+    public func createRoomAndAssignMember(
+        name: String,
+        hostID: UUID,
+        paneID: UUID,
+        expectedSource: ExpectedMemberSource
+    ) async throws -> WorkspaceRoom {
+        let agentID = AgentID(hostID: hostID, paneID: paneID)
+        let currentSource = snapshot.room(containing: agentID)
+        guard currentSource?.id == expectedSource.roomID else {
+            throw WorkspaceRoomError(
+                code: .conflict,
+                message: "This Agent was moved to another Room on another device."
+            )
+        }
+        if expectedSource.roomID != nil, let expectedRevision = expectedSource.revision, currentSource?.revision != expectedRevision {
+            throw WorkspaceRoomError(
+                code: .conflict,
+                message: "This Agent’s Room changed on another device. Try again."
+            )
+        }
+        let created = try await createRoom(name: name)
+        do {
+            try await assignMember(
+                hostID: hostID,
+                paneID: paneID,
+                to: created.id,
+                expectedSource: expectedSource
+            )
+        } catch let error as WorkspaceRoomError {
+            throw WorkspaceRoomError(
+                code: error.code,
+                message: "Created “\(created.name)”, but moving the Agent failed: \(error.message)",
+                isBeforeSend: error.isBeforeSend
+            )
+        } catch {
+            throw WorkspaceRoomError(
+                code: .unavailable,
+                message: "Created “\(created.name)”, but moving the Agent failed: \(error.localizedDescription)"
+            )
+        }
+        return created
     }
 
     public func reorderRooms(_ orderedIDs: [UUID]) async throws {

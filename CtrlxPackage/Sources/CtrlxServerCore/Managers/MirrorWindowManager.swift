@@ -286,8 +286,10 @@ final public class MirrorWindowManager {
 
     @ObservationIgnored private let agentActivity = AgentActivityStore()
     @ObservationIgnored private let roomInteractions = RoomInteractionStore()
+    @ObservationIgnored private let paneInteractions = PaneInteractionStore()
     @ObservationIgnored private var fallbackInteractionsBySessionName: [String: Date] = [:]
     @ObservationIgnored private var lastRecordedInteraction: (roomKey: String, date: Date)?
+    @ObservationIgnored private var lastRecordedPaneInteraction: (paneUUID: UUID, date: Date)?
     private struct VerifiedHookOwner {
         package let pluginID: String
         package let processID: String
@@ -330,6 +332,10 @@ final public class MirrorWindowManager {
     /// to avoid per-keystroke `@Observable` churn while keeping cross-room switches
     /// immediate and strictly ordered.
     package static let sameRoomInteractionCooldown: TimeInterval = 10
+    /// Same-pane repeated interactions (e.g. continuous typing inside one pane)
+    /// coalesce locally on the same 10s cadence as `sameRoomInteractionCooldown`;
+    /// switching to any other pane inside the same Folder/Room has zero cooldown.
+    package static let samePaneInteractionCooldown: TimeInterval = sameRoomInteractionCooldown
     /// Coalesced broadcast throttle when switching rooms or resuming after idle.
     package static let interactionImmediateThrottle: TimeInterval = 5
     /// Low-frequency broadcast cadence while continuously interacting in the same room.
@@ -505,6 +511,7 @@ final public class MirrorWindowManager {
         for pane in panes {
             let previous = updatedStates[pane.paneId]
             let previousSessionID = previous?.workspaceIdentity?.sessionID
+            let previousPaneID = previous?.workspaceIdentity?.paneID
             let previousSessionName = previous?.sessionName
             var state = previous ?? pane.makePaneState()
             var paneChanged = previous == nil
@@ -565,6 +572,18 @@ final public class MirrorWindowManager {
                     state.lastAgentActivityAt = restored
                     paneChanged = true
                 }
+                let paneIdentityChanged = previousPaneID != nil && previousPaneID != paneID
+                if !paneIdentityChanged, let paneInteraction = state.lastPaneInteractionAt {
+                    paneInteractions.record(paneInteraction, for: paneID)
+                }
+                let restoredPaneInteractionMs = paneInteractions.lastInteractionMs(for: paneID)
+                if state.lastPaneInteractionAtMs != restoredPaneInteractionMs {
+                    state.lastPaneInteractionAtMs = restoredPaneInteractionMs
+                    paneChanged = true
+                }
+            } else if state.lastPaneInteractionAtMs != nil {
+                state.lastPaneInteractionAtMs = nil
+                paneChanged = true
             }
             if paneChanged {
                 updatedStates[pane.paneId] = state
@@ -2734,6 +2753,130 @@ final public class MirrorWindowManager {
         }
     }
 
+    /// Returns the persisted per-pane user interaction timestamp for a durable `paneUUID`.
+    public func lastPaneInteraction(forPaneUUID paneUUID: UUID) -> Date? {
+        paneInteractions.lastInteraction(for: paneUUID)
+    }
+
+    /// Returns the persisted per-pane user interaction timestamp in Unix milliseconds
+    /// for a durable `paneUUID`.
+    public func lastPaneInteractionMs(forPaneUUID paneUUID: UUID) -> Int64? {
+        paneInteractions.lastInteractionMs(for: paneUUID)
+    }
+
+    private struct PaneInteractionUpdate {
+        let recorded: Bool
+        let switchedPane: Bool
+        let withinSamePaneCooldown: Bool
+    }
+
+    /// Records a per-pane user interaction timestamp keyed strictly by durable `paneUUID`
+    /// independently of the 10-second session-level cooldown, so rapidly switching between
+    /// two Agents in the same Folder/Room or alternating across Hosts preserves millisecond
+    /// ordering and triggers a coalesced Viewer broadcast without mutating session-level
+    /// `lastUserInteractionAt`.
+    @discardableResult
+    public func recordPaneUserInteraction(
+        paneID: String? = nil,
+        paneUUID: UUID? = nil,
+        at now: Date? = nil
+    ) -> Bool {
+        let rawNow = now ?? activityNow()
+        let result = recordPaneUserInteractionState(
+            paneID: paneID,
+            paneUUID: paneUUID,
+            at: rawNow,
+            syncLivePaneStateOnCooldown: true
+        )
+        guard result.recorded else { return false }
+        sessionActivityRevision &+= 1
+        pendingImmediateActivityRevision = sessionActivityRevision
+        evaluatePendingActivityBroadcast(now: max(rawNow, lastActivityBroadcastAt))
+        return true
+    }
+
+    private func recordPaneUserInteractionState(
+        paneID: String?,
+        paneUUID: UUID?,
+        at rawNow: Date,
+        syncLivePaneStateOnCooldown: Bool
+    ) -> PaneInteractionUpdate {
+        let resolvedPaneUUID: UUID
+        let liveRuntimePaneID: String?
+        if let paneUUID {
+            if let liveMatch = paneStates.first(where: { $0.value.workspaceIdentity?.paneID == paneUUID }) {
+                guard liveMatch.value.orbieHostID == nil else {
+                    return .init(recorded: false, switchedPane: false, withinSamePaneCooldown: false)
+                }
+                liveRuntimePaneID = liveMatch.key
+            } else if let tmuxMatch = tmuxService.panes.first(where: { $0.workspaceIdentity?.paneID == paneUUID }) {
+                guard tmuxMatch.orbieHostID == nil else {
+                    return .init(recorded: false, switchedPane: false, withinSamePaneCooldown: false)
+                }
+                liveRuntimePaneID = nil
+            } else {
+                // Guard against recycled raw `%N`: if `paneID` now belongs to a different
+                // durable pane UUID, do not credit it.
+                if
+                    let paneID,
+                    let current = paneStates[paneID],
+                    current.workspaceIdentity?.paneID != nil,
+                    current.workspaceIdentity?.paneID != paneUUID {
+                    return .init(recorded: false, switchedPane: false, withinSamePaneCooldown: false)
+                }
+                liveRuntimePaneID = nil
+            }
+            resolvedPaneUUID = paneUUID
+        } else if let paneID, let state = paneStates[paneID] {
+            guard state.orbieHostID == nil, let uuid = state.workspaceIdentity?.paneID else {
+                return .init(recorded: false, switchedPane: false, withinSamePaneCooldown: false)
+            }
+            resolvedPaneUUID = uuid
+            liveRuntimePaneID = paneID
+        } else if let paneID, let tmuxPane = tmuxService.panes.first(where: { $0.paneId == paneID }) {
+            guard tmuxPane.orbieHostID == nil, let uuid = tmuxPane.workspaceIdentity?.paneID else {
+                return .init(recorded: false, switchedPane: false, withinSamePaneCooldown: false)
+            }
+            resolvedPaneUUID = uuid
+            liveRuntimePaneID = nil
+        } else {
+            return .init(recorded: false, switchedPane: false, withinSamePaneCooldown: false)
+        }
+
+        // Always record the latest monotonic millisecond timestamp in memory (disk writes
+        // stay throttled in `PaneInteractionStore`) so cross-device visits to another Host
+        // are never outranked by a dropped same-pane interaction.
+        guard let recordedMs = paneInteractions.record(rawNow, for: resolvedPaneUUID) else {
+            return .init(recorded: false, switchedPane: false, withinSamePaneCooldown: false)
+        }
+
+        let switchedPane = lastRecordedPaneInteraction?.paneUUID != resolvedPaneUUID
+        let withinSamePaneCooldown = !switchedPane
+            && lastRecordedPaneInteraction.map {
+                rawNow >= $0.date && rawNow.timeIntervalSince($0.date) < Self.samePaneInteractionCooldown
+            } == true
+        let shouldSyncLivePaneState = syncLivePaneStateOnCooldown || switchedPane || !withinSamePaneCooldown
+        if shouldSyncLivePaneState {
+            if rawNow >= (lastRecordedPaneInteraction?.date ?? .distantPast) {
+                lastRecordedPaneInteraction = (resolvedPaneUUID, rawNow)
+            }
+            if
+                let liveRuntimePaneID,
+                var state = paneStates[liveRuntimePaneID],
+                state.workspaceIdentity?.paneID == resolvedPaneUUID,
+                state.lastPaneInteractionAtMs != recordedMs {
+                state.lastPaneInteractionAtMs = recordedMs
+                paneStates[liveRuntimePaneID] = state
+            }
+        }
+
+        return .init(
+            recorded: true,
+            switchedPane: switchedPane,
+            withinSamePaneCooldown: withinSamePaneCooldown
+        )
+    }
+
     /// Records a real user interaction targeting a tmux pane (terminal input,
     /// chat message, prompt response, window creation, etc.).
     @discardableResult
@@ -2743,6 +2886,9 @@ final public class MirrorWindowManager {
             return recordUserInteraction(
                 sessionName: state.sessionName,
                 sessionID: state.workspaceIdentity?.sessionID,
+                isOrbie: false,
+                paneID: paneID,
+                paneUUID: state.workspaceIdentity?.paneID,
                 at: now
             )
         }
@@ -2751,19 +2897,25 @@ final public class MirrorWindowManager {
             return recordUserInteraction(
                 sessionName: pane.sessionName,
                 sessionID: pane.workspaceIdentity?.sessionID,
+                isOrbie: false,
+                paneID: paneID,
+                paneUUID: pane.workspaceIdentity?.paneID,
                 at: now
             )
         }
         return false
     }
 
-    /// Records a real Host-side user interaction for a room (terminal or resource-only),
-    /// persisting by durable `sessionID` and waking remote Viewers with coalesced throttling.
+    /// Records a real Host-side user interaction for a room (terminal or resource-only)
+    /// and, when a target pane is supplied, also updates per-pane recency keyed by
+    /// durable `paneUUID` in the same coalesced Viewer broadcast.
     @discardableResult
     public func recordUserInteraction(
         sessionName: String,
         sessionID: UUID? = nil,
         isOrbie: Bool = false,
+        paneID: String? = nil,
+        paneUUID: UUID? = nil,
         at now: Date? = nil
     ) -> Bool {
         guard !isOrbie else { return false }
@@ -2794,6 +2946,17 @@ final public class MirrorWindowManager {
         guard !matchesOrbiePane else { return false }
 
         let rawNow = now ?? activityNow()
+        let paneResult: PaneInteractionUpdate = if paneID != nil || paneUUID != nil {
+            recordPaneUserInteractionState(
+                paneID: paneID,
+                paneUUID: paneUUID,
+                at: rawNow,
+                syncLivePaneStateOnCooldown: false
+            )
+        } else {
+            .init(recorded: false, switchedPane: false, withinSamePaneCooldown: false)
+        }
+
         let timestamp = Date(timeIntervalSince1970: rawNow.timeIntervalSince1970.rounded(.down))
         let roomKey = resolvedSessionID.map { "id:\($0.uuidString)" } ?? "name:\(sessionName)"
 
@@ -2807,59 +2970,71 @@ final public class MirrorWindowManager {
         }
 
         let switchedRoom = lastRecordedInteraction?.roomKey != roomKey
-        if
-            !switchedRoom,
-            let previousForRoom,
-            timestamp.timeIntervalSince(previousForRoom) < Self.sameRoomInteractionCooldown {
-            return false
-        }
-        guard timestamp > (previousForRoom ?? .distantPast) else {
-            if switchedRoom {
+        var roomRecorded = false
+        let roomBlockedByCooldown = !switchedRoom
+            && previousForRoom.map { timestamp.timeIntervalSince($0) < Self.sameRoomInteractionCooldown } == true
+        if !roomBlockedByCooldown {
+            if timestamp > (previousForRoom ?? .distantPast) {
+                if let resolvedSessionID {
+                    roomInteractions.record(timestamp, for: resolvedSessionID)
+                    if !sessionName.isEmpty {
+                        fallbackInteractionsBySessionName.removeValue(forKey: sessionName)
+                    }
+                } else {
+                    fallbackInteractionsBySessionName[sessionName] = timestamp
+                }
+                lastRecordedInteraction = (roomKey, timestamp)
+
+                var updated = paneStates
+                var panesChanged = false
+                for (id, var state) in updated where !state.sessionName.isEmpty {
+                    let matches: Bool = if let resolvedSessionID {
+                        state.workspaceIdentity?.sessionID == resolvedSessionID
+                            || (state.workspaceIdentity == nil && !sessionName.isEmpty && state.sessionName == sessionName)
+                    } else {
+                        state.sessionName == sessionName
+                    }
+                    guard matches, state.lastUserInteractionAt != timestamp else { continue }
+                    state.lastUserInteractionAt = timestamp
+                    updated[id] = state
+                    panesChanged = true
+                }
+                if panesChanged {
+                    paneStates = updated
+                }
+
+                onRoomInteractionUpdated?(resolvedSessionID, sessionName, timestamp)
+                roomRecorded = true
+            } else if switchedRoom {
                 lastRecordedInteraction = (roomKey, previousForRoom ?? timestamp)
             }
-            return false
         }
 
-        if let resolvedSessionID {
-            roomInteractions.record(timestamp, for: resolvedSessionID)
-            if !sessionName.isEmpty {
-                fallbackInteractionsBySessionName.removeValue(forKey: sessionName)
-            }
-        } else {
-            fallbackInteractionsBySessionName[sessionName] = timestamp
-        }
-        lastRecordedInteraction = (roomKey, timestamp)
-
-        var updated = paneStates
-        var panesChanged = false
-        for (paneID, var state) in updated where !state.sessionName.isEmpty {
-            let matches: Bool = if let resolvedSessionID {
-                state.workspaceIdentity?.sessionID == resolvedSessionID
-                    || (state.workspaceIdentity == nil && !sessionName.isEmpty && state.sessionName == sessionName)
+        let paneRecordedOutsideCooldown = paneResult.recorded && !paneResult.withinSamePaneCooldown
+        if roomRecorded || paneRecordedOutsideCooldown {
+            let roomNeedsImmediate = roomRecorded && (
+                switchedRoom
+                    || previousForRoom.map { timestamp.timeIntervalSince($0) >= Self.interactionDeferredInterval } ?? true
+            )
+            let needsImmediateWakeup = roomNeedsImmediate || (paneRecordedOutsideCooldown && paneResult.switchedPane)
+            sessionActivityRevision &+= 1
+            if needsImmediateWakeup {
+                pendingImmediateActivityRevision = sessionActivityRevision
             } else {
-                state.sessionName == sessionName
+                pendingDeferredActivityRevision = sessionActivityRevision
             }
-            guard matches, state.lastUserInteractionAt != timestamp else { continue }
-            state.lastUserInteractionAt = timestamp
-            updated[paneID] = state
-            panesChanged = true
+            evaluatePendingActivityBroadcast(now: max(rawNow, lastActivityBroadcastAt))
+            return true
         }
-        if panesChanged {
-            paneStates = updated
-        }
-
-        onRoomInteractionUpdated?(resolvedSessionID, sessionName, timestamp)
-
-        let needsImmediateWakeup = switchedRoom
-            || previousForRoom.map { timestamp.timeIntervalSince($0) >= Self.interactionDeferredInterval } ?? true
-        sessionActivityRevision &+= 1
-        if needsImmediateWakeup {
-            pendingImmediateActivityRevision = sessionActivityRevision
-        } else {
+        if paneResult.recorded {
+            // The newer per-pane timestamp is already stored in `paneInteractions` and
+            // overlaid onto full Viewer snapshots; schedule a coalesced deferred broadcast
+            // while preserving the 10-second same-room/same-pane return contract.
+            sessionActivityRevision &+= 1
             pendingDeferredActivityRevision = sessionActivityRevision
+            evaluatePendingActivityBroadcast(now: max(rawNow, lastActivityBroadcastAt))
         }
-        evaluatePendingActivityBroadcast(now: rawNow)
-        return true
+        return false
     }
 
     /// Evaluates whether a pending interaction broadcast is due now or needs a
@@ -2964,12 +3139,12 @@ final public class MirrorWindowManager {
 }
 
 #if DEBUG
-    extension MirrorWindowManager {
+    package extension MirrorWindowManager {
         /// SwiftUI-preview seam (DEBUG only): inject fully-formed pane states so a
         /// preview can render every row variant without driving the live tmux,
         /// hook, or OTEL pipelines. `paneStates` is otherwise `private(set)`; this
         /// is never called from shipping code.
-        package func setPaneStatesForPreview(_ states: [PaneState]) {
+        func setPaneStatesForPreview(_ states: [PaneState]) {
             guard !states.isEmpty else { return }
             var updated = paneStates
             for state in states {

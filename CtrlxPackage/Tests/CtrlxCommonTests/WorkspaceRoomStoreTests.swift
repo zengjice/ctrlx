@@ -20,14 +20,16 @@ struct WorkspaceRoomStoreTests {
     ) async throws {
         let deadline = ContinuousClock.now.advanced(by: timeout)
         while ContinuousClock.now < deadline {
-            if await condition() { return }
+            if await condition() {
+                return
+            }
             try await Task.sleep(for: .milliseconds(20))
         }
         Issue.record("Timed out waiting for async project store condition.")
     }
 
     @Test("Offline read-only cache displays projects while blocking mutations and fresh workflow verification")
-    func offlineReadOnlyCache() async throws {
+    func offlineReadOnlyCache() async {
         let cacheDir = tempCacheDir()
         defer { try? FileManager.default.removeItem(at: cacheDir) }
 
@@ -284,7 +286,7 @@ struct WorkspaceRoomStoreTests {
     }
 
     @Test("Offline cold start restores persisted Relay account or Primary Host as read-only cache without falling back to writable localHost (#11)")
-    func offlineColdStartPreservesReadOnlySource() async throws {
+    func offlineColdStartPreservesReadOnlySource() async {
         let cacheDir = tempCacheDir()
         defer { try? FileManager.default.removeItem(at: cacheDir) }
 
@@ -348,7 +350,7 @@ struct WorkspaceRoomStoreTests {
     }
 
     @Test("Multi-account pairings isolate allowed remote Hosts and ignore cross-account revision hints (#12)")
-    func multiAccountHostIsolation() async throws {
+    func multiAccountHostIsolation() async {
         let quotaX = RelayQuotaStatus(
             accountID: "acct-X",
             accountName: "X",
@@ -724,7 +726,7 @@ struct WorkspaceRoomStoreTests {
     }
 
     @Test("Partial account probe timeout preserves active account in offline cache without silently switching to another paired account (#12)")
-    func partialAccountProbeTimeoutPreservesActiveAccountWithoutSilentSwitch() async throws {
+    func partialAccountProbeTimeoutPreservesActiveAccountWithoutSilentSwitch() async {
         let quotaX = RelayQuotaStatus(
             accountID: "acct-X",
             accountName: "X",
@@ -1831,7 +1833,7 @@ struct WorkspaceRoomStoreTests {
     }
 
     @Test("promoteUnassignedSession preserves sessionID and notesHostID atomically and recovers from concurrent promotion conflict")
-    func promoteUnassignedSessionAtomicAndConflictRecovery() async throws {
+    func promoteUnassignedSessionAtomicAndConflictRecovery() async {
         let hostA = UUID()
         let hostB = UUID()
         let sessionID = UUID()
@@ -1943,7 +1945,7 @@ struct WorkspaceRoomStoreTests {
     }
 
     @Test("claimNotesHostIfUnset fixes notesHostID once and refuses overwriting a concurrent winner")
-    func claimNotesHostIfUnsetRespectsFirstWriteAndConflictWinner() async throws {
+    func claimNotesHostIfUnsetRespectsFirstWriteAndConflictWinner() async {
         let roomID = UUID()
         let hostA = UUID()
         let hostB = UUID()
@@ -2009,7 +2011,7 @@ struct WorkspaceRoomStoreTests {
     }
 
     @Test("isAuthoritativeForNotesReconcile stays false during init, offline cache, and credential change")
-    func authoritativeForNotesReconcileGuards() async throws {
+    func authoritativeForNotesReconcileGuards() async {
         let hostA = UUID()
         let roomID = UUID()
         let ownedRoom = WorkspaceRoom(id: roomID, name: "Notes Room", notesHostID: hostA, revision: 1)
@@ -2078,7 +2080,9 @@ struct WorkspaceRoomStoreTests {
         final class ServerBox: @unchecked Sendable {
             var rooms: [WorkspaceRoom]
             var revision = 1
-            init(rooms: [WorkspaceRoom]) { self.rooms = rooms }
+            init(rooms: [WorkspaceRoom]) {
+                self.rooms = rooms
+            }
         }
         let server = ServerBox(rooms: [
             WorkspaceRoom(
@@ -2147,7 +2151,7 @@ struct WorkspaceRoomStoreTests {
 
     @Test("ViewerRelayClient.sendCommand accepts .pane binding for CloseTerminalTab(scope: .pane) and preserves .window binding (#3)")
     @MainActor
-    func viewerRelayClientCloseTerminalTabPaneAndWindowBindings() async throws {
+    func viewerRelayClientCloseTerminalTabPaneAndWindowBindings() async {
         let hostID = UUID()
         let sessionID = UUID()
         let windowID = UUID()
@@ -2225,7 +2229,9 @@ struct WorkspaceRoomStoreTests {
             var rooms: [WorkspaceRoom]
             var revision = 1
             var createCalls = 0
-            init(rooms: [WorkspaceRoom]) { self.rooms = rooms }
+            init(rooms: [WorkspaceRoom]) {
+                self.rooms = rooms
+            }
         }
 
         // Scenario A: U1 is concurrently claimed by Room Q before createRoom commits;
@@ -2373,7 +2379,7 @@ struct WorkspaceRoomStoreTests {
 
     @Test("isAuthoritativeForNotesReconcile pauses pruning while a hint-triggered refresh is in flight and resumes once caught up (#11)")
     @MainActor
-    func isAuthoritativeForNotesReconcilePausesDuringHintRefresh() async throws {
+    func isAuthoritativeForNotesReconcilePausesDuringHintRefresh() async {
         let promotedID = UUID()
         let hostB = UUID()
         let snap1 = WorkspaceRoomsSnapshot(accountID: "acct-1", revision: 1, rooms: [])
@@ -2488,7 +2494,7 @@ struct WorkspaceRoomStoreTests {
 
     @Test("ViewerRelayClient gates promotion pin/unpin operations on hostSupportsWorkspaceRooms so v3.1.65 Hosts cannot falsely succeed (#11)")
     @MainActor
-    func viewerRelayClientGatesPromotionPinOnHostSupportsWorkspaceRooms() async throws {
+    func viewerRelayClientGatesPromotionPinOnHostSupportsWorkspaceRooms() async {
         let roomID = UUID()
         let sourceKey = "local:\(UUID().uuidString)"
 
@@ -2971,5 +2977,169 @@ struct WorkspaceRoomStoreTests {
         store.configureSource(.localHost(hostID: hostB))
         #expect(store.authoritativeSnapshotRequestEpoch == 0)
         #expect(store.recordFreshnessBarrier() > barrier3)
+    }
+
+    @Test("Concurrent cross-device move blocks stale createRoomAndAssignMember and assignMember before stealing from another Room (F02)")
+    func concurrentMoveRejectsStaleExpectedSource() async throws {
+        let hostA = UUID()
+        let paneB = UUID()
+        let roomAID = UUID()
+        let roomCID = UUID()
+        let agentB = AgentID(hostID: hostA, paneID: paneB)
+
+        let snapInA = WorkspaceRoomsSnapshot(
+            accountID: "acct-1",
+            revision: 1,
+            rooms: [
+                WorkspaceRoom(
+                    id: roomAID,
+                    name: "Room A",
+                    revision: 2,
+                    members: [WorkspaceRoomMember(hostID: hostA, paneID: paneB)]
+                ),
+                WorkspaceRoom(id: roomCID, name: "Room C", revision: 1, members: []),
+            ]
+        )
+        let snapInC = WorkspaceRoomsSnapshot(
+            accountID: "acct-1",
+            revision: 2,
+            rooms: [
+                WorkspaceRoom(id: roomAID, name: "Room A", revision: 3, members: []),
+                WorkspaceRoom(
+                    id: roomCID,
+                    name: "Room C",
+                    revision: 2,
+                    members: [WorkspaceRoomMember(hostID: hostA, paneID: paneB)]
+                ),
+            ]
+        )
+
+        let snapRenamedA = WorkspaceRoomsSnapshot(
+            accountID: "acct-1",
+            revision: 2,
+            rooms: [
+                WorkspaceRoom(
+                    id: roomAID,
+                    name: "Room A Renamed",
+                    revision: 3,
+                    members: [WorkspaceRoomMember(hostID: hostA, paneID: paneB)]
+                ),
+                WorkspaceRoom(id: roomCID, name: "Room C", revision: 1, members: []),
+            ]
+        )
+
+        let createCalls = LockIsolated(0)
+        let assignRequests = LockIsolated<[AssignWorkspaceRoomMemberRequest]>([])
+
+        func makeStore(snapshotDuringCreate: WorkspaceRoomsSnapshot? = nil) async -> WorkspaceRoomStore {
+            let store = WorkspaceRoomStore()
+            store.configureTransports(
+                localHost: WorkspaceRoomHostTransport { request in
+                    switch request.operation {
+                    case .list:
+                        return WorkspaceRoomsResponse(hostID: hostA, snapshot: snapInA)
+                    case let .create(req):
+                        createCalls.withValue { $0 += 1 }
+                        let created = WorkspaceRoom(id: req.id ?? UUID(), name: req.name, revision: 1, members: [])
+                        let base = snapshotDuringCreate ?? snapInA
+                        let next = WorkspaceRoomsSnapshot(
+                            accountID: base.accountID,
+                            revision: base.revision + 1,
+                            rooms: base.rooms + [created]
+                        )
+                        return WorkspaceRoomsResponse(hostID: hostA, snapshot: next, room: created)
+                    case let .assignMember(req):
+                        assignRequests.withValue { $0.append(req) }
+                        return WorkspaceRoomsResponse(hostID: hostA, snapshot: snapInA)
+                    default:
+                        return WorkspaceRoomsResponse(hostID: hostA, snapshot: snapInA)
+                    }
+                },
+                remoteHostProvider: nil
+            )
+            store.configureSource(.localHost(hostID: hostA))
+            _ = await store.refresh(forceFresh: true)
+            return store
+        }
+
+        // 1. Concurrent move to Room C arrives BEFORE user confirms New Room -> rejected without creating orphan Room.
+        let storeBeforeCreate = await makeStore()
+        let capturedInA = storeBeforeCreate.captureExpectedSource(for: agentB)
+        #expect(capturedInA == .init(roomID: roomAID, revision: 2))
+        storeBeforeCreate.applyLocalHostSnapshot(snapInC, hostID: hostA)
+        await #expect(throws: WorkspaceRoomError.self) {
+            _ = try await storeBeforeCreate.createRoomAndAssignMember(
+                name: "Orphan",
+                hostID: hostA,
+                paneID: paneB,
+                expectedSource: capturedInA
+            )
+        }
+        #expect(createCalls.value == 0)
+        #expect(assignRequests.value.isEmpty)
+
+        // Direct assignMember with stale captured source is also rejected.
+        await #expect(throws: WorkspaceRoomError.self) {
+            try await storeBeforeCreate.assignMember(
+                hostID: hostA,
+                paneID: paneB,
+                to: nil,
+                expectedSource: capturedInA
+            )
+        }
+        #expect(assignRequests.value.isEmpty)
+
+        // 2. Concurrent move to Room C happens WHILE createRoom is in flight -> assignMember is blocked locally
+        // and the error explicitly tells the user that Room D was already created AND preserves the move reason (F02).
+        let storeDuringCreate = await makeStore(snapshotDuringCreate: snapInC)
+        do {
+            _ = try await storeDuringCreate.createRoomAndAssignMember(
+                name: "Room D",
+                hostID: hostA,
+                paneID: paneB,
+                expectedSource: capturedInA
+            )
+            Issue.record("Expected conflict error after concurrent move during createRoom")
+        } catch let error as WorkspaceRoomError {
+            #expect(error.code == .conflict)
+            #expect(error.message.contains("Created “Room D”"))
+            #expect(error.message.contains("moved to another Room"))
+        }
+        #expect(createCalls.value == 1)
+        #expect(assignRequests.value.isEmpty)
+
+        // 2b. Concurrent rename/pin on Room A during createRoom preserves the Room-changed reason
+        // instead of falsely claiming the Agent was moved to another Room (F02).
+        let storeRenamedDuringCreate = await makeStore(snapshotDuringCreate: snapRenamedA)
+        do {
+            _ = try await storeRenamedDuringCreate.createRoomAndAssignMember(
+                name: "Room D2",
+                hostID: hostA,
+                paneID: paneB,
+                expectedSource: capturedInA
+            )
+            Issue.record("Expected conflict error after concurrent Room rename during createRoom")
+        } catch let error as WorkspaceRoomError {
+            #expect(error.code == .conflict)
+            #expect(error.message.contains("Created “Room D2”"))
+            #expect(error.message.contains("Room changed on another device"))
+            #expect(!error.message.contains("moved to another Room"))
+        }
+        #expect(createCalls.value == 2)
+        #expect(assignRequests.value.isEmpty)
+
+        // 3. Normal path when Agent B stays in Room A succeeds with captured expectedSourceRoomID & revision.
+        let storeHappy = await makeStore()
+        let created = try await storeHappy.createRoomAndAssignMember(
+            name: "Room E",
+            hostID: hostA,
+            paneID: paneB,
+            expectedSource: capturedInA
+        )
+        #expect(created.name == "Room E")
+        #expect(assignRequests.value.count == 1)
+        #expect(assignRequests.value.first?.expectedSourceRoomID == roomAID)
+        #expect(assignRequests.value.first?.expectedSourceRevision == 2)
+        #expect(assignRequests.value.first?.hasExpectedSourceRoom == true)
     }
 }

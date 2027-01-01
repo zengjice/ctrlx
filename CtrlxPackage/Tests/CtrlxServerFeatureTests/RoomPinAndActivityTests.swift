@@ -1,14 +1,14 @@
-@testable import CtrlxCore
 import CtrlxCommon
 import CtrlxEncryption
 import CtrlxNetworking
 import Dependencies
 import Foundation
 import Testing
+@testable import CtrlxCore
 @testable import CtrlxServerCore
-@testable import CtrlxServerWorkflows
-@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
+@testable import CtrlxServerRuntime
+@testable import CtrlxServerWorkflows
 
 @Suite("Host room pinning, user interaction recency and sidebar settings")
 struct RoomPinAndActivityTests {
@@ -2546,6 +2546,196 @@ struct RoomPinAndActivityTests {
             now = base.addingTimeInterval(70)
             coordinator.recordFileBrowserUserInteraction(paneID: "%3", resourceSessionID: nil)
             #expect(coordinator.windowManager.paneStates["%3"]?.lastUserInteractionAt == base.addingTimeInterval(70))
+        }
+    }
+
+    @MainActor
+    @Test("Mac Room tab browsing updates only per-pane recency and HostRoomStateSnapshot overlays cooldown timestamps (F03/F07)")
+    func macTabBrowsingAndSnapshotPaneInteractionOverlay() {
+        withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+        } operation: {
+            let coordinator = AppCoordinator(settings: AppSettings())
+            let base = Date(timeIntervalSince1970: 1_760_000_500)
+            var now = base
+            coordinator.windowManager.activityNow = { now }
+            coordinator.windowManager.activitySleep = { _ in try await Task.sleep(for: .seconds(3_600)) }
+
+            let sessionID = UUID()
+            let paneUUID1 = UUID()
+            let paneUUID2 = UUID()
+            let pane1 = PaneInfo(
+                paneId: "%1", target: "ctrlx:0.0", sessionName: "ctrlx",
+                windowIndex: 0, paneIndex: 0, command: "codex", currentPath: "/tmp/ctrlx",
+                width: 80, height: 24, isActive: true, isWindowActive: true,
+                workspaceIdentity: .init(serverID: "srv", sessionID: sessionID, windowID: UUID(), paneID: paneUUID1)
+            )
+            let pane2 = PaneInfo(
+                paneId: "%2", target: "ctrlx:1.0", sessionName: "ctrlx",
+                windowIndex: 1, paneIndex: 0, command: "codex", currentPath: "/tmp/ctrlx",
+                width: 80, height: 24, isActive: true, isWindowActive: false,
+                workspaceIdentity: .init(serverID: "srv", sessionID: sessionID, windowID: UUID(), paneID: paneUUID2)
+            )
+            coordinator.windowManager.updatePaneStates(from: [pane1, pane2])
+
+            // 1. Mac Room tab click (browsing) updates ONLY per-pane recency and leaves
+            // session-level `lastUserInteractionAt` untouched (F03).
+            now = base.addingTimeInterval(15)
+            coordinator.recordLocalPaneBrowsingInteraction(paneID: "%2", paneUUID: paneUUID2)
+            #expect(coordinator.windowManager.paneStates["%2"]?.lastPaneInteractionAtMs == 1_760_000_515_000)
+            #expect(coordinator.windowManager.paneStates["%1"]?.lastUserInteractionAt == nil)
+            #expect(coordinator.windowManager.paneStates["%2"]?.lastUserInteractionAt == nil)
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: sessionID) == nil)
+
+            // 2. Real input on %1 updates both session and pane, then rapid typing 4s later
+            // inside %1 (within 10s cooldown) is overlaid onto `HostRoomStateSnapshot.make` (F07).
+            now = base.addingTimeInterval(30)
+            #expect(coordinator.windowManager.recordUserInteraction(paneID: "%1", at: now))
+            now = base.addingTimeInterval(34)
+            #expect(!coordinator.windowManager.recordUserInteraction(paneID: "%1", at: now))
+
+            let snapshot = HostRoomStateSnapshot.make(
+                windowManager: coordinator.windowManager,
+                editorManager: coordinator.editorSessionManager
+            )
+            #expect(snapshot["%1"]?.lastPaneInteractionAtMs == 1_760_000_534_000)
+            #expect(snapshot["%1"]?.lastUserInteractionAt == base.addingTimeInterval(30))
+        }
+    }
+
+    @MainActor
+    @Test("Mac split focus records focused local Agent, queued probes keep event time, and window-scoped select never credits split sibling (F03/F07/F10)")
+    func macSplitFocusQueuedProbeAndWindowScopeAttribution() async {
+        let base = Date(timeIntervalSince1970: 1_760_000_600)
+        var now = base
+        let sessionID = UUID()
+        let windowID = UUID()
+        let paneUUID1 = UUID()
+        let paneUUID2 = UUID()
+
+        let probe1Entered = AsyncStream<Void>.makeStream()
+        let releaseProbe1 = AsyncStream<Void>.makeStream()
+        let probeCalls = LockIsolated(0)
+        defer {
+            probe1Entered.continuation.finish()
+            releaseProbe1.continuation.finish()
+        }
+
+        await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[ProcessRunner.self].run = { _, arguments, _, _ in
+                guard arguments.contains("display-message") else {
+                    return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                }
+                let targetIndex = arguments.firstIndex(of: "-t").map { $0 + 1 }
+                let target = targetIndex.flatMap { arguments.indices.contains($0) ? arguments[$0] : nil } ?? ""
+                if target == "%1" {
+                    let callNumber = probeCalls.withValue { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    if callNumber == 1 {
+                        probe1Entered.continuation.yield()
+                        for await _ in releaseProbe1.stream {
+                            break
+                        }
+                    }
+                    let line = "ctrlx\u{1F}\(sessionID.uuidString)\u{1F}\u{1F}%1\u{1F}\(paneUUID1.uuidString)\n"
+                    return ProcessResult(exitCode: 0, stdout: Data(line.utf8), stderr: Data())
+                }
+                // Window target `@1` returns tmux's active pane `%2` (pane B) in the shared split window.
+                let line = "ctrlx\u{1F}\(sessionID.uuidString)\u{1F}\u{1F}%2\u{1F}\(paneUUID2.uuidString)\n"
+                return ProcessResult(exitCode: 0, stdout: Data(line.utf8), stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator(settings: AppSettings())
+            coordinator.windowManager.activityNow = { now }
+            coordinator.windowManager.activitySleep = { _ in try await Task.sleep(for: .seconds(3_600)) }
+
+            let pane1 = PaneInfo(
+                paneId: "%1", target: "ctrlx:0.0", sessionName: "ctrlx",
+                windowIndex: 0, tmuxWindowId: "@1", paneIndex: 0, command: "codex", currentPath: "/tmp/ctrlx",
+                width: 80, height: 24, isActive: false, isWindowActive: true,
+                workspaceIdentity: .init(serverID: "srv", sessionID: sessionID, windowID: windowID, paneID: paneUUID1)
+            )
+            let pane2 = PaneInfo(
+                paneId: "%2", target: "ctrlx:0.1", sessionName: "ctrlx",
+                windowIndex: 0, tmuxWindowId: "@1", paneIndex: 1, command: "codex", currentPath: "/tmp/ctrlx",
+                width: 80, height: 24, isActive: true, isWindowActive: true,
+                workspaceIdentity: .init(serverID: "srv", sessionID: sessionID, windowID: windowID, paneID: paneUUID2)
+            )
+            coordinator.windowManager.updatePaneStates(from: [pane1, pane2])
+
+            // 1. F10: Window-scoped `.selectTmuxWindow` targeting `@1` must update session-level
+            // `lastUserInteractionAt` without crediting tmux's active pane `%2` in the split window.
+            now = base.addingTimeInterval(1)
+            await coordinator.recordTerminalTargetUserInteraction(target: "@1", scope: .window)
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: sessionID) == base.addingTimeInterval(1))
+            #expect(coordinator.windowManager.lastPaneInteractionMs(forPaneUUID: paneUUID1) == nil)
+            #expect(coordinator.windowManager.lastPaneInteractionMs(forPaneUUID: paneUUID2) == nil)
+
+            // 2. F07: Queued second probe for `%1` at T+2.200s must keep its event timestamp (T+2.200s)
+            // even though probe 1 finishes at T+2.400s after user clicked `%2` at T+2.300s.
+            now = base.addingTimeInterval(2.100)
+            let task = coordinator.scheduleTerminalTargetUserInteraction(target: "%1", scope: .pane)
+            for await _ in probe1Entered.stream {
+                break
+            }
+            now = base.addingTimeInterval(2.200)
+            _ = coordinator.scheduleTerminalTargetUserInteraction(target: "%1", scope: .pane)
+
+            // F03: Mac opens `%2` in right split at T+2.300s -> activeRoute becomes `%2`,
+            // recording per-pane recency for `%2` without mutating session-level `lastUserInteractionAt`.
+            let localHostID = UUID()
+            let route1 = WorkspaceRoomPaneRoute(
+                agentID: AgentID(hostID: localHostID, paneID: paneUUID1),
+                host: .local,
+                pairID: nil,
+                hostID: localHostID,
+                hostDisplayName: "This Mac",
+                sessionName: "ctrlx",
+                directorySessionID: sessionID,
+                workingDirectory: "/tmp/ctrlx",
+                windowStableID: "@1",
+                tmuxPaneID: "%1",
+                title: "A",
+                isOnline: true
+            )
+            let route2 = WorkspaceRoomPaneRoute(
+                agentID: AgentID(hostID: localHostID, paneID: paneUUID2),
+                host: .local,
+                pairID: nil,
+                hostID: localHostID,
+                hostDisplayName: "This Mac",
+                sessionName: "ctrlx",
+                directorySessionID: sessionID,
+                workingDirectory: "/tmp/ctrlx",
+                windowStableID: "@1",
+                tmuxPaneID: "%2",
+                title: "B",
+                isOnline: true
+            )
+            let workbenchState = WorkspaceRoomWorkbenchState()
+            workbenchState.select(route1.agentID)
+            now = base.addingTimeInterval(2.300)
+            workbenchState.toggleSplit(for: route2.agentID, in: [route1, route2])
+            if let focused = workbenchState.activeRoute(in: [route1, route2]), let paneID = focused.tmuxPaneID {
+                coordinator.recordLocalPaneBrowsingInteraction(paneID: paneID, paneUUID: focused.agentID.paneID)
+            }
+            #expect(workbenchState.activeRoute(in: [route1, route2])?.agentID == route2.agentID)
+            #expect(coordinator.windowManager.lastPaneInteractionMs(forPaneUUID: paneUUID2) == 1_760_000_602_300)
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: sessionID) == base.addingTimeInterval(1))
+
+            // Release probe 1 at T+2.400s: queued probe 2 for `%1` must record T+2.200s (< `%2`'s T+2.300s).
+            now = base.addingTimeInterval(2.400)
+            releaseProbe1.continuation.finish()
+            await task.value
+            #expect(coordinator.windowManager.lastPaneInteractionMs(forPaneUUID: paneUUID1) == 1_760_000_602_200)
+            #expect((coordinator.windowManager.lastPaneInteractionMs(forPaneUUID: paneUUID2) ?? 0) > (coordinator.windowManager.lastPaneInteractionMs(forPaneUUID: paneUUID1) ?? 0))
         }
     }
 }

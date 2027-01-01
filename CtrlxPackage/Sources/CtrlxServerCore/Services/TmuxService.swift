@@ -2420,6 +2420,22 @@ final public class TmuxService {
         package let sessionName: String
         package let sessionID: UUID?
         package let orbieHostID: UUID?
+        package let paneID: String?
+        package let paneUUID: UUID?
+
+        package init(
+            sessionName: String,
+            sessionID: UUID?,
+            orbieHostID: UUID?,
+            paneID: String? = nil,
+            paneUUID: UUID? = nil
+        ) {
+            self.sessionName = sessionName
+            self.sessionID = sessionID
+            self.orbieHostID = orbieHostID
+            self.paneID = paneID
+            self.paneUUID = paneUUID
+        }
     }
 
     package nonisolated func paneStreamTarget(_ paneID: String) async throws -> (sessionName: String, serverID: String, persistentPaneID: UUID?) {
@@ -2441,7 +2457,7 @@ final public class TmuxService {
         scope: WorkspaceTerminalInputGuard.Scope
     ) async -> TerminalInteractionRoom? {
         guard !target.isEmpty else { return nil }
-        let format = "#{session_name}\u{1F}#{\(WorkspaceTmuxRecovery.sessionKey)}\u{1F}#{\(WorkspaceTmuxRecovery.orbieHostKey)}"
+        let format = "#{session_name}\u{1F}#{\(WorkspaceTmuxRecovery.sessionKey)}\u{1F}#{\(WorkspaceTmuxRecovery.orbieHostKey)}\u{1F}#{pane_id}\u{1F}#{\(WorkspaceTmuxRecovery.paneKey)}"
         guard
             let result = try? await runWorkspaceCommand(
                 [["display-message", "-p", "-t", target, format]],
@@ -2454,13 +2470,17 @@ final public class TmuxService {
         let fields = result.stdoutString
             .trimmingCharacters(in: .newlines)
             .components(separatedBy: "\u{1F}")
-        guard fields.count == 3, !fields[0].isEmpty else {
+        guard fields.count >= 3, !fields[0].isEmpty else {
             return nil
         }
+        let paneID = fields.count > 3 && !fields[3].isEmpty ? fields[3] : nil
+        let paneUUID = fields.count > 4 ? UUID(uuidString: fields[4]) : nil
         return TerminalInteractionRoom(
             sessionName: fields[0],
             sessionID: UUID(uuidString: fields[1]),
-            orbieHostID: UUID(uuidString: fields[2])
+            orbieHostID: UUID(uuidString: fields[2]),
+            paneID: paneID,
+            paneUUID: paneUUID
         )
     }
 

@@ -104,6 +104,21 @@ extension IOSPaneLinkedTabs {
         return mergingTopLevelOrder(reordered, into: current, stored: stored)
     }
 
+    func movingTopLevelResources(_ offsets: IndexSet, to destination: Int, stored: [IOSTopLevelTabID]) -> [IOSTopLevelTabID] {
+        let current = PaneLinkedTabs.ordered(
+            windows.map(IOSTopLevelTabID.init(window:)) + items.map(IOSTopLevelTabID.resource),
+            stored: stored
+        )
+        var resources = current.filter {
+            if case .resource = $0 {
+                return true
+            }
+            return false
+        }
+        resources.move(fromOffsets: offsets, toOffset: destination)
+        return mergingTopLevelOrder(resources, into: current, stored: stored)
+    }
+
     func topLevelOrder(for order: [RoomTabID], stored: [IOSTopLevelTabID]) -> [IOSTopLevelTabID] {
         let current = windows.map(IOSTopLevelTabID.init(window:)) + items.map(IOSTopLevelTabID.resource)
         let byID = Dictionary(current.compactMap { tab in tab.roomTabID.map { ($0, tab) } }, uniquingKeysWith: { first, _ in first })

@@ -3,16 +3,6 @@
     import CtrlxNetworking
     import SwiftUI
 
-    struct WorkspaceRoomNavigation: Hashable, Sendable {
-        let roomID: UUID
-        var initialSelectedAgentID: AgentID?
-
-        init(roomID: UUID, initialSelectedAgentID: AgentID? = nil) {
-            self.roomID = roomID
-            self.initialSelectedAgentID = initialSelectedAgentID
-        }
-    }
-
     @MainActor
     enum IOSWorkspaceRoomRouteResolver {
         static func orderedRooms(_ rooms: [WorkspaceRoom]) -> [WorkspaceRoom] {
@@ -239,6 +229,7 @@
     /// unified Room Notes via `WorkspaceRoomNotesPolicy`.
     struct IOSWorkspaceRoomView: View {
         let roomID: UUID
+        let initialExplicitAgentID: AgentID?
         let onNavigateToWorkspaceRoom: ((WorkspaceRoomNavigation) -> Void)?
         let onOpenFallbackRoom: ((RoomNavigation) -> Void)?
 
@@ -257,16 +248,29 @@
         @State private var isResourceAnnotating = false
         @State private var resourceNavigationFeedback = 0
         @State private var initialExpandedSheetGroup: RoomTabGroup?
+        @State private var hasUserSelectedAgent = false
+        @State private var hasResolvedOnlineSelection = false
+        @State private var recordedOnlineAgentID: AgentID?
+        @State private var showingOfflineRoomTabs = false
+        @State private var pendingOfflineRoomAgentSelection: AgentID?
         @State private var initialSessionFit: NewRoomSizing.InitialFit?
         @State private var hostForNewAgent: PairedHost?
         @State private var creatingSelection: ProjectPickerSelection?
         @State private var creationError: String?
         @State private var actionError: String?
         @State private var retryingBindID: UUID?
-        @State private var creatingRoomForAgent: AgentID?
+        @State private var creatingRoomForAgent: (
+            agentID: AgentID,
+            expectedSource: WorkspaceRoomStore.ExpectedMemberSource
+        )?
         @State private var newRoomName = ""
         @State private var pendingNotesHostChoice: (room: WorkspaceRoom, options: [WorkspaceRoomNotesHostOption], newNote: Bool)?
         @State private var fallbackNotesPresentation: RoomNotesSheetPresenter.Presentation?
+
+        private struct RouteAvailability: Equatable {
+            let agentID: AgentID
+            let isOnline: Bool
+        }
 
         init(
             roomID: UUID,
@@ -275,6 +279,7 @@
             onOpenFallbackRoom: ((RoomNavigation) -> Void)? = nil
         ) {
             self.roomID = roomID
+            self.initialExplicitAgentID = initialSelectedAgentID
             self._selectedAgentID = State(initialValue: initialSelectedAgentID)
             self._selectedTab = State(initialValue: initialSelectedAgentID.map(WorkspaceRoomTabID.agent))
             self.onNavigateToWorkspaceRoom = onNavigateToWorkspaceRoom
@@ -317,7 +322,14 @@
                 let strip = WorkspaceRoomTabStrip(routes: routes, resources: resources, layout: room.tabLayout)
                 let routesByID = Dictionary(uniqueKeysWithValues: routes.map { ($0.agentID, $0) })
                 let resourcesByID = Dictionary(uniqueKeysWithValues: resources.map { ($0.id, $0) })
+                let panesByAgent = panesByAgentID(for: routes)
+                let fallbackSelectedID = IOSWorkspaceRoomSelectionPolicy.mostRecentlyVisitedAgentID(
+                    in: routes,
+                    panesByAgentID: panesByAgent,
+                    localVisit: settings.lastVisitedAgent
+                )
                 let activeRoute = routes.first(where: { $0.agentID == selectedAgentID })
+                    ?? routes.first(where: { $0.agentID == fallbackSelectedID })
                     ?? routes.first(where: \.isOnline)
                     ?? routes.first
                 let activeTab: WorkspaceRoomTabID? = {
@@ -329,6 +341,7 @@
                     }
                     return strip.catalog.first
                 }()
+                let routeAvailability = routes.map { RouteAvailability(agentID: $0.agentID, isOnline: $0.isOnline) }
 
                 VStack(spacing: 0) {
                     if let banner = workspaceRoomStore?.offlineReadOnlyBannerText {
@@ -364,6 +377,7 @@
                     activeContent(
                         room: room,
                         routes: routes,
+                        panesByAgent: panesByAgent,
                         strip: strip,
                         routesByID: routesByID,
                         resourcesByID: resourcesByID,
@@ -376,6 +390,26 @@
                 .navigationTitle(room.name)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    if activeRoute?.isOnline != true, !routes.isEmpty {
+                        ToolbarItem(placement: .principal) {
+                            Button {
+                                pendingOfflineRoomAgentSelection = nil
+                                showingOfflineRoomTabs = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(activeRoute?.title ?? room.name)
+                                        .fontWeight(.semibold)
+                                        .lineLimit(1)
+                                    Symbols.chevronDown.image
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(minHeight: 44)
+                            }
+                            .accessibilityLabel("Tabs: \(activeRoute?.title ?? room.name)")
+                            .accessibilityIdentifier("offline-room-tabs-picker")
+                        }
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             initialExpandedSheetGroup = nil
@@ -416,14 +450,41 @@
                         sessionName: room.id.uuidString
                     )
                 }
+                .onChange(of: routeAvailability, initial: true) { _, _ in
+                    let reconciled = IOSWorkspaceRoomSelectionPolicy.reconcile(
+                        initialExplicitAgentID: initialExplicitAgentID,
+                        currentSelectedAgentID: selectedAgentID,
+                        hasUserSelectedAgent: hasUserSelectedAgent,
+                        hasResolvedOnlineSelection: hasResolvedOnlineSelection,
+                        recordedOnlineAgentID: recordedOnlineAgentID,
+                        routes: routes,
+                        panesByAgentID: panesByAgent,
+                        localVisit: settings.lastVisitedAgent
+                    )
+                    if selectedAgentID != reconciled.selectedAgentID {
+                        selectedAgentID = reconciled.selectedAgentID
+                    }
+                    if hasResolvedOnlineSelection != reconciled.hasResolvedOnlineSelection {
+                        hasResolvedOnlineSelection = reconciled.hasResolvedOnlineSelection
+                    }
+                    if recordedOnlineAgentID != reconciled.recordedOnlineAgentID {
+                        recordedOnlineAgentID = reconciled.recordedOnlineAgentID
+                    }
+                    if reconciled.shouldRecordLocalVisit, let resolvedID = reconciled.selectedAgentID {
+                        settings.recordAgentVisit(resolvedID)
+                    }
+                    if selectedTab == nil || selectedTab?.agentID != nil {
+                        selectedTab = reconciled.selectedAgentID.map(WorkspaceRoomTabID.agent) ?? strip.catalog.first
+                    }
+                }
                 .onChange(of: strip.catalog, initial: true) { _, catalog in
                     let valid = Set(catalog)
                     lastSelectedGroupTabs = lastSelectedGroupTabs.filter { valid.contains($0.value) }
                     let routeIDs = routes.map(\.agentID)
                     if let current = selectedAgentID, !routeIDs.contains(current) {
-                        selectedAgentID = routes.first(where: \.isOnline)?.agentID ?? routeIDs.first
+                        selectedAgentID = fallbackSelectedID ?? routes.first(where: \.isOnline)?.agentID ?? routeIDs.first
                     } else if selectedAgentID == nil {
-                        selectedAgentID = routes.first(where: \.isOnline)?.agentID ?? routeIDs.first
+                        selectedAgentID = fallbackSelectedID ?? routes.first(where: \.isOnline)?.agentID ?? routeIDs.first
                     }
                     if let currentTab = selectedTab, !valid.contains(currentTab) {
                         selectedTab = selectedAgentID.map(WorkspaceRoomTabID.agent) ?? catalog.first
@@ -449,7 +510,7 @@
                         initialExpandedGroup: initialExpandedSheetGroup,
                         supportsTabLayout: workspaceRoomStore?.supportsRoomTabLayout == true,
                         onSelect: { tab in
-                            selectRoomTab(tab)
+                            selectRoomTab(tab, routesByID: routesByID)
                         },
                         onCloseResource: { entry in
                             Task { await closeResource(entry) }
@@ -461,6 +522,26 @@
                             try await applyRoomTabLayoutEdit(edit, strip: strip, roomID: room.id)
                         }
                     )
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
+                }
+                .sheet(isPresented: $showingOfflineRoomTabs, onDismiss: {
+                    if let target = pendingOfflineRoomAgentSelection {
+                        pendingOfflineRoomAgentSelection = nil
+                        selectAgentFromTabs(target)
+                    }
+                }) {
+                    let items = UnifiedRoomTabsBuilder.items(
+                        routes: routes,
+                        activeAgentID: activeRoute?.agentID,
+                        activeWindow: nil,
+                        isTerminalVisible: false,
+                        panesByAgentID: panesByAgent
+                    )
+                    UnifiedRoomOfflineTabsSheet(items: items) { agentID in
+                        pendingOfflineRoomAgentSelection = agentID
+                    }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
                     .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
                 .sheet(item: $hostForNewAgent) { host in
@@ -523,10 +604,16 @@
                     TextField("Room name", text: $newRoomName)
                     Button("Create & Move") {
                         let trimmed = newRoomName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if let agentID = creatingRoomForAgent, !trimmed.isEmpty {
+                        if let target = creatingRoomForAgent, !trimmed.isEmpty {
                             creatingRoomForAgent = nil
                             newRoomName = ""
-                            Task { await createAndMoveMember(agentID, newRoomName: trimmed) }
+                            Task {
+                                await createAndMoveMember(
+                                    target.agentID,
+                                    expectedSource: target.expectedSource,
+                                    newRoomName: trimmed
+                                )
+                            }
                         }
                     }
                     .disabled(newRoomName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -556,10 +643,19 @@
             }
         }
 
-        private func selectRoomTab(_ tab: WorkspaceRoomTabID) {
-            selectedTab = tab
-            if let agentID = tab.agentID {
-                selectedAgentID = agentID
+        private func selectRoomTab(
+            _ tab: WorkspaceRoomTabID,
+            routesByID: [AgentID: WorkspaceRoomPaneRoute]? = nil
+        ) {
+            if case let .agent(agentID) = tab {
+                if let routesByID {
+                    selectMemberByUser(agentID, isOnline: routesByID[agentID]?.isOnline == true)
+                } else {
+                    selectAgentFromTabs(agentID)
+                }
+            } else {
+                hasUserSelectedAgent = true
+                selectedTab = tab
             }
         }
 
@@ -578,7 +674,7 @@
                             if case let .agent(agentID) = tab, let route = routesByID[agentID] {
                                 let isSelected = activeTab == tab
                                 Button {
-                                    selectRoomTab(tab)
+                                    selectRoomTab(tab, routesByID: routesByID)
                                 } label: {
                                     HStack(spacing: 6) {
                                         Circle()
@@ -626,7 +722,7 @@
                                 }()
                                 HStack(spacing: 0) {
                                     Button {
-                                        selectRoomTab(displayed)
+                                        selectRoomTab(displayed, routesByID: routesByID)
                                     } label: {
                                         HStack(spacing: 5) {
                                             if case let .resource(kind) = groupID {
@@ -704,6 +800,7 @@
 
         private func activeRouteActionsMenu(route: WorkspaceRoomPaneRoute, in room: WorkspaceRoom) -> some View {
             let canMutate = workspaceRoomStore?.canMutate == true
+            let capturedSource = WorkspaceRoomStore.ExpectedMemberSource(roomID: room.id, revision: room.revision)
             let otherRooms = IOSWorkspaceRoomRouteResolver.orderedRooms(workspaceRoomStore?.rooms ?? []).filter { $0.id != room.id }
             return Menu {
                 Button {
@@ -717,7 +814,7 @@
                 Menu {
                     ForEach(otherRooms) { target in
                         Button(target.name) {
-                            Task { await moveMember(route.agentID, to: target.id) }
+                            Task { await moveMember(route.agentID, expectedSource: capturedSource, to: target.id) }
                         }
                     }
                     if !otherRooms.isEmpty {
@@ -725,7 +822,7 @@
                     }
                     Button {
                         newRoomName = ""
-                        creatingRoomForAgent = route.agentID
+                        creatingRoomForAgent = (agentID: route.agentID, expectedSource: capturedSource)
                     } label: {
                         Label("New Room…", symbol: .plus)
                     }
@@ -735,7 +832,7 @@
                 .disabled(!canMutate)
 
                 Button(role: .destructive) {
-                    Task { await moveMember(route.agentID, to: nil) }
+                    Task { await moveMember(route.agentID, expectedSource: capturedSource, to: nil) }
                 } label: {
                     Label("Remove from Room", symbol: .xmark)
                 }
@@ -797,6 +894,7 @@
         private func activeContent(
             room: WorkspaceRoom,
             routes: [WorkspaceRoomPaneRoute],
+            panesByAgent: [AgentID: PaneState],
             strip: WorkspaceRoomTabStrip,
             routesByID: [AgentID: WorkspaceRoomPaneRoute],
             resourcesByID: [WorkspaceRoomResourceTabID: WorkspaceRoomResourceEntry],
@@ -862,8 +960,17 @@
                             showsRoomTabsSheet = true
                         },
                         onSelectUnifiedResource: { ref in
-                            selectRoomTab(.resource(ref))
-                        }
+                            selectRoomTab(.resource(ref), routesByID: routesByID)
+                        },
+                        unifiedTabsOverride: UnifiedRoomTabsOverride(
+                            roomID: room.id,
+                            routes: routes,
+                            activeAgentID: route.agentID,
+                            panesByAgentID: panesByAgent,
+                            onSelectAgent: { agentID in
+                                selectAgentFromTabs(agentID)
+                            }
+                        )
                     )
                     .id(route.viewIdentity)
                 } else {
@@ -873,8 +980,9 @@
                         Text(route.subtitle ?? "\(route.hostDisplayName) is currently offline.")
                     } actions: {
                         if workspaceRoomStore?.canMutate == true {
+                            let capturedSource = WorkspaceRoomStore.ExpectedMemberSource(roomID: room.id, revision: room.revision)
                             Button("Remove from Room", role: .destructive) {
-                                Task { await moveMember(route.agentID, to: nil) }
+                                Task { await moveMember(route.agentID, expectedSource: capturedSource, to: nil) }
                             }
                         }
                     }
@@ -1146,7 +1254,11 @@
                     }
                 }
                 if selectedTab == entry.tabRef {
-                    selectedTab = selectedAgentID.map(WorkspaceRoomTabID.agent)
+                    if let agentID = selectedAgentID {
+                        selectAgentFromTabs(agentID)
+                    } else {
+                        selectedTab = nil
+                    }
                 }
             } catch {
                 actionError = error.localizedDescription
@@ -1327,28 +1439,62 @@
             )
         }
 
-        private func handleReturnedAgentNavigation(_ target: RoomNavigation) {
-            let targetAgentID: AgentID? = {
-                guard
-                    let paneID = target.paneSelection?.paneID,
-                    let hostUUID = roomStore.workspaceCatalogsByHost[target.hostId]?.scope.hostID,
-                    let paneUUID = roomStore.panes(for: target.hostId)
-                        .first(where: { $0.paneId == paneID })?.workspaceIdentity?.paneID else {
-                    return nil
+        private func panesByAgentID(for routes: [WorkspaceRoomPaneRoute]) -> [AgentID: PaneState] {
+            var result: [AgentID: PaneState] = [:]
+            for route in routes {
+                guard route.isOnline, let pairID = route.pairID, let paneID = route.tmuxPaneID else { continue }
+                if let pane = roomStore.paneState(for: paneID, hostId: pairID) {
+                    result[route.agentID] = pane
                 }
-                return AgentID(hostID: hostUUID, paneID: paneUUID)
-            }()
-            switch WorkspaceRoomHandoffReturnTarget.resolve(
+            }
+            return result
+        }
+
+        private func selectMemberByUser(_ agentID: AgentID, isOnline: Bool) {
+            hasUserSelectedAgent = true
+            selectedAgentID = agentID
+            selectedTab = .agent(agentID)
+            if isOnline {
+                hasResolvedOnlineSelection = true
+                recordedOnlineAgentID = agentID
+                settings.recordAgentVisit(agentID)
+            } else {
+                recordedOnlineAgentID = nil
+            }
+        }
+
+        private func selectAgentFromTabs(_ agentID: AgentID) {
+            guard let latestRoom = room, latestRoom.members.contains(where: { $0.agentID == agentID }) else {
+                return
+            }
+            let latestRoutes = IOSWorkspaceRoomRouteResolver.routes(
+                for: latestRoom,
+                roomStore: roomStore,
+                connectionManager: connectionManager,
+                settings: settings,
+                workspaceRoomStore: workspaceRoomStore
+            )
+            let isOnline = latestRoutes.first(where: { $0.agentID == agentID })?.isOnline == true
+            selectMemberByUser(agentID, isOnline: isOnline)
+        }
+
+        private func handleReturnedAgentNavigation(_ target: RoomNavigation) {
+            switch IOSWorkspaceRoomReturnDestination.resolve(
                 currentRoomID: roomID,
-                targetAgentID: targetAgentID,
-                rooms: workspaceRoomStore?.rooms ?? []
+                target: target,
+                catalog: roomStore.workspaceCatalogsByHost[target.hostId],
+                panes: roomStore.panes(for: target.hostId),
+                rooms: workspaceRoomStore?.rooms ?? [],
+                allowsWorkspaceRoom: workspaceRoomStore?.allowsRemoteHost(pairID: target.hostId) != false
             ) {
             case let .selectMemberInCurrentRoom(agentID):
-                selectedAgentID = agentID
-            case let .openWorkspaceRoom(targetRoomID, agentID):
-                onNavigateToWorkspaceRoom?(WorkspaceRoomNavigation(roomID: targetRoomID, initialSelectedAgentID: agentID))
-            case .openFallbackSession:
-                onOpenFallbackRoom?(target)
+                selectMemberByUser(agentID, isOnline: true)
+            case let .openWorkspaceRoom(roomNav):
+                onNavigateToWorkspaceRoom?(roomNav)
+            case let .openFallbackFolder(folderNav):
+                onOpenFallbackRoom?(folderNav)
+            case let .unavailable(message):
+                actionError = message
             }
         }
 
@@ -1512,8 +1658,8 @@
                     to: roomID,
                     enforceCurrentSource: false
                 )
-                selectedAgentID = AgentID(hostID: hostID, paneID: paneID)
-                selectedTab = .agent(AgentID(hostID: hostID, paneID: paneID))
+                let createdAgentID = AgentID(hostID: hostID, paneID: paneID)
+                selectMemberByUser(createdAgentID, isOnline: true)
             } catch {
                 workspaceRoomStore.recordPendingBind(
                     roomID: roomID,
@@ -1586,27 +1732,36 @@
             }
         }
 
-        private func createAndMoveMember(_ agentID: AgentID, newRoomName name: String) async {
+        private func createAndMoveMember(
+            _ agentID: AgentID,
+            expectedSource: WorkspaceRoomStore.ExpectedMemberSource,
+            newRoomName name: String
+        ) async {
             guard let workspaceRoomStore else { return }
             do {
-                let created = try await workspaceRoomStore.createRoom(name: name)
-                try await workspaceRoomStore.assignMember(
+                _ = try await workspaceRoomStore.createRoomAndAssignMember(
+                    name: name,
                     hostID: agentID.hostID,
                     paneID: agentID.paneID,
-                    to: created.id
+                    expectedSource: expectedSource
                 )
             } catch {
                 actionError = error.localizedDescription
             }
         }
 
-        private func moveMember(_ agentID: AgentID, to targetRoomID: UUID?) async {
+        private func moveMember(
+            _ agentID: AgentID,
+            expectedSource: WorkspaceRoomStore.ExpectedMemberSource,
+            to targetRoomID: UUID?
+        ) async {
             guard let workspaceRoomStore else { return }
             do {
                 try await workspaceRoomStore.assignMember(
                     hostID: agentID.hostID,
                     paneID: agentID.paneID,
-                    to: targetRoomID
+                    to: targetRoomID,
+                    expectedSource: expectedSource
                 )
             } catch {
                 actionError = error.localizedDescription

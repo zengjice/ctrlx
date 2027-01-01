@@ -6,6 +6,7 @@ struct NewRoomCreation: Equatable, Sendable {
     struct Destination: Equatable, Sendable {
         let hostID: String
         let sessionName: String
+        let paneID: String
         let initialFit: NewRoomSizing.InitialFit?
     }
 
@@ -62,6 +63,7 @@ struct NewRoomCreation: Equatable, Sendable {
         let destination = Destination(
             hostID: hostID,
             sessionName: pane.sessionName,
+            paneID: paneID,
             initialFit: automaticFit ? .init(hostID: hostID, sessionName: pane.sessionName, paneID: paneID, sessionBinding: sessionBinding) : nil
         )
         cancel()

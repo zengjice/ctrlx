@@ -33,10 +33,16 @@
         var onEditSharedTabs: ((RoomTabLayout.Edit) async throws -> Void)?
         var moveOptions: ((TmuxWindow) -> AgentTabMoveOptions?)?
         var resolvedHostUUID: UUID?
+        var unifiedRoomTabs: UnifiedRoomTabsOverride?
+        var onSelectRoomAgent: ((AgentID) -> Void)?
         @Environment(WorkspaceRoomStore.self) private var workspaceRoomStore: WorkspaceRoomStore?
         @State private var creatingRoomFor: AgentTabMoveOptions?
         @State private var newRoomName = ""
-        @State private var creatingWorkspaceRoomFor: (hostID: UUID, paneID: UUID)?
+        @State private var creatingWorkspaceRoomFor: (
+            hostID: UUID,
+            paneID: UUID,
+            expectedSource: WorkspaceRoomStore.ExpectedMemberSource
+        )?
         @State private var newWorkspaceRoomName = ""
         @State private var workspaceRoomMoveError: String?
         @Environment(\.dismiss) private var dismiss
@@ -55,15 +61,50 @@
             IOSPaneLinkedTabs(files: files, browsers: browsers, simulators: simulators, windows: orderedWindows, storedOrder: linkedTabOrder, ordersGroups: ordersTabGroups)
         }
 
+        private var unifiedRoomItems: [UnifiedRoomTabItem] {
+            guard let unifiedRoomTabs else { return [] }
+            return UnifiedRoomTabsBuilder.items(
+                routes: unifiedRoomTabs.routes,
+                activeAgentID: unifiedRoomTabs.activeAgentID,
+                activeWindow: orderedWindows.first,
+                isTerminalVisible: selectedFileID == nil && selectedBrowserID == nil && selectedSimulatorID == nil,
+                panesByAgentID: unifiedRoomTabs.panesByAgentID
+            )
+        }
+
+        private var hasVisibleResources: Bool {
+            !linkedTabs.items.isEmpty
+        }
+
         var body: some View {
             NavigationStack {
                 Group {
                     if let layout = sharedTabLayout {
                         ScrollView {
                             VStack(spacing: 16) {
-                                LazyVStack(spacing: 0) { sharedTabs(layout) }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(.background)
+                                if unifiedRoomTabs != nil {
+                                    if hasVisibleResources {
+                                        LazyVStack(spacing: 0) { sharedTabs(layout, excludingWindows: true) }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .background(.background)
+                                    }
+                                    if !unifiedRoomItems.isEmpty {
+                                        LazyVStack(spacing: 0) {
+                                            ForEach(unifiedRoomItems) { item in
+                                                unifiedRoomRow(item)
+                                                    .frame(minHeight: 44)
+                                                    .padding(.horizontal, 14)
+                                                    .tabSeparator()
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(.background)
+                                    }
+                                } else {
+                                    LazyVStack(spacing: 0) { sharedTabs(layout, excludingWindows: false) }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(.background)
+                                }
                                 VStack(alignment: .leading, spacing: 0) { newTabButtons }
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 4)
@@ -142,8 +183,12 @@
                         newWorkspaceRoomName = ""
                         Task {
                             do {
-                                let created = try await store.createRoom(name: trimmed)
-                                try await store.assignMember(hostID: target.hostID, paneID: target.paneID, to: created.id)
+                                _ = try await store.createRoomAndAssignMember(
+                                    name: trimmed,
+                                    hostID: target.hostID,
+                                    paneID: target.paneID,
+                                    expectedSource: target.expectedSource
+                                )
                             } catch {
                                 workspaceRoomMoveError = error.localizedDescription
                             }
@@ -206,16 +251,26 @@
         }
 
         @ViewBuilder private var legacyTabs: some View {
-            Section("Windows") {
-                ForEach(orderedWindows, id: \.stableId) { window in
-                    windowRow(window).moveDisabled(!isConnected || pendingWindowOrder != nil)
+            if unifiedRoomTabs != nil {
+                if !unifiedRoomItems.isEmpty {
+                    Section("Agents") {
+                        ForEach(unifiedRoomItems) { item in
+                            unifiedRoomRow(item)
+                        }
+                    }
                 }
-                .onMove { source, destination in
-                    guard isConnected, pendingWindowOrder == nil else { return }
-                    let ids = windows.map(\.stableId)
-                    let reordered = RemoteRoomOrder.moving(ids, fromOffsets: source, toOffset: destination)
-                    if reordered != ids {
-                        pendingWindowOrder = reordered
+            } else {
+                Section("Windows") {
+                    ForEach(orderedWindows, id: \.stableId) { window in
+                        windowRow(window).moveDisabled(!isConnected || pendingWindowOrder != nil)
+                    }
+                    .onMove { source, destination in
+                        guard isConnected, pendingWindowOrder == nil else { return }
+                        let ids = windows.map(\.stableId)
+                        let reordered = RemoteRoomOrder.moving(ids, fromOffsets: source, toOffset: destination)
+                        if reordered != ids {
+                            pendingWindowOrder = reordered
+                        }
                     }
                 }
             }
@@ -252,23 +307,28 @@
             }, uniquingKeysWith: { first, _ in first })
         }
 
-        private func sharedTabs(_ layout: RoomTabLayout) -> some View {
+        private func sharedTabs(_ layout: RoomTabLayout, excludingWindows: Bool) -> some View {
             let windows = sharedWindows
             let resources = resources
             let entries = linkedTabs.sharedEntries(layout, topLevelOrder: topLevelTabOrder)
-            let tabs = entries.flatMap(\.tabs)
+            let tabs = entries.flatMap(\.tabs).filter { !excludingWindows || resources[$0] != nil }
             return Group {
-                ForEach(orderedWindows.filter { $0.roomTabID == nil }, id: \.stableId) { window in
-                    windowRow(window).frame(minHeight: 44).padding(.horizontal, 14).tabSeparator()
+                if !excludingWindows {
+                    ForEach(orderedWindows.filter { $0.roomTabID == nil }, id: \.stableId) { window in
+                        windowRow(window).frame(minHeight: 44).padding(.horizontal, 14).tabSeparator()
+                    }
                 }
                 ForEach(entries) { entry in
                     switch entry {
                     case let .tab(tab):
-                        editTarget(tab, layout: layout) { sharedRow(tab, windows: windows, resources: resources) }
+                        if !excludingWindows || resources[tab] != nil {
+                            editTarget(tab, layout: layout) { sharedRow(tab, windows: windows, resources: resources) }
+                        }
                     case let .group(group, tabs):
-                        if let first = tabs.first {
+                        let displayedTabs = excludingWindows ? tabs.filter { resources[$0] != nil } : tabs
+                        if let first = displayedTabs.first {
                             VStack(spacing: 0) {
-                                let displayed = groupTitleMember(group, members: tabs) ?? first
+                                let displayed = groupTitleMember(group, members: displayedTabs) ?? first
                                 let mergeTargets = RoomTabEntry.mergeTargets(
                                     for: entry,
                                     selected: selectedRoomTab,
@@ -276,12 +336,12 @@
                                 )
                                 let title: String = switch group {
                                 case let .resource(kind):
-                                    groupTitleMember(group, members: tabs).map { tabTitle($0, windows: windows, resources: resources) }
+                                    groupTitleMember(group, members: displayedTabs).map { tabTitle($0, windows: windows, resources: resources) }
                                         ?? kind.displayName
                                 case .manual:
                                     tabTitle(displayed, windows: windows, resources: resources)
                                 }
-                                let panes = tabs.compactMap { windows[$0] }.flatMap(\.panes)
+                                let panes = displayedTabs.compactMap { windows[$0] }.flatMap(\.panes)
                                 let attention = AgentAttention(panes: panes)
                                 let canDragGroup: Bool = {
                                     if tabs.allSatisfy(linkedTabs.isPrivateFile) {
@@ -302,9 +362,9 @@
                                 ) {
                                     switch group {
                                     case let .resource(kind):
-                                        resourceGroupLabel(title, kind: kind, count: tabs.count, attention: attention)
+                                        resourceGroupLabel(title, kind: kind, count: displayedTabs.count, attention: attention)
                                     case let .manual(uuid):
-                                        groupLabel(title, count: tabs.count, colorKey: uuid.uuidString, attention: attention)
+                                        groupLabel(title, count: displayedTabs.count, colorKey: uuid.uuidString, attention: attention)
                                     }
                                 }
                                 .onDrag {
@@ -317,7 +377,7 @@
                                 .modifier(dropTarget(at: entry.id, layout: layout, destination: .group(tabs, mergeTargets: mergeTargets)))
 
                                 if expandedGroup == group {
-                                    ForEach(tabs, id: \.self) { tab in
+                                    ForEach(displayedTabs, id: \.self) { tab in
                                         editTarget(tab, layout: layout, members: tabs) { sharedRow(tab, windows: windows, resources: resources) }
                                     }
                                     .padding(.leading, 14)
@@ -596,6 +656,38 @@
         }
 
         @ViewBuilder
+        private func unifiedRoomRow(_ item: UnifiedRoomTabItem) -> some View {
+            let row = UnifiedRoomTabRow(
+                item: item,
+                canClose: item.canClose && isConnected,
+                onSelect: {
+                    if item.isCurrentActiveAgent, let stableID = item.activeWindowStableID {
+                        choose(.window(stableID: stableID, operation: .select))
+                    } else {
+                        onSelectRoomAgent?(item.agentID)
+                        dismiss()
+                    }
+                },
+                onClose: {
+                    if let stableID = item.activeWindowStableID {
+                        choose(.window(stableID: stableID, operation: .close))
+                    }
+                }
+            )
+            if let workspaceRoomStore {
+                row.contextMenu {
+                    workspaceRoomMoveMenu(
+                        hostUUID: item.agentID.hostID,
+                        paneUUID: item.agentID.paneID,
+                        store: workspaceRoomStore
+                    )
+                }
+            } else {
+                row
+            }
+        }
+
+        @ViewBuilder
         private func windowRow(_ window: TmuxWindow) -> some View {
             let name = window.windowName.isEmpty ? "Window \(window.windowIndex)" : window.windowName
             let options = moveOptions?(window)
@@ -618,7 +710,9 @@
         }
 
         private func workspaceRoomMoveMenu(hostUUID: UUID, paneUUID: UUID, store: WorkspaceRoomStore) -> some View {
-            let current = store.room(containing: AgentID(hostID: hostUUID, paneID: paneUUID))
+            let agentID = AgentID(hostID: hostUUID, paneID: paneUUID)
+            let current = store.room(containing: agentID)
+            let capturedSource = WorkspaceRoomStore.ExpectedMemberSource(roomID: current?.id, revision: current?.revision)
             let enabled = store.canMutate
             return Menu {
                 ForEach(IOSWorkspaceRoomRouteResolver.orderedRooms(store.rooms)) { room in
@@ -629,7 +723,12 @@
                         Button(room.name) {
                             Task {
                                 do {
-                                    try await store.assignMember(hostID: hostUUID, paneID: paneUUID, to: room.id)
+                                    try await store.assignMember(
+                                        hostID: hostUUID,
+                                        paneID: paneUUID,
+                                        to: room.id,
+                                        expectedSource: capturedSource
+                                    )
                                 } catch {
                                     workspaceRoomMoveError = error.localizedDescription
                                 }
@@ -643,7 +742,7 @@
                 }
                 Button {
                     newWorkspaceRoomName = ""
-                    creatingWorkspaceRoomFor = (hostID: hostUUID, paneID: paneUUID)
+                    creatingWorkspaceRoomFor = (hostID: hostUUID, paneID: paneUUID, expectedSource: capturedSource)
                 } label: {
                     Label("New Room…", symbol: .plus)
                 }
@@ -653,7 +752,12 @@
                     Button(role: .destructive) {
                         Task {
                             do {
-                                try await store.assignMember(hostID: hostUUID, paneID: paneUUID, to: nil)
+                                try await store.assignMember(
+                                    hostID: hostUUID,
+                                    paneID: paneUUID,
+                                    to: nil,
+                                    expectedSource: capturedSource
+                                )
                             } catch {
                                 workspaceRoomMoveError = error.localizedDescription
                             }
@@ -747,6 +851,228 @@
         private func choose(_ action: WindowTabAction) {
             onChoose(action)
             dismiss()
+        }
+    }
+
+    @MainActor
+    struct UnifiedRoomTabRow: View {
+        let item: UnifiedRoomTabItem
+        let canClose: Bool
+        let onSelect: () -> Void
+        let onClose: () -> Void
+
+        var body: some View {
+            IOSTabSelectionRow(
+                id: "select-room-agent-\(item.agentID.hostID.uuidString)-\(item.agentID.paneID.uuidString)",
+                isSelected: item.isTerminalSelected,
+                canClose: canClose,
+                showsCloseButton: item.canClose,
+                progress: item.progress,
+                select: onSelect,
+                close: onClose
+            ) {
+                HStack(spacing: 8) {
+                    (item.isAgent ? Symbols.sparkles : Symbols.terminal).image
+                        .foregroundStyle(item.isOnline ? Color.primary : Color.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(item.title)
+                                .foregroundStyle(item.isOnline ? Color.primary : Color.secondary)
+                                .lineLimit(1)
+                            if item.showsHostName {
+                                Text(item.hostDisplayName)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        if let subtitle = item.subtitle, !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    if let attention = item.attention {
+                        attention.symbol.image
+                            .foregroundStyle(.orange)
+                            .accessibilityLabel(attention.accessibilityLabel)
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    struct UnifiedRoomOfflineTabsSheet: View {
+        let items: [UnifiedRoomTabItem]
+        let onSelectAgent: (AgentID) -> Void
+        @Environment(WorkspaceRoomStore.self) private var workspaceRoomStore: WorkspaceRoomStore?
+        @Environment(\.dismiss) private var dismiss
+        @State private var creatingWorkspaceRoomFor: (
+            hostID: UUID,
+            paneID: UUID,
+            expectedSource: WorkspaceRoomStore.ExpectedMemberSource
+        )?
+        @State private var newWorkspaceRoomName = ""
+        @State private var workspaceRoomMoveError: String?
+
+        var body: some View {
+            NavigationStack {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(items) { item in
+                            let row = UnifiedRoomTabRow(
+                                item: item,
+                                canClose: false,
+                                onSelect: {
+                                    onSelectAgent(item.agentID)
+                                    dismiss()
+                                },
+                                onClose: { }
+                            )
+                            .frame(minHeight: 44)
+                            .padding(.horizontal, 14)
+                            .tabSeparator()
+                            if let workspaceRoomStore {
+                                row.contextMenu {
+                                    moveMenu(
+                                        hostUUID: item.agentID.hostID,
+                                        paneUUID: item.agentID.paneID,
+                                        store: workspaceRoomStore
+                                    )
+                                }
+                            } else {
+                                row
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.background)
+                    .padding(.bottom, 16)
+                }
+                .background(Color(uiColor: .systemGroupedBackground))
+                .ctrlxScrollEdgeEffect(for: .top)
+                .navigationTitle("Tabs")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                    }
+                }
+            }
+            .accessibilityIdentifier("offline-room-tabs-panel")
+            .alert("Move to New Room", isPresented: .init(
+                get: { creatingWorkspaceRoomFor != nil },
+                set: {
+                    if !$0 {
+                        creatingWorkspaceRoomFor = nil
+                    }
+                }
+            )) {
+                TextField("Room Name", text: $newWorkspaceRoomName)
+                Button("Create & Move") {
+                    let trimmed = newWorkspaceRoomName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let target = creatingWorkspaceRoomFor, let store = workspaceRoomStore, !trimmed.isEmpty {
+                        creatingWorkspaceRoomFor = nil
+                        newWorkspaceRoomName = ""
+                        Task {
+                            do {
+                                _ = try await store.createRoomAndAssignMember(
+                                    name: trimmed,
+                                    hostID: target.hostID,
+                                    paneID: target.paneID,
+                                    expectedSource: target.expectedSource
+                                )
+                            } catch {
+                                workspaceRoomMoveError = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+                .disabled(newWorkspaceRoomName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Cancel", role: .cancel) {
+                    creatingWorkspaceRoomFor = nil
+                    newWorkspaceRoomName = ""
+                }
+            }
+            .alert("Could Not Move to Room", isPresented: .init(
+                get: { workspaceRoomMoveError != nil },
+                set: {
+                    if !$0 {
+                        workspaceRoomMoveError = nil
+                    }
+                }
+            )) {
+                Button("OK") { workspaceRoomMoveError = nil }
+            } message: {
+                Text(workspaceRoomMoveError ?? "")
+            }
+        }
+
+        private func moveMenu(hostUUID: UUID, paneUUID: UUID, store: WorkspaceRoomStore) -> some View {
+            let agentID = AgentID(hostID: hostUUID, paneID: paneUUID)
+            let current = store.room(containing: agentID)
+            let capturedSource = WorkspaceRoomStore.ExpectedMemberSource(roomID: current?.id, revision: current?.revision)
+            let enabled = store.canMutate
+            return Menu {
+                ForEach(IOSWorkspaceRoomRouteResolver.orderedRooms(store.rooms)) { room in
+                    if room.id == current?.id {
+                        Button { } label: { Label(room.name, symbol: .checkmark) }
+                            .disabled(true)
+                    } else {
+                        Button(room.name) {
+                            Task {
+                                do {
+                                    try await store.assignMember(
+                                        hostID: hostUUID,
+                                        paneID: paneUUID,
+                                        to: room.id,
+                                        expectedSource: capturedSource
+                                    )
+                                } catch {
+                                    workspaceRoomMoveError = error.localizedDescription
+                                }
+                            }
+                        }
+                        .disabled(!enabled)
+                    }
+                }
+                if !store.rooms.isEmpty {
+                    Divider()
+                }
+                Button {
+                    newWorkspaceRoomName = ""
+                    creatingWorkspaceRoomFor = (hostID: hostUUID, paneID: paneUUID, expectedSource: capturedSource)
+                } label: {
+                    Label("New Room…", symbol: .plus)
+                }
+                .disabled(!enabled)
+                if current != nil {
+                    Divider()
+                    Button(role: .destructive) {
+                        Task {
+                            do {
+                                try await store.assignMember(
+                                    hostID: hostUUID,
+                                    paneID: paneUUID,
+                                    to: nil,
+                                    expectedSource: capturedSource
+                                )
+                            } catch {
+                                workspaceRoomMoveError = error.localizedDescription
+                            }
+                        }
+                    } label: {
+                        Label("Remove from Room", symbol: .xmark)
+                    }
+                    .disabled(!enabled)
+                }
+            } label: {
+                Label("Move to Room…", symbol: .arrowRight)
+            }
+            .disabled(!enabled)
+            .accessibilityIdentifier("move-agent-tab-to-room")
         }
     }
 

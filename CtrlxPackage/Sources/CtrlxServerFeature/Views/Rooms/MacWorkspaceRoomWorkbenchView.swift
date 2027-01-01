@@ -316,6 +316,7 @@
                             } else if let target = activeTab {
                                 workbenchState.toggleSplit(for: target, in: routes, resources: resources)
                             }
+                            recordFocusedLocalRouteInteraction(in: routes, resources: resources)
                         } label: {
                             (workbenchState.isSplit ? Symbols.rectangleSplit2x1Fill : Symbols.rectangleSplit2x1).image
                                 .font(.caption)
@@ -354,6 +355,7 @@
                     Button {
                         onUserNavigation?()
                         workbenchState.selectTab(tab)
+                        recordLocalRouteInteraction(route)
                     } label: {
                         HStack(spacing: 6) {
                             Circle()
@@ -488,6 +490,7 @@
                 Button {
                     onUserNavigation?()
                     workbenchState.selectTab(displayed)
+                    recordLocalTabInteraction(displayed, routesByID: routesByID)
                 } label: {
                     HStack(spacing: 5) {
                         if let resourceSymbol {
@@ -623,6 +626,7 @@
                 Button {
                     onUserNavigation?()
                     workbenchState.selectTab(member)
+                    recordLocalTabInteraction(member, routesByID: routesByID)
                     expandedGroup = nil
                 } label: {
                     HStack(spacing: 6) {
@@ -676,6 +680,7 @@
                     Button {
                         onUserNavigation?()
                         workbenchState.selectTab(.agent(sourceAgent))
+                        recordLocalTabInteraction(.agent(sourceAgent), routesByID: routesByID)
                         expandedGroup = nil
                     } label: {
                         Symbols.arrowTurnLeftUp.image
@@ -689,6 +694,7 @@
                 if totalTabs >= 2 {
                     Button {
                         workbenchState.toggleSplit(for: member, in: routes, resources: resources)
+                        recordFocusedLocalRouteInteraction(in: routes, resources: resources)
                         expandedGroup = nil
                     } label: {
                         Symbols.rectangleSplit2x1.image
@@ -951,6 +957,7 @@
                 let isRight = workbenchState.isSplit && workbenchState.resolvedRightTab(in: routes, resources: resources) == .agent(route.agentID)
                 Button {
                     workbenchState.toggleSplit(for: .agent(route.agentID), in: routes, resources: resources)
+                    recordFocusedLocalRouteInteraction(in: routes, resources: resources)
                 } label: {
                     Label(isRight ? "Close Split" : "Open in Right Split", symbol: .rectangleSplit2x1)
                 }
@@ -1083,6 +1090,7 @@
                             side: .left,
                             room: room,
                             routes: routes,
+                            resources: resources,
                             routesByID: routesByID,
                             resourcesByID: resourcesByID
                         )
@@ -1094,6 +1102,7 @@
                             side: .right,
                             room: room,
                             routes: routes,
+                            resources: resources,
                             routesByID: routesByID,
                             resourcesByID: resourcesByID
                         )
@@ -1116,6 +1125,7 @@
             side: WorkspaceRoomWorkbenchState.SplitSide,
             room: WorkspaceRoom,
             routes: [WorkspaceRoomPaneRoute],
+            resources: [WorkspaceRoomResourceEntry],
             routesByID: [AgentID: WorkspaceRoomPaneRoute],
             resourcesByID: [WorkspaceRoomResourceTabID: WorkspaceRoomResourceEntry]
         ) -> some View {
@@ -1154,6 +1164,7 @@
                     if side == .right {
                         Button {
                             workbenchState.closeSplit()
+                            recordFocusedLocalRouteInteraction(in: routes, resources: resources)
                         } label: {
                             Symbols.xmark.image
                                 .font(.caption2)
@@ -1168,6 +1179,7 @@
                 .onTapGesture {
                     onUserNavigation?()
                     workbenchState.focusedSide = side
+                    recordLocalTabInteraction(tab, routesByID: routesByID)
                 }
 
                 Divider()
@@ -1182,8 +1194,36 @@
                 .simultaneousGesture(TapGesture().onEnded {
                     onUserNavigation?()
                     workbenchState.focusedSide = side
+                    recordLocalTabInteraction(tab, routesByID: routesByID)
                 })
             }
+        }
+
+        private func recordLocalTabInteraction(
+            _ tab: WorkspaceRoomTabID,
+            routesByID: [AgentID: WorkspaceRoomPaneRoute]
+        ) {
+            guard case let .agent(agentID) = tab, let route = routesByID[agentID] else { return }
+            recordLocalRouteInteraction(route)
+        }
+
+        private func recordFocusedLocalRouteInteraction(
+            in routes: [WorkspaceRoomPaneRoute],
+            resources: [WorkspaceRoomResourceEntry] = []
+        ) {
+            guard
+                let activeTab = workbenchState.activeTab(in: routes, resources: resources),
+                case let .agent(agentID) = activeTab,
+                let focused = routes.first(where: { $0.agentID == agentID }) else { return }
+            recordLocalRouteInteraction(focused)
+        }
+
+        private func recordLocalRouteInteraction(_ route: WorkspaceRoomPaneRoute) {
+            guard route.host == .local, route.isOnline, let paneID = route.tmuxPaneID else { return }
+            coordinator.recordLocalPaneBrowsingInteraction(
+                paneID: paneID,
+                paneUUID: route.agentID.paneID
+            )
         }
 
         @ViewBuilder
