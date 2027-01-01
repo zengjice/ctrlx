@@ -325,9 +325,11 @@ final class IOSFileBrowserWorkspaceStore {
         let key = Key(hostID: reference.pairID, sessionName: catalog.sessionName(for: reference) ?? "")
         capture(workspace, key: key)
         guard let index = recovery.sessions.firstIndex(where: { $0.reference == reference }) else { return }
-        if !workspace.hasPendingTerminalSelection, let window, let window = catalog.reference(sessionName: key.sessionName, windowID: window.stableId) {
-            recovery.sessions[index].selectedWindowID = window.windowID
-            recovery.sessions[index].selectedPaneID = paneID.flatMap { catalog.reference(paneID: $0) }.flatMap { $0.windowID == window.windowID ? $0.paneID : nil }
+        if !workspace.hasPendingTerminalSelection, let window, let windowRef = catalog.reference(sessionName: key.sessionName, windowID: window.stableId) {
+            recovery.sessions[index].selectedWindowID = windowRef.windowID
+            recovery.sessions[index].selectedPaneID = paneID.flatMap { catalog.reference(paneID: $0) }.flatMap { $0.windowID == windowRef.windowID ? $0.paneID : nil }
+            workspace.restoredWindowID = window.id
+            workspace.restoredPaneID = paneID ?? window.activePane?.paneId ?? window.panes.first?.paneId
             workspace.hasPendingTerminalSelection = false
         }
         scheduleSave()

@@ -1949,7 +1949,8 @@
             let navigation = RoomNavigation(
                 sessionName: destination.sessionName,
                 hostId: destination.hostID,
-                reference: roomStore.workspaceCatalogsByHost[destination.hostID]?.reference(sessionName: destination.sessionName)
+                reference: roomStore.workspaceCatalogsByHost[destination.hostID]?.reference(sessionName: destination.sessionName),
+                paneSelection: .init(paneID: destination.paneID)
             )
             createdRoomDestination = navigation
             navigationPath.append(navigation)

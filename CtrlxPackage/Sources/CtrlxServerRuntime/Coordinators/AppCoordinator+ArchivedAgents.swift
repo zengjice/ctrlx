@@ -1,14 +1,14 @@
-import CtrlxServerCore
-import CtrlxServerWorkflows
 import CtrlxCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import CtrlxServerCore
+import CtrlxServerWorkflows
 import Dependencies
 import Foundation
 import Logging
 
-extension AppCoordinator {
-    package func setupArchivedAgents() {
+package extension AppCoordinator {
+    func setupArchivedAgents() {
         archivedAgents.onChange = { [weak self] in
             Task { @MainActor [weak self] in
                 await self?.connectedViewerManager?.pushSessionStateToAll()
@@ -42,7 +42,7 @@ extension AppCoordinator {
         }
     }
 
-    package func reconcilePendingArchivesAfterStartup() {
+    func reconcilePendingArchivesAfterStartup() {
         let isAuthoritative = tmuxService.hasAuthoritativePaneSnapshot
         let panes = tmuxService.panes
         let livePaneIDs = Set(panes.compactMap { $0.workspaceIdentity?.paneID })
@@ -59,7 +59,7 @@ extension AppCoordinator {
         }
     }
 
-    package func makeArchivedAgentLauncher() -> ArchivedAgentLaunchService {
+    func makeArchivedAgentLauncher() -> ArchivedAgentLaunchService {
         ArchivedAgentLaunchService(
             store: archivedAgents,
             resumingCore: { [weak self] pluginID in
@@ -96,7 +96,7 @@ extension AppCoordinator {
 
     // MARK: - Live Tracking & Background Capture
 
-    package func autoFollowTitleState(for pane: PaneState) -> Bool? {
+    func autoFollowTitleState(for pane: PaneState) -> Bool? {
         guard let info = tmuxService.panes.first(where: { $0.paneId == pane.paneId }) else { return nil }
         return AgentTabAutoTitle.archivedAutoFollowTitle(
             for: info,
@@ -104,7 +104,7 @@ extension AppCoordinator {
         )
     }
 
-    package func observePaneForArchive(_ pane: PaneState) {
+    func observePaneForArchive(_ pane: PaneState) {
         let cached = pane.workspaceIdentity.flatMap { recoveryAgentDescriptors[$0.paneID]?.descriptor }
         archivedAgentTracker.observeLivePane(pane, descriptor: cached, autoFollowTitle: autoFollowTitleState(for: pane))
 
@@ -128,7 +128,7 @@ extension AppCoordinator {
         }
     }
 
-    package func captureArchiveDescriptor(for pane: PaneState) async -> AgentResumeDescriptor? {
+    func captureArchiveDescriptor(for pane: PaneState) async -> AgentResumeDescriptor? {
         guard
             let workspaceIdentity = pane.workspaceIdentity,
             let source = AgentForkSource(pane: pane),
@@ -184,7 +184,7 @@ extension AppCoordinator {
 
     // MARK: - Two-Phase Close Transaction
 
-    package struct CloseArchiveMemberFingerprint: Equatable, Sendable {
+    struct CloseArchiveMemberFingerprint: Equatable, Sendable {
         package let paneID: UUID?
         package let runtimeID: String
         package let effectivePluginID: String?
@@ -200,7 +200,7 @@ extension AppCoordinator {
         }
     }
 
-    package static func closeArchiveFingerprints(
+    static func closeArchiveFingerprints(
         for panes: [PaneState],
         tracker: ArchivedAgentCaptureTracker
     ) -> [CloseArchiveMemberFingerprint] {
@@ -217,9 +217,9 @@ extension AppCoordinator {
             }
     }
 
-    package static let archiveClosePreparationBudget: Duration = .seconds(8)
+    static let archiveClosePreparationBudget: Duration = .seconds(8)
 
-    package static func hasCurrentArchiveEvidence(
+    static func hasCurrentArchiveEvidence(
         for pane: PaneState,
         tracker: ArchivedAgentCaptureTracker
     ) -> Bool {
@@ -229,7 +229,7 @@ extension AppCoordinator {
         return ArchivedAgentCaptureTracker.hasImmediateEvidence(in: pane)
     }
 
-    package static func closeArchiveEvidenceSnapshot(
+    static func closeArchiveEvidenceSnapshot(
         for panes: [PaneState],
         tracker: ArchivedAgentCaptureTracker
     ) -> [String: Bool] {
@@ -499,7 +499,7 @@ extension AppCoordinator {
         }
     }
 
-    package func handleArchiveGuardedClose(
+    func handleArchiveGuardedClose(
         _ request: TmuxCloseArchiveRequest,
         preparationBudget: Duration = AppCoordinator.archiveClosePreparationBudget,
         prepareRecordsOverride: (@MainActor ([PaneState], String?) async throws -> [ArchivedAgentRecord])? = nil,
@@ -716,7 +716,7 @@ extension AppCoordinator {
         archivedAgentTracker.finishExplicitClose(paneIDs: inFlightPaneUUIDs, succeeded: true)
     }
 
-    package func handleNaturallyPrunedPanesForArchive(_ prunedPanes: [PaneState]) {
+    func handleNaturallyPrunedPanesForArchive(_ prunedPanes: [PaneState]) {
         // Non-authoritative empty snapshots (e.g., transient tmux binary unavailability)
         // must never misclassify live panes as naturally exited or wipe tracker state.
         // Record tracked panes as deferred candidates so the next authoritative snapshot
@@ -751,7 +751,7 @@ extension AppCoordinator {
         archiveConfirmedNaturalExits(candidates)
     }
 
-    package func reconcileDeferredNaturalExits(livePanes: [PaneInfo], isAuthoritative: Bool? = nil) {
+    func reconcileDeferredNaturalExits(livePanes: [PaneInfo], isAuthoritative: Bool? = nil) {
         guard isAuthoritative ?? tmuxService.hasAuthoritativePaneSnapshot else { return }
         guard !deferredNaturalExitPaneIDs.isEmpty else { return }
         let livePaneIDs = Set(livePanes.compactMap { $0.workspaceIdentity?.paneID })
@@ -835,7 +835,7 @@ extension AppCoordinator {
         }
     }
 
-    package func prepareArchiveRecords(
+    func prepareArchiveRecords(
         for panes: [PaneState],
         archiveNote: String?,
         enrichOverride: (@MainActor (ArchivedAgentCaptureTracker.TrackedSession) async throws -> ArchivedAgentCaptureTracker.TrackedSession)? = nil
@@ -937,7 +937,7 @@ extension AppCoordinator {
         return records
     }
 
-    package func enrichTrackedSessionWithTranscriptPreview(
+    func enrichTrackedSessionWithTranscriptPreview(
         _ tracked: ArchivedAgentCaptureTracker.TrackedSession,
         failOnUnconfirmedError: Bool = false,
         chatHistoryProviderOverride: (any AgentChatHistoryProviding)? = nil,
@@ -1036,7 +1036,7 @@ extension AppCoordinator {
 
     // MARK: - Remote Command Handler & Local/Viewer Access
 
-    package func handleArchivedAgents(_ request: ManageArchivedAgents, senderID _: String) async throws -> ArchivedAgentsReply {
+    func handleArchivedAgents(_ request: ManageArchivedAgents, senderID _: String) async throws -> ArchivedAgentsReply {
         try ArchivedAgentsWire.validate(request)
         switch request.operation {
         case let .list(roomID, offset, limit):
@@ -1080,7 +1080,7 @@ extension AppCoordinator {
         }
     }
 
-    package func archivedAgentsAccess(for scope: RoomNoteScope) -> ArchivedAgentsAccess {
+    func archivedAgentsAccess(for scope: RoomNoteScope) -> ArchivedAgentsAccess {
         guard let hostID = scope.hostID else {
             return ArchivedAgentsAccess(
                 isAvailable: { true },
@@ -1182,7 +1182,7 @@ extension AppCoordinator {
     }
 
     /// Searches local Host archived tabs immediately (in-memory, non-blocking).
-    package func searchLocalArchivedAgents(query: String, limit: Int = ArchivedAgentsWire.maxSearchLimit) -> [ArchivedAgentTabSummary] {
+    func searchLocalArchivedAgents(query: String, limit: Int = ArchivedAgentsWire.maxSearchLimit) -> [ArchivedAgentTabSummary] {
         archivedAgents.search(
             query: query,
             limit: limit,
@@ -1221,7 +1221,7 @@ extension AppCoordinator {
         return nil
     }
 
-    package static let resumeStartupGrace: Duration = .seconds(2)
+    static let resumeStartupGrace: Duration = .seconds(2)
 
     private func resolvePendingResumedPane(
         _ pending: ArchivedAgentLaunchResult,
@@ -1259,7 +1259,7 @@ extension AppCoordinator {
         )
     }
 
-    package static func evaluatePendingResumedPane(
+    static func evaluatePendingResumedPane(
         pending: ArchivedAgentLaunchResult,
         liveInfo: PaneInfo,
         state: PaneState?,
@@ -1309,7 +1309,7 @@ extension AppCoordinator {
         )
     }
 
-    package static func archivedPromptLaunch(
+    static func archivedPromptLaunch(
         record: ArchivedAgentRecord,
         preparation: RoomLaunchPreparation,
         launch: AgentForkLaunch,
@@ -1454,7 +1454,12 @@ extension AppCoordinator {
             )
         }
 
-        recordRoomUserInteraction(sessionName: finalRoomName, sessionID: resolvedRoomID)
+        recordRoomUserInteraction(
+            paneID: createdPaneID,
+            sessionName: finalRoomName,
+            sessionID: resolvedRoomID,
+            paneUUID: captured?.identity.paneID
+        )
         await connectedViewerManager?.pushSessionStateToAll()
 
         return ArchivedAgentLaunchResult(

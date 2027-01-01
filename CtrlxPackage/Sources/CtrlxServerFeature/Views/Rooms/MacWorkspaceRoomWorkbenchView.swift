@@ -220,6 +220,7 @@
                             Button {
                                 onUserNavigation?()
                                 workbenchState.select(route.agentID)
+                                recordLocalRouteInteraction(route)
                             } label: {
                                 HStack(spacing: 6) {
                                     Circle()
@@ -292,6 +293,7 @@
                             } else if let target = activeRoute {
                                 workbenchState.toggleSplit(for: target.agentID, in: routes)
                             }
+                            recordFocusedLocalRouteInteraction(in: routes)
                         } label: {
                             (workbenchState.isSplit ? Symbols.rectangleSplit2x1Fill : Symbols.rectangleSplit2x1).image
                                 .font(.caption)
@@ -352,6 +354,7 @@
                 let isRight = workbenchState.isSplit && workbenchState.resolvedRight(in: routes)?.agentID == route.agentID
                 Button {
                     workbenchState.toggleSplit(for: route.agentID, in: routes)
+                    recordFocusedLocalRouteInteraction(in: routes)
                 } label: {
                     Label(isRight ? "Close Split" : "Open in Right Split", symbol: .rectangleSplit2x1)
                 }
@@ -474,11 +477,11 @@
                     let totalWidth = proxy.size.width
                     let leftWidth = max(0, totalWidth * workbenchState.splitRatio - SplitLayout.dividerWidth / 2)
                     HStack(spacing: 0) {
-                        paneHostContainer(route: left, side: .left)
+                        paneHostContainer(route: left, side: .left, routes: routes)
                             .frame(width: leftWidth)
                             .frame(maxHeight: .infinity)
                         splitDivider(totalWidth: totalWidth)
-                        paneHostContainer(route: right, side: .right)
+                        paneHostContainer(route: right, side: .right, routes: routes)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
@@ -488,7 +491,11 @@
             }
         }
 
-        private func paneHostContainer(route: WorkspaceRoomPaneRoute, side: WorkspaceRoomWorkbenchState.SplitSide) -> some View {
+        private func paneHostContainer(
+            route: WorkspaceRoomPaneRoute,
+            side: WorkspaceRoomWorkbenchState.SplitSide,
+            routes: [WorkspaceRoomPaneRoute]
+        ) -> some View {
             let isFocused = workbenchState.focusedSide == side
             return VStack(spacing: 0) {
                 HStack(spacing: 6) {
@@ -506,6 +513,7 @@
                     if side == .right {
                         Button {
                             workbenchState.closeSplit()
+                            recordFocusedLocalRouteInteraction(in: routes)
                         } label: {
                             Symbols.xmark.image
                                 .font(.caption2)
@@ -520,6 +528,7 @@
                 .onTapGesture {
                     onUserNavigation?()
                     workbenchState.focusedSide = side
+                    recordLocalRouteInteraction(route)
                 }
 
                 Divider()
@@ -529,8 +538,22 @@
                     .simultaneousGesture(TapGesture().onEnded {
                         onUserNavigation?()
                         workbenchState.focusedSide = side
+                        recordLocalRouteInteraction(route)
                     })
             }
+        }
+
+        private func recordFocusedLocalRouteInteraction(in routes: [WorkspaceRoomPaneRoute]) {
+            guard let focused = workbenchState.activeRoute(in: routes) else { return }
+            recordLocalRouteInteraction(focused)
+        }
+
+        private func recordLocalRouteInteraction(_ route: WorkspaceRoomPaneRoute) {
+            guard route.host == .local, route.isOnline, let paneID = route.tmuxPaneID else { return }
+            coordinator.recordLocalPaneBrowsingInteraction(
+                paneID: paneID,
+                paneUUID: route.agentID.paneID
+            )
         }
 
         @ViewBuilder

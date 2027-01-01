@@ -47,13 +47,26 @@ package extension AppCoordinator {
         )
     }
 
-    func recordRoomUserInteraction(paneID: String, sessionName: String? = nil, sessionID: UUID? = nil) {
+    /// Records per-pane browsing recency (e.g. clicking a Mac Room tab or split pane)
+    /// without mutating session-level `lastUserInteractionAt` or Recent Room ordering.
+    func recordLocalPaneBrowsingInteraction(paneID: String, paneUUID: UUID?) {
+        windowManager.recordPaneUserInteraction(paneID: paneID, paneUUID: paneUUID)
+    }
+
+    func recordRoomUserInteraction(
+        paneID: String,
+        sessionName: String? = nil,
+        sessionID: UUID? = nil,
+        paneUUID: UUID? = nil
+    ) {
         if let pane = tmuxService.panes.first(where: { $0.paneId == paneID && !$0.sessionName.isEmpty }) {
             let resolvedID = sessionID ?? pane.workspaceIdentity?.sessionID
             recordLivePaneUserInteraction(
                 sessionName: pane.sessionName,
                 sessionID: resolvedID,
-                orbieHostID: pane.orbieHostID
+                orbieHostID: pane.orbieHostID,
+                paneID: paneID,
+                paneUUID: paneUUID ?? pane.workspaceIdentity?.paneID
             )
             return
         }
@@ -62,19 +75,34 @@ package extension AppCoordinator {
             recordLivePaneUserInteraction(
                 sessionName: pane.sessionName,
                 sessionID: resolvedID,
-                orbieHostID: pane.orbieHostID
+                orbieHostID: pane.orbieHostID,
+                paneID: paneID,
+                paneUUID: paneUUID ?? pane.workspaceIdentity?.paneID
             )
             return
         }
         if let sessionName, !sessionName.isEmpty {
-            recordRoomUserInteraction(sessionName: sessionName, sessionID: sessionID)
+            let resolvedID = sessionID
+                ?? resourceRooms.sessions.first(where: { $0.name == sessionName })?.id
+            let isOrbie = isOrbieResourceRoom(id: resolvedID, name: sessionName)
+            windowManager.recordUserInteraction(
+                sessionName: sessionName,
+                sessionID: resolvedID,
+                isOrbie: isOrbie,
+                paneID: paneID,
+                paneUUID: paneUUID
+            )
         } else if let sessionID {
             let resource = resourceRooms.sessions.first { $0.id == sessionID }
             windowManager.recordUserInteraction(
                 sessionName: resource?.name ?? "",
                 sessionID: sessionID,
-                isOrbie: resource?.orbieHostID != nil
+                isOrbie: resource?.orbieHostID != nil,
+                paneID: paneID,
+                paneUUID: paneUUID
             )
+        } else if let paneUUID {
+            windowManager.recordPaneUserInteraction(paneID: paneID, paneUUID: paneUUID)
         }
     }
 
@@ -96,38 +124,63 @@ package extension AppCoordinator {
     }
 
     /// Coalesces off-hot-path tmux ownership probes per target/identity/scope so
-    /// rapid typing does not fan out subprocesses while still capturing a move
-    /// that occurs while a prior probe is in flight.
+    /// rapid typing does not fan out subprocesses while preserving the exact
+    /// event timestamp captured when the interaction arrived.
     @discardableResult
     func scheduleTerminalTargetUserInteraction(
         target: String,
         expectedWorkspacePane: WorkspacePaneIdentity? = nil,
         scope: WorkspaceTerminalInputGuard.Scope = .pane
     ) -> Task<Void, Never> {
+        let interactionAt = windowManager.activityNow()
         let key = TerminalInteractionProbeKey(
             target: target,
             expectedWorkspacePane: expectedWorkspacePane,
             scope: scope
         )
         if let existing = terminalInteractionProbeTasks[key] {
-            pendingTerminalInteractionProbes.insert(key)
+            pendingTerminalInteractionProbes[key] = max(
+                pendingTerminalInteractionProbes[key] ?? .distantPast,
+                interactionAt
+            )
             return existing
         }
         let task = Task { @MainActor [weak self] in
+            var currentAt = interactionAt
             while let self {
                 await self.recordTerminalTargetUserInteraction(
                     target: key.target,
                     expectedWorkspacePane: key.expectedWorkspacePane,
-                    scope: key.scope
+                    scope: key.scope,
+                    at: currentAt
                 )
-                guard self.pendingTerminalInteractionProbes.remove(key) != nil else {
+                guard let nextAt = self.pendingTerminalInteractionProbes.removeValue(forKey: key) else {
                     self.terminalInteractionProbeTasks[key] = nil
                     return
                 }
+                currentAt = nextAt
             }
         }
         terminalInteractionProbeTasks[key] = task
         return task
+    }
+
+    /// Resolves whether a terminal command targets a specific pane (safe for per-pane
+    /// recency attribution) versus a window-wide target (`@N`) whose tmux active pane
+    /// may belong to a different Agent in a multi-pane window.
+    nonisolated static func attributedInteractionPane(
+        target: String,
+        scope: WorkspaceTerminalInputGuard.Scope,
+        expectedWorkspacePane: WorkspacePaneIdentity?,
+        room: TmuxService.TerminalInteractionRoom
+    ) -> (paneID: String?, paneUUID: UUID?) {
+        let targetsExplicitPane = scope == .pane
+            || (target.hasPrefix("%") && (room.paneID == nil || room.paneID == target))
+        guard targetsExplicitPane else { return (nil, nil) }
+        return (
+            paneID: room.paneID ?? (target.hasPrefix("%") ? target : nil),
+            paneUUID: room.paneUUID ?? (scope == .pane ? expectedWorkspacePane?.paneID : nil)
+        )
     }
 
     /// Queries tmux directly for the room that owns `target` (atomically guarded
@@ -136,9 +189,10 @@ package extension AppCoordinator {
     func recordTerminalTargetUserInteraction(
         target: String,
         expectedWorkspacePane: WorkspacePaneIdentity? = nil,
-        scope: WorkspaceTerminalInputGuard.Scope = .pane
+        scope: WorkspaceTerminalInputGuard.Scope = .pane,
+        at interactionAt: Date? = nil
     ) async {
-        let interactionAt = windowManager.activityNow()
+        let interactionAt = interactionAt ?? windowManager.activityNow()
         guard
             let room = await tmuxService.terminalInteractionRoom(
                 target: target,
@@ -147,10 +201,18 @@ package extension AppCoordinator {
             ) else {
             return
         }
+        let attributed = Self.attributedInteractionPane(
+            target: target,
+            scope: scope,
+            expectedWorkspacePane: expectedWorkspacePane,
+            room: room
+        )
         recordLivePaneUserInteraction(
             sessionName: room.sessionName,
             sessionID: room.sessionID,
             orbieHostID: room.orbieHostID,
+            paneID: attributed.paneID,
+            paneUUID: attributed.paneUUID,
             at: interactionAt
         )
     }
@@ -159,6 +221,8 @@ package extension AppCoordinator {
         sessionName: String,
         sessionID: UUID?,
         orbieHostID: UUID?,
+        paneID: String? = nil,
+        paneUUID: UUID? = nil,
         at now: Date? = nil
     ) {
         let isOrbie = orbieHostID != nil || isOrbieResourceRoom(id: sessionID, name: sessionName)
@@ -166,6 +230,8 @@ package extension AppCoordinator {
             sessionName: sessionName,
             sessionID: sessionID,
             isOrbie: isOrbie,
+            paneID: paneID,
+            paneUUID: paneUUID,
             at: now
         )
     }

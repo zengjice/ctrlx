@@ -912,6 +912,19 @@ public struct PaneState: Codable, Sendable, Identifiable {
     /// or App restarts. Drives cross-device Recent ordering alongside `lastAgentActivityAt`.
     public var lastUserInteractionAt: Date?
 
+    /// Latest Host-side per-pane user interaction timestamp in Unix milliseconds,
+    /// persisted by durable pane identity so rapid switches between Agents in the
+    /// same Room or Folder preserve sub-second ordering across `.iso8601` JSON
+    /// encoders and drive cross-device "most recently visited Agent" selection.
+    /// Omitted by older Hosts.
+    public var lastPaneInteractionAtMs: Int64?
+
+    /// Convenience `Date` view over `lastPaneInteractionAtMs`.
+    public var lastPaneInteractionAt: Date? {
+        get { lastPaneInteractionAtMs.map { Date(timeIntervalSince1970: Double($0) / 1_000) } }
+        set { lastPaneInteractionAtMs = newValue.map { Int64(($0.timeIntervalSince1970 * 1_000).rounded()) } }
+    }
+
     // MARK: - Terminal State
 
     /// Terminal title detected via OSC escape sequences
@@ -1093,6 +1106,7 @@ public struct PaneState: Codable, Sendable, Identifiable {
         customEmoji: String? = nil,
         isPinned: Bool? = nil,
         lastUserInteractionAt: Date? = nil,
+        lastPaneInteractionAt: Date? = nil,
         terminalTitle: String? = nil,
         gitBranch: String? = nil,
         gitWorktreePath: String? = nil,
@@ -1137,6 +1151,7 @@ public struct PaneState: Codable, Sendable, Identifiable {
         self.customEmoji = customEmoji
         self.isPinned = isPinned
         self.lastUserInteractionAt = lastUserInteractionAt
+        self.lastPaneInteractionAtMs = lastPaneInteractionAt.map { Int64(($0.timeIntervalSince1970 * 1_000).rounded()) }
         self.terminalTitle = terminalTitle
         self.gitBranch = gitBranch
         self.gitWorktreePath = gitWorktreePath

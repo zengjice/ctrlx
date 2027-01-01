@@ -9,6 +9,14 @@
         let openNotes: (Bool) -> Void
     }
 
+    struct UnifiedRoomTabsOverride {
+        let roomID: UUID
+        let routes: [WorkspaceRoomPaneRoute]
+        let activeAgentID: AgentID?
+        let panesByAgentID: [AgentID: PaneState]
+        let onSelectAgent: (AgentID) -> Void
+    }
+
     struct CreatedWorkspacePaneReceipt: Sendable {
         let paneID: String
         let sessionName: String
@@ -29,6 +37,7 @@
         var scopedWorkspaceRoomID: UUID?
         var scopedAgentID: AgentID?
         var unifiedNotesOverride: UnifiedRoomNotesOverride?
+        var unifiedTabsOverride: UnifiedRoomTabsOverride?
         @Environment(RoomStore.self) private var roomStore
         @Environment(WorkspaceRoomStore.self) private var workspaceRoomStore: WorkspaceRoomStore?
         @State private var pendingMove: MoveAgentTab?
@@ -54,7 +63,8 @@
             scopedPaneID: String? = nil,
             scopedWorkspaceRoomID: UUID? = nil,
             scopedAgentID: AgentID? = nil,
-            unifiedNotesOverride: UnifiedRoomNotesOverride? = nil
+            unifiedNotesOverride: UnifiedRoomNotesOverride? = nil,
+            unifiedTabsOverride: UnifiedRoomTabsOverride? = nil
         ) {
             self.destination = destination
             self.onMoved = onMoved
@@ -64,6 +74,7 @@
             self.scopedWorkspaceRoomID = scopedWorkspaceRoomID
             self.scopedAgentID = scopedAgentID
             self.unifiedNotesOverride = unifiedNotesOverride
+            self.unifiedTabsOverride = unifiedTabsOverride
             self._initialSessionFit = initialSessionFit
             self.automaticallyFitOnEntry = automaticallyFitOnEntry
             self._initialPaneSelection = State(initialValue: .init(paneID: destination.paneSelection?.paneID))
@@ -147,7 +158,8 @@
                         scopedPaneID: scopedPaneID,
                         scopedWorkspaceRoomID: scopedWorkspaceRoomID,
                         scopedAgentID: scopedAgentID,
-                        unifiedNotesOverride: unifiedNotesOverride
+                        unifiedNotesOverride: unifiedNotesOverride,
+                        unifiedTabsOverride: unifiedTabsOverride
                     )
                     .id(workspace.recoveryID)
                 } else {

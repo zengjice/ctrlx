@@ -1207,6 +1207,24 @@ final public class WorkspaceRoomStore {
         pendingBinds.removeAll { $0.roomID == id }
     }
 
+    /// Captures the Room ownership of an Agent at the moment a move/remove action
+    /// or `New Room…` dialog begins, so concurrent cross-device moves cannot be
+    /// silently overwritten when the action completes.
+    public struct ExpectedMemberSource: Equatable, Sendable {
+        public let roomID: UUID?
+        public let revision: Int?
+
+        public init(roomID: UUID?, revision: Int?) {
+            self.roomID = roomID
+            self.revision = revision
+        }
+    }
+
+    public func captureExpectedSource(for agentID: AgentID) -> ExpectedMemberSource {
+        let current = snapshot.room(containing: agentID)
+        return ExpectedMemberSource(roomID: current?.id, revision: current?.revision)
+    }
+
     /// Atomically assigns or moves `(hostID, paneID)` to `targetRoomID` (or `nil` to unassign),
     /// checking expected source/target revisions when supplied.
     public func assignMember(
@@ -1215,18 +1233,43 @@ final public class WorkspaceRoomStore {
         to targetRoomID: UUID?,
         sortOrder: Int? = nil,
         enforceCurrentSource: Bool = true,
+        expectedSource: ExpectedMemberSource? = nil,
         expectedSourceGeneration: UInt64? = nil
     ) async throws {
         let agentID = AgentID(hostID: hostID, paneID: paneID)
         let currentSource = snapshot.room(containing: agentID)
+        let sourceRoomID: UUID?
+        let sourceRevision: Int?
+        let hasExpectedSource: Bool
+        if let expectedSource {
+            guard currentSource?.id == expectedSource.roomID else {
+                throw WorkspaceRoomError(
+                    code: .conflict,
+                    message: "This Agent was moved to another Room on another device."
+                )
+            }
+            if expectedSource.roomID != nil, let expectedRevision = expectedSource.revision, currentSource?.revision != expectedRevision {
+                throw WorkspaceRoomError(
+                    code: .conflict,
+                    message: "This Agent’s Room changed on another device. Try again."
+                )
+            }
+            sourceRoomID = expectedSource.roomID
+            sourceRevision = expectedSource.revision
+            hasExpectedSource = true
+        } else {
+            sourceRoomID = currentSource?.id
+            sourceRevision = currentSource?.revision
+            hasExpectedSource = enforceCurrentSource
+        }
         let targetRoom = targetRoomID.flatMap { snapshot.room(id: $0) }
         let request = AssignWorkspaceRoomMemberRequest(
             hostID: hostID,
             paneID: paneID,
             targetRoomID: targetRoomID,
-            expectedSourceRoomID: currentSource?.id,
-            hasExpectedSourceRoom: enforceCurrentSource,
-            expectedSourceRevision: currentSource?.revision,
+            expectedSourceRoomID: sourceRoomID,
+            hasExpectedSourceRoom: hasExpectedSource,
+            expectedSourceRevision: sourceRevision,
             expectedTargetRevision: targetRoom?.revision,
             sortOrder: sortOrder
         )
@@ -1236,6 +1279,52 @@ final public class WorkspaceRoomStore {
             expectedSourceGeneration: expectedSourceGeneration
         )
         pendingBinds.removeAll { $0.hostID == hostID && $0.paneID == paneID }
+    }
+
+    /// Creates a new Room and moves `(hostID, paneID)` into it only if the Agent still
+    /// belongs to `expectedSource` both before Room creation and during assignment.
+    @discardableResult
+    public func createRoomAndAssignMember(
+        name: String,
+        hostID: UUID,
+        paneID: UUID,
+        expectedSource: ExpectedMemberSource
+    ) async throws -> WorkspaceRoom {
+        let agentID = AgentID(hostID: hostID, paneID: paneID)
+        let currentSource = snapshot.room(containing: agentID)
+        guard currentSource?.id == expectedSource.roomID else {
+            throw WorkspaceRoomError(
+                code: .conflict,
+                message: "This Agent was moved to another Room on another device."
+            )
+        }
+        if expectedSource.roomID != nil, let expectedRevision = expectedSource.revision, currentSource?.revision != expectedRevision {
+            throw WorkspaceRoomError(
+                code: .conflict,
+                message: "This Agent’s Room changed on another device. Try again."
+            )
+        }
+        let created = try await createRoom(name: name)
+        do {
+            try await assignMember(
+                hostID: hostID,
+                paneID: paneID,
+                to: created.id,
+                expectedSource: expectedSource
+            )
+        } catch let error as WorkspaceRoomError {
+            throw WorkspaceRoomError(
+                code: error.code,
+                message: "Created “\(created.name)”, but moving the Agent failed: \(error.message)",
+                isBeforeSend: error.isBeforeSend
+            )
+        } catch {
+            throw WorkspaceRoomError(
+                code: .unavailable,
+                message: "Created “\(created.name)”, but moving the Agent failed: \(error.localizedDescription)"
+            )
+        }
+        return created
     }
 
     public func reorderRooms(_ orderedIDs: [UUID]) async throws {

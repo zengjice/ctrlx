@@ -26,6 +26,7 @@
         let scopedWorkspaceRoomID: UUID?
         let scopedAgentID: AgentID?
         let unifiedNotesOverride: UnifiedRoomNotesOverride?
+        let unifiedTabsOverride: UnifiedRoomTabsOverride?
         @Binding private var initialPaneSelection: InitialPaneSelection
 
         @Environment(RoomStore.self) private var roomStore
@@ -114,7 +115,7 @@
         @State private var pendingFilesRequest: FilesOpenRequest?
         @State private var pendingBrowserDownload: String?
         @State private var pendingResourceRequest: ResourceOpenRequest?
-        @State private var pendingFilesCloseID: UUID?
+        @State private var pendingFilesClose: PendingHostFilesClose?
         @State private var pendingBrowserLink: TerminalBrowserLinkRequest?
         @State private var browserSelection = IOSHostTabSelection()
         @State private var simulatorSelection = IOSHostTabSelection()
@@ -128,6 +129,7 @@
         @State private var showsWindowTabs = false
         @State private var windowTabsArePresented = false
         @State private var pendingWindowTabAction: WindowTabAction?
+        @State private var pendingRoomAgentSelection: AgentID?
         @State private var terminalContentHeight: CGFloat?
         @State private var terminalHeightWhileShowingTabPanel: CGFloat?
 
@@ -248,14 +250,15 @@
             scopedPaneID: String? = nil,
             scopedWorkspaceRoomID: UUID? = nil,
             scopedAgentID: AgentID? = nil,
-            unifiedNotesOverride: UnifiedRoomNotesOverride? = nil
+            unifiedNotesOverride: UnifiedRoomNotesOverride? = nil,
+            unifiedTabsOverride: UnifiedRoomTabsOverride? = nil
         ) {
             self.sessionName = sessionName
             self.hostId = hostId
             self.relayClient = relayClient
             self.settings = settings
             self.fileWorkspace = fileWorkspace
-            let restoresTerminal = !initialPaneSelection.wrappedValue.isPending
+            let restoresTerminal = !initialPaneSelection.wrappedValue.isPending && restoresSelection
             self._selectedWindowId = State(initialValue: restoresTerminal ? fileWorkspace.restoredWindowID : nil)
             self._activePaneId = State(initialValue: restoresTerminal ? fileWorkspace.restoredPaneID : nil)
             self._initialSessionFit = initialSessionFit
@@ -269,6 +272,7 @@
             self.scopedWorkspaceRoomID = scopedWorkspaceRoomID
             self.scopedAgentID = scopedAgentID
             self.unifiedNotesOverride = unifiedNotesOverride
+            self.unifiedTabsOverride = unifiedTabsOverride
             self._initialPaneSelection = initialPaneSelection
             self._isKeyboardActive = State(initialValue: settings.showTerminalKeyboardOnEntry)
         }
@@ -877,6 +881,46 @@
             fileWorkspace.save()
         }
 
+        private var activeTerminalAgentID: AgentID? {
+            IOSFolderVisitRecordingPolicy.activeAgentID(
+                scopedPaneID: scopedPaneID,
+                terminalIsVisible: terminalIsVisible,
+                hasPendingInitialPaneSelection: initialPaneSelection.isPending,
+                activePaneID: activePaneId,
+                hostUUID: roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
+                windows: sessionWindows
+            )
+        }
+
+        private struct HostFilesCloseSelectionState: Equatable {
+            let selectedFileID: UUID?
+            let hasOtherResourceOverlay: Bool
+            let liveFileTabIDs: Set<UUID>
+        }
+
+        private var hostFilesCloseSelectionState: HostFilesCloseSelectionState {
+            HostFilesCloseSelectionState(
+                selectedFileID: fileWorkspace.selectedID,
+                hasOtherResourceOverlay: browserSelection.selectedID != nil || simulatorSelection.selectedID != nil,
+                liveFileTabIDs: Set(fileWorkspace.tabs.map(\.id))
+            )
+        }
+
+        private func recordScopedAgentVisitOnResourceClose(
+            wasSelectedBeforeClose: Bool,
+            closeSucceeded: Bool
+        ) {
+            if
+                let agentID = IOSScopedAgentResourceReturnPolicy.agentIDToRecordAfterUserResourceClose(
+                    scopedAgentID: scopedAgentID,
+                    wasSelectedBeforeClose: wasSelectedBeforeClose,
+                    closeSucceeded: closeSucceeded,
+                    terminalIsVisibleAfterClose: terminalIsVisible
+                ) {
+                settings.recordAgentVisit(agentID)
+            }
+        }
+
         private func saveRecoverySelection() {
             fileWorkspaces.recordSelection(workspace: fileWorkspace, window: window, paneID: activePaneId)
         }
@@ -995,15 +1039,24 @@
                         pendingFilesRequest = nil
                     }
                 }
-                .task(id: pendingFilesCloseID) {
-                    guard let id = pendingFilesCloseID else { return }
+                .task(id: pendingFilesClose?.tabID) {
+                    guard let pending = pendingFilesClose else { return }
+                    let id = pending.tabID
                     do {
                         try await HostFileTabClient.close(connection: connectionManager.connection(for: hostId), id: id)
+                        try Task.checkCancellation()
                         fileWorkspace.close(id)
+                        if
+                            pendingFilesClose?.tabID == id,
+                            let agentID = pendingFilesClose?.agentIDToRecordOnCloseSucceeded(
+                                terminalIsVisible: terminalIsVisible
+                            ) {
+                            settings.recordAgentVisit(agentID)
+                        }
                     } catch is CancellationError { }
                     catch { commandError = error.localizedDescription }
-                    if pendingFilesCloseID == id {
-                        pendingFilesCloseID = nil
+                    if pendingFilesClose?.tabID == id {
+                        pendingFilesClose = nil
                     }
                 }
                 .environment(\.openTerminalBrowserLink) { request in pendingBrowserLink = request }
@@ -1050,6 +1103,13 @@
                 }
                 .onChange(of: fileWorkspace.recoverySnapshots) { _, _ in saveFileWorkspace() }
                 .onChange(of: fileWorkspace.selectedID) { _, _ in saveFileWorkspace() }
+                .onChange(of: hostFilesCloseSelectionState) { _, state in
+                    pendingFilesClose?.observeSelection(
+                        selectedFileID: state.selectedFileID,
+                        hasOtherResourceOverlay: state.hasOtherResourceOverlay,
+                        liveFileTabIDs: state.liveFileTabIDs
+                    )
+                }
                 .onChange(of: selectedGroupTab, initial: true) { _, selection in
                     if let selection {
                         fileWorkspace.lastSelectedGroupTabs[selection.group] = selection.tab
@@ -1057,12 +1117,20 @@
                 }
                 .onChange(of: relayClient.simulatorTabs) { _, _ in
                     let shouldFit = simulatorSelection.syncTabs(Set(roomSimulators.map(\.id)))
+                    recordScopedAgentVisitOnResourceClose(
+                        wasSelectedBeforeClose: shouldFit,
+                        closeSucceeded: shouldFit
+                    )
                     if shouldFit, terminalIsVisible, relayClient.isHostConnected, scenePhase == .active {
                         requestAutomaticTabFit()
                     }
                 }
                 .onChange(of: relayClient.browserTabs) { _, _ in
                     let shouldFit = browserSelection.syncTabs(Set(roomBrowsers.map(\.id)))
+                    recordScopedAgentVisitOnResourceClose(
+                        wasSelectedBeforeClose: shouldFit,
+                        closeSucceeded: shouldFit
+                    )
                     if shouldFit, terminalIsVisible, relayClient.isHostConnected, scenePhase == .active {
                         requestAutomaticTabFit()
                     }
@@ -1168,7 +1236,13 @@
                                 let pane = window.panes.first else { return nil }
                             return relayClient.workspaceInputState.agentTabMoveOptions(for: pane)
                         },
-                        resolvedHostUUID: roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID
+                        resolvedHostUUID: roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
+                        unifiedRoomTabs: unifiedTabsOverride,
+                        onSelectRoomAgent: { agentID in
+                            if pendingRoomAgentSelection == nil {
+                                pendingRoomAgentSelection = agentID
+                            }
+                        }
                     )
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
@@ -1535,6 +1609,11 @@
                         _ = applyPendingArchivedLaunchFocus(target)
                     }
                 }
+                .onChange(of: activeTerminalAgentID, initial: true) { _, newAgentID in
+                    if let newAgentID {
+                        settings.recordAgentVisit(newAgentID)
+                    }
+                }
         }
 
         private var terminalLifecycleContent: some View {
@@ -1607,6 +1686,7 @@
                     if !relayClient.isHostConnected {
                         pendingResourceRequest = nil
                         pendingBrowserLink = nil
+                        pendingFilesClose = nil
                         browserSelection.cancelPendingCloses()
                         simulatorSelection.cancelPendingCloses()
                         cancelCreationFollowUp()
@@ -1636,6 +1716,7 @@
                     }
                     if scenePhase != .active {
                         pendingResourceRequest = nil
+                        pendingFilesClose = nil
                         browserSelection.cancelPendingCloses()
                         simulatorSelection.cancelPendingCloses()
                         annotationHandoff.cancel()
@@ -1655,6 +1736,7 @@
                     noteTerminalWorkspaceLifetime.deactivate()
                     // A delayed creation reply must not redirect a later visit.
                     cancelCreationFollowUp()
+                    pendingFilesClose = nil
                     browserSelection.cancelPendingCloses()
                     simulatorSelection.cancelPendingCloses()
                     automaticTabFit.cancel()
@@ -1879,7 +1961,7 @@
             switch tab {
             case let .file(id):
                 guard let file = fileWorkspace.tabs.first(where: { $0.id == id }) else { return false }
-                return pendingFilesCloseID == nil && (file.hostTab == nil || relayClient.isHostConnected)
+                return pendingFilesClose == nil && (file.hostTab == nil || relayClient.isHostConnected)
             case let .browser(id):
                 return relayClient.isHostConnected && !browserSelection.isClosing(id)
             case let .simulator(id):
@@ -2189,6 +2271,7 @@
         private func openWindowTabs() {
             guard !showsTabPanel else { return }
             pendingWindowTabAction = nil
+            pendingRoomAgentSelection = nil
             // The sheet can hide the keyboard. Keep that space from shifting the bottom-aligned terminal behind it.
             terminalHeightWhileShowingTabPanel = terminalIsVisible ? terminalContentHeight : nil
             windowTabsArePresented = true
@@ -2271,12 +2354,16 @@
             releaseTabPanelViewport()
             let action = pendingWindowTabAction
             pendingWindowTabAction = nil
-            if let action {
+            let selectedRoomAgent = pendingRoomAgentSelection
+            pendingRoomAgentSelection = nil
+            if let selectedRoomAgent {
+                unifiedTabsOverride?.onSelectAgent(selectedRoomAgent)
+            } else if let action {
                 performWindowTabAction(action)
             }
             // Keep the previous terminal covered until the selected tab takes over.
             windowTabsArePresented = false
-            if action == nil {
+            if action == nil, selectedRoomAgent == nil {
                 fitTerminalIfReady()
             }
         }
@@ -2408,16 +2495,34 @@
                 fileWorkspace.selectedID = id
             case let .closeFiles(id):
                 guard canCloseLinkedTab(.file(id)) else { return }
-                if
-                    id == fileWorkspace.selectedID,
-                    let sourcePaneID = fileWorkspace.selected?.sourcePaneID,
-                    let sourceWindow = sessionWindows.first(where: { $0.panes.contains { $0.paneId == sourcePaneID } }) {
-                    selectTerminalWindow(sourceWindow, preferredPaneID: sourcePaneID)
-                }
-                if fileWorkspace.tabs.first(where: { $0.id == id })?.hostTab != nil {
-                    pendingFilesCloseID = id
+                let wasSelected = fileWorkspace.selectedID == id && !terminalIsVisible
+                let isHostTab = fileWorkspace.tabs.first(where: { $0.id == id })?.hostTab != nil
+                if isHostTab {
+                    if
+                        scopedPaneID == nil,
+                        id == fileWorkspace.selectedID,
+                        let sourcePaneID = fileWorkspace.selected?.sourcePaneID,
+                        let sourceWindow = sessionWindows.first(where: { $0.panes.contains { $0.paneId == sourcePaneID } }) {
+                        selectTerminalWindow(sourceWindow, preferredPaneID: sourcePaneID)
+                    }
+                    pendingFilesClose = PendingHostFilesClose(
+                        tabID: id,
+                        scopedAgentID: scopedAgentID,
+                        wasSelectedWhenInitiated: wasSelected
+                    )
                 } else {
+                    if
+                        id == fileWorkspace.selectedID,
+                        let sourcePaneID = fileWorkspace.selected?.sourcePaneID,
+                        let sourceWindow = sessionWindows.first(where: { $0.panes.contains { $0.paneId == sourcePaneID } }) {
+                        selectTerminalWindow(sourceWindow, preferredPaneID: sourcePaneID)
+                    }
+                    let stillSelected = fileWorkspace.selectedID == id && !terminalIsVisible
                     fileWorkspace.close(id)
+                    recordScopedAgentVisitOnResourceClose(
+                        wasSelectedBeforeClose: stillSelected,
+                        closeSucceeded: true
+                    )
                 }
             case .newTerminal:
                 browserSelection.selectedID = nil
@@ -2514,6 +2619,7 @@
         }
 
         private func selectTerminalWindow(_ target: TmuxWindow, preferredPaneID: String? = nil) {
+            let wasShowingResourceOverlay = !terminalIsVisible
             initialPaneSelection.cancel()
             _ = PushNotificationService.shared.consumePendingDeepLink()
             pendingSimulatorRequest = nil
@@ -2528,6 +2634,16 @@
                 in: target.panes.map(\.paneId), focusedPaneID: preferredPaneID, activePaneID: target.activePane?.paneId
             )
             requestAutomaticTabFit(windowID: target.stableId)
+            if scopedPaneID != nil {
+                // Inside a unified Room, `sessionWindows` isolates a single Agent pane
+                // that may share its physical tmux window (`@1`) with another member.
+                // Returning from a resource overlay must not emit a window-wide
+                // `.selectTmuxWindow` command; record this scoped Agent's visit directly.
+                if wasShowingResourceOverlay, let scopedAgentID {
+                    settings.recordAgentVisit(scopedAgentID)
+                }
+                return
+            }
             if relayClient.isHostConnected {
                 let binding = relayClient.workspaceInputState.windowBinding(target: target.stableId)
                 Task { await sendCommand(.selectTmuxWindow, paneId: target.stableId, inputBinding: binding) }
@@ -2952,6 +3068,22 @@
                 selectTopLevel(first)
             }
             guard !fileWorkspace.hasPendingTerminalSelection else { return }
+            if
+                scopedPaneID == nil,
+                !restoresSelection,
+                selectedWindowId == nil,
+                windowCreation.paneID == nil,
+                let preferred = IOSFolderEntrySelection.preferredTarget(
+                    in: sessionWindows,
+                    hostUUID: roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
+                    restoredWindowID: fileWorkspace.restoredWindowID,
+                    restoredPaneID: fileWorkspace.restoredPaneID,
+                    localVisit: settings.lastVisitedAgent
+                ) {
+                selectedWindowId = preferred.windowId
+                activePaneId = preferred.paneId
+                return
+            }
             if
                 let restored = fileWorkspace.restoredWindowID,
                 selectedWindowId == nil || (selectedWindowId == restored && activePaneId == nil),
