@@ -36,6 +36,11 @@ package actor AgentWorkflowService {
     package nonisolated let delegatedRuntime: AgentWorkflowDelegatedRuntime?
     package nonisolated let remotePeerClient: RemoteWorkflowPeerClient?
     package nonisolated let verifyRoomMembership: (@Sendable (_ roomID: UUID, _ members: [WorkspaceRoomMember]) async throws -> Void)?
+    /// Local single-Host Room membership verifier (D1/D6): allows offline cached Room snapshots
+    /// for existing confirmed members while still rejecting ungrouped Agents, returning the Room's
+    /// display name for `AgentWorkflowRun.roomName`.
+    package nonisolated let verifyLocalRoomMembership: (@Sendable (_ roomID: UUID, _ members: [WorkspaceRoomMember]) async throws -> String?)?
+    package nonisolated let roomDisplayName: (@Sendable (_ roomID: UUID) async -> String?)?
     package nonisolated let roomCatalogProvider: (@Sendable (_ roomID: UUID) async throws -> AgentWorkflowRoomCatalog)?
     package nonisolated let hostDisplayNames: @Sendable () async -> [UUID: String]
     private var releasedReservationRunIDs: Set<UUID> = []
@@ -52,7 +57,9 @@ package actor AgentWorkflowService {
     /// behind an already-dispatched `releaseReservation` instead of overtaking it (#8a/#8b).
     private var inFlightRemoteReleases: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     private var inFlightRecycles: Set<UUID> = []
-    private var refreshing: Task<[AgentRuntimeCatalog.SnapshotEntry], Error>?
+    private var refreshing: (generation: UInt64, task: Task<[AgentRuntimeCatalog.SnapshotEntry], Error>)?
+    private var nextRefreshGeneration: UInt64 = 0
+    private var onWaitingForStaleRefresh: (@Sendable () -> Void)?
     private var monitoring: Task<Void, Never>?
     private struct IdleObservation: Equatable {
         package let turnID: String?
@@ -106,6 +113,8 @@ package actor AgentWorkflowService {
         delegatedRuntime: AgentWorkflowDelegatedRuntime? = nil,
         remotePeerClient: RemoteWorkflowPeerClient? = nil,
         verifyRoomMembership: (@Sendable (_ roomID: UUID, _ members: [WorkspaceRoomMember]) async throws -> Void)? = nil,
+        verifyLocalRoomMembership: (@Sendable (_ roomID: UUID, _ members: [WorkspaceRoomMember]) async throws -> String?)? = nil,
+        roomDisplayName: (@Sendable (_ roomID: UUID) async -> String?)? = nil,
         roomCatalogProvider: (@Sendable (_ roomID: UUID) async throws -> AgentWorkflowRoomCatalog)? = nil,
         hostDisplayNames: @escaping @Sendable () async -> [UUID: String] = { [:] },
         now: @escaping @Sendable () -> Date = { Date() },
@@ -139,6 +148,8 @@ package actor AgentWorkflowService {
         self.delegatedRuntime = delegatedRuntime
         self.remotePeerClient = remotePeerClient
         self.verifyRoomMembership = verifyRoomMembership
+        self.verifyLocalRoomMembership = verifyLocalRoomMembership
+        self.roomDisplayName = roomDisplayName
         self.roomCatalogProvider = roomCatalogProvider
         self.hostDisplayNames = hostDisplayNames
         self.now = now
@@ -391,9 +402,23 @@ package actor AgentWorkflowService {
                             && current.lastAgentActivityAt == sample.lastAgentActivityAt
                     }
                     do {
+                        var checkInLive = live
+                        if run.instances.count > 1 || run.definition.normalizedWorkingDirectoryInput != nil {
+                            _ = try await refreshParticipatingDirectoryContext(for: run)
+                            let refreshedArchive = try await store.snapshot()
+                            guard
+                                let refreshedRun = refreshedArchive.runs.first(where: { $0.id == run.id }),
+                                refreshedRun.status == .running,
+                                refreshedRun.controlRevision == run.controlRevision else {
+                                continue
+                            }
+                            if let updatedLive = refreshedArchive.instances.first(where: { bound.matchesBinding($0) }) {
+                                checkInLive = updatedLive
+                            }
+                        }
                         let outcome = try await performCheckIn(
                             invocation,
-                            live,
+                            checkInLive,
                             .init(
                                 silenceMinutes: minutes,
                                 isBackgroundWait: isBackgroundWait,
@@ -796,11 +821,11 @@ package actor AgentWorkflowService {
     /// Coalesce complete scans so a late scan cannot overwrite newer process
     /// evidence. A failed scan preserves the existing catalog and run bindings.
     @discardableResult
-    package func refreshInstancesCatalog() async throws -> [AgentWorkflowInstance] {
+    package func refreshInstancesCatalog(forceFresh: Bool = false) async throws -> [AgentWorkflowInstance] {
         do {
-            return try await refreshInstancesCatalogEntries().map(\.instance)
+            return try await refreshInstancesCatalogEntries(forceFresh: forceFresh).map(\.instance)
         } catch let changed as AgentWorkflowCatalogChanged where !changed.observedByPane.isEmpty {
-            return try await refreshInstancesCatalogEntries().map(\.instance)
+            return try await refreshInstancesCatalogEntries(forceFresh: forceFresh).map(\.instance)
         }
     }
 
@@ -817,41 +842,69 @@ package actor AgentWorkflowService {
         return ids
     }
 
+    package func setOnWaitingForStaleRefresh(_ hook: (@Sendable () -> Void)?) {
+        onWaitingForStaleRefresh = hook
+    }
+
     /// Returns reconciled instances paired atomically with the startup splash
     /// skeleton flag captured by the same scan, avoiding cache-interleaving races.
-    package func refreshInstancesCatalogEntries() async throws -> [AgentRuntimeCatalog.SnapshotEntry] {
-        if let refreshing {
-            return try await refreshing.value
-        }
-        let task = Task { [store, scan, onBusyPending] in
-            func scanAndReconcile() async throws -> [AgentRuntimeCatalog.SnapshotEntry] {
-                try Task.checkCancellation()
-                let previous = try await store.snapshot().instances
-                let observations = try await scan(previous)
-                try Task.checkCancellation()
-                let reconciled = try await store.reconcile(observations)
-                let busyPendingIDs = Self.busyPendingInvocationIDs(in: try await store.snapshot().runs)
-                if !busyPendingIDs.isEmpty {
-                    await onBusyPending(busyPendingIDs)
+    package func refreshInstancesCatalogEntries(forceFresh: Bool = false) async throws -> [AgentRuntimeCatalog.SnapshotEntry] {
+        let minGeneration: UInt64 = forceFresh ? nextRefreshGeneration &+ 1 : 0
+        while true {
+            try Task.checkCancellation()
+            if let active = refreshing {
+                if !forceFresh || active.generation >= minGeneration {
+                    return try await active.task.value
                 }
-                return reconciled.map { instance in
-                    let isSplash = instance.readiness == .ready && observations.contains {
-                        $0.matchesProcess(instance) && $0.readiness == .ready && $0.isStartupSplashSkeleton
+                onWaitingForStaleRefresh?()
+                _ = try? await active.task.value
+                continue
+            }
+            nextRefreshGeneration &+= 1
+            let generation = nextRefreshGeneration
+            let task = Task { [weak self, store, scan, onBusyPending] in
+                func scanAndReconcile() async throws -> [AgentRuntimeCatalog.SnapshotEntry] {
+                    try Task.checkCancellation()
+                    let previous = try await store.snapshot().instances
+                    let observations = try await scan(previous)
+                    try Task.checkCancellation()
+                    let reconciled = try await store.reconcile(observations)
+                    let busyPendingIDs = Self.busyPendingInvocationIDs(in: try await store.snapshot().runs)
+                    if !busyPendingIDs.isEmpty {
+                        await onBusyPending(busyPendingIDs)
                     }
-                    return AgentRuntimeCatalog.SnapshotEntry(instance: instance, isStartupSplashSkeleton: isSplash)
+                    return reconciled.map { instance in
+                        let isSplash = instance.readiness == .ready && observations.contains {
+                            $0.matchesProcess(instance) && $0.readiness == .ready && $0.isStartupSplashSkeleton
+                        }
+                        return AgentRuntimeCatalog.SnapshotEntry(instance: instance, isStartupSplashSkeleton: isSplash)
+                    }
+                }
+                do {
+                    let result: [AgentRuntimeCatalog.SnapshotEntry]
+                    do {
+                        result = try await scanAndReconcile()
+                    } catch let changed as AgentWorkflowCatalogChanged where changed.observedByPane.isEmpty {
+                        // A first receipt can bind the conversation while scanning.
+                        // Retry once from the confirmed identity; never patch readiness.
+                        result = try await scanAndReconcile()
+                    }
+                    await self?.clearRefreshing(generation: generation)
+                    return result
+                } catch {
+                    await self?.clearRefreshing(generation: generation)
+                    throw error
                 }
             }
-            do {
-                return try await scanAndReconcile()
-            } catch let changed as AgentWorkflowCatalogChanged where changed.observedByPane.isEmpty {
-                // A first receipt can bind the conversation while scanning.
-                // Retry once from the confirmed identity; never patch readiness.
-                return try await scanAndReconcile()
-            }
+            refreshing = (generation, task)
+            return try await task.value
         }
-        refreshing = task
-        defer { refreshing = nil }
-        return try await task.value
+    }
+
+    private func clearRefreshing(generation: UInt64) {
+        if refreshing?.generation == generation {
+            refreshing = nil
+        }
     }
 
     package func save(
@@ -859,31 +912,7 @@ package actor AgentWorkflowService {
         expectedRevision: Int?,
         clearWorkingDirectory: Bool? = nil
     ) async throws -> AgentWorkflowDefinition {
-        // #14: Enforce authoritative same-Room membership on `save` as well as `start`.
-        if let roomID = definition.roomID {
-            let archive = try await store.snapshot()
-            let pool = archive.allInstances
-            var membersToVerify: [WorkspaceRoomMember] = []
-            var seenAgentIDs: Set<AgentID> = []
-            for roleID in definition.agentInstanceIDs {
-                guard definition.agentLaunchSpecs?[roleID] == nil else { continue }
-                if let target = definition.agentTargets?[roleID] {
-                    if seenAgentIDs.insert(target.agentID).inserted {
-                        membersToVerify.append(WorkspaceRoomMember(hostID: target.hostID, paneID: target.agentID.paneID))
-                    }
-                } else if let instance = definition.instance(for: roleID, in: pool) {
-                    if seenAgentIDs.insert(instance.agentID).inserted {
-                        membersToVerify.append(WorkspaceRoomMember(hostID: instance.hostID, paneID: instance.workspacePane.paneID))
-                    }
-                }
-            }
-            if let verifyRoomMembership {
-                try await verifyRoomMembership(roomID, membersToVerify)
-            } else if membersToVerify.contains(where: { $0.hostID != store.hostID }) {
-                throw AgentWorkflowError("Authoritative Room membership verification is unavailable on this Coordinator Host.")
-            }
-        }
-        return try await store.saveDefinition(
+        try await store.saveDefinition(
             definition,
             expectedRevision: expectedRevision,
             clearWorkingDirectory: clearWorkingDirectory
@@ -983,6 +1012,9 @@ package actor AgentWorkflowService {
             ) {
             return existing
         }
+        guard startRoomID != nil else {
+            throw AgentWorkflowStartRejection("Choose a Room before starting this workflow.")
+        }
         // Run attachment and known-owner preflight BEFORE the final authoritative
         // directory snapshot so directory changes during slow preflight cannot bypass
         // confirmation or pin stale directories (R1).
@@ -1004,36 +1036,40 @@ package actor AgentWorkflowService {
         if let localHome = hostHomeDirectory() {
             homeDirectoriesByHostID[store.hostID] = localHome
         }
-        if let resolved = try? preSnapshot.resolvedStartDefinition(
+        let resolvedPre = try preSnapshot.resolvedStartDefinition(
             id: definitionID,
             expectedRevision: expectedRevision,
             presetOptions: presetOptions,
             startRoomID: startRoomID
-        ) {
-            let definition = try resolved.definition.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
-            roomIDForStart = definition.roomID
-            hasRoles = !definition.agentInstanceIDs.isEmpty
-            for participant in definition.agents where definition.agentInstanceIDs.contains(participant.id) {
-                guard definition.agentLaunchSpecs?[participant.id] == nil else { continue }
-                if let target = definition.agentTargets?[participant.id], target.hostID == store.hostID {
-                    try await checkInputOwner(target.agentID)
-                    checkedOwnerIDs.insert(target.agentID)
-                }
+        )
+        roomIDForStart = resolvedPre.normalizedStartRoomID
+        let preDefinition = try resolvedPre.definition.applyingRoleOverrides(
+            bindings: roleBindings,
+            launchSpecs: roleLaunchSpecs,
+            allowsCrossHost: true
+        )
+        hasRoles = !preDefinition.agentInstanceIDs.isEmpty
+        for participant in preDefinition.agents where preDefinition.agentInstanceIDs.contains(participant.id) {
+            guard preDefinition.agentLaunchSpecs?[participant.id] == nil else { continue }
+            if let target = preDefinition.agentTargets?[participant.id], target.hostID == store.hostID {
+                try await checkInputOwner(target.agentID)
+                checkedOwnerIDs.insert(target.agentID)
             }
-            if definition.agentLaunchSpecs?.isEmpty == false {
-                if hasRoles {
-                    _ = try await refreshInstancesCatalog()
-                }
-                let autoCreateSnapshot = try await store.snapshot()
-                autoCreateCapabilities = try await validateAutoCreateRoles(definition, autoCreateSnapshot.instances)
+        }
+        if preDefinition.agentLaunchSpecs?.isEmpty == false {
+            if hasRoles {
+                _ = try await refreshInstancesCatalog(forceFresh: true)
             }
+            let autoCreateSnapshot = try await store.snapshot()
+            autoCreateCapabilities = try await validateAutoCreateRoles(preDefinition, autoCreateSnapshot.instances)
         }
         var needsRoomDirs = false
         var remoteAgentIDsByHost: [UUID: [AgentID]] = [:]
+        var participatingRemoteHosts: Set<UUID> = []
         var roomMembersToVerify: [WorkspaceRoomMember] = []
         var remoteSessionDirectories: [AgentWorkflowSessionReference: String] = [:]
         if hasRoles {
-            _ = try await refreshInstancesCatalog()
+            _ = try await refreshInstancesCatalog(forceFresh: true)
             // Refresh participating remote Hosts for cross-Host Room workflows BEFORE membership & reservation.
             if let roomID = roomIDForStart {
                 let midSnapshot = try await store.snapshot()
@@ -1043,8 +1079,13 @@ package actor AgentWorkflowService {
                     presetOptions: presetOptions,
                     startRoomID: startRoomID
                 ) {
-                    let definition = try resolved.definition.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
+                    let definition = try resolved.definition.applyingRoleOverrides(
+                        bindings: roleBindings,
+                        launchSpecs: roleLaunchSpecs,
+                        allowsCrossHost: true
+                    )
                     let remoteHostIDs = Self.participatingRemoteHostIDs(in: definition, localHostID: store.hostID)
+                    participatingRemoteHosts.formUnion(remoteHostIDs)
                     if !remoteHostIDs.isEmpty {
                         guard let remotePeerClient else {
                             throw AgentWorkflowStartRejection("Cross-Host Room workflow execution is unavailable on this Coordinator Host.")
@@ -1063,7 +1104,8 @@ package actor AgentWorkflowService {
                             _ = try await store.reconcileRemote(
                                 hostID: remoteHostID,
                                 roomID: roomID,
-                                instances: response.instances ?? []
+                                instances: response.instances ?? [],
+                                homeDirectory: response.homeDirectory
                             )
                             if let home = response.homeDirectory, !home.isEmpty {
                                 homeDirectoriesByHostID[remoteHostID] = home
@@ -1088,15 +1130,19 @@ package actor AgentWorkflowService {
                 presetOptions: presetOptions,
                 startRoomID: startRoomID
             ) {
-                let definition = try resolved.definition.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
+                let definition = try resolved.definition.applyingRoleOverrides(
+                    bindings: roleBindings,
+                    launchSpecs: roleLaunchSpecs,
+                    allowsCrossHost: true
+                )
                 needsRoomDirs = Self.needsRoomSessionDirectories(definition)
-                let catalogPool = definition.roomID != nil ? postSnapshot.allInstances : postSnapshot.instances
+                participatingRemoteHosts.formUnion(Self.participatingRemoteHostIDs(in: definition, localHostID: store.hostID))
+                let catalogPool = !participatingRemoteHosts.isEmpty ? postSnapshot.allInstances : postSnapshot.instances
                 var localAgentIDs: Set<AgentID> = []
                 for participant in definition.agents where definition.agentInstanceIDs.contains(participant.id) {
                     if let spec = definition.agentLaunchSpecs?[participant.id] {
                         if spec.effectiveMode == .fork,
-                           case let .agent(forkTarget) = spec.forkSource,
-                           definition.roomID != nil {
+                           case let .agent(forkTarget) = spec.forkSource {
                             roomMembersToVerify.append(
                                 WorkspaceRoomMember(hostID: forkTarget.hostID, paneID: forkTarget.agentID.paneID)
                             )
@@ -1113,12 +1159,10 @@ package actor AgentWorkflowService {
                         } else {
                             remoteAgentIDsByHost[instance.hostID, default: []].append(instance.agentID)
                         }
-                        if definition.roomID != nil {
-                            roomMembersToVerify.append(
-                                WorkspaceRoomMember(hostID: instance.hostID, paneID: instance.workspacePane.paneID)
-                            )
-                        }
-                    } else if let target = definition.agentTargets?[participant.id], definition.roomID != nil {
+                        roomMembersToVerify.append(
+                            WorkspaceRoomMember(hostID: instance.hostID, paneID: instance.workspacePane.paneID)
+                        )
+                    } else if let target = definition.agentTargets?[participant.id] {
                         roomMembersToVerify.append(
                             WorkspaceRoomMember(hostID: target.hostID, paneID: target.agentID.paneID)
                         )
@@ -1132,13 +1176,42 @@ package actor AgentWorkflowService {
                 }
             }
             if checkedLegacyOwner {
-                _ = try await refreshInstancesCatalog()
+                _ = try await refreshInstancesCatalog(forceFresh: true)
             }
         }
-        // Fresh authoritative Room membership verification (rejects offline cache & stale/moved Agents).
-        // #15: Pre-commit deterministic rejections throw `AgentWorkflowStartRejection` so StartView clears `pendingStart`.
+        // D1/D6 Room membership verification:
+        // - Cross-Host runs require fresh authoritative Relay/Primary verification (rejects offline cache).
+        // - Single-Host local runs verify against the local/cached Room snapshot (offline read-only cache
+        //   permits existing confirmed members while still rejecting ungrouped Agents).
+        var resolvedRoomName: String?
         if let roomID = roomIDForStart {
-            if let verifyRoomMembership {
+            let isCrossHostStart = !participatingRemoteHosts.isEmpty || !remoteAgentIDsByHost.isEmpty
+            if isCrossHostStart {
+                if let verifyRoomMembership {
+                    do {
+                        try await verifyRoomMembership(roomID, roomMembersToVerify)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch let rejection as AgentWorkflowStartRejection {
+                        throw rejection
+                    } catch {
+                        throw AgentWorkflowStartRejection(error.localizedDescription)
+                    }
+                    resolvedRoomName = await roomDisplayName?(roomID)
+                } else {
+                    throw AgentWorkflowStartRejection("Authoritative Room membership verification is unavailable on this Coordinator Host.")
+                }
+            } else if let verifyLocalRoomMembership {
+                do {
+                    resolvedRoomName = try await verifyLocalRoomMembership(roomID, roomMembersToVerify)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let rejection as AgentWorkflowStartRejection {
+                    throw rejection
+                } catch {
+                    throw AgentWorkflowStartRejection(error.localizedDescription)
+                }
+            } else if let verifyRoomMembership {
                 do {
                     try await verifyRoomMembership(roomID, roomMembersToVerify)
                 } catch is CancellationError {
@@ -1148,8 +1221,9 @@ package actor AgentWorkflowService {
                 } catch {
                     throw AgentWorkflowStartRejection(error.localizedDescription)
                 }
-            } else if !remoteAgentIDsByHost.isEmpty {
-                throw AgentWorkflowStartRejection("Authoritative Room membership verification is unavailable on this Coordinator Host.")
+                resolvedRoomName = await roomDisplayName?(roomID)
+            } else {
+                resolvedRoomName = await roomDisplayName?(roomID)
             }
         }
         let currentPaneSnapshot: AgentWorkflowLivePaneSnapshot = if needsRoomDirs {
@@ -1211,7 +1285,8 @@ package actor AgentWorkflowService {
                 confirmedDirectoryFingerprint: confirmedDirectoryFingerprint,
                 forbiddenAutoCreateDirectory: forbiddenAutoCreateDirectory,
                 presetOptions: presetOptions,
-                startRoomID: startRoomID
+                startRoomID: startRoomID,
+                startRoomName: resolvedRoomName
             )
         } catch {
             if remotePeerClient != nil {
@@ -1262,8 +1337,8 @@ package actor AgentWorkflowService {
         // #1/#9: Refresh remote catalogs scoped to each active Run's reserved snapshot when
         // `.pending` remote invocations wait on `.unavailable` / `.busy` Agents so they recover
         // even if a member was moved to another Project after the Run started.
-        for run in archive.runs where run.definition.roomID != nil && (run.status == .running || run.status == .finishing) {
-            guard let roomID = run.definition.roomID else { continue }
+        for run in archive.runs where run.effectiveRoomID != nil && run.isCrossHost && (run.status == .running || run.status == .finishing) {
+            guard let roomID = run.effectiveRoomID else { continue }
             var pendingRemoteHosts: Set<UUID> = []
             for invocation in run.invocations where invocation.round == run.round && invocation.status == .pending {
                 guard
@@ -1280,7 +1355,8 @@ package actor AgentWorkflowService {
                         hostID: remoteHostID,
                         roomID: roomID,
                         instances: catalogResp.instances ?? [],
-                        scopedAgentIDs: scopedIDs
+                        scopedAgentIDs: scopedIDs,
+                        homeDirectory: catalogResp.homeDirectory
                     )
                     refreshedAny = true
                 }
@@ -1291,7 +1367,7 @@ package actor AgentWorkflowService {
         }
 
         let currentArchive = try await store.snapshot()
-        for run in currentArchive.runs where run.definition.roomID != nil && !run.status.isTerminal {
+        for run in currentArchive.runs where run.effectiveRoomID != nil && run.isCrossHost && !run.status.isTerminal {
             let remoteCalls = run.invocations.filter { invocation in
                 guard invocation.round == run.round else { return false }
                 guard [.awaitingAcceptance, .running, .uncertain].contains(invocation.status) else { return false }
@@ -1564,7 +1640,7 @@ package actor AgentWorkflowService {
     /// backed durably by `AgentWorkflowArchive.pendingRemoteReleases` so releases survive `deleteRun`
     /// and Coordinator restarts (#8a/#8b). Authorization expiry never drops a pending release.
     private func drainPendingRemoteReleases(at _: Date, allowingInFlightRollbackFor rollbackRunID: UUID? = nil) async {
-        guard let remotePeerClient else { return }
+        guard remotePeerClient != nil else { return }
         if let persisted = try? await store.pendingRemoteReleases() {
             for (runID, hosts) in persisted where !hosts.isEmpty {
                 pendingRemoteReleases[runID, default: []].formUnion(hosts)
@@ -1573,7 +1649,7 @@ package actor AgentWorkflowService {
         }
         if let archive = try? await store.snapshot() {
             for run in archive.runs where
-                run.definition.roomID != nil
+                run.isCrossHost
                     && run.status.isTerminal
                     && !releasedReservationRunIDs.contains(run.id) {
                 let hosts = remoteHostIDs(in: run)
@@ -1662,6 +1738,79 @@ package actor AgentWorkflowService {
         }
     }
 
+    package struct DirectoryRefreshContext: Sendable {
+        package let hostHomeDirectory: String?
+        package let homeDirectoriesByHostID: [UUID: String]
+        package let sessionDirectories: [AgentWorkflowSessionReference: String]
+
+        package init(
+            hostHomeDirectory: String?,
+            homeDirectoriesByHostID: [UUID: String],
+            sessionDirectories: [AgentWorkflowSessionReference: String]
+        ) {
+            self.hostHomeDirectory = hostHomeDirectory
+            self.homeDirectoriesByHostID = homeDirectoriesByHostID
+            self.sessionDirectories = sessionDirectories
+        }
+    }
+
+    package func refreshParticipatingDirectoryContext(for run: AgentWorkflowRun) async throws -> DirectoryRefreshContext {
+        let localHome = hostHomeDirectory()
+        var homeDirectoriesByHostID: [UUID: String] = [:]
+        if let localHome {
+            homeDirectoriesByHostID[store.hostID] = localHome
+        }
+        var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+        if !run.instances.isEmpty || run.provisionedRoles?.isEmpty == false || run.definition.agentLaunchSpecs?.isEmpty == false {
+            try await refreshInstancesCatalog(forceFresh: true)
+            var remoteHostIDs = Self.participatingRemoteHostIDs(in: run.definition, localHostID: store.hostID)
+            remoteHostIDs.formUnion(run.instances.map(\.hostID).filter { $0 != store.hostID })
+            if let provisioned = run.provisionedRoles {
+                remoteHostIDs.formUnion(provisioned.values.compactMap(\.hostID).filter { $0 != store.hostID })
+            }
+            if !remoteHostIDs.isEmpty {
+                guard let roomID = run.effectiveRoomID, let remotePeerClient else {
+                    throw AgentWorkflowError("Cross-Host Room workflow execution is unavailable on this Coordinator Host.")
+                }
+                for remoteHostID in remoteHostIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+                    let remoteCatalog = try await remotePeerClient.catalog(remoteHostID, roomID, run.id)
+                    let scopedIDs = Set(run.instances.filter { $0.hostID == remoteHostID }.map(\.agentID))
+                    if !scopedIDs.isEmpty {
+                        _ = try await store.reconcileRemote(
+                            hostID: remoteHostID,
+                            roomID: roomID,
+                            instances: remoteCatalog.instances ?? [],
+                            scopedAgentIDs: scopedIDs,
+                            homeDirectory: remoteCatalog.homeDirectory
+                        )
+                    } else if let home = remoteCatalog.homeDirectory, !home.isEmpty {
+                        await store.recordRemoteHomeDirectory(home, for: remoteHostID)
+                    }
+                    if let home = remoteCatalog.homeDirectory, !home.isEmpty {
+                        homeDirectoriesByHostID[remoteHostID] = home
+                    }
+                    for session in remoteCatalog.launchCatalog?.sessions ?? [] {
+                        let ref = AgentWorkflowSessionReference(session.identity)
+                        if sessionDirectories[ref] == nil {
+                            sessionDirectories[ref] = session.directory
+                        }
+                    }
+                }
+            }
+            if Self.needsRoomSessionDirectories(run.definition) {
+                let snap = try await livePaneSnapshot()
+                for (ref, dir) in snap.sessionDirectories where sessionDirectories[ref] == nil {
+                    sessionDirectories[ref] = dir
+                }
+            }
+        }
+        return DirectoryRefreshContext(
+            hostHomeDirectory: localHome,
+            homeDirectoriesByHostID: homeDirectoriesByHostID,
+            sessionDirectories: sessionDirectories
+        )
+    }
+
     package func decideApproval(runID: UUID, invocationID: UUID, expectedRevision: Int, approve: Bool, operatorName: String = "Host") async throws -> AgentWorkflowRun {
         guard
             let original = try await store.snapshot().runs.first(where: { $0.id == runID }),
@@ -1670,6 +1819,8 @@ package actor AgentWorkflowService {
             throw AgentWorkflowError("The approval changed. Reload the workflow.")
         }
         let instance: AgentWorkflowInstance?
+        let liveInstancesForApproval: [AgentWorkflowInstance]?
+        let directoryContext: DirectoryRefreshContext?
         if approve {
             guard approval.expiresAt > now() else { throw AgentWorkflowError("This approval expired. Review a new proposal.") }
             let verifyRemote: (@Sendable (UUID, UUID, String, String) async throws -> Void)?
@@ -1681,24 +1832,19 @@ package actor AgentWorkflowService {
                 verifyRemote = nil
             }
             try await original.verifyCandidate(for: request, verifyRemote: verifyRemote)
+            let refreshedContext = try await refreshParticipatingDirectoryContext(for: original)
+            directoryContext = refreshedContext
             if approval.target.hostID == store.hostID {
-                instance = try await refreshInstancesCatalog().first(where: approval.matches)
                 try await checkInputOwner(approval.target.agentID)
-            } else if let roomID = original.definition.roomID, let remotePeerClient {
-                let remoteCatalog = try await remotePeerClient.catalog(approval.target.hostID, roomID, original.id)
-                let scopedIDs = Set(original.instances.filter { $0.hostID == approval.target.hostID }.map(\.agentID))
-                let remoteInstances = try await store.reconcileRemote(
-                    hostID: approval.target.hostID,
-                    roomID: roomID,
-                    instances: remoteCatalog.instances ?? [],
-                    scopedAgentIDs: scopedIDs
-                )
-                instance = remoteInstances.first(where: approval.matches)
-            } else {
-                instance = nil
             }
+            let latestArchive = try await store.snapshot()
+            let allLive = original.isCrossHost ? latestArchive.allInstances : latestArchive.instances
+            liveInstancesForApproval = allLive
+            instance = allLive.first(where: approval.matches)
         } else {
             instance = nil
+            liveInstancesForApproval = nil
+            directoryContext = nil
         }
         let scannedReadiness: (busy: Set<UUID>, ready: Set<UUID>) = if approve {
             ([], [])
@@ -1711,7 +1857,17 @@ package actor AgentWorkflowService {
             busyAutoRecycleRoleIDs: scannedReadiness.busy,
             readyAutoRecycleRoleIDs: scannedReadiness.ready
         ) {
-            try $0.decideApproval(id: invocationID, approve: approve, live: instance, now: now(), operatorName: operatorName)
+            try $0.decideApproval(
+                id: invocationID,
+                approve: approve,
+                live: instance,
+                now: now(),
+                operatorName: operatorName,
+                instances: liveInstancesForApproval,
+                hostHomeDirectory: directoryContext?.hostHomeDirectory ?? hostHomeDirectory(),
+                homeDirectoriesByHostID: directoryContext?.homeDirectoriesByHostID ?? [:],
+                sessionDirectories: directoryContext?.sessionDirectories ?? [:]
+            )
         }
         if approve {
             await schedule(run.id)
@@ -1749,21 +1905,15 @@ package actor AgentWorkflowService {
         guard call.continuationTurnID != turn.id else {
             throw AgentWorkflowError("A completion reminder was already sent for this turn. Check the Agent tab.")
         }
-        let targetBound = original.instance(for: call)
-        if let targetBound, targetBound.hostID != store.hostID, let roomID = original.definition.roomID, let remotePeerClient {
-            let remoteCatalog = try await remotePeerClient.catalog(targetBound.hostID, roomID, original.id)
-            let scopedIDs = Set(original.instances.filter { $0.hostID == targetBound.hostID }.map(\.agentID))
-            _ = try await store.reconcileRemote(
-                hostID: targetBound.hostID,
-                roomID: roomID,
-                instances: remoteCatalog.instances ?? [],
-                scopedAgentIDs: scopedIDs
-            )
-        } else {
-            _ = try await refreshInstancesCatalog()
-        }
+        let directoryContext = try await refreshParticipatingDirectoryContext(for: original)
         let latest = try await store.snapshot()
-        let pool = original.definition.roomID != nil ? latest.allInstances : latest.instances
+        let pool = original.isCrossHost ? latest.allInstances : latest.instances
+        if
+            let current = latest.runs.first(where: { $0.id == runID }),
+            current.status == .paused,
+            let issue = current.issue, !issue.isEmpty {
+            throw AgentWorkflowError(issue)
+        }
         guard
             let current = latest.runs.first(where: { $0.id == runID }), current.status == .running,
             current.controlRevision == original.controlRevision,
@@ -1776,7 +1926,7 @@ package actor AgentWorkflowService {
             throw AgentWorkflowError("\(agent.displayName) is not ready to receive input yet.")
         }
         if agent.hostID != store.hostID {
-            try await sendRemoteRemindStep(run: current, invocation: active, agent: agent)
+            try await sendRemoteRemindStep(run: current, invocation: active, agent: agent, directoryContext: directoryContext)
         } else {
             try await resumeStep(active, agent)
         }
@@ -1786,14 +1936,24 @@ package actor AgentWorkflowService {
     private func sendRemoteRemindStep(
         run: AgentWorkflowRun,
         invocation: AgentWorkflowInvocation,
-        agent: AgentWorkflowInstance
+        agent: AgentWorkflowInstance,
+        directoryContext: DirectoryRefreshContext? = nil
     ) async throws {
-        guard let roomID = run.definition.roomID, let remotePeerClient else {
+        guard let roomID = run.effectiveRoomID, let remotePeerClient else {
             throw AgentWorkflowError("Remote workflow control is unavailable on this Coordinator Host.")
         }
         let prompt = AgentWorkflowPrompt.continuation(definition: run.definition, nodeID: invocation.nodeID, invocationID: invocation.id)
+        let cachedHomes = await store.cachedHomeDirectories()
+        let localHome = directoryContext?.hostHomeDirectory ?? cachedHomes.local ?? hostHomeDirectory()
+        let remoteHomes = cachedHomes.remote.merging(directoryContext?.homeDirectoriesByHostID ?? [:]) { _, fresh in fresh }
         try await store.update(runID: run.id) { execution in
-            try execution.beginContinuation(invocation, instance: agent, now: now())
+            try execution.beginContinuation(
+                invocation,
+                instance: agent,
+                now: now(),
+                hostHomeDirectory: localHome,
+                homeDirectoriesByHostID: remoteHomes
+            )
         }
         do {
             _ = try await remotePeerClient.controlInvocation(
@@ -1801,7 +1961,7 @@ package actor AgentWorkflowService {
                 roomID,
                 run.id,
                 invocation.id,
-                .remindStep(prompt: prompt)
+                .remindStep(prompt: prompt, expectedWorkingDirectory: agent.workingDirectory)
             )
         } catch let error as AgentWorkflowInputNotWritten {
             _ = try? await store.update(runID: run.id) { try $0.continuationNotWritten(invocation) }
@@ -1856,21 +2016,15 @@ package actor AgentWorkflowService {
             completion: initialReceipt?.completion,
             backgroundTurn: initialReceipt?.backgroundTurn
         )
-        let targetBound = original.instance(for: call)
-        if let targetBound, targetBound.hostID != store.hostID, let roomID = original.definition.roomID, let remotePeerClient {
-            let remoteCatalog = try await remotePeerClient.catalog(targetBound.hostID, roomID, original.id)
-            let scopedIDs = Set(original.instances.filter { $0.hostID == targetBound.hostID }.map(\.agentID))
-            _ = try await store.reconcileRemote(
-                hostID: targetBound.hostID,
-                roomID: roomID,
-                instances: remoteCatalog.instances ?? [],
-                scopedAgentIDs: scopedIDs
-            )
-        } else {
-            _ = try await refreshInstancesCatalog()
-        }
+        let directoryContext = try await refreshParticipatingDirectoryContext(for: original)
         let latest = try await store.snapshot()
-        let pool = original.definition.roomID != nil ? latest.allInstances : latest.instances
+        let pool = original.isCrossHost ? latest.allInstances : latest.instances
+        if
+            let current = latest.runs.first(where: { $0.id == runID }),
+            current.status == .paused,
+            let issue = current.issue, !issue.isEmpty {
+            throw AgentWorkflowError(issue)
+        }
         guard
             let current = latest.runs.first(where: { $0.id == runID }), current.status == .running,
             current.controlRevision == original.controlRevision,
@@ -1904,7 +2058,7 @@ package actor AgentWorkflowService {
             max(1, Int((now().timeIntervalSince($0.lastProgressAt) / 60).rounded(.down)))
         }
         if agent.hostID != store.hostID {
-            guard let roomID = current.definition.roomID, let remotePeerClient else {
+            guard let roomID = current.effectiveRoomID, let remotePeerClient else {
                 throw AgentWorkflowError("Remote workflow control is unavailable on this Coordinator Host.")
             }
             let prompt = AgentWorkflowPrompt.progressCheckIn(
@@ -1915,6 +2069,9 @@ package actor AgentWorkflowService {
                 isBackgroundWait: isBackgroundWait
             )
             let rollbackBox = Mutex<AgentWorkflowExecution.CheckInRollback?>(nil)
+            let cachedHomes = await store.cachedHomeDirectories()
+            let localHome = directoryContext.hostHomeDirectory ?? cachedHomes.local ?? hostHomeDirectory()
+            let remoteHomes = cachedHomes.remote.merging(directoryContext.homeDirectoriesByHostID) { _, fresh in fresh }
             _ = try await store.update(runID: runID) { execution in
                 let captured = try execution.beginCheckIn(
                     invocationID: active.id,
@@ -1922,7 +2079,9 @@ package actor AgentWorkflowService {
                     prompt: prompt,
                     isAutomatic: false,
                     maxAutomaticCheckIns: nil,
-                    now: now()
+                    now: now(),
+                    hostHomeDirectory: localHome,
+                    homeDirectoriesByHostID: remoteHomes
                 )
                 rollbackBox.withLock { $0 = captured }
             }
@@ -1932,7 +2091,7 @@ package actor AgentWorkflowService {
                     roomID,
                     runID,
                     active.id,
-                    .checkIn(prompt: prompt)
+                    .checkIn(prompt: prompt, expectedWorkingDirectory: agent.workingDirectory)
                 )
                 checkInFailures.removeValue(forKey: active.id)
                 incompleteTranscriptSnapshots.removeValue(forKey: active.id)
@@ -2045,7 +2204,7 @@ package actor AgentWorkflowService {
             }
         }
         if original.hostID != store.hostID {
-            if let roomID = current.definition.roomID, let remotePeerClient {
+            if let roomID = current.effectiveRoomID, let remotePeerClient {
                 if let remoteCatalog = try? await remotePeerClient.catalog(original.hostID, roomID, current.id) {
                     let scopedIDs = Set(current.instances.filter { $0.hostID == original.hostID }.map(\.agentID))
                     let remoteInstances = (try? await store.reconcileRemote(
@@ -2102,7 +2261,7 @@ package actor AgentWorkflowService {
             // so an offline, revoked, or conflicted remote Host keeps the Run paused safely, and
             // compensate by releasing any already-renewed Hosts if the Run became terminal concurrently.
             var attemptedRenewedHosts: [UUID] = []
-            if let roomID = original.definition.roomID {
+            if let roomID = original.effectiveRoomID {
                 let remoteAgentsByHost = Dictionary(
                     grouping: original.instances.filter { $0.hostID != store.hostID },
                     by: \.hostID
@@ -2155,23 +2314,9 @@ package actor AgentWorkflowService {
         guard original.authorizationExpiresAt > now() else {
             throw AgentWorkflowError("This workflow authorization has expired. Open the run and renew authorization before continuing.")
         }
-        if !original.instances.isEmpty || original.provisionedRoles?.isEmpty == false {
-            try await refreshInstancesCatalog()
-            if let roomID = original.definition.roomID, let remotePeerClient {
-                let remoteHostIDs = Set(original.instances.map(\.hostID).filter { $0 != store.hostID })
-                for remoteHostID in remoteHostIDs {
-                    if let remoteCatalog = try? await remotePeerClient.catalog(remoteHostID, roomID, original.id) {
-                        let scopedIDs = Set(original.instances.filter { $0.hostID == remoteHostID }.map(\.agentID))
-                        _ = try? await store.reconcileRemote(
-                            hostID: remoteHostID,
-                            roomID: roomID,
-                            instances: remoteCatalog.instances ?? [],
-                            scopedAgentIDs: scopedIDs
-                        )
-                    }
-                }
-            }
-        }
+        let directoryContext = try await refreshParticipatingDirectoryContext(for: original)
+        let resumeHomeDirectoriesByHostID = directoryContext.homeDirectoriesByHostID
+        let resumeSessionDirectories = directoryContext.sessionDirectories
         let initialArchive = try await store.snapshot()
         let hadBackgroundTurns = Set(
             original.invocations.compactMap { call in
@@ -2209,7 +2354,7 @@ package actor AgentWorkflowService {
         guard comparable == recovered, verified.invocations.map(\.id) == recovered.invocations.map(\.id) else {
             throw AgentWorkflowError("The workflow changed. Reload before continuing.")
         }
-        let instances = verified.definition.roomID != nil ? preflight.allInstances : preflight.instances
+        let instances = verified.isCrossHost ? preflight.allInstances : preflight.instances
         var reboundInterrupted: [UUID: AgentWorkflowInstance] = [:]
         for call in verified.invocations where call.round == verified.round && call.status == .running && call.interruptedTurnID != nil {
             guard call.interruptionContinued != true || call.stepTurn?.stopped == true else { continue }
@@ -2315,7 +2460,10 @@ package actor AgentWorkflowService {
             retry: automaticRetry,
             reboundInterrupted: reboundInterrupted,
             resumedBackgroundMonitoring: resumedBackgroundMonitoring,
-            originalProcessHasExited: backgroundRecovery?.originalProcessHasExited ?? { _ in false }
+            originalProcessHasExited: backgroundRecovery?.originalProcessHasExited ?? { _ in false },
+            hostHomeDirectory: hostHomeDirectory(),
+            homeDirectoriesByHostID: resumeHomeDirectoriesByHostID,
+            sessionDirectories: resumeSessionDirectories
         )
         guard run.status != .paused else { return run }
         do {
@@ -2341,8 +2489,9 @@ package actor AgentWorkflowService {
             var attemptedTurn = turn
             var agentName = instance.displayName
             do {
+                let continuationDirContext = try await refreshParticipatingDirectoryContext(for: run)
                 let latest = try await store.snapshot()
-                let latestPool = run.definition.roomID != nil ? latest.allInstances : latest.instances
+                let latestPool = run.isCrossHost ? latest.allInstances : latest.instances
                 guard
                     let current = latest.runs.first(where: { $0.id == runID }), current.status == .running,
                     current.controlRevision == run.controlRevision,
@@ -2355,7 +2504,7 @@ package actor AgentWorkflowService {
                 attemptedTurn = turn
                 agentName = agent.displayName
                 if agent.hostID != store.hostID {
-                    try await sendRemoteRemindStep(run: current, invocation: call, agent: agent)
+                    try await sendRemoteRemindStep(run: current, invocation: call, agent: agent, directoryContext: continuationDirContext)
                 } else {
                     try await resumeStep(call, agent)
                 }
@@ -2390,7 +2539,7 @@ package actor AgentWorkflowService {
                 liveInstances.append(contentsOf: observations.map { $0.instance(hostID: store.hostID, id: UUID()) })
             }
         }
-        if let roomID = run.definition.roomID, let remotePeerClient {
+        if let roomID = run.effectiveRoomID, let remotePeerClient {
             let remoteHostIDs = Set(pending.values.compactMap { role -> UUID? in
                 let targetHostID = role.hostID ?? store.hostID
                 return targetHostID == store.hostID ? nil : targetHostID
@@ -2601,11 +2750,11 @@ package actor AgentWorkflowService {
 
     package func shutdown() async {
         monitoring?.cancel()
-        refreshing?.cancel()
+        refreshing?.task.cancel()
         retryWaits.removeAll()
         await monitoring?.value
         monitoring = nil
-        _ = try? await refreshing?.value
+        _ = try? await refreshing?.task.value
         await store.shutdownAttachmentUploads()
     }
 }

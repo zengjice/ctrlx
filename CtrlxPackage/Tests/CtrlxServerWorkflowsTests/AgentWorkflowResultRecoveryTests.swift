@@ -459,7 +459,7 @@ struct AgentWorkflowResultRecoveryTests {
             try draft.insertApproval(before: node.id)
         }
         let definition = try await store.saveDefinition(draft, expectedRevision: nil)
-        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let written = try await store.update(runID: run.id) {
             if protectedAction {
                 let request = try $0.prepareInvocation(nodeID: definition.entryNodeID, now: Date())

@@ -258,7 +258,8 @@ struct AntigravityIdentityRecoveryTests {
                 requestID: UUID(),
                 now: now,
                 authorizationExpiresAt: now.addingTimeInterval(3600),
-                initialInput: .init(text: "Optimize UI")
+                initialInput: .init(text: "Optimize UI"),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             let transcriptPath = root.appendingPathComponent("transcript.jsonl").path
             let runningRun = try await store.update(runID: started.id) { execution in

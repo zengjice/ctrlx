@@ -388,8 +388,38 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
     public var pinnedAutoCreateDirectories: [UUID: String]?
     /// Verified live source identities pinned at start time for `.agent` Fork auto-create roles.
     public var pinnedForkSources: [UUID: AgentWorkflowPinnedForkSource]?
+    /// Authoritative logical Workspace Room ownership for this run (`WorkspaceRoom.id`, D1).
+    /// Required for all new runs; `nil` only on legacy pre-v19 runs migrated from older ledgers.
+    public var roomID: UUID?
+    /// Optional display-name snapshot of `roomID` captured at start/update time so deleted or
+    /// renamed Rooms remain identifiable in Run history and details (AC2).
+    public var roomName: String?
     /// Normalized preset options applied when starting a built-in preset configuration.
     public var presetOptions: AgentWorkflowPresetOptions?
+
+    /// Effective Room ID, falling back to legacy v18 `definition.legacyRoomID` before migration.
+    public var effectiveRoomID: UUID? {
+        roomID ?? definition.legacyRoomID
+    }
+
+    /// `true` whenever this run involves any Participant Host other than the Coordinator Host.
+    /// Used for legacy Viewer capability gating and cross-Host membership enforcement (D1/D6).
+    public var isCrossHost: Bool {
+        let localHostID = definition.hostID
+        if instances.contains(where: { $0.hostID != localHostID }) {
+            return true
+        }
+        if definition.hasCrossHostBindings {
+            return true
+        }
+        if let provisioned = provisionedRoles, provisioned.values.contains(where: { ($0.hostID ?? localHostID) != localHostID }) {
+            return true
+        }
+        if invocations.contains(where: { $0.instance.map { $0.hostID != localHostID } == true }) {
+            return true
+        }
+        return false
+    }
 
     public var hasExitedLoop: Bool {
         guard let request = loopExitRequest else { return false }
@@ -496,7 +526,9 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
         definition: AgentWorkflowDefinition,
         instances: [AgentWorkflowInstance],
         createdAt: Date,
-        authorizationExpiresAt: Date
+        authorizationExpiresAt: Date,
+        roomID: UUID? = nil,
+        roomName: String? = nil
     ) {
         self.id = id
         self.definition = definition
@@ -508,5 +540,7 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
         self.roundLimit = definition.loop?.maximumRounds ?? 1
         self.status = .running
         self.invocations = []
+        self.roomID = roomID
+        self.roomName = roomName
     }
 }

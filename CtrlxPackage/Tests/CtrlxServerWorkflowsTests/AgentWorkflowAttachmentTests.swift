@@ -233,7 +233,8 @@ struct AgentWorkflowAttachmentTests {
             expectedRevision: a.revision,
             requestID: UUID(),
             now: .now,
-            authorizationExpiresAt: .now.addingTimeInterval(3_600)
+            authorizationExpiresAt: .now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         await #expect(throws: AgentWorkflowError.self) { try await store.discardAttachments([attachment.id]) }
         try await store.deleteDefinition(id: a.id, expectedRevision: a.revision)

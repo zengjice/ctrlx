@@ -144,7 +144,7 @@ struct AgentWorkflowBridgeTests {
             .init(name: "Test", hostID: bound.hostID, nodes: [node], edges: [], entryNodeID: node.id), expectedRevision: nil
         )
         let now = Date()
-        let run = try await f.store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(60))
+        let run = try await f.store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(60), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         try await f.store.update(runID: run.id) {
             let invocation = try $0.prepareInvocation(nodeID: node.id, now: now)
             try $0.beginWriting(invocationID: invocation.id, instance: bound, now: now)
@@ -163,7 +163,7 @@ struct AgentWorkflowBridgeTests {
             }
         }
         try await f.store.update(runID: run.id) { $0.end() }
-        let fresh = try await f.store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(60))
+        let fresh = try await f.store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(60), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         #expect(fresh.instances[0].conversationID == current.conversationID)
     }
 
@@ -177,7 +177,7 @@ struct AgentWorkflowBridgeTests {
         let instance = try #require(await f.store.reconcile([observed]).first)
         let node = AgentWorkflowNode(name: "Developer", agentInstanceID: instance.id)
         let definition = try await f.store.saveDefinition(.init(name: "Test", hostID: instance.hostID, nodes: [node], edges: [], entryNodeID: node.id), expectedRevision: nil)
-        _ = try await f.store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(60))
+        _ = try await f.store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(60), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         #expect(try await f.record(f.event()))
         #expect(try await f.record(f.event(version: version)))
         #expect(try await f.store.bridgeIssue(for: instance) != nil)

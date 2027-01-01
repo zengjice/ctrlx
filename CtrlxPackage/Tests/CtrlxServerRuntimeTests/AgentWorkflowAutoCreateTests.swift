@@ -103,7 +103,8 @@ struct AgentWorkflowAutoCreateTests {
             expectedRevision: saved.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
 
         let probe = AutoCreateProbe()
@@ -172,7 +173,8 @@ struct AgentWorkflowAutoCreateTests {
             expectedRevision: saved.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
 
         let probe = AutoCreateProbe()
@@ -251,7 +253,8 @@ struct AgentWorkflowAutoCreateTests {
             expectedRevision: saved.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
 
         let probe = AutoCreateProbe()
@@ -327,7 +330,8 @@ struct AgentWorkflowAutoCreateTests {
             expectedRevision: saved.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
 
         let probe = AutoCreateProbe()
@@ -402,7 +406,8 @@ struct AgentWorkflowAutoCreateTests {
                 expectedRevision: saved.revision,
                 requestID: UUID(),
                 authorizationExpiresAt: now.addingTimeInterval(3_600),
-                roleLaunchSpecs: [revRole: overrideSpec]
+                roleLaunchSpecs: [revRole: overrideSpec],
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
         }
         #expect(try await store.snapshot().runs.isEmpty)
@@ -422,7 +427,8 @@ struct AgentWorkflowAutoCreateTests {
                 requestID: UUID(),
                 authorizationExpiresAt: now.addingTimeInterval(3_600),
                 roleBindings: [revRole: dev.target],
-                roleLaunchSpecs: [revRole: overrideSpec]
+                roleLaunchSpecs: [revRole: overrideSpec],
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
         }
 
@@ -433,7 +439,8 @@ struct AgentWorkflowAutoCreateTests {
             expectedRevision: saved.revision,
             requestID: requestID,
             authorizationExpiresAt: now.addingTimeInterval(3_600),
-            roleLaunchSpecs: [revRole: overrideSpec]
+            roleLaunchSpecs: [revRole: overrideSpec],
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         #expect(try await store.snapshot().definitions.first(where: { $0.id == saved.id })?.agentLaunchSpecs == nil)
 
@@ -448,7 +455,8 @@ struct AgentWorkflowAutoCreateTests {
             expectedRevision: saved.revision,
             requestID: requestID,
             authorizationExpiresAt: now.addingTimeInterval(3_600),
-            roleLaunchSpecs: [revRole: overrideSpec]
+            roleLaunchSpecs: [revRole: overrideSpec],
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         #expect(retried.id == started.id)
 
@@ -460,7 +468,8 @@ struct AgentWorkflowAutoCreateTests {
                 expectedRevision: saved.revision,
                 requestID: requestID,
                 authorizationExpiresAt: now.addingTimeInterval(3_600),
-                roleLaunchSpecs: [revRole: differentSpec]
+                roleLaunchSpecs: [revRole: differentSpec],
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
         }
 
@@ -542,6 +551,7 @@ struct AgentWorkflowAutoCreateTests {
                 "revision": .int(saved.revision),
                 "request_id": .string(UUID().uuidString),
                 "expires_at": .string(ISO8601DateFormatter().string(from: now.addingTimeInterval(3_600))),
+                "room_id": .string(UUID().uuidString),
                 "role_launch_specs": .object([revRole.uuidString: JSONValue(encoding: spec)]),
             ]),
             peer: operatorPeer,
@@ -677,7 +687,8 @@ struct AgentWorkflowAutoCreateTests {
             expectedRevision: saved.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
 
         let freshPane = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
@@ -797,7 +808,8 @@ struct AgentWorkflowAutoCreateTests {
             expectedRevision: savedPre.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let preRunner = AgentWorkflowRunner(store: store, transport: terminalTransport, now: { now }, onFailure: { Issue.record(Comment(rawValue: $0)) })
         await preRunner.schedule(runID: preRun.id)
@@ -889,7 +901,8 @@ struct AgentWorkflowAutoCreateTests {
             expectedRevision: saved.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
 
         let (entered, markEntered) = AsyncStream<Void>.makeStream()
@@ -941,7 +954,8 @@ struct AgentWorkflowAutoCreateTests {
             definitionID: saved.id,
             expectedRevision: saved.revision,
             requestID: UUID(),
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         try await waitUntil { await probe.writes.count == 1 }
         #expect(failures.value.isEmpty)
@@ -1001,7 +1015,8 @@ struct AgentWorkflowAutoCreateTests {
                 expectedRevision: saved.revision,
                 requestID: UUID(),
                 now: now,
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
 
             let probe = AutoCreateProbe()
@@ -1081,7 +1096,8 @@ struct AgentWorkflowAutoCreateTests {
             expectedRevision: saved.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: expiresAt
+            authorizationExpiresAt: expiresAt,
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let probe = AutoCreateProbe()
         let expiredRunner = AgentWorkflowRunner(
@@ -1107,7 +1123,8 @@ struct AgentWorkflowAutoCreateTests {
             expectedRevision: saved.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: expiresAt
+            authorizationExpiresAt: expiresAt,
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let (entered, markEntered) = AsyncStream<Void>.makeStream()
         let (release, unblock) = AsyncStream<Void>.makeStream()
@@ -1189,7 +1206,8 @@ struct AgentWorkflowAutoCreateTests {
             requestID: requestID,
             authorizationExpiresAt: now.addingTimeInterval(3_600),
             roleBindings: [roleB: agentX.target],
-            roleLaunchSpecs: [roleA: swapSpec]
+            roleLaunchSpecs: [roleA: swapSpec],
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         #expect(started.definition.agentTargets?[roleB] == agentX.target)
         #expect(started.definition.launchSpec(for: roleA) == swapSpec)
@@ -1200,7 +1218,8 @@ struct AgentWorkflowAutoCreateTests {
             requestID: requestID,
             authorizationExpiresAt: now.addingTimeInterval(3_600),
             roleBindings: [roleB: agentX.target],
-            roleLaunchSpecs: [roleA: swapSpec]
+            roleLaunchSpecs: [roleA: swapSpec],
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         #expect(retried.id == started.id)
         await service.shutdown()
@@ -1405,7 +1424,8 @@ struct AgentWorkflowAutoCreateTests {
                 definitionID: saved.id,
                 expectedRevision: saved.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             #expect(first.status == .running)
 
@@ -1420,7 +1440,8 @@ struct AgentWorkflowAutoCreateTests {
                 expectedRevision: saved.revision,
                 requestID: UUID(),
                 authorizationExpiresAt: now.addingTimeInterval(3_600),
-                roleLaunchSpecs: [roleID: explicitSpec]
+                roleLaunchSpecs: [roleID: explicitSpec],
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             #expect(second.id != first.id)
             #expect(second.status == .running)
@@ -1434,7 +1455,8 @@ struct AgentWorkflowAutoCreateTests {
                     expectedRevision: saved.revision,
                     requestID: UUID(),
                     authorizationExpiresAt: now.addingTimeInterval(3_600),
-                    roleLaunchSpecs: [roleID: followSpec]
+                    roleLaunchSpecs: [roleID: followSpec],
+                    startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
                 )
                 Issue.record("Expected single-role followBoundRole override to fail preflight")
             } catch let rejection as AgentWorkflowStartRejection {
@@ -1500,7 +1522,8 @@ struct AgentWorkflowAutoCreateTests {
             definitionID: saved.id,
             expectedRevision: saved.revision,
             requestID: UUID(),
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         for await _ in startedStream {
             break
@@ -1567,7 +1590,7 @@ struct AgentWorkflowAutoCreateTests {
         definition.usesRoles = true
         definition.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/beta"), for: roleID)
         let saved = try await store.saveDefinition(definition, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
 
         let sharedPane = WorkspacePaneIdentity(serverID: "123:456", sessionID: UUID(), windowID: UUID(), paneID: UUID())
         let originalObs = AgentWorkflowObservation(
@@ -1681,7 +1704,7 @@ struct AgentWorkflowAutoCreateTests {
 
         let store1 = AgentWorkflowStore(fileURL: file, hostID: hostID, inputGate: gate)
         let saved = try await store1.saveDefinition(definition, expectedRevision: nil)
-        let run = try await store1.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store1.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let reserved = try await store1.update(runID: run.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: roleID, creationID: UUID(), pluginID: "codex", workingDirectory: "/work/beta", now: now)
         }
@@ -1832,7 +1855,7 @@ struct AgentWorkflowAutoCreateTests {
         definition.bind(dev.target, to: roleID)
         definition.nodes[0].modelSelection = mode == "afterModelSwitchChanged" ? .init(model: "gpt-5.4", effort: "high") : nil
         let saved = try await store.saveDefinition(definition, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
 
         let inspectCount = LockIsolated(0)
         let submittedPrompts = LockIsolated<[String]>([])
@@ -2325,22 +2348,22 @@ struct AgentWorkflowAutoCreateTests {
         let builderA = AgentWorkflowInstance(
             hostID: hostID, pluginID: "codex", processID: 901, processRuntimeID: "rt-b1",
             workspacePane: builderPane, paneID: "%90", conversationID: "conv-b1", displayName: "Builder",
-            workingDirectory: "/work/builder-a", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            workingDirectory: "/work/repo-a", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
         )
         let builderB = AgentWorkflowInstance(
             hostID: hostID, pluginID: "codex", processID: 901, processRuntimeID: "rt-b1",
             workspacePane: builderPane, paneID: "%90", conversationID: "conv-b1", displayName: "Builder",
-            workingDirectory: "/work/builder-b", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            workingDirectory: "/work/repo-b", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
         )
         let pubA = AgentWorkflowInstance(
             hostID: hostID, pluginID: "codex", processID: 902, processRuntimeID: "rt-p1",
             workspacePane: pubPane, paneID: "%91", conversationID: "conv-p1", displayName: "Publisher",
-            workingDirectory: "/work/publisher-a", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            workingDirectory: "/work/repo-a", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
         )
         let pubB = AgentWorkflowInstance(
             hostID: hostID, pluginID: "codex", processID: 902, processRuntimeID: "rt-p1",
             workspacePane: pubPane, paneID: "%91", conversationID: "conv-p1", displayName: "Publisher",
-            workingDirectory: "/work/publisher-b", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            workingDirectory: "/work/repo-b", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
         )
         let prepNode = AgentWorkflowNode(name: "Build", agentInstanceID: builderRole, input: .init(text: "Build candidate"))
         let pubNode = AgentWorkflowNode(name: "Publish", agentInstanceID: pubRole, input: .init(text: "Publish candidate"), initialTask: .omit)
@@ -2369,7 +2392,7 @@ struct AgentWorkflowAutoCreateTests {
             authorizationExpiresAt: now.addingTimeInterval(3_600)
         )
         let pending = try execution.prepareInvocation(nodeID: prepNode.id, now: now)
-        #expect(pending.delivery.input.text.contains("Publisher working directory (for relative artifact paths and Git HEAD): /work/publisher-a"))
+        #expect(pending.delivery.input.text.contains("Publisher working directory (for relative artifact paths and Git HEAD): /work/repo-a"))
 
         // 1. Neither directory changes: refreshBindings keeps exact delivery & revision untouched.
         let revisionBeforeNoop = execution.run.revision
@@ -2377,26 +2400,24 @@ struct AgentWorkflowAutoCreateTests {
         #expect(execution.run.revision == revisionBeforeNoop)
         #expect(execution.run.invocations[0].delivery.input == pending.delivery.input)
 
-        // 2. ONLY publisher moves to /work/publisher-b while paused -> resume refreshes producer prompt.
+        // 2. D2: ONLY publisher moves to /work/repo-b while paused -> resume rejects cross-directory drift!
         execution.pause(reason: "Switch publisher worktree", operatorInitiated: true)
-        try execution.resume(instances: [builderA, pubB], now: now)
-        let refreshedAfterPubMove = execution.run.invocations[0]
-        #expect(refreshedAfterPubMove.id == pending.id)
-        #expect(refreshedAfterPubMove.delivery.input.text.contains("Working directory (work within this workspace unless explicitly instructed otherwise): /work/builder-a"))
-        #expect(refreshedAfterPubMove.delivery.input.text.contains("Publisher working directory (for relative artifact paths and Git HEAD): /work/publisher-b"))
-        #expect(!refreshedAfterPubMove.delivery.input.text.contains("/work/publisher-a"))
+        #expect(throws: AgentWorkflowError.self) {
+            try execution.resume(instances: [builderA, pubB], now: now)
+        }
 
-        // 3. Both move -> both hints refresh cleanly.
-        execution.pause(reason: "Switch both", operatorInitiated: true)
-        try execution.resume(instances: [builderB, pubA], now: now)
+        // 3. Both move to /work/repo-b -> resume succeeds and refreshes BOTH working directory hints!
+        try execution.resume(instances: [builderB, pubB], now: now)
         let refreshedBoth = execution.run.invocations[0]
-        #expect(refreshedBoth.delivery.input.text.contains("Working directory (work within this workspace unless explicitly instructed otherwise): /work/builder-b"))
-        #expect(refreshedBoth.delivery.input.text.contains("Publisher working directory (for relative artifact paths and Git HEAD): /work/publisher-a"))
+        #expect(refreshedBoth.id == pending.id)
+        #expect(refreshedBoth.delivery.input.text.contains("Working directory (work within this workspace unless explicitly instructed otherwise): /work/repo-b"))
+        #expect(refreshedBoth.delivery.input.text.contains("Publisher working directory (for relative artifact paths and Git HEAD): /work/repo-b"))
+        #expect(!refreshedBoth.delivery.input.text.contains("/work/repo-a"))
 
         // 4. Stale publisher directory without refresh is rejected at beginWriting.
         var staleRun = execution.run
-        if let pubIdx = staleRun.instances.firstIndex(where: { $0.agentID == pubA.agentID }) {
-            staleRun.instances[pubIdx] = pubB
+        if let pubIdx = staleRun.instances.firstIndex(where: { $0.agentID == pubB.agentID }) {
+            staleRun.instances[pubIdx] = pubA
         }
         var staleExecution = try AgentWorkflowExecution(validating: staleRun)
         #expect(throws: AgentWorkflowError.self) {
@@ -2436,7 +2457,7 @@ struct AgentWorkflowAutoCreateTests {
         definition.usesRoles = true
         definition.setLaunchSpec(.init(pluginID: "codex", modelSelection: low, destination: .newRoom, workingDirectory: "/work/beta"), for: roleID)
         let saved = try await store.saveDefinition(definition, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
 
         let freshObs = AgentWorkflowObservation(
             pluginID: "codex", processID: 820, processRuntimeID: "rt-820",
@@ -2525,6 +2546,7 @@ struct AgentWorkflowAutoCreateTests {
                 "revision": .int(saved.revision),
                 "request_id": .string(UUID().uuidString),
                 "expires_at": .string(ISO8601DateFormatter().string(from: now.addingTimeInterval(3_600))),
+                "room_id": .string(UUID().uuidString),
                 "role_launch_specs": .object([
                     role.uuidString: JSONValue(encoding: specA),
                     role.uuidString.lowercased(): JSONValue(encoding: specB),
@@ -2547,6 +2569,7 @@ struct AgentWorkflowAutoCreateTests {
                 "revision": .int(saved.revision),
                 "request_id": .string(UUID().uuidString),
                 "expires_at": .string(ISO8601DateFormatter().string(from: now.addingTimeInterval(3_600))),
+                "room_id": .string(UUID().uuidString),
                 "role_bindings": .object([
                     role.uuidString: JSONValue(encoding: targetA),
                     role.uuidString.lowercased(): JSONValue(encoding: targetB),
@@ -2568,6 +2591,7 @@ struct AgentWorkflowAutoCreateTests {
                 "revision": .int(saved.revision),
                 "request_id": .string(UUID().uuidString),
                 "expires_at": .string(ISO8601DateFormatter().string(from: now.addingTimeInterval(3_600))),
+                "room_id": .string(UUID().uuidString),
                 "role_launch_specs": .object([
                     role.uuidString.lowercased(): JSONValue(encoding: specA),
                 ]),
@@ -2599,19 +2623,21 @@ struct AgentWorkflowAutoCreateTests {
         let builderObs = AgentWorkflowObservation(
             pluginID: "codex", processID: 941, processRuntimeID: "rt-941",
             workspacePane: builderPane, paneID: "%96", conversationID: UUID().uuidString,
-            displayName: "Builder", workingDirectory: "/work/builder",
+            displayName: "Builder", workingDirectory: "/work/repo-a",
             capabilities: .init(maximumInputBytes: 50_000), readiness: .ready
         )
+        var builderObsB = builderObs
+        builderObsB.workingDirectory = "/work/repo-b"
         let pubObsA = AgentWorkflowObservation(
             pluginID: "codex", processID: 942, processRuntimeID: "rt-942",
             workspacePane: pubPane, paneID: "%97", conversationID: UUID().uuidString,
-            displayName: "Publisher", workingDirectory: "/work/publisher-a",
+            displayName: "Publisher", workingDirectory: "/work/repo-a",
             capabilities: .init(maximumInputBytes: 50_000), readiness: .ready
         )
         let pubObsB = AgentWorkflowObservation(
             pluginID: "codex", processID: 942, processRuntimeID: "rt-942",
             workspacePane: pubPane, paneID: "%97", conversationID: pubObsA.conversationID,
-            displayName: "Publisher", workingDirectory: "/work/publisher-b",
+            displayName: "Publisher", workingDirectory: "/work/repo-b",
             capabilities: .init(maximumInputBytes: 50_000), readiness: .ready
         )
         let catalog = try await store.reconcile([builderObs, pubObsA])
@@ -2641,7 +2667,7 @@ struct AgentWorkflowAutoCreateTests {
         let gateID = try #require(definition.nodes.first(where: { $0.kind == .approval })?.id)
         definition.setRequiresArtifacts(true, for: gateID)
         let saved = try await store.saveDefinition(definition, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
 
         let inspectCalls = LockIsolated(0)
         let switchedPublisher = LockIsolated(false)
@@ -2694,18 +2720,28 @@ struct AgentWorkflowAutoCreateTests {
                 try await store.snapshot().runs[0].invocations.first?.status == .awaitingAcceptance
             }
             #expect(submittedPrompts.value.count == 1)
-            #expect(submittedPrompts.value[0].contains("/work/publisher-a"))
+            #expect(submittedPrompts.value[0].contains("/work/repo-a"))
         } else {
-            try await waitUntil("stale publisher directory pauses before write for \(mode)") {
-                try await store.snapshot().runs[0].status == .paused
+            try await waitUntil("stale publisher directory pauses and reverts before write for \(mode)") {
+                let run = try await store.snapshot().runs[0]
+                return run.status == .paused && run.invocations.first?.status == .pending
             }
             let paused = try await store.snapshot().runs[0]
             let originalInvocationID = try #require(paused.invocations.first?.id)
             #expect(submittedPrompts.value.isEmpty)
             #expect(paused.invocations.first?.status == .pending)
-            #expect(paused.issue?.contains("publisher") == true || paused.issue?.contains("authorized") == true)
+            #expect(
+                paused.issue?.contains("publisher") == true
+                    || paused.issue?.contains("authorized") == true
+                    || paused.issue?.contains("working directories") == true
+            )
 
-            // Resume rebuilds the same invocation with /work/publisher-b and submits once.
+            // D2: Resume rejects while Builder (/work/repo-a) and Publisher (/work/repo-b) still differ.
+            await #expect(throws: AgentWorkflowError.self) {
+                _ = try await store.resume(runID: run.id, expectedRevision: paused.revision, roundLimit: nil, now: now)
+            }
+            // Align Builder to /work/repo-b as well -> resume rebuilds the same invocation with /work/repo-b and submits once.
+            _ = try await store.reconcile([builderObsB, pubObsB])
             _ = try await store.resume(runID: run.id, expectedRevision: paused.revision, roundLimit: nil, now: now)
             await runner.schedule(runID: run.id)
             try await waitUntil("resumed producer submits updated publisher dir for \(mode)") {
@@ -2714,8 +2750,8 @@ struct AgentWorkflowAutoCreateTests {
             let finalRun = try await store.snapshot().runs[0]
             #expect(finalRun.invocations.count == 1 && finalRun.invocations[0].id == originalInvocationID)
             #expect(submittedPrompts.value.count == 1)
-            #expect(submittedPrompts.value[0].contains("/work/publisher-b"))
-            #expect(!submittedPrompts.value[0].contains("/work/publisher-a"))
+            #expect(submittedPrompts.value[0].contains("/work/repo-b"))
+            #expect(!submittedPrompts.value[0].contains("/work/repo-a"))
         }
         await runner.shutdown()
     }
@@ -2955,7 +2991,8 @@ struct AgentWorkflowAutoCreateTests {
             requestID: UUID(),
             now: now,
             authorizationExpiresAt: now.addingTimeInterval(3_600),
-            forbiddenAutoCreateDirectory: paths.orbieDirectory.path
+            forbiddenAutoCreateDirectory: paths.orbieDirectory.path,
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let creationID = UUID()
         let runWithRecord = try await store.update(runID: startedRun.id) { execution in
@@ -3164,7 +3201,8 @@ struct AgentWorkflowAutoCreateTests {
                     expectedRevision: saved.revision,
                     requestID: UUID(),
                     now: now,
-                    authorizationExpiresAt: now.addingTimeInterval(3_600)
+                    authorizationExpiresAt: now.addingTimeInterval(3_600),
+                    startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
                 )
                 let creationID = UUID()
                 let runWithRecord = try await store.update(runID: startedRun.id) { execution in

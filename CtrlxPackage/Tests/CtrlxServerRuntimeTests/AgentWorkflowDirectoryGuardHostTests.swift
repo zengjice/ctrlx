@@ -12,6 +12,7 @@ import Testing
 
 struct AgentWorkflowDirectoryGuardHostTests {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
+    private let testRoomID = UUID(uuidString: "00000000-0000-0000-0000-000000000010")!
 
     private func makeObservation(
         pid: Int32,
@@ -130,22 +131,46 @@ struct AgentWorkflowDirectoryGuardHostTests {
             now: { now }
         )
 
-        // 1. Unconfirmed start is rejected with structured directoryMismatch and zero runs.
+        // 1. Mismatched start is rejected with structured directoryMismatch and zero runs.
         do {
             _ = try await service.start(
                 definitionID: saved.id,
                 expectedRevision: saved.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: testRoomID
             )
             Issue.record("Expected directory mismatch rejection")
         } catch let rejection as AgentWorkflowStartRejection {
             let mismatch = try #require(rejection.directoryMismatch)
             #expect(mismatch.hasCrossRoleMismatch)
-            #expect(mismatch.requiresConfirmation)
+            #expect(mismatch.blocksStart)
             #expect(try await store.snapshot().runs.isEmpty)
 
-            // 2. Directory changes from B -> C AFTER user saw B's fingerprint: old fingerprint is rejected!
+            // 2. D2: Even passing the exact fingerprint or allowDirectoryMismatch MUST still reject cross-directory starts!
+            await #expect(throws: AgentWorkflowStartRejection.self) {
+                _ = try await service.start(
+                    definitionID: saved.id,
+                    expectedRevision: saved.revision,
+                    requestID: UUID(),
+                    authorizationExpiresAt: now.addingTimeInterval(3_600),
+                    confirmedDirectoryFingerprint: mismatch.fingerprint,
+                    startRoomID: testRoomID
+                )
+            }
+            await #expect(throws: AgentWorkflowStartRejection.self) {
+                _ = try await service.start(
+                    definitionID: saved.id,
+                    expectedRevision: saved.revision,
+                    requestID: UUID(),
+                    authorizationExpiresAt: now.addingTimeInterval(3_600),
+                    allowDirectoryMismatch: true,
+                    startRoomID: testRoomID
+                )
+            }
+            #expect(try await store.snapshot().runs.isEmpty)
+
+            // 3. Directory changes from B -> C still rejects with updated fingerprint!
             obsB.workingDirectory = "/work/repo/.worktrees/c"
             observationsBox.withLock { $0 = [obsA, obsB] }
             do {
@@ -154,51 +179,56 @@ struct AgentWorkflowDirectoryGuardHostTests {
                     expectedRevision: saved.revision,
                     requestID: UUID(),
                     authorizationExpiresAt: now.addingTimeInterval(3_600),
-                    confirmedDirectoryFingerprint: mismatch.fingerprint
+                    confirmedDirectoryFingerprint: mismatch.fingerprint,
+                    startRoomID: testRoomID
                 )
-                Issue.record("Expected stale fingerprint rejection when directory changed B -> C")
+                Issue.record("Expected mismatch rejection when directory changed B -> C")
             } catch let staleRejection as AgentWorkflowStartRejection {
                 let freshMismatch = try #require(staleRejection.directoryMismatch)
                 #expect(freshMismatch.fingerprint != mismatch.fingerprint)
                 #expect(freshMismatch.roles.contains { $0.normalizedDirectory == "/work/repo/.worktrees/c" })
                 #expect(try await store.snapshot().runs.isEmpty)
 
-                // 3. Confirming with the fresh fingerprint succeeds!
-                let confirmedRequestID = UUID()
+                // 4. Once both roles align to `/work/repo`, starting succeeds!
+                obsB.workingDirectory = "/work/repo"
+                observationsBox.withLock { $0 = [obsA, obsB] }
+                let alignedRequestID = UUID()
                 let started = try await service.start(
                     definitionID: saved.id,
                     expectedRevision: saved.revision,
-                    requestID: confirmedRequestID,
+                    requestID: alignedRequestID,
                     authorizationExpiresAt: now.addingTimeInterval(3_600),
-                    confirmedDirectoryFingerprint: freshMismatch.fingerprint
+                    startRoomID: testRoomID
                 )
-                #expect(started.id == confirmedRequestID)
+                #expect(started.id == alignedRequestID)
+                #expect(started.roomID == testRoomID)
 
-                // 4. Lost-reply retry with exact same requestID + fingerprint returns original run even if directory changes again!
+                // 5. Lost-reply retry with exact same requestID returns original run even if directory changes later!
                 obsB.workingDirectory = "/work/repo/.worktrees/d"
                 observationsBox.withLock { $0 = [obsA, obsB] }
                 let retried = try await service.start(
                     definitionID: saved.id,
                     expectedRevision: saved.revision,
-                    requestID: confirmedRequestID,
+                    requestID: alignedRequestID,
                     authorizationExpiresAt: now.addingTimeInterval(3_600),
-                    confirmedDirectoryFingerprint: freshMismatch.fingerprint
+                    startRoomID: testRoomID
                 )
                 #expect(retried.id == started.id)
                 #expect(try await store.snapshot().runs.count == 1)
 
-                // 5. Reusing requestID with conflicting confirmation intent fails.
+                // 6. Reusing requestID with conflicting params fails.
                 await #expect(throws: AgentWorkflowError.self) {
                     try await service.start(
                         definitionID: saved.id,
                         expectedRevision: saved.revision,
-                        requestID: confirmedRequestID,
+                        requestID: alignedRequestID,
                         authorizationExpiresAt: now.addingTimeInterval(3_600),
-                        allowDirectoryMismatch: true
+                        allowDirectoryMismatch: true,
+                        startRoomID: testRoomID
                     )
                 }
 
-                // 6. Deleting ended run cleans up stored confirmation metadata.
+                // 7. Deleting ended run cleans up stored metadata.
                 let ended = try await service.end(runID: started.id, expectedRevision: started.revision)
                 try await service.deleteRun(id: ended.id, expectedRevision: ended.revision)
                 let afterDelete = try await store.snapshot()
@@ -215,7 +245,7 @@ struct AgentWorkflowDirectoryGuardHostTests {
         let hostID = UUID()
         let store = AgentWorkflowStore(fileURL: dir.appendingPathComponent("ledger.json"), hostID: hostID)
         let obsA = makeObservation(pid: 201, paneID: "%1", displayName: "Builder", directory: "/work/app")
-        let obsB = makeObservation(pid: 202, paneID: "%2", displayName: "Publisher", directory: "/work/publisher")
+        var obsB = makeObservation(pid: 202, paneID: "%2", displayName: "Publisher", directory: "/work/publisher")
         let instances = try await store.reconcile([obsA, obsB])
         let builder = try #require(instances.first { $0.paneID == "%1" })
         let publisher = try #require(instances.first { $0.paneID == "%2" })
@@ -225,18 +255,30 @@ struct AgentWorkflowDirectoryGuardHostTests {
         def.bind(publisher.target, to: pubRole)
         let savedV1 = try await store.saveDefinition(def, expectedRevision: nil)
 
-        // Release without target directory starts directly despite differing directories.
-        let run1 = try await store.start(
-            definitionID: savedV1.id,
-            expectedRevision: savedV1.revision,
-            requestID: UUID(),
-            now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
-        )
-        _ = try await store.update(runID: run1.id) { $0.end() }
+        // D2: Release scenario ALSO strictly enforces same working directory (no scenario exemption or bypass).
+        await #expect(throws: AgentWorkflowStartRejection.self) {
+            try await store.start(
+                definitionID: savedV1.id,
+                expectedRevision: savedV1.revision,
+                requestID: UUID(),
+                now: now,
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: testRoomID
+            )
+        }
+        await #expect(throws: AgentWorkflowStartRejection.self) {
+            try await store.start(
+                definitionID: savedV1.id,
+                expectedRevision: savedV1.revision,
+                requestID: UUID(),
+                now: now,
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                allowDirectoryMismatch: true,
+                startRoomID: testRoomID
+            )
+        }
 
-        // Adding a workflow target directory enforces confirmation even for Release,
-        // and bound Agent prompts continue using their actual instance working directory.
+        // Adding a workflow target directory also enforces strict alignment without bypass.
         var targeted = savedV1
         targeted.workingDirectory = "/work/app"
         let savedV2 = try await store.saveDefinition(targeted, expectedRevision: savedV1.revision)
@@ -246,18 +288,23 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 expectedRevision: savedV2.revision,
                 requestID: UUID(),
                 now: now,
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                allowDirectoryMismatch: true,
+                startRoomID: testRoomID
             )
         }
+
+        // Once Publisher aligns to `/work/app`, start succeeds and prompt uses live instance workingDirectory.
+        obsB.workingDirectory = "/work/app"
+        _ = try await store.reconcile([obsA, obsB])
         let run2 = try await store.start(
             definitionID: savedV2.id,
             expectedRevision: savedV2.revision,
             requestID: UUID(),
             now: now,
             authorizationExpiresAt: now.addingTimeInterval(3_600),
-            allowDirectoryMismatch: true
+            startRoomID: testRoomID
         )
-        // Confirm bound instance prompt uses live instance workingDirectory (`/work/publisher`), not workflow target.
         let prompt = AgentWorkflowPrompt.compose(
             definition: run2.definition,
             node: run2.definition.nodes[1],
@@ -265,7 +312,7 @@ struct AgentWorkflowDirectoryGuardHostTests {
             invocationReference: UUID().uuidString,
             workingDirectory: run2.definition.instance(for: pubRole, in: run2.instances)?.workingDirectory
         ).text
-        #expect(prompt.contains("Working directory (work within this workspace unless explicitly instructed otherwise): /work/publisher"))
+        #expect(prompt.contains("Working directory (work within this workspace unless explicitly instructed otherwise): /work/app"))
     }
 
     // MARK: - D3: Pinned auto-create working directories
@@ -296,7 +343,8 @@ struct AgentWorkflowDirectoryGuardHostTests {
             requestID: UUID(),
             now: now,
             authorizationExpiresAt: now.addingTimeInterval(3_600),
-            sessionDirectories: [roomRef: "/work/repo"]
+            sessionDirectories: [roomRef: "/work/repo"],
+            startRoomID: testRoomID
         )
         #expect(run.pinnedAutoCreateDirectories?[revRole] == "/work/repo")
         // Original definition & launchSpec remain unchanged (D3).
@@ -337,7 +385,8 @@ struct AgentWorkflowDirectoryGuardHostTests {
         func makeBridgeFixture(
             name: String,
             pairID: String,
-            supportsGuard: Bool?
+            supportsGuard: Bool?,
+            supportsEnhancements: Bool? = nil
         ) async throws -> (
             hostID: UUID,
             store: AgentWorkflowStore,
@@ -363,7 +412,10 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 workspaceIdentity: .init(hostID: hostID, serverID: "srv"),
                 supportsWorkflowStartAttachmentMerge: true,
                 supportsWorkflowStartNotify: true,
-                supportsWorkflowDirectoryGuard: supportsGuard
+                supportsWorkflowDirectoryGuard: supportsGuard,
+                roomWorkflowProtocolVersion: AgentWorkflowWire.roomWorkflowVersion,
+                supportsWorkflowEnhancements: supportsEnhancements ?? (supportsGuard == true ? true : nil),
+                supportsRequiredStartRoomID: (supportsGuard == true && supportsEnhancements != false) ? true : nil
             )
             let count = MutexBox(0)
             let transport = CLIRemoteHostBridge.Transport(
@@ -427,25 +479,28 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 "revision": .int(1),
                 "request_id": .string(UUID().uuidString),
                 "expires_at": .string(expires),
+                "room_id": .string(testRoomID.uuidString),
                 "allow_directory_mismatch": .bool(flagVal),
             ])
             #expect(!resp.ok)
-            #expect(resp.error?.code == "unsupported_on_remote_host")
+            #expect(resp.error?.code == (flagVal ? "invalid_params" : "unsupported_on_remote_host"))
             #expect(legacy.rpcCount() == rpcsBeforeFlag)
         }
 
-        // Legacy Host blocks strict cross-directory start (user ruling #4) without creating a run.
+        // Legacy Host blocks strict cross-directory start without creating a run.
         let legacyBlockedStart = await legacy.call("workflow.start", [
             "id": .string(legacyTargeted.id.uuidString),
             "revision": .int(1),
             "request_id": .string(UUID().uuidString),
             "expires_at": .string(expires),
+            "room_id": .string(testRoomID.uuidString),
         ])
         #expect(!legacyBlockedStart.ok)
         #expect(legacyBlockedStart.error?.code == "unsupported_on_remote_host")
         #expect(try await legacy.store.snapshot().runs.isEmpty)
 
-        // Legacy Host still allows aligned single-role start (compatibility preserved).
+        // Legacy Host lacking enhancementsVersion (#3) rejects start-time `--room-id` with 0 RPCs
+        // so it cannot silently ignore the Room and launch an unowned run.
         let singleRole = UUID()
         let singleNode = AgentWorkflowNode(name: "Solo", agentInstanceID: singleRole, input: .init(text: "Go"))
         var soloDef = AgentWorkflowDefinition(
@@ -459,16 +514,435 @@ struct AgentWorkflowDirectoryGuardHostTests {
         soloDef.usesRoles = true
         soloDef.bind(legacy.dev.target, to: singleRole)
         #expect(try await legacy.call("workflow.save", ["definition": JSONValue(encoding: soloDef)]).ok)
+        let rpcsBeforeSoloStart = legacy.rpcCount()
         let soloStart = await legacy.call("workflow.start", [
             "id": .string(soloDef.id.uuidString),
             "revision": .int(1),
             "request_id": .string(UUID().uuidString),
             "expires_at": .string(expires),
+            "room_id": .string(testRoomID.uuidString),
         ])
-        #expect(soloStart.ok)
+        #expect(!soloStart.ok)
+        #expect(soloStart.error?.code == "unsupported_on_remote_host")
+        #expect(legacy.rpcCount() == rpcsBeforeSoloStart)
+
+        // Round 2 #3: Legacy Host supporting directory guard (`0b453090`, supportsEnhancements == false)
+        // MUST reject a new `workflow.start` omitting `room_id` (0 `.start` mutations), while preserving
+        // idempotent replay of an existing legacy Room-less `request_id`!
+        let legacy0b45 = try await makeBridgeFixture(
+            name: "Legacy0b45",
+            pairID: "pair-legacy-0b45",
+            supportsGuard: true,
+            supportsEnhancements: false
+        )
+        let solo0bRole = UUID()
+        let solo0bNode = AgentWorkflowNode(name: "Solo", agentInstanceID: solo0bRole, input: .init(text: "Go"))
+        var solo0bDef = AgentWorkflowDefinition(
+            name: "Solo 0b45",
+            hostID: legacy0b45.hostID,
+            nodes: [solo0bNode],
+            edges: [],
+            entryNodeID: solo0bNode.id,
+            participants: [.init(agentInstanceID: solo0bRole, name: "Worker")]
+        )
+        solo0bDef.usesRoles = true
+        solo0bDef.bind(legacy0b45.dev.target, to: solo0bRole)
+        #expect(try await legacy0b45.call("workflow.save", ["definition": JSONValue(encoding: solo0bDef)]).ok)
+
+        let omittedRoomNewStart = await legacy0b45.call("workflow.start", [
+            "id": .string(solo0bDef.id.uuidString),
+            "revision": .int(1),
+            "request_id": .string(UUID().uuidString),
+            "expires_at": .string(expires),
+        ])
+        #expect(!omittedRoomNewStart.ok)
+        #expect(omittedRoomNewStart.error?.code == "invalid_params")
+        #expect(try await legacy0b45.store.snapshot().runs.isEmpty)
+
+        // Seed an already-started legacy Room-less run on a restarted legacy0b45 store, then replay with same request_id & no room_id -> succeeds!
+        let existingLegacyRequestID = UUID()
+        let savedSolo0b = try #require(try await legacy0b45.store.snapshot().definitions.first { $0.id == solo0bDef.id })
+        let legacyRoomlessRun = AgentWorkflowRun(
+            id: existingLegacyRequestID,
+            definition: savedSolo0b,
+            instances: [legacy0b45.dev],
+            createdAt: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roomID: nil,
+            roomName: nil
+        )
+        var legacyArchive = try await legacy0b45.store.snapshot()
+        legacyArchive.runs.append(legacyRoomlessRun)
+        try JSONEncoder().encode(legacyArchive).write(to: legacy0b45.store.fileURL)
+        let reloadedLegacyStore = AgentWorkflowStore(fileURL: legacy0b45.store.fileURL, hostID: legacy0b45.hostID)
+        let reloadedLegacyService = AgentWorkflowService(store: reloadedLegacyStore, scan: { _ in [] }, schedule: { _ in }, now: { now })
+        let reloadedLegacyState = SessionStateMessage(
+            pairId: "pair-legacy-0b45-reloaded",
+            paneStates: [:],
+            homeDirectory: "/Users/alice",
+            agentWorkflowVersion: AgentWorkflowWire.version,
+            workspaceIdentity: .init(hostID: legacy0b45.hostID, serverID: "srv"),
+            supportsWorkflowStartAttachmentMerge: true,
+            supportsWorkflowStartNotify: true,
+            supportsWorkflowDirectoryGuard: true,
+            roomWorkflowProtocolVersion: AgentWorkflowWire.roomWorkflowVersion,
+            supportsWorkflowEnhancements: false
+        )
+        let reloadedLegacyTransport = CLIRemoteHostBridge.Transport(
+            pairID: "pair-legacy-0b45-reloaded",
+            hostName: "Legacy0b45Reloaded",
+            state: reloadedLegacyState,
+            hasReceivedState: { true },
+            rooms: { [] },
+            roomNamed: { _ in nil },
+            windows: { [] },
+            panes: { [] },
+            paneState: { _ in nil },
+            projects: { [] },
+            sendCommand: { commandType, _, _ in
+                guard case let .manageAgentWorkflows(wire) = commandType else {
+                    throw CLIRemoteHostBridge.BridgeError(code: "remote_host_error", message: "Unexpected command")
+                }
+                let wf = try await reloadedLegacyService.handle(wire, operatorName: "CLI")
+                return CommandResponseMessage(commandId: UUID(), success: true, agentWorkflow: wf)
+            },
+            submitAgentResponse: { _, _, _, _ in false },
+            revealRemotePane: { _ in }
+        )
+        // Round 5 #3: Older Host (`0b453090`, lacking `supportsRequiredStartRoomID`) cannot safely
+        // verify room-less replay idempotency without risking Room-less creation -> fails closed with 0 `.start` calls.
+        let replayedLegacy = await CLIRemoteHostBridge.handle(
+            .init(
+                id: "legacy-replay",
+                method: "workflow.start",
+                params: [
+                    "id": .string(solo0bDef.id.uuidString),
+                    "revision": .int(1),
+                    "request_id": .string(existingLegacyRequestID.uuidString),
+                    "expires_at": .string(expires),
+                ]
+            ),
+            transport: reloadedLegacyTransport,
+            peer: peer,
+            authorizer: authorizer
+        )
+        #expect(!replayedLegacy.ok)
+        #expect(replayedLegacy.error?.code == "invalid_params")
+
+        // Round 3 #3: Baseline `52e52384` Host advertises BOTH `roomWorkflowProtocolVersion == 1` AND
+        // `supportsWorkflowEnhancements == true`, yet its old `.start` accepted Room-less custom starts.
+        // Omitting `room_id` with a fresh `request_id` MUST STILL be rejected by WorkflowOperatorCLIService
+        // with 0 `.start` calls, while replaying an existing persisted `request_id` still succeeds!
+        let baselineHostID = UUID()
+        let baselineDir = dir.appendingPathComponent("baseline-52e52384")
+        try FileManager.default.createDirectory(at: baselineDir, withIntermediateDirectories: true)
+        let baselineStore = AgentWorkflowStore(fileURL: baselineDir.appendingPathComponent("ledger.json"), hostID: baselineHostID)
+        let baselineObs = makeObservation(pid: 451, paneID: "%51", displayName: "BaselineDev", directory: "/work/repo")
+        let baselineInst = try await baselineStore.reconcile([baselineObs])[0]
+        let baselineRole = UUID()
+        let baselineNode = AgentWorkflowNode(name: "Work", agentInstanceID: baselineRole, input: .init(text: "Go"))
+        var baselineDef = AgentWorkflowDefinition(
+            name: "Baseline Custom",
+            hostID: baselineHostID,
+            nodes: [baselineNode],
+            edges: [],
+            entryNodeID: baselineNode.id,
+            participants: [.init(agentInstanceID: baselineRole, name: "Worker")]
+        )
+        baselineDef.usesRoles = true
+        baselineDef.bind(baselineInst.target, to: baselineRole)
+        let savedBaselineDef = try await baselineStore.saveDefinition(baselineDef, expectedRevision: nil)
+        let baselineExistingID = UUID()
+        let baselineExistingRun = AgentWorkflowRun(
+            id: baselineExistingID,
+            definition: savedBaselineDef,
+            instances: [baselineInst],
+            createdAt: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roomID: nil,
+            roomName: nil
+        )
+        var baselineArchive = try await baselineStore.snapshot()
+        baselineArchive.runs.append(baselineExistingRun)
+        try JSONEncoder().encode(baselineArchive).write(to: baselineStore.fileURL)
+        let reloadedBaselineStore = AgentWorkflowStore(fileURL: baselineStore.fileURL, hostID: baselineHostID)
+        let reloadedBaselineService = AgentWorkflowService(store: reloadedBaselineStore, scan: { _ in [baselineObs] }, schedule: { _ in }, now: { now })
+        let baselineStartRPCs = MutexBox(0)
+        let baselineState = SessionStateMessage(
+            pairId: "pair-baseline-52e52384",
+            paneStates: [:],
+            homeDirectory: "/Users/alice",
+            agentWorkflowVersion: AgentWorkflowWire.version,
+            workspaceIdentity: .init(hostID: baselineHostID, serverID: "srv"),
+            supportsWorkflowStartAttachmentMerge: true,
+            supportsWorkflowStartNotify: true,
+            supportsWorkflowDirectoryGuard: true,
+            roomWorkflowProtocolVersion: AgentWorkflowWire.roomWorkflowVersion,
+            supportsWorkflowEnhancements: true
+        )
+        // Simulated baseline `52e52384` Host: advertises v16 + directoryGuard + roomWorkflow + enhancements,
+        // allows Room-less custom `.start` if `.start` is ever called, and clears idempotency state on `deleteRun`.
+        let baselineRunsBox = MutexBox<[UUID: AgentWorkflowRun]>([
+            baselineExistingID: {
+                var run = AgentWorkflowRun(
+                    id: baselineExistingID,
+                    definition: savedBaselineDef,
+                    instances: [baselineInst],
+                    createdAt: now,
+                    authorizationExpiresAt: now.addingTimeInterval(3_600),
+                    roomID: nil,
+                    roomName: nil
+                )
+                run.status = .completed
+                return run
+            }(),
+        ])
+        let deleteAfterRunLookupBox = MutexBox(false)
+        let baselineNewRoomlessRunsCreated = MutexBox(0)
+
+        func makeBaselineTransport() -> CLIRemoteHostBridge.Transport {
+            CLIRemoteHostBridge.Transport(
+                pairID: "pair-baseline-52e52384",
+                hostName: "Baseline52e52384",
+                state: baselineState,
+                hasReceivedState: { true },
+                rooms: { [] },
+                roomNamed: { _ in nil },
+                windows: { [] },
+                panes: { [] },
+                paneState: { _ in nil },
+                projects: { [] },
+                sendCommand: { commandType, _, _ in
+                    guard case let .manageAgentWorkflows(wire) = commandType else {
+                        throw CLIRemoteHostBridge.BridgeError(code: "remote_host_error", message: "Unexpected command")
+                    }
+                    switch wire.operation {
+                    case let .run(id):
+                        guard let found = baselineRunsBox.withLock({ $0[id] }) else {
+                            throw AgentWorkflowError("This workflow run no longer exists.")
+                        }
+                        if deleteAfterRunLookupBox.withLock({ $0 }) {
+                            // Simulate another client calling `deleteRun` on the terminal Run right after `.run` returns.
+                            baselineRunsBox.withLock { _ = $0.removeValue(forKey: id) }
+                        }
+                        var wf = AgentWorkflowResponse(hostID: baselineHostID)
+                        wf.run = AgentWorkflowRunState(found, currentInstances: [baselineInst])
+                        return CommandResponseMessage(commandId: UUID(), success: true, agentWorkflow: wf)
+                    case let .start(_, _, reqID, expiresAt, _, _, _, _, _, _, _, _, startRoomID):
+                        baselineStartRPCs.withLock { $0 += 1 }
+                        let run = baselineRunsBox.withLock { map -> AgentWorkflowRun in
+                            if let existing = map[reqID] {
+                                return existing
+                            }
+                            let created = AgentWorkflowRun(
+                                id: reqID,
+                                definition: savedBaselineDef,
+                                instances: [baselineInst],
+                                createdAt: now,
+                                authorizationExpiresAt: expiresAt,
+                                roomID: startRoomID,
+                                roomName: nil
+                            )
+                            map[reqID] = created
+                            if startRoomID == nil {
+                                baselineNewRoomlessRunsCreated.withLock { $0 += 1 }
+                            }
+                            return created
+                        }
+                        var wf = AgentWorkflowResponse(hostID: baselineHostID)
+                        wf.run = AgentWorkflowRunState(run, currentInstances: [baselineInst])
+                        return CommandResponseMessage(commandId: UUID(), success: true, agentWorkflow: wf)
+                    default:
+                        let wf = try await reloadedBaselineService.handle(wire, operatorName: "CLI")
+                        return CommandResponseMessage(commandId: UUID(), success: true, agentWorkflow: wf)
+                    }
+                },
+                submitAgentResponse: { _, _, _, _ in false },
+                revealRemotePane: { _ in }
+            )
+        }
+
+        let baselineRejectedNewStart = await CLIRemoteHostBridge.handle(
+            .init(
+                id: "baseline-new-no-room",
+                method: "workflow.start",
+                params: [
+                    "id": .string(savedBaselineDef.id.uuidString),
+                    "revision": .int(1),
+                    "request_id": .string(UUID().uuidString),
+                    "expires_at": .string(expires),
+                ]
+            ),
+            transport: makeBaselineTransport(),
+            peer: peer,
+            authorizer: authorizer
+        )
+        #expect(!baselineRejectedNewStart.ok)
+        #expect(baselineRejectedNewStart.error?.code == "invalid_params")
+        #expect(baselineStartRPCs.withLock { $0 } == 0)
+        #expect(baselineNewRoomlessRunsCreated.withLock { $0 } == 0)
+
+        // Round 5 #3: On baseline `52e52384` (lacking `supportsRequiredStartRoomID`), omitted `room_id`
+        // MUST fail closed with 0 `.start` calls for ALL cases: changed revision (`1` -> `2`), concurrent
+        // terminal Run deletion, and new starts — never falsely approving unverified replays or creating Room-less Runs!
+        let baselineRevMismatchReplay = await CLIRemoteHostBridge.handle(
+            .init(
+                id: "baseline-replay-rev2",
+                method: "workflow.start",
+                params: [
+                    "id": .string(savedBaselineDef.id.uuidString),
+                    "revision": .int(2),
+                    "request_id": .string(baselineExistingID.uuidString),
+                    "expires_at": .string(expires),
+                ]
+            ),
+            transport: makeBaselineTransport(),
+            peer: peer,
+            authorizer: authorizer
+        )
+        #expect(!baselineRevMismatchReplay.ok)
+        #expect(baselineRevMismatchReplay.error?.code == "invalid_params")
+        #expect(baselineStartRPCs.withLock { $0 } == 0)
+        #expect(baselineNewRoomlessRunsCreated.withLock { $0 } == 0)
+
+        deleteAfterRunLookupBox.withLock { $0 = true }
+        let baselineRejectedRoomlessReplay = await CLIRemoteHostBridge.handle(
+            .init(
+                id: "baseline-replay-no-room",
+                method: "workflow.start",
+                params: [
+                    "id": .string(savedBaselineDef.id.uuidString),
+                    "revision": .int(1),
+                    "request_id": .string(baselineExistingID.uuidString),
+                    "expires_at": .string(expires),
+                ]
+            ),
+            transport: makeBaselineTransport(),
+            peer: peer,
+            authorizer: authorizer
+        )
+        #expect(!baselineRejectedRoomlessReplay.ok)
+        #expect(baselineRejectedRoomlessReplay.error?.code == "invalid_params")
+        #expect(baselineStartRPCs.withLock { $0 } == 0)
+        #expect(baselineNewRoomlessRunsCreated.withLock { $0 } == 0)
+
+        // Round 5 #3 (Local & Updated Remote Host with `supportsRequiredStartRoomID == true`):
+        // Room-less replay delegates atomically to `AgentWorkflowStore.existingStart`, preserving exact
+        // legacy replays while rejecting revision drift (1->2), swapped role bindings, changed attachments,
+        // changed notify, changed roleLaunchSpecs, and fresh/deleted room-less starts (0 new Room-less Runs)!
+        var (updReplayDef, updDevRole, updRevRole) = makeTwoRoleDefinition(hostID: modern.hostID, name: "Legacy Replay Check")
+        updReplayDef.bind(modern.dev.target, to: updDevRole)
+        updReplayDef.bind(modern.rev.target, to: updRevRole)
+        let savedUpdReplayDef = try await modern.store.saveDefinition(updReplayDef, expectedRevision: nil)
+        let updLegacyReqID = UUID()
+        let updLegacyRun = AgentWorkflowRun(
+            id: updLegacyReqID,
+            definition: savedUpdReplayDef,
+            instances: [modern.dev, modern.rev],
+            createdAt: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roomID: nil,
+            roomName: nil
+        )
+        var updArchive = try await modern.store.snapshot()
+        updArchive.runs.append(updLegacyRun)
+        try JSONEncoder().encode(updArchive).write(to: modern.store.fileURL)
+        let reloadedUpdStore = AgentWorkflowStore(fileURL: modern.store.fileURL, hostID: modern.hostID)
+        let reloadedUpdService = AgentWorkflowService(store: reloadedUpdStore, scan: { _ in [] }, schedule: { _ in }, now: { now })
+        let updatedHostCall: @MainActor ([String: JSONValue]) async -> JSONRPCResponse = { params in
+            await WorkflowOperatorCLIService.handle(
+                .init(id: "updated-local-replay", method: "workflow.start", params: params),
+                peer: peer,
+                authorizer: authorizer,
+                hostLabel: nil,
+                resolveHostID: { modern.hostID },
+                perform: { wire, op in try await reloadedUpdService.handle(wire, operatorName: op) }
+            )
+        }
+        // Exact matching room-less replay succeeds.
+        let exactUpdReplay = await updatedHostCall([
+            "id": .string(savedUpdReplayDef.id.uuidString),
+            "revision": .int(savedUpdReplayDef.revision),
+            "request_id": .string(updLegacyReqID.uuidString),
+            "expires_at": .string(expires),
+            "role_bindings": .object([
+                updDevRole.uuidString: try JSONValue(encoding: modern.dev.target),
+                updRevRole.uuidString: try JSONValue(encoding: modern.rev.target),
+            ]),
+        ])
+        #expect(exactUpdReplay.ok)
+        #expect(exactUpdReplay.result?["run"]?.objectValue?["summary"]?.objectValue?["id"]?.stringValue == updLegacyReqID.uuidString)
+
+        // Revision 1 -> 2 mismatch is rejected.
+        let revMismatchUpd = await updatedHostCall([
+            "id": .string(savedUpdReplayDef.id.uuidString),
+            "revision": .int(savedUpdReplayDef.revision + 1),
+            "request_id": .string(updLegacyReqID.uuidString),
+            "expires_at": .string(expires),
+        ])
+        #expect(!revMismatchUpd.ok)
+
+        // Swapped role bindings (devRole <-> revRole) are rejected!
+        let swappedBindingsUpd = await updatedHostCall([
+            "id": .string(savedUpdReplayDef.id.uuidString),
+            "revision": .int(savedUpdReplayDef.revision),
+            "request_id": .string(updLegacyReqID.uuidString),
+            "expires_at": .string(expires),
+            "role_bindings": .object([
+                updDevRole.uuidString: try JSONValue(encoding: modern.rev.target),
+                updRevRole.uuidString: try JSONValue(encoding: modern.dev.target),
+            ]),
+        ])
+        #expect(!swappedBindingsUpd.ok)
+
+        // Changed notify flag is rejected.
+        let notifyMismatchUpd = await updatedHostCall([
+            "id": .string(savedUpdReplayDef.id.uuidString),
+            "revision": .int(savedUpdReplayDef.revision),
+            "request_id": .string(updLegacyReqID.uuidString),
+            "expires_at": .string(expires),
+            "notify": .bool(true),
+        ])
+        #expect(!notifyMismatchUpd.ok)
+
+        // Changed attachment_ids is rejected.
+        let attachMismatchUpd = await updatedHostCall([
+            "id": .string(savedUpdReplayDef.id.uuidString),
+            "revision": .int(savedUpdReplayDef.revision),
+            "request_id": .string(updLegacyReqID.uuidString),
+            "expires_at": .string(expires),
+            "attachment_ids": .array([.string(UUID().uuidString)]),
+        ])
+        #expect(!attachMismatchUpd.ok)
+
+        // Changed role_launch_specs is rejected.
+        let specMismatchUpd = await updatedHostCall([
+            "id": .string(savedUpdReplayDef.id.uuidString),
+            "revision": .int(savedUpdReplayDef.revision),
+            "request_id": .string(updLegacyReqID.uuidString),
+            "expires_at": .string(expires),
+            "role_launch_specs": .object([
+                updRevRole.uuidString: try JSONValue(encoding: AgentWorkflowAgentLaunchSpec(
+                    pluginID: "codex",
+                    destination: .newRoom,
+                    workingDirectory: "/work/repo"
+                )),
+            ]),
+        ])
+        #expect(!specMismatchUpd.ok)
+
+        // Fresh request_id omitting room_id on updated Host is rejected atomically (0 new Room-less Runs).
+        let freshNoRoomUpd = await updatedHostCall([
+            "id": .string(savedUpdReplayDef.id.uuidString),
+            "revision": .int(savedUpdReplayDef.revision),
+            "request_id": .string(UUID().uuidString),
+            "expires_at": .string(expires),
+        ])
+        #expect(!freshNoRoomUpd.ok)
+        #expect(try await reloadedUpdStore.snapshot().runs.count == 1)
 
         // Modern Host accepts target directory, `.newRoom` launchSpec inheriting target directory,
-        // rejects invalid boolean, rejects unconfirmed mismatch, and accepts `--allow-directory-mismatch`.
+        // rejects invalid boolean and `allow_directory_mismatch: true` (D2), and rejects mismatched start.
         var (modernDef, mDevRole, mRevRole) = makeTwoRoleDefinition(hostID: modern.hostID, scenarioID: "feature", workingDirectory: "/work/repo")
         modernDef.bind(modern.dev.target, to: mDevRole)
         modernDef.bind(modern.rev.target, to: mRevRole)
@@ -480,31 +954,35 @@ struct AgentWorkflowDirectoryGuardHostTests {
             "revision": .int(1),
             "request_id": .string(UUID().uuidString),
             "expires_at": .string(expires),
+            "room_id": .string(testRoomID.uuidString),
             "allow_directory_mismatch": .string("yes"),
         ])
         #expect(!badBool.ok)
         #expect(badBool.error?.code == "invalid_params")
 
-        // Unconfirmed mismatch rejected with actionable hint.
+        // Mismatch rejected cleanly without suggesting deprecated `--allow-directory-mismatch` flag.
         let rejected = await modern.call("workflow.start", [
             "id": .string(modernDef.id.uuidString),
             "revision": .int(1),
             "request_id": .string(UUID().uuidString),
             "expires_at": .string(expires),
+            "room_id": .string(testRoomID.uuidString),
         ])
         #expect(!rejected.ok)
         #expect(rejected.error?.code == "workflow_start_rejected")
-        #expect(rejected.error?.message.contains("--allow-directory-mismatch") == true)
+        #expect(rejected.error?.message.contains("--allow-directory-mismatch") == false)
 
-        // Confirmed mismatch succeeds on modern Host.
-        let confirmed = await modern.call("workflow.start", [
+        // D2: `allow_directory_mismatch: true` is rejected on modern Host too.
+        let rejectedFlag = await modern.call("workflow.start", [
             "id": .string(modernDef.id.uuidString),
             "revision": .int(1),
             "request_id": .string(UUID().uuidString),
             "expires_at": .string(expires),
+            "room_id": .string(testRoomID.uuidString),
             "allow_directory_mismatch": .bool(true),
         ])
-        #expect(confirmed.ok)
+        #expect(!rejectedFlag.ok)
+        #expect(rejectedFlag.error?.code == "invalid_params")
 
         // Explicit `"workingDirectory": null` in JSON clears target directory.
         var defDict = try JSONValue(encoding: modernDef)
@@ -519,21 +997,27 @@ struct AgentWorkflowDirectoryGuardHostTests {
         // `.newRoom` per-run `role_launch_specs` inherits saved `definition.workingDirectory` on modern Host.
         modernDef.workingDirectory = "/work/repo"
         #expect(try await modern.call("workflow.save", ["definition": JSONValue(encoding: modernDef), "revision": .int(2)]).ok)
-        if let activeRun = try await modern.store.snapshot().runs.first(where: { !$0.status.isTerminal }) {
-            let ended = await modern.call("workflow.end", ["id": .string(activeRun.id.uuidString), "revision": .int(activeRun.revision)])
-            #expect(ended.ok)
-        }
         let newRoomSpec = AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom)
         let startNewRoom = try await modern.call("workflow.start", [
             "id": .string(modernDef.id.uuidString),
             "revision": .int(3),
             "request_id": .string(UUID().uuidString),
             "expires_at": .string(expires),
+            "room_id": .string(testRoomID.uuidString),
             "role_launch_specs": .object([mRevRole.uuidString: JSONValue(encoding: newRoomSpec)]),
         ])
         #expect(startNewRoom.ok)
         let pinnedRun = try #require(try await modern.store.snapshot().runs.last)
+        #expect(pinnedRun.roomID == testRoomID)
         #expect(pinnedRun.pinnedAutoCreateDirectories?[mRevRole] == "/work/repo")
+
+        // Verify `workflow.runs` filters by `room_id`.
+        let runsMatchingRoom = await modern.call("workflow.runs", ["room_id": .string(testRoomID.uuidString)])
+        #expect(runsMatchingRoom.ok)
+        #expect((runsMatchingRoom.result?["runs"]?.objectValue?["items"]?.arrayValue?.count ?? 0) == 1)
+        let runsOtherRoom = await modern.call("workflow.runs", ["room_id": .string(UUID().uuidString)])
+        #expect(runsOtherRoom.ok)
+        #expect((runsOtherRoom.result?["runs"]?.objectValue?["items"]?.arrayValue?.count ?? -1) == 0)
     }
 
     @Test
@@ -541,7 +1025,7 @@ struct AgentWorkflowDirectoryGuardHostTests {
     func orbieWorkflowSavePreserveClearStartGateAndDelegationIdempotency() async throws {
         let x = try await OrbieManagementTests.Fixture()
         let devObs = makeObservation(pid: 501, paneID: "%11", displayName: "Dev", directory: "/work/repo")
-        let revObs = makeObservation(pid: 502, paneID: "%12", displayName: "Rev", directory: "/work/repo/.worktrees/perf")
+        var revObs = makeObservation(pid: 502, paneID: "%12", displayName: "Rev", directory: "/work/repo/.worktrees/perf")
         x.f.observations.append(contentsOf: [devObs, revObs])
         let wfInstances = try await x.workflow.refreshInstancesCatalog()
         let dev = try #require(wfInstances.first { $0.paneID == "%11" })
@@ -571,53 +1055,64 @@ struct AgentWorkflowDirectoryGuardHostTests {
         ]).ok)
         #expect(try await x.workflowStore.snapshot().definitions.first { $0.id == def.id }?.workingDirectory == "/work/repo")
 
-        // Non-boolean `allowDirectoryMismatch` rejected.
+        // Non-boolean `allowDirectoryMismatch` and `allowDirectoryMismatch: true` (D2) are rejected.
         let expires = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_600))
         let badBool = await x.call("workflows.start", [
             "id": .string(def.id.uuidString),
             "revision": .int(2),
             "requestID": .string(UUID().uuidString),
             "expiresAt": .string(expires),
+            "roomID": .string(testRoomID.uuidString),
             "allowDirectoryMismatch": .string("true"),
         ])
         #expect(!badBool.ok)
+        let bypassRejected = await x.call("workflows.start", [
+            "id": .string(def.id.uuidString),
+            "revision": .int(2),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(expires),
+            "roomID": .string(testRoomID.uuidString),
+            "allowDirectoryMismatch": .bool(true),
+        ])
+        #expect(!bypassRejected.ok)
 
-        // First delegated attempt without `allowDirectoryMismatch` rejects (recording issue on parent delegation).
+        // Mismatched attempt rejects (recording issue on parent delegation).
         let rejectedReqID = UUID()
         let firstAttempt = await x.call("workflows.start", [
             "id": .string(def.id.uuidString),
             "revision": .int(2),
             "requestID": .string(rejectedReqID.uuidString),
             "expiresAt": .string(expires),
+            "roomID": .string(testRoomID.uuidString),
             "parentMessageID": .string(parentID.uuidString),
         ])
         #expect(!firstAttempt.ok)
         #expect(try await x.workflowStore.snapshot().runs.isEmpty)
 
-        // Reusing the rejected requestID with changed params (adding allowDirectoryMismatch) conflicts with saved delegation fingerprint (D6).
-        let reusedReqID = await x.call("workflows.start", [
-            "id": .string(def.id.uuidString),
-            "revision": .int(2),
-            "requestID": .string(rejectedReqID.uuidString),
-            "expiresAt": .string(expires),
-            "parentMessageID": .string(parentID.uuidString),
-            "allowDirectoryMismatch": .bool(true),
-        ])
-        #expect(!reusedReqID.ok)
-
-        // Using a NEW requestID with `allowDirectoryMismatch: true` succeeds, and retrying the same requestID is idempotent!
-        let confirmedReqID = UUID()
+        // Align Rev to `/work/repo`: starting with a NEW requestID succeeds and retrying is idempotent!
+        revObs.workingDirectory = "/work/repo"
+        if let idx = x.f.observations.firstIndex(where: { $0.paneID == "%12" }) {
+            x.f.observations[idx] = revObs
+        }
+        _ = try await x.workflow.refreshInstancesCatalog()
+        let alignedReqID = UUID()
         let startParams: [String: JSONValue] = [
             "id": .string(def.id.uuidString),
             "revision": .int(2),
-            "requestID": .string(confirmedReqID.uuidString),
+            "requestID": .string(alignedReqID.uuidString),
             "expiresAt": .string(expires),
+            "roomID": .string(testRoomID.uuidString),
             "parentMessageID": .string(parentID.uuidString),
-            "allowDirectoryMismatch": .bool(true),
         ]
         #expect(await x.call("workflows.start", startParams).ok)
         #expect(await x.call("workflows.start", startParams).ok)
         #expect(try await x.workflowStore.snapshot().runs.count == 1)
+        let orbieRoomRuns = await x.call("workflows.runs", ["roomID": .string(testRoomID.uuidString)])
+        #expect(orbieRoomRuns.ok)
+        #expect((orbieRoomRuns.result?["runs"]?.arrayValue?.count ?? 0) == 1)
+        let orbieOtherRoomRuns = await x.call("workflows.runs", ["roomID": .string(UUID().uuidString)])
+        #expect(orbieOtherRoomRuns.ok)
+        #expect((orbieOtherRoomRuns.result?["runs"]?.arrayValue?.count ?? -1) == 0)
 
         // Explicit `clearWorkingDirectory: true` clears target directory.
         #expect(try await x.call("workflows.save", [
@@ -693,14 +1188,17 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 isActive: true,
                 windowName: "dev",
                 isWindowActive: true,
+                directoryPath: pinnedDir.path,
                 workspaceIdentity: roomIdentity
             )
             let capabilities = try await coordinator.validateWorkflowAutoCreateRoles(def, instances: [], panes: [switchedPane])
             #expect(capabilities[devRole] != nil && capabilities[revRole] != nil)
 
-            // 2. When `pinnedAutoCreateDirectories` pinned `pinnedDir` at start time,
-            //    `resolveWorkflowLaunchDestination` STILL launches into `pinnedDir` inside the
-            //    configured Room even after the Room's active pane switched to `switchedDir` (D3).
+            // 2. When `pinnedAutoCreateDirectories` pinned `pinnedDir` at start time:
+            //    - If the configured Directory session is anchored at `pinnedDir` (even if its active pane `cd`'d to `switchedDir`),
+            //      `resolveWorkflowLaunchDestination` reuses that session and launches into `pinnedDir`.
+            //    - If the session itself belongs to another directory (`switchedDir`), `sessionIfSameDirectory` returns `nil`
+            //      so launch creates/reuses `pinnedDir`'s own Directory session instead of mixing directories, while preserving `pinnedDir`.
             var run = AgentWorkflowRun(
                 id: UUID(),
                 definition: def,
@@ -719,6 +1217,32 @@ struct AgentWorkflowDirectoryGuardHostTests {
             #expect(resolved.session?.sessionName == "work")
             #expect(resolved.session?.identity == roomIdentity)
             #expect(resolved.workingDirectory == pinnedDir.path)
+
+            let otherDirectoryPane = PaneInfo(
+                paneId: "%1",
+                target: "work:0.0",
+                sessionName: "work",
+                windowIndex: 0,
+                paneIndex: 0,
+                command: "zsh",
+                currentPath: switchedDir.path,
+                width: 120,
+                height: 40,
+                isActive: true,
+                windowName: "dev",
+                isWindowActive: true,
+                directoryPath: switchedDir.path,
+                workspaceIdentity: roomIdentity
+            )
+            let resolvedIsolated = try coordinator.resolveWorkflowLaunchDestination(
+                run: run,
+                roleID: revRole,
+                roleName: "Reviewer",
+                spec: .init(pluginID: "codex", destination: .existingRoom, session: roomRef),
+                panes: [otherDirectoryPane]
+            )
+            #expect(resolvedIsolated.session == nil)
+            #expect(resolvedIsolated.workingDirectory == pinnedDir.path)
 
             // 3. `verifyPinnedDirectory` rejects nil or drifted recovered pane directory (D3).
             #expect(throws: AgentWorkflowError.self) {
@@ -778,7 +1302,8 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 definitionID: saved.id,
                 expectedRevision: saved.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: testRoomID
             )
             Issue.record("Expected Room directory drift during preflight to be rejected")
         } catch let rejection as AgentWorkflowStartRejection {
@@ -806,7 +1331,8 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 definitionID: saved.id,
                 expectedRevision: saved.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: testRoomID
             )
             Issue.record("Expected Agent directory drift during preflight to be rejected")
         } catch let rejection as AgentWorkflowStartRejection {
@@ -832,7 +1358,8 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 definitionID: saved.id,
                 expectedRevision: saved.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: testRoomID
             )
         }
         #expect(try await store.snapshot().runs.isEmpty)
@@ -875,12 +1402,13 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 expectedRevision: saved.revision,
                 requestID: UUID(),
                 authorizationExpiresAt: now.addingTimeInterval(3_600),
-                confirmedDirectoryFingerprint: confirmedAB
+                confirmedDirectoryFingerprint: confirmedAB,
+                startRoomID: testRoomID
             )
             Issue.record("Expected stale A/B confirmation to be rejected when roles moved to unseen C/C")
         } catch let rejection as AgentWorkflowStartRejection {
             let latest = try #require(rejection.directoryMismatch)
-            #expect(!latest.requiresConfirmation)
+            #expect(!latest.blocksStart)
             #expect(latest.distinctDirectories == ["/work/c"])
             #expect(latest.fingerprint != confirmedAB)
             #expect(try await store.snapshot().runs.isEmpty)
@@ -891,7 +1419,8 @@ struct AgentWorkflowDirectoryGuardHostTests {
             definitionID: saved.id,
             expectedRevision: saved.revision,
             requestID: UUID(),
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: testRoomID
         )
         #expect(started.instances.allSatisfy { $0.workingDirectory == "/work/c" })
     }
@@ -951,6 +1480,7 @@ struct AgentWorkflowDirectoryGuardHostTests {
                     "revision": .int(revNum),
                     "request_id": .string(reqID.uuidString),
                     "expires_at": .string(expires),
+                    "room_id": .string(testRoomID.uuidString),
                 ]),
                 peer: peer,
                 authorizer: authorizer,
@@ -1035,7 +1565,8 @@ struct AgentWorkflowDirectoryGuardHostTests {
             expectedRevision: saved.revision,
             requestID: replayID,
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: testRoomID
         )
         // Simulate Rev drifting to `/work/b` before the lost-reply retry arrives.
         _ = try await store.reconcile([obsDev, obsRev])
@@ -1239,7 +1770,8 @@ struct AgentWorkflowDirectoryGuardHostTests {
                     definitionID: savedRoomDef.id,
                     expectedRevision: savedRoomDef.revision,
                     requestID: UUID(),
-                    authorizationExpiresAt: now.addingTimeInterval(3_600)
+                    authorizationExpiresAt: now.addingTimeInterval(3_600),
+                    startRoomID: testRoomID
                 )
                 Issue.record("Expected live Room path /work/b to override stale cache /work/a and reject")
                 return
@@ -1251,8 +1783,7 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 confirmedAB = mismatch.fingerprint
             }
 
-            // 2. R1 Round 3: User confirms A/B, `scan` STILL returns Dev=/work/a,
-            //    but live `readWorkspacePanes()` shows Dev drifted to `/work/c` while Room is `/work/b`!
+            // 2. R1 Round 3: Live `readWorkspacePanes()` shows Dev drifted to `/work/c` while Room is `/work/b`!
             replyBox.withLock { $0 = .paths(dev: "/work/c", room: "/work/b") }
             do {
                 _ = try await service.start(
@@ -1260,9 +1791,10 @@ struct AgentWorkflowDirectoryGuardHostTests {
                     expectedRevision: savedRoomDef.revision,
                     requestID: UUID(),
                     authorizationExpiresAt: now.addingTimeInterval(3_600),
-                    confirmedDirectoryFingerprint: confirmedAB
+                    confirmedDirectoryFingerprint: confirmedAB,
+                    startRoomID: testRoomID
                 )
-                Issue.record("Expected post-scan bound Agent drift A -> C to reject stale A/B confirmation")
+                Issue.record("Expected post-scan bound Agent drift A -> C to reject")
             } catch let rejection as AgentWorkflowStartRejection {
                 let mismatch = try #require(rejection.directoryMismatch)
                 #expect(mismatch.roles.contains { $0.roleID == devRole && $0.normalizedDirectory == "/work/c" })
@@ -1279,7 +1811,8 @@ struct AgentWorkflowDirectoryGuardHostTests {
                     expectedRevision: savedRoomDef.revision,
                     requestID: UUID(),
                     authorizationExpiresAt: now.addingTimeInterval(3_600),
-                    confirmedDirectoryFingerprint: confirmedAB
+                    confirmedDirectoryFingerprint: confirmedAB,
+                    startRoomID: testRoomID
                 )
             }
             #expect(try await store.snapshot().runs.isEmpty)
@@ -1293,23 +1826,35 @@ struct AgentWorkflowDirectoryGuardHostTests {
                     definitionID: savedRoomDef.id,
                     expectedRevision: savedRoomDef.revision,
                     requestID: UUID(),
-                    authorizationExpiresAt: now.addingTimeInterval(3_600)
+                    authorizationExpiresAt: now.addingTimeInterval(3_600),
+                    startRoomID: testRoomID
                 )
             }
             #expect(try await store.snapshot().runs.isEmpty)
 
-            // 5. Preserved path: confirmed A/B succeeds when atomic live snapshot matches Dev=/work/a & Room=/work/b.
+            // 5. Preserved path: aligned Dev=/work/a & Room=/work/a succeeds and pins `/work/a` (while A/B stays rejected under D2).
             replyBox.withLock { $0 = .paths(dev: "/work/a", room: "/work/b") }
-            let confirmedRun = try await service.start(
+            await #expect(throws: AgentWorkflowStartRejection.self) {
+                _ = try await service.start(
+                    definitionID: savedRoomDef.id,
+                    expectedRevision: savedRoomDef.revision,
+                    requestID: UUID(),
+                    authorizationExpiresAt: now.addingTimeInterval(3_600),
+                    confirmedDirectoryFingerprint: confirmedAB,
+                    startRoomID: testRoomID
+                )
+            }
+            replyBox.withLock { $0 = .paths(dev: "/work/a", room: "/work/a") }
+            let alignedRun = try await service.start(
                 definitionID: savedRoomDef.id,
                 expectedRevision: savedRoomDef.revision,
                 requestID: UUID(),
                 authorizationExpiresAt: now.addingTimeInterval(3_600),
-                confirmedDirectoryFingerprint: confirmedAB
+                startRoomID: testRoomID
             )
-            #expect(confirmedRun.status == .running)
-            #expect(confirmedRun.pinnedAutoCreateDirectories?[revRole] == "/work/b")
-            _ = try await service.handle(.init(.end(confirmedRun.id, expectedRevision: confirmedRun.revision), expectedHostID: hostID))
+            #expect(alignedRun.status == .running)
+            #expect(alignedRun.pinnedAutoCreateDirectories?[revRole] == "/work/a")
+            _ = try await service.handle(.init(.end(alignedRun.id, expectedRevision: alignedRun.revision), expectedHostID: hostID))
 
             // 6. Preserved path: bound-only workflow succeeds WITHOUT querying tmux Room directories even while tmux fails.
             replyBox.withLock { $0 = .fail }
@@ -1318,7 +1863,8 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 definitionID: savedBoundDef.id,
                 expectedRevision: savedBoundDef.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: testRoomID
             )
             #expect(boundRun.status == .running)
             #expect(listPanesCalls.withLock { $0 } == callsBeforeBound)
@@ -1350,33 +1896,37 @@ struct AgentWorkflowDirectoryGuardHostTests {
             WorkspacePaneIdentity(serverID: serverID, sessionID: targetRoomID, windowID: linkedWindowID, paneID: linkedPaneUUID)
         )
 
+        let devPathBox = MutexBox("/work/a")
         let sep = String(PaneInfo.fieldSeparator)
-        let listPanesOutput = [
-            // Target Room's FIRST pane is a linked window (%1) in `/work/b`,
-            // followed by its second unlinked pane (%2) in `/work/a`.
-            [
-                "%1", "target-room", "0", "0", "zsh", "/work/b", "120", "40", "1", "", "", "linked", "1",
-                "", "", "", "@1", serverID, targetRoomID.uuidString, linkedWindowID.uuidString, linkedPaneUUID.uuidString,
-                "$2", "", "",
-            ].joined(separator: sep),
-            [
-                "%2", "target-room", "1", "0", "zsh", "/work/a", "120", "40", "0", "", "", "extra", "0",
-                "", "", "", "@2", serverID, targetRoomID.uuidString, secondWindowID.uuidString, secondPaneUUID.uuidString,
-                "$2", "", "",
-            ].joined(separator: sep),
-            // Attached session ALSO holds physical pane `%1` in `/work/b`, causing UI `tmuxService.panes`
-            // to deduplicate `%1` into `attached-other` and leave ONLY `%2` (`/work/a`) for `target-room`.
-            [
-                "%1", "attached-other", "0", "0", "zsh", "/work/b", "120", "40", "1", "", "", "linked", "1",
-                "", "", "", "@1", serverID, attachedSessionID.uuidString, linkedWindowID.uuidString, linkedPaneUUID.uuidString,
-                "$1", "", "",
-            ].joined(separator: sep),
-            [
-                "%3", "dev-room", "0", "0", "codex", "/work/a", "120", "40", "1", "", "", "dev", "1",
-                "", "", "", "@3", serverID, devSessionID.uuidString, devWindowID.uuidString, devPaneUUID.uuidString,
-                "$3", "", "",
-            ].joined(separator: sep),
-        ].joined(separator: "\n") + "\n"
+        let listPanesOutput: @Sendable () -> String = {
+            let devPath = devPathBox.withLock { $0 }
+            return [
+                // Target Room's FIRST pane is a linked window (%1) in `/work/b`,
+                // followed by its second unlinked pane (%2) in `/work/a`.
+                [
+                    "%1", "target-room", "0", "0", "zsh", "/work/b", "120", "40", "1", "", "", "linked", "1",
+                    "", "", "", "@1", serverID, targetRoomID.uuidString, linkedWindowID.uuidString, linkedPaneUUID.uuidString,
+                    "$2", "", "",
+                ].joined(separator: sep),
+                [
+                    "%2", "target-room", "1", "0", "zsh", "/work/a", "120", "40", "0", "", "", "extra", "0",
+                    "", "", "", "@2", serverID, targetRoomID.uuidString, secondWindowID.uuidString, secondPaneUUID.uuidString,
+                    "$2", "", "",
+                ].joined(separator: sep),
+                // Attached session ALSO holds physical pane `%1` in `/work/b`, causing UI `tmuxService.panes`
+                // to deduplicate `%1` into `attached-other` and leave ONLY `%2` (`/work/a`) for `target-room`.
+                [
+                    "%1", "attached-other", "0", "0", "zsh", "/work/b", "120", "40", "1", "", "", "linked", "1",
+                    "", "", "", "@1", serverID, attachedSessionID.uuidString, linkedWindowID.uuidString, linkedPaneUUID.uuidString,
+                    "$1", "", "",
+                ].joined(separator: sep),
+                [
+                    "%3", "dev-room", "0", "0", "codex", devPath, "120", "40", "1", "", "", "dev", "1",
+                    "", "", "", "@3", serverID, devSessionID.uuidString, devWindowID.uuidString, devPaneUUID.uuidString,
+                    "$3", "", "",
+                ].joined(separator: sep),
+            ].joined(separator: "\n") + "\n"
+        }
         let listClientsOutput = "0\(sep)attached-other\n"
 
         try await withDependencies {
@@ -1395,7 +1945,7 @@ struct AgentWorkflowDirectoryGuardHostTests {
                     return ProcessResult(exitCode: 0, stdout: Data(listClientsOutput.utf8), stderr: Data())
                 }
                 if arguments.contains("list-panes") {
-                    return ProcessResult(exitCode: 0, stdout: Data(listPanesOutput.utf8), stderr: Data())
+                    return ProcessResult(exitCode: 0, stdout: Data(listPanesOutput().utf8), stderr: Data())
                 }
                 return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
             }
@@ -1446,9 +1996,10 @@ struct AgentWorkflowDirectoryGuardHostTests {
             def.setLaunchSpec(.init(pluginID: "codex", destination: .existingRoom, session: targetRoomRef), for: revRole)
             let saved = try await store.saveDefinition(def, expectedRevision: nil)
 
+            let obsDevBox = MutexBox(obsDev)
             let service = AgentWorkflowService(
                 store: store,
-                scan: { _ in [obsDev] },
+                scan: { _ in [obsDevBox.withLock { $0 }] },
                 schedule: { _ in },
                 launchCatalog: { pluginID, providerID, refresh, workingDirectory in
                     try await coordinator.workflowLaunchCatalog(pluginID: pluginID, providerID: providerID, workingDirectory: workingDirectory, refresh: refresh)
@@ -1462,16 +2013,17 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 now: { now }
             )
 
-            // 1. Unconfirmed start rejects with A vs B mismatch.
+            // 1. Mismatched start rejects with A vs B mismatch.
             let firstResponse = try await service.handle(.init(.start(
                 definitionID: saved.id,
                 expectedRevision: saved.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: testRoomID
             ), expectedHostID: hostID))
             let rejection = try #require(firstResponse.startRejection)
             let hostMismatch = try #require(rejection.directoryMismatch)
-            #expect(hostMismatch.requiresConfirmation)
+            #expect(hostMismatch.blocksStart)
             #expect(hostMismatch.roles.contains { $0.roleID == revRole && $0.normalizedDirectory == "/work/b" })
 
             // 2. Viewer refreshes `.launchCatalog(refresh: true)` -> gets `/work/b` and computes the EXACT same fingerprint!
@@ -1484,17 +2036,29 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 instances: instances,
                 sessionDirectories: refreshedSessionDirs
             )
-            #expect(viewerCheck.requiresConfirmation)
+            #expect(viewerCheck.blocksStart)
             #expect(viewerCheck.fingerprint == hostMismatch.fingerprint)
 
-            // 3. Confirming with the refreshed fingerprint succeeds and pins `/work/b`.
+            // 3. D2: Even passing the matching fingerprint still rejects A vs B; aligning Dev to `/work/b` succeeds and pins `/work/b`!
+            let rejectedAgain = try await service.handle(.init(.start(
+                definitionID: saved.id,
+                expectedRevision: saved.revision,
+                requestID: UUID(),
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                confirmedDirectoryFingerprint: viewerCheck.fingerprint,
+                startRoomID: testRoomID
+            ), expectedHostID: hostID))
+            #expect(rejectedAgain.startRejection != nil)
+
+            devPathBox.withLock { $0 = "/work/b" }
+            obsDevBox.withLock { $0.workingDirectory = "/work/b" }
             let secondRunID = UUID()
             let secondResponse = try await service.handle(.init(.start(
                 definitionID: saved.id,
                 expectedRevision: saved.revision,
                 requestID: secondRunID,
                 authorizationExpiresAt: now.addingTimeInterval(3_600),
-                confirmedDirectoryFingerprint: viewerCheck.fingerprint
+                startRoomID: testRoomID
             ), expectedHostID: hostID))
             #expect(secondResponse.startRejection == nil)
             #expect(secondResponse.run != nil)
@@ -1503,7 +2067,7 @@ struct AgentWorkflowDirectoryGuardHostTests {
         }
     }
 
-    // MARK: - R7: Ready bound Agent with empty workingDirectory rejected on target/strict workflows
+    // MARK: - R7: Ready bound Agent with empty workingDirectory rejected on all workflows (D2)
 
     @Test
     func emptyWorkingDirectoryOnReadyBoundAgentRejectsTargetAndStrictStartWithZeroRuns() async throws {
@@ -1512,15 +2076,16 @@ struct AgentWorkflowDirectoryGuardHostTests {
         let hostID = UUID()
         let store = AgentWorkflowStore(fileURL: dir.appendingPathComponent("ledger.json"), hostID: hostID)
 
-        let obsEmpty = makeObservation(pid: 951, paneID: "%1", displayName: "Dev", directory: "   ")
+        var obsEmpty = makeObservation(pid: 951, paneID: "%1", displayName: "Dev", directory: "   ")
         let obsValid = makeObservation(pid: 952, paneID: "%2", displayName: "Rev", directory: "/work/target")
         let instances = try await store.reconcile([obsEmpty, obsValid])
         let dev = try #require(instances.first { $0.paneID == "%1" })
         let rev = try #require(instances.first { $0.paneID == "%2" })
 
+        let obsBox = MutexBox([obsEmpty, obsValid])
         let service = AgentWorkflowService(
             store: store,
-            scan: { _ in [obsEmpty, obsValid] },
+            scan: { _ in obsBox.withLock { $0 } },
             schedule: { _ in },
             now: { now }
         )
@@ -1547,12 +2112,13 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 expectedRevision: savedTarget.revision,
                 requestID: UUID(),
                 authorizationExpiresAt: now.addingTimeInterval(3_600),
-                allowDirectoryMismatch: true
+                allowDirectoryMismatch: true,
+                startRoomID: testRoomID
             )
         }
         #expect(try await store.snapshot().runs.isEmpty)
 
-        // 2. Strict two-role workflow without explicit target directory also rejects empty workingDirectory with 0 runs.
+        // 2. Two-role workflow without explicit target directory also rejects empty workingDirectory with 0 runs.
         var (strictDef, sDev, sRev) = makeTwoRoleDefinition(hostID: hostID, name: "Strict Guard", scenarioID: "feature")
         strictDef.bind(dev.target, to: sDev)
         strictDef.bind(rev.target, to: sRev)
@@ -1562,23 +2128,115 @@ struct AgentWorkflowDirectoryGuardHostTests {
                 definitionID: savedStrict.id,
                 expectedRevision: savedStrict.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: testRoomID
             )
         }
         #expect(try await store.snapshot().runs.isEmpty)
 
-        // 3. Preserved path: non-strict workflow without target directory still starts cleanly.
-        var (nonStrictDef, nDev, nRev) = makeTwoRoleDefinition(hostID: hostID, name: "Release Flow", scenarioID: "release")
-        nonStrictDef.bind(dev.target, to: nDev)
-        nonStrictDef.bind(rev.target, to: nRev)
-        let savedNonStrict = try await store.saveDefinition(nonStrictDef, expectedRevision: nil)
+        // 3. D2: Release workflow without target directory ALSO rejects empty workingDirectory, and succeeds once aligned.
+        var (releaseDef, nDev, nRev) = makeTwoRoleDefinition(hostID: hostID, name: "Release Flow", scenarioID: "release")
+        releaseDef.bind(dev.target, to: nDev)
+        releaseDef.bind(rev.target, to: nRev)
+        let savedRelease = try await store.saveDefinition(releaseDef, expectedRevision: nil)
+        await #expect(throws: AgentWorkflowStartRejection.self) {
+            _ = try await service.start(
+                definitionID: savedRelease.id,
+                expectedRevision: savedRelease.revision,
+                requestID: UUID(),
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: testRoomID
+            )
+        }
+        obsEmpty.workingDirectory = "/work/target"
+        obsBox.withLock { $0 = [obsEmpty, obsValid] }
         let run = try await service.start(
-            definitionID: savedNonStrict.id,
-            expectedRevision: savedNonStrict.revision,
+            definitionID: savedRelease.id,
+            expectedRevision: savedRelease.revision,
             requestID: UUID(),
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: testRoomID
         )
         #expect(run.status == .running)
+    }
+
+    @Test
+    @MainActor
+    func operatorCLIForwardsRoomWorkflowVersionAcrossReadAndControlOperations() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-cli-room-ver-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let hostA = UUID(), hostB = UUID(), roomID = UUID()
+        let store = AgentWorkflowStore(fileURL: dir.appendingPathComponent("ledger.json"), hostID: hostA)
+        let obsA = makeObservation(pid: 981, paneID: "%1", displayName: "DevA", directory: "/work/a")
+        let obsB = AgentWorkflowObservation(
+            pluginID: "codex",
+            processID: 982,
+            processRuntimeID: "rt-982",
+            workspacePane: .init(serverID: "srv-b", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%2",
+            conversationID: "conv-982",
+            displayName: "RevB",
+            workingDirectory: "/work/b",
+            capabilities: .init(maximumInputBytes: 100_000),
+            readiness: .ready
+        )
+        let localInstances = try await store.reconcile([obsA])
+        let devA = try #require(localInstances.first)
+        let revB = obsB.instance(hostID: hostB, id: UUID())
+
+        let (def, devRole, revRole) = makeTwoRoleDefinition(hostID: hostA, name: "CrossHostCLI", scenarioID: "feature")
+        let saved = try await store.saveDefinition(def, expectedRevision: nil)
+        _ = try await store.reconcileRemote(hostID: hostB, roomID: roomID, instances: [revB])
+        let run = try await store.start(
+            definitionID: saved.id,
+            expectedRevision: saved.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: [devRole: devA.target, revRole: revB.target],
+            startRoomID: roomID
+        )
+        #expect(run.isCrossHost)
+
+        let service = AgentWorkflowService(store: store, scan: { _ in [obsA] }, schedule: { _ in }, now: { now })
+        let authorizer = CLICallerAuthorizer(isOperatorCLIEnabled: { true }, managedAgents: { .init(agents: []) })
+        let peer = try #require(PluginIngressPeer.capture(peerPID: 996, userID: 501) { _ in
+            .init(processID: 996, parentProcessID: 1, userID: 501, startSeconds: 10, startMicroseconds: 0)
+        })
+        let seenRoomVersions = MutexBox<[Int?]>([])
+        let call: @MainActor (String, [String: JSONValue]) async -> JSONRPCResponse = { method, params in
+            await WorkflowOperatorCLIService.handle(
+                .init(id: "cli-room-\(method)", method: method, params: params),
+                peer: peer,
+                authorizer: authorizer,
+                hostLabel: nil,
+                resolveHostID: { hostA },
+                perform: { command, operatorName in
+                    seenRoomVersions.withLock { $0.append(command.roomWorkflowVersion) }
+                    return try await service.handle(command, operatorName: operatorName)
+                },
+                supportsRoomWorkflows: true,
+                supportsWorkflowEnhancements: true
+            )
+        }
+
+        // All read & control CLI operations MUST carry roomWorkflowVersion so cross-Host runs are never rejected!
+        let runsResp = await call("workflow.runs", ["room_id": .string(roomID.uuidString)])
+        #expect(runsResp.ok)
+        #expect((runsResp.result?["runs"]?.objectValue?["items"]?.arrayValue?.count ?? 0) == 1)
+        let runResp = await call("workflow.run", ["id": .string(run.id.uuidString)])
+        #expect(runResp.ok)
+        let pauseResp = await call("workflow.pause", ["id": .string(run.id.uuidString), "revision": .int(run.revision)])
+        #expect(pauseResp.ok)
+        let rev2 = try #require(pauseResp.result?["run"]?.objectValue?["summary"]?.objectValue?["revision"]?.intValue)
+        let endResp = await call("workflow.end", ["id": .string(run.id.uuidString), "revision": .int(rev2)])
+        #expect(endResp.ok)
+        let rev3 = try #require(endResp.result?["run"]?.objectValue?["summary"]?.objectValue?["revision"]?.intValue)
+        let delResp = await call("workflow.delete_run", ["id": .string(run.id.uuidString), "revision": .int(rev3)])
+        #expect(delResp.ok)
+        #expect(seenRoomVersions.withLock { $0.allSatisfy { ($0 ?? 0) >= AgentWorkflowWire.roomWorkflowVersion } })
     }
 }
 

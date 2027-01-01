@@ -92,15 +92,25 @@ struct WorkflowCommandTests {
         let roleID = UUID()
         let specsFile = dir.appendingPathComponent("launch-specs.json")
         try Data(#"{"\#(roleID.uuidString)":{"pluginID":"codex","destination":"followBoundRole"}}"#.utf8).write(to: specsFile)
+        let roomID = UUID()
         let start = try WorkflowStartCommand.parse([
             UUID().uuidString, "--revision", "1", "--expires-at", "2026-12-31T00:00:00Z", "--launch-specs", specsFile.path,
-            "--allow-directory-mismatch",
+            "--room-id", roomID.uuidString,
         ])
         let params = try start.parameters()
         #expect(params["role_launch_specs"] == .object([
             roleID.uuidString: .object(["pluginID": .string("codex"), "destination": .string("followBoundRole")]),
         ]))
-        #expect(params["allow_directory_mismatch"] == .bool(true))
+        #expect(params["room_id"] == .string(roomID.uuidString))
+        #expect(params["allow_directory_mismatch"] == nil)
+        #expect(throws: (any Error).self) {
+            try WorkflowStartCommand.parse([
+                UUID().uuidString, "--revision", "1", "--expires-at", "2026-12-31T00:00:00Z", "--allow-directory-mismatch",
+            ])
+        }
+
+        let runsWithRoom = try WorkflowRunsCommand.parse(["--room-id", roomID.uuidString])
+        #expect(try runsWithRoom.parameters()["room_id"] == .string(roomID.uuidString))
 
         let defFile = dir.appendingPathComponent("def.json")
         try Data(#"{"id":"\#(UUID().uuidString)"}"#.utf8).write(to: defFile)
@@ -111,9 +121,16 @@ struct WorkflowCommandTests {
 
         let orbieStart = try OrbieWorkflowsStartCommand.parse([
             UUID().uuidString, "--revision", "1", "--request-id", UUID().uuidString,
-            "--expires-at", "2026-12-31T00:00:00Z", "--allow-directory-mismatch",
+            "--expires-at", "2026-12-31T00:00:00Z", "--room-id", roomID.uuidString,
         ])
-        #expect(try orbieStart.parameters()["allowDirectoryMismatch"] == .bool(true))
+        #expect(try orbieStart.parameters()["roomID"] == .string(roomID.uuidString))
+        #expect(try orbieStart.parameters()["allowDirectoryMismatch"] == nil)
+        #expect(throws: (any Error).self) {
+            try OrbieWorkflowsStartCommand.parse([
+                UUID().uuidString, "--revision", "1", "--request-id", UUID().uuidString,
+                "--expires-at", "2026-12-31T00:00:00Z", "--allow-directory-mismatch",
+            ])
+        }
 
         let orbieSave = try OrbieWorkflowsSaveCommand.parse(["--file", defFile.path, "--revision", "2", "--clear-working-directory"])
         let orbieSaveParams = try orbieSave.parameters()
@@ -132,10 +149,20 @@ struct WorkflowCommandTests {
         #expect(commitParams["commit"] == .bool(true))
         #expect(commitParams["room_id"] == .string(roomID.uuidString))
 
-        let publishCmd = try WorkflowStartCommand.parse(base + ["--publish", "--no-artifacts"])
+        let publishCmd = try WorkflowStartCommand.parse(base + ["--room-id", roomID.uuidString, "--publish", "--no-artifacts"])
         let publishParams = try publishCmd.parameters()
         #expect(publishParams["publish"] == .bool(true))
         #expect(publishParams["requires_artifacts"] == .bool(false))
+
+        // Round 2 #3: Omitting --room-id without an explicit --request-id (new start) fails validation,
+        // while supplying --request-id without --room-id still parses for legacy idempotent replay.
+        let missingRoomNewStart = try WorkflowStartCommand.parse(base)
+        #expect(throws: ValidationError.self) { try missingRoomNewStart.parameters() }
+        let legacyReplayID = UUID()
+        let legacyReplayCmd = try WorkflowStartCommand.parse(base + ["--request-id", legacyReplayID.uuidString])
+        let legacyReplayParams = try legacyReplayCmd.parameters()
+        #expect(legacyReplayParams["request_id"] == .string(legacyReplayID.uuidString))
+        #expect(legacyReplayParams["room_id"] == nil)
 
         let invalidNoArtifacts = try WorkflowStartCommand.parse(base + ["--no-artifacts"])
         #expect(throws: ValidationError.self) { try invalidNoArtifacts.parameters() }

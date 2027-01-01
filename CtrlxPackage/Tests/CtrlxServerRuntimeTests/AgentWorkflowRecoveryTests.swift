@@ -82,7 +82,7 @@ struct AgentWorkflowRecoveryTests {
         try await store.deleteDefinition(id: unrelated.id, expectedRevision: unrelated.revision)
         #expect(try await store.snapshot().definitions == [expected])
         _ = try await store.reconcile([AgentWorkflowObservation(instance)])
-        let run = try await store.start(definitionID: expected.id, expectedRevision: expected.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: expected.id, expectedRevision: expected.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         #expect(run.definition == expected)
         #expect(run.instances.first?.id == instance.id)
     }

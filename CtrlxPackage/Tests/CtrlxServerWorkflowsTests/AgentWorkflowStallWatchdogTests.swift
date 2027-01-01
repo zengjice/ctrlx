@@ -116,7 +116,8 @@ struct AgentWorkflowStallWatchdogTests {
             expectedRevision: savedDef.revision,
             requestID: UUID(),
             now: start,
-            authorizationExpiresAt: start.addingTimeInterval(24 * 3_600)
+            authorizationExpiresAt: start.addingTimeInterval(24 * 3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let initialTurnID = UUID().uuidString
         let running = try await store.update(runID: started.id) { execution in
@@ -774,21 +775,27 @@ struct AgentWorkflowStallWatchdogTests {
         _ = try await fixture.store.markStalled(runID: fixture.run.id, invocationID: call.id, reason: "Stalled after 2 check-ins", since: clock.current)
 
         let manualSent = Box(0)
+        let currentScanDirectory = Box(dev.workingDirectory)
+        let inspectDirectoryOverride = Box<String?>(nil)
         let service = AgentWorkflowService(
             store: fixture.store,
             scan: { _ in
                 [AgentWorkflowObservation(
                     pluginID: dev.pluginID, processID: dev.processID, processRuntimeID: dev.processRuntimeID,
                     workspacePane: dev.workspacePane, paneID: dev.paneID, conversationID: dev.conversationID,
-                    displayName: dev.displayName, workingDirectory: dev.workingDirectory,
+                    displayName: dev.displayName, workingDirectory: currentScanDirectory.value,
                     capabilities: dev.capabilities, readiness: .busy
                 )]
             },
             schedule: { _ in },
             performCheckIn: { invocation, instance, request in
                 #expect(request.isAutomatic == false && request.maxAutomaticCheckIns == nil)
+                var inspected = instance
+                if let override = inspectDirectoryOverride.value {
+                    inspected.workingDirectory = override
+                }
                 switch try await fixture.store.authorizeCheckIn(
-                    invocation, instance: instance, prompt: "manual",
+                    invocation, instance: inspected, prompt: "manual",
                     isAutomatic: request.isAutomatic, maxAutomaticCheckIns: request.maxAutomaticCheckIns,
                     expectedTurn: request.expectedTurn, now: request.now
                 ) {
@@ -823,6 +830,22 @@ struct AgentWorkflowStallWatchdogTests {
         await #expect(throws: AgentWorkflowError.self) {
             _ = try await service.checkInStep(runID: updated.id, invocationID: call.id, expectedRevision: updated.revision)
         }
+
+        // Round 6 #1: Single-role workflow with no target directory legitimately switches A -> B;
+        // once scanned & reconciled at B, manual check-in MUST succeed with matching inspect dir B.
+        clock.advance(seconds: 35)
+        currentScanDirectory.value = "/work/switched-directory"
+        let afterSwitch = try await service.checkInStep(runID: updated.id, invocationID: call.id, expectedRevision: updated.revision)
+        #expect(manualSent.value == 2)
+
+        // Preserved path: if final `inspect` observes a new un-reconciled drift B -> C right before write,
+        // `beginCheckIn` MUST reject with 0 additional writes!
+        clock.advance(seconds: 35)
+        inspectDirectoryOverride.value = "/work/unreconciled-inspect-drift"
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await service.checkInStep(runID: afterSwitch.id, invocationID: call.id, expectedRevision: afterSwitch.revision)
+        }
+        #expect(manualSent.value == 2)
     }
 
     // MARK: - R1: replyEnded exact check-in matching and loop-exit isolation
@@ -884,7 +907,7 @@ struct AgentWorkflowStallWatchdogTests {
         draft.loop = .init(finalNodeID: repairNode.id, exitNodeID: nextNode.id)
         let def = try await store.saveDefinition(draft, expectedRevision: nil)
         let now = Date()
-        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let run = try await store.update(runID: active.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: reviewNode.id, now: now)
             try execution.beginWriting(invocationID: prepared.id, instance: agent, now: now)
@@ -1008,7 +1031,7 @@ struct AgentWorkflowStallWatchdogTests {
         var draft = AgentWorkflowDefinition(name: "Release", hostID: hostID, nodes: [actionNode], edges: [], entryNodeID: actionNode.id, initialInput: .init(text: "Release"))
         try draft.insertApproval(before: actionNode.id)
         let def = try await store.saveDefinition(draft, expectedRevision: nil)
-        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600))
+        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let running = try await store.update(runID: started.id) { execution in
             let gate = try execution.prepareInvocation(nodeID: def.entryNodeID, now: clock.current)
             try execution.decideApproval(id: gate.id, approve: true, live: agent, now: clock.current)
@@ -1386,7 +1409,7 @@ struct AgentWorkflowStallWatchdogTests {
             entryNodeID: entry.id
         ), expectedRevision: nil)
         let now = Date()
-        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let run = try await store.update(runID: started.id) { execution in
             _ = try execution.prepareInvocation(nodeID: entry.id, now: now)
             for (node, agent, turn) in [(stepA, instances[0], "turnA"), (stepB, instances[1], "turnB")] {
@@ -1456,7 +1479,7 @@ struct AgentWorkflowStallWatchdogTests {
             expectedRevision: nil
         )
         let clock = MutableClock(Date())
-        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600))
+        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let run = try await store.update(runID: active.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: actionNode.id, now: clock.current)
             try execution.beginWriting(invocationID: prepared.id, instance: agent, now: clock.current)
@@ -1581,7 +1604,7 @@ struct AgentWorkflowStallWatchdogTests {
             expectedRevision: nil
         )
         let clock = MutableClock(Date())
-        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600))
+        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let run = try await store.update(runID: active.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: actionNode.id, now: clock.current)
             try execution.beginWriting(invocationID: prepared.id, instance: agent, now: clock.current)
@@ -1848,7 +1871,7 @@ struct AgentWorkflowStallWatchdogTests {
             expectedRevision: nil
         )
         let clock = MutableClock(Date())
-        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600))
+        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let run = try await store.update(runID: active.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: actionNode.id, now: clock.current)
             try execution.beginWriting(invocationID: prepared.id, instance: agent, now: clock.current)
@@ -1963,7 +1986,7 @@ struct AgentWorkflowStallWatchdogTests {
 
     // MARK: - R12 (Round 3): Manual Check progress enforces replyEnded conversation ownership across all timings
 
-    @Test(arguments: ["clean", "before", "scan", "inspect", "submit-hook", "submit-no-hook", "no-hook-before", "after-auto-alert", "replaced-same-path", "reused-turn-id"])
+    @Test(arguments: ["clean", "before", "scan", "inspect", "submit-hook", "submit-no-hook", "no-hook-before", "after-auto-alert", "replaced-same-path", "reused-turn-id", "antigravity-switched-conversation"])
     func manualCheckInBlocksReplyEndedConversationTakeoverAndPreservesAlerts(mode: String) async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r12-reply-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1972,8 +1995,10 @@ struct AgentWorkflowStallWatchdogTests {
         try Data().write(to: URL(fileURLWithPath: path))
         let hostID = UUID()
         let store = AgentWorkflowStore(fileURL: dir.appendingPathComponent("ledger.json"), hostID: hostID)
+        let isAntigravitySwitch = mode == "antigravity-switched-conversation"
+        let pluginID = isAntigravitySwitch ? "antigravity" : "codex"
         let agent = try await store.reconcile([.init(
-            pluginID: "codex", processID: 10, processRuntimeID: "501:10:100:0",
+            pluginID: pluginID, processID: 10, processRuntimeID: "501:10:100:0",
             workspacePane: .init(serverID: "tmux", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
             paneID: "%1", conversationID: "conversation", displayName: "Developer", workingDirectory: dir.path,
             capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
@@ -1984,7 +2009,7 @@ struct AgentWorkflowStallWatchdogTests {
             expectedRevision: nil
         )
         let clock = MutableClock(Date())
-        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600))
+        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let run = try await store.update(runID: active.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: actionNode.id, now: clock.current)
             try execution.beginWriting(invocationID: prepared.id, instance: agent, now: clock.current)
@@ -2005,13 +2030,17 @@ struct AgentWorkflowStallWatchdogTests {
 
         let initialText = call.submissionText(pluginID: agent.pluginID)
         try appendCodexTurn(to: path, id: "turn", prompt: initialText, includeSessionMeta: true)
-        _ = try await router.receive(.init(pluginID: "codex", sessionID: "conversation", tmuxPane: "%1", workflow: .init(kind: .submitted, nativeTurnID: "turn", transcriptPath: path, text: initialText)), peer: peer)
+        _ = try await router.receive(.init(pluginID: pluginID, sessionID: "conversation", tmuxPane: "%1", workflow: .init(kind: .submitted, nativeTurnID: "turn", transcriptPath: path, text: initialText)), peer: peer)
         try await router.requireVerifiedSubmission(call.id)
 
         let switched = Box(false)
         let switchTask: @Sendable () async throws -> Void = {
             guard !switched.value else { return }
             switched.value = true
+            if isAntigravitySwitch {
+                // Keep original valid transcript untouched; switch only conversationID in the same pane/PID/directory.
+                return
+            }
             if mode == "replaced-same-path" {
                 let meta = try JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": ["id": "conversation"]]) + Data([10])
                 try meta.write(to: URL(fileURLWithPath: path), options: .atomic)
@@ -2035,12 +2064,17 @@ struct AgentWorkflowStallWatchdogTests {
                 }
             }
             if ["before", "scan", "inspect", "submit-hook", "after-auto-alert"].contains(mode) {
-                _ = try await router.receive(.init(pluginID: "codex", sessionID: "conversation", tmuxPane: "%1", workflow: .init(kind: .submitted, nativeTurnID: "other", transcriptPath: path, text: "Work on a separate task")), peer: peer)
+                _ = try await router.receive(.init(pluginID: pluginID, sessionID: "conversation", tmuxPane: "%1", workflow: .init(kind: .submitted, nativeTurnID: "other", transcriptPath: path, text: "Work on a separate task")), peer: peer)
                 try await router.requireVerifiedSubmission(call.id)
             }
         }
 
         let writes = Box(0)
+        let switchedAgent: AgentWorkflowInstance = {
+            var copy = agent
+            copy.conversationID = "conversation-2"
+            return copy
+        }()
         let transport = await MainActor.run {
             AgentWorkflowTerminalTransport(
                 store: store, gate: AgentWorkflowInputGate(), temporaryDirectory: dir,
@@ -2049,9 +2083,12 @@ struct AgentWorkflowStallWatchdogTests {
                     if mode == "inspect" {
                         try await switchTask()
                     }
-                    return agent
+                    return isAntigravitySwitch ? switchedAgent : agent
                 },
-                provider: { _ in CodexPluginCore() },
+                // For `antigravity-switched-conversation`, simulate Antigravity's transcript parser that
+                // does not filter by `conversationID` (`nil` provider skips conversationID transcript filter),
+                // verifying `beginCheckIn` itself locks to the original invocation's binding!
+                provider: { _ in isAntigravitySwitch ? nil : CodexPluginCore() },
                 submit: { _, _, _, launch, _ in
                     if mode == "submit-hook" || mode == "submit-no-hook" {
                         try await switchTask()
@@ -2067,7 +2104,7 @@ struct AgentWorkflowStallWatchdogTests {
                 if mode == "scan" {
                     try await switchTask()
                 }
-                var obs = AgentWorkflowObservation(agent)
+                var obs = AgentWorkflowObservation(isAntigravitySwitch ? switchedAgent : agent)
                 obs.readiness = .busy
                 return [obs]
             },
@@ -2102,7 +2139,11 @@ struct AgentWorkflowStallWatchdogTests {
             } catch let error as AgentWorkflowError {
                 caught = error
             }
-            #expect(caught?.localizedDescription.contains("Another task is active") == true)
+            if isAntigravitySwitch {
+                #expect(caught != nil)
+            } else {
+                #expect(caught?.localizedDescription.contains("Another task is active") == true)
+            }
             #expect(writes.value == 0)
             let after = try #require(try await store.snapshot().runs.first?.invocations.first)
             #expect(after.checkInCount == nil && after.automaticCheckInCount == nil)
@@ -2131,7 +2172,7 @@ struct AgentWorkflowStallWatchdogTests {
             expectedRevision: nil
         )
         let clock = MutableClock(Date())
-        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600))
+        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let run = try await store.update(runID: active.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: actionNode.id, now: clock.current)
             try execution.beginWriting(invocationID: prepared.id, instance: agent, now: clock.current)
@@ -2231,7 +2272,7 @@ struct AgentWorkflowStallWatchdogTests {
             expectedRevision: nil
         )
         let clock = MutableClock(Date())
-        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(24 * 3_600))
+        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(24 * 3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let run = try await store.update(runID: active.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: actionNode.id, now: clock.current)
             try execution.beginWriting(invocationID: prepared.id, instance: agent, now: clock.current)
@@ -2402,7 +2443,7 @@ struct AgentWorkflowStallWatchdogTests {
             expectedRevision: nil
         )
         let clock = MutableClock(Date())
-        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600))
+        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let run = try await store.update(runID: active.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: actionNode.id, now: clock.current)
             try execution.beginWriting(invocationID: prepared.id, instance: agent, now: clock.current)
@@ -2552,7 +2593,7 @@ struct AgentWorkflowStallWatchdogTests {
             expectedRevision: nil
         )
         let clock = MutableClock(Date())
-        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600))
+        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let run = try await store.update(runID: active.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: actionNode.id, now: clock.current)
             try execution.beginWriting(invocationID: prepared.id, instance: agent, now: clock.current)
@@ -2724,7 +2765,8 @@ struct AgentWorkflowStallWatchdogTests {
             expectedRevision: def.revision,
             requestID: UUID(),
             now: clock.current,
-            authorizationExpiresAt: clock.current.addingTimeInterval(24 * 3_600)
+            authorizationExpiresAt: clock.current.addingTimeInterval(24 * 3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let run = try await store.update(runID: active.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: actionNode.id, now: clock.current)
@@ -3010,7 +3052,7 @@ struct AgentWorkflowStallWatchdogTests {
             expectedRevision: nil
         )
         let clock = MutableClock(Date())
-        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600))
+        let active = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let run = try await store.update(runID: active.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: actionNode.id, now: clock.current)
             try execution.beginWriting(invocationID: prepared.id, instance: agent, now: clock.current)
@@ -3187,5 +3229,155 @@ struct AgentWorkflowStallWatchdogTests {
             #expect(writes.value == 0)
             #expect(tick0Call.automaticCheckInCount == nil && tick0Call.checkInCount == nil)
         }
+    }
+
+    @Test("Round 6 #1: Offline remote Host refresh failure on one cross-Host Run does not block automatic check-in for subsequent local Run")
+    func crossHostOfflineRefreshFailureDoesNotBlockSiblingRunAutomaticCheckIn() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-stall-iso-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let localHostID = UUID()
+        let remoteHostID = UUID()
+        let roomID = UUID()
+        let clock = MutableClock(Date())
+        let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("ledger.json"), hostID: localHostID, notificationHostName: "Host A")
+        let transcriptA = directory.appendingPathComponent("t1.jsonl")
+        let transcriptB = directory.appendingPathComponent("t2.jsonl")
+        try Data("{\"turn\":\"t1\"}\n".utf8).write(to: transcriptA)
+        try Data("{\"turn\":\"t2\"}\n".utf8).write(to: transcriptB)
+
+        let localObs1 = AgentWorkflowObservation(
+            pluginID: "codex", processID: 301, processRuntimeID: "rt-301",
+            workspacePane: .init(serverID: "srv-a", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%31", conversationID: "conv-31", displayName: "Dev CrossHost", workingDirectory: "/work/a",
+            capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+        )
+        let localObs2 = AgentWorkflowObservation(
+            pluginID: "codex", processID: 302, processRuntimeID: "rt-302",
+            workspacePane: .init(serverID: "srv-a", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%32", conversationID: "conv-32", displayName: "Dev LocalHealthy", workingDirectory: "/work/b",
+            capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+        )
+        let localInstances = try await store.reconcile([localObs1, localObs2])
+        let dev1 = try #require(localInstances.first { $0.paneID == "%31" })
+        let dev2 = try #require(localInstances.first { $0.paneID == "%32" })
+
+        let remoteRev = AgentWorkflowInstance(
+            hostID: remoteHostID, pluginID: "codex", processID: 401, processRuntimeID: "rt-401",
+            workspacePane: .init(serverID: "srv-b", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%41", conversationID: "conv-41", displayName: "Remote Reviewer", workingDirectory: "/work/remote",
+            capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+        )
+        _ = try await store.reconcileRemote(hostID: remoteHostID, roomID: roomID, instances: [remoteRev], scopedAgentIDs: [remoteRev.agentID])
+
+        // Run 1 (first): cross-Host run (local dev1 + remote Host B reviewer).
+        let role1A = UUID()
+        let role1B = UUID()
+        let n1A = AgentWorkflowNode(name: "Build", agentInstanceID: role1A, completion: .explicit)
+        let n1B = AgentWorkflowNode(name: "Review", agentInstanceID: role1B, completion: .explicit)
+        var def1 = AgentWorkflowDefinition(
+            name: "Cross-Host Run", hostID: localHostID, nodes: [n1A, n1B],
+            edges: [.init(source: n1A.id, target: n1B.id)], entryNodeID: n1A.id,
+            participants: [.init(agentInstanceID: role1A, name: "Dev"), .init(agentInstanceID: role1B, name: "Rev")]
+        )
+        def1.usesRoles = true
+        let savedDef1 = try await store.saveDefinition(def1, expectedRevision: nil)
+        let run1 = try await store.start(
+            definitionID: savedDef1.id, expectedRevision: savedDef1.revision, requestID: UUID(),
+            now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600),
+            roleBindings: [role1A: dev1.target, role1B: remoteRev.target],
+            startRoomID: roomID
+        )
+        let run1Started = try await store.update(runID: run1.id) { exec in
+            let call = try exec.prepareInvocation(nodeID: n1A.id, now: clock.current)
+            try exec.beginWriting(invocationID: call.id, instance: dev1, now: clock.current)
+            try exec.didWrite(invocationID: call.id)
+            try exec.accept(invocationID: call.id, instance: dev1, nativeTurnID: "turn-cross", transcriptPath: transcriptA.path)
+        }
+        let call1 = try #require(run1Started.invocations.first)
+
+        // Run 2 (second): healthy local single-Host run.
+        let role2 = UUID()
+        let n2 = AgentWorkflowNode(name: "Solo", agentInstanceID: role2, completion: .explicit)
+        var def2 = AgentWorkflowDefinition(
+            name: "Healthy Local Run", hostID: localHostID, nodes: [n2], edges: [], entryNodeID: n2.id,
+            participants: [.init(agentInstanceID: role2, name: "Solo")]
+        )
+        def2.usesRoles = true
+        def2.bind(dev2.target, to: role2)
+        let savedDef2 = try await store.saveDefinition(def2, expectedRevision: nil)
+        let run2 = try await store.start(
+            definitionID: savedDef2.id, expectedRevision: savedDef2.revision, requestID: UUID(),
+            now: clock.current, authorizationExpiresAt: clock.current.addingTimeInterval(3_600), startRoomID: roomID
+        )
+        let run2Started = try await store.update(runID: run2.id) { exec in
+            let call = try exec.prepareInvocation(nodeID: n2.id, now: clock.current)
+            try exec.beginWriting(invocationID: call.id, instance: dev2, now: clock.current)
+            try exec.didWrite(invocationID: call.id)
+            try exec.accept(invocationID: call.id, instance: dev2, nativeTurnID: "turn-local", transcriptPath: transcriptB.path)
+        }
+        let call2 = try #require(run2Started.invocations.first)
+
+        let run1Writes = Box(0)
+        let run2Writes = Box(0)
+        let remoteCatalogCalls = Box(0)
+        let remotePeer = RemoteWorkflowPeerClient(
+            catalog: { _, _, _ in
+                remoteCatalogCalls.value += 1
+                throw AgentWorkflowError("Remote Host B is offline.")
+            },
+            reserve: { _, _, _, _, _ in },
+            releaseReservation: { _, _ in },
+            dispatchInvocation: { _, _ in throw AgentWorkflowError("unused") },
+            invocationStatus: { _, _, _ in throw AgentWorkflowError("unused") },
+            invocationResultText: { _, _, _, _ in throw AgentWorkflowError("unused") },
+            controlInvocation: { _, _, _, _, _ in throw AgentWorkflowError("unused") },
+            provisionRole: { _, _ in throw AgentWorkflowError("unused") },
+            verifyCandidate: { _, _, _, _ in }
+        )
+        let service = AgentWorkflowService(
+            store: store,
+            scan: { _ in
+                var o1 = localObs1
+                var o2 = localObs2
+                o1.readiness = .busy
+                o2.readiness = .busy
+                return [o1, o2]
+            },
+            schedule: { _ in },
+            performCheckIn: { inv, inst, req in
+                switch try await store.authorizeCheckIn(
+                    inv, instance: inst, prompt: "check-in",
+                    isAutomatic: req.isAutomatic, maxAutomaticCheckIns: req.maxAutomaticCheckIns,
+                    expectedTurn: req.expectedTurn, now: req.now
+                ) {
+                case let .authorized(auth):
+                    if inv.id == call1.id {
+                        run1Writes.value += 1
+                    } else if inv.id == call2.id {
+                        run2Writes.value += 1
+                    }
+                    try await store.finishCheckIn(inv, authorization: auth, written: true)
+                    return .sent
+                case .stale:
+                    return .stale
+                case .superseded:
+                    return .superseded
+                }
+            },
+            remotePeerClient: remotePeer,
+            now: { clock.current },
+            stallConfiguration: { .init(isEnabled: true, backgroundSilenceSeconds: 300, generalSilenceSeconds: 600, maxCheckIns: 1) }
+        )
+
+        // Baseline sample at t=0, then advance 10m so both Runs hit the automatic check-in threshold.
+        try await service.checkActiveRuns()
+        clock.advance(minutes: 10)
+        try await service.checkActiveRuns()
+
+        #expect(remoteCatalogCalls.value >= 1)
+        #expect(run1Writes.value == 0)
+        #expect(run2Writes.value == 1)
     }
 }

@@ -528,6 +528,7 @@ struct OrbieManagementTests {
             "id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(UUID().uuidString),
             "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))),
             "roleBindings": .object([role.uuidString: .object(chosen)]),
+            "roomID": .string(UUID().uuidString),
         ]
         let response = await x.call("workflows.start", start)
         #expect(response.ok, "\(response.error?.message ?? "")")
@@ -563,6 +564,7 @@ struct OrbieManagementTests {
                 "id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(token.uuidString),
                 "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))),
                 "initialInput": OrbieAPIParameters.encode(AgentWorkflowInput(text: "Fix for \(author)")), "roleBindings": .object(bindings),
+                "roomID": .string(UUID().uuidString),
             ])
             #expect(reply.ok, "\(reply.error?.message ?? "")")
             return try #require(try await x.workflow.snapshot().runs.first { $0.id == token })
@@ -598,6 +600,7 @@ struct OrbieManagementTests {
             "id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(requestID.uuidString),
             "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))),
             "roleBindings": .object([role.uuidString: .object(chosen)]),
+            "roomID": .string(UUID().uuidString),
         ]
         try #require(await x.call("workflows.start", start).ok)
         let original = x.f.observations[1]
@@ -643,6 +646,7 @@ struct OrbieManagementTests {
         var params: [String: JSONValue] = [
             "id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(UUID().uuidString),
             "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))),
+            "roomID": .string(UUID().uuidString),
         ]
         for key in ["conversationID", "runtimeID", "project", "instanceID"] {
             var stale = chosen
@@ -845,7 +849,7 @@ struct OrbieManagementTests {
             $0.nativeEvent = .init(kind: .submitted, nativeTurnID: parent.uuidString, transcriptPath: "original", text: $0.prompt)
         }
         let token = UUID()
-        let start: [String: JSONValue] = ["id": .string(definition.id.uuidString), "revision": .int(1), "requestID": .string(token.uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_600)))]
+        let start: [String: JSONValue] = ["id": .string(definition.id.uuidString), "revision": .int(1), "requestID": .string(token.uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_600))), "roomID": .string(UUID().uuidString)]
         #expect(await x.call("workflows.start", start).ok)
         #expect(await x.call("workflows.start", start).ok)
         #expect(try await x.workflow.snapshot().runs.count == 1)
@@ -874,7 +878,7 @@ struct OrbieManagementTests {
         let saved = try await service.save(definition, expectedRevision: nil)
         let target = AgentWorkflowTarget(hostID: x.f.hostID, windowID: pane.windowID, paneID: pane.paneID)
         let manager = OrbieManagementService(orbiters: x.orbiters, interaction: x.f.interaction, workflows: { service })
-        let params: [String: JSONValue] = try ["id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(UUID().uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))), "initialInput": OrbieAPIParameters.encode(AgentWorkflowInput(text: "This run only")), "roleBindings": .object([role.uuidString: OrbieAPIParameters.encode(target)])]
+        let params: [String: JSONValue] = try ["id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(UUID().uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))), "initialInput": OrbieAPIParameters.encode(AgentWorkflowInput(text: "This run only")), "roleBindings": .object([role.uuidString: OrbieAPIParameters.encode(target)]), "roomID": .string(UUID().uuidString)]
         let caller = try #require(x.main.instance)
         _ = try await manager.handle(.init(id: "start", method: "orbie.workflows.start", params: params), caller: caller)
         let archive = try await x.workflowStore.snapshot()
@@ -1492,6 +1496,7 @@ struct OrbieManagementTests {
             "revision": .int(legacySaved.revision),
             "requestID": .string(UUID().uuidString),
             "expiresAt": .string(expiresAt),
+            "roomID": .string(UUID().uuidString),
             "roleLaunchSpecs": .object([
                 legacyRoleID.uuidString: OrbieAPIParameters.encode(
                     AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: nil)
@@ -1521,6 +1526,7 @@ struct OrbieManagementTests {
             "revision": .int(1),
             "requestID": .string(UUID().uuidString),
             "expiresAt": .string(expiresAt),
+            "roomID": .string(UUID().uuidString),
             "roleLaunchSpecs": .object([
                 cleanRoleID.uuidString: OrbieAPIParameters.encode(
                     AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: symlinkDir)
@@ -1538,6 +1544,7 @@ struct OrbieManagementTests {
             "revision": .int(1),
             "requestID": .string(UUID().uuidString),
             "expiresAt": .string(expiresAt),
+            "roomID": .string(UUID().uuidString),
             "roleLaunchSpecs": .object([
                 cleanRoleID.uuidString: OrbieAPIParameters.encode(
                     AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .existingRoom, session: roomRef, workingDirectory: nil)
@@ -1566,6 +1573,7 @@ struct OrbieManagementTests {
             "revision": .int(1),
             "requestID": .string(startRequestID.uuidString),
             "expiresAt": .string(expiresAt),
+            "roomID": .string(UUID().uuidString),
             "roleLaunchSpecs": .object([
                 cleanRoleID.uuidString: OrbieAPIParameters.encode(
                     AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .existingRoom, session: roomRef, workingDirectory: nil)
@@ -1595,7 +1603,8 @@ struct OrbieManagementTests {
             expectedRevision: savedLegacyRunDef.revision,
             requestID: legacyRunReqID,
             now: Date(),
-            authorizationExpiresAt: Date().addingTimeInterval(3_600)
+            authorizationExpiresAt: Date().addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         #expect(preExistingRun.id == legacyRunReqID)
         let retryLegacyRun = await x.call("workflows.start", [
@@ -1603,6 +1612,7 @@ struct OrbieManagementTests {
             "revision": .int(savedLegacyRunDef.revision),
             "requestID": .string(legacyRunReqID.uuidString),
             "expiresAt": .string(expiresAt),
+            "roomID": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(retryLegacyRun.ok)
         #expect(try await x.workflowStore.snapshot().runs.count == 2)
@@ -1612,6 +1622,7 @@ struct OrbieManagementTests {
             "revision": .int(savedLegacyRunDef.revision),
             "requestID": .string(UUID().uuidString),
             "expiresAt": .string(expiresAt),
+            "roomID": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(!newStartOfLegacy.ok)
         #expect(try await x.workflowStore.snapshot().runs.count == 2)

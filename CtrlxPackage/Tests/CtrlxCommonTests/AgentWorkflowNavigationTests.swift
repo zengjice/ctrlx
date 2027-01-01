@@ -91,7 +91,7 @@ struct AgentWorkflowNavigationTests {
             }
             return response
         }
-        let attempt = ManageAgentWorkflows.Operation.start(definitionID: run.definition.id, expectedRevision: 1, requestID: run.id, authorizationExpiresAt: run.authorizationExpiresAt)
+        let attempt = ManageAgentWorkflows.Operation.start(definitionID: run.definition.id, expectedRevision: 1, requestID: run.id, authorizationExpiresAt: run.authorizationExpiresAt, startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         do {
             let state = try await navigation.startRun(attempt, endpoint: endpoint, hostID: fixture.hostID, configurationID: run.definition.id)
             #expect(outcome == "accepted" && state.summary.id == run.id)
@@ -116,7 +116,8 @@ struct AgentWorkflowNavigationTests {
         navigation.path = scenario == "already-away" ? [.host("another-pair")] : originalPath
         let attempt = ManageAgentWorkflows.Operation.start(
             definitionID: run.definition.id, expectedRevision: run.definition.revision,
-            requestID: run.id, authorizationExpiresAt: run.authorizationExpiresAt
+            requestID: run.id, authorizationExpiresAt: run.authorizationExpiresAt,
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let task = Task {
             try await navigation.startRun(attempt, endpoint: fixture.endpoint, hostID: fixture.hostID, configurationID: run.definition.id)
@@ -218,7 +219,8 @@ struct AgentWorkflowNavigationTests {
         }
         let attempt = ManageAgentWorkflows.Operation.start(
             definitionID: newRun.definition.id, expectedRevision: 1,
-            requestID: newRun.id, authorizationExpiresAt: newRun.authorizationExpiresAt
+            requestID: newRun.id, authorizationExpiresAt: newRun.authorizationExpiresAt,
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let started = try await navigation.startRun(
             attempt, endpoint: endpoint, hostID: fixture.hostID,
@@ -283,7 +285,8 @@ struct AgentWorkflowNavigationTests {
         }
         let attempt = ManageAgentWorkflows.Operation.start(
             definitionID: newRun.definition.id, expectedRevision: 1,
-            requestID: newRun.id, authorizationExpiresAt: newRun.authorizationExpiresAt
+            requestID: newRun.id, authorizationExpiresAt: newRun.authorizationExpiresAt,
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let task = Task {
             try await navigation.startRun(

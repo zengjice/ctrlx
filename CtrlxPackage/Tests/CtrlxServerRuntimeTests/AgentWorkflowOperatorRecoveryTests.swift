@@ -143,7 +143,8 @@ struct AgentWorkflowOperatorRecoveryTests {
             expectedRevision: savedDef.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         if requiresApproval {
             let prepID = try #require(definition.nodes.first(where: { $0.kind == .content })?.id)
@@ -969,7 +970,7 @@ struct AgentWorkflowOperatorRecoveryTests {
                 targetNodeID = step.id
             }
             let savedDef = try await store.saveDefinition(definition, expectedRevision: nil)
-            var run = try await store.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            var run = try await store.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             if mode == "approval" {
                 let prepID = try #require(definition.nodes.first(where: { $0.kind == .content })?.id)
                 let gateID = try #require(definition.nodes.first(where: { $0.kind == .approval })?.id)
@@ -1074,7 +1075,7 @@ struct AgentWorkflowOperatorRecoveryTests {
         let dev = try #require(await initialStore.snapshot().instances.first)
         let step = AgentWorkflowNode(name: "Implement", agentInstanceID: dev.id, input: .init(text: "Build fix"))
         let savedDef = try await initialStore.saveDefinition(.init(name: "R5", hostID: hostID, nodes: [step], edges: [], entryNodeID: step.id), expectedRevision: nil)
-        var run = try await initialStore.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        var run = try await initialStore.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         run = try await initialStore.update(runID: run.id) { execution in
             let call = try execution.prepareInvocation(nodeID: step.id, now: now)
             try execution.beginWriting(invocationID: call.id, instance: dev, now: now)
@@ -1166,7 +1167,7 @@ struct AgentWorkflowOperatorRecoveryTests {
             let dev = try #require(await initialStore.snapshot().instances.first)
             let step = AgentWorkflowNode(name: "Implement", agentInstanceID: dev.id, input: .init(text: "Build fix"))
             let savedDef = try await initialStore.saveDefinition(.init(name: "Bare receipt", hostID: hostID, nodes: [step], edges: [], entryNodeID: step.id), expectedRevision: nil)
-            var run = try await initialStore.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            var run = try await initialStore.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             run = try await initialStore.update(runID: run.id) { execution in
                 let call = try execution.prepareInvocation(nodeID: step.id, now: now)
                 try execution.beginWriting(invocationID: call.id, instance: dev, now: now)
@@ -1344,7 +1345,8 @@ struct AgentWorkflowOperatorRecoveryTests {
             )
             var run = try await initialStore.start(
                 definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
-                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             run = try await initialStore.update(runID: run.id) { execution in
                 let call = try execution.prepareInvocation(nodeID: step.id, now: now)
@@ -1545,7 +1547,8 @@ struct AgentWorkflowOperatorRecoveryTests {
             )
             var run = try await store.start(
                 definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
-                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             run = try await store.update(runID: run.id) { execution in
                 let call = try execution.prepareInvocation(nodeID: step.id, now: now)
@@ -1726,7 +1729,8 @@ struct AgentWorkflowOperatorRecoveryTests {
             )
             var run = try await initialStore.start(
                 definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
-                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             run = try await initialStore.update(runID: run.id) { execution in
                 let call = try execution.prepareInvocation(nodeID: step.id, now: now)
@@ -1929,7 +1933,8 @@ struct AgentWorkflowOperatorRecoveryTests {
             )
             var run = try await initialStore.start(
                 definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
-                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             run = try await initialStore.update(runID: run.id) { execution in
                 let call = try execution.prepareInvocation(nodeID: step.id, now: now)
@@ -2085,7 +2090,8 @@ struct AgentWorkflowOperatorRecoveryTests {
             )
             var run = try await initialStore.start(
                 definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
-                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             run = try await initialStore.update(runID: run.id) { execution in
                 let call = try execution.prepareInvocation(nodeID: step.id, now: now)
@@ -2241,7 +2247,8 @@ struct AgentWorkflowOperatorRecoveryTests {
             )
             var run = try await initialStore.start(
                 definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
-                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             run = try await initialStore.update(runID: run.id) { execution in
                 let call = try execution.prepareInvocation(nodeID: step.id, now: now)
@@ -2405,7 +2412,8 @@ struct AgentWorkflowOperatorRecoveryTests {
             )
             var run = try await initialStore.start(
                 definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
-                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             run = try await initialStore.update(runID: run.id) { execution in
                 let call = try execution.prepareInvocation(nodeID: step.id, now: now)
@@ -2615,7 +2623,8 @@ struct AgentWorkflowOperatorRecoveryTests {
             )
             var run = try await initialStore.start(
                 definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
-                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             run = try await initialStore.update(runID: run.id) { execution in
                 let call = try execution.prepareInvocation(nodeID: step.id, now: now)
@@ -2958,7 +2967,7 @@ struct AgentWorkflowOperatorRecoveryTests {
             }
 
             let savedDef = try await initialStore.saveDefinition(definition, expectedRevision: nil)
-            var run = try await initialStore.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            var run = try await initialStore.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             if mode == "approval" {
                 let prepID = try #require(definition.nodes.first(where: { $0.kind == .content })?.id)
                 let gateID = try #require(definition.nodes.first(where: { $0.kind == .approval })?.id)
@@ -3509,7 +3518,7 @@ struct AgentWorkflowOperatorRecoveryTests {
                 entryNodeID: startNode.id
             )
             let savedDef = try await store.saveDefinition(def, expectedRevision: nil)
-            var run = try await store.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            var run = try await store.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             run = try await store.update(runID: run.id) { execution in
                 _ = try execution.prepareInvocation(nodeID: startNode.id, now: now)
                 let callA = try execution.prepareInvocation(nodeID: nodeA.id, now: now)
@@ -3677,7 +3686,8 @@ struct AgentWorkflowOperatorRecoveryTests {
         )
         var run = try await store.start(
             definitionID: def.id, expectedRevision: def.revision,
-            requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+            requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         run = try await store.update(runID: run.id) { execution in
             let call = try execution.prepareInvocation(nodeID: node.id, now: now)
@@ -3872,7 +3882,7 @@ struct AgentWorkflowOperatorRecoveryTests {
                 entryNodeID: startNode.id
             )
             let savedDef = try await store.saveDefinition(def, expectedRevision: nil)
-            var run = try await store.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            var run = try await store.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             run = try await store.update(runID: run.id) { execution in
                 _ = try execution.prepareInvocation(nodeID: startNode.id, now: now)
                 let callA = try execution.prepareInvocation(nodeID: nodeA.id, now: now)

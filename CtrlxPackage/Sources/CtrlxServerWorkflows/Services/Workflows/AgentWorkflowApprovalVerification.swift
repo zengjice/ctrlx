@@ -57,7 +57,7 @@ extension AgentWorkflowRun {
         }
         let candidate = try AgentWorkflowCandidate.parse(from: text)
         if publisher.hostID != definition.hostID {
-            guard let roomID = definition.roomID, let verifyRemote else {
+            guard let roomID = effectiveRoomID, let verifyRemote else {
                 throw AgentWorkflowError("Remote candidate verification is unavailable for this publisher Host.")
             }
             try await verifyRemote(publisher.hostID, roomID, publisher.workingDirectory, text)
@@ -80,7 +80,7 @@ extension AgentWorkflowRun {
         }
         let candidate = try AgentWorkflowCandidate.parse(from: evidence.text)
         if approval.target.hostID != definition.hostID {
-            guard let roomID = definition.roomID, let verifyRemote else {
+            guard let roomID = effectiveRoomID, let verifyRemote else {
                 throw AgentWorkflowError("Remote candidate verification is unavailable for this publisher Host.")
             }
             try await verifyRemote(approval.target.hostID, roomID, approval.target.workingDirectory, evidence.text)

@@ -125,7 +125,7 @@ struct AgentWorkflowContentNodeTests {
         let service = AgentWorkflowService(store: store, scan: { _ in throw AgentWorkflowError("No Agent scan is available") }, schedule: { _ in }, now: { now })
         let a = AgentWorkflowNode(name: "A", content: .init(text: "$skill")), b = AgentWorkflowNode(name: "B", content: .init(text: "Preset"))
         let definition = try await service.save(.init(name: "Content", hostID: hostID, nodes: [a, b], edges: [.init(source: a.id, target: b.id)], entryNodeID: a.id), expectedRevision: nil)
-        let run = try await service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(60))
+        let run = try await service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(60), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let saved = try await store.update(runID: run.id) { _ = try $0.prepareInvocation(nodeID: a.id, now: now) }
         try await service.checkActiveRuns()
         #expect(try await store.snapshot().schemaVersion == AgentWorkflowArchive.currentSchemaVersion)
@@ -168,7 +168,7 @@ struct AgentWorkflowContentNodeTests {
         let files = try await store.definitionAttachments(id: definition.id, revision: definition.revision)
         try await AgentWorkflowAttachmentReader().validate(files)
         #expect(files.map(\.attachment.id) == [attachmentID])
-        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(60))
+        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(60), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let prepared = try await store.update(runID: run.id) {
             _ = try $0.prepareInvocation(nodeID: a.id, now: now)
             _ = try $0.prepareInvocation(nodeID: b.id, now: now)
@@ -197,7 +197,7 @@ struct AgentWorkflowContentNodeTests {
             entryNodeID: nodes[0].id,
             loop: .init(finalNodeID: nodes[1].id, maximumRounds: 2)
         ), expectedRevision: nil)
-        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(60))
+        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(60), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let runner = AgentWorkflowRunner(store: store, transport: .init(
             inspect: { _ in throw AgentWorkflowError("Content must not inspect an Agent") },
             prepare: { _, _ in Issue.record("Content must not prepare terminal input") },

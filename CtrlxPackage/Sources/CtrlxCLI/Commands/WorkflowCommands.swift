@@ -296,6 +296,7 @@ struct WorkflowRunsCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "runs", abstract: "List workflow runs")
     @Argument(help: "Optional workflow definition UUID filter") var workflowID: String?
     @Option(name: .customLong("definition-id"), help: "Filter runs by workflow definition UUID") var definitionID: String?
+    @Option(name: .customLong("room-id"), help: "Filter runs by Room UUID") var roomID: String?
     @Option(name: .long, help: "Maximum runs to return") var limit: Int?
     @Option(name: .long, help: "Pagination offset") var offset = 0
     @OptionGroup var options: GlobalOptions
@@ -311,6 +312,9 @@ struct WorkflowRunsCommand: ParsableCommand {
         var params: [String: JSONValue] = ["offset": .int(offset)]
         if let filter = workflowID ?? definitionID {
             params["definition_id"] = try .string(requireWorkflowUUID(filter, label: "workflow_id"))
+        }
+        if let roomID {
+            params["room_id"] = try .string(requireWorkflowUUID(roomID, label: "--room-id"))
         }
         if let limit {
             params["limit"] = .int(limit)
@@ -509,12 +513,11 @@ struct WorkflowStartCommand: ParsableCommand {
     @Option(name: .customLong("attachment"), parsing: .singleValue, help: "Uploaded attachment UUID from `workflow attachment upload` (repeatable)") var attachments: [String] = []
     @Option(name: .long, help: "JSON file mapping role UUIDs to AgentWorkflowTarget objects") var bindings: String?
     @Option(name: .customLong("launch-specs"), help: "JSON file mapping role UUIDs to AgentWorkflowAgentLaunchSpec auto-create configs") var launchSpecs: String?
-    @Option(name: .customLong("room-id"), help: "Optional Room UUID for running a built-in preset across Hosts in that Room") var roomID: String?
+    @Option(name: .customLong("room-id"), help: "Room UUID that owns this workflow run (required)") var roomID: String?
     @Flag(help: "Include a local commit step after review (built-in development presets only)") var commit = false
     @Flag(help: "Include human approval & publication steps (built-in Release preset only)") var publish = false
     @Flag(name: .customLong("no-artifacts"), help: "Skip local Git HEAD and artifact SHA-256 verification (requires --publish on built-in Release preset)") var noArtifacts = false
     @Flag(name: .long, help: "Enable completion notifications for this workflow run") var notify = false
-    @Flag(name: .customLong("allow-directory-mismatch"), help: "Confirm running this workflow across differing role or target directories") var allowDirectoryMismatch = false
     @OptionGroup var options: GlobalOptions
 
     func parameters() throws -> [String: JSONValue] {
@@ -523,6 +526,9 @@ struct WorkflowStartCommand: ParsableCommand {
         guard task == nil || taskFile == nil else { throw ValidationError("Specify at most one of --task or --task-file.") }
         guard !(commit && publish) else { throw ValidationError("Choose at most one of --commit or --publish.") }
         guard !noArtifacts || publish else { throw ValidationError("--no-artifacts requires --publish.") }
+        guard roomID != nil || requestID != nil else {
+            throw ValidationError("--room-id is required when starting a new workflow run (omit it only with an existing --request-id for legacy replay).")
+        }
         let attachmentUUIDs = try attachments.map { try requireWorkflowUUID($0, label: "--attachment") }
         var params: [String: JSONValue] = try [
             "id": .string(requireWorkflowUUID(id, label: "id")),
@@ -569,9 +575,6 @@ struct WorkflowStartCommand: ParsableCommand {
         }
         if notify {
             params["notify"] = .bool(true)
-        }
-        if allowDirectoryMismatch {
-            params["allow_directory_mismatch"] = .bool(true)
         }
         return params
     }

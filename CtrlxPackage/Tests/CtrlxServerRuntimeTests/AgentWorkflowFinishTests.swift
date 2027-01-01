@@ -83,7 +83,8 @@ struct AgentWorkflowFinishTests {
         }
         let run = try await store.start(
             definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(),
-            now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600)
+            now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let active = try await store.update(runID: run.id) {
             let invocation = try $0.prepareInvocation(nodeID: node.id, now: Date())
@@ -383,7 +384,8 @@ struct AgentWorkflowFinishTests {
         ), expectedRevision: nil)
         let started = try await store.start(
             definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(),
-            now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600)
+            now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let active = try await store.update(runID: started.id) { execution in
             let call = try execution.prepareInvocation(nodeID: repair.id, now: Date())
@@ -764,7 +766,8 @@ struct AgentWorkflowFinishTests {
             expectedRevision: f.run.definition.revision,
             requestID: UUID(),
             now: Date(),
-            authorizationExpiresAt: Date().addingTimeInterval(3_600)
+            authorizationExpiresAt: Date().addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let unaccepted = try await f.store.update(runID: pendingRun.id) {
             _ = try $0.prepareInvocation(nodeID: f.run.definition.entryNodeID, now: Date())
@@ -988,7 +991,8 @@ struct AgentWorkflowFinishTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: Date(),
-            authorizationExpiresAt: Date().addingTimeInterval(3_600)
+            authorizationExpiresAt: Date().addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let awaiting = try await store.update(runID: run.id) { execution in
             let call = try execution.prepareInvocation(nodeID: node.id, now: Date())
@@ -1177,7 +1181,8 @@ struct AgentWorkflowFinishTests {
         )
         let started = try await store.start(
             definitionID: definition.id, expectedRevision: definition.revision,
-            requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600)
+            requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let transcriptURL = root.appendingPathComponent("rollout-\(conversationA).jsonl")
         let running = try await store.update(runID: started.id) { execution in
@@ -1360,7 +1365,8 @@ struct AgentWorkflowFinishTests {
         )
         let started = try await store.start(
             definitionID: definition.id, expectedRevision: definition.revision,
-            requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600)
+            requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let transcriptURL = root.appendingPathComponent("opencode-\(conversationA).jsonl")
         let running = try await store.update(runID: started.id) { execution in
@@ -1541,7 +1547,8 @@ struct AgentWorkflowFinishTests {
         )
         let started = try await store.start(
             definitionID: definition.id, expectedRevision: definition.revision,
-            requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600)
+            requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let transcriptURL = root.appendingPathComponent("agy-\(conversationA).jsonl")
         let running = try await store.update(runID: started.id) { execution in

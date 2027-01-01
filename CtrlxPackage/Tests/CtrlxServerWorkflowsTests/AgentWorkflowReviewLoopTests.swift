@@ -58,7 +58,7 @@ struct AgentWorkflowReviewLoopTests {
         var definition = AgentWorkflowDefinition(name: "Requested sample", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID(), initialInput: .init(text: "USER_IMAGE_TASK: implement this image", attachmentIDs: [imageID]))
         TestReviewLoopFixture.apply(to: &definition, developerID: agents[0].id, reviewerID: agents[1].id)
         let saved = try await store.saveDefinition(definition, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         #expect(run.instances.count == 2)
         #expect(try await store.snapshot().schemaVersion == AgentWorkflowArchive.currentSchemaVersion)
         let probe = ReviewLoopDeliveryProbe()

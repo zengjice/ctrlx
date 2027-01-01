@@ -108,6 +108,21 @@ package struct RemoteWorkflowPeerClient: Sendable {
 /// Host Agents dispatch through delegated E2EE RPCs without ever blindingly resending on
 /// transport uncertainty.
 package enum RemoteAgentWorkflowTransport {
+    /// Decodes a `RemoteWorkflowRequest.controlInvocation` response on Coordinator Host,
+    /// reconstructing confirmed pre-commit rejections (`AgentWorkflowInputNotWritten`) while
+    /// keeping missing snapshots or transport errors fail-closed without blind rollback.
+    package static func decodeControlInvocationResponse(
+        _ response: RemoteWorkflowResponse
+    ) throws -> RemoteWorkflowInvocationSnapshot {
+        if let reason = response.inputNotWrittenReason {
+            throw AgentWorkflowInputNotWritten(reason: reason)
+        }
+        guard let snapshot = response.invocation else {
+            throw AgentWorkflowError("Participant Host did not return a control snapshot.")
+        }
+        return snapshot
+    }
+
     package static func compose(
         localHostID: UUID,
         store: AgentWorkflowStore,
@@ -125,7 +140,7 @@ package enum RemoteAgentWorkflowTransport {
                     let run = archive.runs.first(where: {
                         !$0.status.isTerminal && $0.instances.contains { $0.agentID == instance.agentID }
                     }),
-                    let roomID = run.definition.roomID else {
+                    let roomID = run.effectiveRoomID else {
                     throw AgentWorkflowInspectionUnavailable()
                 }
                 let response: RemoteWorkflowResponse
@@ -157,7 +172,7 @@ package enum RemoteAgentWorkflowTransport {
                 let archive = try await store.snapshot()
                 guard
                     let run = archive.runs.first(where: { $0.id == invocation.delivery.runID }),
-                    run.definition.roomID != nil else {
+                    run.effectiveRoomID != nil else {
                     throw AgentWorkflowError("Cross-Host workflow dispatch requires a Room-bound workflow.")
                 }
                 guard run.definition.nodes.contains(where: { $0.id == invocation.nodeID }) else {
@@ -200,7 +215,7 @@ package enum RemoteAgentWorkflowTransport {
         let archive = try await store.snapshot()
         guard
             let run = archive.runs.first(where: { $0.id == invocation.delivery.runID }),
-            let roomID = run.definition.roomID,
+            let roomID = run.effectiveRoomID,
             let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }) else {
             throw AgentWorkflowInputNotWritten(reason: "The cross-Host workflow run or step no longer exists.")
         }

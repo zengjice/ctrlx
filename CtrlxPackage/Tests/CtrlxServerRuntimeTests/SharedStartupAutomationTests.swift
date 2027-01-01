@@ -1649,7 +1649,8 @@ struct SharedStartupAutomationTests {
             expectedRevision: saved.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let run = try await store.update(runID: startedRun.id) {
             _ = try $0.beginProvisioningRole(roleID: roleID, creationID: creationID, pluginID: "codex", workingDirectory: project.path, now: now)
@@ -2171,7 +2172,8 @@ struct SharedStartupAutomationTests {
             expectedRevision: saved.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let run = try await store.update(runID: startedRun.id) {
             _ = try $0.beginProvisioningRole(roleID: roleID, creationID: creationID, pluginID: "codex", workingDirectory: project.path, now: now)
@@ -2969,7 +2971,8 @@ struct SharedStartupAutomationTests {
         let savedDef = try await wfStore.saveDefinition(definition, expectedRevision: nil)
         let startedRun = try await wfStore.start(
             definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
-            now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+            now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let wfRun = try await wfStore.update(runID: startedRun.id) {
             _ = try $0.beginProvisioningRole(roleID: roleID, creationID: creationID, pluginID: "codex", workingDirectory: project.path, now: now)
@@ -3845,7 +3848,8 @@ struct SharedStartupAutomationTests {
             let savedDef = try await wfStore.saveDefinition(definition, expectedRevision: nil)
             let run = try await wfStore.start(
                 definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
-                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+                now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             let accepted = try await wfStore.update(runID: run.id) {
                 let call = try $0.prepareInvocation(nodeID: run.definition.entryNodeID, now: now)
@@ -4104,7 +4108,8 @@ struct SharedStartupAutomationTests {
         let savedDef = try await wfStore.saveDefinition(definition, expectedRevision: nil)
         let startedRun = try await wfStore.start(
             definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
-            now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+            now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let wfRun = try await wfStore.update(runID: startedRun.id) {
             _ = try $0.beginProvisioningRole(roleID: roleID, creationID: creationID, pluginID: "codex", workingDirectory: project.path, now: now)
@@ -4457,7 +4462,8 @@ struct SharedStartupAutomationTests {
         let savedDef = try await wfStore.saveDefinition(definition, expectedRevision: nil)
         let startedRun = try await wfStore.start(
             definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
-            now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+            now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let wfRun = try await wfStore.update(runID: startedRun.id) {
             _ = try $0.beginProvisioningRole(roleID: roleID, creationID: creationID, pluginID: "codex", workingDirectory: project.path, now: now)
@@ -4784,7 +4790,8 @@ struct SharedStartupAutomationTests {
         let savedDef = try await wfStore.saveDefinition(definition, expectedRevision: nil)
         let startedRun = try await wfStore.start(
             definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
-            now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+            now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let wfRun = try await wfStore.update(runID: startedRun.id) {
             _ = try $0.beginProvisioningRole(roleID: roleID, creationID: creationID, pluginID: "codex", workingDirectory: project.path, now: now)
@@ -5145,7 +5152,8 @@ struct SharedStartupAutomationTests {
         let savedDef = try await wfStore.saveDefinition(definition, expectedRevision: nil)
         let startedRun = try await wfStore.start(
             definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(),
-            now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+            now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let wfRun = try await wfStore.update(runID: startedRun.id) {
             _ = try $0.beginProvisioningRole(roleID: roleID, creationID: creationID, pluginID: "codex", workingDirectory: project.path, now: now)

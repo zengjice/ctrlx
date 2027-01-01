@@ -308,7 +308,10 @@ extension AppCoordinator {
                 transport: composedTransport,
                 provisionRole: { [weak self] run, roleID, spec, record, verifyBeforeLaunch, onPaneCreated in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-                    if let targetHostID = spec.hostID, targetHostID != hostID, let roomID = run.definition.roomID {
+                    if let targetHostID = spec.hostID, targetHostID != hostID {
+                        guard let roomID = run.effectiveRoomID else {
+                            throw AgentWorkflowError("Cross-Host auto-create requires a Room.")
+                        }
                         try await verifyBeforeLaunch()
                         let roleName = run.definition.agents.first(where: { $0.id == roleID })?.name ?? "Agent"
                         let resolvedDir = run.pinnedAutoCreateDirectories?[roleID]
@@ -385,10 +388,11 @@ extension AppCoordinator {
                         roleID: roleID,
                         spec: spec,
                         record: record,
+                        requireMutableRoomBeforeCreate: true,
                         verifyBeforeLaunch: verifyBeforeLaunch,
                         onPaneCreated: onPaneCreated
                     )
-                    if let roomID = run.definition.roomID {
+                    if let roomID = run.effectiveRoomID {
                         try await bindAutoCreatedAgentToRoom(
                             roomID: roomID,
                             instance: localResult.instance
@@ -398,6 +402,10 @@ extension AppCoordinator {
                 },
                 verifyRemoteCandidate: { targetHostID, roomID, directory, manifestText in
                     try await remotePeerClient.verifyCandidate(targetHostID, roomID, directory, manifestText)
+                },
+                refreshBeforeWrite: { [weak self] run in
+                    guard let service = await self?.agentWorkflowService else { throw CancellationError() }
+                    return try await service.refreshParticipatingDirectoryContext(for: run)
                 },
                 onFailure: { workflowLogger.error("\($0)") }
             )
@@ -444,7 +452,7 @@ extension AppCoordinator {
                     guard let service = await self?.agentWorkflowService else {
                         throw AgentWorkflowError("The Host's workflow service is unavailable.")
                     }
-                    return try await service.refreshInstancesCatalog()
+                    return try await service.refreshInstancesCatalog(forceFresh: true)
                 },
                 launchCatalog: { [weak self] pluginID, providerID, workingDirectory, refresh in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -591,6 +599,9 @@ extension AppCoordinator {
             }, refresh: { [weak self] in
                 guard let service = await self?.agentWorkflowService else { throw CancellationError() }
                 return try await service.refreshInstancesCatalog()
+            }, prepareResumeContext: { [weak self] run in
+                guard let service = await self?.agentWorkflowService else { throw CancellationError() }
+                return try await service.refreshParticipatingDirectoryContext(for: run)
             }, schedule: { run in
                 await runner.schedule(runID: run.id)
             })
@@ -598,7 +609,7 @@ extension AppCoordinator {
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 guard let catalog = await self.agentRuntimeCatalog else { throw AgentWorkflowError("The Agent directory is unavailable.") }
                 await catalog.seedConfirmedConversations(confirmed)
-                return try await catalog.snapshotEntries(refresh: true).map { entry in
+                return try await catalog.snapshotEntries(refresh: true, forceFresh: true).map { entry in
                     var observation = AgentWorkflowObservation(entry.instance)
                     observation.isStartupSplashSkeleton = entry.isStartupSplashSkeleton
                     return observation
@@ -670,6 +681,11 @@ extension AppCoordinator {
             }, delegatedStore: delegatedStore, delegatedRuntime: delegatedRuntime, remotePeerClient: remotePeerClient, verifyRoomMembership: { [weak self] roomID, members in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 try await verifyRoomWorkflowMembership(roomID: roomID, members: members)
+            }, verifyLocalRoomMembership: { [weak self] roomID, members in
+                guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                return try await verifyLocalRoomWorkflowMembership(roomID: roomID, members: members)
+            }, roomDisplayName: { [weak self] roomID in
+                await MainActor.run { self?.roomWorkflowDisplayName(roomID: roomID) }
             }, roomCatalogProvider: { [weak self] roomID in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 return try await buildRoomWorkflowCatalog(roomID: roomID, localHostID: hostID, peerClient: remotePeerClient)

@@ -221,6 +221,7 @@ struct CLIFullCapabilityHostTests {
             "initial_input": .object(["text": .string("Ship v1"), "attachmentIDs": .array([])]),
             "attachment_ids": .array([.string(attachmentID)]),
             "notify": .bool(true),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(start1.ok)
         let run1ID = try #require(start1.result?["run"]?.objectValue?["summary"]?.objectValue?["id"]?.stringValue)
@@ -235,6 +236,7 @@ struct CLIFullCapabilityHostTests {
             "revision": .int(savedRev),
             "request_id": .string(UUID().uuidString),
             "expires_at": .string(expires),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(!startConflict.ok)
         #expect(startConflict.error?.code == "workflow_start_rejected")
@@ -302,7 +304,8 @@ struct CLIFullCapabilityHostTests {
             expectedRevision: gatedDef.revision,
             requestID: UUID(),
             now: Date(),
-            authorizationExpiresAt: Date().addingTimeInterval(3_600)
+            authorizationExpiresAt: Date().addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let approvalInvocationID = UUID()
         var archive = try await store.snapshot()
@@ -3926,6 +3929,7 @@ struct CLIFullCapabilityHostTests {
             "request_id": .string(UUID().uuidString),
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(bigID)]),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(started.ok)
         let runID = try #require(started.result?["run"]?.objectValue?["summary"]?.objectValue?["id"]?.stringValue)
@@ -4067,6 +4071,7 @@ struct CLIFullCapabilityHostTests {
             "request_id": .string(reqID1),
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(pngAID)]),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(attachOnly.ok)
         let run1 = try #require(await store.snapshot().runs.first { $0.id.uuidString == reqID1 })
@@ -4088,6 +4093,7 @@ struct CLIFullCapabilityHostTests {
             "request_id": .string(reqID1),
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(pngAID)]),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(retrySame.ok)
 
@@ -4098,6 +4104,7 @@ struct CLIFullCapabilityHostTests {
             "request_id": .string(reqID1),
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(pngBID)]),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(!retryDifferent.ok)
 
@@ -4109,6 +4116,7 @@ struct CLIFullCapabilityHostTests {
             "revision": .int(rev2),
             "request_id": .string(reqID2),
             "expires_at": .string(expires),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(noOverrides.ok)
         let run2 = try #require(await store.snapshot().runs.first { $0.id.uuidString == reqID2 })
@@ -4124,6 +4132,7 @@ struct CLIFullCapabilityHostTests {
             "request_id": .string(reqID3),
             "expires_at": .string(expires),
             "initial_input": .object(["text": .string(""), "attachmentIDs": .array([.string(pngAID)])]),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(explicitEmpty.ok)
         let run3 = try #require(await store.snapshot().runs.first { $0.id.uuidString == reqID3 })
@@ -4139,6 +4148,7 @@ struct CLIFullCapabilityHostTests {
             "request_id": .string(reqID4),
             "expires_at": .string(expires),
             "initial_input": .object(["text": .string("Focus on contrast only"), "attachmentIDs": .array([.string(pngAID)])]),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(explicitOverride.ok)
         let run4 = try #require(await store.snapshot().runs.first { $0.id.uuidString == reqID4 })
@@ -4152,6 +4162,7 @@ struct CLIFullCapabilityHostTests {
             "request_id": .string(UUID().uuidString),
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(pngAID)]),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(!staleStart.ok)
     }
@@ -4399,6 +4410,7 @@ struct CLIFullCapabilityHostTests {
             "request_id": .string(reqID.uuidString),
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(extraAID)]),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(started.ok)
         let initialRun = try #require(await store.snapshot().runs.first { $0.id == reqID })
@@ -4419,6 +4431,7 @@ struct CLIFullCapabilityHostTests {
             "request_id": .string(reqID.uuidString),
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(extraAID)]),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(retryAfterUpdateOK.ok)
         #expect(retryAfterUpdateOK.result?["run"]?.objectValue?["summary"]?.objectValue?["id"]?.stringValue == reqID.uuidString)
@@ -4430,6 +4443,7 @@ struct CLIFullCapabilityHostTests {
                 "request_id": .string(reqID.uuidString),
                 "expires_at": .string(expires),
                 "attachment_ids": .array(conflicting.map(JSONValue.string)),
+                "room_id": .string("00000000-0000-0000-0000-000000000001"),
             ])
             #expect(!rejected.ok)
         }
@@ -4438,6 +4452,7 @@ struct CLIFullCapabilityHostTests {
             "revision": .int(rev1),
             "request_id": .string(reqID.uuidString),
             "expires_at": .string(expires),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(!droppedAttachments.ok)
 
@@ -4453,6 +4468,7 @@ struct CLIFullCapabilityHostTests {
             "request_id": .string(reqID.uuidString),
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(extraAID)]),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(retryAfterDeleteOK.ok)
         let retryAfterDeleteConflict = await call("workflow.start", [
@@ -4461,6 +4477,7 @@ struct CLIFullCapabilityHostTests {
             "request_id": .string(reqID.uuidString),
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(extraBID)]),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(!retryAfterDeleteConflict.ok)
 
@@ -4471,6 +4488,7 @@ struct CLIFullCapabilityHostTests {
             "request_id": .string(UUID().uuidString),
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(extraAID)]),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(!staleFresh.ok)
 
@@ -4550,7 +4568,10 @@ struct CLIFullCapabilityHostTests {
                 agentWorkflowVersion: AgentWorkflowWire.version,
                 workspaceIdentity: .init(hostID: hostID, serverID: "100:1"),
                 supportsWorkflowStartAttachmentMerge: supportsMerge,
-                supportsWorkflowStartNotify: supportsNotify
+                supportsWorkflowStartNotify: supportsNotify,
+                roomWorkflowProtocolVersion: simulateBaselineV13Decoder ? nil : AgentWorkflowWire.roomWorkflowVersion,
+                supportsWorkflowEnhancements: simulateBaselineV13Decoder ? nil : true,
+                supportsRequiredStartRoomID: simulateBaselineV13Decoder ? nil : true
             )
             // Verify wire Codable round-trip + withPairId preserves capability flags accurately.
             let decodedState = try JSONDecoder().decode(
@@ -4592,7 +4613,8 @@ struct CLIFullCapabilityHostTests {
                                 initialInput: input,
                                 roleBindings: bindings,
                                 notifyOnAgentCompletion: nil,
-                                additionalAttachmentIDs: nil
+                                additionalAttachmentIDs: nil,
+                                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
                             ),
                             expectedHostID: received.expectedHostID,
                             version: received.version
@@ -4708,7 +4730,9 @@ struct CLIFullCapabilityHostTests {
             #expect(try await legacy.store.snapshot().runs.isEmpty)
         }
 
-        // 1d. Control: standard legacy start (no `--notify`, no attachment-only merge) STILL succeeds
+        // 1d. Under D1, a new workflow start on a baseline v13 Host lacking Room support fails closed:
+        // omitting `room_id` fails with `invalid_params` (0 runs), and passing `room_id` fails with
+        // `unsupported_on_remote_host` (0 RPCs).
         let legacyStdReq = UUID()
         let legacyStdResp = await legacy.call("workflow.start", [
             "id": .string(legacyDefPreset.id.uuidString),
@@ -4716,13 +4740,37 @@ struct CLIFullCapabilityHostTests {
             "request_id": .string(legacyStdReq.uuidString),
             "expires_at": .string(expires),
         ])
-        #expect(legacyStdResp.ok)
-        let legacyStdRun = try #require(await legacy.store.snapshot().runs.first { $0.id == legacyStdReq })
-        #expect(legacyStdRun.definition.initialInput == .init(text: "Check palette", attachmentIDs: [legacyPresetUUID]))
-        #expect(legacyStdRun.definition.notifyOnAgentCompletion == nil)
+        #expect(!legacyStdResp.ok)
+        #expect(legacyStdResp.error?.code == "invalid_params")
+        #expect(try await legacy.store.snapshot().runs.isEmpty)
 
-        // 1e. Control: explicit `--task "..." --attachment A` (no `--notify`) STILL succeeds on legacy v13
+        let rpcsBeforeLegacyRoom = legacy.rpcCount.value
+        let legacyWithRoomResp = await legacy.call("workflow.start", [
+            "id": .string(legacyDefPreset.id.uuidString),
+            "revision": .int(legacyRev1),
+            "request_id": .string(UUID().uuidString),
+            "expires_at": .string(expires),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
+        ])
+        #expect(!legacyWithRoomResp.ok)
+        #expect(legacyWithRoomResp.error?.code == "unsupported_on_remote_host")
+        #expect(legacy.rpcCount.value == rpcsBeforeLegacyRoom)
+        #expect(try await legacy.store.snapshot().runs.isEmpty)
+
+        // 1e. Round 5 #3: On baseline v13 Host lacking `supportsRequiredStartRoomID`, omitted `room_id`
+        // fails closed with `invalid_params` and 0 RPCs even for an existing `request_id` (cannot verify
+        // full start-request idempotency safely without risking Room-less creation).
         let legacyExplicitReq = UUID()
+        _ = try await legacy.store.start(
+            definitionID: legacyDefPlain.id,
+            expectedRevision: legacyRev2,
+            requestID: legacyExplicitReq,
+            now: Date(),
+            authorizationExpiresAt: Date().addingTimeInterval(3_600),
+            initialInput: .init(text: "Explicit override", attachmentIDs: [legacyAUUID]),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        )
+        let rpcsBeforeLegacyReplay = legacy.rpcCount.value
         let legacyExplicitResp = await legacy.call("workflow.start", [
             "id": .string(legacyDefPlain.id.uuidString),
             "revision": .int(legacyRev2),
@@ -4730,10 +4778,9 @@ struct CLIFullCapabilityHostTests {
             "expires_at": .string(expires),
             "initial_input": .object(["text": .string("Explicit override"), "attachmentIDs": .array([.string(legacyAID)])]),
         ])
-        #expect(legacyExplicitResp.ok)
-        let legacyExplicitRun = try #require(await legacy.store.snapshot().runs.first { $0.id == legacyExplicitReq })
-        #expect(legacyExplicitRun.definition.initialInput == .init(text: "Explicit override", attachmentIDs: [legacyAUUID]))
-        #expect(legacyExplicitRun.definition.notifyOnAgentCompletion == nil)
+        #expect(!legacyExplicitResp.ok)
+        #expect(legacyExplicitResp.error?.code == "invalid_params")
+        #expect(legacy.rpcCount.value == rpcsBeforeLegacyReplay)
 
         // MARK: Scenario 2 — Updated remote Host (both capability flags advertised)
 
@@ -4772,6 +4819,7 @@ struct CLIFullCapabilityHostTests {
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(updAID)]),
             "notify": .bool(true),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(updStarted.ok)
         let updRun = try #require(await updated.store.snapshot().runs.first { $0.id == updReq })
@@ -4790,6 +4838,7 @@ struct CLIFullCapabilityHostTests {
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(updAID)]),
             "notify": .bool(true),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(updRetryAfterEdit.ok)
 
@@ -4802,6 +4851,7 @@ struct CLIFullCapabilityHostTests {
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(updAID)]),
             "notify": .bool(true),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(updRetryAfterDelete.ok)
 
@@ -4813,6 +4863,7 @@ struct CLIFullCapabilityHostTests {
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(updBID)]),
             "notify": .bool(true),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(!updConflictB.ok)
         let updConflictNotify = await updated.call("workflow.start", [
@@ -4822,6 +4873,7 @@ struct CLIFullCapabilityHostTests {
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(updAID)]),
             "notify": .bool(false),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(!updConflictNotify.ok)
         #expect(try await updated.store.snapshot().runs.count == 1)
@@ -4857,6 +4909,7 @@ struct CLIFullCapabilityHostTests {
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(partialAID)]),
             "notify": .bool(true),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(!partialNotifyRejected.ok)
         #expect(partialNotifyRejected.error?.code == "unsupported_on_remote_host")
@@ -4868,6 +4921,7 @@ struct CLIFullCapabilityHostTests {
             "request_id": .string(UUID().uuidString),
             "expires_at": .string(expires),
             "attachment_ids": .array([.string(partialAID)]),
+            "room_id": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(partialAttachOnlyOK.ok)
     }

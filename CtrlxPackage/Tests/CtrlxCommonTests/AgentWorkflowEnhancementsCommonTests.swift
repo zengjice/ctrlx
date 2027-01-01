@@ -49,7 +49,7 @@ struct AgentWorkflowEnhancementsCommonTests {
             return AgentWorkflowResponse(hostID: hostID)
         }
 
-        // Plain Fresh start succeeds even when enhancements capability is false, omitting workflowEnhancementsVersion.
+        // Plain Fresh start without startRoomID succeeds even when enhancements capability is false, omitting workflowEnhancementsVersion.
         let freshStart = ManageAgentWorkflows.Operation.start(
             definitionID: UUID(), expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600),
             roleLaunchSpecs: [roleID: .init(pluginID: "codex", destination: .followBoundRole)]
@@ -58,12 +58,12 @@ struct AgentWorkflowEnhancementsCommonTests {
         #expect(sentRequests.count == 1)
         #expect(sentRequests[0].workflowEnhancementsVersion == nil)
 
-        // Preset options, startRoomID, Fork, and autoRecycle are rejected BEFORE sending over transport.
+        // Preset options, startRoomID (#3), Fork, and autoRecycle are rejected BEFORE sending over transport when enhancements are unsupported.
         let gatedOps: [ManageAgentWorkflows.Operation] = [
-            .start(definitionID: UUID(), expectedRevision: 8, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), presetOptions: .init(commit: true)),
-            .start(definitionID: UUID(), expectedRevision: 8, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), startRoomID: roomID),
-            .start(definitionID: UUID(), expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), roleLaunchSpecs: [roleID: .init(pluginID: "codex", destination: .followBoundRole, autoRecycle: true)]),
-            .start(definitionID: UUID(), expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), roleLaunchSpecs: [roleID: .init(pluginID: "codex", destination: .followBoundRole, mode: .fork, forkSource: .role(UUID()))]),
+            .start(definitionID: UUID(), expectedRevision: 8, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), presetOptions: .init(commit: true), startRoomID: roomID),
+            .start(definitionID: UUID(), expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), startRoomID: roomID),
+            .start(definitionID: UUID(), expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), roleLaunchSpecs: [roleID: .init(pluginID: "codex", destination: .followBoundRole, autoRecycle: true)], startRoomID: roomID),
+            .start(definitionID: UUID(), expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), roleLaunchSpecs: [roleID: .init(pluginID: "codex", destination: .followBoundRole, mode: .fork, forkSource: .role(UUID()))], startRoomID: roomID),
         ]
         for op in gatedOps {
             await #expect(throws: AgentWorkflowError.self) {

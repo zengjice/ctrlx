@@ -383,7 +383,8 @@
                 now: now,
                 authorizationExpiresAt: now.addingTimeInterval(60),
                 roleBindings: [savedInstance.id: savedInstance.target],
-                expectedInstances: [savedInstance.id: savedInstance]
+                expectedInstances: [savedInstance.id: savedInstance],
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             // Idempotent replay with updated moved windowID succeeds.
             let replay = try await store.start(
@@ -393,7 +394,8 @@
                 now: now,
                 authorizationExpiresAt: now.addingTimeInterval(60),
                 roleBindings: [savedInstance.id: movedInstance.target],
-                expectedInstances: [savedInstance.id: movedInstance]
+                expectedInstances: [savedInstance.id: movedInstance],
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             #expect(replay == run)
             // Replay with changed conversation is still rejected.
@@ -407,7 +409,8 @@
                     now: now,
                     authorizationExpiresAt: now.addingTimeInterval(60),
                     roleBindings: [savedInstance.id: movedInstance.target],
-                    expectedInstances: [savedInstance.id: badMoved]
+                    expectedInstances: [savedInstance.id: badMoved],
+                    startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
                 )
             }
 

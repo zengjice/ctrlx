@@ -6267,7 +6267,8 @@
                     workspaceRoomsRevision: await self?.hostWorkspaceRoomsRevision(),
                     roomWorkflowProtocolVersion: AgentWorkflowWire.roomWorkflowVersion,
                     supportsRemoteWorkflowModels: true,
-                    supportsWorkflowEnhancements: true
+                    supportsWorkflowEnhancements: true,
+                    supportsRequiredStartRoomID: true
                 ).fittingUnreadCompletedWorkflows(unreadCompletedWorkflows, watermark: unreadCompletedWorkflowWatermark)
             }
 

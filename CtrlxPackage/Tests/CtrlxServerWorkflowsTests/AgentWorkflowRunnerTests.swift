@@ -62,7 +62,8 @@ struct AgentWorkflowRunnerTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         return .init(directory: directory, store: store, run: run)
     }
@@ -433,7 +434,8 @@ struct AgentWorkflowRunnerTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let probe = WorkflowDeliveryProbe()
         let runner = AgentWorkflowRunner(
@@ -534,7 +536,8 @@ struct AgentWorkflowRunnerTests {
             expectedRevision: fixture.run.definition.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         await runner.schedule(runID: secondRun.id)
         try await waitUntil { await runner.busyWaitRunIDs.contains(secondRun.id) }

@@ -67,7 +67,7 @@ struct AgentWorkflowAutoResumeTests {
             entryNodeID: nodes[0].id,
             initialInput: .init(text: "Original task")
         ), expectedRevision: nil)
-        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let recovery = AgentWorkflowAutoResume(store: store, gate: gate, restart: { call, original, claim, authorizeTrust, validate in
             let saved = try await store.snapshot().runs[0]
             #expect(saved.invocations.first { $0.id == call.id }?.automaticResumeAttempted == true)

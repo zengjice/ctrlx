@@ -639,8 +639,7 @@ extension AppCoordinator {
             nodes: [syntheticNode],
             edges: [],
             entryNodeID: syntheticNode.id,
-            participants: participants,
-            roomID: provision.roomID
+            participants: participants
         )
         syntheticDef.usesRoles = true
         syntheticDef.agentTargets = syntheticTargets.isEmpty ? nil : syntheticTargets
@@ -660,7 +659,8 @@ extension AppCoordinator {
             definition: syntheticDef,
             instances: syntheticInstances,
             createdAt: Date(),
-            authorizationExpiresAt: expiresAt
+            authorizationExpiresAt: expiresAt,
+            roomID: provision.roomID
         )
         syntheticRun.pinnedAutoCreateDirectories = pinnedDirs
         syntheticRun.pinnedForkSources = pinnedForkSources
@@ -704,19 +704,82 @@ extension AppCoordinator {
         )
     }
 
+    /// Verifies that Room storage is online/mutable AND that `roomID` still exists before
+    /// executing any tmux creation or native Fork side effect (D6 / #4).
+    package func verifyMutableRoomExistsBeforeCreate(
+        roomID: UUID,
+        fallbackRoomName: String?,
+        roleName: String
+    ) async throws {
+        let roomName = workspaceRoomStore.room(id: roomID)?.name ?? fallbackRoomName ?? "Room"
+        if workspaceRoomStore.isReadOnlyCache || !workspaceRoomStore.canMutate {
+            throw AgentWorkflowError(
+                "Room '\(roomName)' is currently offline (read-only cache). Reconnect before creating or forking \(roleName), then click Continue."
+            )
+        }
+        guard let fresh = await workspaceRoomStore.refresh(forceFresh: true) else {
+            throw AgentWorkflowError(
+                "Room '\(roomName)' is currently offline (read-only cache). Reconnect before creating or forking \(roleName), then click Continue."
+            )
+        }
+        guard fresh.room(id: roomID) != nil else {
+            throw AgentWorkflowError(
+                "Room '\(roomName)' no longer exists. Cannot create or fork \(roleName)."
+            )
+        }
+    }
+
     package func bindAutoCreatedAgentToRoom(roomID: UUID, instance: AgentWorkflowInstance) async throws {
-        let roomName = workspaceRoomStore.room(id: roomID)?.name ?? "Room"
+        let fallbackName = workspaceRoomStore.room(id: roomID)?.name ?? "Room"
+        guard let fresh = await workspaceRoomStore.refresh(forceFresh: true) else {
+            let offlineError = WorkspaceRoomError(
+                code: .offline,
+                message: "Room storage is offline."
+            )
+            workspaceRoomStore.recordPendingBind(
+                roomID: roomID,
+                roomName: fallbackName,
+                hostID: instance.hostID,
+                paneID: instance.workspacePane.paneID,
+                agentDisplayName: instance.displayName,
+                error: offlineError
+            )
+            throw AgentWorkflowError(
+                "Created '\(instance.displayName)', but Room '\(fallbackName)' is currently offline. Reconnect and bind it into '\(fallbackName)' before continuing."
+            )
+        }
+        guard let targetRoom = fresh.room(id: roomID) else {
+            throw AgentWorkflowError(
+                "Room '\(fallbackName)' no longer exists. Cannot bind '\(instance.displayName)' or continue this run."
+            )
+        }
+        if targetRoom.contains(agentID: instance.agentID) {
+            for pending in workspaceRoomStore.pendingBinds
+                where pending.hostID == instance.hostID && pending.paneID == instance.workspacePane.paneID {
+                workspaceRoomStore.dismissPendingBind(id: pending.id)
+            }
+            return
+        }
+        if let otherRoom = fresh.room(containing: instance.agentID), otherRoom.id != roomID {
+            for pending in workspaceRoomStore.pendingBinds
+                where pending.hostID == instance.hostID && pending.paneID == instance.workspacePane.paneID {
+                workspaceRoomStore.dismissPendingBind(id: pending.id)
+            }
+            throw AgentWorkflowError(
+                "'\(instance.displayName)' now belongs to Room '\(otherRoom.name)' instead of '\(targetRoom.name)'. Move it back before continuing."
+            )
+        }
         do {
             try await workspaceRoomStore.assignMember(
                 hostID: instance.hostID,
                 paneID: instance.workspacePane.paneID,
                 to: roomID,
-                enforceCurrentSource: false
+                enforceCurrentSource: true
             )
         } catch {
             workspaceRoomStore.recordPendingBind(
                 roomID: roomID,
-                roomName: roomName,
+                roomName: targetRoom.name,
                 hostID: instance.hostID,
                 paneID: instance.workspacePane.paneID,
                 agentDisplayName: instance.displayName,
@@ -725,7 +788,7 @@ extension AppCoordinator {
             // Keep the live Agent in its Host Directory with a pending-bind retry notice, but throw
             // so the Workflow pauses instead of executing an unbound Agent outside the Room.
             throw AgentWorkflowError(
-                "Created '\(instance.displayName)', but adding it to Room '\(roomName)' failed (\(error.localizedDescription)). Bind it into the Room before continuing."
+                "Created '\(instance.displayName)', but adding it to Room '\(targetRoom.name)' failed (\(error.localizedDescription)). Bind it into the Room before continuing."
             )
         }
     }
@@ -740,6 +803,7 @@ extension AppCoordinator {
         folderTrustAuthorization: AgentWorkflowWriteAuthorization? = nil,
         verifyForkSourceRoomMembership: Bool = true,
         allowSavedPaneIDFallback: Bool = true,
+        requireMutableRoomBeforeCreate: Bool = false,
         verifyBeforeLaunch: @escaping @Sendable () async throws -> Void = { },
         onPaneCreated: @escaping @Sendable (String, String, String?) async throws -> Void,
         onForkSessionCreated: (@Sendable (AgentWorkflowForkRecoverySession) async throws -> Void)? = nil,
@@ -800,7 +864,26 @@ extension AppCoordinator {
             if let blockedReason = record.forkCopyBlockedReason {
                 throw AgentForkService.WorkflowForkOutcomeUnknownError(reason: blockedReason)
             }
-            try await verifyBeforeLaunch()
+            if
+                let roomID = run.effectiveRoomID,
+                workspaceRoomStore.isReadOnlyCache || (requireMutableRoomBeforeCreate && !workspaceRoomStore.canMutate) {
+                let roomName = workspaceRoomStore.room(id: roomID)?.name ?? run.roomName ?? "Room"
+                throw AgentWorkflowError(
+                    "Room '\(roomName)' is currently offline (read-only cache). Reconnect before creating or forking \(roleName), then click Continue."
+                )
+            }
+            let effectiveVerifyBeforeLaunch: @Sendable () async throws -> Void = { [self] in
+                try await verifyBeforeLaunch()
+                if requireMutableRoomBeforeCreate, let roomID = run.effectiveRoomID {
+                    try await self.verifyMutableRoomExistsBeforeCreate(
+                        roomID: roomID,
+                        fallbackRoomName: run.roomName,
+                        roleName: roleName
+                    )
+                    try await verifyBeforeLaunch()
+                }
+            }
+            try await effectiveVerifyBeforeLaunch()
             let writeAuthorization: AgentWorkflowWriteAuthorization
             if let folderTrustAuthorization {
                 writeAuthorization = folderTrustAuthorization
@@ -817,7 +900,7 @@ extension AppCoordinator {
             }
             let launchTrustLease = AgentPromptFolderTrustLease(
                 deadline: ContinuousClock.now.advanced(by: .seconds(45)),
-                verify: verifyBeforeLaunch,
+                verify: effectiveVerifyBeforeLaunch,
                 writeAuthorization: writeAuthorization
             )
             trustLease = launchTrustLease
@@ -911,13 +994,13 @@ extension AppCoordinator {
                 // Room membership query returns so revocation during `verifyRoomWorkflowMembership`
                 // cannot proceed to native Fork dispatch.
                 let forkVerifyBeforeLaunch: @Sendable () async throws -> Void = { [self] in
-                    try await verifyBeforeLaunch()
-                    if verifyForkSourceRoomMembership, let roomID = run.definition.roomID {
+                    try await effectiveVerifyBeforeLaunch()
+                    if verifyForkSourceRoomMembership, let roomID = run.effectiveRoomID {
                         try await self.verifyRoomWorkflowMembership(
                             roomID: roomID,
                             members: [WorkspaceRoomMember(hostID: liveSource.hostID, paneID: liveSource.workspacePane.paneID)]
                         )
-                        try await verifyBeforeLaunch()
+                        try await effectiveVerifyBeforeLaunch()
                     }
                 }
                 let walBlockedReason = "\(roleName): Native Fork copy started before this Host could confirm the result. Check saved conversations before creating another Fork manually."
@@ -1035,7 +1118,7 @@ extension AppCoordinator {
                 let createdPaneID: String
                 let createdServerID: String
                 let createdDir: String?
-                try await verifyBeforeLaunch()
+                try await effectiveVerifyBeforeLaunch()
                 if let session = resolved.session {
                     @Dependency(RoomDirectoryClient.self) var directories
                     let verifiedDir: String
@@ -1070,7 +1153,7 @@ extension AppCoordinator {
                         creationID: record.creationID,
                         extraLaunchEnvironment: workflowLaunchEnv,
                         trustLease: launchTrustLease,
-                        beforeCreate: verifyBeforeLaunch
+                        beforeCreate: effectiveVerifyBeforeLaunch
                     )
                     createdPaneID = created.paneID
                     createdServerID = session.identity.serverID
@@ -1102,7 +1185,7 @@ extension AppCoordinator {
                         workingDirectory: prepared.workingDirectory ?? resolved.workingDirectory,
                         prepared: prepared
                     )
-                    try await verifyBeforeLaunch()
+                    try await effectiveVerifyBeforeLaunch()
                     let launch = try tmuxService.agentLaunch(prepared)
                     let promptLaunch: TmuxService.AgentPromptLaunchContext? = if launch != nil, let directory = prepared.workingDirectory {
                         .init(pluginID: spec.pluginID, mode: .fresh, directory: directory, trustLease: launchTrustLease)
@@ -1127,7 +1210,7 @@ extension AppCoordinator {
                         firstWindowTitleOrigin: initialTitle.origin,
                         creationID: record.creationID,
                         promptLaunch: promptLaunch,
-                        beforeCreate: verifyBeforeLaunch
+                        beforeCreate: effectiveVerifyBeforeLaunch
                     )
                     createdPaneID = created.paneId
                     createdServerID = created.serverID
@@ -1357,7 +1440,7 @@ extension AppCoordinator {
             }
             live = matched
         }
-        if verifyRoomMembership, let roomID = run.definition.roomID {
+        if verifyRoomMembership, let roomID = run.effectiveRoomID {
             try await verifyRoomWorkflowMembership(
                 roomID: roomID,
                 members: [WorkspaceRoomMember(hostID: live.hostID, paneID: live.workspacePane.paneID)]

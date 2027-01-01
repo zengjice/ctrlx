@@ -110,11 +110,10 @@ extension AgentWorkflowStore {
         startRoomID: UUID? = nil
     ) throws -> [AgentWorkflowAttachmentFile] {
         let archive = try load()
-        var (definition, _, _) = try archive.resolvedStartDefinition(
+        var (definition, _) = try archive.resolvedDefinition(
             id: id,
             expectedRevision: revision,
-            presetOptions: presetOptions,
-            startRoomID: startRoomID
+            presetOptions: presetOptions
         )
         let normalizedAdditional = Self.normalizedAttachmentIDs(additionalAttachmentIDs)
         if let initialInput {

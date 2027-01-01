@@ -293,8 +293,8 @@ struct AgentWorkflowAgentSelectionTests {
             for: revRole, definition: def, instances: instances, occupancy: .unknown, homeDirectory: "/Users/dev"
         ) == nil)
 
-        // Known occupancy: revA (same Room) and otherB (saved binding, Tier 5) rank in Recommended;
-        // remaining ordinary candidates (extraB) stay grouped by Room.
+        // Known occupancy: D3 hard same-directory filter (default `sameDirectoryOnly: true`) excludes `otherB` & `extraB`
+        // so ONLY same-directory `revA` appears; explicit `sameDirectoryOnly: false` shows cross-dir candidates too.
         let knownModel = AgentWorkflowAgentPickerModel.build(
             instances: instances,
             definition: def,
@@ -302,10 +302,21 @@ struct AgentWorkflowAgentSelectionTests {
             occupancy: .known([]),
             homeDirectory: "/Users/dev"
         )
-        #expect(knownModel.recommended.map(\.agentID) == [revA.agentID, otherB.agentID])
-        #expect(knownModel.roomSections.map(\.roomName) == ["hearlo"])
-        #expect(knownModel.roomSections.flatMap(\.instances).map(\.agentID) == [extraB.agentID])
-        #expect(knownModel.availablePluginIDs == ["claude-code", "codex"])
+        #expect(knownModel.primaryVisibleInstances.map(\.agentID) == [revA.agentID])
+        #expect(knownModel.recommended.map(\.agentID) == [revA.agentID])
+        #expect(knownModel.excludedByDirectoryCount == 2)
+        let unfilteredModel = AgentWorkflowAgentPickerModel.build(
+            instances: instances,
+            definition: def,
+            roleID: revRole,
+            occupancy: .known([]),
+            homeDirectory: "/Users/dev",
+            sameDirectoryOnly: false
+        )
+        #expect(unfilteredModel.recommended.map(\.agentID) == [revA.agentID, otherB.agentID])
+        #expect(unfilteredModel.roomSections.map(\.roomName) == ["hearlo"])
+        #expect(unfilteredModel.roomSections.flatMap(\.instances).map(\.agentID) == [extraB.agentID])
+        #expect(unfilteredModel.availablePluginIDs == ["claude-code", "codex"])
         #expect(AgentWorkflowRoleMatcher.sameDirectorySuggestion(
             for: revRole, definition: def, instances: instances, occupancy: .known([]), homeDirectory: "/Users/dev"
         )?.agentID == revA.agentID)
@@ -545,7 +556,7 @@ struct AgentWorkflowAgentSelectionTests {
             return response
         }
         _ = try await emptyNav.startRun(
-            .start(definitionID: defID, expectedRevision: def.revision, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(3_600), initialInput: .init()),
+            .start(definitionID: defID, expectedRevision: def.revision, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(3_600), initialInput: .init(), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!),
             endpoint: endpoint,
             hostID: hostID,
             configurationID: defID,
@@ -755,7 +766,8 @@ struct AgentWorkflowAgentSelectionTests {
             expectedRevision: def.revision,
             requestID: requestX,
             authorizationExpiresAt: Date().addingTimeInterval(3_600),
-            initialInput: .init(text: "Original pending task")
+            initialInput: .init(text: "Original pending task"),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         nav.storeStartDraft(
             .init(
@@ -793,7 +805,7 @@ struct AgentWorkflowAgentSelectionTests {
         // without transmitting Y to the Host, and stored unconfirmed request X MUST remain intact.
         await #expect(throws: AgentWorkflowPreflightError.self) {
             _ = try await nav.startRun(
-                .start(definitionID: defID, expectedRevision: def.revision, requestID: requestY, authorizationExpiresAt: Date().addingTimeInterval(3_600), initialInput: .init(text: "Run again task")),
+                .start(definitionID: defID, expectedRevision: def.revision, requestID: requestY, authorizationExpiresAt: Date().addingTimeInterval(3_600), initialInput: .init(text: "Run again task"), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!),
                 endpoint: endpoint,
                 hostID: hostID,
                 configurationID: defID,
@@ -862,7 +874,7 @@ struct AgentWorkflowAgentSelectionTests {
         // startRun wraps unsent client preflight failures as AgentWorkflowPreflightError.
         await #expect(throws: AgentWorkflowPreflightError.self) {
             _ = try await nav.startRun(
-                .start(definitionID: defID, expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(3_600)),
+                .start(definitionID: defID, expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!),
                 endpoint: offlineEndpoint,
                 hostID: hostID,
                 configurationID: defID
@@ -875,7 +887,7 @@ struct AgentWorkflowAgentSelectionTests {
         }
         await #expect(throws: AgentWorkflowPreflightError.self) {
             _ = try await nav.startRun(
-                .start(definitionID: defID, expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(3_600), initialInput: .init(text: oversizedText)),
+                .start(definitionID: defID, expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(3_600), initialInput: .init(text: oversizedText), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!),
                 endpoint: onlineEndpoint,
                 hostID: hostID,
                 configurationID: defID
@@ -1018,8 +1030,8 @@ struct AgentWorkflowAgentSelectionTests {
         let hostID = UUID(), defID = UUID(), requestX = UUID(), requestY = UUID()
         let nav = AgentWorkflowNavigation()
         let key = AgentWorkflowNavigation.StartDraftKey(route: "local", hostID: hostID, definitionID: defID)
-        let opX = ManageAgentWorkflows.Operation.start(definitionID: defID, expectedRevision: 1, requestID: requestX, authorizationExpiresAt: Date().addingTimeInterval(3_600))
-        let opY = ManageAgentWorkflows.Operation.start(definitionID: defID, expectedRevision: 1, requestID: requestY, authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        let opX = ManageAgentWorkflows.Operation.start(definitionID: defID, expectedRevision: 1, requestID: requestX, authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
+        let opY = ManageAgentWorkflows.Operation.start(definitionID: defID, expectedRevision: 1, requestID: requestY, authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let draftX = AgentWorkflowNavigation.StoredStartDraft(
             input: .init(text: "Task X"), attachments: [:], importedIDs: [],
             roleTargets: nil, roleLaunchSpecs: nil, modifiedRoleIDs: [], unfilledRoleIDs: [],
@@ -1180,7 +1192,7 @@ struct AgentWorkflowAgentSelectionTests {
 
         // 3. User confirms Leave & Open with unconfirmed request X -> hands off to mainNav & transfers X safely.
         let keyA = AgentWorkflowNavigation.StartDraftKey(route: "mac-1", hostID: hostID, definitionID: defID)
-        let opX = ManageAgentWorkflows.Operation.start(definitionID: defID, expectedRevision: 1, requestID: requestX, authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        let opX = ManageAgentWorkflows.Operation.start(definitionID: defID, expectedRevision: 1, requestID: requestX, authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         agentSheetNav.storeStartDraft(
             .init(
                 input: .init(text: "Unconfirmed from Agent sheet"), attachments: [:], importedIDs: [],
@@ -1210,8 +1222,8 @@ struct AgentWorkflowAgentSelectionTests {
     func round4SharedUnconfirmedStartStoreAndConflictSafeTransfer() {
         let hostID = UUID(), defID = UUID(), requestX = UUID(), requestY = UUID()
         let keyA = AgentWorkflowNavigation.StartDraftKey(route: "mac-1", hostID: hostID, definitionID: defID)
-        let opX = ManageAgentWorkflows.Operation.start(definitionID: defID, expectedRevision: 1, requestID: requestX, authorizationExpiresAt: Date().addingTimeInterval(3_600))
-        let opY = ManageAgentWorkflows.Operation.start(definitionID: defID, expectedRevision: 1, requestID: requestY, authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        let opX = ManageAgentWorkflows.Operation.start(definitionID: defID, expectedRevision: 1, requestID: requestX, authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
+        let opY = ManageAgentWorkflows.Operation.start(definitionID: defID, expectedRevision: 1, requestID: requestY, authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let draftX = AgentWorkflowNavigation.StoredStartDraft(
             input: .init(text: "Main tab X"), attachments: [:], importedIDs: [],
             roleTargets: nil, roleLaunchSpecs: nil, modifiedRoleIDs: [], unfilledRoleIDs: [],
@@ -1427,7 +1439,8 @@ struct AgentWorkflowAgentSelectionTests {
         #expect(peerResult.unfilledRoleIDs.isEmpty)
         _ = try peerDef.applyingRoleOverrides(bindings: peerResult.definition.agentTargets, launchSpecs: peerResult.definition.agentLaunchSpecs)
 
-        // 3. When current Room has NO idle peers, preserve non-colliding saved Reviewer binding.
+        // 3. D2/D3: When current directory has NO idle peers, a cross-directory saved Reviewer (`oldRev` in `/Users/dev/other`)
+        //    is cleared into `unfilledRoleIDs` rather than keeping an invalid cross-directory pair, while a same-directory saved Reviewer IS preserved.
         let soloResult = AgentWorkflowRoleMatcher.prebindForAgent(
             definition: peerDef,
             target: curDev.target,
@@ -1436,9 +1449,23 @@ struct AgentWorkflowAgentSelectionTests {
             homeDirectory: "/Users/dev"
         )
         #expect(soloResult.definition.agentTargets?[pDev] == curDev.target)
-        #expect(soloResult.definition.agentTargets?[pRev] == oldRev.target)
-        #expect(soloResult.unfilledRoleIDs.isEmpty)
-        _ = try peerDef.applyingRoleOverrides(bindings: soloResult.definition.agentTargets, launchSpecs: soloResult.definition.agentLaunchSpecs)
+        #expect(soloResult.definition.agentTargets?[pRev] == nil)
+        #expect(soloResult.unfilledRoleIDs == [pRev])
+
+        let oldRevSameDir = makeInstance(hostID: hostID, sessionID: oldRoom, pid: 109, roomName: "old", tabName: "rev-same", pluginID: "codex", directory: "/Users/dev/ctrlx")
+        var sameDirPeerDef = peerDef
+        sameDirPeerDef.bind(oldRevSameDir.target, to: pRev)
+        let soloSameDirResult = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: sameDirPeerDef,
+            target: curDev.target,
+            instances: [oldDev, oldRevSameDir, curDev, curBusyCodex],
+            occupancy: knownOccupancy,
+            homeDirectory: "/Users/dev"
+        )
+        #expect(soloSameDirResult.definition.agentTargets?[pDev] == curDev.target)
+        #expect(soloSameDirResult.definition.agentTargets?[pRev] == oldRevSameDir.target)
+        #expect(soloSameDirResult.unfilledRoleIDs.isEmpty)
+        _ = try sameDirPeerDef.applyingRoleOverrides(bindings: soloSameDirResult.definition.agentTargets, launchSpecs: soloSameDirResult.definition.agentLaunchSpecs)
 
         // 4. Collision case: current Agent was previously saved as Reviewer and its Room has no idle peer -> clear Reviewer into unfilledRoleIDs.
         var (collisionDef, cDev, cRev) = makeTwoRoleDefinition(hostID: hostID)
@@ -1456,16 +1483,17 @@ struct AgentWorkflowAgentSelectionTests {
         #expect(collisionResult.unfilledRoleIDs == [cRev])
         #expect(collisionResult.clearedConflictingRoleIDs == [cRev])
 
-        // 5. Unknown occupancy pauses automatic peer matching while still binding entry role and clearing collisions.
+        // 5. Unknown occupancy pauses automatic peer matching while still binding entry role, clearing collisions,
+        //    and enforcing D2/D3 directory compatibility on preserved saved bindings.
         let unknownResult = AgentWorkflowRoleMatcher.prebindForAgent(
-            definition: peerDef,
+            definition: sameDirPeerDef,
             target: curDev.target,
-            instances: [oldDev, oldRev, curDev, curIdleCodexSameDir],
+            instances: [oldDev, oldRevSameDir, curDev, curIdleCodexSameDir],
             occupancy: .unknown,
             homeDirectory: "/Users/dev"
         )
         #expect(unknownResult.definition.agentTargets?[pDev] == curDev.target)
-        #expect(unknownResult.definition.agentTargets?[pRev] == oldRev.target)
+        #expect(unknownResult.definition.agentTargets?[pRev] == oldRevSameDir.target)
         #expect(unknownResult.matchedPeerRoleIDs.isEmpty)
         #expect(unknownResult.unfilledRoleIDs.isEmpty)
 
@@ -1548,8 +1576,8 @@ struct AgentWorkflowAgentSelectionTests {
     func legacyDefinitionClearedRolesStayUnassignedAcrossSwapAndRoomFill() throws {
         let hostID = UUID()
         let roomA = UUID(), roomB = UUID()
-        let agentA = makeInstance(hostID: hostID, sessionID: roomA, pid: 21, roomName: "room-a", tabName: "dev", pluginID: "codex")
-        let agentB = makeInstance(hostID: hostID, sessionID: roomB, pid: 22, roomName: "room-b", tabName: "rev", pluginID: "claude-code")
+        let agentA = makeInstance(hostID: hostID, sessionID: roomA, pid: 21, roomName: "room-a", tabName: "dev", pluginID: "codex", directory: "/work/a")
+        let agentB = makeInstance(hostID: hostID, sessionID: roomB, pid: 22, roomName: "room-b", tabName: "rev", pluginID: "claude-code", directory: "/work/b")
         let devNode = AgentWorkflowNode(name: "Developer", agentInstanceID: agentA.id)
         let revNode = AgentWorkflowNode(name: "Reviewer", agentInstanceID: agentB.id)
         let legacyDef = AgentWorkflowDefinition(
@@ -1621,9 +1649,9 @@ struct AgentWorkflowAgentSelectionTests {
     func legacyMergeDraftAndInactiveRoleRetention() throws {
         let hostID = UUID()
         let roomA = UUID(), roomB = UUID(), roomC = UUID()
-        let agentA = makeInstance(hostID: hostID, sessionID: roomA, pid: 31, roomName: "room-a", tabName: "dev", pluginID: "codex")
-        let agentB = makeInstance(hostID: hostID, sessionID: roomB, pid: 32, roomName: "room-b", tabName: "rev", pluginID: "claude-code")
-        let agentC = makeInstance(hostID: hostID, sessionID: roomC, pid: 33, roomName: "room-c", tabName: "extra", pluginID: "codex")
+        let agentA = makeInstance(hostID: hostID, sessionID: roomA, pid: 31, roomName: "room-a", tabName: "dev", pluginID: "codex", directory: "/work/a")
+        let agentB = makeInstance(hostID: hostID, sessionID: roomB, pid: 32, roomName: "room-b", tabName: "rev", pluginID: "claude-code", directory: "/work/b")
+        let agentC = makeInstance(hostID: hostID, sessionID: roomC, pid: 33, roomName: "room-c", tabName: "extra", pluginID: "codex", directory: "/work/c")
         let devNode = AgentWorkflowNode(name: "Developer", agentInstanceID: agentA.id)
         let revNode = AgentWorkflowNode(name: "Reviewer", agentInstanceID: agentB.id)
         let rawLegacyDef = AgentWorkflowDefinition(
@@ -1720,20 +1748,22 @@ struct AgentWorkflowAgentSelectionTests {
         let roomA = UUID(), roomB = UUID(), roomC = UUID(), roomD = UUID()
         let devA = makeInstance(hostID: hostID, sessionID: roomA, pid: 101, roomName: "room-a", tabName: "dev", pluginID: "codex", directory: "/work/a")
         let sameRoomIdle = makeInstance(hostID: hostID, sessionID: roomA, pid: 102, roomName: "room-a", tabName: "rev-local", pluginID: "claude-code", directory: "/work/a")
-        let recentPartner = makeInstance(hostID: hostID, sessionID: roomB, pid: 103, roomName: "room-b", tabName: "rev-partner", pluginID: "claude-code", directory: "/work/b")
-        let olderPartner = makeInstance(hostID: hostID, sessionID: roomC, pid: 104, roomName: "room-c", tabName: "rev-older", pluginID: "claude-code", directory: "/work/c")
-        let savedRev = makeInstance(hostID: hostID, sessionID: roomD, pid: 105, roomName: "room-d", tabName: "rev-saved", pluginID: "claude-code", directory: "/work/d")
-        let busyPartner = makeInstance(hostID: hostID, sessionID: roomB, pid: 106, roomName: "room-b", tabName: "rev-busy", pluginID: "claude-code", directory: "/work/b", readiness: .busy)
+        let recentPartner = makeInstance(hostID: hostID, sessionID: roomB, pid: 103, roomName: "room-b", tabName: "rev-partner", pluginID: "claude-code", directory: "/work/a")
+        let olderPartner = makeInstance(hostID: hostID, sessionID: roomC, pid: 104, roomName: "room-c", tabName: "rev-older", pluginID: "claude-code", directory: "/work/a")
+        let savedRev = makeInstance(hostID: hostID, sessionID: roomD, pid: 105, roomName: "room-d", tabName: "rev-saved", pluginID: "claude-code", directory: "/work/other")
+        let busyPartner = makeInstance(hostID: hostID, sessionID: roomB, pid: 106, roomName: "room-b", tabName: "rev-busy", pluginID: "claude-code", directory: "/work/a", readiness: .busy)
+        let differentDirPartner = makeInstance(hostID: hostID, sessionID: roomD, pid: 109, roomName: "room-d", tabName: "rev-diff-dir", pluginID: "claude-code", directory: "/work/other")
         let now = Date()
 
         var (def, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID)
         def.bind(savedRev.target, to: revRole)
         let otherWorkflowID = UUID()
 
-        // 1. Cross-Room/cross-dir recent partner of SAME workflow beats same-Room idle peer;
-        //    newer run of a DIFFERENT workflow is ignored.
-        let instances = [devA, sameRoomIdle, recentPartner, olderPartner, savedRev, busyPartner]
+        // 1. Same-directory recent partner across sessions of SAME workflow beats same-session idle peer and different-dir newer partner;
+        //    newer run of a DIFFERENT workflow is outranked by current-workflow partner.
+        let instances = [devA, sameRoomIdle, recentPartner, olderPartner, savedRev, busyPartner, differentDirPartner]
         let runs: [AgentWorkflowRecentRun] = [
+            .init(runID: UUID(), definitionID: def.id, createdAt: now.addingTimeInterval(30), agentIDs: [devA.agentID, differentDirPartner.agentID]),
             .init(runID: UUID(), definitionID: otherWorkflowID, createdAt: now, agentIDs: [devA.agentID, sameRoomIdle.agentID]),
             .init(runID: UUID(), definitionID: def.id, createdAt: now.addingTimeInterval(-60), agentIDs: [devA.agentID, recentPartner.agentID]),
             .init(runID: UUID(), definitionID: def.id, createdAt: now.addingTimeInterval(-120), agentIDs: [devA.agentID, olderPartner.agentID]),
@@ -1829,7 +1859,8 @@ struct AgentWorkflowAgentSelectionTests {
             occupancy: .unknown,
             recentRuns: runs
         )
-        #expect(unknownResult.definition.agentTargets?[revRole] == savedRev.target)
+        #expect(unknownResult.definition.agentTargets?[revRole] == nil)
+        #expect(unknownResult.unfilledRoleIDs == [revRole])
         #expect(unknownResult.matchedRecentPartnerRoleIDs.isEmpty)
 
         // 6. 3-role workflow maps exact `roleAgentIDs`, preserves Auto-create, and respects inactive-role conflict block.
@@ -1854,8 +1885,8 @@ struct AgentWorkflowAgentSelectionTests {
             .init(agentInstanceID: roleUnused, name: "Unused"),
         ]
         threeRoleDef.usesRoles = true
-        let pastRev = makeInstance(hostID: hostID, sessionID: roomB, pid: 107, roomName: "room-b", tabName: "past-rev", pluginID: "codex", directory: "/work/b")
-        let pastTester = makeInstance(hostID: hostID, sessionID: roomC, pid: 108, roomName: "room-c", tabName: "past-tester", pluginID: "claude-code", directory: "/work/c")
+        let pastRev = makeInstance(hostID: hostID, sessionID: roomB, pid: 107, roomName: "room-b", tabName: "past-rev", pluginID: "codex", directory: "/work/a")
+        let pastTester = makeInstance(hostID: hostID, sessionID: roomC, pid: 108, roomName: "room-c", tabName: "past-tester", pluginID: "claude-code", directory: "/work/a")
         let threeRoleRuns: [AgentWorkflowRecentRun] = [
             .init(
                 runID: UUID(),
@@ -2050,17 +2081,18 @@ struct AgentWorkflowAgentSelectionTests {
 
         // Anchor role (`devA`) lives in roomA at `/work/repo`.
         // Target role (`revRole`) originally prefers engine `"claude-code"`.
+        // All 8 ranked tiers share `/work/repo` (D2/D3 hard directory gate), while `differentDirExcluded` verifies D3 exclusion.
         let devA = makeInstance(hostID: hostID, sessionID: roomA, pid: 301, roomName: "room-a", tabName: "dev", pluginID: "codex", directory: "/work/repo")
-        let tier0Exact = makeInstance(hostID: hostID, sessionID: roomE, pid: 302, roomName: "room-e", tabName: "exact-partner", pluginID: "codex", directory: "/work/e")
-        let tier1CoRunner = makeInstance(hostID: hostID, sessionID: roomF, pid: 303, roomName: "room-f", tabName: "corunner", pluginID: "codex", directory: "/work/f")
+        let tier0Exact = makeInstance(hostID: hostID, sessionID: roomE, pid: 302, roomName: "room-e", tabName: "exact-partner", pluginID: "codex", directory: "/work/repo")
+        let tier1CoRunner = makeInstance(hostID: hostID, sessionID: roomF, pid: 303, roomName: "room-f", tabName: "corunner", pluginID: "codex", directory: "/work/repo")
         let tier3SameRoomSameEngine = makeInstance(hostID: hostID, sessionID: roomA, pid: 304, roomName: "room-a", tabName: "same-room-claude", pluginID: "claude-code", directory: "/work/repo")
         let tier4SameRoomOtherEngine = makeInstance(hostID: hostID, sessionID: roomA, pid: 305, roomName: "room-a", tabName: "same-room-codex", pluginID: "codex", directory: "/work/repo")
-        let tier5SavedOtherRoom = makeInstance(hostID: hostID, sessionID: roomB, pid: 306, roomName: "room-b", tabName: "saved-other-room", pluginID: "claude-code", directory: "/work/other")
-        let tier7OrdinaryInRoomB = makeInstance(hostID: hostID, sessionID: roomB, pid: 312, roomName: "room-b", tabName: "ordinary-in-room-b", pluginID: "codex", directory: "/work/other")
+        let tier5SavedOtherRoom = makeInstance(hostID: hostID, sessionID: roomB, pid: 306, roomName: "room-b", tabName: "saved-other-room", pluginID: "claude-code", directory: "/work/repo")
+        let tier7OrdinaryInRoomB = makeInstance(hostID: hostID, sessionID: roomB, pid: 312, roomName: "room-b", tabName: "ordinary-in-room-b", pluginID: "codex", directory: "/work/repo")
         let tier6SameDirOtherRoom = makeInstance(hostID: hostID, sessionID: roomC, pid: 307, roomName: "room-c", tabName: "same-dir-other-room", pluginID: "codex", directory: "/work/repo")
         let tier7OtherAvailable = makeInstance(hostID: hostID, sessionID: roomD, pid: 308, roomName: "room-d", tabName: "other", pluginID: "codex", directory: "/work/unrelated")
         let busyHighPriority = makeInstance(hostID: hostID, sessionID: roomA, pid: 309, roomName: "room-a", tabName: "busy-same-room", pluginID: "claude-code", directory: "/work/repo", readiness: .busy)
-        let busyLowPriority = makeInstance(hostID: hostID, sessionID: roomD, pid: 310, roomName: "room-d", tabName: "busy-other", pluginID: "codex", directory: "/work/unrelated", readiness: .busy)
+        let busyLowPriority = makeInstance(hostID: hostID, sessionID: roomD, pid: 310, roomName: "room-d", tabName: "busy-other", pluginID: "codex", directory: "/work/repo", readiness: .busy)
 
         var (savedDef, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID)
         savedDef.bind(devA.target, to: devRole)
@@ -2111,38 +2143,37 @@ struct AgentWorkflowAgentSelectionTests {
             recentRuns: recentRuns
         )
 
-        // Exact unified priority order (Finding #5: ordinary D in Room B never interleaves between B and C!):
-        // Tier 0 > Tier 1 > Tier 3 > Tier 4 > Tier 5 (B) > Tier 6 (C) > Tier 7 (ordinary Room-grouped D).
+        // Exact D5 unified priority order (with D3 hard directory exclusion of `tier7OtherAvailable` at `/work/unrelated`):
+        // Tier 2 (exact partner) > Tier 3 (co-runner) > Tier 6 (saved) > Tier 7 (same-session + engine > same-session) > Tier 8 (remaining same-dir sections).
+        #expect(model.excludedByDirectoryCount == 1)
         #expect(model.primaryVisibleInstances.map(\.agentID) == [
             tier0Exact.agentID,
             tier1CoRunner.agentID,
+            tier5SavedOtherRoom.agentID,
             tier3SameRoomSameEngine.agentID,
             tier4SameRoomOtherEngine.agentID,
-            tier5SavedOtherRoom.agentID,
-            tier6SameDirOtherRoom.agentID,
             tier7OrdinaryInRoomB.agentID,
-            tier7OtherAvailable.agentID,
+            tier6SameDirOtherRoom.agentID,
         ])
         #expect(model.recommended.map(\.agentID) == [
             tier0Exact.agentID,
             tier1CoRunner.agentID,
+            tier5SavedOtherRoom.agentID,
             tier3SameRoomSameEngine.agentID,
             tier4SameRoomOtherEngine.agentID,
-            tier5SavedOtherRoom.agentID,
-            tier6SameDirOtherRoom.agentID,
         ])
-        #expect(model.roomSections.map(\.roomName) == ["room-b", "room-d"])
+        #expect(model.roomSections.map(\.roomName) == ["room-b", "room-c"])
         #expect(model.roomSections[0].instances.map(\.agentID) == [tier7OrdinaryInRoomB.agentID])
         #expect(model.reasonsByAgentID[tier0Exact.agentID] == .recentPartnerExactRole)
         #expect(model.reasonsByAgentID[tier1CoRunner.agentID] == .recentPartner)
-        #expect(model.reasonsByAgentID[tier3SameRoomSameEngine.agentID] == .sameRoomSameEngine)
-        #expect(model.reasonsByAgentID[tier4SameRoomOtherEngine.agentID] == .sameRoom)
+        #expect(model.reasonsByAgentID[tier3SameRoomSameEngine.agentID] == .sameSessionSameEngine)
+        #expect(model.reasonsByAgentID[tier4SameRoomOtherEngine.agentID] == .sameSession)
         #expect(model.reasonsByAgentID[tier5SavedOtherRoom.agentID] == .savedBinding)
-        #expect(model.reasonsByAgentID[tier6SameDirOtherRoom.agentID] == .sameDirectory)
+        #expect(model.reasonsByAgentID[tier6SameDirOtherRoom.agentID] == nil)
         #expect(model.reasonsByAgentID[tier7OtherAvailable.agentID] == nil)
         #expect(model.unavailableOrOccupied.map(\.agentID) == [busyHighPriority.agentID, busyLowPriority.agentID])
 
-        // Sub-check Tier 2 (`savedBindingInRoom`): ranks after Tier 1 and before Tier 3.
+        // Sub-check Tier 6 (`savedBinding`) ranks after Tier 3 and before Tier 7 (`sameSession`).
         let tier2SavedInRoom = makeInstance(hostID: hostID, sessionID: roomA, pid: 311, roomName: "room-a", tabName: "saved-in-room", pluginID: "codex", directory: "/work/repo")
         var savedInRoomDef = savedDef
         savedInRoomDef.bind(tier2SavedInRoom.target, to: revRole)
@@ -2158,27 +2189,29 @@ struct AgentWorkflowAgentSelectionTests {
             tier0Exact.agentID,
             tier1CoRunner.agentID,
             tier2SavedInRoom.agentID,
-            tier4SameRoomOtherEngine.agentID, // savedInRoomDef's engine is codex -> sameRoomOtherEngine is now Tier 3!
+            tier4SameRoomOtherEngine.agentID,
         ])
-        #expect(tier2Model.reasonsByAgentID[tier2SavedInRoom.agentID] == .savedInRoom)
+        #expect(tier2Model.reasonsByAgentID[tier2SavedInRoom.agentID] == .savedBinding)
 
-        // Sub-check `sameDirectoryOnly` filter removes cross-dir recent partners cleanly.
-        let sameDirOnlyModel = AgentWorkflowAgentPickerModel.build(
-            instances: instances,
+        // Sub-check cross-directory recent partners are excluded by D3 hard directory filter.
+        let crossDirPartner = makeInstance(hostID: hostID, sessionID: roomE, pid: 319, roomName: "room-e", tabName: "cross-dir-partner", pluginID: "codex", directory: "/work/e")
+        let crossDirModel = AgentWorkflowAgentPickerModel.build(
+            instances: [devA, crossDirPartner, tier3SameRoomSameEngine, tier4SameRoomOtherEngine, tier6SameDirOtherRoom],
             definition: workingDef,
             roleID: revRole,
             occupancy: .known([]),
             savedDefinition: savedDef,
-            recentRuns: recentRuns,
+            recentRuns: [.init(runID: UUID(), definitionID: savedDef.id, createdAt: now, agentIDs: [devA.agentID, crossDirPartner.agentID], roleAgentIDs: [devRole: devA.agentID, revRole: crossDirPartner.agentID])],
             sameDirectoryOnly: true
         )
-        #expect(sameDirOnlyModel.primaryVisibleInstances.map(\.agentID) == [
+        #expect(crossDirModel.primaryVisibleInstances.map(\.agentID) == [
             tier3SameRoomSameEngine.agentID,
             tier4SameRoomOtherEngine.agentID,
             tier6SameDirOtherRoom.agentID,
         ])
+        #expect(crossDirModel.excludedByDirectoryCount == 1)
 
-        // Sub-check unknown occupancy pauses Recommended & badges while keeping manual Room list intact.
+        // Sub-check unknown occupancy pauses Recommended & badges while keeping same-directory Room list intact.
         let unknownModel = AgentWorkflowAgentPickerModel.build(
             instances: instances,
             definition: workingDef,
@@ -2189,7 +2222,7 @@ struct AgentWorkflowAgentSelectionTests {
         )
         #expect(unknownModel.recommended.isEmpty)
         #expect(unknownModel.reasonsByAgentID.isEmpty)
-        #expect(unknownModel.primaryVisibleInstances.count == 8)
+        #expect(unknownModel.primaryVisibleInstances.count == 7)
 
         // Sub-check single-role / no bound anchor never emits spurious `.recentPartner` badges.
         var noAnchorDef = savedDef
@@ -2233,13 +2266,13 @@ struct AgentWorkflowAgentSelectionTests {
         threeDef.usesRoles = true
 
         let agentA = makeInstance(hostID: hostID, sessionID: roomA, pid: 601, roomName: "room-a", tabName: "a", pluginID: "codex", directory: "/work/a")
-        let agentB = makeInstance(hostID: hostID, sessionID: roomB, pid: 602, roomName: "room-b", tabName: "b", pluginID: "claude-code", directory: "/work/b")
-        let agentC = makeInstance(hostID: hostID, sessionID: roomC, pid: 603, roomName: "room-c", tabName: "c", pluginID: "codex", directory: "/work/c")
-        let agentD = makeInstance(hostID: hostID, sessionID: roomB, pid: 604, roomName: "room-b", tabName: "d-busy", pluginID: "claude-code", directory: "/work/b", readiness: .busy)
-        let agentE = makeInstance(hostID: hostID, sessionID: roomC, pid: 605, roomName: "room-c", tabName: "e", pluginID: "claude-code", directory: "/work/c")
-        let agentX = makeInstance(hostID: hostID, sessionID: roomB, pid: 606, roomName: "room-b", tabName: "x", pluginID: "codex", directory: "/work/b")
-        let agentY = makeInstance(hostID: hostID, sessionID: roomB, pid: 607, roomName: "room-b", tabName: "y", pluginID: "claude-code", directory: "/work/b")
-        let agentT = makeInstance(hostID: hostID, sessionID: roomC, pid: 608, roomName: "room-c", tabName: "t", pluginID: "codex", directory: "/work/c")
+        let agentB = makeInstance(hostID: hostID, sessionID: roomB, pid: 602, roomName: "room-b", tabName: "b", pluginID: "claude-code", directory: "/work/a")
+        let agentC = makeInstance(hostID: hostID, sessionID: roomC, pid: 603, roomName: "room-c", tabName: "c", pluginID: "codex", directory: "/work/a")
+        let agentD = makeInstance(hostID: hostID, sessionID: roomB, pid: 604, roomName: "room-b", tabName: "d-busy", pluginID: "claude-code", directory: "/work/a", readiness: .busy)
+        let agentE = makeInstance(hostID: hostID, sessionID: roomC, pid: 605, roomName: "room-c", tabName: "e", pluginID: "claude-code", directory: "/work/a")
+        let agentX = makeInstance(hostID: hostID, sessionID: roomB, pid: 606, roomName: "room-b", tabName: "x", pluginID: "codex", directory: "/work/a")
+        let agentY = makeInstance(hostID: hostID, sessionID: roomB, pid: 607, roomName: "room-b", tabName: "y", pluginID: "claude-code", directory: "/work/a")
+        let agentT = makeInstance(hostID: hostID, sessionID: roomC, pid: 608, roomName: "room-c", tabName: "t", pluginID: "codex", directory: "/work/a")
 
         func makeSummary(id: UUID, runInstances: [AgentWorkflowInstance], createdAt: Date) -> AgentWorkflowRunSummary {
             var run = AgentWorkflowRun(
@@ -2386,10 +2419,10 @@ struct AgentWorkflowAgentSelectionTests {
         let busyD1 = makeInstance(hostID: hostID, sessionID: roomB, pid: 802, roomName: "room-b", tabName: "d1", pluginID: "claude-code", directory: "/work/b", readiness: .busy)
         let busyD2 = makeInstance(hostID: hostID, sessionID: roomB, pid: 803, roomName: "room-b", tabName: "d2", pluginID: "claude-code", directory: "/work/b", readiness: .busy)
         let busyD3 = makeInstance(hostID: hostID, sessionID: roomB, pid: 804, roomName: "room-b", tabName: "d3", pluginID: "claude-code", directory: "/work/b", readiness: .busy)
-        let agentT = makeInstance(hostID: hostID, sessionID: roomC, pid: 805, roomName: "room-c", tabName: "t", pluginID: "codex", directory: "/work/c")
+        let agentT = makeInstance(hostID: hostID, sessionID: roomC, pid: 805, roomName: "room-c", tabName: "t", pluginID: "codex", directory: "/work/a")
         // B has a DIFFERENT engine ("codex") from Reviewer's saved engine ("claude-code"), whereas E matches "claude-code".
-        let agentB = makeInstance(hostID: hostID, sessionID: roomD, pid: 806, roomName: "room-d", tabName: "b-rev", pluginID: "codex", directory: "/work/d")
-        let agentE = makeInstance(hostID: hostID, sessionID: roomD, pid: 807, roomName: "room-d", tabName: "e-test", pluginID: "claude-code", directory: "/work/d")
+        let agentB = makeInstance(hostID: hostID, sessionID: roomD, pid: 806, roomName: "room-d", tabName: "b-rev", pluginID: "codex", directory: "/work/a")
+        let agentE = makeInstance(hostID: hostID, sessionID: roomD, pid: 807, roomName: "room-d", tabName: "e-test", pluginID: "claude-code", directory: "/work/a")
         let savedRev = makeInstance(hostID: hostID, sessionID: roomB, pid: 808, roomName: "room-b", tabName: "saved-rev", pluginID: "claude-code", directory: "/work/b", readiness: .unavailable)
         let instances = [agentA, busyD1, busyD2, busyD3, agentT, agentB, agentE, savedRev]
 
@@ -2533,6 +2566,7 @@ struct AgentWorkflowAgentSelectionTests {
             let hostID: UUID
             let definitionID: UUID
             let navigation: AgentWorkflowNavigation
+            var instances: [AgentWorkflowInstance] = []
             @Bindable var state: SheetHostState
             var body: some View {
                 Color.clear
@@ -2546,7 +2580,7 @@ struct AgentWorkflowAgentSelectionTests {
                             presentationStyle: .sheet,
                             navigation: navigation,
                             openAgent: { _ in }
-                        )
+                        ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: instances))
                     }
             }
         }
@@ -2742,7 +2776,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navigation
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -2920,7 +2954,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [unknownEndpoint] },
                 openAgent: { _, _ in },
                 navigation: unknownNav
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [devAgent, revSameDir, revOtherRoom])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             unknownWindow.orderBack(nil)
             defer { unknownWindow.close() }
 
@@ -2951,7 +2985,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [knownEndpoint] },
                 openAgent: { _, _ in },
                 navigation: knownNav
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [devAgent, revSameDir, revOtherRoom])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             knownWindow.orderBack(nil)
             defer { knownWindow.close() }
 
@@ -3039,7 +3073,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navigation
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -3064,7 +3098,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navigation
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.contentView = remounted
             try await waitUntil("Remounted embedded StartView restored task text draft") {
                 findTextView(remounted)?.string == "Edited task draft"
@@ -3124,7 +3158,7 @@ struct AgentWorkflowAgentSelectionTests {
                 return response
             }
             _ = try await navigation.startRun(
-                .start(definitionID: defB, expectedRevision: definitionB.revision, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(3_600), initialInput: .init()),
+                .start(definitionID: defB, expectedRevision: definitionB.revision, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(3_600), initialInput: .init(), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!),
                 endpoint: endpoint,
                 hostID: hostID,
                 configurationID: defB,
@@ -3298,11 +3332,11 @@ struct AgentWorkflowAgentSelectionTests {
                 element("workflow-role-agent-\(roleID)", in: editorWindow) != nil
             }
             _ = try press(#require(element("workflow-role-agent-\(roleID)", in: editorWindow)))
-            try await waitUntil("Editor Picker shows shared Auto-create, New Agent, and Same dir filter for ~/repo") {
+            try await waitUntil("Editor Picker shows shared Auto-create, New Agent, and locked-directory banner for ~/repo") {
                 editorWindow.sheets.contains { sheet in
                     element("workflow-agent-picker-autocreate", in: sheet) != nil
                         && element("workflow-agent-picker-new-agent", in: sheet) != nil
-                        && element("workflow-agent-filter-same-dir", in: sheet) != nil
+                        && element("workflow-agent-picker-directory-locked", in: sheet) != nil
                         && element("workflow-choose-agent-\(readyRemoteAgent.id)", in: sheet) != nil
                 }
             }
@@ -3359,7 +3393,7 @@ struct AgentWorkflowAgentSelectionTests {
                 openAgent: { _, _ in },
                 navigation: navigation,
                 usesSplitView: true
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -3471,7 +3505,7 @@ struct AgentWorkflowAgentSelectionTests {
                 presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
                 navigation: navigation,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -3623,7 +3657,7 @@ struct AgentWorkflowAgentSelectionTests {
                 openAgent: { _, _ in },
                 navigation: navigation,
                 usesSplitView: true
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -3727,7 +3761,7 @@ struct AgentWorkflowAgentSelectionTests {
                 presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
                 navigation: navigation,
                 openAgent: { _ in }
-            )
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent]))
             .environment(\.isWorkflowWorkspaceVisible, false)
             .environment(\.scenePhase, .active)
             .dependency(\.continuousClock, TestClock()))
@@ -3798,7 +3832,7 @@ struct AgentWorkflowAgentSelectionTests {
                 presentationStyle: .sheet,
                 navigation: navigation,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -3887,7 +3921,7 @@ struct AgentWorkflowAgentSelectionTests {
                 openAgent: { _, _ in },
                 navigation: navigation,
                 usesSplitView: true
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -4006,7 +4040,7 @@ struct AgentWorkflowAgentSelectionTests {
                 presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
                 navigation: navigation,
                 openAgent: { _ in }
-            )
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent]))
             .environment(\.agentWorkflowNow) { box.currentNow }
             .environment(\.scenePhase, .active)
             .dependency(\.continuousClock, TestClock()))
@@ -4119,7 +4153,8 @@ struct AgentWorkflowAgentSelectionTests {
                 authorizationExpiresAt: Date().addingTimeInterval(3_600),
                 initialInput: .init(text: "Original task X"),
                 roleBindings: definition.agentTargets,
-                roleLaunchSpecs: definition.agentLaunchSpecs
+                roleLaunchSpecs: definition.agentLaunchSpecs,
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             navigation.storeStartDraft(
                 .init(
@@ -4151,7 +4186,7 @@ struct AgentWorkflowAgentSelectionTests {
                 presentationStyle: .sheet,
                 navigation: navigation,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -4238,6 +4273,8 @@ struct AgentWorkflowAgentSelectionTests {
             let key = AgentWorkflowNavigation.StartDraftKey(route: "local", hostID: hostID, definitionID: rev1Def.id)
             navigation.applyNavigationImmediately(to: [.host("local"), .configuration(route: "local", hostID: hostID, id: rev1Def.id)])
 
+            let roomStore = AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [dev1, rev1, rev2])
+
             @MainActor
             struct ReloadableHost: View {
                 let endpoint: AgentWorkflowEndpoint
@@ -4245,6 +4282,7 @@ struct AgentWorkflowAgentSelectionTests {
                 let definitionID: UUID
                 let navigation: AgentWorkflowNavigation
                 let reloadToken: Int
+                let roomStore: WorkspaceRoomStore
                 var body: some View {
                     AgentWorkflowStartView(
                         endpoint: endpoint,
@@ -4254,7 +4292,7 @@ struct AgentWorkflowAgentSelectionTests {
                         reloadToken: reloadToken,
                         navigation: navigation,
                         openAgent: { _ in }
-                    )
+                    ).environment(roomStore)
                 }
             }
 
@@ -4264,7 +4302,7 @@ struct AgentWorkflowAgentSelectionTests {
 
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 760, height: 700), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let hosting = NSHostingView(rootView: ReloadableHost(endpoint: endpoint, hostID: hostID, definitionID: rev1Def.id, navigation: navigation, reloadToken: 0)
+            let hosting = NSHostingView(rootView: ReloadableHost(endpoint: endpoint, hostID: hostID, definitionID: rev1Def.id, navigation: navigation, reloadToken: 0, roomStore: roomStore)
                 .environment(\.scenePhase, .active)
                 .dependency(\.continuousClock, TestClock()))
             window.contentView = hosting
@@ -4289,7 +4327,7 @@ struct AgentWorkflowAgentSelectionTests {
 
             // Simulate Edit updating revRole -> rev2 and reloading StartView.
             defBox.current = rev2Def
-            hosting.rootView = ReloadableHost(endpoint: endpoint, hostID: hostID, definitionID: rev1Def.id, navigation: navigation, reloadToken: 1)
+            hosting.rootView = ReloadableHost(endpoint: endpoint, hostID: hostID, definitionID: rev1Def.id, navigation: navigation, reloadToken: 1, roomStore: roomStore)
                 .environment(\.scenePhase, .active)
                 .dependency(\.continuousClock, TestClock())
 
@@ -4378,7 +4416,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoint: endpoint, hostID: hostID, definitionID: definition.id,
                 presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
                 navigation: nav1, openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win1.contentView = host1
             win1.orderBack(nil)
             defer { win1.close() }
@@ -4419,7 +4457,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoint: endpoint, hostID: hostID, definitionID: definition.id,
                 presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
                 navigation: nav2, openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win2.contentView = host2
             win2.orderBack(nil)
             defer { win2.close() }
@@ -4566,6 +4604,7 @@ struct AgentWorkflowAgentSelectionTests {
                 hostID: hostID,
                 definitionID: definition.id,
                 navigation: navigation,
+                instances: [agent],
                 state: sheetState
             ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win.orderBack(nil)
@@ -4695,7 +4734,7 @@ struct AgentWorkflowAgentSelectionTests {
                 openAgent: { _, _ in },
                 navigation: navigation,
                 usesSplitView: true
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -4844,7 +4883,7 @@ struct AgentWorkflowAgentSelectionTests {
                 presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
                 navigation: startNav,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             startWindow.orderBack(nil)
             defer { startWindow.close() }
 
@@ -4936,7 +4975,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoint: endpoint, hostID: hostID, definitionID: definition.id,
                 presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
                 navigation: nav1, openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win1.contentView = host1
             win1.orderBack(nil)
             defer { win1.close() }
@@ -4947,7 +4986,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoint: endpoint, hostID: hostID, definitionID: definition.id,
                 presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
                 navigation: nav2, openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win2.contentView = host2
             win2.orderBack(nil)
             defer { win2.close() }
@@ -5115,7 +5154,7 @@ struct AgentWorkflowAgentSelectionTests {
                 openAgent: { _, _ in },
                 navigation: navigation,
                 usesSplitView: true
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -5279,7 +5318,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoint: endpoint, hostID: hostID, definitionID: definition.id,
                 presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
                 navigation: navA, openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [devAgent, revAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winA.contentView = hostA
             winA.orderBack(nil)
             defer { winA.close() }
@@ -5290,7 +5329,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoint: endpoint, hostID: hostID, definitionID: definition.id,
                 presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
                 navigation: navB, openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [devAgent, revAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winB.contentView = hostB
             winB.orderBack(nil)
             defer { winB.close() }
@@ -5464,7 +5503,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navB
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winB.contentView = hostB
             winB.orderBack(nil)
             defer { winB.close() }
@@ -5475,7 +5514,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navA
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winA.contentView = hostA
             winA.orderBack(nil)
             defer { winA.close() }
@@ -5645,7 +5684,7 @@ struct AgentWorkflowAgentSelectionTests {
                 openAgent: { _, _ in },
                 navigation: navigation,
                 usesSplitView: true
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent1, agent2])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -5807,7 +5846,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navA
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [devAgent, revAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winA.contentView = hostA
             winA.orderBack(nil)
             defer { winA.close() }
@@ -5818,7 +5857,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navB
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [devAgent, revAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winB.contentView = hostB
             winB.orderBack(nil)
             defer { winB.close() }
@@ -5900,7 +5939,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navB
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [devAgent, revAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winB.contentView = remountedB
             try await waitUntil("Remounted Window B reloaded its independent local draft") {
                 box.definitionLoads > loadsBeforeRemount
@@ -5922,7 +5961,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navC
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [devAgent, revAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winC.contentView = hostC
             winC.orderBack(nil)
             defer { winC.close() }
@@ -5980,7 +6019,8 @@ struct AgentWorkflowAgentSelectionTests {
                     authorizationExpiresAt: Date().addingTimeInterval(3_600),
                     initialInput: input,
                     roleBindings: definition.agentTargets,
-                    roleLaunchSpecs: definition.agentLaunchSpecs
+                    roleLaunchSpecs: definition.agentLaunchSpecs,
+                    startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
                 )
                 return .init(
                     input: input,
@@ -6042,7 +6082,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoint: endpoint, hostID: hostID, definitionID: definition.id,
                 presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
                 navigation: navB, openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [devAgent, revAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winB.contentView = hostB
             winB.orderBack(nil)
             defer { winB.close() }
@@ -6238,7 +6278,8 @@ struct AgentWorkflowAgentSelectionTests {
                 authorizationExpiresAt: Date().addingTimeInterval(3_600),
                 initialInput: .init(text: "Window A task X", attachmentIDs: [savedImgID]),
                 roleBindings: definition.agentTargets,
-                roleLaunchSpecs: definition.agentLaunchSpecs
+                roleLaunchSpecs: definition.agentLaunchSpecs,
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             let navB = AgentWorkflowNavigation(unconfirmedStartStore: sharedStore)
             navB.applyNavigationImmediately(to: [.host("local"), .configuration(route: "local", hostID: hostID, id: definition.id)])
@@ -6249,7 +6290,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navB
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [devAgent, revAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winB.contentView = hostB
             winB.orderBack(nil)
             defer { winB.close() }
@@ -6372,7 +6413,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navC
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [devAgent, revAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winC.contentView = hostC
             winC.orderBack(nil)
             defer { winC.close() }
@@ -6398,7 +6439,7 @@ struct AgentWorkflowAgentSelectionTests {
                     endpoints: { [endpoint] },
                     openAgent: { _, _ in },
                     navigation: navigation
-                )
+                ).environment(WorkspaceRoomStore())
                 .environment(\.isWorkflowWorkspaceVisible, visibility.isVisible)
                 .environment(\.scenePhase, .active)
                 .dependency(\.continuousClock, TestClock())
@@ -6539,7 +6580,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navStart
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             startWindow.orderBack(nil)
             defer { startWindow.close() }
 
@@ -6693,7 +6734,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: nav
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win.contentView = host
             win.orderBack(nil)
             defer { win.close() }
@@ -6803,7 +6844,7 @@ struct AgentWorkflowAgentSelectionTests {
                 presentationStyle: .sheet,
                 navigation: navIOS,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             sheetWin.orderBack(nil)
             defer { sheetWin.close() }
 
@@ -6966,7 +7007,7 @@ struct AgentWorkflowAgentSelectionTests {
                 presentationStyle: .sheet,
                 navigation: navSheet,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostA, instances: [agentA])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             sheetWin.contentView = sheetHost
             sheetWin.orderBack(nil)
             defer { sheetWin.close() }
@@ -7021,7 +7062,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpointA] },
                 openAgent: { _, _ in },
                 navigation: navFlush
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostA, instances: [agentA])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             flushWin.contentView = flushHost
             flushWin.orderBack(nil)
             defer { flushWin.close() }
@@ -7087,7 +7128,8 @@ struct AgentWorkflowAgentSelectionTests {
                         requestID: originalRequestID,
                         authorizationExpiresAt: expiry,
                         initialInput: .init(text: "Unconfirmed before unpair"),
-                        roleBindings: defA.agentTargets
+                        roleBindings: defA.agentTargets,
+                        startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
                     )
                 ),
                 for: oldKey
@@ -7102,7 +7144,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpointARepaired] },
                 openAgent: { _, _ in },
                 navigation: navRepaired
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostA, instances: [agentA])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             repairedWin.orderBack(nil)
             defer { repairedWin.close() }
 
@@ -7119,7 +7161,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpointB] },
                 openAgent: { _, _ in },
                 navigation: navOtherHost
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostB, instances: [agentB])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             otherWin.orderBack(nil)
             defer { otherWin.close() }
 
@@ -7156,7 +7198,7 @@ struct AgentWorkflowAgentSelectionTests {
                 navigation: navIOSEmbedded,
                 usesSplitView: false,
                 isEmbeddedTab: true
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostA, instances: [])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             iosWin.orderBack(nil)
             defer { iosWin.close() }
             try await Task.sleep(for: .milliseconds(100))
@@ -7257,7 +7299,7 @@ struct AgentWorkflowAgentSelectionTests {
                 presentationStyle: .sheet,
                 navigation: navDirty,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: remoteHostID, instances: [remoteAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             dirtySheetWin.contentView = dirtyHost
             dirtySheetWin.orderBack(nil)
             defer { dirtySheetWin.close() }
@@ -7300,7 +7342,7 @@ struct AgentWorkflowAgentSelectionTests {
                     endpoints: { [localEndpoint] },
                     openAgent: { _, _ in },
                     navigation: navDirty
-                ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+                ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: remoteHostID, instances: [remoteAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             }
             detailWin.orderBack(nil)
             defer { detailWin.close() }
@@ -7335,7 +7377,7 @@ struct AgentWorkflowAgentSelectionTests {
                 presentationStyle: .sheet,
                 navigation: navUnconfirmed,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: remoteHostID, instances: [remoteAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             timeoutWin.contentView = timeoutHost
             timeoutWin.orderBack(nil)
             defer { timeoutWin.close() }
@@ -7380,7 +7422,7 @@ struct AgentWorkflowAgentSelectionTests {
                 presentationStyle: .sheet,
                 navigation: navClean,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: remoteHostID, instances: [remoteAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             cleanWin.orderBack(nil)
             defer { cleanWin.close() }
 
@@ -7473,7 +7515,7 @@ struct AgentWorkflowAgentSelectionTests {
                     endpoints: { endpointsBox.includeRemote ? [localEndpoint, remoteEndpoint] : [localEndpoint] },
                     openAgent: { _, _ in },
                     navigation: nav
-                ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+                ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: remoteHostID, instances: [remoteAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             }
             embeddedWin.contentView = embeddedHost
             embeddedWin.orderBack(nil)
@@ -7496,7 +7538,7 @@ struct AgentWorkflowAgentSelectionTests {
                 presentationStyle: .sheet,
                 navigation: nav,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: remoteHostID, instances: [remoteAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             sheetWin.contentView = sheetHost
             sheetWin.orderBack(nil)
             defer { sheetWin.close() }
@@ -7550,7 +7592,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [localEndpoint, remoteEndpoint] },
                 openAgent: { _, _ in },
                 navigation: navOwn
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: remoteHostID, instances: [remoteAgent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             ownWin.contentView = ownHost
             ownWin.orderBack(nil)
             defer { ownWin.close() }
@@ -7649,7 +7691,7 @@ struct AgentWorkflowAgentSelectionTests {
                     endpoints: { [endpoint] },
                     openAgent: { _, _ in },
                     navigation: navigation
-                ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+                ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
                 win.contentView = host
                 win.orderBack(nil)
                 return (win, host)
@@ -7764,7 +7806,7 @@ struct AgentWorkflowAgentSelectionTests {
                 close: { },
                 navigation: nav,
                 usesSplitView: false
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [inst])).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
             win.orderBack(nil)
             defer { win.close() }
 
@@ -7880,7 +7922,7 @@ struct AgentWorkflowAgentSelectionTests {
                     createAgent: nil,
                     openAllWorkflows: { openedAll = true }
                 )
-            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            }.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [inst])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win.orderBack(nil)
             defer {
                 gate.continuation?.resume()
@@ -8003,7 +8045,7 @@ struct AgentWorkflowAgentSelectionTests {
             win.isReleasedWhenClosed = false
             win.contentView = NSHostingView(rootView: NavigationStack {
                 AgentWorkflowAgentListView(endpoint: endpoint, pane: pane, navigation: nav, openAgent: { _ in }, createAgent: nil)
-            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            }.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [inst])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win.orderBack(nil)
             defer { win.close() }
 
@@ -8147,9 +8189,10 @@ struct AgentWorkflowAgentSelectionTests {
             nav1.open(for: curDev.workspacePane, route: "local")
             let win1 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 760), styleMask: [.titled], backing: .buffered, defer: false)
             win1.isReleasedWhenClosed = false
+            let prebindRoomStore = AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [oldDev, oldRev, curDev, curRev])
             win1.contentView = NSHostingView(rootView: NavigationStack {
                 AgentWorkflowAgentListView(endpoint: endpoint, pane: curDev.workspacePane, navigation: nav1, openAgent: { _ in }, createAgent: nil)
-            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            }.environment(prebindRoomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win1.orderBack(nil)
             defer { win1.close() }
 
@@ -8196,7 +8239,7 @@ struct AgentWorkflowAgentSelectionTests {
             win2.isReleasedWhenClosed = false
             win2.contentView = NSHostingView(rootView: NavigationStack {
                 AgentWorkflowAgentListView(endpoint: endpoint, pane: curDev.workspacePane, navigation: nav2, openAgent: { _ in }, createAgent: nil)
-            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            }.environment(prebindRoomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win2.orderBack(nil)
             defer { win2.close() }
 
@@ -8212,16 +8255,13 @@ struct AgentWorkflowAgentSelectionTests {
                 }
             }
             let sheet2 = try #require(win2.sheets.first { element("workflow-start-confirm", in: $0) != nil })
-            // Clicking Reset restores saved defaults and re-enables Start.
+            // Clicking Reset restores saved defaults (`oldDev` at `/work/old` + `curDev` at `/work/ctrlx`):
+            // Reset clears the modified/unfilled state while D2's directory guard keeps cross-directory Start blocked!
             _ = try press(#require(element("workflow-start-reset-roles", in: sheet2)))
-            try await waitUntil("Reset restores saved defaults and unlocks Start") {
-                element("workflow-start-confirm", in: sheet2).map(isEnabled) == true
-            }
-            _ = try press(#require(element("workflow-start-confirm", in: sheet2)))
-            try await waitUntil("Reset Start submitted original saved roles") {
-                lastSubmittedBindings.value?[devRole] == oldDev.target
-                    && lastSubmittedBindings.value?[revRole] == curDev.target
-                    && win2.sheets.isEmpty
+            try await waitUntil("Reset restores saved defaults and shows D2 directory mismatch warning") {
+                element("workflow-start-reset-roles", in: sheet2) == nil
+                    && element("workflow-directory-warning", in: sheet2) != nil
+                    && element("workflow-start-confirm", in: sheet2).map { !isEnabled($0) } == true
             }
 
             // 3. Shared unconfirmed start takes strict precedence over prebinding (preserves original requestID & task).
@@ -8234,7 +8274,8 @@ struct AgentWorkflowAgentSelectionTests {
                 authorizationExpiresAt: Date().addingTimeInterval(3_600),
                 initialInput: .init(text: "Pending unconfirmed task"),
                 roleBindings: [devRole: oldDev.target, revRole: oldRev.target],
-                roleLaunchSpecs: nil
+                roleLaunchSpecs: nil,
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             let existingDraft = AgentWorkflowNavigation.StoredStartDraft(
                 input: .init(text: "Pending unconfirmed task"),
@@ -8261,7 +8302,7 @@ struct AgentWorkflowAgentSelectionTests {
             win3.isReleasedWhenClosed = false
             win3.contentView = NSHostingView(rootView: NavigationStack {
                 AgentWorkflowAgentListView(endpoint: endpoint, pane: curDev.workspacePane, navigation: nav3, openAgent: { _ in }, createAgent: nil)
-            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            }.environment(prebindRoomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win3.orderBack(nil)
             defer { win3.close() }
 
@@ -8300,9 +8341,11 @@ struct AgentWorkflowAgentSelectionTests {
             let oldRev = AgentWorkflowInstance(
                 hostID: hostID, pluginID: "codex", processID: 82, processRuntimeID: "rt-82",
                 workspacePane: .init(serverID: "s1", sessionID: oldRoom, windowID: UUID(), paneID: UUID()),
-                paneID: "%82", conversationID: "c-82", displayName: "old · rev", workingDirectory: "/work/old",
+                paneID: "%82", conversationID: "c-82", displayName: "old · saved", workingDirectory: "/work/old",
                 capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
             )
+            var oldRevSameDir = oldRev
+            oldRevSameDir.workingDirectory = "/work/cur"
             let agentB = AgentWorkflowInstance(
                 hostID: hostID, pluginID: "codex", processID: 83, processRuntimeID: "rt-83",
                 workspacePane: .init(serverID: "s1", sessionID: curRoom, windowID: UUID(), paneID: UUID()),
@@ -8387,8 +8430,9 @@ struct AgentWorkflowAgentSelectionTests {
                         response.definition = legacyCollisionDef
                     }
                 case .catalog:
+                    let activeOldRev = failFreshRuns.value ? oldRevSameDir : oldRev
                     response.instances = .init(
-                        items: includePeers.value ? [agentA, oldRev, agentB, peerP, peerQ] : [agentA, agentB],
+                        items: includePeers.value ? [agentA, activeOldRev, agentB, peerP, peerQ] : [agentA, agentB],
                         nextOffset: nil
                     )
                 case .runs:
@@ -8423,7 +8467,7 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: agentB.target,
                 navigation: nav1,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, oldRev, agentB, peerP, peerQ])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win1.orderBack(nil)
             defer { win1.close() }
 
@@ -8453,7 +8497,7 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: agentB.target,
                 navigation: nav3a,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, oldRev, agentB, peerP, peerQ])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win3a.orderBack(nil)
             defer { win3a.close() }
 
@@ -8480,7 +8524,7 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: agentB.target,
                 navigation: nav3b,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, oldRev, agentB, peerP, peerQ])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win3b.orderBack(nil)
             defer { win3b.close() }
 
@@ -8509,7 +8553,7 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: agentB.target,
                 navigation: nav4,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, oldRev, agentB, peerP, peerQ])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win4.orderBack(nil)
             defer { win4.close() }
 
@@ -8529,10 +8573,12 @@ struct AgentWorkflowAgentSelectionTests {
                 element("workflow-role-needs-agent-\(agentB.id)", in: win4) != nil
                     && element("workflow-start-confirm", in: win4).map { !isEnabled($0) } == true
             }
-            // Reset restores original saved bindings and unlocks Start.
+            // Reset restores original saved bindings (clearing Needs Agent) while D2 keeps cross-directory Start blocked.
             _ = try press(#require(element("workflow-start-reset-roles", in: win4)))
-            try await waitUntil("#4: Reset unlocks Start on legacy workflow") {
-                element("workflow-start-confirm", in: win4).map(isEnabled) == true
+            try await waitUntil("#4: Reset restores saved legacy bindings and shows D2 directory warning") {
+                element("workflow-role-needs-agent-\(agentB.id)", in: win4) == nil
+                    && element("workflow-directory-warning", in: win4) != nil
+                    && element("workflow-start-confirm", in: win4).map { !isEnabled($0) } == true
             }
         }
 
@@ -8603,7 +8649,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: nav5
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [inst])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win5.orderBack(nil)
             defer { win5.close() }
 
@@ -8630,7 +8676,7 @@ struct AgentWorkflowAgentSelectionTests {
             win6.isReleasedWhenClosed = false
             win6.contentView = NSHostingView(rootView: NavigationStack {
                 AgentWorkflowAgentListView(endpoint: endpoint, pane: pane, navigation: sheetNav, openAgent: { _ in }, createAgent: nil)
-            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            }.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [inst])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win6.orderBack(nil)
             defer {
                 gate.continuation?.resume()
@@ -8679,8 +8725,12 @@ struct AgentWorkflowAgentSelectionTests {
                 )
             }
             let agentA = inst(101, room: room1, name: "room-1 · dev", dir: "/work/r1")
-            let agentB = inst(102, room: room2, name: "room-2 · rev", dir: "/work/r2")
-            let agentC = inst(103, room: room3, name: "room-3 · spare", dir: "/work/r3")
+            let agentB = inst(102, room: room2, name: "room-2 · rev", dir: "/work/r1")
+            let agentC = inst(103, room: room3, name: "room-3 · spare", dir: "/work/r1")
+            var agentBPartB = agentB
+            agentBPartB.workingDirectory = "/work/r2"
+            var agentCPartB = agentC
+            agentCPartB.workingDirectory = "/work/r3"
 
             // Part A (#1 P1 & P2): Active role bound to A, unused/inactive role bound to B, spare C available.
             let devRole = UUID(), unusedRole = UUID()
@@ -8713,6 +8763,7 @@ struct AgentWorkflowAgentSelectionTests {
             #expect(rawLegacyDef.usesRoles != true && rawLegacyDef.agentTargets == nil)
 
             let failCatalogOnce = LockIsolated(false)
+            let partBDistinctDirs = LockIsolated(false)
             let definitionReads = LockIsolated(0)
             let submittedStarts = LockIsolated<[[UUID: AgentWorkflowTarget]]>([])
             let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
@@ -8734,7 +8785,8 @@ struct AgentWorkflowAgentSelectionTests {
                     if shouldFail {
                         throw AgentWorkflowError("Temporary catalog failure")
                     }
-                    response.instances = .init(items: [agentA, agentB, agentC], nextOffset: nil)
+                    let items = partBDistinctDirs.value ? [agentA, agentBPartB, agentCPartB] : [agentA, agentB, agentC]
+                    response.instances = .init(items: items, nextOffset: nil)
                 case .runs:
                     response.runs = .init(items: [], nextOffset: nil)
                 case .attachments:
@@ -8796,7 +8848,7 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: agentB.target,
                 navigation: navA,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, agentB, agentC])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winA.orderBack(nil)
             defer { winA.close() }
 
@@ -8832,8 +8884,8 @@ struct AgentWorkflowAgentSelectionTests {
             #expect(try !isEnabled(#require(element("workflow-start-confirm", in: winA))))
             #expect(element("workflow-start-prebind-conflict-notice", in: winA) != nil)
 
-            // A3 (#1 P2): Selecting "All Rooms (custom)" clears roomFillNotice but MUST keep conflict banner & Use saved roles visible.
-            try await chooseRoomMenuItem(prefix: "All Rooms (custom)", in: winA)
+            // A3 (#1 P2): Selecting "All directories (custom)" clears roomFillNotice but MUST keep conflict banner & Use saved roles visible.
+            try await chooseRoomMenuItem(prefix: "All directories (custom)", in: winA)
             try await Task.sleep(for: .milliseconds(50))
             #expect(element("workflow-start-prebind-conflict-notice", in: winA) != nil)
             #expect(try isEnabled(#require(element("workflow-start-use-saved-roles", in: winA))))
@@ -8884,6 +8936,7 @@ struct AgentWorkflowAgentSelectionTests {
             winA.close()
 
             // --- Part B: #4 [P2] Legacy partial fill across Edit -> Close, remount, and late catalog Retry ---
+            partBDistinctDirs.setValue(true)
             let navB = AgentWorkflowNavigation()
             navB.applyNavigationImmediately(to: [.host("local"), .configuration(route: "local", hostID: hostID, id: rawLegacyDef.id)])
             let winB1 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
@@ -8892,7 +8945,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navB
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, agentB, agentC])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winB1.orderBack(nil)
             defer { winB1.close() }
 
@@ -8903,8 +8956,8 @@ struct AgentWorkflowAgentSelectionTests {
                     && element("workflow-edit-configuration", in: winB1) != nil
             }
 
-            // Partial Room Quick-Fill with room-1: keeps A, clears B.
-            try await chooseRoomMenuItem(prefix: "room-1", in: winB1)
+            // Partial Directory Quick-Fill with /work/r1: keeps A, clears B.
+            try await chooseRoomMenuItem(prefix: "/work/r1", in: winB1)
             try await waitUntil("#4: room-1 partial fill keeps A bound and marks only B as Needs Agent") {
                 element("workflow-role-status-\(agentA.id)", in: winB1) != nil
                     && element("workflow-role-needs-agent-\(agentA.id)", in: winB1) == nil
@@ -8936,7 +8989,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navB
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, agentB, agentC])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winB2.orderBack(nil)
             defer { winB2.close() }
 
@@ -8956,7 +9009,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navB
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, agentB, agentC])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winB3.orderBack(nil)
             defer { winB3.close() }
 
@@ -9003,11 +9056,11 @@ struct AgentWorkflowAgentSelectionTests {
                     readiness: .ready
                 )
             }
-            // A and B share room-1 so Room Quick-Fill on room-1 excludes unused B and re-picks A.
+            // A and B share room-1; all four share /work/r1 so Directory Quick-Fill on /work/r1 keeps A while Picker allows C/D.
             let agentA = inst(201, room: room1, name: "room-1 · dev", dir: "/work/r1")
             let agentB = inst(202, room: room1, name: "room-1 · unused", dir: "/work/r1")
-            let agentC = inst(203, room: room2, name: "room-2 · rev", dir: "/work/r2")
-            let agentD = inst(204, room: room3, name: "room-3 · spare", dir: "/work/r3")
+            let agentC = inst(203, room: room2, name: "room-2 · rev", dir: "/work/r1")
+            let agentD = inst(204, room: room3, name: "room-3 · spare", dir: "/work/r1")
 
             // 1. Single active role (devRole = A) + unusedRole = B in same room-1.
             let singleDevRole = UUID(), singleUnusedRole = UUID()
@@ -9154,7 +9207,7 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: agentB.target,
                 navigation: navA1,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, agentB, agentC, agentD])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winA1.orderBack(nil)
             defer { winA1.close() }
 
@@ -9163,7 +9216,7 @@ struct AgentWorkflowAgentSelectionTests {
                     && element("workflow-start-prebind-conflict-notice", in: winA1) != nil
                     && element("workflow-start-room-picker", in: winA1).map(isEnabled) == true
             }
-            try await chooseRoomMenuItem(prefix: "room-1", in: winA1)
+            try await chooseRoomMenuItem(prefix: "/work/r1", in: winA1)
             try await waitUntil("#1 A1: Room Quick-Fill notice rendered while entry role stayed A") {
                 element("workflow-start-room-fill-notice", in: winA1) != nil
             }
@@ -9190,7 +9243,7 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: agentB.target,
                 navigation: navA2,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, agentB, agentC, agentD])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winA2.orderBack(nil)
             defer { winA2.close() }
 
@@ -9241,7 +9294,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navB1
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, agentB, agentC, agentD])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winB1.orderBack(nil)
             defer { winB1.close() }
 
@@ -9275,7 +9328,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navB1
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, agentB, agentC, agentD])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winB2.orderBack(nil)
             defer { winB2.close() }
 
@@ -9334,7 +9387,7 @@ struct AgentWorkflowAgentSelectionTests {
                 endpoints: { [endpoint] },
                 openAgent: { _, _ in },
                 navigation: navB3
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, agentB, agentC, agentD])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winB3.orderBack(nil)
             defer { winB3.close() }
 
@@ -9379,11 +9432,16 @@ struct AgentWorkflowAgentSelectionTests {
                     readiness: .ready
                 )
             }
-            // A and B share room-1 so room-1 quick-fill keeps A and clears Reviewer to Needs Agent.
+            // A and B share room-1; C and D share /work/r1 in Cases 1 & 3, and move to /work/r2, /work/r3 in Case 2 so /work/r1 quick-fill is partial.
             let agentA = inst(301, room: room1, name: "room-1 · dev", dir: "/work/r1")
             let agentB = inst(302, room: room1, name: "room-1 · unused", dir: "/work/r1")
-            let agentC = inst(303, room: room2, name: "room-2 · rev", dir: "/work/r2")
-            let agentD = inst(304, room: room3, name: "room-3 · spare", dir: "/work/r3")
+            let agentC = inst(303, room: room2, name: "room-2 · rev", dir: "/work/r1")
+            let agentD = inst(304, room: room3, name: "room-3 · spare", dir: "/work/r1")
+            var agentCCase2 = agentC
+            agentCCase2.workingDirectory = "/work/r2"
+            var agentDCase2 = agentD
+            agentDCase2.workingDirectory = "/work/r3"
+            let case2OnlyABInR1 = LockIsolated(false)
 
             // 1. Live-target two-role workflow: Developer=A, Reviewer=C, Unused=B.
             let devRole = UUID(), revRole = UUID(), unusedRole = UUID()
@@ -9444,7 +9502,8 @@ struct AgentWorkflowAgentSelectionTests {
                 case let .definition(id):
                     response.definition = id == liveTwoRoleDef.id ? liveTwoRoleDef : specTwoRoleDef
                 case .catalog:
-                    response.instances = .init(items: [agentA, agentB, agentC, agentD], nextOffset: nil)
+                    let items = case2OnlyABInR1.value ? [agentA, agentB, agentCCase2, agentDCase2] : [agentA, agentB, agentC, agentD]
+                    response.instances = .init(items: items, nextOffset: nil)
                 case .runs:
                     response.runs = .init(items: [], nextOffset: nil)
                 case .attachments:
@@ -9508,7 +9567,7 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: agentB.target,
                 navigation: nav1,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, agentB, agentC, agentD])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win1.orderBack(nil)
             defer { win1.close() }
 
@@ -9543,7 +9602,8 @@ struct AgentWorkflowAgentSelectionTests {
             }
             win1.close()
 
-            // 2. Partial Room Quick-Fill on room-1 keeps A and clears Reviewer to Needs Agent; "Use saved roles" must restore Reviewer and unlock Start.
+            // 2. Partial Directory Quick-Fill on /work/r1 keeps A and clears Reviewer to Needs Agent; "Use saved roles" must restore Reviewer and unlock Start.
+            case2OnlyABInR1.setValue(true)
             let nav2 = AgentWorkflowNavigation()
             let win2 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
             win2.isReleasedWhenClosed = false
@@ -9555,7 +9615,7 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: agentB.target,
                 navigation: nav2,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, agentB, agentC, agentD])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win2.orderBack(nil)
             defer { win2.close() }
 
@@ -9563,28 +9623,23 @@ struct AgentWorkflowAgentSelectionTests {
                 element("workflow-start-room-picker", in: win2).map(isEnabled) == true
                     && element("workflow-start-use-saved-roles", in: win2).map(isEnabled) == true
             }
-            try await chooseRoomMenuItem(prefix: "room-1", in: win2)
+            try await chooseRoomMenuItem(prefix: "/work/r1", in: win2)
             try await waitUntil("Partial Room Quick-Fill cleared Reviewer to Needs Agent while keeping conflict active") {
                 element("workflow-role-needs-agent-\(revRole)", in: win2) != nil
                     && element("workflow-start-prebind-conflict-notice", in: win2) != nil
                     && element("workflow-start-confirm", in: win2).map { !isEnabled($0) } == true
             }
             _ = try press(#require(element("workflow-start-use-saved-roles", in: win2)))
-            try await waitUntil("Use saved roles restores cleared Reviewer and unlocks Start") {
+            try await waitUntil("Use saved roles restores cleared Reviewer and clears conflict while D2 blocks cross-dir saved pair") {
                 element("workflow-role-needs-agent-\(revRole)", in: win2) == nil
                     && element("workflow-start-prebind-conflict-notice", in: win2) == nil
-                    && element("workflow-start-confirm", in: win2).map(isEnabled) == true
-            }
-            _ = try press(#require(element("workflow-start-confirm", in: win2)))
-            try await waitUntil("Submitted restored saved live roles A + C + B after partial Room fill") {
-                submitted.value.count == 2
-                    && submitted.value[1].definitionID == liveTwoRoleDef.id
-                    && submitted.value[1].roleBindings == liveTwoRoleDef.agentTargets
-                    && submitted.value[1].roleLaunchSpecs == nil
+                    && element("workflow-directory-warning", in: win2) != nil
+                    && element("workflow-start-confirm", in: win2).map { !isEnabled($0) } == true
             }
             win2.close()
 
             // 3. Overwrite saved Auto-create launchSpec on Reviewer with live agentD, then click "Use saved roles": must restore saved roleLaunchSpecs.
+            case2OnlyABInR1.setValue(false)
             let nav3 = AgentWorkflowNavigation()
             let win3 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
             win3.isReleasedWhenClosed = false
@@ -9596,7 +9651,7 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: agentB.target,
                 navigation: nav3,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, agentB, agentC, agentD])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win3.orderBack(nil)
             defer { win3.close() }
 
@@ -9624,10 +9679,10 @@ struct AgentWorkflowAgentSelectionTests {
             }
             _ = try press(#require(element("workflow-start-confirm", in: win3)))
             try await waitUntil("Submitted exact saved roleBindings and roleLaunchSpecs") {
-                submitted.value.count == 3
-                    && submitted.value[2].definitionID == specTwoRoleDef.id
-                    && submitted.value[2].roleBindings == specTwoRoleDef.agentTargets
-                    && submitted.value[2].roleLaunchSpecs == specTwoRoleDef.agentLaunchSpecs
+                submitted.value.count == 2
+                    && submitted.value[1].definitionID == specTwoRoleDef.id
+                    && submitted.value[1].roleBindings == specTwoRoleDef.agentTargets
+                    && submitted.value[1].roleLaunchSpecs == specTwoRoleDef.agentLaunchSpecs
             }
         }
 
@@ -9654,11 +9709,12 @@ struct AgentWorkflowAgentSelectionTests {
             }
             let devA = inst(401, room: room1, name: "room-1 · dev", pluginID: "codex", dir: "/work/r1")
             let sameRoomPeer = inst(402, room: room1, name: "room-1 · rev-local", pluginID: "claude-code", dir: "/work/r1")
-            let recentPartner = inst(403, room: room2, name: "room-2 · rev-partner", pluginID: "claude-code", dir: "/work/r2")
-            let savedRev = inst(404, room: room3, name: "room-3 · rev-saved", pluginID: "claude-code", dir: "/work/r3")
-            let testerPartner = inst(405, room: room2, name: "room-2 · tester-partner", pluginID: "codex", dir: "/work/r2")
-            let manualTester = inst(406, room: room3, name: "room-3 · tester-manual", pluginID: "codex", dir: "/work/r3")
+            let recentPartner = inst(403, room: room2, name: "room-2 · rev-partner", pluginID: "claude-code", dir: "/work/r1")
+            let savedRev = inst(404, room: room3, name: "room-3 · rev-saved", pluginID: "claude-code", dir: "/work/r1")
+            let testerPartner = inst(405, room: room2, name: "room-2 · tester-partner", pluginID: "codex", dir: "/work/r1")
+            let manualTester = inst(406, room: room3, name: "room-3 · tester-manual", pluginID: "codex", dir: "/work/r1")
             let allInstances = [devA, sameRoomPeer, recentPartner, savedRev, testerPartner, manualTester]
+            let testRoomStore = AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: allInstances)
 
             // 1. 2-role workflow: recent cross-Room/cross-dir partner wins over sameRoomPeer with 0 `.runDefinition` RPCs.
             let devRole = UUID(), revRole = UUID()
@@ -9771,7 +9827,7 @@ struct AgentWorkflowAgentSelectionTests {
                 return response
             }
 
-            // Case 1: 2-role recent cross-Room partner auto-selected with 0 `.runDefinition` calls + directory guard preserved.
+            // Case 1: 2-role recent cross-session same-dir partner auto-selected with 0 `.runDefinition` calls.
             let nav1 = AgentWorkflowNavigation()
             let win1 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
             win1.isReleasedWhenClosed = false
@@ -9783,23 +9839,17 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: devA.target,
                 navigation: nav1,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            ).environment(testRoomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
             win1.orderBack(nil)
             defer { win1.close() }
 
-            try await waitUntil("2-role Start prebinds cross-Room recent partner with cross-directory confirmation gate") {
+            try await waitUntil("2-role Start prebinds same-dir recent partner and enables Start") {
                 element("workflow-start-room-fill-notice", in: win1) != nil
-                    && element("workflow-start-confirm-directory-mismatch", in: win1) != nil
-                    && element("workflow-start-confirm", in: win1).map { !isEnabled($0) } == true
+                    && element("workflow-start-confirm", in: win1).map(isEnabled) == true
             }
             #expect(runDefinitionCalls.value.isEmpty)
-            // Confirm cross-directory mismatch toggle and start -> submits devA + recentPartner!
-            _ = try press(#require(element("workflow-start-confirm-directory-mismatch", in: win1)))
-            try await waitUntil("Directory confirmation enables Start") {
-                element("workflow-start-confirm", in: win1).map(isEnabled) == true
-            }
             _ = try press(#require(element("workflow-start-confirm", in: win1)))
-            try await waitUntil("Submitted recent cross-Room partner binding") {
+            try await waitUntil("Submitted recent partner binding") {
                 submittedStarts.value.count == 1
                     && submittedStarts.value[0].0 == twoRoleDef.id
                     && submittedStarts.value[0].1?[devRole] == devA.target
@@ -9819,7 +9869,7 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: devA.target,
                 navigation: nav2,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            ).environment(testRoomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
             win2.orderBack(nil)
             defer { win2.close() }
 
@@ -9831,7 +9881,7 @@ struct AgentWorkflowAgentSelectionTests {
 
             try await waitUntil("3-role Start degrades cleanly on 1s timeout via co-runner fallback") {
                 element("workflow-role-agent-\(rTest)", in: win2).map(isEnabled) == true
-                    && element("workflow-start-confirm-directory-mismatch", in: win2) != nil
+                    && element("workflow-start-confirm", in: win2).map(isEnabled) == true
             }
             // User manually overrides Tester -> manualTester BEFORE late `.runDefinition` completes.
             _ = try press(#require(element("workflow-role-agent-\(rTest)", in: win2)))
@@ -9844,8 +9894,7 @@ struct AgentWorkflowAgentSelectionTests {
             // Release late `.runDefinition` responses and verify user's manual selection is preserved.
             slowRunDefContinuation.finish()
             try await Task.sleep(for: .milliseconds(80))
-            _ = try press(#require(element("workflow-start-confirm-directory-mismatch", in: win2)))
-            try await waitUntil("Start enabled after directory confirmation on 3-role workflow") {
+            try await waitUntil("Start enabled on 3-role workflow") {
                 element("workflow-start-confirm", in: win2).map(isEnabled) == true
             }
             _ = try press(#require(element("workflow-start-confirm", in: win2)))
@@ -9882,7 +9931,8 @@ struct AgentWorkflowAgentSelectionTests {
                         requestID: pendingID,
                         authorizationExpiresAt: Date().addingTimeInterval(3_600),
                         initialInput: .init(text: "Keep my unconfirmed task"),
-                        roleBindings: [devRole: devA.target, revRole: savedRev.target]
+                        roleBindings: [devRole: devA.target, revRole: savedRev.target],
+                        startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
                     )
                 ),
                 for: unconfirmedKey
@@ -9897,7 +9947,7 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: devA.target,
                 navigation: nav3,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            ).environment(testRoomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
             win3.orderBack(nil)
             defer { win3.close() }
 
@@ -9946,7 +9996,7 @@ struct AgentWorkflowAgentSelectionTests {
                 initialActiveRuns: [],
                 navigation: nav4,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            ).environment(testRoomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
             win4.orderBack(nil)
             defer { win4.close() }
 
@@ -9997,10 +10047,10 @@ struct AgentWorkflowAgentSelectionTests {
                 )
             }
             let devA = inst(501, room: roomA, name: "room-a · dev", pluginID: "codex", dir: "/work/repo")
-            let recentPartner = inst(502, room: roomD, name: "room-d · partner", pluginID: "codex", dir: "/work/d")
-            let newerPartner = inst(503, room: roomD, name: "room-d · newer-partner", pluginID: "codex", dir: "/work/d")
-            let sameRoomSameEngine = inst(504, room: roomA, name: "room-a · rev-claude", pluginID: "claude-code", dir: "/work/repo")
-            let savedOtherRoom = inst(505, room: roomB, name: "room-b · rev-saved", pluginID: "claude-code", dir: "/work/b")
+            let recentPartner = inst(502, room: roomD, name: "room-d · partner", pluginID: "codex", dir: "/work/repo")
+            let newerPartner = inst(503, room: roomD, name: "room-d · newer-partner", pluginID: "codex", dir: "/work/repo")
+            let sameRoomSameEngine = inst(504, room: roomA, name: "room-a · claude", pluginID: "claude-code", dir: "/work/repo")
+            let savedOtherRoom = inst(505, room: roomB, name: "room-b · saved", pluginID: "claude-code", dir: "/work/repo")
             let sameDirOtherRoom = inst(506, room: roomC, name: "room-c · same-dir", pluginID: "codex", dir: "/work/repo")
             let otherAvailable = inst(507, room: roomE, name: "room-e · other", pluginID: "codex", dir: "/work/e")
 
@@ -10086,25 +10136,20 @@ struct AgentWorkflowAgentSelectionTests {
             try await waitUntil("Concurrent refresh displays priority reason badges in unified order") {
                 element("workflow-agent-picker-occupancy-unknown", in: win1) == nil
                     && label(of: "workflow-choose-agent-\(recentPartner.id)", in: win1).contains("Recent partner")
-                    && label(of: "workflow-choose-agent-\(sameRoomSameEngine.id)", in: win1).contains("Same room · Same engine")
+                    && label(of: "workflow-choose-agent-\(sameRoomSameEngine.id)", in: win1).contains("Same session · Same engine")
                     && label(of: "workflow-choose-agent-\(savedOtherRoom.id)", in: win1).contains("Saved")
-                    && label(of: "workflow-choose-agent-\(sameDirOtherRoom.id)", in: win1).contains("Same dir")
-                    && !label(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1).contains("Recent partner")
-                    && !label(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1).contains("Same room")
-                    && !label(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1).contains("Saved")
-                    && !label(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1).contains("Same dir")
+                    && element("workflow-choose-agent-\(sameDirOtherRoom.id)", in: win1) != nil
+                    && element("workflow-choose-agent-\(otherAvailable.id)", in: win1) == nil
             }
 
             // macOS screen coordinates increase upward, so higher list rows have larger midY.
             let yRecent = try frameMidY(of: "workflow-choose-agent-\(recentPartner.id)", in: win1)
-            let ySameRoom = try frameMidY(of: "workflow-choose-agent-\(sameRoomSameEngine.id)", in: win1)
             let ySavedOther = try frameMidY(of: "workflow-choose-agent-\(savedOtherRoom.id)", in: win1)
+            let ySameRoom = try frameMidY(of: "workflow-choose-agent-\(sameRoomSameEngine.id)", in: win1)
             let ySameDirOther = try frameMidY(of: "workflow-choose-agent-\(sameDirOtherRoom.id)", in: win1)
-            let yOther = try frameMidY(of: "workflow-choose-agent-\(otherAvailable.id)", in: win1)
-            #expect(yRecent > ySameRoom)
-            #expect(ySameRoom > ySavedOther)
-            #expect(ySavedOther > ySameDirOther)
-            #expect(ySameDirOther > yOther)
+            #expect(yRecent > ySavedOther)
+            #expect(ySavedOther > ySameRoom)
+            #expect(ySameRoom > ySameDirOther)
 
             // Focus the search field inside win1 and send Return: unmoved highlight synced to #1 (`recentPartner`).
             if let searchControl = element("workflow-agent-picker-search", in: win1) as? NSView {
@@ -10259,11 +10304,11 @@ struct AgentWorkflowAgentSelectionTests {
 
             // --- Part 1 (#1 + #7 + #3): Overlapping paged runs do not crash; walk-back copy says "from a previous run"; 3-role Picker stays anchored on A ---
             let agentA = inst(701, room: roomA, name: "room-a · a", pluginID: "codex", dir: "/work/a")
-            let busyLatest = inst(702, room: roomB, name: "room-b · busy", pluginID: "claude-code", dir: "/work/b", readiness: .busy)
-            let agentB = inst(703, room: roomB, name: "room-b · b", pluginID: "claude-code", dir: "/work/b")
-            let agentT = inst(704, room: roomC, name: "room-c · t", pluginID: "codex", dir: "/work/c")
-            let agentX = inst(705, room: roomD, name: "room-d · x", pluginID: "codex", dir: "/work/d")
-            let agentY = inst(706, room: roomD, name: "room-d · y", pluginID: "claude-code", dir: "/work/d")
+            let busyLatest = inst(702, room: roomB, name: "room-b · busy", pluginID: "claude-code", dir: "/work/a", readiness: .busy)
+            let agentB = inst(703, room: roomB, name: "room-b · b", pluginID: "claude-code", dir: "/work/a")
+            let agentT = inst(704, room: roomC, name: "room-c · t", pluginID: "codex", dir: "/work/a")
+            let agentX = inst(705, room: roomD, name: "room-d · x", pluginID: "codex", dir: "/work/a")
+            let agentY = inst(706, room: roomD, name: "room-d · y", pluginID: "claude-code", dir: "/work/a")
 
             let rDev = UUID(), rRev = UUID(), rTest = UUID()
             let nDev = AgentWorkflowNode(name: "Dev", agentInstanceID: rDev)
@@ -10342,7 +10387,7 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: agentA.target,
                 navigation: nav,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agentA, busyLatest, agentB, agentT, agentX, agentY])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             winStart.orderBack(nil)
             defer { winStart.close() }
 
@@ -10375,14 +10420,14 @@ struct AgentWorkflowAgentSelectionTests {
             #expect(!requestedRunDefs.value.contains(xytRunID))
             winStart.close()
 
-            // --- Part 2 (#5): Room B contains saved B + ordinary D; Room C contains same-dir C -> rendered order is strictly B > C > D ---
+            // --- Part 2 (#5): Same-dir Room B contains saved B + ordinary D; Room C contains same-dir C -> rendered order is strictly B > C > D ---
             let pDev = UUID(), pRev = UUID()
             let pDevNode = AgentWorkflowNode(name: "Implement", agentInstanceID: pDev)
             let pRevNode = AgentWorkflowNode(name: "Review", agentInstanceID: pRev)
             let anchorA = inst(710, room: roomA, name: "room-a · dev", pluginID: "codex", dir: "/work/repo")
-            let savedB = inst(711, room: roomB, name: "room-b · saved-b", pluginID: "claude-code", dir: "/work/b")
-            let ordinaryDInRoomB = inst(712, room: roomB, name: "room-b · ordinary-d", pluginID: "codex", dir: "/work/b")
-            let sameDirCInRoomC = inst(713, room: roomC, name: "room-c · same-dir-c", pluginID: "codex", dir: "/work/repo")
+            let savedB = inst(711, room: roomB, name: "room-b · saved-b", pluginID: "claude-code", dir: "/work/repo")
+            let ordinaryDInRoomB = inst(712, room: roomB, name: "room-b · ordinary-d", pluginID: "codex", dir: "/work/repo")
+            let sameDirCInRoomC = inst(713, room: roomA, name: "room-a · same-session-c", pluginID: "codex", dir: "/work/repo")
 
             var savedBCD = AgentWorkflowDefinition(
                 name: "BCD Order",
@@ -10426,10 +10471,10 @@ struct AgentWorkflowAgentSelectionTests {
 
             // --- Part 3 (#6): Readiness transition (.busy -> .ready) with identical AgentIDs/occupancy/recentRuns re-syncs unmoved highlight to new #1 ---
             let partnerPaneUUID = UUID()
-            let partnerBusy = inst(720, room: roomD, paneUUID: partnerPaneUUID, name: "room-d · partner", pluginID: "codex", dir: "/work/d", readiness: .busy)
-            let partnerReady = inst(720, room: roomD, paneUUID: partnerPaneUUID, name: "room-d · partner", pluginID: "codex", dir: "/work/d", readiness: .ready)
-            let ordinaryReady = inst(721, room: roomC, name: "room-c · ordinary", pluginID: "codex", dir: "/work/c", readiness: .ready)
-            let secondOrdinaryReady = inst(722, room: roomC, name: "room-c · ordinary-2", pluginID: "codex", dir: "/work/c", readiness: .ready)
+            let partnerBusy = inst(720, room: roomD, paneUUID: partnerPaneUUID, name: "room-d · partner", pluginID: "codex", dir: "/work/repo", readiness: .busy)
+            let partnerReady = inst(720, room: roomD, paneUUID: partnerPaneUUID, name: "room-d · partner", pluginID: "codex", dir: "/work/repo", readiness: .ready)
+            let ordinaryReady = inst(721, room: roomC, name: "room-c · ordinary", pluginID: "codex", dir: "/work/repo", readiness: .ready)
+            let secondOrdinaryReady = inst(722, room: roomC, name: "room-c · ordinary-2", pluginID: "codex", dir: "/work/repo", readiness: .ready)
 
             let partnerRun = AgentWorkflowRecentRun(
                 runID: UUID(),
@@ -10685,7 +10730,7 @@ struct AgentWorkflowAgentSelectionTests {
                 preboundAgent: agentA.target,
                 navigation: nav,
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: allInstances)).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             win.orderBack(nil)
             defer { win.close() }
 

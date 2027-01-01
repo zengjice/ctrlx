@@ -237,7 +237,8 @@ struct AgentWorkflowNativeEventsTests {
         try #require(previous.status == .completed)
         let next = try await f.store.start(
             definitionID: f.run.definition.id, expectedRevision: f.run.definition.revision, requestID: UUID(),
-            now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600)
+            now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let written = try await f.store.update(runID: next.id) {
             let invocation = try $0.prepareInvocation(nodeID: f.invocation.nodeID, now: .now)
@@ -1900,7 +1901,7 @@ struct AgentWorkflowNativeEventsTests {
             draft.loop = .init(finalNodeID: repair.id, exitNodeID: summary.id)
         }
         let definition = try await store.saveDefinition(draft, expectedRevision: nil)
-        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let written = try await store.update(runID: run.id) {
             let invocation = try $0.prepareInvocation(nodeID: node.id, now: Date())
             try $0.beginWriting(invocationID: invocation.id, instance: instance, now: Date())
@@ -6063,7 +6064,8 @@ struct AgentWorkflowNativeEventsTests {
     private func startAnotherRun(_ f: Fixture) async throws -> AgentWorkflowRun {
         let run = try await f.store.start(
             definitionID: f.run.definition.id, expectedRevision: f.run.definition.revision, requestID: UUID(),
-            now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600)
+            now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         return try await f.store.update(runID: run.id) {
             let invocation = try $0.prepareInvocation(nodeID: run.definition.entryNodeID, now: Date())
@@ -6847,7 +6849,7 @@ struct AgentWorkflowNativeEventsTests {
             try draft.insertApproval(before: action.id)
         }
         let definition = try await store.saveDefinition(draft, expectedRevision: nil)
-        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let reason = AgentWorkflowRetryPolicyTests.streamResponseFailed
 
         _ = try await store.update(runID: run.id) { execution in
@@ -8618,7 +8620,8 @@ struct AgentWorkflowNativeEventsTests {
                 expectedRevision: def.revision,
                 requestID: UUID(),
                 now: now,
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             let transcriptA = directory.appendingPathComponent("a.jsonl")
             let transcriptB = directory.appendingPathComponent("b.jsonl")

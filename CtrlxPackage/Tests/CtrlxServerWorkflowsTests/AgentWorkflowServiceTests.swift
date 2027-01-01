@@ -16,7 +16,8 @@ struct AgentWorkflowServiceTests {
         defer { try? FileManager.default.removeItem(at: f.root) }
         let started = try await f.service.start(
             definitionID: f.definition.id, expectedRevision: f.definition.revision, requestID: UUID(),
-            authorizationExpiresAt: now.addingTimeInterval(3_600), initialInput: .init(text: "Run-specific task\nwith more context")
+            authorizationExpiresAt: now.addingTimeInterval(3_600), initialInput: .init(text: "Run-specific task\nwith more context"),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         _ = try await f.service.end(runID: started.id, expectedRevision: started.revision)
         var changed = f.definition
@@ -39,7 +40,7 @@ struct AgentWorkflowServiceTests {
         let clock = LockIsolated(Date(timeIntervalSince1970: 1_800_000_000))
         let f = try await fixture(clock: { clock.value })
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let run = try await f.service.start(definitionID: f.definition.id, expectedRevision: f.definition.revision, requestID: UUID(), authorizationExpiresAt: clock.value.addingTimeInterval(60))
+        let run = try await f.service.start(definitionID: f.definition.id, expectedRevision: f.definition.revision, requestID: UUID(), authorizationExpiresAt: clock.value.addingTimeInterval(60), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let paused = try await f.service.pause(runID: run.id, expectedRevision: run.revision)
         clock.withValue { $0 = $0.addingTimeInterval(120) }
         let scans = f.backend.scans, schedules = f.backend.scheduled.count
@@ -121,7 +122,8 @@ struct AgentWorkflowServiceTests {
     private func start(_ f: Fixture, id: UUID = UUID(), at date: Date? = nil) async throws -> AgentWorkflowRun {
         try await f.service.start(
             definitionID: f.definition.id, expectedRevision: f.definition.revision,
-            requestID: id, authorizationExpiresAt: (date ?? now).addingTimeInterval(3_600)
+            requestID: id, authorizationExpiresAt: (date ?? now).addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
     }
 
@@ -239,7 +241,7 @@ struct AgentWorkflowServiceTests {
             name: "Parallel", hostID: f.definition.hostID, nodes: [root] + agents,
             edges: agents.map { .init(source: root.id, target: $0.id) }, entryNodeID: root.id
         ), expectedRevision: nil)
-        let run = try await f.service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await f.service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         return try await f.store.update(runID: run.id) { execution in
             _ = try execution.prepareInvocation(nodeID: root.id, now: now)
             for node in agents {
@@ -970,7 +972,7 @@ struct AgentWorkflowServiceTests {
             name: "Parallel", hostID: f.definition.hostID, nodes: [root] + agents,
             edges: agents.map { .init(source: root.id, target: $0.id) }, entryNodeID: root.id
         ), expectedRevision: nil)
-        let run = try await f.service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await f.service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let failed = try await f.store.update(runID: run.id) { execution in
             _ = try execution.prepareInvocation(nodeID: root.id, now: now)
             for node in agents {
@@ -1034,7 +1036,7 @@ struct AgentWorkflowServiceTests {
         let reviewer = try #require(instances.first { $0.paneID == observed[1].paneID })
         let development = AgentWorkflowNode(name: "Developer", agentInstanceID: developer.id, completion: .explicit)
         let originalDefinition = try await f.service.save(.init(name: "Existing workflow", hostID: f.definition.hostID, nodes: [development], edges: [], entryNodeID: development.id), expectedRevision: nil)
-        let original = try await f.service.start(definitionID: originalDefinition.id, expectedRevision: originalDefinition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let original = try await f.service.start(definitionID: originalDefinition.id, expectedRevision: originalDefinition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let writing = try await f.store.update(runID: original.id) {
             let invocation = try $0.prepareInvocation(nodeID: development.id, now: now)
             try $0.beginWriting(invocationID: invocation.id, instance: developer, now: now)
@@ -1051,11 +1053,11 @@ struct AgentWorkflowServiceTests {
             return try await catalog.snapshot(refresh: true).map(AgentWorkflowObservation.init)
         }, schedule: { id in scheduled.withValue { $0.append(id) } }, now: { now })
         let id = UUID()
-        let started = try await service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: id, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let started = try await service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: id, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         #expect(started.id == id && started.status == .running)
         #expect(try await catalog.snapshot().first(where: { $0.matchesProcess(confirmed) })?.readiness == .unavailable)
         let count = scans.value
-        #expect(try await service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: id, authorizationExpiresAt: now.addingTimeInterval(3_600)) == started)
+        #expect(try await service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: id, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!) == started)
         #expect(scans.value == count && scheduled.value == [id])
         #expect(try await f.store.snapshot().runs.first(where: { $0.id == original.id })?.invocations.first?.nativeTurnID == "accepted-turn")
         await service.shutdown()
@@ -1090,7 +1092,8 @@ struct AgentWorkflowServiceTests {
             expectedRevision: f.definition.revision,
             requestID: id,
             authorizationExpiresAt: expires,
-            initialInput: input
+            initialInput: input,
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         #expect(run.definition.initialInput == input)
         #expect(try await f.store.snapshot().definitions == [f.definition])
@@ -1100,7 +1103,8 @@ struct AgentWorkflowServiceTests {
             expectedRevision: f.definition.revision,
             requestID: id,
             authorizationExpiresAt: expires,
-            initialInput: input
+            initialInput: input,
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         ) == run)
         await #expect(throws: AgentWorkflowError.self) {
             try await f.service.start(
@@ -1108,7 +1112,8 @@ struct AgentWorkflowServiceTests {
                 expectedRevision: f.definition.revision,
                 requestID: id,
                 authorizationExpiresAt: expires,
-                initialInput: .init(text: "A different task")
+                initialInput: .init(text: "A different task"),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
         }
         #expect(f.backend.scheduled == [id])
@@ -1205,7 +1210,8 @@ struct AgentWorkflowServiceTests {
         f.backend.observations[1].readiness = readiness
         let request = ManageAgentWorkflows(.start(
             definitionID: f.definition.id, expectedRevision: f.definition.revision,
-            requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600)
+            requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         ), expectedHostID: f.definition.hostID)
         let response = try await f.service.handle(request)
         let rejection = try #require(response.startRejection)
@@ -1522,5 +1528,99 @@ struct AgentWorkflowServiceTests {
         try await f.service.checkActiveRuns()
         #expect(try await f.store.snapshot().runs[0].status == .running)
         #expect(f.backend.scheduled.count == 4)
+    }
+
+    @Test("AC1 / D1 / D6: Idempotent requestID retry survives Room membership changes, and single-Host Room runs stay accessible to legacy Viewers while cross-Host runs remain gated")
+    func idempotentRetrySurvivesRoomMembershipDriftAndLegacyViewerGatingUsesActualCrossHost() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-wf-room-idemp-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostID = UUID()
+        let roomID = UUID()
+        let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
+        let backend = Backend()
+        let memberAllowed = LockIsolated(true)
+        let service = AgentWorkflowService(
+            store: store,
+            scan: { _ in try await backend.scan() },
+            schedule: { id in await MainActor.run { backend.scheduled.append(id) } },
+            verifyLocalRoomMembership: { targetRoom, members in
+                guard targetRoom == roomID, memberAllowed.value, !members.isEmpty else {
+                    throw AgentWorkflowError("All participating Agents must belong to Room \"ctrlx\".")
+                }
+                return "ctrlx"
+            },
+            roomDisplayName: { $0 == roomID ? "ctrlx" : nil },
+            now: { now }
+        )
+        let instances = try await service.refreshInstancesCatalog()
+        let nodes = instances.map { AgentWorkflowNode(name: $0.displayName, agentInstanceID: $0.id) }
+        let saved = try await service.save(
+            .init(
+                name: "Single Host Room Run",
+                hostID: hostID,
+                nodes: nodes,
+                edges: [.init(source: nodes[0].id, target: nodes[1].id)],
+                entryNodeID: nodes[0].id
+            ),
+            expectedRevision: nil
+        )
+
+        // Start succeeds with valid Room membership and snapshots roomName.
+        let requestID = UUID()
+        let started = try await service.start(
+            definitionID: saved.id,
+            expectedRevision: saved.revision,
+            requestID: requestID,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: roomID
+        )
+        #expect(started.roomID == roomID)
+        #expect(started.roomName == "ctrlx")
+        #expect(!started.isCrossHost)
+
+        // Even after Agent leaves the Room (verifyLocalRoomMembership now fails), retrying with the SAME requestID
+        // matches the already-committed run first instead of failing or creating a duplicate!
+        memberAllowed.withValue { $0 = false }
+        let retried = try await service.start(
+            definitionID: saved.id,
+            expectedRevision: saved.revision,
+            requestID: requestID,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: roomID
+        )
+        #expect(retried.id == started.id)
+        #expect(try await store.snapshot().runs.count == 1)
+
+        // A NEW requestID fails because membership is no longer valid (ungrouped / moved-out rejection).
+        await #expect(throws: AgentWorkflowStartRejection.self) {
+            _ = try await service.start(
+                definitionID: saved.id,
+                expectedRevision: saved.revision,
+                requestID: UUID(),
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: roomID
+            )
+        }
+
+        // Legacy Viewer (roomWorkflowVersion == nil) CAN inspect and control single-Host Room Runs (isCrossHost == false).
+        let legacyRuns = try await service.handle(
+            ManageAgentWorkflows(.runs(offset: 0), expectedHostID: hostID, roomWorkflowVersion: nil)
+        )
+        #expect(legacyRuns.runs?.items.map(\.id) == [started.id])
+        let legacyRunDetail = try await service.handle(
+            ManageAgentWorkflows(.run(started.id), expectedHostID: hostID, roomWorkflowVersion: nil)
+        )
+        #expect(legacyRunDetail.run?.summary.roomID == roomID)
+        let legacyPaused = try await service.handle(
+            ManageAgentWorkflows(.pause(started.id, expectedRevision: started.revision), expectedHostID: hostID, roomWorkflowVersion: nil)
+        )
+        #expect(legacyPaused.run?.summary.status == .paused)
+
+        // Manual resume rejects when one Agent changes directory while paused (AC3 / D2).
+        backend.observations[1].workingDirectory = "/work/.worktrees/other"
+        let pausedRev = try #require(legacyPaused.run?.summary.revision)
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await service.resume(runID: started.id, expectedRevision: pausedRev)
+        }
     }
 }

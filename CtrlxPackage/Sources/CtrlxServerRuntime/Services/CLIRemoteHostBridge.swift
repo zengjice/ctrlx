@@ -577,6 +577,7 @@
                     supportsDirectoryGuard: transport.state?.supportsWorkflowDirectoryGuard == true,
                     supportsRoomWorkflows: transport.state?.roomWorkflowProtocolVersion == AgentWorkflowWire.roomWorkflowVersion,
                     supportsWorkflowEnhancements: transport.state?.supportsWorkflowEnhancements == true,
+                    supportsRequiredStartRoomID: transport.state?.supportsRequiredStartRoomID == true,
                     remoteHomeDirectory: transport.state?.homeDirectory
                 )
                 if var result = response.result {

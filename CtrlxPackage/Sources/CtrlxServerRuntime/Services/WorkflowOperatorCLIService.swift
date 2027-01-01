@@ -14,9 +14,6 @@
         package let rejection: AgentWorkflowStartRejection
 
         package var message: String {
-            if rejection.directoryMismatch != nil {
-                return "\(rejection.message) Pass --allow-directory-mismatch to confirm this run."
-            }
             guard !rejection.conflicts.isEmpty else {
                 return rejection.message
             }
@@ -92,6 +89,7 @@
             supportsDirectoryGuard: Bool = true,
             supportsRoomWorkflows: Bool = true,
             supportsWorkflowEnhancements: Bool = true,
+            supportsRequiredStartRoomID: Bool = true,
             remoteHomeDirectory: String? = nil,
             openAttachmentStream: @escaping (String, Int) throws -> FilesCLIService.UploadStream = FilesCLIService.openRegularUploadStream
         ) async -> JSONRPCResponse {
@@ -108,6 +106,7 @@
                     supportsDirectoryGuard: supportsDirectoryGuard,
                     supportsRoomWorkflows: supportsRoomWorkflows,
                     supportsWorkflowEnhancements: supportsWorkflowEnhancements,
+                    supportsRequiredStartRoomID: supportsRequiredStartRoomID,
                     remoteHomeDirectory: remoteHomeDirectory,
                     openAttachmentStream: openAttachmentStream
                 )
@@ -141,11 +140,29 @@
             supportsDirectoryGuard: Bool,
             supportsRoomWorkflows: Bool,
             supportsWorkflowEnhancements: Bool,
+            supportsRequiredStartRoomID: Bool,
             remoteHomeDirectory: String?,
             openAttachmentStream: (String, Int) throws -> FilesCLIService.UploadStream
         ) async throws -> [String: JSONValue] {
             let p = request.params
             let roomVersion: Int? = supportsRoomWorkflows ? AgentWorkflowWire.roomWorkflowVersion : nil
+            let enhancementsVersion: Int? = supportsWorkflowEnhancements ? AgentWorkflowWire.enhancementsVersion : nil
+
+            func send(
+                _ operation: ManageAgentWorkflows.Operation,
+                expectedHostID: UUID? = nil,
+                operatorName: String = "CLI"
+            ) async throws -> AgentWorkflowResponse {
+                try await perform(
+                    ManageAgentWorkflows(
+                        operation,
+                        expectedHostID: expectedHostID,
+                        roomWorkflowVersion: roomVersion,
+                        workflowEnhancementsVersion: enhancementsVersion
+                    ),
+                    operatorName
+                )
+            }
 
             func expectedMutationHostID() async throws -> UUID {
                 if let explicit = try optionalUUID(p, "expected_host_id") {
@@ -172,9 +189,8 @@
                 if let workingDirectory, workingDirectory.isEmpty {
                     throw APIError.invalidParams("working_directory must be nonempty.")
                 }
-                let response = try await perform(
-                    .init(.launchCatalog(pluginID: pluginID, providerID: providerID, refresh: refresh, workingDirectory: workingDirectory)),
-                    "CLI"
+                let response = try await send(
+                    .launchCatalog(pluginID: pluginID, providerID: providerID, refresh: refresh, workingDirectory: workingDirectory)
                 )
                 return try encodeResponse(response)
 
@@ -191,10 +207,14 @@
                 }
                 let hasFilter = (query?.isEmpty == false) || (tag?.isEmpty == false) || limit != nil
                 if !hasFilter {
-                    let response = try await perform(.init(.definitions(offset: offset)), "CLI")
+                    let response = try await send(.definitions(offset: offset))
                     return try encodeResponse(response)
                 }
-                let (allDefs, hostID) = try await fetchAllDefinitions(perform: perform)
+                let (allDefs, hostID) = try await fetchAllDefinitions(
+                    perform: perform,
+                    roomWorkflowVersion: roomVersion,
+                    workflowEnhancementsVersion: enhancementsVersion
+                )
                 let filtered = allDefs.filter { def in
                     let matchesQuery: Bool = if let query, !query.isEmpty {
                         def.name.localizedStandardContains(query)
@@ -221,25 +241,34 @@
 
             case "workflow.show":
                 let id = try requireUUID(p, "id")
-                let response = try await perform(.init(.definition(id)), "CLI")
+                let response = try await send(.definition(id))
                 return try encodeResponse(response)
 
             case "workflow.runs":
                 let offset = p["offset"]?.intValue ?? 0
                 let limit = p["limit"]?.intValue
                 let defFilter = try optionalUUID(p, "definition_id")
+                let roomFilter = try optionalUUID(p, "room_id")
                 guard offset >= 0 else {
                     throw APIError.invalidParams("offset must be >= 0.")
                 }
                 if let limit, limit < 1 {
                     throw APIError.invalidParams("limit must be >= 1.")
                 }
-                if defFilter == nil && limit == nil {
-                    let response = try await perform(.init(.runs(offset: offset)), "CLI")
+                if defFilter == nil && roomFilter == nil && limit == nil {
+                    let response = try await send(.runs(offset: offset))
                     return try encodeResponse(response)
                 }
-                let (allRuns, hostID) = try await fetchAllRuns(perform: perform)
-                let filtered = defFilter.map { id in allRuns.filter { $0.definitionID == id } } ?? allRuns
+                let (allRuns, hostID) = try await fetchAllRuns(
+                    perform: perform,
+                    roomWorkflowVersion: roomVersion,
+                    workflowEnhancementsVersion: enhancementsVersion
+                )
+                let filtered = allRuns.filter { run in
+                    let matchesDef = defFilter == nil || run.definitionID == defFilter
+                    let matchesRoom = roomFilter == nil || run.roomID == roomFilter
+                    return matchesDef && matchesRoom
+                }
                 let pageStart = min(offset, filtered.count)
                 let effectiveLimit = limit ?? filtered.count
                 let pageEnd = min(pageStart + effectiveLimit, filtered.count)
@@ -251,13 +280,13 @@
 
             case "workflow.run":
                 let id = try requireUUID(p, "id")
-                let response = try await perform(.init(.run(id)), "CLI")
+                let response = try await send(.run(id))
                 return try encodeResponse(response)
 
             case "workflow.invocations":
                 let runID = try requireUUID(p, "run_id")
                 let offset = p["offset"]?.intValue ?? 0
-                let response = try await perform(.init(.invocations(runID: runID, offset: offset)), "CLI")
+                let response = try await send(.invocations(runID: runID, offset: offset))
                 return try encodeResponse(response)
 
             case "workflow.text":
@@ -268,32 +297,31 @@
                     throw APIError.invalidParams("part must be 'input' or 'result'.")
                 }
                 let offset = p["offset"]?.intValue ?? 0
-                let response = try await perform(
-                    .init(.text(runID: runID, invocationID: invocationID, part: part, offset: offset)),
-                    "CLI"
-                )
+                let response = try await send(.text(runID: runID, invocationID: invocationID, part: part, offset: offset))
                 return try encodeResponse(response)
 
             case "workflow.approvals":
                 var pending: [JSONValue] = []
                 if let runFilter = try optionalUUID(p, "run_id") {
-                    let runResp = try await perform(.init(.run(runFilter)), "CLI")
+                    let runResp = try await send(.run(runFilter))
                     if let state = runResp.run, let approvalID = state.summary.pendingApprovalID {
-                        let proposal = try? await perform(
-                            .init(.text(runID: state.summary.id, invocationID: approvalID, part: .input, offset: 0)),
-                            "CLI"
+                        let proposal = try? await send(
+                            .text(runID: state.summary.id, invocationID: approvalID, part: .input, offset: 0)
                         ).text?.text
                         pending.append(.object(buildApprovalRecord(state: state, invocationID: approvalID, proposalText: proposal)))
                     }
                 } else {
-                    let (allRuns, _) = try await fetchAllRuns(perform: perform)
+                    let (allRuns, _) = try await fetchAllRuns(
+                        perform: perform,
+                        roomWorkflowVersion: roomVersion,
+                        workflowEnhancementsVersion: enhancementsVersion
+                    )
                     for run in allRuns {
                         guard let approvalID = run.pendingApprovalID else { continue }
-                        let runResp = try await perform(.init(.run(run.id)), "CLI")
+                        let runResp = try await send(.run(run.id))
                         guard let state = runResp.run else { continue }
-                        let proposal = try? await perform(
-                            .init(.text(runID: run.id, invocationID: approvalID, part: .input, offset: 0)),
-                            "CLI"
+                        let proposal = try? await send(
+                            .text(runID: run.id, invocationID: approvalID, part: .input, offset: 0)
                         ).text?.text
                         pending.append(.object(buildApprovalRecord(state: state, invocationID: approvalID, proposalText: proposal)))
                     }
@@ -306,7 +334,7 @@
                 if let explicit = try optionalUUID(p, "invocation_id") {
                     invocationID = explicit
                 } else {
-                    let runResp = try await perform(.init(.run(runID)), "CLI")
+                    let runResp = try await send(.run(runID))
                     let candidates = runResp.backgroundResultInvocationIDs ?? []
                     guard candidates.count == 1, let only = candidates.first else {
                         if candidates.isEmpty {
@@ -317,10 +345,7 @@
                     invocationID = only
                 }
                 let offset = p["offset"]?.intValue ?? 0
-                let response = try await perform(
-                    .init(.backgroundResult(runID: runID, invocationID: invocationID, offset: offset)),
-                    "CLI"
-                )
+                let response = try await send(.backgroundResult(runID: runID, invocationID: invocationID, offset: offset))
                 return try encodeResponse(response)
 
             case "workflow.validate":
@@ -382,9 +407,9 @@
                     try AgentWorkflowWire.validate(definition)
                 }
                 let hostID = try await expectedMutationHostID()
-                let response = try await perform(
-                    .init(.save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory), expectedHostID: hostID, roomWorkflowVersion: roomVersion),
-                    "CLI"
+                let response = try await send(
+                    .save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory),
+                    expectedHostID: hostID
                 )
                 return try encodeResponse(response)
 
@@ -395,10 +420,7 @@
                     throw APIError.invalidParams("revision >= 1 is required.")
                 }
                 let hostID = try await expectedMutationHostID()
-                let response = try await perform(
-                    .init(.deleteDefinition(id, expectedRevision: revision), expectedHostID: hostID),
-                    "CLI"
-                )
+                let response = try await send(.deleteDefinition(id, expectedRevision: revision), expectedHostID: hostID)
                 return try encodeResponse(response)
 
             case "workflow.start":
@@ -429,22 +451,22 @@
                 } else {
                     notifyOnCompletion = nil
                 }
-                let allowDirectoryMismatch: Bool?
                 if let rawAllow = p["allow_directory_mismatch"], rawAllow != .null {
                     guard let value = rawAllow.boolValue else {
                         throw APIError.invalidParams("allow_directory_mismatch must be a boolean.")
                     }
-                    guard supportsDirectoryGuard else {
-                        let target = hostLabel ?? "remote Host"
+                    if value {
+                        throw APIError.invalidParams("Workflow Agents must share the same working directory on each Host. --allow-directory-mismatch is no longer supported.")
+                    }
+                    if !supportsDirectoryGuard {
+                        let target = hostLabel ?? "This remote Host"
                         throw CLIRemoteHostBridge.BridgeError(
                             code: "unsupported_on_remote_host",
-                            message: "Per-run --allow-directory-mismatch on workflow start is not supported by '\(target)'. Update CtrlX on that Mac."
+                            message: "\(target) is running an older version of CtrlX that does not support workflow directory guard options. Update CtrlX on \(target) and try again."
                         )
                     }
-                    allowDirectoryMismatch = value ? true : nil
-                } else {
-                    allowDirectoryMismatch = nil
                 }
+                let allowDirectoryMismatch: Bool? = nil
                 let presetOptions: AgentWorkflowPresetOptions?
                 if let rawPresetOptions = p["preset_options"], rawPresetOptions != .null {
                     let decoded = try rawPresetOptions.decode(AgentWorkflowPresetOptions.self)
@@ -476,18 +498,18 @@
                     presetOptions = built.isEmpty ? nil : built
                 }
                 let startRoomID = try optionalUUID(p, "room_id")
-                if startRoomID != nil, !supportsRoomWorkflows {
+                if startRoomID != nil, !supportsRoomWorkflows || !supportsWorkflowEnhancements {
                     let target = hostLabel ?? "remote Host"
                     throw CLIRemoteHostBridge.BridgeError(
                         code: "unsupported_on_remote_host",
                         message: "Start-time --room-id is not supported by '\(target)'. Update CtrlX on that Mac."
                     )
                 }
-                if presetOptions != nil || startRoomID != nil, !supportsWorkflowEnhancements {
+                if presetOptions != nil, !supportsWorkflowEnhancements {
                     let target = hostLabel ?? "remote Host"
                     throw CLIRemoteHostBridge.BridgeError(
                         code: "unsupported_on_remote_host",
-                        message: "Built-in workflow preset options and --room-id are not supported by '\(target)'. Update CtrlX on that Mac."
+                        message: "Built-in workflow preset options are not supported by '\(target)'. Update CtrlX on that Mac."
                     )
                 }
                 var initialInput: AgentWorkflowInput? = try p["initial_input"].map { try $0.decode(AgentWorkflowInput.self) }
@@ -575,10 +597,16 @@
                         message: "Workflow auto-create Fork and auto-recycle are not supported by '\(target)'. Update CtrlX on that Mac."
                     )
                 }
+                if startRoomID == nil, !supportsRequiredStartRoomID {
+                    let target = hostLabel ?? "remote Host"
+                    throw APIError.invalidParams(
+                        "room_id is required to start a workflow run on '\(target)'. Update CtrlX on that Mac to replay legacy room-less starts safely, or inspect an existing run with workflow.run."
+                    )
+                }
                 if !supportsDirectoryGuard {
                     let alreadyStarted: Bool
                     do {
-                        alreadyStarted = try await perform(.init(.run(requestID)), "CLI").run != nil
+                        alreadyStarted = try await send(.run(requestID)).run != nil
                     } catch {
                         if error.localizedDescription == "This workflow run no longer exists." {
                             alreadyStarted = false
@@ -589,7 +617,7 @@
                     if !alreadyStarted {
                         let savedDef: AgentWorkflowDefinition?
                         do {
-                            savedDef = try await perform(.init(.definition(id)), "CLI").definition
+                            savedDef = try await send(.definition(id)).definition
                         } catch {
                             if error.localizedDescription == "This workflow configuration no longer exists." {
                                 savedDef = nil
@@ -598,14 +626,14 @@
                             }
                         }
                         if let savedDef, savedDef.revision == revision {
-                            let effective = try savedDef.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
+                            let effective = try savedDef.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs, allowsCrossHost: true)
                             let needsDirectoryCheck = effective.normalizedWorkingDirectoryInput != nil
-                                || (AgentWorkflowDirectoryCheck.isStrictScenario(effective.template?.scenarioID) && effective.agentInstanceIDs.count > 1)
+                                || effective.agentInstanceIDs.count > 1
                             if needsDirectoryCheck {
                                 var remoteInstances: [AgentWorkflowInstance] = []
                                 var offset = 0
                                 while true {
-                                    guard let page = try await perform(.init(.catalog(offset: offset)), "CLI").instances else {
+                                    guard let page = try await send(.catalog(offset: offset)).instances else {
                                         throw CLIRemoteHostBridge.BridgeError(
                                             code: "remote_host_error",
                                             message: "Remote Host did not return Agent directory data required to verify workflow directories."
@@ -629,7 +657,7 @@
                                         && (spec.destination == .existingRoom || spec.destination == .followBoundRole)
                                 }
                                 if needsRoomDirs {
-                                    guard let catalog = try await perform(.init(.launchCatalog(pluginID: nil, providerID: nil, refresh: true)), "CLI").launchCatalog else {
+                                    guard let catalog = try await send(.launchCatalog(pluginID: nil, providerID: nil, refresh: true)).launchCatalog else {
                                         throw CLIRemoteHostBridge.BridgeError(
                                             code: "remote_host_error",
                                             message: "Remote Host did not return Room directory data required to verify workflow directories."
@@ -655,7 +683,7 @@
                                         message: "\(check.rejectionMessage()) Update CtrlX on '\(target)' or choose Agents in the same directory."
                                     )
                                 }
-                                if check.hasUnresolvedRoles {
+                                if check.requiresUnresolvedDirectoryVerification {
                                     let target = hostLabel ?? "remote Host"
                                     throw CLIRemoteHostBridge.BridgeError(
                                         code: "remote_host_error",
@@ -667,8 +695,8 @@
                     }
                 }
                 let hostID = try await expectedMutationHostID()
-                let response = try await perform(
-                    .init(.start(
+                let response = try await send(
+                    .start(
                         definitionID: id,
                         expectedRevision: revision,
                         requestID: requestID,
@@ -681,8 +709,8 @@
                         allowDirectoryMismatch: allowDirectoryMismatch,
                         presetOptions: presetOptions,
                         startRoomID: startRoomID
-                    ), expectedHostID: hostID, roomWorkflowVersion: roomVersion),
-                    "CLI"
+                    ),
+                    expectedHostID: hostID
                 )
                 if let rejection = response.startRejection {
                     throw WorkflowStartRejectedError(rejection: rejection)
@@ -696,7 +724,7 @@
                     throw APIError.invalidParams("revision >= 1 is required.")
                 }
                 let hostID = try await expectedMutationHostID()
-                let response = try await perform(.init(.pause(id, expectedRevision: revision), expectedHostID: hostID), "CLI")
+                let response = try await send(.pause(id, expectedRevision: revision), expectedHostID: hostID)
                 return try encodeResponse(response)
 
             case "workflow.resume":
@@ -711,15 +739,15 @@
                     guard let expiresAt = ISO8601DateFormatter().date(from: expiresRaw) else {
                         throw APIError.invalidParams("expires_at must be an ISO-8601 timestamp.")
                     }
-                    let response = try await perform(
-                        .init(.renewAndResume(id, expectedRevision: revision, roundLimit: roundLimit, authorizationExpiresAt: expiresAt), expectedHostID: hostID),
-                        "CLI"
+                    let response = try await send(
+                        .renewAndResume(id, expectedRevision: revision, roundLimit: roundLimit, authorizationExpiresAt: expiresAt),
+                        expectedHostID: hostID
                     )
                     return try encodeResponse(response)
                 }
-                let response = try await perform(
-                    .init(.resume(id, expectedRevision: revision, roundLimit: roundLimit), expectedHostID: hostID),
-                    "CLI"
+                let response = try await send(
+                    .resume(id, expectedRevision: revision, roundLimit: roundLimit),
+                    expectedHostID: hostID
                 )
                 return try encodeResponse(response)
 
@@ -735,9 +763,9 @@
                     throw APIError.invalidParams("expires_at must be an ISO-8601 timestamp.")
                 }
                 let hostID = try await expectedMutationHostID()
-                let response = try await perform(
-                    .init(.renewAndResume(id, expectedRevision: revision, roundLimit: p["round_limit"]?.intValue, authorizationExpiresAt: expiresAt), expectedHostID: hostID),
-                    "CLI"
+                let response = try await send(
+                    .renewAndResume(id, expectedRevision: revision, roundLimit: p["round_limit"]?.intValue, authorizationExpiresAt: expiresAt),
+                    expectedHostID: hostID
                 )
                 return try encodeResponse(response)
 
@@ -754,7 +782,7 @@
                     var awaiting: [UUID] = []
                     var offset = 0
                     while true {
-                        let pageResp = try await perform(.init(.invocations(runID: runID, offset: offset)), "CLI")
+                        let pageResp = try await send(.invocations(runID: runID, offset: offset))
                         guard let page = pageResp.invocations else { break }
                         for inv in page.items where inv.awaitingStepCompletion {
                             awaiting.append(inv.id)
@@ -771,9 +799,9 @@
                     invocationID = only
                 }
                 let hostID = try await expectedMutationHostID()
-                let response = try await perform(
-                    .init(.remindStep(runID: runID, invocationID: invocationID, expectedRevision: revision), expectedHostID: hostID),
-                    "CLI"
+                let response = try await send(
+                    .remindStep(runID: runID, invocationID: invocationID, expectedRevision: revision),
+                    expectedHostID: hostID
                 )
                 return try encodeResponse(response)
 
@@ -784,7 +812,7 @@
                     throw APIError.invalidParams("revision >= 1 is required.")
                 }
                 let hostID = try await expectedMutationHostID()
-                let response = try await perform(.init(.end(id, expectedRevision: revision), expectedHostID: hostID), "CLI")
+                let response = try await send(.end(id, expectedRevision: revision), expectedHostID: hostID)
                 return try encodeResponse(response)
 
             case "workflow.delete_run":
@@ -795,7 +823,7 @@
                     guard explicit >= 1 else { throw APIError.invalidParams("revision >= 1 is required.") }
                     revision = explicit
                 } else {
-                    let runResp = try await perform(.init(.run(id)), "CLI")
+                    let runResp = try await send(.run(id))
                     guard let summary = runResp.run?.summary else {
                         throw APIError.notFound("Workflow run \(id.uuidString) not found.")
                     }
@@ -805,7 +833,7 @@
                     revision = summary.revision
                 }
                 let hostID = try await expectedMutationHostID()
-                let response = try await perform(.init(.deleteRun(id, expectedRevision: revision), expectedHostID: hostID), "CLI")
+                let response = try await send(.deleteRun(id, expectedRevision: revision), expectedHostID: hostID)
                 return try encodeResponse(response)
 
             case "workflow.accept_background":
@@ -820,7 +848,7 @@
                 if let explicit = try optionalUUID(p, "invocation_id") {
                     invocationID = explicit
                 } else {
-                    let runResp = try await perform(.init(.run(runID)), "CLI")
+                    let runResp = try await send(.run(runID))
                     let candidates = runResp.backgroundResultInvocationIDs ?? []
                     guard candidates.count == 1, let only = candidates.first else {
                         if candidates.isEmpty {
@@ -849,8 +877,8 @@
                     throw APIError.invalidParams("confirmed_unrequested_completion must be a boolean.")
                 }
                 let hostID = try await expectedMutationHostID()
-                let response = try await perform(
-                    .init(.acceptBackgroundResult(
+                let response = try await send(
+                    .acceptBackgroundResult(
                         runID: runID,
                         invocationID: invocationID,
                         expectedRevision: revision,
@@ -859,8 +887,8 @@
                         confirmedLiveProcess: confirmedLiveProcess,
                         confirmedLaterConversation: confirmedLaterConversation,
                         confirmedUnrequestedCompletion: confirmedUnrequestedCompletion
-                    ), expectedHostID: hostID),
-                    "CLI"
+                    ),
+                    expectedHostID: hostID
                 )
                 return try encodeResponse(response)
 
@@ -883,7 +911,7 @@
                 // Read the current run + proposal BEFORE showing the Tier 3B confirmation
                 // dialog so the human reviewer sees the exact target, action, verification
                 // state, and proposal content, and stale proposals fail before prompting.
-                let runResp = try await perform(.init(.run(runID)), "CLI")
+                let runResp = try await send(.run(runID))
                 guard let runState = runResp.run else {
                     throw APIError.notFound("Workflow run '\(runID.uuidString)' not found.")
                 }
@@ -895,9 +923,8 @@
                     approval.approved == nil else {
                     throw AgentWorkflowError("The approval changed. Reload the workflow before deciding.")
                 }
-                let proposalText = try? await perform(
-                    .init(.text(runID: runID, invocationID: invocationID, part: .input, offset: 0)),
-                    "CLI"
+                let proposalText = try? await send(
+                    .text(runID: runID, invocationID: invocationID, part: .input, offset: 0)
                 ).text?.text
                 let verb = approve ? "Approve" : "Reject"
                 let message = buildApprovalPromptMessage(
@@ -925,9 +952,10 @@
                 } else {
                     operatorName = "CLI Operator"
                 }
-                let response = try await perform(
-                    .init(.decideApproval(runID: runID, invocationID: invocationID, expectedRevision: revision, approve: approve), expectedHostID: hostID),
-                    operatorName
+                let response = try await send(
+                    .decideApproval(runID: runID, invocationID: invocationID, expectedRevision: revision, approve: approve),
+                    expectedHostID: hostID,
+                    operatorName: operatorName
                 )
                 return try encodeResponse(response)
 
@@ -1091,14 +1119,23 @@
         // MARK: - Pagination & Approval Inspection Helpers
 
         package static func fetchAllDefinitions(
-            perform: @escaping @MainActor (ManageAgentWorkflows, String) async throws -> AgentWorkflowResponse
+            perform: @escaping @MainActor (ManageAgentWorkflows, String) async throws -> AgentWorkflowResponse,
+            roomWorkflowVersion: Int? = AgentWorkflowWire.roomWorkflowVersion,
+            workflowEnhancementsVersion: Int? = AgentWorkflowWire.enhancementsVersion
         ) async throws -> (items: [AgentWorkflowDefinitionSummary], hostID: UUID) {
             var all: [AgentWorkflowDefinitionSummary] = []
             var offset = 0
             var resolvedHostID: UUID?
             var seenOffsets = Set<Int>()
             while seenOffsets.insert(offset).inserted {
-                let resp = try await perform(.init(.definitions(offset: offset)), "CLI")
+                let resp = try await perform(
+                    .init(
+                        .definitions(offset: offset),
+                        roomWorkflowVersion: roomWorkflowVersion,
+                        workflowEnhancementsVersion: workflowEnhancementsVersion
+                    ),
+                    "CLI"
+                )
                 resolvedHostID = resp.hostID
                 if let page = resp.definitions {
                     all.append(contentsOf: page.items)
@@ -1116,14 +1153,23 @@
         }
 
         package static func fetchAllRuns(
-            perform: @escaping @MainActor (ManageAgentWorkflows, String) async throws -> AgentWorkflowResponse
+            perform: @escaping @MainActor (ManageAgentWorkflows, String) async throws -> AgentWorkflowResponse,
+            roomWorkflowVersion: Int? = AgentWorkflowWire.roomWorkflowVersion,
+            workflowEnhancementsVersion: Int? = AgentWorkflowWire.enhancementsVersion
         ) async throws -> (items: [AgentWorkflowRunSummary], hostID: UUID) {
             var all: [AgentWorkflowRunSummary] = []
             var offset = 0
             var resolvedHostID: UUID?
             var seenOffsets = Set<Int>()
             while seenOffsets.insert(offset).inserted {
-                let resp = try await perform(.init(.runs(offset: offset)), "CLI")
+                let resp = try await perform(
+                    .init(
+                        .runs(offset: offset),
+                        roomWorkflowVersion: roomWorkflowVersion,
+                        workflowEnhancementsVersion: workflowEnhancementsVersion
+                    ),
+                    "CLI"
+                )
                 resolvedHostID = resp.hostID
                 if let page = resp.runs {
                     all.append(contentsOf: page.items)

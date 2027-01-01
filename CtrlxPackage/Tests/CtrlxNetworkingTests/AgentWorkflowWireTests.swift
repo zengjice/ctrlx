@@ -992,7 +992,23 @@ struct AgentWorkflowWireTests {
         // Single-Host definition without legacy projectID continues to decode cleanly.
         let decodedValid = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: encoded)
         #expect(decodedValid.id == valid.id)
-        #expect(decodedValid.roomID == nil)
+        #expect(decodedValid.legacyRoomID == nil)
+
+        // Legacy v18 definition JSON with `"roomID"` decodes `legacyRoomID` for migration, never re-encodes `"roomID"`,
+        // and `strippingLegacyRoomOwnership()` strips remote-Host bindings while preserving graph & local bindings.
+        let legacyRoomID = UUID()
+        var withLegacyRoom = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        withLegacyRoom["roomID"] = legacyRoomID.uuidString
+        let legacyRoomData = try JSONSerialization.data(withJSONObject: withLegacyRoom)
+        let decodedLegacyRoom = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: legacyRoomData)
+        #expect(decodedLegacyRoom.legacyRoomID == legacyRoomID)
+        let reencoded = try JSONEncoder().encode(decodedLegacyRoom)
+        let reencodedObj = try #require(try JSONSerialization.jsonObject(with: reencoded) as? [String: Any])
+        #expect(reencodedObj["roomID"] == nil)
+
+        let stripped = decodedLegacyRoom.strippingLegacyRoomOwnership()
+        #expect(stripped.legacyRoomID == nil)
+        #expect(stripped.nodes == valid.nodes)
     }
 
     @Test("ManageRoomNotes.workspaceSourceKey/pinExternalWorkspaceSource (#11) and close guard fields (#2/#3) round-trip and stay backwards-compatible")

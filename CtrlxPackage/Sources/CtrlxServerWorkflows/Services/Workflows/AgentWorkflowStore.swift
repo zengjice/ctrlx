@@ -376,7 +376,7 @@ package struct AgentWorkflowPendingRecycle: Codable, Equatable, Sendable {
 }
 
 package struct AgentWorkflowArchive: Codable, Equatable, Sendable {
-    package static let currentSchemaVersion = 18
+    package static let currentSchemaVersion = 19
     package var schemaVersion = Self.currentSchemaVersion
     package let hostID: UUID
     package var definitions: [AgentWorkflowDefinition] = []
@@ -411,13 +411,12 @@ package struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     }
 
     /// Resolves a start-time definition, expanding built-in preset options and
-    /// optional start-time Room scope without mutating any built-in definition (D5/D6).
-    package func resolvedStartDefinition(
+    /// requiring a non-nil start-time Room ID for ALL workflow runs (D1).
+    package func resolvedDefinition(
         id: UUID,
         expectedRevision: Int,
-        presetOptions: AgentWorkflowPresetOptions?,
-        startRoomID: UUID?
-    ) throws -> (definition: AgentWorkflowDefinition, normalizedPresetOptions: AgentWorkflowPresetOptions?, normalizedStartRoomID: UUID?) {
+        presetOptions: AgentWorkflowPresetOptions?
+    ) throws -> (definition: AgentWorkflowDefinition, normalizedPresetOptions: AgentWorkflowPresetOptions?) {
         guard let base = definition(id: id), base.revision == expectedRevision else {
             throw AgentWorkflowError("The workflow changed. Reload before starting.")
         }
@@ -426,19 +425,30 @@ package struct AgentWorkflowArchive: Codable, Equatable, Sendable {
                 throw AgentWorkflowError("This built-in workflow configuration is unavailable.")
             }
             let normalizedOptions = try presetOptions?.normalized(for: scenario)
-            var expanded = try scenario.builtInDefinition(hostID: hostID, options: normalizedOptions)
-            if let startRoomID {
-                expanded.roomID = startRoomID
-            }
-            return (expanded, normalizedOptions, startRoomID)
+            let expanded = try scenario.builtInDefinition(hostID: hostID, options: normalizedOptions)
+            return (expanded, normalizedOptions)
         }
         if let presetOptions, !presetOptions.isEmpty {
             throw AgentWorkflowError("Preset options are only supported for built-in workflow configurations.")
         }
-        if startRoomID != nil {
-            throw AgentWorkflowError("Start-time Room selection is only supported for built-in workflow configurations.")
+        return (base, nil)
+    }
+
+    package func resolvedStartDefinition(
+        id: UUID,
+        expectedRevision: Int,
+        presetOptions: AgentWorkflowPresetOptions?,
+        startRoomID: UUID?
+    ) throws -> (definition: AgentWorkflowDefinition, normalizedPresetOptions: AgentWorkflowPresetOptions?, normalizedStartRoomID: UUID) {
+        let resolved = try resolvedDefinition(
+            id: id,
+            expectedRevision: expectedRevision,
+            presetOptions: presetOptions
+        )
+        guard let startRoomID else {
+            throw AgentWorkflowStartRejection("Choose a Room before starting this workflow.")
         }
-        return (base, nil, nil)
+        return (resolved.definition, resolved.normalizedPresetOptions, startRoomID)
     }
 
     package var attachments: [AgentWorkflowAttachment]?
@@ -1927,13 +1937,16 @@ package actor AgentWorkflowStore {
         for index in updated.runs.indices where !updated.runs[index].status.isTerminal && updated.runs[index].status != .paused {
             var execution = try AgentWorkflowExecution(validating: updated.runs[index])
             do {
-                let effectiveInstances = execution.run.definition.roomID != nil ? updated.allInstances : updated.instances
+                let isCrossHost = execution.run.isCrossHost
+                let effectiveInstances = isCrossHost ? updated.allInstances : updated.instances
                 if let saved = resumedInputs[execution.run.id] {
                     try validateAutomaticInputs(saved.inputs, in: execution.run, instances: effectiveInstances)
                 }
                 try execution.refreshBindings(
                     instances: effectiveInstances,
-                    scopedHostIDs: execution.run.definition.roomID != nil ? [hostID] : nil
+                    scopedHostIDs: isCrossHost ? [hostID] : nil,
+                    hostHomeDirectory: cachedHostHomeDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path,
+                    homeDirectoriesByHostID: cachedRemoteHomeDirectoriesByHost
                 )
                 for call in execution.run.invocations where call.round == execution.run.round && call.status == .running {
                     guard
@@ -1961,6 +1974,20 @@ package actor AgentWorkflowStore {
     /// Tracks which remote `AgentID`s were last observed for each `(hostID, roomID)`
     /// partition so reconciling Room `P` on Host B never wipes Room `Q`'s instances (#9).
     private var remoteRoomAgentIDs: [UUID: [UUID: Set<AgentID>]] = [:]
+    private var cachedHostHomeDirectory: String?
+    private var cachedRemoteHomeDirectoriesByHost: [UUID: String] = [:]
+
+    package func cachedHomeDirectories() -> (local: String?, remote: [UUID: String]) {
+        (cachedHostHomeDirectory, cachedRemoteHomeDirectoriesByHost)
+    }
+
+    package func recordRemoteHomeDirectory(_ homeDirectory: String?, for remoteHostID: UUID) {
+        guard
+            remoteHostID != hostID,
+            let trimmed = homeDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !trimmed.isEmpty else { return }
+        cachedRemoteHomeDirectoriesByHost[remoteHostID] = trimmed
+    }
 
     /// Reconciles fresh catalog instances received from a remote Participant Host
     /// for cross-Host Room workflows without affecting local Host instances or
@@ -1970,11 +1997,13 @@ package actor AgentWorkflowStore {
         hostID remoteHostID: UUID,
         roomID: UUID? = nil,
         instances remoteInstances: [AgentWorkflowInstance],
-        scopedAgentIDs: Set<AgentID>? = nil
+        scopedAgentIDs: Set<AgentID>? = nil,
+        homeDirectory: String? = nil
     ) throws -> [AgentWorkflowInstance] {
         guard remoteHostID != hostID else {
             throw AgentWorkflowError("Cannot reconcile local Host instances through remote reconciliation.")
         }
+        recordRemoteHomeDirectory(homeDirectory, for: remoteHostID)
         let previous = try load()
         var updated = previous
         var seenAgentIDs: Set<AgentID> = []
@@ -1996,7 +2025,7 @@ package actor AgentWorkflowStore {
         } else if let roomID {
             let activeRunAgentIDs = Set(
                 updated.runs
-                    .filter { !$0.status.isTerminal && $0.definition.roomID == roomID }
+                    .filter { !$0.status.isTerminal && $0.effectiveRoomID == roomID }
                     .flatMap { $0.instances.filter { $0.hostID == remoteHostID }.map(\.agentID) }
             )
             // Keep snapshotted Agents of already-started Runs intact when a Room-wide catalog
@@ -2016,8 +2045,8 @@ package actor AgentWorkflowStore {
 
         let affectedAgentIDs = scopedAgentIDs?.union(seenAgentIDs)
         for index in updated.runs.indices where
-            updated.runs[index].definition.roomID != nil
-            && (roomID == nil || updated.runs[index].definition.roomID == roomID)
+            updated.runs[index].effectiveRoomID != nil
+            && (roomID == nil || updated.runs[index].effectiveRoomID == roomID)
             && !updated.runs[index].status.isTerminal
             && updated.runs[index].status != .paused {
             if let affectedAgentIDs {
@@ -2028,7 +2057,9 @@ package actor AgentWorkflowStore {
             do {
                 try execution.refreshBindings(
                     instances: updated.allInstances,
-                    scopedHostIDs: [remoteHostID]
+                    scopedHostIDs: [remoteHostID],
+                    hostHomeDirectory: cachedHostHomeDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path,
+                    homeDirectoriesByHostID: cachedRemoteHomeDirectoriesByHost
                 )
             } catch let error as AgentWorkflowError {
                 execution.pause(reason: error.localizedDescription)
@@ -2099,9 +2130,10 @@ package actor AgentWorkflowStore {
         try validateAttachments(normalizedDefinition.attachmentIDs, in: updated)
         let previousAttachments = updated.definitions.first { $0.id == normalizedDefinition.id }?.attachmentIDs ?? []
         var saved = normalizedDefinition
-        let referenceInstances = saved.roomID != nil ? updated.allInstances : updated.instances
+        saved.legacyRoomID = nil
+        let referenceInstances = updated.instances
         saved.rememberTargets(from: referenceInstances)
-        saved.migrateToRoles(from: saved.roomID != nil ? referenceInstances : updated.instancesForNames)
+        saved.migrateToRoles(from: updated.instancesForNames)
         if let index = updated.definitions.firstIndex(where: { $0.id == normalizedDefinition.id }) {
             guard expectedRevision == updated.definitions[index].revision else {
                 throw AgentWorkflowError("Another Viewer changed this workflow. Reload before saving.")
@@ -2189,9 +2221,16 @@ package actor AgentWorkflowStore {
         confirmedDirectoryFingerprint: String? = nil,
         forbiddenAutoCreateDirectory: String? = nil,
         presetOptions: AgentWorkflowPresetOptions? = nil,
-        startRoomID: UUID? = nil
+        startRoomID: UUID? = nil,
+        startRoomName: String? = nil
     ) throws -> AgentWorkflowRun {
         var updated = try load()
+        if let localHome = hostHomeDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !localHome.isEmpty {
+            cachedHostHomeDirectory = localHome
+        }
+        for (remoteID, home) in homeDirectoriesByHostID {
+            recordRemoteHomeDirectory(home, for: remoteID)
+        }
         let normalizedAdditional = Self.normalizedAttachmentIDs(additionalAttachmentIDs)
         let normalizedLaunchSpecs = roleLaunchSpecs?.isEmpty == true ? nil : roleLaunchSpecs
         let normalizedFingerprint = try Self.normalizedDirectoryFingerprint(confirmedDirectoryFingerprint)
@@ -2221,12 +2260,10 @@ package actor AgentWorkflowStore {
             }
             updated.startPresetOptions?[requestID] = normalizedPresetOptions
         }
-        if let normalizedStartRoomID {
-            if updated.startRoomIDs == nil {
-                updated.startRoomIDs = [:]
-            }
-            updated.startRoomIDs?[requestID] = normalizedStartRoomID
+        if updated.startRoomIDs == nil {
+            updated.startRoomIDs = [:]
         }
+        updated.startRoomIDs?[requestID] = normalizedStartRoomID
         if let initialInput {
             guard normalizedAdditional == nil else {
                 throw AgentWorkflowError("Pass either an explicit initial input or additional attachments, not both.")
@@ -2242,16 +2279,23 @@ package actor AgentWorkflowStore {
         if let notifyOnAgentCompletion {
             definition.notifyOnAgentCompletion = notifyOnAgentCompletion
         }
-        definition = try definition.applyingRoleOverrides(bindings: roleBindings, launchSpecs: normalizedLaunchSpecs)
+        definition = try definition.applyingRoleOverrides(
+            bindings: roleBindings,
+            launchSpecs: normalizedLaunchSpecs,
+            allowsCrossHost: true
+        )
         if let normalizedLaunchSpecs {
             if updated.startLaunchSpecs == nil {
                 updated.startLaunchSpecs = [:]
             }
             updated.startLaunchSpecs?[requestID] = normalizedLaunchSpecs
         }
-        try AgentWorkflowWire.validate(definition)
+        try definition.validate(allowsCrossHost: true)
+        guard try JSONEncoder().encode(definition).count <= AgentWorkflowWire.maximumDefinitionBytes else {
+            throw AgentWorkflowError("The workflow configuration is too large.")
+        }
         try validateAttachments(definition.attachmentIDs, in: updated)
-        let catalogInstances = definition.roomID != nil ? updated.allInstances : updated.instances
+        let catalogInstances = definition.hasCrossHostBindings ? updated.allInstances : updated.instances
         definition = definition.resolvingAgents(in: catalogInstances)
         let instanceIDs = definition.agentInstanceIDs
         let boundRoleIDs = Set(instanceIDs.filter { definition.agentLaunchSpecs?[$0] == nil })
@@ -2351,6 +2395,8 @@ package actor AgentWorkflowStore {
             id: requestID,
             now: now,
             authorizationExpiresAt: authorizationExpiresAt,
+            roomID: normalizedStartRoomID,
+            roomName: startRoomName,
             pinnedAutoCreateDirectories: pinnedAutoCreateDirectories.isEmpty ? nil : pinnedAutoCreateDirectories,
             pinnedForkSources: pinnedForkSources.isEmpty ? nil : pinnedForkSources,
             presetOptions: normalizedPresetOptions
@@ -2358,11 +2404,9 @@ package actor AgentWorkflowStore {
         // Check Agent support after readiness so a missing capability is not
         // misreported as an unsupported image. No run has been committed yet.
         try validateStartAttachments(definition, instances: instances, autoCreateCapabilities: autoCreateCapabilities)
-        // Reject participating Agents whose working directory could not be verified
-        // whenever a target directory or strict cross-role check applies (R7).
-        let requiresDirectoryVerification = directoryCheck.normalizedTargetDirectory != nil
-            || (directoryCheck.isStrictScenario && instanceIDs.count > 1)
-        if requiresDirectoryVerification, directoryCheck.hasUnresolvedRoles {
+        // D2: Hard-enforce same working directory per owning Host (and matching explicit target
+        // directory) across ALL workflow scenarios with NO confirmation/flag bypass.
+        if directoryCheck.requiresUnresolvedDirectoryVerification, directoryCheck.hasUnresolvedRoles {
             let unresolvedNames = directoryCheck.roles
                 .filter { $0.source == .unresolved }
                 .map(\.roleName)
@@ -2373,21 +2417,15 @@ package actor AgentWorkflowStore {
                 directoryMismatch: directoryCheck.boundedForWire()
             )
         }
-        // Enforce directory consistency on the exact committed instance snapshot
-        // before creating the run (AC5, D2, D7, R4).
-        if let normalizedFingerprint {
-            guard normalizedFingerprint == directoryCheck.fingerprint else {
-                let bounded = directoryCheck.boundedForWire()
-                let message = directoryCheck.requiresConfirmation
-                    ? bounded.rejectionMessage()
-                    : "Role working directories changed after confirmation. Review the updated directories before starting."
-                throw AgentWorkflowStartRejection(message, directoryMismatch: bounded)
-            }
-        } else if directoryCheck.requiresConfirmation {
-            guard allowDirectoryMismatch == true else {
-                let bounded = directoryCheck.boundedForWire()
-                throw AgentWorkflowStartRejection(bounded.rejectionMessage(), directoryMismatch: bounded)
-            }
+        if directoryCheck.deviatesFromTargetDirectory || directoryCheck.hasCrossRoleMismatch {
+            let bounded = directoryCheck.boundedForWire()
+            throw AgentWorkflowStartRejection(bounded.rejectionMessage(), directoryMismatch: bounded)
+        }
+        if let normalizedFingerprint, normalizedFingerprint != directoryCheck.fingerprint {
+            throw AgentWorkflowStartRejection(
+                "Role working directories changed before starting. Review the updated directories and try again.",
+                directoryMismatch: directoryCheck.boundedForWire()
+            )
         }
         if allowDirectoryMismatch == true {
             if updated.startAllowDirectoryMismatch == nil {
@@ -3002,8 +3040,16 @@ package actor AgentWorkflowStore {
         if let failure = archive.pendingFailure(in: currentRun) {
             throw AgentWorkflowError(failure.text)
         }
+        let localHome = cachedHostHomeDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path
+        let remoteHomes = cachedRemoteHomeDirectoriesByHost
         let run = try update(runID: invocation.delivery.runID) {
-            try $0.beginContinuation(invocation, instance: instance, now: Date())
+            try $0.beginContinuation(
+                invocation,
+                instance: instance,
+                now: Date(),
+                hostHomeDirectory: localHome,
+                homeDirectoriesByHostID: remoteHomes
+            )
         }
         let authorization = AgentWorkflowWriteAuthorization(expiresAt: run.authorizationExpiresAt)
         continuationAuthorizations[invocation.id] = (turn.id, instance, authorization)
@@ -3062,9 +3108,18 @@ package actor AgentWorkflowStore {
         retry: AgentWorkflowRetryPolicy.Candidate? = nil,
         reboundInterrupted: [UUID: AgentWorkflowInstance] = [:],
         resumedBackgroundMonitoring: [UUID: ResumedBackgroundMonitoring] = [:],
-        originalProcessHasExited: (AgentWorkflowInstance) -> Bool = { _ in false }
+        originalProcessHasExited: (AgentWorkflowInstance) -> Bool = { _ in false },
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:],
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     ) throws -> AgentWorkflowRun {
         let archive = try load()
+        if let localHome = hostHomeDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !localHome.isEmpty {
+            cachedHostHomeDirectory = localHome
+        }
+        for (remoteID, home) in homeDirectoriesByHostID {
+            recordRemoteHomeDirectory(home, for: remoteID)
+        }
         guard let current = archive.runs.first(where: { $0.id == runID }) else {
             throw AgentWorkflowError("The workflow run does not exist.")
         }
@@ -3152,16 +3207,21 @@ package actor AgentWorkflowStore {
                 try inputGate?.validate(input.claim)
             }
         }
+        let effectiveLocalHome = hostHomeDirectory ?? cachedHostHomeDirectory
+        let effectiveHomeDirectoriesByHostID = cachedRemoteHomeDirectoriesByHost.merging(homeDirectoriesByHostID) { _, explicit in explicit }
         let run = try update(runID: runID, expectedRevision: expectedRevision) { execution in
             if let failure = archive.pendingFailure(in: execution.run) {
                 execution.pause(reason: failure.text)
             } else {
                 try execution.resume(
-                    instances: execution.run.definition.roomID != nil ? archive.allInstances : archive.instances,
+                    instances: execution.run.isCrossHost ? archive.allInstances : archive.instances,
                     roundLimit: roundLimit,
                     now: now,
                     reboundInterrupted: reboundInterrupted,
-                    resumedBackgroundMonitoringIDs: Set(resumedBackgroundMonitoring.keys)
+                    resumedBackgroundMonitoringIDs: Set(resumedBackgroundMonitoring.keys),
+                    hostHomeDirectory: effectiveLocalHome,
+                    homeDirectoriesByHostID: effectiveHomeDirectoriesByHostID,
+                    sessionDirectories: sessionDirectories
                 )
             }
         }
@@ -3244,13 +3304,17 @@ package actor AgentWorkflowStore {
             }
         }
         var execution = try AgentWorkflowExecution(validating: currentRun)
+        let localHome = cachedHostHomeDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path
+        let remoteHomes = cachedRemoteHomeDirectoriesByHost
         let rollback = try execution.beginCheckIn(
             invocationID: invocation.id,
             instance: instance,
             prompt: prompt,
             isAutomatic: isAutomatic,
             maxAutomaticCheckIns: maxAutomaticCheckIns,
-            now: now
+            now: now,
+            hostHomeDirectory: localHome,
+            homeDirectoriesByHostID: remoteHomes
         )
         updated.runs[index] = execution.run
         try commit(updated)
@@ -3716,6 +3780,21 @@ package actor AgentWorkflowStore {
         loaded.definitions.removeAll {
             AgentWorkflowScenario.isBuiltInDefinitionID($0.id) || $0.isBuiltIn == true
         }
+        // D1 (v18 -> v19 migration): Strip legacy Room ownership and remote-Host bindings from
+        // saved configurations BEFORE validating definitions, and hoist run.definition.legacyRoomID
+        // into authoritative run.roomID while preserving historical runs intact.
+        for index in loaded.definitions.indices {
+            let migrated = loaded.definitions[index].strippingLegacyRoomOwnership()
+            if migrated != loaded.definitions[index] {
+                loaded.definitions[index] = migrated
+            }
+        }
+        for index in loaded.runs.indices {
+            if loaded.runs[index].roomID == nil, let legacyRoomID = loaded.runs[index].definition.legacyRoomID {
+                loaded.runs[index].roomID = legacyRoomID
+            }
+            loaded.runs[index].definition.legacyRoomID = nil
+        }
         for definition in loaded.definitions {
             try definition.validate()
             guard definition.hostID == hostID else { throw AgentWorkflowError("A saved workflow belongs to another Host.") }
@@ -4010,7 +4089,7 @@ package actor AgentWorkflowStore {
                                 roleName: roleName,
                                 creationID: record.creationID,
                                 hostID: targetHostID,
-                                roomID: run.definition.roomID,
+                                roomID: run.effectiveRoomID,
                                 pluginID: record.pluginID,
                                 paneID: effectivePaneID,
                                 serverID: effectiveServerID,

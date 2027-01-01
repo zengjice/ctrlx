@@ -26,8 +26,8 @@ public enum AgentWorkflowWire {
         return String(String.UnicodeScalarView(scalars))
     }
 
-    public static func validate(_ definition: AgentWorkflowDefinition) throws {
-        try definition.validate()
+    public static func validate(_ definition: AgentWorkflowDefinition, allowsCrossHost: Bool = false) throws {
+        try definition.validate(allowsCrossHost: allowsCrossHost)
         let tags = definition.tags ?? []
         guard
             tags.count <= 8, Set(tags.map { $0.lowercased() }).count == tags.count,
@@ -162,7 +162,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                  .remoteInstanceModels:
                 true
             case let .save(definition, _, _):
-                definition.roomID != nil
+                definition.hasCrossHostBindings
             case let .start(_, _, _, _, _, _, _, _, _, _, _, _, startRoomID):
                 startRoomID != nil
             default:
@@ -272,8 +272,6 @@ public struct AgentWorkflowDefinitionSummary: Codable, Equatable, Identifiable, 
     public let scenarioID: String?
     /// Stable role bindings supplied by Host list requests; older Hosts omit them.
     public let agentIDs: [AgentID]?
-    /// Optional logical Workspace Room binding for cross-Host Room workflows.
-    public let roomID: UUID?
     /// `true` for code-generated read-only built-in preset configurations.
     public let isBuiltIn: Bool?
 
@@ -293,7 +291,6 @@ public struct AgentWorkflowDefinitionSummary: Codable, Equatable, Identifiable, 
         self.tags = definition.tags
         self.scenarioID = definition.template?.scenarioID
         self.agentIDs = includingAgents ? definition.agents.filter { definition.agentInstanceIDs.contains($0.id) }.compactMap { definition.agentTargets?[$0.id]?.agentID } : nil
-        self.roomID = definition.roomID
         self.isBuiltIn = definition.isBuiltIn
     }
 }
@@ -332,8 +329,12 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     public let initialTaskPreview: String?
     public let createdAt: Date
     public let authorizationExpiresAt: Date
-    /// Optional logical Workspace Room binding when this run spans multiple Hosts in a Room.
+    /// Logical Workspace Room ownership for this run (D1).
     public let roomID: UUID?
+    /// Optional display-name snapshot of `roomID` for deleted/renamed Room fallback (AC2).
+    public let roomName: String?
+    /// `true` when this run involves remote Participant Hosts.
+    public let isCrossHost: Bool?
     /// Number of auto-created roles configured for automatic close on run completion/end.
     public let autoRecycleRoleCount: Int?
 
@@ -381,7 +382,9 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.initialTaskPreview = includingInitialTask ? NotificationContent.truncatedContext(run.definition.initialInput.text, maximumUTF8Bytes: 4 * 1_024) : nil
         self.createdAt = run.createdAt
         self.authorizationExpiresAt = run.authorizationExpiresAt
-        self.roomID = run.definition.roomID
+        self.roomID = run.effectiveRoomID
+        self.roomName = run.roomName
+        self.isCrossHost = run.isCrossHost ? true : nil
         let provisionedByRole = run.provisionedRoles ?? [:]
         var recycleRoleIDs: Set<UUID> = []
         for (roleID, record) in provisionedByRole where record.autoRecycle == true {
@@ -864,8 +867,8 @@ public struct RemoteWorkflowDispatchRequest: Codable, Equatable, Sendable {
 }
 
 public enum RemoteWorkflowControlAction: Codable, Equatable, Sendable {
-    case remindStep(prompt: String)
-    case checkIn(prompt: String)
+    case remindStep(prompt: String, expectedWorkingDirectory: String? = nil)
+    case checkIn(prompt: String, expectedWorkingDirectory: String? = nil)
     case cancel
 }
 
@@ -1100,6 +1103,7 @@ public struct RemoteWorkflowResponse: Codable, Equatable, Sendable {
     public var forkRecoverySession: AgentWorkflowForkRecoverySession?
     public var forkRecoveryMessage: String?
     public var forkCopyBlockedReason: String?
+    public var inputNotWrittenReason: String?
 
     public init(
         instances: [AgentWorkflowInstance]? = nil,
@@ -1117,7 +1121,8 @@ public struct RemoteWorkflowResponse: Codable, Equatable, Sendable {
         recycleOutcome: RemoteWorkflowRecycleOutcome? = nil,
         forkRecoverySession: AgentWorkflowForkRecoverySession? = nil,
         forkRecoveryMessage: String? = nil,
-        forkCopyBlockedReason: String? = nil
+        forkCopyBlockedReason: String? = nil,
+        inputNotWrittenReason: String? = nil
     ) {
         self.instances = instances
         self.homeDirectory = homeDirectory
@@ -1135,6 +1140,7 @@ public struct RemoteWorkflowResponse: Codable, Equatable, Sendable {
         self.forkRecoverySession = forkRecoverySession
         self.forkRecoveryMessage = forkRecoveryMessage
         self.forkCopyBlockedReason = forkCopyBlockedReason
+        self.inputNotWrittenReason = inputNotWrittenReason
     }
 }
 

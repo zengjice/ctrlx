@@ -129,11 +129,11 @@ struct AgentWorkflowEnhancementsTests {
         crossPlugin.setLaunchSpec(.init(pluginID: "claude-code", destination: .followBoundRole, mode: .fork, forkSource: .role(roleA)), for: roleB)
         #expect(throws: AgentWorkflowError.self) { try AgentWorkflowWire.validate(crossPlugin) }
 
-        // 5. Cross-Host rejected
+        // 5. Cross-Host rejected (both in Room-agnostic saved configs and cross-Host runtime validation)
         var crossHost = validDef
-        crossHost.roomID = UUID()
         crossHost.setLaunchSpec(.init(pluginID: "codex", destination: .followBoundRole, hostID: otherHostID, mode: .fork, forkSource: .role(roleA)), for: roleB)
         #expect(throws: AgentWorkflowError.self) { try AgentWorkflowWire.validate(crossHost) }
+        #expect(throws: AgentWorkflowError.self) { try AgentWorkflowWire.validate(crossHost, allowsCrossHost: true) }
 
         // 6. Parallel fork rejected (source A does not dominate B)
         let entryContent = AgentWorkflowNode(name: "Start", content: .init(text: "Kickoff"))
@@ -200,13 +200,13 @@ struct AgentWorkflowEnhancementsTests {
             nodes: [n1, n2],
             edges: [.init(source: n1.id, target: n2.id)],
             entryNodeID: n1.id,
-            participants: [.init(agentInstanceID: roleA, name: "Dev"), .init(agentInstanceID: roleB, name: "Rev")],
-            roomID: UUID()
+            participants: [.init(agentInstanceID: roleA, name: "Dev"), .init(agentInstanceID: roleB, name: "Rev")]
         )
         implicitLocalToRemote.usesRoles = true
         implicitLocalToRemote.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/repo", hostID: nil), for: roleA)
         implicitLocalToRemote.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/repo", hostID: UUID(), mode: .fork, forkSource: .role(roleA)), for: roleB)
         #expect(throws: AgentWorkflowError.self) { try AgentWorkflowWire.validate(implicitLocalToRemote) }
+        #expect(throws: AgentWorkflowError.self) { try AgentWorkflowWire.validate(implicitLocalToRemote, allowsCrossHost: true) }
 
         // Preserved path: same-Host 2-role Fork with both hostID == nil still passes validation.
         var implicitLocalSameHost = implicitLocalToRemote

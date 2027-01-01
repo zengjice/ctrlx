@@ -96,6 +96,7 @@ package actor AgentWorkflowRunner {
     private let transport: AgentWorkflowTransport
     private let provisionRole: RoleProvisioner
     private let verifyRemoteCandidate: (@Sendable (_ hostID: UUID, _ roomID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)?
+    private let refreshBeforeWrite: (@Sendable (AgentWorkflowRun) async throws -> AgentWorkflowService.DirectoryRefreshContext)?
     private let now: @Sendable () -> Date
     private let acceptanceTimeout: Duration
     private let deferredRetryTimeout: Duration
@@ -125,6 +126,7 @@ package actor AgentWorkflowRunner {
             throw AgentWorkflowError("Runtime Agent auto-creation is unavailable on this Host.")
         },
         verifyRemoteCandidate: (@Sendable (_ hostID: UUID, _ roomID: UUID, _ directory: String, _ manifestText: String) async throws -> Void)? = nil,
+        refreshBeforeWrite: (@Sendable (AgentWorkflowRun) async throws -> AgentWorkflowService.DirectoryRefreshContext)? = nil,
         // Native context compaction can precede the submission receipt.
         acceptanceTimeout: Duration = .seconds(5 * 60),
         deferredRetryTimeout: Duration = .seconds(60),
@@ -136,6 +138,7 @@ package actor AgentWorkflowRunner {
         self.transport = transport
         self.provisionRole = provisionRole
         self.verifyRemoteCandidate = verifyRemoteCandidate
+        self.refreshBeforeWrite = refreshBeforeWrite
         self.acceptanceTimeout = acceptanceTimeout
         self.deferredRetryTimeout = deferredRetryTimeout
         self.clock = clock
@@ -698,14 +701,44 @@ package actor AgentWorkflowRunner {
                 return
             }
             guard !halted else { return }
+            let refreshedContext: AgentWorkflowService.DirectoryRefreshContext?
+            if
+                let refreshBeforeWrite,
+                run.instances.count > 1
+                    || run.definition.normalizedWorkingDirectoryInput != nil
+                    || run.definition.agentLaunchSpecs?.isEmpty == false {
+                do {
+                    refreshedContext = try await refreshBeforeWrite(run)
+                } catch {
+                    clearDeferredRetry(invocationID: invocationID)
+                    if !halted, !Task.isCancelled {
+                        try await pauseIfActive(runID: runID, expectedControlRevision: controlRevision, reason: error.localizedDescription)
+                    }
+                    return
+                }
+                guard !halted, !Task.isCancelled else { return }
+            } else {
+                refreshedContext = nil
+            }
             let timestamp = now()
+            let cachedHomes = await store.cachedHomeDirectories()
+            let effectiveLocalHome = refreshedContext?.hostHomeDirectory
+                ?? cachedHomes.local
+                ?? FileManager.default.homeDirectoryForCurrentUser.path
+            let effectiveRemoteHomes = cachedHomes.remote.merging(refreshedContext?.homeDirectoriesByHostID ?? [:]) { _, fresh in fresh }
             do {
                 try await store.update(runID: runID) {
-                    try $0.beginWriting(invocationID: invocationID, instance: live, now: timestamp)
+                    try $0.beginWriting(
+                        invocationID: invocationID,
+                        instance: live,
+                        now: timestamp,
+                        hostHomeDirectory: effectiveLocalHome,
+                        homeDirectoriesByHostID: effectiveRemoteHomes
+                    )
                 }
             } catch let error as AgentWorkflowError {
                 clearDeferredRetry(invocationID: invocationID)
-                try await pause(runID: runID, reason: error.localizedDescription)
+                try await pauseIfActive(runID: runID, expectedControlRevision: controlRevision, reason: error.localizedDescription)
                 return
             }
             let deadlineGuard: AgentWorkflowTransport.DeadlineCheck? = activeDeferredRetry(

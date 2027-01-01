@@ -430,7 +430,8 @@ struct WorkflowAgentBindingTests {
                 expectedRevision: definition.revision,
                 requestID: UUID(),
                 now: now,
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             let detected = TmuxService.DetectedAgentPane(path: root.path, pluginID: CodexPluginCore.pluginID, processIDs: ["101"])
             let transport = AgentWorkflowTerminalTransport(
@@ -603,7 +604,8 @@ struct WorkflowAgentBindingTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let inspectCalls = LockIsolated(0)
         let submissions = LockIsolated(0)
@@ -733,7 +735,8 @@ struct WorkflowAgentBindingTests {
                 expectedRevision: definition.revision,
                 requestID: UUID(),
                 now: now,
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             let detected = TmuxService.DetectedAgentPane(path: root.path, pluginID: CodexPluginCore.pluginID, processIDs: ["101"])
             let transport = AgentWorkflowTerminalTransport(
@@ -883,7 +886,8 @@ struct WorkflowAgentBindingTests {
                 expectedRevision: definition.revision,
                 requestID: UUID(),
                 now: now,
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             let detected = TmuxService.DetectedAgentPane(path: root.path, pluginID: CodexPluginCore.pluginID, processIDs: ["101"])
             let transport = AgentWorkflowTerminalTransport(
@@ -1044,7 +1048,8 @@ struct WorkflowAgentBindingTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
 
         let inspectCalls = LockIsolated(0)
@@ -1199,7 +1204,8 @@ struct WorkflowAgentBindingTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
 
         enum InspectMode: Sendable {
@@ -1329,7 +1335,8 @@ struct WorkflowAgentBindingTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
 
         let scanReadiness = LockIsolated<AgentWorkflowReadiness>(.busy)
@@ -1487,7 +1494,8 @@ struct WorkflowAgentBindingTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
 
         let configureCalls = LockIsolated(0)
@@ -1624,7 +1632,8 @@ struct WorkflowAgentBindingTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
 
         let inspectCalls = LockIsolated(0)
@@ -1782,7 +1791,8 @@ struct WorkflowAgentBindingTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
 
         let scanReadiness = LockIsolated<AgentWorkflowReadiness>(.busy)
@@ -1921,7 +1931,8 @@ struct WorkflowAgentBindingTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
 
         let inspectCalls = LockIsolated(0)

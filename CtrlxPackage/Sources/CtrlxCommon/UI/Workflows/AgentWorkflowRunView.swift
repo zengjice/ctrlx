@@ -30,6 +30,7 @@ struct AgentWorkflowRunView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.isWorkflowWorkspaceVisible) private var isWorkflowWorkspaceVisible
     @Environment(\.dismiss) private var dismiss
+    @Environment(WorkspaceRoomStore.self) private var roomStore: WorkspaceRoomStore?
     @State private var state: AgentWorkflowRunState?
     @State private var loadedDefinition: (runID: UUID, value: AgentWorkflowDefinition)?
     @State private var history: [AgentWorkflowInvocationSummary] = []
@@ -168,6 +169,10 @@ struct AgentWorkflowRunView: View {
                     }
                 }
                 Section("Details") {
+                    if let roomName = resolvedRoomName(for: state.summary) {
+                        LabeledContent("Room", value: roomName)
+                            .accessibilityIdentifier("workflow-run-room")
+                    }
                     LabeledContent("Authorization expires", value: state.summary.authorizationExpiresAt.formatted(date: .abbreviated, time: .shortened))
                     if state.summary.status.isTerminal {
                         Button("Delete run", role: .destructive) { confirmingDelete = true }
@@ -428,6 +433,16 @@ struct AgentWorkflowRunView: View {
         .accessibilityIdentifier("workflow-run")
     }
 
+    private func resolvedRoomName(for summary: AgentWorkflowRunSummary) -> String? {
+        if let roomID = summary.roomID {
+            return roomStore?.room(id: roomID)?.name ?? summary.roomName ?? "Room"
+        }
+        if let roomName = summary.roomName, !roomName.isEmpty {
+            return roomName
+        }
+        return nil
+    }
+
     @ViewBuilder
     private func statusSummarySection(_ state: AgentWorkflowRunState) -> some View {
         let appearance = statusAppearance(for: state)
@@ -439,6 +454,20 @@ struct AgentWorkflowRunView: View {
                         .foregroundStyle(appearance.color)
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(appearance.color.opacity(0.14), in: .capsule)
+                    if let roomName = resolvedRoomName(for: state.summary) {
+                        HStack(spacing: 3) {
+                            Symbols.folderFill.image
+                                .font(.caption2)
+                            Text(roomName)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12), in: .capsule)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("workflow-run-room-badge")
+                    }
                     Text("Round \(state.summary.round) / \(state.summary.roundLimit)")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)

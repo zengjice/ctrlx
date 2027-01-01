@@ -4,14 +4,23 @@ import SwiftUI
 @MainActor
 struct AgentWorkflowNewAgentView: View {
     let creation: AgentWorkflowAgentCreation
+    let preferredDirectory: String?
     let onCreated: (AgentWorkflowCreatedAgent) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var selectedSession: AgentWorkflowSessionReference?
     @State private var newRoomName: String
     @State private var launching = false
 
-    init(creation: AgentWorkflowAgentCreation, preferredSession: AgentWorkflowSessionReference? = nil, workflowName: String = "workflow", onCreated: @escaping (AgentWorkflowCreatedAgent) -> Void) {
+    init(
+        creation: AgentWorkflowAgentCreation,
+        preferredSession: AgentWorkflowSessionReference? = nil,
+        preferredDirectory: String? = nil,
+        workflowName: String = "workflow",
+        onCreated: @escaping (AgentWorkflowCreatedAgent) -> Void
+    ) {
         self.creation = creation
+        let trimmedDir = preferredDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.preferredDirectory = trimmedDir?.isEmpty == false ? trimmedDir : nil
         self.onCreated = onCreated
         self._selectedSession = State(initialValue: preferredSession)
         self._newRoomName = State(initialValue: workflowName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "workflow" : workflowName)
@@ -53,7 +62,7 @@ struct AgentWorkflowNewAgentView: View {
     private var configuration: NewAgentTabConfiguration {
         return NewAgentTabConfiguration(
             id: .init(hostID: creation.directorySource.id, sessionName: session?.name ?? newRoomName),
-            initialDirectory: session?.directory ?? "~/", agents: creation.agents,
+            initialDirectory: preferredDirectory ?? session?.directory ?? "~/", agents: creation.agents,
             directorySource: creation.directorySource,
             unavailableReason: selectedSession != nil && session == nil
                 ? "Choose an available room or New room."

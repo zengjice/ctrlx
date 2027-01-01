@@ -269,7 +269,7 @@ struct AgentWorkflowEnhancementsHostTests {
         def.bind(dev.target, to: devRole)
         def.setLaunchSpec(.init(pluginID: "codex", destination: .followBoundRole, mode: .fork, forkSource: .role(devRole)), for: revRole)
         let saved = try await store.saveDefinition(def, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
 
         let createdSession = AgentWorkflowForkRecoverySession(
             sessionID: "ses-forked-123",
@@ -357,7 +357,7 @@ struct AgentWorkflowEnhancementsHostTests {
         let saved = try await store.saveDefinition(def, expectedRevision: nil)
 
         // Scenario A: Pause MUST NOT enqueue recycle; End while busy permanently skips (never re-closes when idle later).
-        let runA = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let runA = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let creationA = UUID()
         _ = try await store.update(runID: runA.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: revRole, creationID: creationA, pluginID: "codex", workingDirectory: "/work/repo", now: now)
@@ -399,7 +399,7 @@ struct AgentWorkflowEnhancementsHostTests {
         #expect(recycleCalls.value == 1)
 
         // Scenario B: Transient retryLater survives deleteRun AND Host restart, then recycles on recovery.
-        let runB = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let runB = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let creationB = UUID()
         _ = try await store.update(runID: runB.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: revRole, creationID: creationB, pluginID: "codex", workingDirectory: "/work/repo", now: now)
@@ -482,7 +482,7 @@ struct AgentWorkflowEnhancementsHostTests {
         def.bind(dev.target, to: devRole)
         def.setLaunchSpec(.init(pluginID: "codex", destination: .followBoundRole, autoRecycle: true), for: revRole)
         let saved = try await store.saveDefinition(def, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let creationID = UUID()
         _ = try await store.update(runID: run.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: revRole, creationID: creationID, pluginID: "codex", workingDirectory: "/work/repo", now: now)
@@ -692,14 +692,14 @@ struct AgentWorkflowEnhancementsHostTests {
             startRoomID: roomID
         )
         #expect(run.definition.nodes.last?.name == "Commit")
-        #expect(run.definition.roomID == roomID)
+        #expect(run.roomID == roomID)
         #expect(run.presetOptions == .init(commit: true))
         #expect(run.pinnedForkSources?[revRole]?.agentID == rev.agentID)
         #expect(run.pinnedForkSources?[revRole]?.conversationID == rev.conversationID)
         // Preset definition itself stays unmutated and never persisted to ledger.json.
         let afterStart = try await store.snapshot()
         #expect(afterStart.definitions.isEmpty)
-        #expect(afterStart.definition(id: feature.id)?.roomID == nil)
+        #expect(afterStart.definition(id: feature.id)?.legacyRoomID == nil)
 
         // 5. Idempotent retry with exact same options & room succeeds; conflicting options or room fails!
         let retry = try await store.start(
@@ -747,7 +747,7 @@ struct AgentWorkflowEnhancementsHostTests {
             )
         }
 
-        // 6. Custom user definition appears BEFORE built-ins and rejects presetOptions / startRoomID.
+        // 6. Custom user definition appears BEFORE built-ins, rejects presetOptions, requires startRoomID, and succeeds with startRoomID.
         var custom = try AgentWorkflowScenario.codeReview.definition(hostID: hostID)
         custom.name = "My Custom Review"
         custom.bind(dev.target, to: custom.agents[0].id)
@@ -764,19 +764,30 @@ struct AgentWorkflowEnhancementsHostTests {
                 requestID: UUID(),
                 now: now,
                 authorizationExpiresAt: now.addingTimeInterval(3_600),
-                presetOptions: .init(commit: true)
+                presetOptions: .init(commit: true),
+                startRoomID: roomID
             )
         }
-        await #expect(throws: AgentWorkflowError.self) {
+        await #expect(throws: AgentWorkflowStartRejection.self) {
             _ = try await store.start(
                 definitionID: savedCustom.id,
                 expectedRevision: savedCustom.revision,
                 requestID: UUID(),
                 now: now,
                 authorizationExpiresAt: now.addingTimeInterval(3_600),
-                startRoomID: roomID
+                startRoomID: nil
             )
         }
+        let customRun = try await store.start(
+            definitionID: savedCustom.id,
+            expectedRevision: savedCustom.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: [savedCustom.agents[0].id: rev.target],
+            startRoomID: roomID
+        )
+        #expect(customRun.roomID == roomID)
     }
 
     @Test
@@ -850,7 +861,7 @@ struct AgentWorkflowEnhancementsHostTests {
         #expect(allowed.ok, "\(allowed.error?.message ?? "")")
         let startedRun = try #require(try await store.snapshot().runs.first)
         #expect(startedRun.definition.nodes.last?.name == "Commit")
-        #expect(startedRun.definition.roomID == roomID)
+        #expect(startedRun.roomID == roomID)
 
         // R14: workflow.validate rejects built-in preset JSON while accepting a duplicated custom copy.
         let builtInJSON = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(feature))
@@ -1119,7 +1130,7 @@ struct AgentWorkflowEnhancementsHostTests {
             r1Def.setLaunchSpec(.init(pluginID: "codex", destination: .followBoundRole, autoRecycle: true), for: r1RevRole)
             let r1Saved = try await store.saveDefinition(r1Def, expectedRevision: nil)
 
-            let r1RunA = try await store.start(definitionID: r1Saved.id, expectedRevision: r1Saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let r1RunA = try await store.start(definitionID: r1Saved.id, expectedRevision: r1Saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             let r1CreationA = UUID()
             _ = try await store.update(runID: r1RunA.id) { execution in
                 _ = try execution.beginProvisioningRole(roleID: r1RevRole, creationID: r1CreationA, pluginID: "codex", workingDirectory: "/work/repo", now: now)
@@ -1131,7 +1142,7 @@ struct AgentWorkflowEnhancementsHostTests {
             let queuedA = try await store.pendingAutoRecycles().first { $0.creationID == r1CreationA }
             #expect(queuedA?.boundProcessRuntimeID == "rt-120")
 
-            let r1RunB = try await store.start(definitionID: r1Saved.id, expectedRevision: r1Saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let r1RunB = try await store.start(definitionID: r1Saved.id, expectedRevision: r1Saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             let r1CreationB = UUID()
             _ = try await store.update(runID: r1RunB.id) { execution in
                 _ = try execution.beginProvisioningRole(roleID: r1RevRole, creationID: r1CreationB, pluginID: "codex", workingDirectory: "/work/repo", now: now)
@@ -1143,7 +1154,7 @@ struct AgentWorkflowEnhancementsHostTests {
             let r1EndedB = try #require(try await store.snapshot().runs.first { $0.id == r1RunB.id })
             #expect(r1EndedB.provisionedRoles?[r1RevRole]?.recycleStatus == .skipped)
 
-            let r1RunC = try await store.start(definitionID: r1Saved.id, expectedRevision: r1Saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let r1RunC = try await store.start(definitionID: r1Saved.id, expectedRevision: r1Saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             let r1CreationC = UUID()
             _ = try await store.update(runID: r1RunC.id) { execution in
                 _ = try execution.beginProvisioningRole(roleID: r1RevRole, creationID: r1CreationC, pluginID: "codex", workingDirectory: "/work/repo", now: now)
@@ -1252,7 +1263,7 @@ struct AgentWorkflowEnhancementsHostTests {
         def.bind(dev.target, to: devRole)
         def.setLaunchSpec(.init(pluginID: "codex", destination: .followBoundRole, autoRecycle: true), for: revRole)
         let saved = try await store.saveDefinition(def, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         _ = try await store.update(runID: run.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: revRole, creationID: UUID(), pluginID: "codex", workingDirectory: "/work/repo", now: now)
             try execution.recordProvisionedRolePane(roleID: revRole, paneID: rev.paneID, serverID: rev.workspacePane.serverID, workingDirectory: "/work/repo")
@@ -1288,7 +1299,7 @@ struct AgentWorkflowEnhancementsHostTests {
 
         // R3 synchronous human-edit check in store.commit: human edit recorded on gate BEFORE async store persistence
         // prevents auto-recycle enqueue immediately when End runs.
-        let run2 = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run2 = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         _ = try await store.update(runID: run2.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: revRole, creationID: UUID(), pluginID: "codex", workingDirectory: "/work/repo", now: now)
             try execution.recordProvisionedRolePane(roleID: revRole, paneID: rev.paneID, serverID: rev.workspacePane.serverID, workingDirectory: "/work/repo")
@@ -1770,7 +1781,7 @@ struct AgentWorkflowEnhancementsHostTests {
             }
             await #expect(throws: AgentWorkflowError.self) {
                 _ = try await service.handle(ManageAgentWorkflows(
-                    .start(definitionID: targetID, expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600)),
+                    .start(definitionID: targetID, expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!),
                     expectedHostID: hostID,
                     workflowEnhancementsVersion: nil
                 ))
@@ -2012,7 +2023,7 @@ struct AgentWorkflowEnhancementsHostTests {
         singleDef.usesRoles = true
         singleDef.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/repo", autoRecycle: true), for: devRole)
         let savedSingle = try await store.saveDefinition(singleDef, expectedRevision: nil)
-        let runSingle = try await store.start(definitionID: savedSingle.id, expectedRevision: savedSingle.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let runSingle = try await store.start(definitionID: savedSingle.id, expectedRevision: savedSingle.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let creationSingle = UUID()
         let updatedSingle = try await store.update(runID: runSingle.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: devRole, creationID: creationSingle, pluginID: "codex", workingDirectory: "/work/repo", now: now)
@@ -2083,7 +2094,7 @@ struct AgentWorkflowEnhancementsHostTests {
         parallelDef.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/repo", autoRecycle: true), for: roleA)
         parallelDef.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/repo", autoRecycle: true), for: roleB)
         let savedParallel = try await store.saveDefinition(parallelDef, expectedRevision: nil)
-        let runParallel = try await store.start(definitionID: savedParallel.id, expectedRevision: savedParallel.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let runParallel = try await store.start(definitionID: savedParallel.id, expectedRevision: savedParallel.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let creationA = UUID(), creationB = UUID()
         let updatedParallel = try await store.update(runID: runParallel.id) { execution in
             let leadCall = try execution.prepareInvocation(nodeID: leadNode.id, now: now)
@@ -2125,7 +2136,7 @@ struct AgentWorkflowEnhancementsHostTests {
         // 3. R2 (Round 3): Parallel 2-role fan-out where BOTH A and B succeed normally across two separate
         // commits while the catalog still caches stale `.busy` for BOTH -> BOTH A (earlier commit) and B
         // (final commit) MUST enqueue `.pending` and recycle once live readiness is verified!
-        let runParallelBoth = try await store.start(definitionID: savedParallel.id, expectedRevision: savedParallel.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let runParallelBoth = try await store.start(definitionID: savedParallel.id, expectedRevision: savedParallel.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let creationA2 = UUID(), creationB2 = UUID()
         let updatedBoth = try await store.update(runID: runParallelBoth.id) { execution in
             let leadCall = try execution.prepareInvocation(nodeID: leadNode.id, now: now)
@@ -2174,7 +2185,7 @@ struct AgentWorkflowEnhancementsHostTests {
         // 4. R2 (Round 4): Manual `End` when parallel A has already succeeded (stale `.busy` cache)
         // and B is still `.running`, while live scan reports A `.ready` and B `.busy`:
         // A MUST enqueue and recycle; B MUST permanently `.skipped`!
-        let runManualEnd = try await store.start(definitionID: savedParallel.id, expectedRevision: savedParallel.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let runManualEnd = try await store.start(definitionID: savedParallel.id, expectedRevision: savedParallel.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let creationA3 = UUID(), creationB3 = UUID()
         let updatedManualEnd = try await store.update(runID: runManualEnd.id) { execution in
             let leadCall = try execution.prepareInvocation(nodeID: leadNode.id, now: now)
@@ -2247,7 +2258,7 @@ struct AgentWorkflowEnhancementsHostTests {
         approvalDef.usesRoles = true
         approvalDef.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/repo", autoRecycle: true), for: approvalRole)
         let savedApproval = try await store.saveDefinition(approvalDef, expectedRevision: nil)
-        let runApproval = try await store.start(definitionID: savedApproval.id, expectedRevision: savedApproval.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let runApproval = try await store.start(definitionID: savedApproval.id, expectedRevision: savedApproval.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let creationApproval = UUID()
         let afterWork = try await store.update(runID: runApproval.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: approvalRole, creationID: creationApproval, pluginID: "codex", workingDirectory: "/work/repo", now: now)
@@ -2598,7 +2609,7 @@ struct AgentWorkflowEnhancementsHostTests {
             let forkSpec = AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: root.path, mode: .fork, forkSource: .role(devRole))
             def.setLaunchSpec(forkSpec, for: revRole)
             let saved = try await store.saveDefinition(def, expectedRevision: nil)
-            let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             let record = try await store.update(runID: run.id) { execution in
                 _ = try execution.beginProvisioningRole(roleID: revRole, creationID: creationID, pluginID: "codex", workingDirectory: root.path, now: now)
             }.provisionedRoles![revRole]!
@@ -3363,30 +3374,31 @@ struct AgentWorkflowEnhancementsHostTests {
                         providerID: nil,
                         modelSelection: .init(model: "default-only", effort: nil),
                         destination: .newRoom,
-                        workingDirectory: dirY.path,
+                        workingDirectory: dirX.path,
                         mode: .fork,
                         forkSource: .role(devRole),
                         forkModelPolicy: .custom
                     )
                     boundDefaultDef.setLaunchSpec(boundForkSpec, for: revRole)
-                    // Preflight passes with default-only even though dirX is bound to provider-p and dirY to provider-q.
+                    // Preflight passes with default-only even though dirX is bound to provider-p in AccountRegistry.
                     do {
                         let capsBound = try await pqCoordinator.validateWorkflowAutoCreateRoles(boundDefaultDef, instances: [boundSrc])
                         #expect(capsBound[revRole] != nil)
                     } catch {
                         Issue.record("Expected bound nil-provider preflight to accept default-only, got \(error)")
                     }
-                    // Runtime lazy launch ALSO validates against default-only (NOT dirY's provider-q) and reaches forkForWorkflow!
+                    // Runtime lazy launch ALSO validates against default-only (NOT dirX's provider-p) and reaches forkForWorkflow!
                     let savedBoundDef = try await r8Store.saveDefinition(boundDefaultDef, expectedRevision: nil)
                     let r8Run = try await r8Store.start(
                         definitionID: savedBoundDef.id,
                         expectedRevision: savedBoundDef.revision,
                         requestID: UUID(),
                         now: now,
-                        authorizationExpiresAt: now.addingTimeInterval(3_600)
+                        authorizationExpiresAt: now.addingTimeInterval(3_600),
+                        startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
                     )
                     let r8RunStarted = try await r8Store.update(runID: r8Run.id) { execution in
-                        _ = try execution.beginProvisioningRole(roleID: revRole, creationID: UUID(), pluginID: "codex", workingDirectory: dirY.path, now: now)
+                        _ = try execution.beginProvisioningRole(roleID: revRole, creationID: UUID(), pluginID: "codex", workingDirectory: dirX.path, now: now)
                     }
                     let r8Rec = try #require(r8RunStarted.provisionedRoles?[revRole])
                     do {
@@ -3404,13 +3416,13 @@ struct AgentWorkflowEnhancementsHostTests {
                     }
                     #expect(r8ForkReached.value)
                     _ = try await r8Store.update(runID: r8Run.id) { $0.end() }
-                    // Downstream dirY's provider-q-only model MUST be rejected at runtime too!
+                    // Downstream dirX's provider-p-only model MUST be rejected at runtime too!
                     let wrongRuntimeForkSpec = AgentWorkflowAgentLaunchSpec(
                         pluginID: "codex",
                         providerID: nil,
-                        modelSelection: .init(model: "provider-q-only", effort: nil),
+                        modelSelection: .init(model: "provider-p-only", effort: nil),
                         destination: .newRoom,
-                        workingDirectory: dirY.path,
+                        workingDirectory: dirX.path,
                         mode: .fork,
                         forkSource: .role(devRole),
                         forkModelPolicy: .custom
@@ -3423,10 +3435,11 @@ struct AgentWorkflowEnhancementsHostTests {
                         expectedRevision: savedWrongRuntimeDef.revision,
                         requestID: UUID(),
                         now: now,
-                        authorizationExpiresAt: now.addingTimeInterval(3_600)
+                        authorizationExpiresAt: now.addingTimeInterval(3_600),
+                        startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
                     )
                     let wrongRuntimeStarted = try await r8Store.update(runID: wrongRuntimeRun.id) { execution in
-                        _ = try execution.beginProvisioningRole(roleID: revRole, creationID: UUID(), pluginID: "codex", workingDirectory: dirY.path, now: now)
+                        _ = try execution.beginProvisioningRole(roleID: revRole, creationID: UUID(), pluginID: "codex", workingDirectory: dirX.path, now: now)
                     }
                     let wrongRuntimeRec = try #require(wrongRuntimeStarted.provisionedRoles?[revRole])
                     r8ForkReached.setValue(false)
@@ -3624,7 +3637,7 @@ struct AgentWorkflowEnhancementsHostTests {
             let freshSpec = AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: root.path, autoRecycle: true)
             def.setLaunchSpec(freshSpec, for: freshRole)
             let saved = try await store.saveDefinition(def, expectedRevision: nil)
-            let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             _ = try await store.update(runID: run.id) { execution in
                 _ = try execution.beginProvisioningRole(roleID: freshRole, creationID: freshCreationID, pluginID: "codex", workingDirectory: root.path, now: now)
                 try execution.recordProvisionedRolePane(roleID: freshRole, paneID: "%10", serverID: "1:500", workingDirectory: root.path)
@@ -3833,8 +3846,7 @@ struct AgentWorkflowEnhancementsHostTests {
                 nodes: [n1, n2],
                 edges: [.init(source: n1.id, target: n2.id)],
                 entryNodeID: n1.id,
-                participants: [.init(agentInstanceID: devRole, name: "Dev"), .init(agentInstanceID: revRole, name: "Rev")],
-                roomID: roomID
+                participants: [.init(agentInstanceID: devRole, name: "Dev"), .init(agentInstanceID: revRole, name: "Rev")]
             )
             def.usesRoles = true
             def.bind(srcInstance.target, to: devRole)
@@ -3849,7 +3861,7 @@ struct AgentWorkflowEnhancementsHostTests {
             )
             def.setLaunchSpec(forkSpec, for: revRole)
             let saved = try await store.saveDefinition(def, expectedRevision: nil)
-            let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: roomID)
             let record = try await store.update(runID: run.id) { execution in
                 _ = try execution.beginProvisioningRole(roleID: revRole, creationID: creationID, pluginID: "codex", workingDirectory: root.path, now: now)
             }.provisionedRoles![revRole]!
@@ -3895,7 +3907,7 @@ struct AgentWorkflowEnhancementsHostTests {
             var inheritDef = def
             inheritDef.setLaunchSpec(inheritSpec, for: revRole)
             let savedInherit = try await store.saveDefinition(inheritDef, expectedRevision: saved.revision)
-            let inheritRun = try await store.start(definitionID: savedInherit.id, expectedRevision: savedInherit.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let inheritRun = try await store.start(definitionID: savedInherit.id, expectedRevision: savedInherit.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: roomID)
             let inheritRecord = try await store.update(runID: inheritRun.id) { execution in
                 _ = try execution.beginProvisioningRole(roleID: revRole, creationID: UUID(), pluginID: "codex", workingDirectory: root.path, now: now)
             }.provisionedRoles![revRole]!
@@ -4126,7 +4138,7 @@ struct AgentWorkflowEnhancementsHostTests {
             )
             def.setLaunchSpec(forkSpec, for: revRole)
             let saved = try await store.saveDefinition(def, expectedRevision: nil)
-            let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             _ = try await store.update(runID: run.id) { execution in
                 _ = try execution.beginProvisioningRole(roleID: revRole, creationID: creationID, pluginID: "antigravity", workingDirectory: root.path, now: now)
             }
@@ -4247,6 +4259,7 @@ struct AgentWorkflowEnhancementsHostTests {
         def.setLaunchSpec(forkSpec, for: revRole)
         let saved = try await store.saveDefinition(def, expectedRevision: nil)
 
+        let roomYDirectory = LockIsolated(dirY.path)
         let snapshotCalls = LockIsolated(0)
         let service = AgentWorkflowService(
             store: store,
@@ -4254,19 +4267,19 @@ struct AgentWorkflowEnhancementsHostTests {
             schedule: { _ in },
             livePaneSnapshot: {
                 snapshotCalls.withValue { $0 += 1 }
-                return AgentWorkflowLivePaneSnapshot(sessionDirectories: [roomYRef: dirY.path])
+                return AgentWorkflowLivePaneSnapshot(sessionDirectories: [roomYRef: roomYDirectory.value])
             },
             now: { now }
         )
-        // First start without mismatch confirmation rejects with Room Y (`dirY`) vs target (`dirX`),
-        // proving `needsRoomSessionDirectories` fetched Room Y despite `definition.workingDirectory = dirX`!
+        // First start rejects Room Y (`dirY`) vs target (`dirX`), proving `needsRoomSessionDirectories` fetched Room Y!
         let mismatchFingerprint: String
         do {
             _ = try await service.start(
                 definitionID: saved.id,
                 expectedRevision: saved.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             Issue.record("Expected directory mismatch rejection reporting Room Y vs target X")
             return
@@ -4279,16 +4292,30 @@ struct AgentWorkflowEnhancementsHostTests {
         }
         #expect(snapshotCalls.value == 1)
 
-        // Confirming the cross-directory run pins `dirY` (NOT `dirX`) and reuses Room Y at launch!
+        // D2: Even supplying the mismatch fingerprint MUST still reject cross-directory start!
+        await #expect(throws: AgentWorkflowStartRejection.self) {
+            _ = try await service.start(
+                definitionID: saved.id,
+                expectedRevision: saved.revision,
+                requestID: UUID(),
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                confirmedDirectoryFingerprint: mismatchFingerprint,
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+            )
+        }
+        #expect(snapshotCalls.value == 2)
+
+        // Aligning Room Y to `dirX` lets Start succeed, pins `dirX`, and reuses Room Y at launch!
+        roomYDirectory.setValue(dirX.path)
         let run = try await service.start(
             definitionID: saved.id,
             expectedRevision: saved.revision,
             requestID: UUID(),
             authorizationExpiresAt: now.addingTimeInterval(3_600),
-            confirmedDirectoryFingerprint: mismatchFingerprint
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
-        #expect(snapshotCalls.value == 2)
-        #expect(run.pinnedAutoCreateDirectories?[revRole] == dirY.path)
+        #expect(snapshotCalls.value == 3)
+        #expect(run.pinnedAutoCreateDirectories?[revRole] == dirX.path)
 
         try withDependencies {
             $0[PreferencesService.self] = .inMemory()
@@ -4304,12 +4331,12 @@ struct AgentWorkflowEnhancementsHostTests {
                 tmuxWindowId: "@20",
                 paneIndex: 0,
                 command: "zsh",
-                currentPath: dirY.path,
+                currentPath: dirX.path,
                 width: 120,
                 height: 40,
                 isActive: true,
                 windowName: "shell",
-                directoryPath: dirY.path,
+                directoryPath: dirX.path,
                 workspaceIdentity: roomYIdentity
             )
             let resolved = try coordinator.resolveWorkflowLaunchDestination(
@@ -4320,7 +4347,7 @@ struct AgentWorkflowEnhancementsHostTests {
                 panes: [roomYPane]
             )
             #expect(resolved.session?.sessionName == "RoomY")
-            #expect(resolved.workingDirectory == dirY.path)
+            #expect(resolved.workingDirectory == dirX.path)
         }
     }
 
@@ -4468,8 +4495,7 @@ struct AgentWorkflowEnhancementsHostTests {
                 nodes: [n1, n2],
                 edges: [.init(source: n1.id, target: n2.id)],
                 entryNodeID: n1.id,
-                participants: [.init(agentInstanceID: devRole, name: "Dev"), .init(agentInstanceID: revRole, name: "Rev")],
-                roomID: roomID
+                participants: [.init(agentInstanceID: devRole, name: "Dev"), .init(agentInstanceID: revRole, name: "Rev")]
             )
             def.usesRoles = true
             def.bind(srcInstance.target, to: devRole)
@@ -4482,7 +4508,7 @@ struct AgentWorkflowEnhancementsHostTests {
             )
             def.setLaunchSpec(forkSpec, for: revRole)
             let saved = try await store.saveDefinition(def, expectedRevision: nil)
-            let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: roomID)
             let record = try await store.update(runID: run.id) { execution in
                 _ = try execution.beginProvisioningRole(roleID: revRole, creationID: creationID, pluginID: "antigravity", workingDirectory: root.path, now: now)
             }.provisionedRoles![revRole]!
@@ -4675,7 +4701,7 @@ struct AgentWorkflowEnhancementsHostTests {
 
             // A. ACP `initialize` failure stays retryable (no `forkCopyBlockedReason`), then Continue succeeds!
             try Data("initFail".utf8).write(to: modeFile)
-            let runA = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let runA = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             let creationA = UUID()
             activeCreationID.setValue(creationA)
             let startedA = try await store.update(runID: runA.id) { execution in
@@ -4722,7 +4748,7 @@ struct AgentWorkflowEnhancementsHostTests {
             //    `WorkflowForkCreatedSessionError(childSessionID)` and blocks duplicate Fork on Continue!
             launchedChild.setValue(false)
             try Data("exitTimeout".utf8).write(to: modeFile)
-            let runB = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let runB = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             let creationB = UUID()
             activeCreationID.setValue(creationB)
             let startedB = try await store.update(runID: runB.id) { execution in
@@ -4810,7 +4836,7 @@ struct AgentWorkflowEnhancementsHostTests {
             for: revRole
         )
         let saved = try await localStore.saveDefinition(def, expectedRevision: nil)
-        let run = try await localStore.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await localStore.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         // Finish node 1 so node 2 (`revRole`) is immediately eligible for lazy provisioning.
         _ = try await localStore.update(runID: run.id) { execution in
             let call1 = try execution.prepareInvocation(nodeID: n1.id, now: now)
@@ -5078,8 +5104,7 @@ struct AgentWorkflowEnhancementsHostTests {
             nodes: [n1, n2],
             edges: [.init(source: n1.id, target: n2.id)],
             entryNodeID: n1.id,
-            participants: [.init(agentInstanceID: devRole, name: "Dev"), .init(agentInstanceID: revRole, name: "Rev")],
-            roomID: localRoomID
+            participants: [.init(agentInstanceID: devRole, name: "Dev"), .init(agentInstanceID: revRole, name: "Rev")]
         )
         def.usesRoles = true
         def.bind(srcInstance.target, to: devRole)
@@ -5092,7 +5117,7 @@ struct AgentWorkflowEnhancementsHostTests {
         )
         def.setLaunchSpec(forkSpec, for: revRole)
         let saved = try await localStore.saveDefinition(def, expectedRevision: nil)
-        let localRun = try await localStore.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let localRun = try await localStore.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: localRoomID)
         let localRecord = try await localStore.update(runID: localRun.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: revRole, creationID: localCreationID, pluginID: "antigravity", workingDirectory: root.path, now: now)
         }.provisionedRoles![revRole]!
@@ -5340,7 +5365,7 @@ struct AgentWorkflowEnhancementsHostTests {
             )
             def.setLaunchSpec(forkSpec, for: revRole)
             let saved1 = try await paneFailStore.saveDefinition(def, expectedRevision: nil)
-            let run1 = try await paneFailStore.start(definitionID: saved1.id, expectedRevision: saved1.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let run1 = try await paneFailStore.start(definitionID: saved1.id, expectedRevision: saved1.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             let creation1 = UUID()
             let started1 = try await paneFailStore.update(runID: run1.id) { execution in
                 _ = try execution.beginProvisioningRole(roleID: revRole, creationID: creation1, pluginID: "antigravity", workingDirectory: root.path, now: now)
@@ -5395,7 +5420,7 @@ struct AgentWorkflowEnhancementsHostTests {
             let localStoreBeforeRestart = AgentWorkflowStore(fileURL: localLedger, hostID: hostID)
             _ = try await localStoreBeforeRestart.reconcile([srcObs])
             let savedLocal = try await localStoreBeforeRestart.saveDefinition(def, expectedRevision: nil)
-            let localRun = try await localStoreBeforeRestart.start(definitionID: savedLocal.id, expectedRevision: savedLocal.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let localRun = try await localStoreBeforeRestart.start(definitionID: savedLocal.id, expectedRevision: savedLocal.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             _ = try await localStoreBeforeRestart.update(runID: localRun.id) { execution in
                 let call1 = try execution.prepareInvocation(nodeID: n1.id, now: now)
                 try execution.beginWriting(invocationID: call1.id, instance: dev, now: now)
@@ -5769,7 +5794,7 @@ struct AgentWorkflowEnhancementsHostTests {
         )
         def.setLaunchSpec(forkSpec, for: revRole)
         let saved = try await localStore.saveDefinition(def, expectedRevision: nil)
-        let run = try await localStore.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await localStore.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let creationID = UUID()
         let started = try await localStore.update(runID: run.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: revRole, creationID: creationID, pluginID: "antigravity", workingDirectory: root.path, now: now)
@@ -6111,7 +6136,7 @@ struct AgentWorkflowEnhancementsHostTests {
             )
             def.setLaunchSpec(forkSpec, for: revRole)
             let saved = try await storeBefore.saveDefinition(def, expectedRevision: nil)
-            let run = try await storeBefore.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let run = try await storeBefore.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             _ = try await storeBefore.update(runID: run.id) { execution in
                 let call1 = try execution.prepareInvocation(nodeID: n1.id, now: now)
                 try execution.beginWriting(invocationID: call1.id, instance: dev, now: now)
@@ -6550,7 +6575,7 @@ struct AgentWorkflowEnhancementsHostTests {
         )
         def.setLaunchSpec(forkSpec, for: revRole)
         let saved = try await storeBefore.saveDefinition(def, expectedRevision: nil)
-        let run = try await storeBefore.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await storeBefore.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let creationID = UUID()
         let started = try await storeBefore.update(runID: run.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: revRole, creationID: creationID, pluginID: "codex", workingDirectory: root.path, now: now)
@@ -7088,7 +7113,7 @@ struct AgentWorkflowEnhancementsHostTests {
             def.usesRoles = true
             def.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/repo", autoRecycle: true), for: roleID)
             let savedDef = try await store.saveDefinition(def, expectedRevision: nil)
-            var run = try await store.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            var run = try await store.start(definitionID: savedDef.id, expectedRevision: savedDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             run = try await store.update(runID: run.id) { execution in
                 _ = try execution.beginProvisioningRole(roleID: roleID, creationID: creationID, pluginID: "codex", workingDirectory: "/work/repo", now: now)
                 try execution.recordProvisionedRolePane(roleID: roleID, paneID: "%12", serverID: "1:500", workingDirectory: "/work/repo")
@@ -7304,9 +7329,8 @@ struct AgentWorkflowEnhancementsHostTests {
         let storeA = AgentWorkflowStore(fileURL: dir.appendingPathComponent("ledger-a.json"), hostID: hostA)
         let node = AgentWorkflowNode(name: "RemoteWork", agentInstanceID: roleID, input: .init(text: "Run"))
         var def = AgentWorkflowDefinition(name: "RemoteOrder", hostID: hostA, nodes: [node], edges: [], entryNodeID: node.id, participants: [.init(agentInstanceID: roleID, name: "Remote")])
-        def.roomID = roomID
         def.usesRoles = true
-        def.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/remote/repo", hostID: hostB, autoRecycle: true), for: roleID)
+        let remoteSpec = AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: "/remote/repo", hostID: hostB, autoRecycle: true)
         let saved = try await storeA.saveDefinition(def, expectedRevision: nil)
         let coordReleaseStarted = AsyncStream<Void>.makeStream()
         let coordResumeRelease = AsyncStream<Void>.makeStream()
@@ -7350,7 +7374,12 @@ struct AgentWorkflowEnhancementsHostTests {
             copy.readiness = .ready
             return copy
         }()
-        var runA = try await storeA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        var runA = try await storeA.start(
+            definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleLaunchSpecs: [roleID: remoteSpec],
+            startRoomID: roomID
+        )
         runA = try await storeA.update(runID: runA.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: roleID, creationID: creationID, pluginID: "codex", workingDirectory: "/remote/repo", now: now)
             try execution.recordProvisionedRolePane(roleID: roleID, paneID: "%20", serverID: "b:1", workingDirectory: "/remote/repo")
@@ -7416,7 +7445,7 @@ struct AgentWorkflowEnhancementsHostTests {
         endDef.usesRoles = true
         endDef.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/repo", autoRecycle: true), for: roleID)
         let savedEndDef = try await store.saveDefinition(endDef, expectedRevision: nil)
-        var endRun = try await store.start(definitionID: savedEndDef.id, expectedRevision: savedEndDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        var endRun = try await store.start(definitionID: savedEndDef.id, expectedRevision: savedEndDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         endRun = try await store.update(runID: endRun.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: roleID, creationID: UUID(), pluginID: "codex", workingDirectory: "/work/repo", now: now)
             try execution.recordProvisionedRolePane(roleID: roleID, paneID: "%31", serverID: "1:500", workingDirectory: "/work/repo")
@@ -7442,7 +7471,7 @@ struct AgentWorkflowEnhancementsHostTests {
         approvalDef.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/repo", autoRecycle: true), for: roleID)
         let savedApprovalDef = try await store.saveDefinition(approvalDef, expectedRevision: nil)
         let gateNode = try #require(savedApprovalDef.nodes.first { $0.kind == .approval })
-        var approvalRun = try await store.start(definitionID: savedApprovalDef.id, expectedRevision: savedApprovalDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        var approvalRun = try await store.start(definitionID: savedApprovalDef.id, expectedRevision: savedApprovalDef.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         approvalRun = try await store.update(runID: approvalRun.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: roleID, creationID: UUID(), pluginID: "codex", workingDirectory: "/work/repo", now: now)
             try execution.recordProvisionedRolePane(roleID: roleID, paneID: "%31", serverID: "1:500", workingDirectory: "/work/repo")
@@ -7512,12 +7541,17 @@ struct AgentWorkflowEnhancementsHostTests {
                 .init(agentInstanceID: localRoleID, name: "Local"),
             ]
         )
-        def.roomID = roomID
         def.usesRoles = true
-        def.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/remote/repo", hostID: hostB, autoRecycle: true), for: remoteRoleID)
-        def.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/local/repo", hostID: hostA, autoRecycle: true), for: localRoleID)
+        let remoteSpec = AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: "/remote/repo", hostID: hostB, autoRecycle: true)
+        let localSpec = AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: "/local/repo", hostID: hostA, autoRecycle: true)
+        def.setLaunchSpec(localSpec, for: localRoleID)
         let saved = try await store.saveDefinition(def, expectedRevision: nil)
-        var run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        var run = try await store.start(
+            definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleLaunchSpecs: [remoteRoleID: remoteSpec, localRoleID: localSpec],
+            startRoomID: roomID
+        )
         run = try await store.update(runID: run.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: remoteRoleID, creationID: remoteCreationID, pluginID: "codex", workingDirectory: "/remote/repo", now: now)
             try execution.recordProvisionedRolePane(roleID: remoteRoleID, paneID: "%77", serverID: "b-srv:100", workingDirectory: "/remote/repo")
@@ -7583,7 +7617,7 @@ struct AgentWorkflowEnhancementsHostTests {
         def.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/repo", autoRecycle: true), for: roleA)
         def.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/repo", autoRecycle: true), for: roleB)
         let saved = try await store.saveDefinition(def, expectedRevision: nil)
-        var run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        var run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         run = try await store.update(runID: run.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: roleA, creationID: creationA, pluginID: "codex", workingDirectory: "/work/repo", now: now)
             try execution.recordProvisionedRolePane(roleID: roleA, paneID: "%41", serverID: "1:500", workingDirectory: "/work/repo")
@@ -7708,7 +7742,7 @@ struct AgentWorkflowEnhancementsHostTests {
 
         // Part 3: Preserved normal multi-item local path — two idle roles both recycle cleanly in sequence.
         let creationC = UUID(), creationD = UUID()
-        var run2 = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        var run2 = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         run2 = try await store.update(runID: run2.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: roleA, creationID: creationC, pluginID: "codex", workingDirectory: "/work/repo", now: now)
             try execution.recordProvisionedRolePane(roleID: roleA, paneID: "%41", serverID: "1:500", workingDirectory: "/work/repo")
@@ -7755,9 +7789,8 @@ struct AgentWorkflowEnhancementsHostTests {
             name: "OnRunEndedOrder", hostID: hostA, nodes: [node], edges: [], entryNodeID: node.id,
             participants: [.init(agentInstanceID: roleID, name: "Remote")]
         )
-        def.roomID = roomID
         def.usesRoles = true
-        def.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/remote/repo", hostID: hostB, autoRecycle: true), for: roleID)
+        let remoteSpec = AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: "/remote/repo", hostID: hostB, autoRecycle: true)
         let saved = try await storeA.saveDefinition(def, expectedRevision: nil)
 
         let events = LockIsolated<[String]>([])
@@ -7794,7 +7827,12 @@ struct AgentWorkflowEnhancementsHostTests {
 
         // 1. Interleave `drainPendingAutoRecycles` while `end()` is suspended inside `onRunEnded`:
         //    `enqueuePendingRemoteReleases` already ran before `onRunEnded`, so recycle MUST NOT precede release.
-        var run1 = try await storeA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        var run1 = try await storeA.start(
+            definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleLaunchSpecs: [roleID: remoteSpec],
+            startRoomID: roomID
+        )
         run1 = try await storeA.update(runID: run1.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: roleID, creationID: creation1, pluginID: "codex", workingDirectory: "/remote/repo", now: now)
             try execution.recordProvisionedRolePane(roleID: roleID, paneID: "%60", serverID: "b:1", workingDirectory: "/remote/repo")
@@ -7817,7 +7855,12 @@ struct AgentWorkflowEnhancementsHostTests {
         // 2. Direct `drainPendingAutoRecycles` for a terminal run whose release was never pre-registered
         //    (e.g., Runner completion before `handleRunCompleted` or fresh restart) MUST release before recycling.
         events.setValue([])
-        var run2 = try await storeA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        var run2 = try await storeA.start(
+            definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleLaunchSpecs: [roleID: remoteSpec],
+            startRoomID: roomID
+        )
         run2 = try await storeA.update(runID: run2.id) { execution in
             _ = try execution.beginProvisioningRole(roleID: roleID, creationID: creation2, pluginID: "codex", workingDirectory: "/remote/repo", now: now)
             try execution.recordProvisionedRolePane(roleID: roleID, paneID: "%60", serverID: "b:1", workingDirectory: "/remote/repo")
@@ -7940,5 +7983,339 @@ struct AgentWorkflowEnhancementsHostTests {
                 Issue.record("Expected underlying Process.run launch failure to be preserved, got \(String(describing: resp.recycleOutcome))")
             }
         }
+    }
+
+    // MARK: - D6: Offline read-only Room cache allows existing members, pauses before side effects, and recovers pending binds
+
+    @Test
+    @MainActor
+    func offlineReadOnlyRoomCacheAllowsExistingMembersPausesBeforeCreateAndRecoversPendingBind() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-d6-offline-room-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let hostID = UUID(), roomID = UUID(), otherRoomID = UUID()
+        let devRole = UUID(), revRole = UUID()
+        let memberPaneID = UUID(), ungroupedPaneID = UUID(), newAgentPaneID = UUID()
+        let memberWS = WorkspacePaneIdentity(serverID: "1:500", sessionID: UUID(), windowID: UUID(), paneID: memberPaneID)
+        let newAgentWS = WorkspacePaneIdentity(serverID: "1:500", sessionID: UUID(), windowID: UUID(), paneID: newAgentPaneID)
+
+        let memberObs = AgentWorkflowObservation(
+            pluginID: "codex", processID: 801, processRuntimeID: "rt-801",
+            workspacePane: memberWS, paneID: "%81", conversationID: "conv-801",
+            displayName: "Member Dev", workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+        )
+        let newAgentObs = AgentWorkflowObservation(
+            pluginID: "codex", processID: 802, processRuntimeID: "rt-802",
+            workspacePane: newAgentWS, paneID: "%82", conversationID: "conv-802",
+            displayName: "Created Rev", workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+        )
+
+        let online = LockIsolated(true)
+        let currentRooms = LockIsolated([
+            WorkspaceRoom(id: roomID, name: "CtrlX", members: [.init(hostID: hostID, paneID: memberPaneID)]),
+            WorkspaceRoom(id: otherRoomID, name: "OtherRoom", members: []),
+        ])
+        let revisionBox = LockIsolated(1)
+        let paneCreateCalls = LockIsolated(0)
+
+        let quota = RelayQuotaStatus(
+            accountID: "acct-d6-offline",
+            accountName: "D6User",
+            enabled: true,
+            period: "2026-12",
+            resetsAt: now.addingTimeInterval(3_600),
+            baseBytes: 1_000,
+            extraBytes: 0,
+            usedBytes: 0,
+            revision: 1
+        )
+        let forkCore = WorkflowForkTestCore(forkHasSideEffects: true)
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+            $0[AgentResumeExecutableClient.self].resolve = { configured, fallback in configured ?? fallback }
+            $0[RelayAccessClient.self] = RelayAccessClient(
+                status: { _, _, _ in RelayAccessStatus(metered: true, quota: quota) },
+                removePair: { _, _, _ in },
+                validateKey: { _, _ in RelayAccessStatus(metered: true, quota: quota) }
+            )
+            $0[RelayRoomsClient.self].list = { _ in
+                guard online.value else {
+                    throw WorkspaceRoomError(code: .offline, message: "Relay offline")
+                }
+                return WorkspaceRoomsSnapshot(accountID: "acct-d6-offline", revision: revisionBox.value, rooms: currentRooms.value)
+            }
+            $0[RelayRoomsClient.self].assignMember = { request, _ in
+                guard online.value else {
+                    throw WorkspaceRoomError(code: .offline, message: "Relay offline")
+                }
+                var rooms = currentRooms.value
+                for idx in rooms.indices {
+                    rooms[idx].members.removeAll { $0.hostID == request.hostID && $0.paneID == request.paneID }
+                    if rooms[idx].id == request.targetRoomID {
+                        rooms[idx].members.append(.init(hostID: request.hostID, paneID: request.paneID))
+                    }
+                }
+                let updatedRooms = rooms
+                currentRooms.setValue(updatedRooms)
+                let nextRev = revisionBox.withValue {
+                    $0 += 1
+                    return $0
+                }
+                let snapshot = WorkspaceRoomsSnapshot(accountID: "acct-d6-offline", revision: nextRev, rooms: updatedRooms)
+                return WorkspaceRoomsResponse(snapshot: snapshot, room: updatedRooms.first { $0.id == request.targetRoomID })
+            }
+            $0[ProcessRunner.self].run = { _, arguments, _, _ in
+                if arguments.contains("new-session") || arguments.contains("new-window") {
+                    paneCreateCalls.withValue { $0 += 1 }
+                }
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)
+            let registry = PluginRegistry()
+            await registry.enable("codex", host: MockPluginHost(), env: PluginEnv(
+                pluginRoot: root.appendingPathComponent("plugin"),
+                stateDir: root,
+                appVersion: "test",
+                settings: Data(#"{"autoRun":true}"#.utf8),
+                marketplaceSource: root
+            ))
+            coordinator.pluginRegistry = registry
+            defer { Task { await registry.disable("codex") } }
+
+            // Configure Relay-backed WorkspaceRoomStore, sync initial online snapshot, then go OFFLINE into read-only cache.
+            coordinator.workspaceRoomStore.configureSource(
+                .relayAccount(
+                    accountID: "acct-d6-offline",
+                    auth: RelayRoomsAuthContext(
+                        server: "https://relay.example.com",
+                        pairID: "pair-d6",
+                        role: "host",
+                        expectedAccountID: "acct-d6-offline"
+                    )
+                )
+            )
+            let initialSnap = await coordinator.workspaceRoomStore.refresh(forceFresh: true)
+            #expect(initialSnap?.room(id: roomID)?.name == "CtrlX")
+            #expect(coordinator.workspaceRoomStore.canMutate)
+
+            online.setValue(false)
+            _ = await coordinator.workspaceRoomStore.refresh(forceFresh: true)
+            #expect(coordinator.workspaceRoomStore.isReadOnlyCache)
+            #expect(!coordinator.workspaceRoomStore.canMutate)
+
+            // 1. D6: Offline read-only cache STILL allows verified local Room members and rejects ungrouped Agents!
+            let verifiedName = try await coordinator.verifyLocalRoomWorkflowMembership(
+                roomID: roomID,
+                members: [.init(hostID: hostID, paneID: memberPaneID)]
+            )
+            #expect(verifiedName == "CtrlX")
+
+            await #expect(throws: AgentWorkflowError.self) {
+                _ = try await coordinator.verifyLocalRoomWorkflowMembership(
+                    roomID: roomID,
+                    members: [.init(hostID: hostID, paneID: ungroupedPaneID)]
+                )
+            }
+
+            // 2. D6: Offline read-only cache pauses BEFORE creating a tmux pane or copying a Fork session!
+            let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
+            let instances = try await store.reconcile([memberObs])
+            let memberInst = instances[0]
+            coordinator.agentWorkflowStore = store
+            coordinator.agentRuntimeCatalog = AgentRuntimeCatalog(hostID: hostID) { _ in [memberObs] }
+
+            let n1 = AgentWorkflowNode(name: "Dev", agentInstanceID: devRole)
+            let n2 = AgentWorkflowNode(name: "Rev", agentInstanceID: revRole)
+            var def = AgentWorkflowDefinition(
+                name: "Offline Auto-Create Guard",
+                hostID: hostID,
+                nodes: [n1, n2],
+                edges: [.init(source: n1.id, target: n2.id)],
+                entryNodeID: n1.id,
+                participants: [.init(agentInstanceID: devRole, name: "Dev"), .init(agentInstanceID: revRole, name: "Rev")]
+            )
+            def.usesRoles = true
+            def.bind(memberInst.target, to: devRole)
+            let freshSpec = AgentWorkflowAgentLaunchSpec(
+                pluginID: "codex",
+                destination: .newRoom,
+                workingDirectory: root.path
+            )
+            def.setLaunchSpec(freshSpec, for: revRole)
+            let saved = try await store.saveDefinition(def, expectedRevision: nil)
+            let run = try await store.start(
+                definitionID: saved.id,
+                expectedRevision: saved.revision,
+                requestID: UUID(),
+                now: now,
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: roomID,
+                startRoomName: "CtrlX"
+            )
+            let record = try await store.update(runID: run.id) { execution in
+                _ = try execution.beginProvisioningRole(roleID: revRole, creationID: UUID(), pluginID: "codex", workingDirectory: root.path, now: now)
+            }.provisionedRoles![revRole]!
+
+            do {
+                _ = try await coordinator.provisionWorkflowRole(
+                    run: run,
+                    roleID: revRole,
+                    spec: freshSpec,
+                    record: record,
+                    requireMutableRoomBeforeCreate: true,
+                    onPaneCreated: { _, _, _ in }
+                )
+                Issue.record("Expected offline read-only Room cache to pause before creating tmux pane")
+            } catch let error as AgentWorkflowError {
+                #expect(error.localizedDescription.contains("offline"))
+            }
+            #expect(paneCreateCalls.value == 0)
+            #expect(await forkCore.forkCalls == 0)
+
+            // 3. D6: Disconnect AFTER pane creation records pendingBind and throws;
+            //    reconnect binds cleanly into Room R (and refuses to steal if moved to another Room).
+            let createdInstance = newAgentObs.instance(hostID: hostID, id: UUID())
+            await #expect(throws: AgentWorkflowError.self) {
+                try await coordinator.bindAutoCreatedAgentToRoom(roomID: roomID, instance: createdInstance)
+            }
+            #expect(coordinator.workspaceRoomStore.pendingBinds.contains {
+                $0.roomID == roomID && $0.hostID == hostID && $0.paneID == newAgentPaneID
+            })
+
+            // Reconnect when another device moved the created Agent into `otherRoomID` -> refuses to steal!
+            online.setValue(true)
+            currentRooms.setValue([
+                WorkspaceRoom(id: roomID, name: "CtrlX", members: [.init(hostID: hostID, paneID: memberPaneID)]),
+                WorkspaceRoom(id: otherRoomID, name: "OtherRoom", members: [.init(hostID: hostID, paneID: newAgentPaneID)]),
+            ])
+            do {
+                try await coordinator.bindAutoCreatedAgentToRoom(roomID: roomID, instance: createdInstance)
+                Issue.record("Expected refusal to steal Agent already moved to OtherRoom")
+            } catch let error as AgentWorkflowError {
+                #expect(error.localizedDescription.contains("OtherRoom"))
+            }
+            #expect(currentRooms.value.first(where: { $0.id == otherRoomID })?.contains(agentID: createdInstance.agentID) == true)
+            #expect(coordinator.workspaceRoomStore.pendingBinds.isEmpty)
+
+            // Reconnect when ungrouped -> binds cleanly into `roomID` and clears pendingBind!
+            currentRooms.setValue([
+                WorkspaceRoom(id: roomID, name: "CtrlX", members: [.init(hostID: hostID, paneID: memberPaneID)]),
+                WorkspaceRoom(id: otherRoomID, name: "OtherRoom", members: []),
+            ])
+            try await coordinator.bindAutoCreatedAgentToRoom(roomID: roomID, instance: createdInstance)
+            #expect(currentRooms.value.first(where: { $0.id == roomID })?.contains(agentID: createdInstance.agentID) == true)
+            #expect(coordinator.workspaceRoomStore.pendingBinds.isEmpty)
+
+            // 4. Round 1 #4: Target Room deleted while storage stays online MUST fail BEFORE creating any tmux pane!
+            currentRooms.setValue([
+                WorkspaceRoom(id: otherRoomID, name: "OtherRoom", members: []),
+            ])
+            _ = await coordinator.workspaceRoomStore.refresh(forceFresh: true)
+            #expect(coordinator.workspaceRoomStore.canMutate)
+            let deletedRecord = try await store.update(runID: run.id) { execution in
+                _ = try execution.beginProvisioningRole(roleID: revRole, creationID: UUID(), pluginID: "codex", workingDirectory: root.path, now: now)
+            }.provisionedRoles![revRole]!
+            do {
+                _ = try await coordinator.provisionWorkflowRole(
+                    run: run,
+                    roleID: revRole,
+                    spec: freshSpec,
+                    record: deletedRecord,
+                    requireMutableRoomBeforeCreate: true,
+                    onPaneCreated: { _, _, _ in }
+                )
+                Issue.record("Expected deleted Room to fail before creating tmux pane")
+            } catch let error as AgentWorkflowError {
+                #expect(error.localizedDescription.contains("no longer exists"))
+            }
+            #expect(paneCreateCalls.value == 0)
+
+            // 5. Round 1 #4: Room goes offline during preparation (`verifyBeforeLaunch`) -> aborts before tmux create!
+            currentRooms.setValue([
+                WorkspaceRoom(id: roomID, name: "CtrlX", members: [.init(hostID: hostID, paneID: memberPaneID)]),
+            ])
+            _ = await coordinator.workspaceRoomStore.refresh(forceFresh: true)
+            #expect(coordinator.workspaceRoomStore.canMutate)
+            let midPrepRecord = try await store.update(runID: run.id) { execution in
+                _ = try execution.beginProvisioningRole(roleID: revRole, creationID: UUID(), pluginID: "codex", workingDirectory: root.path, now: now)
+            }.provisionedRoles![revRole]!
+            let verifyCount = LockIsolated(0)
+            do {
+                _ = try await coordinator.provisionWorkflowRole(
+                    run: run,
+                    roleID: revRole,
+                    spec: freshSpec,
+                    record: midPrepRecord,
+                    requireMutableRoomBeforeCreate: true,
+                    verifyBeforeLaunch: {
+                        let count = verifyCount.withValue { val -> Int in
+                            val += 1
+                            return val
+                        }
+                        if count >= 2 {
+                            online.setValue(false)
+                        }
+                    },
+                    onPaneCreated: { _, _, _ in }
+                )
+                Issue.record("Expected mid-preparation Room disconnect to fail before creating tmux pane")
+            } catch let error as AgentWorkflowError {
+                #expect(error.localizedDescription.contains("offline"))
+            }
+            #expect(paneCreateCalls.value == 0)
+        }
+    }
+
+    @Test("Round 1 #3: CLI workflow.start with room_id rejects legacy remote Host lacking enhancements capability with 0 RPCs")
+    @MainActor
+    func cliStartWithRoomIDRejectsLegacyRemoteHostWithoutEnhancementsWithZeroRPCs() async throws {
+        let hostID = UUID()
+        let defID = UUID()
+        let roomID = UUID()
+        let rpcCount = LockIsolated(0)
+        let peer = try #require(PluginIngressPeer.capture(peerPID: 992, userID: 501) { pid in
+            pid == 992 ? .init(processID: 992, parentProcessID: 1, userID: 501, startSeconds: 10, startMicroseconds: 0) : nil
+        })
+        let authorizer = CLICallerAuthorizer(
+            isOperatorCLIEnabled: { true },
+            managedAgents: { ManagedAgentProcessSnapshot(agents: []) },
+            confirmOperator: { _, _, _ in .approved }
+        )
+        let formatter = ISO8601DateFormatter()
+        let request = JSONRPCRequest(
+            id: "r1-3-start",
+            method: "workflow.start",
+            params: [
+                "id": .string(defID.uuidString),
+                "revision": .int(1),
+                "request_id": .string(UUID().uuidString),
+                "expires_at": .string(formatter.string(from: Date().addingTimeInterval(3_600))),
+                "room_id": .string(roomID.uuidString),
+            ]
+        )
+        let response = await WorkflowOperatorCLIService.handle(
+            request,
+            peer: peer,
+            authorizer: authorizer,
+            hostLabel: "Legacy Mac",
+            resolveHostID: { hostID },
+            perform: { _, _ in
+                rpcCount.withValue { $0 += 1 }
+                return AgentWorkflowResponse(hostID: hostID)
+            },
+            supportsRoomWorkflows: true,
+            supportsWorkflowEnhancements: false
+        )
+        #expect(response.error?.code == "unsupported_on_remote_host")
+        #expect(rpcCount.value == 0)
     }
 }

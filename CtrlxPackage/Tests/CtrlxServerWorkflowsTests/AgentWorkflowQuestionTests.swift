@@ -52,7 +52,7 @@ struct AgentWorkflowQuestionTests {
             edges: [.init(source: entry.id, target: asking.id), .init(source: entry.id, target: parallel.id), .init(source: asking.id, target: next.id)],
             entryNodeID: entry.id
         ), expectedRevision: nil)
-        let started = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        let started = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let run = try await store.update(runID: started.id) {
             _ = try $0.prepareInvocation(nodeID: entry.id, now: Date())
             let invocation = try $0.prepareInvocation(nodeID: asking.id, now: Date())

@@ -346,26 +346,36 @@ package actor AgentWorkflowDelegatedRuntime {
                     roomID: roomID
                 )
                 return RemoteWorkflowResponse(invocation: updated.snapshot)
-            case let .remindStep(prompt):
-                let updated = try await sendFollowUpPrompt(
-                    roomID: roomID,
-                    runID: runID,
-                    invocationID: invocationID,
-                    caller: caller,
-                    prompt: prompt,
-                    useFollowUpInspection: false
-                )
-                return RemoteWorkflowResponse(invocation: updated.snapshot)
-            case let .checkIn(prompt):
-                let updated = try await sendFollowUpPrompt(
-                    roomID: roomID,
-                    runID: runID,
-                    invocationID: invocationID,
-                    caller: caller,
-                    prompt: prompt,
-                    useFollowUpInspection: true
-                )
-                return RemoteWorkflowResponse(invocation: updated.snapshot)
+            case let .remindStep(prompt, expectedWorkingDirectory):
+                do {
+                    let updated = try await sendFollowUpPrompt(
+                        roomID: roomID,
+                        runID: runID,
+                        invocationID: invocationID,
+                        caller: caller,
+                        prompt: prompt,
+                        expectedWorkingDirectory: expectedWorkingDirectory,
+                        useFollowUpInspection: false
+                    )
+                    return RemoteWorkflowResponse(invocation: updated.snapshot)
+                } catch let error as AgentWorkflowInputNotWritten {
+                    return RemoteWorkflowResponse(inputNotWrittenReason: error.reason)
+                }
+            case let .checkIn(prompt, expectedWorkingDirectory):
+                do {
+                    let updated = try await sendFollowUpPrompt(
+                        roomID: roomID,
+                        runID: runID,
+                        invocationID: invocationID,
+                        caller: caller,
+                        prompt: prompt,
+                        expectedWorkingDirectory: expectedWorkingDirectory,
+                        useFollowUpInspection: true
+                    )
+                    return RemoteWorkflowResponse(invocation: updated.snapshot)
+                } catch let error as AgentWorkflowInputNotWritten {
+                    return RemoteWorkflowResponse(inputNotWrittenReason: error.reason)
+                }
             }
 
         case let .provisionRole(provision):
@@ -667,16 +677,16 @@ package actor AgentWorkflowDelegatedRuntime {
                     }
                 }
                 try await verifyActiveAuthorization()
+                let currentMembers = try await roomMembersRef(provision.roomID)
                 if let expectedForkSourceAgentID {
-                    let currentMembers = try await roomMembersRef(provision.roomID)
                     guard currentMembers.contains(expectedForkSourceAgentID) else {
                         throw AgentWorkflowError("The Fork source Agent is no longer a member of the authorized Room.")
                     }
-                    // R5: Re-verify authorization, permit, revocation epoch, and expiry AFTER
-                    // awaiting the Room membership query so revocation during `roomMembers`
-                    // cannot proceed to native Fork dispatch.
-                    try await verifyActiveAuthorization()
                 }
+                // R5 / #4: Re-verify authorization, permit, revocation epoch, and expiry AFTER
+                // awaiting the fresh Room query so revocation or Room deletion during preparation
+                // cannot proceed to tmux creation or native Fork dispatch.
+                try await verifyActiveAuthorization()
             }
             let result: AgentWorkflowProvisionedResult
             let onPaneCreated: @Sendable (String, String, String?) async throws -> Void = { paneID, serverID, _ in
@@ -1463,6 +1473,7 @@ package actor AgentWorkflowDelegatedRuntime {
         invocationID: UUID,
         caller: DelegatedWorkflowCaller,
         prompt: String,
+        expectedWorkingDirectory: String? = nil,
         useFollowUpInspection: Bool
     ) async throws -> DelegatedWorkflowInvocation {
         guard
@@ -1484,17 +1495,21 @@ package actor AgentWorkflowDelegatedRuntime {
         let checkOwner = checkInputOwner
         let authCheck = isAuthorized
         let storeRef = delegatedStore
-        let instance = invocation.instance
+        var instance = invocation.instance
+        if let expectedWorkingDirectory, !expectedWorkingDirectory.isEmpty {
+            instance.workingDirectory = expectedWorkingDirectory
+        }
+        let targetInstance = instance
         try await writeOnMainActor(
             gate: gate,
-            instance: instance,
+            instance: targetInstance,
             file: file,
             images: [],
             claim: claim,
             inspectProvider: inspectProvider,
             submitProvider: submit,
             authorize: {
-                try await checkOwner(instance.agentID)
+                try await checkOwner(targetInstance.agentID)
                 let stillAuthorized = await authCheck(caller, roomID)
                 return try await storeRef.authorizeWrite(
                     runID: runID,

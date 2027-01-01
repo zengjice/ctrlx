@@ -26,7 +26,7 @@ both saved project workflows and the 8 read-only built-in preset configurations
 `Investigation`, `Code Review`). Reuse a suitable saved project workflow before
 starting a built-in configuration directly with `--task`, fresh `--bindings` /
 `--launch-specs`, optional `--commit` / `--publish` / `--no-artifacts`, and
-optional `--room-id`.
+required `--room-id`.
 
 When intent, scope, target and authorization are clear, act and explain why.
 For material ambiguity—or a borderline medium engineering task where single Agent
@@ -60,8 +60,9 @@ gate to work around a blocked action.
     approval, one publication and read-only verification); add `--no-artifacts`
     only for remote or container releases without local Git/artifact manifest
     checks (human approval remains mandatory).
-  - Pass `--room-id ROOM_UUID` to run a built-in preset in a Room (including
-    cross-Host Room members) without mutating the preset definition.
+  - Always pass `--room-id ROOM_UUID` when starting any saved configuration or
+    built-in preset; all participating Agents (including cross-Host Room
+    members) must belong to that Room without mutating the configuration.
 - `workflows run` returns round-1 pre-loop baseline results alongside
   final-round results labeled with `nodeName`, `roleName` and `round`.
 - If `run.summary.pendingApprovalID` is present, direct the user to Review

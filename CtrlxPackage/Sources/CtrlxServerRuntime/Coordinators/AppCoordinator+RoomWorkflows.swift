@@ -95,10 +95,7 @@
                         .controlInvocation(roomID: roomID, runID: runID, invocationID: invocationID, action: action),
                         to: hostID
                     )
-                    guard let snapshot = response.invocation else {
-                        throw AgentWorkflowError("Participant Host did not return a control snapshot.")
-                    }
-                    return snapshot
+                    return try RemoteAgentWorkflowTransport.decodeControlInvocationResponse(response)
                 },
                 provisionRole: { [weak self] hostID, request in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -305,6 +302,39 @@
             } catch {
                 throw AgentWorkflowError(error.localizedDescription)
             }
+        }
+
+        /// Verifies Room membership for a single-Host local workflow start (D1/D6).
+        /// Uses a fresh authoritative refresh when online, and falls back to the local cached
+        /// Room snapshot when operating in offline read-only cache mode so confirmed local
+        /// members can still start and run while ungrouped or non-member Agents are rejected.
+        package func verifyLocalRoomWorkflowMembership(
+            roomID: UUID,
+            members: [WorkspaceRoomMember]
+        ) async throws -> String? {
+            let room: WorkspaceRoom
+            if let fresh = await workspaceRoomStore.refresh(forceFresh: true) {
+                guard let found = fresh.room(id: roomID) else {
+                    throw AgentWorkflowError("This Room no longer exists.")
+                }
+                room = found
+            } else if workspaceRoomStore.isReadOnlyCache || !workspaceRoomStore.canMutate,
+                      let cached = workspaceRoomStore.room(id: roomID) {
+                room = cached
+            } else {
+                throw AgentWorkflowError("This Room could not be found. Refresh Rooms and try again.")
+            }
+            for member in members {
+                let agentID = AgentID(hostID: member.hostID, paneID: member.paneID)
+                guard room.contains(agentID: agentID) else {
+                    throw AgentWorkflowError("All participating Agents must belong to Room \"\(room.name)\".")
+                }
+            }
+            return room.name
+        }
+
+        package func roomWorkflowDisplayName(roomID: UUID) -> String? {
+            workspaceRoomStore.room(id: roomID)?.name
         }
 
         /// Aggregates Coordinator + authorized paired Participant Host instances belonging to `roomID`.

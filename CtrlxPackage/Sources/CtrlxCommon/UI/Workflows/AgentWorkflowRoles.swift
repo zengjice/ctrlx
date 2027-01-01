@@ -23,13 +23,9 @@ struct AgentWorkflowDirectoryWarningBanner: View {
         case .editor:
             return "You can still save this configuration and adjust Agents before starting."
         case .detail:
-            return check.requiresConfirmation
-                ? "Starting will require confirmation or matching directories."
-                : "Verify these directories are intentional before starting."
+            return "All workflow roles must share the same working directory on each Host before starting."
         case .start:
-            return check.requiresConfirmation
-                ? "Choose Agents in the same directory or confirm running across different directories below."
-                : "Verify these directories are intentional before starting."
+            return "All workflow roles must share the same working directory on each Host. Choose matching Agents or clear roles to switch directory."
         }
     }
 
@@ -64,6 +60,10 @@ struct AgentWorkflowRoles: View {
     var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     var sessions: [AgentWorkflowLaunchCatalog.Session] = []
     var homeDirectory: String?
+    var homeDirectoriesByHostID: [UUID: String] = [:]
+    var roomID: UUID?
+    var allowedAgentIDs: Set<AgentID>?
+    var explicitSelectedAgentIDsByRoleID: [UUID: AgentID] = [:]
     var preferredRoomID: String?
     var savedDefinition: AgentWorkflowDefinition?
     var historyAnchorAgentID: ((UUID) -> AgentID?)?
@@ -82,6 +82,7 @@ struct AgentWorkflowRoles: View {
     let chooseAgent: (AgentWorkflowParticipant) -> Void
     var configureAutoCreate: ((AgentWorkflowParticipant) -> Void)?
     var newAgent: ((AgentWorkflowParticipant) -> Void)?
+    var onClearRole: ((UUID) -> Void)?
     var onRemoveRole: ((UUID) -> Void)?
 
     @State private var popoverRoleID: UUID?
@@ -157,7 +158,7 @@ struct AgentWorkflowRoles: View {
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(.quaternary, in: .capsule)
                     if
-                        definition.roomID != nil || hostNamesByHostID.count > 1,
+                        hostNamesByHostID.count > 1 || (roomID != nil && instance.hostID != definition.hostID),
                         let hostName = hostNamesByHostID[instance.hostID] {
                         HStack(spacing: 3) {
                             Symbols.laptopcomputer.image
@@ -217,7 +218,8 @@ struct AgentWorkflowRoles: View {
             }
 
             if let instance {
-                let dirDisplay = AgentWorkflowRoomGroup.shortenedDisplayPath(instance.workingDirectory, homeDirectory: homeDirectory) ?? instance.workingDirectory
+                let effectiveHome = homeDirectoriesByHostID[instance.hostID] ?? (instance.hostID == definition.hostID ? homeDirectory : nil)
+                let dirDisplay = AgentWorkflowRoomGroup.shortenedDisplayPath(instance.workingDirectory, homeDirectory: effectiveHome) ?? instance.workingDirectory
                 Text(dirDisplay)
                     .font(.caption)
                     .foregroundStyle(directoryDiffers ? Color.orange : Color.secondary)
@@ -272,6 +274,10 @@ struct AgentWorkflowRoles: View {
                         sessions: sessions,
                         sessionDirectories: sessionDirectories,
                         homeDirectory: homeDirectory,
+                        homeDirectoriesByHostID: homeDirectoriesByHostID,
+                        roomID: roomID,
+                        allowedAgentIDs: allowedAgentIDs,
+                        explicitSelectedAgentID: explicitSelectedAgentIDsByRoleID[role.id],
                         preferredRoomID: preferredRoomID,
                         savedDefinition: savedDefinition,
                         historyAnchorAgentID: historyAnchorAgentID?(role.id),
@@ -304,6 +310,16 @@ struct AgentWorkflowRoles: View {
                     .buttonStyle(.borderless)
                     .font(.caption)
                     .accessibilityIdentifier("workflow-role-new-agent-\(role.id)")
+                }
+
+                if let onClearRole, definition.agentTargets?[role.id] != nil || launchSpec != nil {
+                    Button("Clear") {
+                        onClearRole(role.id)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("workflow-role-clear-\(role.id)")
                 }
             }
 
@@ -353,7 +369,7 @@ struct AgentWorkflowRoles: View {
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(.quaternary, in: .capsule)
                     if
-                        definition.roomID != nil || hostNamesByHostID.count > 1,
+                        hostNamesByHostID.count > 1 || (roomID != nil && instance.hostID != definition.hostID),
                         let hostName = hostNamesByHostID[instance.hostID] {
                         HStack(spacing: 3) {
                             Symbols.laptopcomputer.image
@@ -435,6 +451,10 @@ struct AgentWorkflowRoles: View {
             if let newAgent {
                 Button("New Agent…") { newAgent(role) }
                     .accessibilityIdentifier("workflow-role-new-agent-\(role.id)")
+            }
+            if let onClearRole, definition.agentTargets?[role.id] != nil || launchSpec != nil {
+                Button("Clear assignment") { onClearRole(role.id) }
+                    .accessibilityIdentifier("workflow-role-clear-\(role.id)")
             }
             if editable {
                 Button("Remove role", role: .destructive) {

@@ -1,7 +1,9 @@
 #if os(macOS)
     import AppKit
+    import Clocks
     import CtrlxLoopbackTestSupport
     import CtrlxNetworking
+    import Dependencies
     import SwiftUI
     import Testing
     @testable import CtrlxCommon
@@ -814,8 +816,8 @@
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
             let hostID = UUID()
-            let instances = ["/repo-a", "/repo-b"].enumerated().map { index, directory in
-                AgentWorkflowInstance(hostID: hostID, pluginID: "codex", processID: Int32(index + 42), processRuntimeID: "runtime-\(index)", workspacePane: .init(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%\(index)", conversationID: "conversation-\(index)", displayName: "demo · work", workingDirectory: directory, capabilities: .init(maximumInputBytes: 100_000), readiness: .ready)
+            let instances = [0, 1].map { index in
+                AgentWorkflowInstance(hostID: hostID, pluginID: "codex", processID: Int32(index + 42), processRuntimeID: "runtime-\(index)", workspacePane: .init(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID()), paneID: "%\(index)", conversationID: "conversation-\(index)", displayName: "demo · work", workingDirectory: "/repo-a", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready)
             }
             var original = AgentWorkflowDefinition(name: "Review loop", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID(), initialInput: .init(text: "Old task", attachmentIDs: [UUID()]))
             TestReviewLoopDefinition.apply(to: &original, developerID: UUID(), reviewerID: UUID())
@@ -1529,6 +1531,180 @@
             let selector = NSSelectorFromString("accessibilityFrame")
             let method = try #require(object.method(for: selector))
             return unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(object, selector)
+        }
+
+        @Test("Round 1 #10/#11: Editor ranks Picker using current-workflow partner history and explicit selection, and enforces peer directory lock on Fork picker")
+        func editorRanksPickerWithHistoryAndExplicitSelectionAndLocksForkDirectory() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+
+            let hostID = UUID()
+            let devRole = UUID()
+            let revRole = UUID()
+            let mainDev = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 1, processRuntimeID: "rt-1",
+                workspacePane: .init(serverID: "s1", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%1", conversationID: UUID().uuidString,
+                displayName: "ctrlx · main dev", workingDirectory: "/Users/alice/repo",
+                capabilities: .init(maximumInputBytes: 256 * 1_024), readiness: .ready
+            )
+            let mainReview = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 2, processRuntimeID: "rt-2",
+                workspacePane: .init(serverID: "s1", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%2", conversationID: UUID().uuidString,
+                displayName: "ctrlx · main review", workingDirectory: "/Users/alice/repo",
+                capabilities: .init(maximumInputBytes: 256 * 1_024), readiness: .ready
+            )
+            let relay = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 3, processRuntimeID: "rt-3",
+                workspacePane: .init(serverID: "s1", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%3", conversationID: UUID().uuidString,
+                displayName: "ctrlx · relay", workingDirectory: "/Users/alice/repo",
+                capabilities: .init(maximumInputBytes: 256 * 1_024), readiness: .ready
+            )
+            let otherWt = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 4, processRuntimeID: "rt-4",
+                workspacePane: .init(serverID: "s1", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%4", conversationID: UUID().uuidString,
+                displayName: "ctrlx · wt review", workingDirectory: "/Users/alice/repo/.worktrees/wt",
+                capabilities: .init(maximumInputBytes: 256 * 1_024), readiness: .ready
+            )
+
+            let n1 = AgentWorkflowNode(name: "Dev", agentInstanceID: devRole, input: .init(text: "Build"))
+            let n2 = AgentWorkflowNode(name: "Rev", agentInstanceID: revRole, input: .init(text: "Review"))
+            var def = AgentWorkflowDefinition(
+                name: "Editor Ranking Flow",
+                hostID: hostID,
+                nodes: [n1, n2],
+                edges: [.init(source: n1.id, target: n2.id)],
+                entryNodeID: n1.id,
+                participants: [.init(agentInstanceID: devRole, name: "Developer"), .init(agentInstanceID: revRole, name: "Reviewer")]
+            )
+            def.usesRoles = true
+            def.bind(mainDev.target, to: devRole)
+
+            // Past completed run of THIS workflow paired mainDev with relay!
+            var pastDef = def
+            pastDef.bind(relay.target, to: revRole)
+            var pastRun = AgentWorkflowRun(
+                definition: pastDef,
+                instances: [mainDev, relay],
+                createdAt: Date().addingTimeInterval(-120),
+                authorizationExpiresAt: Date().addingTimeInterval(3_600),
+                roomID: UUID(),
+                roomName: "CtrlX"
+            )
+            pastRun.status = .completed
+
+            let launchCatalog = AgentWorkflowLaunchCatalog(
+                engines: [.init(id: "codex", name: "Codex", providers: [], supportsFork: true)],
+                sessions: []
+            )
+            let endpoint = AgentWorkflowEndpoint(
+                id: "fixture",
+                name: "Host",
+                connected: { true },
+                supported: { true },
+                hostHomeDirectory: { "/Users/alice" }
+            ) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .catalog: response.instances = .init(items: [mainDev, mainReview, relay, otherWt], nextOffset: nil)
+                case .launchCatalog: response.launchCatalog = launchCatalog
+                case .runs: response.runs = .init(items: [.init(pastRun, includingAgents: true)], nextOffset: nil)
+                case .runDefinition: response.definition = pastDef
+                case .attachments: response.attachments = []
+                default: break
+                }
+                return response
+            }
+
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 960), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: AgentWorkflowEditor(
+                endpoint: endpoint,
+                definition: def,
+                isNew: false,
+                createAgent: nil,
+                expandRolesOnOpen: true,
+                initialInstances: [mainDev, mainReview, relay, otherWt]
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            window.orderBack(nil)
+            defer { window.close() }
+
+            func rowMidY(_ id: String) -> CGFloat? {
+                guard let node = element(id, in: window) else { return nil }
+                let rect = (node as? NSAccessibilityElementProtocol)?.accessibilityFrame()
+                    ?? (node.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue
+                return rect?.midY
+            }
+
+            // #10: Opening Reviewer picker ranks same-workflow partner `relay` ABOVE `main review`!
+            try await wait("Reviewer agent button appears") {
+                element("workflow-role-agent-\(revRole)", in: window) != nil
+            }
+            try await click("workflow-role-agent-\(revRole)", in: window)
+            try await wait("#10: Picker hydrates past run and ranks relay above main review") {
+                guard
+                    let relayY = rowMidY("workflow-choose-agent-\(relay.id)"),
+                    let reviewY = rowMidY("workflow-choose-agent-\(mainReview.id)"),
+                    let relayNode = element("workflow-choose-agent-\(relay.id)", in: window) else {
+                    return false
+                }
+                let relayLabel = (attribute("accessibilityLabel", from: relayNode) as? String) ?? ""
+                return relayLabel.contains("Recent partner") && relayY > reviewY
+            }
+
+            // Manually select `mainReview` -> Tier 1 explicit selection now outranks `relay` upon reopening!
+            try await click("workflow-choose-agent-\(mainReview.id)", in: window)
+            try await wait("Picker closes after choosing mainReview") { window.sheets.isEmpty }
+            try await click("workflow-role-agent-\(revRole)", in: window)
+            try await wait("#10: Reopened Picker ranks explicit manual selection mainReview above relay") {
+                guard
+                    let reviewY = rowMidY("workflow-choose-agent-\(mainReview.id)"),
+                    let relayY = rowMidY("workflow-choose-agent-\(relay.id)") else {
+                    return false
+                }
+                return reviewY > relayY
+            }
+            try await click("workflow-agent-picker-cancel", in: window)
+            try await wait("Picker dismissed") { window.sheets.isEmpty }
+
+            // #11: Editor Fork picker enforces directory lock from bound Developer (`/Users/alice/repo`), excluding `wt review`!
+            @MainActor
+            final class ForkMenuInspector: NSObject {
+                var titles: [String] = []
+                @objc
+                func opened(_ notification: Notification) {
+                    guard let menu = notification.object as? NSMenu else { return }
+                    titles = menu.items.map(\.title)
+                    menu.cancelTracking()
+                }
+            }
+            try await click("workflow-role-autocreate-\(revRole)", in: window)
+            try await wait("#11: Editor Auto-create sheet appears") {
+                element("workflow-autocreate-mode", in: window) != nil
+            }
+            let forkModeBtn = try #require(
+                element("Fork existing", in: window, attributeName: "accessibilityTitle")
+                    ?? element("Fork existing", in: window, attributeName: "accessibilityLabel")
+            )
+            _ = press(forkModeBtn)
+            try await wait("#11: Fork source picker appears in Editor") {
+                element("workflow-autocreate-fork-source", in: window) != nil
+            }
+            let inspector = ForkMenuInspector()
+            NotificationCenter.default.addObserver(
+                inspector,
+                selector: #selector(ForkMenuInspector.opened(_:)),
+                name: NSMenu.didBeginTrackingNotification,
+                object: nil
+            )
+            defer { NotificationCenter.default.removeObserver(inspector) }
+            try await click("workflow-autocreate-fork-source", in: window)
+            try await wait("#11: Editor Fork source menu captured") { !inspector.titles.isEmpty }
+            #expect(inspector.titles.contains { $0.contains("main dev") })
+            #expect(!inspector.titles.contains { $0.contains("wt review") })
         }
     }
 #endif

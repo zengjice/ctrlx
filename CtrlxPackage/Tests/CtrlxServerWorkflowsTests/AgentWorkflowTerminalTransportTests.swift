@@ -29,7 +29,7 @@ struct AgentWorkflowTerminalTransportTests {
         let instance = try #require(instances.first)
         let node = AgentWorkflowNode(name: "Developer", agentInstanceID: instance.id, modelSelection: selection)
         let definition = try await store.saveDefinition(.init(name: "Test", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: text, attachmentIDs: attachments)), expectedRevision: nil)
-        let run = try await store.start(definitionID: definition.id, expectedRevision: 1, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: definition.id, expectedRevision: 1, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let updated = try await store.update(runID: run.id) { _ = try $0.prepareInvocation(nodeID: node.id, now: Date()) }
         return try Fixture(root: root, store: store, instance: instance, invocation: #require(updated.invocations.first))
     }

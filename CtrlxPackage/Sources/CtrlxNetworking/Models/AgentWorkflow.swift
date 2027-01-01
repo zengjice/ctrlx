@@ -445,15 +445,46 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
     /// Absent or false sends only the workflow's completion notification.
     public var notifyOnAgentCompletion: Bool?
     public var template: AgentWorkflowTemplateSource?
-    /// Optional logical Workspace Room binding (`WorkspaceRoom.id`). When set,
-    /// participating Agents may span multiple paired Hosts provided every participant
-    /// belongs to this Room. Distinct from physical tmux `creationSession.sessionID`.
-    public var roomID: UUID?
+    /// Legacy v18 field decoded only for ledger migration (`run.definition.legacyRoomID` -> `run.roomID`)
+    /// and never encoded on saved configurations (D1: configurations do not own a Room).
+    package var legacyRoomID: UUID?
     /// `true` for code-generated built-in preset configurations (read-only, never persisted in ledger).
     public var isBuiltIn: Bool?
 
     public var isReadOnlyBuiltIn: Bool {
         isBuiltIn == true
+    }
+
+    public var hasCrossHostBindings: Bool {
+        if let targets = agentTargets, targets.values.contains(where: { $0.hostID != hostID }) {
+            return true
+        }
+        if let specs = agentLaunchSpecs, specs.values.contains(where: { ($0.hostID ?? hostID) != hostID }) {
+            return true
+        }
+        return false
+    }
+
+    /// Returns a Room-agnostic copy with legacy `roomID` and remote-Host bindings/specs stripped,
+    /// preserving workflow graph, steps, prompts, and local-Host bindings (D1 v18 -> v19 migration).
+    public func strippingLegacyRoomOwnership() -> Self {
+        var copy = self
+        copy.legacyRoomID = nil
+        if var targets = copy.agentTargets {
+            targets = targets.filter { $0.value.hostID == hostID }
+            copy.agentTargets = targets.isEmpty ? nil : targets
+        }
+        if var specs = copy.agentLaunchSpecs {
+            specs = specs.filter { _, spec in
+                guard (spec.hostID ?? hostID) == hostID else { return false }
+                if spec.effectiveMode == .fork, case let .agent(sourceTarget) = spec.forkSource {
+                    return sourceTarget.hostID == hostID
+                }
+                return true
+            }
+            copy.agentLaunchSpecs = specs.isEmpty ? nil : specs
+        }
+        return copy
     }
 
     public var usesEnhancementsFeature: Bool {
@@ -519,7 +550,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         self.workingDirectory = try container.decodeIfPresent(String.self, forKey: .workingDirectory)
         self.notifyOnAgentCompletion = try container.decodeIfPresent(Bool.self, forKey: .notifyOnAgentCompletion)
         self.template = try container.decodeIfPresent(AgentWorkflowTemplateSource.self, forKey: .template)
-        self.roomID = try container.decodeIfPresent(UUID.self, forKey: .roomID)
+        self.legacyRoomID = try container.decodeIfPresent(UUID.self, forKey: .roomID)
         self.isBuiltIn = try container.decodeIfPresent(Bool.self, forKey: .isBuiltIn)
     }
 
@@ -543,7 +574,6 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         try container.encodeIfPresent(workingDirectory, forKey: .workingDirectory)
         try container.encodeIfPresent(notifyOnAgentCompletion, forKey: .notifyOnAgentCompletion)
         try container.encodeIfPresent(template, forKey: .template)
-        try container.encodeIfPresent(roomID, forKey: .roomID)
         try container.encodeIfPresent(isBuiltIn, forKey: .isBuiltIn)
     }
 
@@ -560,7 +590,6 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         creationSession: AgentWorkflowSessionReference? = nil,
         participants: [AgentWorkflowParticipant]? = nil,
         workingDirectory: String? = nil,
-        roomID: UUID? = nil,
         isBuiltIn: Bool? = nil
     ) {
         self.id = id
@@ -575,7 +604,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         self.creationSession = creationSession
         self.participants = participants
         self.workingDirectory = workingDirectory
-        self.roomID = roomID
+        self.legacyRoomID = nil
         self.isBuiltIn = isBuiltIn
     }
 
@@ -667,7 +696,14 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
 
     public mutating func bind(_ target: AgentWorkflowTarget?, to roleID: UUID) {
         guard agents.contains(where: { $0.id == roleID }) else { return }
-        if agentTargets?[roleID]?.agentID != target?.agentID {
+        let previousTarget = agentTargets?[roleID]
+        let hadLaunchSpec = agentLaunchSpecs?[roleID] != nil
+        let shouldResetStepModels = if let target {
+            (previousTarget != nil && previousTarget?.agentID != target.agentID) || hadLaunchSpec
+        } else {
+            previousTarget != nil || hadLaunchSpec
+        }
+        if shouldResetStepModels {
             for index in nodes.indices where nodes[index].agentInstanceID == roleID {
                 nodes[index].modelSelection = nil
             }
@@ -712,7 +748,8 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
 
     public func applyingRoleOverrides(
         bindings: [UUID: AgentWorkflowTarget]?,
-        launchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]?
+        launchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]?,
+        allowsCrossHost: Bool = false
     ) throws -> Self {
         let normalizedBindings = bindings?.isEmpty == true ? nil : bindings
         let normalizedSpecs = launchSpecs?.isEmpty == true ? nil : launchSpecs
@@ -724,7 +761,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         if let normalizedBindings {
             guard
                 Set(normalizedBindings.keys).isSubset(of: validRoleIDs),
-                roomID != nil || normalizedBindings.values.allSatisfy({ $0.hostID == hostID }) else {
+                allowsCrossHost || normalizedBindings.values.allSatisfy({ $0.hostID == hostID }) else {
                 throw AgentWorkflowError("Choose Agents on this Host for the workflow's roles.")
             }
         }
@@ -733,8 +770,8 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
                 throw AgentWorkflowError("Choose valid roles in this workflow for auto-created Agent overrides.")
             }
             for spec in normalizedSpecs.values {
-                if roomID == nil, let specHostID = spec.hostID, specHostID != hostID {
-                    throw AgentWorkflowError("Auto-created Agents must run on this Host unless the workflow belongs to a Room.")
+                if !allowsCrossHost, let specHostID = spec.hostID, specHostID != hostID {
+                    throw AgentWorkflowError("Auto-created Agents must run on this Host unless the workflow run belongs to a Room.")
                 }
                 try spec.validate(fallbackWorkingDirectory: workingDirectory)
             }
@@ -752,16 +789,22 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
                 copy.bind(target, to: role)
             }
         }
-        try copy.validate()
+        try copy.validate(allowsCrossHost: allowsCrossHost)
         return copy
     }
 
-    public func applyingRoleBindings(_ bindings: [UUID: AgentWorkflowTarget]?) throws -> Self {
-        try applyingRoleOverrides(bindings: bindings, launchSpecs: nil)
+    public func applyingRoleBindings(
+        _ bindings: [UUID: AgentWorkflowTarget]?,
+        allowsCrossHost: Bool = false
+    ) throws -> Self {
+        try applyingRoleOverrides(bindings: bindings, launchSpecs: nil, allowsCrossHost: allowsCrossHost)
     }
 
-    public func applyingRoleLaunchSpecs(_ overrides: [UUID: AgentWorkflowAgentLaunchSpec]?) throws -> Self {
-        try applyingRoleOverrides(bindings: nil, launchSpecs: overrides)
+    public func applyingRoleLaunchSpecs(
+        _ overrides: [UUID: AgentWorkflowAgentLaunchSpec]?,
+        allowsCrossHost: Bool = false
+    ) throws -> Self {
+        try applyingRoleOverrides(bindings: nil, launchSpecs: overrides, allowsCrossHost: allowsCrossHost)
     }
 
     /// Deterministic source used by a `.followBoundRole` auto-create role.
@@ -783,13 +826,13 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         let targetHostID = targetHostIDOverride ?? agentLaunchSpecs?[roleID]?.hostID ?? hostID
         let candidates = agents.filter { $0.id != roleID && usedRoleIDs.contains($0.id) }
         for candidate in candidates {
-            if let bound = instance(for: candidate.id, in: instances), roomID == nil || bound.hostID == targetHostID {
+            if let bound = instance(for: candidate.id, in: instances), bound.hostID == targetHostID {
                 return .boundInstance(bound)
             }
         }
         for candidate in candidates {
             guard let otherSpec = agentLaunchSpecs?[candidate.id] else { continue }
-            guard roomID == nil || (otherSpec.hostID ?? hostID) == targetHostID else { continue }
+            guard (otherSpec.hostID ?? hostID) == targetHostID else { continue }
             let rawDir = otherSpec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
             let nonEmptyDir = (rawDir?.isEmpty == false) ? rawDir : nil
             switch otherSpec.destination {
@@ -956,13 +999,13 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         return reachable.subtracting(afterLoopNodeIDs)
     }
 
-    public func validate() throws {
+    public func validate(allowsCrossHost: Bool = false) throws {
         let targets = (agentTargets ?? [:]).filter { id, _ in agents.contains { $0.id == id } }
         guard
-            roomID != nil || targets.values.allSatisfy({ $0.hostID == hostID }),
+            allowsCrossHost || targets.values.allSatisfy({ $0.hostID == hostID }),
             Set(targets.values.map(\.agentID)).count == targets.count else {
             throw AgentWorkflowError(
-                roomID != nil
+                allowsCrossHost
                     ? "Choose distinct Agent tabs across your Room."
                     : "Choose distinct Agent tabs on this Host."
             )
@@ -984,8 +1027,8 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
                 guard targets[roleID] == nil else {
                     throw AgentWorkflowError("A role cannot both bind an existing Agent and auto-create a new Agent.")
                 }
-                if roomID == nil, let specHostID = spec.hostID, specHostID != hostID {
-                    throw AgentWorkflowError("Auto-created Agents must run on this Host unless the workflow belongs to a Room.")
+                if !allowsCrossHost, let specHostID = spec.hostID, specHostID != hostID {
+                    throw AgentWorkflowError("Auto-created Agents must run on this Host unless the workflow run belongs to a Room.")
                 }
                 try spec.validate(fallbackWorkingDirectory: workingDirectory)
             }
@@ -1055,7 +1098,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         }
 
         try validateApprovals()
-        try validateForkRoleDependencies()
+        try validateForkRoleDependencies(allowsCrossHost: allowsCrossHost)
         let afterLoop = afterLoopNodeIDs
         for id in agentInstanceIDs {
             let steps = nodes.filter { $0.agentInstanceID == id }
@@ -1119,7 +1162,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         return (direct, artifactPublisher)
     }
 
-    private func validateForkRoleDependencies() throws {
+    private func validateForkRoleDependencies(allowsCrossHost: Bool) throws {
         guard let launchSpecs = agentLaunchSpecs, !launchSpecs.isEmpty else { return }
         let roleIDs = Set(agents.map(\.id))
         var outgoing: [UUID: [UUID]] = [:]
@@ -1164,8 +1207,8 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
                 }
                 if let resolvedSourceHostID, resolvedSourceHostID != targetHostID {
                     throw AgentWorkflowError("A forked role must run on the same Host as its source role.")
-                } else if resolvedSourceHostID == nil, targetHostID != hostID, roomID == nil {
-                    throw AgentWorkflowError("A forked role must run on this Host unless the workflow belongs to a Room.")
+                } else if resolvedSourceHostID == nil, targetHostID != hostID, !allowsCrossHost {
+                    throw AgentWorkflowError("A forked role must run on this Host unless the workflow run belongs to a Room.")
                 }
                 // Same-plugin check when source role is also auto-create.
                 if let sourceSpec = launchSpecs[sourceRoleID], sourceSpec.pluginID != spec.pluginID {

@@ -324,13 +324,13 @@ final package class OrbieManagementService {
         case "orbie.workflows.start":
             let requestID = try OrbieAPIParameters.uuid(p, "requestID")
             guard let expires = p["expiresAt"]?.stringValue.flatMap({ ISO8601DateFormatter().date(from: $0) }) else { throw AgentWorkflowError("Provide an explicit ISO-8601 authorization expiry.") }
-            let allowDirectoryMismatch: Bool?
             if let rawAllow = p["allowDirectoryMismatch"], rawAllow != .null {
                 guard let flag = rawAllow.boolValue else { throw AgentWorkflowError("Expected a boolean allowDirectoryMismatch.") }
-                allowDirectoryMismatch = flag ? true : nil
-            } else {
-                allowDirectoryMismatch = nil
+                if flag {
+                    throw AgentWorkflowError("Cross-directory workflow execution is no longer supported. All participating Agents on the same Host must use the same working directory.")
+                }
             }
+            let allowDirectoryMismatch: Bool? = nil
             let presetOptions: AgentWorkflowPresetOptions?
             if let rawOptions = p["presetOptions"], rawOptions != .null {
                 let decoded = try JSONDecoder().decode(AgentWorkflowPresetOptions.self, from: JSONEncoder().encode(rawOptions))
@@ -368,7 +368,11 @@ final package class OrbieManagementService {
                     presetOptions: presetOptions,
                     startRoomID: startRoomID
                 ) {
-                let effective = try resolved.definition.applyingRoleOverrides(bindings: bindings, launchSpecs: launchSpecs)
+                let effective = try resolved.definition.applyingRoleOverrides(
+                    bindings: bindings,
+                    launchSpecs: launchSpecs,
+                    allowsCrossHost: true
+                )
                 try validateStaticWorkflowLaunchDirectories(
                     effective,
                     checkExplicitTargetDirectory: false

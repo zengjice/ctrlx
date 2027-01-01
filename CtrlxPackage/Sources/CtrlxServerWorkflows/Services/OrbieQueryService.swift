@@ -113,6 +113,7 @@ package actor OrbieQueryService {
             }
             if method == "orbie.workflows.runs" {
                 allowed.insert("id")
+                allowed.insert("roomID")
             }
             try OrbieAPIParameters.only(p, allowed)
             let query = p["query"]?.stringValue ?? ""
@@ -178,9 +179,11 @@ package actor OrbieQueryService {
             guard let archive = try await workflows(), archive.hostID == caller.hostID else { throw AgentWorkflowError("Workflows are unavailable.") }
             if method == "orbie.workflows.runs" {
                 let definitionID = try p["id"].map { _ in try OrbieAPIParameters.uuid(p, "id") }
+                let roomID = try p["roomID"].map { _ in try OrbieAPIParameters.uuid(p, "roomID") }
                 let found = archive.runs.filter { run in
                     let matchesDate = since.map { run.createdAt >= $0 } ?? true
-                    return (definitionID == nil || run.definition.id == definitionID) && (query.isEmpty || run.definition.name.localizedStandardContains(query)) && matchesDate
+                    let matchesRoom = roomID == nil || run.effectiveRoomID == roomID
+                    return (definitionID == nil || run.definition.id == definitionID) && matchesRoom && (query.isEmpty || run.definition.name.localizedStandardContains(query)) && matchesDate
                 }.sorted { $0.createdAt > $1.createdAt }
                 return try page(found.map { run in
                     try OrbieAPIParameters.encode(AgentWorkflowRunSummary(
@@ -245,7 +248,7 @@ package actor OrbieQueryService {
                 return try [
                     "run": OrbieAPIParameters.encode(AgentWorkflowRunState(
                         run,
-                        currentInstances: run.definition.roomID != nil ? archive.allInstances : archive.instances,
+                        currentInstances: run.isCrossHost ? archive.allInstances : archive.instances,
                         backgroundWaitingInvocationIDs: archive.backgroundWaitingInvocationIDs(in: run)
                     )),
                     "results": .array(run.reportedInvocations.compactMap { invocation in

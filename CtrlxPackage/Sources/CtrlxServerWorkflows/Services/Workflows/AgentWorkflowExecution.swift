@@ -13,14 +13,17 @@ package struct AgentWorkflowExecution: Sendable {
         id: UUID = UUID(),
         now: Date,
         authorizationExpiresAt: Date,
+        roomID: UUID? = nil,
+        roomName: String? = nil,
         pinnedAutoCreateDirectories: [UUID: String]? = nil,
         pinnedForkSources: [UUID: AgentWorkflowPinnedForkSource]? = nil,
         presetOptions: AgentWorkflowPresetOptions? = nil
     ) throws {
-        try definition.validate()
+        let allowsCrossHost = roomID != nil
+        try definition.validate(allowsCrossHost: allowsCrossHost)
         var definition = definition.resolvingAgents(in: instances)
         definition.rememberTargets(from: instances)
-        try definition.validate()
+        try definition.validate(allowsCrossHost: allowsCrossHost)
         guard authorizationExpiresAt > now else { throw AgentWorkflowError("The workflow authorization has expired.") }
         let requiredRoleIDs = definition.agentInstanceIDs
         let autoCreateRoleIDs = Set(requiredRoleIDs.filter { definition.agentLaunchSpecs?[$0] != nil })
@@ -36,7 +39,7 @@ package struct AgentWorkflowExecution: Sendable {
         }
         for instance in instances {
             guard
-                instance.hostID == definition.hostID || definition.roomID != nil,
+                instance.hostID == definition.hostID || allowsCrossHost,
                 instance.processID > 1,
                 !instance.processRuntimeID.isEmpty, !instance.conversationID.isEmpty || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID) else {
                 throw AgentWorkflowStartRejection("\(instance.displayName): The Agent's process or conversation could not be verified. Edit the workflow and select a live Agent.")
@@ -63,7 +66,9 @@ package struct AgentWorkflowExecution: Sendable {
             definition: definition,
             instances: instances,
             createdAt: now,
-            authorizationExpiresAt: authorizationExpiresAt
+            authorizationExpiresAt: authorizationExpiresAt,
+            roomID: roomID,
+            roomName: roomName
         )
         newRun.pinnedAutoCreateDirectories = pinnedAutoCreateDirectories?.isEmpty == false ? pinnedAutoCreateDirectories : nil
         newRun.pinnedForkSources = pinnedForkSources?.isEmpty == false ? pinnedForkSources : nil
@@ -77,7 +82,8 @@ package struct AgentWorkflowExecution: Sendable {
         for index in run.invocations.indices where run.invocations[index].instance == nil {
             run.invocations[index].instance = run.instances.first { $0.id == run.invocations[index].delivery.toAgentID }
         }
-        try run.definition.validate()
+        let allowsCrossHost = run.effectiveRoomID != nil || run.isCrossHost
+        try run.definition.validate(allowsCrossHost: allowsCrossHost)
         let boundRoles = run.definition.agentInstanceIDs.filter { run.definition.agentLaunchSpecs?[$0] == nil }
         guard
             run.round > 0, run.roundLimit >= run.round,
@@ -131,7 +137,7 @@ package struct AgentWorkflowExecution: Sendable {
             if let approval = invocation.approval {
                 guard
                     let action = run.definition.approvalAction(for: node.id), action.id == approval.actionID,
-                    approval.target.hostID == run.definition.hostID || run.definition.roomID != nil,
+                    approval.target.hostID == run.definition.hostID || allowsCrossHost,
                     invocation.nativeTurnID == nil, invocation.stepTurn == nil, invocation.delivery.input.attachmentIDs.isEmpty,
                     (approval.approved == nil) == (approval.decidedAt == nil),
                     (approval.approved == nil) == (approval.decidedBy == nil),
@@ -315,7 +321,17 @@ package struct AgentWorkflowExecution: Sendable {
         return created
     }
 
-    package mutating func decideApproval(id: UUID, approve: Bool, live: AgentWorkflowInstance?, now: Date, operatorName: String = "Host") throws {
+    package mutating func decideApproval(
+        id: UUID,
+        approve: Bool,
+        live: AgentWorkflowInstance?,
+        now: Date,
+        operatorName: String = "Host",
+        instances: [AgentWorkflowInstance]? = nil,
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:],
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+    ) throws {
         let index = try index(of: id)
         let call = run.invocations[index]
         guard
@@ -330,6 +346,26 @@ package struct AgentWorkflowExecution: Sendable {
             guard let live, approval.matches(live), live.readiness == .ready else {
                 throw AgentWorkflowError("The target Agent, directory or conversation changed or is not ready. Nothing was authorized.")
             }
+            var checkedInstances = run.instances
+            if let instances {
+                for idx in checkedInstances.indices {
+                    if let matched = instances.first(where: { $0.agentID == checkedInstances[idx].agentID }) {
+                        checkedInstances[idx] = matched
+                    }
+                }
+            }
+            if let liveIdx = checkedInstances.firstIndex(where: { $0.agentID == live.agentID }) {
+                checkedInstances[liveIdx] = live
+            } else {
+                checkedInstances.append(live)
+            }
+            try validateDirectoryAlignment(
+                instances: checkedInstances,
+                sessionDirectories: sessionDirectories,
+                hostHomeDirectory: hostHomeDirectory,
+                homeDirectoriesByHostID: homeDirectoriesByHostID,
+                requireUnresolvedVerification: true
+            )
             run.invocations[index].status = .succeeded
             run.invocations[index].result = .init(invocationID: id, nativeTurnID: nil, text: call.delivery.input.text, completedAt: now)
             run.status = .running
@@ -348,7 +384,13 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].approval = approval
     }
 
-    package mutating func beginWriting(invocationID: UUID, instance: AgentWorkflowInstance, now: Date) throws {
+    package mutating func beginWriting(
+        invocationID: UUID,
+        instance: AgentWorkflowInstance,
+        now: Date,
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:]
+    ) throws {
         try requireScheduling(now: now)
         let index = try index(of: invocationID)
         try validate(instance, for: run.invocations[index])
@@ -369,6 +411,15 @@ package struct AgentWorkflowExecution: Sendable {
                 throw AgentWorkflowError("\(instance.displayName)'s working directory changed before submission. Pause and continue to refresh its task input.")
             }
             try validateCurrentPublisherDirectory(for: run.invocations[index], workingDirectory: instance.workingDirectory)
+        }
+        if
+            let node = run.definition.nodes.first(where: { $0.id == run.invocations[index].nodeID }),
+            node.kind == .agent {
+            try validateRecipientAndPeerDirectories(
+                liveRecipient: instance,
+                hostHomeDirectory: hostHomeDirectory,
+                homeDirectoriesByHostID: homeDirectoriesByHostID
+            )
         }
         run.invocations[index].status = .writing
         run.invocations[index].hasAskedQuestion = nil
@@ -877,7 +928,48 @@ package struct AgentWorkflowExecution: Sendable {
         return true
     }
 
-    package mutating func beginContinuation(_ expected: AgentWorkflowInvocation, instance: AgentWorkflowInstance, now: Date) throws {
+    private func validateRecipientAndPeerDirectories(
+        liveRecipient: AgentWorkflowInstance,
+        hostHomeDirectory: String?,
+        homeDirectoriesByHostID: [UUID: String]
+    ) throws {
+        var liveInstances = run.instances
+        if let idx = liveInstances.firstIndex(where: { $0.agentID == liveRecipient.agentID }) {
+            liveInstances[idx] = liveRecipient
+        } else {
+            liveInstances.append(liveRecipient)
+        }
+        try validateDirectoryAlignment(
+            instances: liveInstances,
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID,
+            requireUnresolvedVerification: false
+        )
+    }
+
+    private func validateRecipientDirectoryUnchanged(
+        expected: AgentWorkflowInstance,
+        live: AgentWorkflowInstance,
+        actionDescription: String,
+        hostHomeDirectory: String?,
+        homeDirectoriesByHostID: [UUID: String]
+    ) throws {
+        let effectiveHome = homeDirectoriesByHostID[live.hostID]
+            ?? (live.hostID == run.definition.hostID ? hostHomeDirectory : nil)
+        let expectedNorm = AgentWorkflowDirectoryPath.normalize(expected.workingDirectory, homeDirectory: effectiveHome)
+        let liveNorm = AgentWorkflowDirectoryPath.normalize(live.workingDirectory, homeDirectory: effectiveHome)
+        if !expectedNorm.isEmpty, liveNorm != expectedNorm {
+            throw AgentWorkflowError("\(live.displayName)'s working directory changed before \(actionDescription). Pause and resolve working directories before continuing.")
+        }
+    }
+
+    package mutating func beginContinuation(
+        _ expected: AgentWorkflowInvocation,
+        instance: AgentWorkflowInstance,
+        now: Date,
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:]
+    ) throws {
         try requireScheduling(now: now)
         let index = try index(of: expected.id)
         let invocation = run.invocations[index]
@@ -894,6 +986,18 @@ package struct AgentWorkflowExecution: Sendable {
             current.matchesBinding(instance), instance.readiness == .ready else {
             throw AgentWorkflowError("The step changed or a continuation was already sent. Check the Agent tab before continuing again.")
         }
+        try validateRecipientDirectoryUnchanged(
+            expected: current,
+            live: instance,
+            actionDescription: "continuing",
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID
+        )
+        try validateRecipientAndPeerDirectories(
+            liveRecipient: instance,
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID
+        )
         run.invocations[index].continuationTurnID = turn.id
         run.invocations[index].continuationInstance = instance
         run.invocations[index].issue = "Continuation requested. Waiting for the Agent to accept it; the original task will not be resent."
@@ -960,7 +1064,9 @@ package struct AgentWorkflowExecution: Sendable {
         prompt: String,
         isAutomatic: Bool,
         maxAutomaticCheckIns: Int?,
-        now: Date
+        now: Date,
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:]
     ) throws -> CheckInRollback {
         try requireScheduling(now: now)
         let index = try index(of: invocationID)
@@ -976,14 +1082,30 @@ package struct AgentWorkflowExecution: Sendable {
         guard !prompt.isEmpty else {
             throw AgentWorkflowError("The progress check-in prompt cannot be empty.")
         }
+        let node = run.definition.nodes.first { $0.id == invocation.nodeID }
         guard
             invocation.status == .running, invocation.round == run.round,
             let nativeTurnID = invocation.nativeTurnID, !nativeTurnID.isEmpty,
             invocation.stepTurn?.stopped != true, invocation.stepTurn?.completionRequested != true,
             invocation.hasAskedQuestion != true,
-            run.instance(for: invocation)?.matchesBinding(instance) == true else {
+            let invocationBound = run.instance(for: invocation),
+            invocationBound.matchesBinding(instance) else {
             throw AgentWorkflowError("This step is no longer eligible for a progress check-in.")
         }
+        let directoryReference = node.flatMap { run.definition.instance(for: $0.agentInstanceID, in: run.instances) }
+            ?? invocationBound
+        try validateRecipientDirectoryUnchanged(
+            expected: directoryReference,
+            live: instance,
+            actionDescription: "checking progress",
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID
+        )
+        try validateRecipientAndPeerDirectories(
+            liveRecipient: instance,
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID
+        )
         if isAutomatic {
             guard invocation.checkInPending != true else {
                 throw AgentWorkflowError("A progress check-in is already awaiting an Agent turn.")
@@ -1190,7 +1312,13 @@ package struct AgentWorkflowExecution: Sendable {
     }
 
     @discardableResult
-    package mutating func refreshBindings(instances: [AgentWorkflowInstance], scopedHostIDs: Set<UUID>? = nil) throws -> String? {
+    package mutating func refreshBindings(
+        instances: [AgentWorkflowInstance],
+        scopedHostIDs: Set<UUID>? = nil,
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:],
+        validateDirectories: Bool = true
+    ) throws -> String? {
         var replacements: [AgentWorkflowInstance] = []
         var waiting: [String] = []
         var busyWaiting: [String] = []
@@ -1252,6 +1380,17 @@ package struct AgentWorkflowExecution: Sendable {
                 run.issue = issue
                 updated = true
             }
+        }
+        // D2 (#1): Reject mid-run per-Host directory drift before refreshing pending
+        // invocation inputs so a peer that `cd`d into another worktree pauses the run
+        // instead of receiving the next step.
+        if validateDirectories {
+            try validateDirectoryAlignment(
+                instances: run.instances,
+                hostHomeDirectory: hostHomeDirectory,
+                homeDirectoriesByHostID: homeDirectoriesByHostID,
+                requireUnresolvedVerification: false
+            )
         }
         for index in run.invocations.indices where run.invocations[index].status == .pending {
             let invocation = run.invocations[index]
@@ -1569,6 +1708,49 @@ package struct AgentWorkflowExecution: Sendable {
         changed()
     }
 
+    package func validateDirectoryAlignment(
+        instances candidateInstances: [AgentWorkflowInstance]? = nil,
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:],
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:],
+        requireUnresolvedVerification: Bool = true
+    ) throws {
+        let evaluatedInstances = candidateInstances ?? run.instances
+        let directoryCheck = AgentWorkflowDirectoryCheck.evaluate(
+            definition: run.definition,
+            instances: evaluatedInstances,
+            sessionDirectories: sessionDirectories,
+            pinnedAutoCreateDirectories: run.pinnedAutoCreateDirectories ?? [:],
+            homeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID
+        )
+        if directoryCheck.deviatesFromTargetDirectory || directoryCheck.hasCrossRoleMismatch {
+            throw AgentWorkflowError(directoryCheck.rejectionMessage())
+        }
+        let hasUnresolvedBoundRole = directoryCheck.roles.contains { role in
+            role.normalizedDirectory == nil && run.definition.instance(for: role.roleID, in: evaluatedInstances) != nil
+        }
+        if
+            directoryCheck.requiresUnresolvedDirectoryVerification,
+            (requireUnresolvedVerification && directoryCheck.hasUnresolvedRoles) || hasUnresolvedBoundRole {
+            throw AgentWorkflowError(directoryCheck.rejectionMessage())
+        }
+        if let pinned = run.pinnedAutoCreateDirectories, !pinned.isEmpty {
+            for (roleID, expectedDir) in pinned {
+                guard let bound = run.definition.instance(for: roleID, in: evaluatedInstances) else { continue }
+                let roleName = run.definition.agents.first { $0.id == roleID }?.name ?? bound.displayName
+                let roleHome = homeDirectoriesByHostID[bound.hostID]
+                    ?? (bound.hostID == run.definition.hostID ? hostHomeDirectory : nil)
+                try Self.verifyPinnedDirectory(
+                    roleName: roleName,
+                    actualDirectory: bound.workingDirectory,
+                    pinnedDirectory: expectedDir,
+                    homeDirectory: roleHome
+                )
+            }
+        }
+    }
+
     package static func verifyPinnedDirectory(
         roleName: String,
         actualDirectory: String?,
@@ -1613,7 +1795,7 @@ package struct AgentWorkflowExecution: Sendable {
             homeDirectory: homeDirectory
         )
         guard
-            instance.hostID == run.definition.hostID || run.definition.roomID != nil,
+            instance.hostID == run.definition.hostID || run.effectiveRoomID != nil,
             !run.instances.contains(where: { $0.agentID == instance.agentID }),
             instance.processID > 1, !instance.processRuntimeID.isEmpty,
             !instance.conversationID.isEmpty || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID) else {
@@ -1672,7 +1854,10 @@ package struct AgentWorkflowExecution: Sendable {
         roundLimit: Int? = nil,
         now: Date,
         reboundInterrupted: [UUID: AgentWorkflowInstance] = [:],
-        resumedBackgroundMonitoringIDs: Set<UUID> = []
+        resumedBackgroundMonitoringIDs: Set<UUID> = [],
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:],
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     ) throws {
         try run.checkApprovalBeforeResume()
         guard run.status == .paused, now < run.authorizationExpiresAt else {
@@ -1700,7 +1885,24 @@ package struct AgentWorkflowExecution: Sendable {
         if run.finishRequest == nil, run.definition.loop != nil, !run.hasExitedLoop, roundSucceeded, limit <= run.round {
             throw AgentWorkflowError("Increase the round limit to continue this workflow.")
         }
-        let issue = try refreshBindings(instances: instances)
+        let issue = try refreshBindings(
+            instances: instances,
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID,
+            validateDirectories: false
+        )
+        // D2 (#2): Enforce strict per-Host working-directory consistency (including unresolved
+        // roles when multiple roles or an explicit target directory exist, and pinned auto-create
+        // directories) on resume so a paused run cannot silently continue after drift or an empty
+        // working directory. Single-role workflows without a fixed target or pinned directory
+        // continue to rebuild and resume cleanly.
+        try validateDirectoryAlignment(
+            instances: run.instances,
+            sessionDirectories: sessionDirectories,
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID,
+            requireUnresolvedVerification: true
+        )
         if let finish = run.finishRequest, run.invocations.first(where: { $0.id == finish.invocationID })?.status == .failed {
             run.finishRequest = nil
         }

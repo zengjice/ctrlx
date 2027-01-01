@@ -184,7 +184,7 @@ struct OrbiterTests {
             let nodes = instances.prefix(size).map { AgentWorkflowNode(name: $0.displayName, agentInstanceID: $0.id) }
             let edges: [AgentWorkflowEdge] = size == 1 ? [] : [.init(source: nodes[0].id, target: nodes[1].id)]
             let definition = try await store.saveDefinition(.init(name: "Explicit workflow", hostID: f.hostID, nodes: nodes, edges: edges, entryNodeID: nodes[0].id), expectedRevision: nil)
-            let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(300))
+            let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(300), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             service.drafts[id] = "after workflow \(size)"
             await #expect(throws: AgentWorkflowError.self) { try await service.send(id) }
             await runner.schedule(runID: run.id)

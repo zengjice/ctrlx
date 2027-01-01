@@ -82,7 +82,7 @@
                     #expect(id == primary.id || id == unrelated.id)
                     response.definition = id == unrelated.id ? unrelated : primary
                 case .catalog: response.instances = .init(items: instances, nextOffset: nil)
-                case .launchCatalog: break
+                case .roomCatalog, .launchCatalog: break
                 case let .save(definition, expectedRevision, _):
                     #expect(definition.id == primary.id && expectedRevision == primary.revision)
                     saves += 1
@@ -103,7 +103,7 @@
             window.isReleasedWhenClosed = false
             let hosting = NSHostingView(rootView: NavigationStack {
                 AgentWorkflowAgentListView(endpoint: endpoint, pane: a.workspacePane, navigation: navigation, openAgent: { _ in }, createAgent: nil)
-            }.environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            }.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: instances)).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
@@ -298,6 +298,8 @@
                     response.definition = primary
                 case .catalog:
                     response.instances = .init(items: instances, nextOffset: nil)
+                case let .roomCatalog(requestedRoomID):
+                    response.roomCatalog = .init(roomID: requestedRoomID, instances: instances, hosts: [])
                 case let .start(id, expectedRevision, requestID, expiresAt, initialInput, roleBindings, roleLaunchSpecs, _, _, _, _, _, _):
                     #expect(id == primary.id && expectedRevision == primary.revision)
                     startRequests += 1
@@ -341,7 +343,7 @@
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: NavigationStack {
                 AgentWorkflowAgentListView(endpoint: endpoint, pane: a.workspacePane, navigation: navigation, openAgent: { _ in }, createAgent: nil)
-            }.environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            }.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: instances)).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -1583,7 +1585,7 @@
                 switch request.operation {
                 case .definition: response.definition = saved
                 case .catalog: response.instances = .init(items: [original, replacement], nextOffset: nil)
-                case .launchCatalog: break
+                case .roomCatalog, .launchCatalog: break
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case let .start(_, revision, id, expires, _, bindings, _, _, _, _, _, _, _):
                     #expect(revision == saved.revision)
@@ -1596,7 +1598,7 @@
                 }
                 return response
             }
-            let hosting = NSHostingView(rootView: AgentWorkflowStartView(endpoint: endpoint, hostID: hostID, definitionID: saved.id, navigation: navigation, openAgent: { _ in }))
+            let hosting = NSHostingView(rootView: AgentWorkflowStartView(endpoint: endpoint, hostID: hostID, definitionID: saved.id, navigation: navigation, openAgent: { _ in }).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [original, replacement])))
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 700), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = hosting
@@ -1625,7 +1627,7 @@
                 switch request.operation {
                 case .definition: response.definition = saved
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
-                case .launchCatalog: break
+                case .roomCatalog, .launchCatalog: break
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case let .uploadAttachment(.image(id, name, mediaType, bytes, hash)):
                     if failFirstUpload && !failedOnce {
@@ -1649,7 +1651,7 @@
                 }
                 return response
             }
-            let hosting = NSHostingView(rootView: AgentWorkflowStartView(endpoint: endpoint, hostID: hostID, definitionID: saved.id, navigation: navigation, openAgent: { _ in }))
+            let hosting = NSHostingView(rootView: AgentWorkflowStartView(endpoint: endpoint, hostID: hostID, definitionID: saved.id, navigation: navigation, openAgent: { _ in }).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID)))
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 640, height: 700), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = hosting
@@ -1724,7 +1726,7 @@
                 switch request.operation {
                 case .definition: response.definition = saved
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
-                case .launchCatalog: break
+                case .roomCatalog, .launchCatalog: break
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case let .run(id):
                     #expect(id == occupied.id)
@@ -1750,7 +1752,7 @@
                 }
                 return response
             }
-            let hosting = NSHostingView(rootView: AgentWorkflowStartView(endpoint: endpoint, hostID: hostID, definitionID: saved.id, navigation: navigation, openAgent: { _ in }).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            let hosting = NSHostingView(rootView: AgentWorkflowStartView(endpoint: endpoint, hostID: hostID, definitionID: saved.id, navigation: navigation, openAgent: { _ in }).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID)).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 640, height: 820), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = hosting
@@ -1861,7 +1863,7 @@
                 switch request.operation {
                 case .definition: response.definition = saved
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
-                case .launchCatalog: break
+                case .roomCatalog, .launchCatalog: break
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case let .uploadAttachment(.image(id, name, mediaType, bytes, hash)):
                     uploaded.append(id)
@@ -1883,7 +1885,7 @@
                 }
                 return response
             }
-            let hosting = NSHostingView(rootView: AgentWorkflowStartView(endpoint: endpoint, hostID: hostID, definitionID: saved.id, navigation: navigation, openAgent: { _ in }))
+            let hosting = NSHostingView(rootView: AgentWorkflowStartView(endpoint: endpoint, hostID: hostID, definitionID: saved.id, navigation: navigation, openAgent: { _ in }).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID)))
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 640, height: 700), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = hosting

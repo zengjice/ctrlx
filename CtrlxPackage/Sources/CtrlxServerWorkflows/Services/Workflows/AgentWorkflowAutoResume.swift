@@ -26,6 +26,7 @@ package actor AgentWorkflowAutoResume {
     private let gate: AgentWorkflowInputGate
     private let restart: Restart
     private let refresh: @Sendable () async throws -> [AgentWorkflowInstance]
+    private let prepareResumeContext: (@Sendable (AgentWorkflowRun) async throws -> AgentWorkflowService.DirectoryRefreshContext)?
     private let schedule: @Sendable (AgentWorkflowRun) async -> Void
     private let now: @Sendable () -> Date
     private var busy: Set<UUID> = []
@@ -34,6 +35,7 @@ package actor AgentWorkflowAutoResume {
         store: AgentWorkflowStore, gate: AgentWorkflowInputGate,
         restart: @escaping Restart,
         refresh: @escaping @Sendable () async throws -> [AgentWorkflowInstance],
+        prepareResumeContext: (@Sendable (AgentWorkflowRun) async throws -> AgentWorkflowService.DirectoryRefreshContext)? = nil,
         schedule: @escaping @Sendable (AgentWorkflowRun) async -> Void,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
@@ -41,6 +43,7 @@ package actor AgentWorkflowAutoResume {
         self.gate = gate
         self.restart = restart
         self.refresh = refresh
+        self.prepareResumeContext = prepareResumeContext
         self.schedule = schedule
         self.now = now
     }
@@ -162,6 +165,15 @@ package actor AgentWorkflowAutoResume {
                 guard resumed.values.allSatisfy({ input in instances.contains { $0.matchesBinding(input.instance) && $0.readiness == .ready && $0.capabilityIssue == nil } }) else {
                     throw AgentWorkflowError("The recovered Agent changed before retrying the workflow.")
                 }
+                let directoryContext: AgentWorkflowService.DirectoryRefreshContext?
+                if let prepareResumeContext {
+                    directoryContext = try await prepareResumeContext(saved)
+                } else if saved.isCrossHost {
+                    throw AgentWorkflowError("Cross-Host Room workflow directory refresh is unavailable for automatic resume.")
+                } else {
+                    directoryContext = nil
+                }
+                try await validate()
                 let latest = try await store.snapshot()
                 guard
                     let current = latest.runs.first(where: { $0.id == run.id }), Self.owns(candidate, in: current),
@@ -171,7 +183,16 @@ package actor AgentWorkflowAutoResume {
                 for claim in claims.values {
                     try gate.validate(claim)
                 }
-                let continued = try await store.resume(runID: run.id, expectedRevision: current.revision, roundLimit: nil, now: now(), automaticInputs: resumed)
+                let continued = try await store.resume(
+                    runID: run.id,
+                    expectedRevision: current.revision,
+                    roundLimit: nil,
+                    now: now(),
+                    automaticInputs: resumed,
+                    hostHomeDirectory: directoryContext?.hostHomeDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path,
+                    homeDirectoriesByHostID: directoryContext?.homeDirectoriesByHostID ?? [:],
+                    sessionDirectories: directoryContext?.sessionDirectories ?? [:]
+                )
                 if continued.status == .running {
                     await schedule(continued)
                 }

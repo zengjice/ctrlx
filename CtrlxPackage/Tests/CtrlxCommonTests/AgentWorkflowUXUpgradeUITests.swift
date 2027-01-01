@@ -297,7 +297,7 @@
                 initialActiveRuns: [occupiedSummary],
                 navigation: .init(),
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [busyAgent, freeAgent])).environment(\.scenePhase, .active))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -668,7 +668,7 @@
                 createAgent: { _ in creation },
                 navigation: .init(),
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [original, other, newlyCreated])).environment(\.scenePhase, .active))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -839,7 +839,7 @@
             }
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 920, height: 760), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: root.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            window.contentView = NSHostingView(rootView: root.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID)).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -1017,7 +1017,7 @@
                 definitionID: definition.id,
                 navigation: .init(),
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -1095,7 +1095,7 @@
                 })
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 760, height: 900), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: root.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            window.contentView = NSHostingView(rootView: root.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -1195,7 +1195,7 @@
                     openAgent: { _ in },
                     createAgent: { _ in creation }
                 )
-            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            }.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [original, other, created])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -1378,7 +1378,7 @@
                     openAgent: { _ in },
                     createAgent: nil
                 )
-            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            }.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [original, competing])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -1472,7 +1472,7 @@
             }
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 920, height: 760), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: root.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            window.contentView = NSHostingView(rootView: root.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID)).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -1539,7 +1539,7 @@
                 definitionID: saved.id,
                 navigation: .init(),
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID)).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 820), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = hosting

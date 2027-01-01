@@ -563,11 +563,15 @@ struct OrbieAgentsOpenCommand: OrbieRPCCommand {
 struct OrbieWorkflowsRunsCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "runs")
     @Option(transform: parseOrbieUUID) var id: UUID?
+    @Option(name: .customLong("room-id"), help: "Filter runs by Room UUID", transform: parseOrbieUUID) var roomID: UUID?
     @OptionGroup var queryOptions: OrbieQueryOptions
     func run() throws {
         var p = try queryOptions.parameters()
         if let id {
             p["id"] = .string(id.uuidString)
+        }
+        if let roomID {
+            p["roomID"] = .string(roomID.uuidString)
         }
         try printResponse(executeRequest(method: "orbie.workflows.runs", params: p, options: queryOptions.options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024), json: true)
     }
@@ -662,7 +666,6 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
     @Option(name: .customLong("parent-message-id"), transform: parseOrbieUUID) var parentMessageID: UUID?
     @Flag(name: .customLong("no-summarize")) var noSummarize = false
     @Flag(name: .long, help: "Notify when the workflow run completes or requires attention") var notify = false
-    @Flag(name: .customLong("allow-directory-mismatch"), help: "Confirm running this workflow across differing role or target directories") var allowDirectoryMismatch = false
     @OptionGroup var target: OrbieWorkflowControlOptions
     @Option(transform: parseOrbieUUID) var requestID: UUID
     @Option var expiresAt: String
@@ -670,7 +673,7 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
     @Option(help: "UTF-8 initial task file, at most 128 KiB") var taskFile: String?
     @Option(help: "JSON object mapping role UUIDs to complete agents discover entries or Host/window/pane targets, at most 64 KiB") var bindings: String?
     @Option(name: .customLong("launch-specs"), help: "JSON object mapping role UUIDs to AgentWorkflowAgentLaunchSpec auto-create configs, at most 64 KiB") var launchSpecs: String?
-    @Option(name: .customLong("room-id"), help: "Optional Room UUID for starting a built-in preset across Hosts in that Room", transform: parseOrbieUUID) var roomID: UUID?
+    @Option(name: .customLong("room-id"), help: "Room UUID that owns this workflow run (required)", transform: parseOrbieUUID) var roomID: UUID?
     @Flag(help: "Include a local commit step after review (built-in development presets only)") var commit = false
     @Flag(help: "Include human approval, publication and verification (built-in Release preset only)") var publish = false
     @Flag(name: .customLong("no-artifacts"), help: "Skip local Git HEAD and artifact SHA-256 verification (requires --publish on built-in Release preset)") var noArtifacts = false
@@ -706,9 +709,6 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
         }
         if notify {
             p["notify"] = .bool(true)
-        }
-        if allowDirectoryMismatch {
-            p["allowDirectoryMismatch"] = .bool(true)
         }
         guard task == nil || taskFile == nil else { throw ValidationError("Choose --task or --task-file.") }
         let text: String?

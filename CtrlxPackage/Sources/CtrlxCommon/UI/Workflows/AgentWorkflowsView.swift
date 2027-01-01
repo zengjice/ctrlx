@@ -902,7 +902,14 @@ private struct AgentWorkflowHostView: View {
     @Environment(WorkspaceRoomStore.self) private var roomStore: WorkspaceRoomStore?
     var isActive: () -> Bool = { true }
 
+    private enum RunRoomFilter: Hashable {
+        case all
+        case room(UUID)
+        case other
+    }
+
     @State private var searchQuery = ""
+    @State private var runRoomFilter: RunRoomFilter = .all
     @FocusState private var isSearchFocused: Bool
     @State private var showingHistory = true
     @State private var savedForStart: StartRequest?
@@ -930,9 +937,43 @@ private struct AgentWorkflowHostView: View {
         }
     }
 
+    private var knownRoomIDs: Set<UUID> {
+        Set((roomStore?.rooms ?? []).map(\.id))
+    }
+
+    private var hasUnmatchedRoomRuns: Bool {
+        let known = knownRoomIDs
+        return (runs ?? []).contains { run in
+            guard let roomID = run.roomID else { return true }
+            return !known.contains(roomID)
+        }
+    }
+
+    private func matchesRunRoomFilter(_ run: AgentWorkflowRunSummary) -> Bool {
+        switch runRoomFilter {
+        case .all:
+            true
+        case let .room(roomID):
+            run.roomID == roomID
+        case .other:
+            run.roomID == nil || !knownRoomIDs.contains(run.roomID!)
+        }
+    }
+
+    private var runRoomFilterTitle: String {
+        switch runRoomFilter {
+        case .all:
+            "All Rooms"
+        case let .room(roomID):
+            roomStore?.room(id: roomID)?.name ?? "Room"
+        case .other:
+            "Other / Deleted"
+        }
+    }
+
     private var activeRuns: [AgentWorkflowRunSummary] {
         (runs ?? [])
-            .filter { !$0.status.isTerminal }
+            .filter { !$0.status.isTerminal && matchesRunRoomFilter($0) }
             .sorted { lhs, rhs in
                 let leftRank = Self.activePriorityRank(lhs)
                 let rightRank = Self.activePriorityRank(rhs)
@@ -945,7 +986,7 @@ private struct AgentWorkflowHostView: View {
 
     private var historyRuns: [AgentWorkflowRunSummary] {
         (runs ?? [])
-            .filter { $0.status.isTerminal }
+            .filter { $0.status.isTerminal && matchesRunRoomFilter($0) }
             .sorted { $0.createdAt > $1.createdAt }
     }
 
@@ -974,9 +1015,6 @@ private struct AgentWorkflowHostView: View {
                         .padding(.vertical, 1)
                         .background(.quaternary, in: .capsule)
                 }
-                if let roomID = definition.roomID {
-                    roomBadge(for: roomID)
-                }
             }
             Text("\(definition.nodeCount) steps").font(.caption).foregroundStyle(.secondary)
             if let tags = definition.tags, !tags.isEmpty {
@@ -985,8 +1023,11 @@ private struct AgentWorkflowHostView: View {
         }
     }
 
-    private func roomBadge(for roomID: UUID) -> some View {
-        let name = roomStore?.room(id: roomID)?.name ?? "Room"
+    private func roomBadge(for roomID: UUID, fallbackName: String? = nil) -> some View {
+        let trimmedFallback = fallbackName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = roomStore?.room(id: roomID)?.name
+            ?? (trimmedFallback?.isEmpty == false ? trimmedFallback : nil)
+            ?? "Room"
         return HStack(spacing: 3) {
             Symbols.folderFill.image
                 .font(.caption2)
@@ -998,6 +1039,64 @@ private struct AgentWorkflowHostView: View {
         .padding(.horizontal, 6)
         .padding(.vertical, 1)
         .background(Color.accentColor.opacity(0.12), in: .capsule)
+    }
+
+    @ViewBuilder
+    private var runRoomFilterMenu: some View {
+        let rooms = roomStore?.rooms ?? []
+        if !rooms.isEmpty || runRoomFilter != .all || (hasUnmatchedRoomRuns && (runs?.isEmpty == false)) {
+            Menu {
+                Button {
+                    runRoomFilter = .all
+                } label: {
+                    if runRoomFilter == .all {
+                        Label("All Rooms", symbol: .checkmark)
+                    } else {
+                        Text("All Rooms")
+                    }
+                }
+                if !rooms.isEmpty {
+                    Divider()
+                    ForEach(rooms) { room in
+                        Button {
+                            runRoomFilter = .room(room.id)
+                        } label: {
+                            if runRoomFilter == .room(room.id) {
+                                Label(room.name, symbol: .checkmark)
+                            } else {
+                                Text(room.name)
+                            }
+                        }
+                    }
+                }
+                if hasUnmatchedRoomRuns {
+                    Divider()
+                    Button {
+                        runRoomFilter = .other
+                    } label: {
+                        if runRoomFilter == .other {
+                            Label("Other / Deleted", symbol: .checkmark)
+                        } else {
+                            Text("Other / Deleted")
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Symbols.folder.image
+                        .font(.caption2)
+                    Text(runRoomFilterTitle)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    Symbols.chevronDown.image
+                        .font(.caption2)
+                }
+                .foregroundStyle(runRoomFilter == .all ? Color.secondary : Color.accentColor)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .accessibilityIdentifier("workflow-runs-room-filter")
+        }
     }
 
     private func runStatusLabel(_ run: AgentWorkflowRunSummary) -> some View {
@@ -1055,7 +1154,7 @@ private struct AgentWorkflowHostView: View {
                             HStack(spacing: 6) {
                                 Text(run.name)
                                 if let roomID = run.roomID {
-                                    roomBadge(for: roomID)
+                                    roomBadge(for: roomID, fallbackName: run.roomName)
                                 }
                             }
                             runStatusLabel(run)
@@ -1081,7 +1180,7 @@ private struct AgentWorkflowHostView: View {
                                 HStack(spacing: 6) {
                                     Text(run.name)
                                     if let roomID = run.roomID {
-                                        roomBadge(for: roomID)
+                                        roomBadge(for: roomID, fallbackName: run.roomName)
                                     }
                                 }
                                 runStatusLabel(run)
@@ -1269,6 +1368,9 @@ private struct AgentWorkflowHostView: View {
                 HStack {
                     Text(history.isEmpty ? "History" : "History · \(history.count)")
                     Spacer()
+                    if !selectionMode.isSplit {
+                        runRoomFilterMenu
+                    }
                     if !history.isEmpty {
                         Button(showingHistory ? "Hide" : "Show") { showingHistory.toggle() }
                             .font(.caption)
@@ -1337,7 +1439,16 @@ private struct AgentWorkflowHostView: View {
                 .padding(.vertical, 5)
                 .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: CtrlxCornerRadius.xs, style: .continuous))
                 .padding(.horizontal, 10)
-                .padding(.bottom, 8)
+                .padding(.bottom, 6)
+                HStack(spacing: 6) {
+                    Text("Runs:")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    runRoomFilterMenu
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
                 Divider()
             }
             let active = activeRuns
@@ -1636,7 +1747,6 @@ struct AgentWorkflowConfigurationView: View {
     var onBackToQuickStart: (() -> Void)?
     var onDeleted: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
-    @Environment(WorkspaceRoomStore.self) private var roomStore: WorkspaceRoomStore?
     @State private var definition: AgentWorkflowDefinition?
     @State private var definitionReload = 0
     @State private var detailVisible = false
@@ -1647,7 +1757,6 @@ struct AgentWorkflowConfigurationView: View {
     @State private var editorSheetID = UUID()
     @State private var duplicateSheetID = UUID()
     @State private var instances: [AgentWorkflowInstance]?
-    @State private var roomCatalog: AgentWorkflowRoomCatalog?
     @State private var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     @State private var instanceRead: (selection: CatalogSelection, task: Task<[AgentWorkflowInstance], Error>)?
     @State private var catalogSelection = CatalogSelection()
@@ -1685,8 +1794,7 @@ struct AgentWorkflowConfigurationView: View {
                     definition: definition,
                     instances: instances ?? [],
                     sessionDirectories: sessionDirectories,
-                    homeDirectory: endpoint.hostHomeDirectory,
-                    homeDirectoriesByHostID: roomCatalog?.homeDirectoriesByHostID ?? [:]
+                    homeDirectory: endpoint.hostHomeDirectory
                 )
                 Section("Initial task") {
                     if definition.isReadOnlyBuiltIn {
@@ -1694,9 +1802,6 @@ struct AgentWorkflowConfigurationView: View {
                         Text("Updates automatically with CtrlX. Duplicate to customize.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    }
-                    if let roomID = definition.roomID {
-                        LabeledContent("Room", value: roomStore?.room(id: roomID)?.name ?? "Room")
                     }
                     Text(verbatim: definition.initialInput.text).textSelection(.enabled)
                     if let targetDir = definition.normalizedWorkingDirectoryInput {
@@ -1722,21 +1827,7 @@ struct AgentWorkflowConfigurationView: View {
                         VStack(alignment: .leading) {
                             Text(participant.name).font(.headline)
                             if let instance {
-                                HStack(spacing: 6) {
-                                    Text(instance.displayName).font(.caption).foregroundStyle(.secondary)
-                                    if
-                                        definition.roomID != nil,
-                                        let hostName = roomCatalog?.hostNamesByHostID[instance.hostID] {
-                                        HStack(spacing: 3) {
-                                            Symbols.laptopcomputer.image.font(.caption2)
-                                            Text(hostName).font(.caption2.weight(.medium))
-                                        }
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(.quaternary, in: .capsule)
-                                    }
-                                }
+                                Text(instance.displayName).font(.caption).foregroundStyle(.secondary)
                                 Text(instance.workingDirectory)
                                     .font(.caption)
                                     .foregroundStyle(differs ? Color.orange : Color.secondary)
@@ -2092,20 +2183,8 @@ struct AgentWorkflowConfigurationView: View {
                 }
             }
             do {
-                let requestedRoomID = definition?.roomID
-                let values: [AgentWorkflowInstance]
-                if let roomID = requestedRoomID {
-                    let response = try await endpoint.request(.roomCatalog(roomID: roomID), hostID: hostID)
-                    try Task.checkCancellation()
-                    guard definition?.roomID == requestedRoomID else { return instances ?? [] }
-                    roomCatalog = response.roomCatalog
-                    values = response.roomCatalog?.instances ?? response.instances?.items ?? []
-                } else {
-                    roomCatalog = nil
-                    values = try await endpoint.instances(hostID: hostID)
-                }
+                let values = try await endpoint.instances(hostID: hostID)
                 try Task.checkCancellation()
-                guard definition?.roomID == requestedRoomID else { return instances ?? [] }
                 instances = values
                 definition = definition?.resolvingAgents(in: values)
                 agentError = nil
