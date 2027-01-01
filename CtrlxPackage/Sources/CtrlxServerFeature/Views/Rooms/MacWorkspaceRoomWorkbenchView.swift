@@ -210,14 +210,14 @@
                 HStack(spacing: 6) {
                     RoomColorBar(color: color, width: 3)
                         .frame(height: 18)
-                    if let emoji = room.emoji, !emoji.isEmpty {
-                        RoomEmojiBadge(emoji: emoji)
-                            .font(.caption)
-                    } else {
-                        Symbols.rectangleStackFill.image
-                            .font(.caption)
-                            .foregroundStyle(color?.swiftUIColor ?? Color.accentColor)
-                    }
+                    WorkspaceRoomIconView(
+                        roomID: room.id,
+                        emoji: room.emoji,
+                        color: color,
+                        size: 16,
+                        emojiFont: .caption
+                    )
+                    .frame(width: 16, height: 16)
                     Text(room.name)
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)

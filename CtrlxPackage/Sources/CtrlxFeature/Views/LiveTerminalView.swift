@@ -79,7 +79,18 @@
 
         /// Parent controls use this pane's existing FIFO, not a second queue
         /// that could overtake a native keyboard edit or caret movement.
+        /// Used for non-key text/phrase/voice/custom-button actions (never consumes sticky Alt/Ctrl).
         let onExternalInputSenderChange: @MainActor ((@MainActor ([TmuxKey], Bool) -> Bool)?) -> Void
+
+        /// Dedicated channel for explicit single-key buttons on `TerminalKeyboardBar`
+        /// so only real key presses combine with and consume sticky `Ctrl`/`Alt`.
+        let onToolbarKeySenderChange: @MainActor (
+            (@MainActor (TmuxKey, UUID?) -> InteractiveTerminalView.ToolbarKeyResolution?)?
+        ) -> Void
+
+        /// Lets a parent-owned toolbar bind repeating key holds to the active
+        /// ready stream session token (P1-3).
+        let onToolbarInputTokenChange: @MainActor ((@MainActor () -> UUID?)?) -> Void
 
         /// Lets a parent-owned command menu fail closed while this pane is
         /// bootstrapping or reconnecting, without reading terminal pixels.
@@ -197,6 +208,10 @@
             ) -> Void = { _ in },
             onCursorNavigationCancellationChange: @escaping @MainActor ((@MainActor () -> Void)?) -> Void = { _ in },
             onExternalInputSenderChange: @escaping @MainActor ((@MainActor ([TmuxKey], Bool) -> Bool)?) -> Void = { _ in },
+            onToolbarKeySenderChange: @escaping @MainActor (
+                (@MainActor (TmuxKey, UUID?) -> InteractiveTerminalView.ToolbarKeyResolution?)?
+            ) -> Void = { _ in },
+            onToolbarInputTokenChange: @escaping @MainActor ((@MainActor () -> UUID?)?) -> Void = { _ in },
             onTerminalInputReadinessChange: @escaping @MainActor ((@MainActor () -> Bool)?) -> Void = { _ in },
             onInputPresentationChange: @escaping @MainActor (TerminalInputPresentation.State?) -> Void = { _ in },
             onCopyActionChange: @escaping @MainActor ((@MainActor () -> Void)?) -> Void = { _ in },
@@ -237,6 +252,8 @@
             self.onVoiceInputContextProviderChange = onVoiceInputContextProviderChange
             self.onCursorNavigationCancellationChange = onCursorNavigationCancellationChange
             self.onExternalInputSenderChange = onExternalInputSenderChange
+            self.onToolbarKeySenderChange = onToolbarKeySenderChange
+            self.onToolbarInputTokenChange = onToolbarInputTokenChange
             self.onTerminalInputReadinessChange = onTerminalInputReadinessChange
             self.onInputPresentationChange = onInputPresentationChange
             self.onCopyActionChange = onCopyActionChange
@@ -321,9 +338,10 @@
                         voiceSession: voiceSession,
                         relayClient: relayClient,
                         clipboardPaste: $clipboardImagePaste,
-                        isEnabled: isConnected && coordinator.streamState == .streaming,
+                        isEnabled: isConnected && coordinator.isReadyForToolbarInput,
+                        activeStreamToken: coordinator.toolbarInputToken,
                         contextProvider: terminalVoiceInputContext,
-                        sendKeys: sendTerminalKeys,
+                        sendKey: sendExplicitToolbarKey,
                         phraseContext: phraseContext,
                         quickActionPresentation: $quickActionPresentation,
                         customButtonStore: settings.customButtons,
@@ -411,6 +429,26 @@
                         coordinator.enqueueKeySend(keys: keys, relayClient: relayClient, immediately: immediately)
                         return true
                     }
+                    onToolbarKeySenderChange { [weak coordinator, relayClient, paneId] key, expectedStreamToken in
+                        guard
+                            let coordinator, coordinator.isReadyForToolbarInput,
+                            let currentToken = coordinator.toolbarInputToken,
+                            relayClient.isHostConnected,
+                            relayClient.workspaceInputState.binding(paneID: paneId) != .unavailable else { return nil }
+                        if let expectedStreamToken, expectedStreamToken != currentToken {
+                            return nil
+                        }
+                        let resolution = coordinator.terminalState?.resolveExplicitToolbarKey?(key)
+                            ?? .init(keys: [key], didConsumeModifier: false, shouldSuppressRepeat: false)
+                        if !resolution.keys.isEmpty {
+                            coordinator.terminalState?.prepareForExternalInput?()
+                            coordinator.enqueueKeySend(keys: resolution.keys, relayClient: relayClient, immediately: false)
+                        }
+                        return resolution
+                    }
+                    onToolbarInputTokenChange { [weak coordinator] in
+                        coordinator?.toolbarInputToken
+                    }
                     onTerminalInputReadinessChange { [weak coordinator] in
                         coordinator?.isReadyForToolbarInput == true
                     }
@@ -421,6 +459,8 @@
                     onVoiceInputContextProviderChange(nil)
                     onCursorNavigationCancellationChange(nil)
                     onExternalInputSenderChange(nil)
+                    onToolbarKeySenderChange(nil)
+                    onToolbarInputTokenChange(nil)
                     onTerminalInputReadinessChange(nil)
                     onCopyActionChange(nil)
                     onCopyPresentationChange(false)
@@ -681,6 +721,9 @@
                             guard isConnected, relayClient.isHostConnected else { return false }
                             return coordinator.enqueueCodexQuestionExpansion(count: count, questionID: codexQuestionID, relayClient: relayClient, onResult: completion)
                         },
+                        inputSessionTokenProvider: { [weak coordinator] in
+                            coordinator?.toolbarInputToken
+                        },
                         onInput: { keys in
                             enqueueTerminalKeys(keys)
                         },
@@ -838,10 +881,37 @@
             )
         }
 
-        private func sendTerminalKeys(_ keys: [TmuxKey]) {
-            guard canSendTerminalInput, !keys.isEmpty else { return }
-            coordinator.terminalState?.prepareForExternalInput?()
-            enqueueTerminalKeys(keys)
+        @discardableResult
+        private func sendExplicitToolbarKey(
+            _ key: TmuxKey,
+            expectedTarget: TerminalToolbarKeyTarget? = nil
+        ) -> TerminalToolbarKeySendResult {
+            let liveTarget = TerminalToolbarKeyTarget(
+                hostID: hostId,
+                paneID: paneId,
+                inputBinding: relayClient.workspaceInputState.binding(paneID: paneId),
+                streamToken: coordinator.toolbarInputToken
+            )
+            return TerminalToolbarKeyDispatch.send(
+                key,
+                expectedTarget: expectedTarget,
+                isHostConnected: canSendTerminalInput && coordinator.isReadyForToolbarInput,
+                liveTarget: liveTarget,
+                cancelVoiceIfEscape: { voiceSession.cancelIfPresented() || onCancelVoiceInput() },
+                deliver: { key, expectedStreamToken in
+                    guard
+                        coordinator.isReadyForToolbarInput,
+                        let currentToken = coordinator.toolbarInputToken,
+                        expectedStreamToken == nil || expectedStreamToken == currentToken else { return nil }
+                    let resolution = coordinator.terminalState?.resolveExplicitToolbarKey?(key)
+                        ?? .init(keys: [key], didConsumeModifier: false, shouldSuppressRepeat: false)
+                    if !resolution.keys.isEmpty {
+                        coordinator.terminalState?.prepareForExternalInput?()
+                        enqueueTerminalKeys(resolution.keys)
+                    }
+                    return resolution
+                }
+            )
         }
 
         private func insertVoiceTranscript(_ text: String) -> Bool {
@@ -1038,7 +1108,7 @@
     /// Uses a session ID to prevent stale callbacks from processing messages.
     @Observable
     @MainActor
-    final private class StreamCoordinator {
+    final class StreamCoordinator {
         let paneId: String
         let fontName: String
         let fontSize: CGFloat
@@ -1057,6 +1127,12 @@
         /// Set when streaming starts, cleared when streaming stops.
         /// Prevents race conditions where old callbacks process messages meant for new sessions.
         var streamSessionId: UUID?
+
+        /// Unique token for the current ready toolbar-input session.
+        /// Cleared to `nil` whenever the stream stops, reconnects, fails, or begins
+        /// an atomic reset, and rotated to a fresh `UUID` whenever streaming becomes
+        /// ready or applies a reset (P1-3).
+        private(set) var toolbarInputToken: UUID?
 
         /// Lease currently authorized to own the host stream for this view.
         private(set) var activeLeaseId: UUID?
@@ -1090,6 +1166,7 @@
 
         /// Cancel any in-flight key-send chain.
         func cancelPendingKeys() {
+            terminalState?.cancelAccessoryRepeat?()
             terminalState?.cancelCursorNavigation?()
             terminalState?.cancelQuestionCheck?()
             keystrokeDebouncer?.cancelAll()
@@ -1139,6 +1216,7 @@
             let id = UUID()
             streamSessionId = id
             activeLeaseId = leaseId
+            toolbarInputToken = nil
             streamState = .connecting
             terminalState = nil
             error = nil
@@ -1155,6 +1233,7 @@
             bootstrapDimensions = nil
             bootstrapScrollbackLineLimit = TerminalScrollbackPolicy.defaultLineLimit
             streamSessionId = nil
+            toolbarInputToken = nil
             streamState = .connecting
             terminalState = nil
             error = nil
@@ -1167,6 +1246,8 @@
             cancelPendingReset()
             bootstrapDimensions = nil
             bootstrapScrollbackLineLimit = TerminalScrollbackPolicy.defaultLineLimit
+            toolbarInputToken = nil
+            terminalState?.cancelAccessoryRepeat?()
             streamState = .error
             self.error = error.localizedDescription
         }
@@ -1182,6 +1263,7 @@
             bootstrapDimensions = nil
             bootstrapScrollbackLineLimit = TerminalScrollbackPolicy.defaultLineLimit
             streamSessionId = nil
+            toolbarInputToken = nil
             defer { activeLeaseId = nil }
             return recoveryPolicy.hasRequestedStream ? activeLeaseId : nil
         }
@@ -1391,6 +1473,8 @@
                 // stream arrives before our new initialState.
                 guard streamState == .streaming else { return }
                 cancelPendingReset()
+                toolbarInputToken = nil
+                terminalState?.cancelAccessoryRepeat?()
                 streamState = .ended
             }
         }
@@ -1446,6 +1530,8 @@
             }
 
             pendingResetState = snapshot
+            toolbarInputToken = nil
+            terminalState?.cancelAccessoryRepeat?()
             if let completion = resetAccumulator.begin(expectedByteCount: expectedByteCount) {
                 completeAtomicReset(completion)
             } else if
@@ -1485,6 +1571,9 @@
                 content: content,
                 scrollbackLineLimit: scrollbackLineLimit
             )
+            if isReadyForToolbarInput {
+                toolbarInputToken = UUID()
+            }
         }
 
         private func cancelPendingReset() {
@@ -1509,6 +1598,7 @@
             state.stageInitialEvents(bootstrapBuffer.takeEvents())
             terminalState = state
             streamState = .streaming
+            toolbarInputToken = UUID()
             scheduleStableRecoveryReset()
         }
 
@@ -1533,7 +1623,7 @@
 
     // MARK: - Stream State
 
-    private enum StreamState {
+    enum StreamState {
         case idle
         case connecting
         case streaming
@@ -1597,10 +1687,12 @@
         var makeTextSnapshot: (() -> TerminalTextSnapshot?)?
         var makeVoiceInputContext: (() -> String?)?
 
+        var cancelAccessoryRepeat: (() -> Void)?
         var cancelCursorNavigation: (() -> Void)?
         var cancelQuestionCheck: (() -> Void)?
         var cancelMouseScroll: (() -> Void)?
         var prepareForExternalInput: (() -> Void)?
+        var resolveExplicitToolbarKey: ((TmuxKey) -> InteractiveTerminalView.ToolbarKeyResolution)?
 
         init(
             width: Int,
@@ -1690,6 +1782,7 @@
 
         let questionExpansionEnabled: Bool
         let onExpandCodexQuestions: @MainActor (Int, @escaping @MainActor (Bool) -> Void) -> Bool
+        var inputSessionTokenProvider: (@MainActor () -> UUID?)?
 
         /// Callback when user types (keys are ready for relay transmission)
         let onInput: @MainActor ([TmuxKey]) -> Void
@@ -1742,6 +1835,7 @@
             terminalView.inputAssistantItem.trailingBarButtonGroups = []
 
             // Wire up input callback
+            terminalView.inputSessionTokenProvider = inputSessionTokenProvider
             terminalView.onInput = onInput
             context.coordinator.onKeyboardRequest = onKeyboardRequest
             terminalView.onKeyboardRequest = onKeyboardRequest.map { _ in
@@ -1916,6 +2010,9 @@
                 guard let terminalView else { return nil }
                 return VoiceInputContext.recentTerminalText(terminalView.getTerminal())
             }
+            terminalState.cancelAccessoryRepeat = { [weak terminalView] in
+                terminalView?.ctrlxAccessory?.cancelRepeat()
+            }
             terminalState.cancelCursorNavigation = { [weak terminalView] in
                 terminalView?.cancelCursorNavigation()
             }
@@ -1927,6 +2024,10 @@
             }
             terminalState.prepareForExternalInput = { [weak terminalView] in
                 terminalView?.prepareForExternalInput()
+            }
+            terminalState.resolveExplicitToolbarKey = { [weak terminalView] key in
+                terminalView?.resolveExplicitToolbarKey(key)
+                    ?? .init(keys: [key], didConsumeModifier: false, shouldSuppressRepeat: false)
             }
 
             // Record input intent and request the initial native tail reveal.
@@ -1953,6 +2054,7 @@
             // Refresh callbacks on every update so the native terminal never
             // sends through the host or pane state captured by its
             // first render.
+            terminalView.inputSessionTokenProvider = inputSessionTokenProvider
             terminalView.onInput = onInput
             context.coordinator.onKeyboardRequest = onKeyboardRequest
             terminalView.onKeyboardRequest = onKeyboardRequest.map { _ in

@@ -12,6 +12,8 @@ struct RoomSwitcherItem: Identifiable, Equatable {
     var status: RoomStatusPresentation?
     var isPinned = false
     var activityTimeLabel: String?
+    var emoji: String?
+    var color: String?
 
     var accessibilityID: String {
         switch id {
@@ -199,9 +201,14 @@ struct RoomSwitcherView: View {
         return Button { openRoom(item) } label: {
             HStack(spacing: 8) {
                 Group {
-                    if case .workspaceRoom = item.id {
-                        Symbols.rectangleStackFill.image
-                            .foregroundStyle(Color.accentColor)
+                    if case let .workspaceRoom(roomID) = item.id {
+                        WorkspaceRoomIconView(
+                            roomID: roomID,
+                            emoji: item.emoji,
+                            color: item.color.flatMap(RoomColor.init(rawValue:)),
+                            size: 16,
+                            emojiFont: .caption
+                        )
                     } else if let status = item.status {
                         RoomStatusIndicator(status: status)
                     } else {

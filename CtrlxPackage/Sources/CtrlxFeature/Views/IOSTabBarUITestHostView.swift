@@ -106,7 +106,7 @@
             }
 
             let inputReady = terminal?.isInputPresentationReady == true
-            let accessoryInWindow = terminal?.inputAccessoryView is TerminalAccessory
+            let accessoryInWindow = terminal?.inputAccessoryView is CtrlxTerminalAccessory
                 && terminal?.inputAccessoryView?.window != nil
             let keyboardRequested = terminal?.keyboardRequested == true
             let inputViewClear = terminal?.inputView?.backgroundColor == .clear
@@ -325,6 +325,39 @@
             relayClient.simulateConnectedSessionStateForTesting(snapshot)
             roomStore.handleStateUpdate(snapshot)
             fileWorkspaces.update(snapshot, client: relayClient)
+
+            // Seed unified WorkspaceRooms with distinct UUIDs, RoomColor, and custom emoji
+            // so TC4/TC12 verify 5×5 identicon variety and emoji override on the root Rooms list.
+            workspaceRoomStore.configureSource(.localHost(hostID: hostUUID))
+            workspaceRoomStore.applyLocalHostSnapshot(
+                WorkspaceRoomsSnapshot(
+                    revision: 1,
+                    rooms: [
+                        WorkspaceRoom(
+                            id: UUID(uuid: (0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x55, 0x55, 0x55, 0x55, 0x55, 0x51)),
+                            name: "Alpha Identicon",
+                            description: "Default 5x5 identicon",
+                            sortOrder: 0
+                        ),
+                        WorkspaceRoom(
+                            id: UUID(uuid: (0x22, 0x22, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x55, 0x55, 0x66, 0x66, 0x66, 0x66, 0x66, 0x62)),
+                            name: "Beta Emerald",
+                            description: "Color-matched identicon",
+                            color: RoomColor.green.rawValue,
+                            sortOrder: 1
+                        ),
+                        WorkspaceRoom(
+                            id: UUID(uuid: (0x33, 0x33, 0x33, 0x33, 0x44, 0x44, 0x55, 0x55, 0x66, 0x66, 0x77, 0x77, 0x77, 0x77, 0x77, 0x73)),
+                            name: "Rocket Override",
+                            description: "Custom emoji overrides identicon",
+                            emoji: "🚀",
+                            color: RoomColor.blue.rawValue,
+                            sortOrder: 2
+                        ),
+                    ]
+                ),
+                hostID: hostUUID
+            )
         }
     }
 #endif
