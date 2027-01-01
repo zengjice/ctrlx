@@ -3,16 +3,6 @@
     import CtrlxNetworking
     import SwiftUI
 
-    struct WorkspaceRoomNavigation: Hashable, Sendable {
-        let roomID: UUID
-        var initialSelectedAgentID: AgentID?
-
-        init(roomID: UUID, initialSelectedAgentID: AgentID? = nil) {
-            self.roomID = roomID
-            self.initialSelectedAgentID = initialSelectedAgentID
-        }
-    }
-
     @MainActor
     enum IOSWorkspaceRoomRouteResolver {
         static func orderedRooms(_ rooms: [WorkspaceRoom]) -> [WorkspaceRoom] {
@@ -764,27 +754,22 @@
         }
 
         private func handleReturnedAgentNavigation(_ target: RoomNavigation) {
-            let targetAgentID: AgentID? = {
-                guard
-                    let paneID = target.paneSelection?.paneID,
-                    let hostUUID = roomStore.workspaceCatalogsByHost[target.hostId]?.scope.hostID,
-                    let paneUUID = roomStore.panes(for: target.hostId)
-                        .first(where: { $0.paneId == paneID })?.workspaceIdentity?.paneID else {
-                    return nil
-                }
-                return AgentID(hostID: hostUUID, paneID: paneUUID)
-            }()
-            switch WorkspaceRoomHandoffReturnTarget.resolve(
+            switch IOSWorkspaceRoomReturnDestination.resolve(
                 currentRoomID: roomID,
-                targetAgentID: targetAgentID,
-                rooms: workspaceRoomStore?.rooms ?? []
+                target: target,
+                catalog: roomStore.workspaceCatalogsByHost[target.hostId],
+                panes: roomStore.panes(for: target.hostId),
+                rooms: workspaceRoomStore?.rooms ?? [],
+                allowsWorkspaceRoom: workspaceRoomStore?.allowsRemoteHost(pairID: target.hostId) != false
             ) {
             case let .selectMemberInCurrentRoom(agentID):
                 selectedAgentID = agentID
-            case let .openWorkspaceRoom(targetRoomID, agentID):
-                onNavigateToWorkspaceRoom?(WorkspaceRoomNavigation(roomID: targetRoomID, initialSelectedAgentID: agentID))
-            case .openFallbackSession:
-                onOpenFallbackRoom?(target)
+            case let .openWorkspaceRoom(roomNav):
+                onNavigateToWorkspaceRoom?(roomNav)
+            case let .openFallbackFolder(folderNav):
+                onOpenFallbackRoom?(folderNav)
+            case let .unavailable(message):
+                actionError = message
             }
         }
 

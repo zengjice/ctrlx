@@ -287,7 +287,7 @@
             if let scopedPaneID {
                 return all.compactMap { $0.scopedToPane(paneID: scopedPaneID) }
             }
-            let claimed = workspaceRoomStore?.claimedAgentIDs ?? []
+            let claimed = workspaceRoomStore?.claimedAgentIDs(forRemotePairID: hostId) ?? []
             guard
                 !claimed.isEmpty,
                 let hostUUID = roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID else {
@@ -1346,6 +1346,7 @@
         private func openResource(_ kind: ResourceTabKind, returnPane: WorkspacePaneIdentity?) {
             do {
                 let request = try resourceRequest(kind, location: kind == .files && newWindowDirectory.hasPrefix("/") ? newWindowDirectory : nil)
+                initialPaneSelection.cancel()
                 pendingFileLink = nil
                 pendingBrowserLink = nil
                 pendingFilesRequest = nil
@@ -1416,6 +1417,7 @@
                     if descriptor.resourceSessionID != nil {
                         fileWorkspace.resourceReturnPanes[.file(tab.id)] = pane.workspaceIdentity
                     }
+                    initialPaneSelection.cancel()
                     fileWorkspace.selectedID = tab.id
                     cancelCreationFollowUp()
                 } else {
@@ -1471,6 +1473,7 @@
                 if tab.resourceSessionID != nil {
                     fileWorkspace.resourceReturnPanes[.browser(tab.id)] = pane.workspaceIdentity
                 }
+                initialPaneSelection.cancel()
                 browserSelection.selectedID = tab.id
                 simulatorSelection.selectedID = nil
                 fileWorkspace.selectedID = nil
@@ -1485,8 +1488,57 @@
             }
         }
 
-        private var terminalLifecycleContent: some View {
+        private struct PendingArchivedLaunchObserver: Equatable {
+            let targetID: UUID
+            let unfilteredPaneIDs: [String]
+            let unfilteredPaneUUIDs: [UUID?]
+            let claimedAgentIDs: Set<AgentID>
+            let allowsWorkspaceRoom: Bool
+            let catalogHostID: UUID?
+            let catalogRouteCount: Int
+        }
+
+        private var pendingArchivedLaunchObserver: PendingArchivedLaunchObserver? {
+            guard let target = pendingArchivedLaunchTarget else { return nil }
+            let panes = unfilteredSessionWindows.flatMap(\.panes)
+            let catalog = roomStore.workspaceCatalogsByHost[hostId]
+            return PendingArchivedLaunchObserver(
+                targetID: target.id,
+                unfilteredPaneIDs: panes.map(\.paneId),
+                unfilteredPaneUUIDs: panes.map { $0.workspaceIdentity?.paneID },
+                claimedAgentIDs: workspaceRoomStore?.claimedAgentIDs ?? [],
+                allowsWorkspaceRoom: workspaceRoomStore?.allowsRemoteHost(pairID: hostId) != false,
+                catalogHostID: catalog?.scope.hostID,
+                catalogRouteCount: catalog?.routes.count ?? 0
+            )
+        }
+
+        private var archivedLaunchLifecycleContent: some View {
             WindowLayoutContent { presentedContent }
+                .task(id: pendingArchivedLaunchTarget?.id) {
+                    guard let target = pendingArchivedLaunchTarget else { return }
+                    if applyPendingArchivedLaunchFocus(target) {
+                        return
+                    }
+                    await relayClient.requestSessionState()
+                    if applyPendingArchivedLaunchFocus(target) {
+                        return
+                    }
+                    try? await Task.sleep(for: .seconds(5))
+                    guard !Task.isCancelled else { return }
+                    if pendingArchivedLaunchTarget?.id == target.id {
+                        pendingArchivedLaunchTarget = nil
+                    }
+                }
+                .onChange(of: pendingArchivedLaunchObserver) {
+                    if let target = pendingArchivedLaunchTarget {
+                        _ = applyPendingArchivedLaunchFocus(target)
+                    }
+                }
+        }
+
+        private var terminalLifecycleContent: some View {
+            archivedLaunchLifecycleContent
                 .onAppear {
                     noteTerminalWorkspaceLifetime.activate()
                 }
@@ -1513,21 +1565,6 @@
                 }
                 .onChange(of: fileWorkspace.isResourceOnlyRoom) {
                     reconcileWindowSelection(candidates: windowSelectionCandidates)
-                }
-                .task(id: pendingArchivedLaunchTarget?.id) {
-                    guard let target = pendingArchivedLaunchTarget else { return }
-                    if applyPendingArchivedLaunchFocus(target) {
-                        return
-                    }
-                    await relayClient.requestSessionState()
-                    if applyPendingArchivedLaunchFocus(target) {
-                        return
-                    }
-                    try? await Task.sleep(for: .seconds(5))
-                    guard !Task.isCancelled else { return }
-                    if pendingArchivedLaunchTarget?.id == target.id {
-                        pendingArchivedLaunchTarget = nil
-                    }
                 }
                 .onChange(of: linkedTabs.topLevel(stored: fileWorkspace.topLevelTabOrder)) {
                     reconcileWindowSelection(candidates: windowSelectionCandidates)
@@ -2065,21 +2102,28 @@
         }
 
         private func handleArchivedAgentLaunched(_ result: ArchivedAgentLaunchResult) {
-            let isDifferentRoom = result.roomName != sessionName
-                || (sharedTabSessionID != nil && result.roomID != sharedTabSessionID)
-            if isDifferentRoom {
+            let catalog = fileWorkspaces.catalogs[hostId]
+                ?? relayClient.workspaceInputState.catalog
+                ?? roomStore.workspaceCatalogsByHost[hostId]
+            let navigation = RoomNavigation.archivedAgentLaunch(
+                result: result,
+                hostID: hostId,
+                catalog: catalog,
+                panes: roomStore.panes(for: hostId)
+            )
+            let routesViaNavigation = RoomNavigation.shouldRouteArchivedLaunchViaNavigation(
+                result: result,
+                navigation: navigation,
+                currentSessionName: sessionName,
+                currentSessionID: sharedTabSessionID,
+                scopedPaneID: scopedPaneID,
+                scopedAgentID: scopedAgentID,
+                allowsWorkspaceRoom: workspaceRoomStore?.allowsRemoteHost(pairID: hostId) != false,
+                rooms: workspaceRoomStore?.rooms ?? []
+            )
+            if routesViaNavigation {
                 if onOpenRoom != nil {
-                    let catalog = fileWorkspaces.catalogs[hostId] ?? relayClient.workspaceInputState.catalog
-                    let reference: ViewerWorkspaceReference? = catalog.flatMap { catalog in
-                        let candidate = ViewerWorkspaceReference(pairID: hostId, hostID: catalog.scope.hostID, sessionID: result.roomID)
-                        return catalog.sessionName(for: candidate) != nil ? candidate : nil
-                    }
-                    pendingArchivedRoomNavigation = RoomNavigation(
-                        sessionName: result.roomName,
-                        hostId: hostId,
-                        reference: reference,
-                        paneSelection: .init(paneID: result.paneID)
-                    )
+                    pendingArchivedRoomNavigation = navigation
                 } else {
                     commandError = "This Agent conversation is already open in room \"\(result.roomName)\"."
                 }
@@ -2105,13 +2149,41 @@
             guard
                 pendingArchivedLaunchTarget?.id == target.id,
                 relayClient.isHostConnected,
-                relayClient.hostConnectionEpoch == target.hostConnectionEpoch,
-                let window = sessionWindows.first(where: { target.matches(window: $0, hostID: hostId) }) else {
+                relayClient.hostConnectionEpoch == target.hostConnectionEpoch else {
                 return false
             }
-            pendingArchivedLaunchTarget = nil
-            selectTerminalWindow(window, preferredPaneID: target.paneID)
-            return true
+            let catalog = fileWorkspaces.catalogs[hostId]
+                ?? relayClient.workspaceInputState.catalog
+                ?? roomStore.workspaceCatalogsByHost[hostId]
+            switch PendingArchivedLaunchResolution.resolve(
+                target: target,
+                hostID: hostId,
+                visibleWindows: sessionWindows,
+                unfilteredWindows: unfilteredSessionWindows,
+                catalog: catalog,
+                panes: roomStore.panes(for: hostId),
+                scopedPaneID: scopedPaneID,
+                allowsWorkspaceRoom: workspaceRoomStore?.allowsRemoteHost(pairID: hostId) != false,
+                rooms: workspaceRoomStore?.rooms ?? []
+            ) {
+            case .waiting:
+                return false
+            case let .selectInPlace(windowID, paneID):
+                guard let window = sessionWindows.first(where: { $0.id == windowID }) else { return false }
+                pendingArchivedLaunchTarget = nil
+                selectTerminalWindow(window, preferredPaneID: paneID)
+                return true
+            case let .openRoomNavigation(navigation):
+                pendingArchivedLaunchTarget = nil
+                if archivedAgentsPresentation != nil {
+                    pendingArchivedRoomNavigation = navigation
+                } else if let onOpenRoom {
+                    onOpenRoom(navigation)
+                } else {
+                    commandError = "This Agent conversation is already open in room \"\(navigation.sessionName)\"."
+                }
+                return true
+            }
         }
 
         private func openWindowTabs() {
@@ -2251,6 +2323,7 @@
                         commandError = "Files is unavailable for this window. Check the Host and tab limit."
                         return
                     }
+                    initialPaneSelection.cancel()
                     cancelCreationFollowUp()
                     isKeyboardActive = false
                     quickActionPresentation.dismiss()
@@ -2271,6 +2344,7 @@
                         commandError = "Update the Host Mac to create another iOS simulator."
                         return
                     }
+                    initialPaneSelection.cancel()
                     cancelCreationFollowUp()
                     isKeyboardActive = false
                     quickActionPresentation.dismiss()
@@ -2291,6 +2365,7 @@
                         commandError = "This window no longer has a source pane."
                         return
                     }
+                    initialPaneSelection.cancel()
                     pendingBrowserLink = .init(paneID: paneID, hostID: hostId)
                 case .fork:
                     guard !isCreatingWindow else { return }
@@ -2732,13 +2807,16 @@
                     }
                     return AgentID(hostID: hostUUID, paneID: paneUUID)
                 }()
+                let effectiveRooms = (workspaceRoomStore?.allowsRemoteHost(pairID: hostId) != false)
+                    ? (workspaceRoomStore?.rooms ?? [])
+                    : []
                 if
                     WorkspaceRoomHandoffReturnTarget.shouldStayInFallbackSession(
                         scopedPaneID: scopedPaneID,
                         currentSessionName: sessionName,
                         actualSessionName: actualSessionName,
                         targetAgentID: returnedAgentID,
-                        rooms: workspaceRoomStore?.rooms ?? []
+                        rooms: effectiveRooms
                     ) {
                     if windowCreation.receivePaneID(paneId, revision: revision) {
                         fileWorkspace.selectedID = nil
@@ -2750,7 +2828,8 @@
                         sessionName: actualSessionName,
                         hostId: hostId,
                         reference: ref,
-                        paneSelection: .init(paneID: paneId)
+                        paneSelection: .init(paneID: paneId),
+                        targetAgentID: returnedAgentID
                     ))
                 }
             } else if let onAgentForked {
@@ -3016,6 +3095,7 @@
                                 Color.clear
                                     .contentShape(Rectangle())
                                     .onTapGesture {
+                                        initialPaneSelection.cancel()
                                         activePaneId = pane.id
                                     }
                             }

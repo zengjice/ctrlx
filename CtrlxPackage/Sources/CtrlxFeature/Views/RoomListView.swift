@@ -6,6 +6,7 @@
     /// View displaying a list of active Claude sessions and terminals from all paired hosts.
     struct RoomListView: View {
         @Binding var navigationPath: NavigationPath
+        var hasPendingExternalNavigation = false
         let onOpenSettings: () -> Void
         let onOpenDashboard: () -> Void
         var onOpenAttention: () -> Void = { }
@@ -75,14 +76,10 @@
             workspaceRoomStore?.claimedAgentIDs ?? []
         }
 
-        private var promotedWorkspaceRoomIDs: Set<UUID> {
-            Set((workspaceRoomStore?.rooms ?? []).map(\.id))
-        }
-
         private func unassignedRemoteRooms(for hostID: String) -> [RemoteRoom] {
             let hostUUID = roomStore.workspaceCatalogsByHost[hostID]?.scope.hostID
-            let claimed = claimedWorkspaceAgentIDs
-            let promoted = promotedWorkspaceRoomIDs
+            let claimed = workspaceRoomStore?.claimedAgentIDs(forRemotePairID: hostID) ?? []
+            let promoted = workspaceRoomStore?.promotedRoomIDs(forRemotePairID: hostID) ?? []
             return roomStore.rooms(for: hostID).compactMap {
                 $0.excludingClaimedPanes(
                     hostID: hostUUID,
@@ -274,28 +271,40 @@
                     automaticallyFitOnEntry: destination != createdRoomDestination,
                     onMoved: { target in
                         initialSessionFit = nil
-                        if
-                            let paneID = target.paneSelection?.paneID,
-                            let hostUUID = roomStore.workspaceCatalogsByHost[target.hostId]?.scope.hostID,
-                            let paneUUID = roomStore.panes(for: target.hostId)
-                                .first(where: { $0.paneId == paneID })?.workspaceIdentity?.paneID,
-                            case let .openWorkspaceRoom(roomID, agentID) = WorkspaceRoomHandoffReturnTarget.resolve(
-                                currentRoomID: nil,
-                                targetAgentID: AgentID(hostID: hostUUID, paneID: paneUUID),
-                                rooms: workspaceRoomStore?.rooms ?? []
-                            ) {
-                            navigationPath = NavigationPath([WorkspaceRoomNavigation(roomID: roomID, initialSelectedAgentID: agentID)])
-                        } else {
-                            navigationPath = NavigationPath([target])
+                        switch IOSWorkspaceNavigationDestination.resolve(
+                            target,
+                            catalog: roomStore.workspaceCatalogsByHost[target.hostId],
+                            rooms: workspaceRoomStore?.rooms ?? [],
+                            allowsWorkspaceRoom: workspaceRoomStore?.allowsRemoteHost(pairID: target.hostId) != false
+                        ) {
+                        case let .workspaceRoom(roomDestination):
+                            navigationPath = NavigationPath([roomDestination])
+                        case let .folder(folderDestination):
+                            navigationPath = NavigationPath([folderDestination])
+                        case let .unavailable(message):
+                            roomActionError = message
                         }
                     }
                 )
                 .id(destination)
                 .toolbarVisibility(.hidden, for: .tabBar)
             }
+            .onChange(of: hasPendingExternalNavigation, initial: true) { _, pending in
+                if pending {
+                    attemptedNavigationRecovery = true
+                }
+            }
             .onChange(of: fileWorkspaces.catalogs, initial: true) {
+                if hasPendingExternalNavigation {
+                    attemptedNavigationRecovery = true
+                    return
+                }
                 guard
-                    !attemptedNavigationRecovery, navigationPath.isEmpty,
+                    IOSNavigationRecoveryPolicy.shouldRestoreSavedSession(
+                        attemptedRecovery: attemptedNavigationRecovery,
+                        navigationDepth: navigationPath.count,
+                        hasPendingExternalNavigation: hasPendingExternalNavigation
+                    ),
                     let saved = fileWorkspaces.recovery.selectedSession,
                     let route = fileWorkspaces.catalogs[saved.pairID]?.resolve(saved) else { return }
                 attemptedNavigationRecovery = true

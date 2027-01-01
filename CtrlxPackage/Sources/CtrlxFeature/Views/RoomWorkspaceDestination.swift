@@ -30,6 +30,7 @@
         var scopedAgentID: AgentID?
         var unifiedNotesOverride: UnifiedRoomNotesOverride?
         @Environment(RoomStore.self) private var roomStore
+        @Environment(WorkspaceRoomStore.self) private var workspaceRoomStore: WorkspaceRoomStore?
         @State private var pendingMove: MoveAgentTab?
         private var moving: Bool {
             pendingMove != nil
@@ -78,10 +79,7 @@
         }
 
         private var sessionName: String? {
-            if let reference {
-                return catalog?.sessionName(for: reference)
-            }
-            return destination.sessionName
+            destination.resolvedMountedSessionName(reference: reference, catalog: catalog)
         }
 
         /// The room can disappear before the response arrives, so the parent
@@ -92,12 +90,39 @@
                 let route = try await connections.moveAgentTab(request, pairID: pairID, store: roomStore)
                 try Task.checkCancellation()
                 let target = ViewerWorkspaceReference(pairID: pairID, hostID: request.hostID, sessionID: route.identity.sessionID)
-                onMoved(.init(sessionName: route.sessionName, hostId: pairID, reference: target, paneSelection: .init(paneID: route.paneID)))
+                onMoved(.init(
+                    sessionName: route.sessionName,
+                    hostId: pairID,
+                    reference: target,
+                    paneSelection: .init(paneID: route.paneID),
+                    targetAgentID: AgentID(hostID: request.hostID, paneID: route.identity.paneID)
+                ))
             } catch {
                 guard !Task.isCancelled else { return }
                 pendingMove = nil
                 moveError = error.localizedDescription
             }
+        }
+
+        private var resolvedTargetAgentID: AgentID? {
+            IOSWorkspaceNavigationDestination.resolvedTargetAgentID(
+                for: destination,
+                catalog: roomStore.workspaceCatalogsByHost[destination.hostId],
+                panes: roomStore.panes(for: destination.hostId)
+            )
+        }
+
+        private var deferredRoomRedirectTrigger: DeferredRoomRedirectPolicy.Trigger {
+            let targetIsLiveInCatalog: Bool = {
+                guard let agentID = resolvedTargetAgentID else { return false }
+                return roomStore.workspaceCatalogsByHost[destination.hostId]?
+                    .resolve(agentID: agentID, pairID: destination.hostId).value != nil
+            }()
+            return .init(
+                claimedAgentIDs: workspaceRoomStore?.claimedAgentIDs ?? [],
+                allowsWorkspaceRoom: workspaceRoomStore?.allowsRemoteHost(pairID: destination.hostId) != false,
+                targetIsLiveInCatalog: targetIsLiveInCatalog
+            )
         }
 
         var body: some View {
@@ -134,6 +159,20 @@
                 }
             }
             .toolbarVisibility(.hidden, for: .tabBar)
+            .onChange(of: deferredRoomRedirectTrigger, initial: true) {
+                guard
+                    let agentID = resolvedTargetAgentID,
+                    DeferredRoomRedirectPolicy.shouldRedirect(
+                        scopedPaneID: scopedPaneID,
+                        allowsDeferredRedirect: initialPaneSelection.allowsDeferredRoomRedirect,
+                        targetAgentID: agentID,
+                        allowsWorkspaceRoom: deferredRoomRedirectTrigger.allowsWorkspaceRoom,
+                        ownsTargetInRoom: workspaceRoomStore?.room(containing: agentID) != nil,
+                        targetIsLiveInCatalog: deferredRoomRedirectTrigger.targetIsLiveInCatalog
+                    ) else { return }
+                initialPaneSelection.cancel()
+                onMoved(destination)
+            }
             .onAppear {
                 if let sessionName {
                     settings.recordRoomVisit(hostID: destination.hostId, sessionName: sessionName)
@@ -174,7 +213,7 @@
                     return
                 }
                 if reference == nil {
-                    observedReference = catalog?.reference(sessionName: destination.sessionName)
+                    observedReference = destination.observedWorkspaceReference(in: current)
                 }
             }
         }

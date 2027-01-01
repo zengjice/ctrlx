@@ -17,11 +17,16 @@
         @Binding var roomsNavigationPath: NavigationPath
         let workflowNavigation: AgentWorkflowNavigation
         let workflowBadgeCount: Int
+        var hasPendingExternalNavigation = false
         let onOpenSettings: () -> Void
         let onOpenDashboard: () -> Void
         var onOpenAttention: () -> Void = { }
         var onOpenWorkflows: () -> Void = { }
+        var onOpenWorkflowSession: ((RoomNavigation) -> Void)?
         var onOpenOrbie: (PairedHost) -> Void = { _ in }
+
+        @Environment(RoomStore.self) private var roomStore
+        @Environment(WorkspaceRoomStore.self) private var workspaceRoomStore: WorkspaceRoomStore?
 
         private var hidesTabBar: Bool {
             IOSRootTab.hidesTabBar(
@@ -36,6 +41,7 @@
                     NavigationStack(path: $roomsNavigationPath) {
                         RoomListView(
                             navigationPath: $roomsNavigationPath,
+                            hasPendingExternalNavigation: hasPendingExternalNavigation,
                             onOpenSettings: onOpenSettings,
                             onOpenDashboard: onOpenDashboard,
                             onOpenAttention: onOpenAttention,
@@ -50,8 +56,25 @@
                 Tab(value: IOSRootTab.workflows) {
                     IOSWorkflowsView(
                         openSession: { destination in
-                            roomsNavigationPath = NavigationPath([destination])
-                            selectedTab = .rooms
+                            if let onOpenWorkflowSession {
+                                onOpenWorkflowSession(destination)
+                                return
+                            }
+                            switch IOSWorkspaceNavigationDestination.resolve(
+                                destination,
+                                catalog: roomStore.workspaceCatalogsByHost[destination.hostId],
+                                rooms: workspaceRoomStore?.rooms ?? [],
+                                allowsWorkspaceRoom: workspaceRoomStore?.allowsRemoteHost(pairID: destination.hostId) != false
+                            ) {
+                            case let .workspaceRoom(roomDestination):
+                                roomsNavigationPath = NavigationPath([roomDestination])
+                                selectedTab = .rooms
+                            case let .folder(folderDestination):
+                                roomsNavigationPath = NavigationPath([folderDestination])
+                                selectedTab = .rooms
+                            case .unavailable:
+                                break
+                            }
                         },
                         navigation: workflowNavigation,
                         isEmbeddedTab: true

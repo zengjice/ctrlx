@@ -30,8 +30,7 @@
 
         public init() { }
 
-        @ViewBuilder
-        private var rootContent: some View {
+        @ViewBuilder private var rootContent: some View {
             if let error = initializationError {
                 ContentUnavailableView(
                     "Initialization Failed",
@@ -497,6 +496,7 @@
         @Environment(IOSSettings.self) private var settings
         @Environment(ViewerConnectionManager.self) private var connectionManager
         @Environment(RoomStore.self) private var roomStore
+        @Environment(WorkspaceRoomStore.self) private var workspaceRoomStore: WorkspaceRoomStore?
         @Environment(\.agentModelSwitches) private var agentModelSwitches
 
         @State private var roomsNavigationPath = NavigationPath()
@@ -552,12 +552,19 @@
             return WorkflowEntrySummary(statuses: statuses)
         }
 
+        private var hasPendingExternalNavigation: Bool {
+            pushService.pendingDeepLink != nil
+                || pushService.pendingWorkflow != nil
+                || pushService.pendingDashboard
+        }
+
         var body: some View {
             IOSRootTabShell(
                 selectedTab: $selectedTab,
                 roomsNavigationPath: $roomsNavigationPath,
                 workflowNavigation: workflowNavigation,
                 workflowBadgeCount: workflowSummary.badgeCount,
+                hasPendingExternalNavigation: hasPendingExternalNavigation,
                 onOpenSettings: {
                     pushService.pendingWorkflow = nil
                     _ = pushService.consumePendingDeepLink()
@@ -574,6 +581,7 @@
                     _ = pushService.consumePendingDeepLink()
                     openWorkflowsDirectly()
                 },
+                onOpenWorkflowSession: { openWorkspaceDestination($0) },
                 onOpenOrbie: { host in
                     pushService.pendingWorkflow = nil
                     _ = pushService.consumePendingDeepLink()
@@ -592,8 +600,7 @@
             .sheet(item: $orbieChat, onDismiss: {
                 if let destination = orbieSessionDestination {
                     orbieSessionDestination = nil
-                    roomsNavigationPath = NavigationPath([destination])
-                    selectedTab = .rooms
+                    openWorkspaceDestination(destination)
                 } else if let launch = pendingOrbieWorkflowLaunch {
                     pendingOrbieWorkflowLaunch = nil
                     switch launch {
@@ -702,9 +709,7 @@
                     }
                 } else if let destination = workflowDestination {
                     workflowDestination = nil
-                    roomsNavigationPath = NavigationPath()
-                    roomsNavigationPath.append(destination)
-                    selectedTab = .rooms
+                    openWorkspaceDestination(destination)
                 } else if let route = pendingWorkflowTabRoute {
                     pendingWorkflowTabRoute = nil
                     selectedTab = IOSWorkflowTabRouting.completeAgentSheetAllWorkflows(
@@ -1030,17 +1035,37 @@
             agentSheetWorkflowNavigation.isPresented = false
             notificationNavigationIssue = nil
 
-            let result: Result<RoomNavigation, NotificationNavigation.Issue>
+            let result: Result<NotificationNavigation.ResolvedTarget, NotificationNavigation.Issue>
             do {
-                result = try await NotificationNavigation.resolve(agentID: deepLink.agentID, hostID: deepLink.hostId, orbiter: deepLink.orbiter) {
-                    .init(
-                        isConnected: connectionManager.connection(for: deepLink.hostId)?.isHostConnected == true,
-                        id: roomStore.sessionSnapshotIDsByHost[deepLink.hostId],
-                        catalog: roomStore.workspaceCatalogsByHost[deepLink.hostId]
-                    )
-                } requestSnapshot: {
-                    await connectionManager.connection(for: deepLink.hostId)?.requestSessionState() ?? false
-                }
+                result = try await NotificationNavigation.resolveTarget(
+                    agentID: deepLink.agentID,
+                    hostID: deepLink.hostId,
+                    orbiter: deepLink.orbiter,
+                    snapshot: {
+                        .init(
+                            isConnected: connectionManager.connection(for: deepLink.hostId)?.isHostConnected == true,
+                            id: roomStore.sessionSnapshotIDsByHost[deepLink.hostId],
+                            catalog: roomStore.workspaceCatalogsByHost[deepLink.hostId]
+                        )
+                    },
+                    requestSnapshot: {
+                        await connectionManager.connection(for: deepLink.hostId)?.requestSessionState() ?? false
+                    },
+                    roomOwnership: {
+                        guard let store = workspaceRoomStore else {
+                            return .init(rooms: [], allowsWorkspaceRoom: false, isAuthoritative: true, isRefreshing: false)
+                        }
+                        return .init(
+                            rooms: store.rooms,
+                            allowsWorkspaceRoom: store.allowsRemoteHost(pairID: deepLink.hostId),
+                            isAuthoritative: !store.needsAuthoritativeRoomOwnershipCheck(forPairID: deepLink.hostId),
+                            isRefreshing: store.isOwnershipRefreshInFlight
+                        )
+                    },
+                    refreshRoomOwnership: {
+                        _ = await workspaceRoomStore?.refresh()
+                    }
+                )
             } catch is CancellationError {
                 return
             } catch {
@@ -1050,19 +1075,20 @@
             guard !Task.isCancelled, pushService.pendingDeepLink == deepLink else { return }
             _ = pushService.consumePendingDeepLink()
             switch result {
-            case let .success(destination):
-                if let conversationID = destination.orbieConversationID {
-                    roomsNavigationPath = NavigationPath()
-                    let chat = OrbieChatNavigation(pairID: destination.hostId, conversationID: conversationID, hostID: deepLink.orbiter?.hostID ?? deepLink.agentID?.hostID)
-                    if notificationSheetIsDismissing {
-                        pendingOrbieChat = chat
-                    } else {
-                        orbieChat = chat
-                    }
+            case let .success(.orbieChat(hostID, conversationID, hostUUID)):
+                roomsNavigationPath = NavigationPath()
+                let chat = OrbieChatNavigation(pairID: hostID, conversationID: conversationID, hostID: hostUUID)
+                if notificationSheetIsDismissing {
+                    pendingOrbieChat = chat
                 } else {
-                    roomsNavigationPath = NavigationPath([destination])
-                    selectedTab = .rooms
+                    orbieChat = chat
                 }
+            case let .success(.workspaceRoom(roomDestination)):
+                roomsNavigationPath = NavigationPath([roomDestination])
+                selectedTab = .rooms
+            case let .success(.folder(folderDestination)):
+                roomsNavigationPath = NavigationPath([folderDestination])
+                selectedTab = .rooms
             case let .failure(issue):
                 Logger(label: "com.jicezeng.ctrlx.notificationnavigation").warning("Notification navigation failed", metadata: [
                     "reason": "\(issue.rawValue)", "pairId": "\(deepLink.hostId)",
@@ -1074,6 +1100,25 @@
                 ])
                 roomsNavigationPath = NavigationPath()
                 notificationNavigationIssue = issue.message
+            }
+        }
+
+        private func openWorkspaceDestination(_ destination: RoomNavigation, targetAgentID: AgentID? = nil) {
+            switch IOSWorkspaceNavigationDestination.resolve(
+                destination,
+                targetAgentID: targetAgentID,
+                catalog: roomStore.workspaceCatalogsByHost[destination.hostId],
+                rooms: workspaceRoomStore?.rooms ?? [],
+                allowsWorkspaceRoom: workspaceRoomStore?.allowsRemoteHost(pairID: destination.hostId) != false
+            ) {
+            case let .workspaceRoom(roomDestination):
+                roomsNavigationPath = NavigationPath([roomDestination])
+                selectedTab = .rooms
+            case let .folder(folderDestination):
+                roomsNavigationPath = NavigationPath([folderDestination])
+                selectedTab = .rooms
+            case let .unavailable(message):
+                notificationNavigationIssue = message
             }
         }
 
