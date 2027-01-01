@@ -26,6 +26,7 @@
         let scopedWorkspaceRoomID: UUID?
         let scopedAgentID: AgentID?
         let unifiedNotesOverride: UnifiedRoomNotesOverride?
+        let roomTabSwipe: WorkspaceRoomTabSwipeBridge?
         @Binding private var initialPaneSelection: InitialPaneSelection
 
         @Environment(RoomStore.self) private var roomStore
@@ -124,6 +125,7 @@
         @State private var windowSwitchFeedback = 0
         @State private var edgeBounceFeedback = 0
         @State private var swipePreview = FluidSwipePreview.idle
+        @State private var activeRoomSwipeSession: IOSWorkspaceRoomTabNavigation.SwipeSession?
         @State private var barSwipeOffset: CGFloat = 0
         @State private var showsWindowTabs = false
         @State private var windowTabsArePresented = false
@@ -248,7 +250,8 @@
             scopedPaneID: String? = nil,
             scopedWorkspaceRoomID: UUID? = nil,
             scopedAgentID: AgentID? = nil,
-            unifiedNotesOverride: UnifiedRoomNotesOverride? = nil
+            unifiedNotesOverride: UnifiedRoomNotesOverride? = nil,
+            roomTabSwipe: WorkspaceRoomTabSwipeBridge? = nil
         ) {
             self.sessionName = sessionName
             self.hostId = hostId
@@ -269,6 +272,7 @@
             self.scopedWorkspaceRoomID = scopedWorkspaceRoomID
             self.scopedAgentID = scopedAgentID
             self.unifiedNotesOverride = unifiedNotesOverride
+            self.roomTabSwipe = roomTabSwipe
             self._initialPaneSelection = initialPaneSelection
             self._isKeyboardActive = State(initialValue: settings.showTerminalKeyboardOnEntry)
         }
@@ -741,29 +745,7 @@
                 .ctrlxAnimation(.snappy, value: renameSyncNotice?.id)
             }
             .overlay(alignment: .center) {
-                if swipePreview.direction != 0 {
-                    HStack(spacing: 6) {
-                        if swipePreview.direction < 0 {
-                            Symbols.chevronLeft.image
-                                .font(.caption.weight(.bold))
-                        }
-                        Text(swipePreview.targetTitle ?? (swipePreview.direction < 0 ? "Previous Tab" : "Next Tab"))
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                        if swipePreview.direction > 0 {
-                            Symbols.chevronRight.image
-                                .font(.caption.weight(.bold))
-                        }
-                    }
-                    .foregroundStyle(swipePreview.isRubberBanding ? .secondary : .primary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .ctrlxSurface(.floatingPanel, cornerRadius: CtrlxCornerRadius.lg)
-                    .offset(x: reduceMotion ? 0 : swipePreview.offset)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                    .transition(.opacity)
-                }
+                FluidSwipePreviewPill(preview: swipePreview, reduceMotion: reduceMotion)
             }
             .sensoryFeedback(.selection, trigger: windowSwitchFeedback)
             .sensoryFeedback(.impact(weight: .light), trigger: edgeBounceFeedback)
@@ -1636,6 +1618,8 @@
                     terminalLinkOrAlertPaneIDs.removeAll()
                     roomInfoSource = nil
                     terminalHeightWhileShowingTabPanel = nil
+                    activeRoomSwipeSession = nil
+                    swipePreview = .idle
                 }
                 .onChange(of: activeService?.session?.state) {
                     if activeRoomHasBlockingForm {
@@ -2459,10 +2443,28 @@
             }
         }
 
-        private func selectAdjacentWindow(from sourceWindowID: String, direction: TerminalWindowSwipePolicy.Direction) {
+        private func selectAdjacentWindow(
+            from sourceWindowID: String,
+            direction: TerminalWindowSwipePolicy.Direction,
+            startBridge: WorkspaceRoomTabSwipeBridge? = nil
+        ) {
             guard
                 let window, window.id == sourceWindowID, terminalIsVisible,
                 !showsTabPanel, !creationSheetIsPresented, !quickActionPresentation.suspendsTerminalInput else { return }
+            if let startBridge {
+                let locked = activeRoomSwipeSession?.direction == direction ? activeRoomSwipeSession : nil
+                guard let session = locked ?? startBridge.beginSession(direction: direction) else { return }
+                switch startBridge.commitLive(session) {
+                case .switchTo:
+                    // Haptic feedback and tab selection are handled once by the persistent Room container.
+                    return
+                case .boundary,
+                     .cancelled:
+                    return
+                case .fallbackToFolderResources:
+                    break
+                }
+            }
             let step = direction == .next ? 1 : -1
             guard let resolved = adjacentTopLevelTarget(from: IOSTopLevelTabID(window: window), direction: step) else { return }
             windowSwitchFeedback &+= 1
@@ -2472,9 +2474,27 @@
         private func updateWindowSwipePreview(
             translationX: CGFloat,
             direction: TerminalWindowSwipePolicy.Direction?,
-            velocityX: CGFloat = 0
+            velocityX: CGFloat = 0,
+            startBridge: WorkspaceRoomTabSwipeBridge? = nil
         ) {
-            guard let direction, abs(translationX) > 6 else {
+            guard let direction else {
+                activeRoomSwipeSession = nil
+                if swipePreview != .idle {
+                    let remaining = max(24, abs(swipePreview.offset))
+                    CtrlxMotion.withMomentumAnimation(
+                        gestureVelocity: -velocityX,
+                        remainingDistance: remaining,
+                        reduceMotion: reduceMotion
+                    ) {
+                        swipePreview = .idle
+                    }
+                }
+                return
+            }
+            if let startBridge, activeRoomSwipeSession == nil || activeRoomSwipeSession?.direction != direction {
+                activeRoomSwipeSession = startBridge.beginSession(direction: direction)
+            }
+            guard abs(translationX) > 6 else {
                 if swipePreview != .idle {
                     let remaining = max(24, abs(swipePreview.offset))
                     CtrlxMotion.withMomentumAnimation(
@@ -2488,8 +2508,37 @@
                 return
             }
             let step = direction == .next ? 1 : -1
-            let resolvedTarget = window.flatMap { adjacentTopLevelTarget(from: IOSTopLevelTabID(window: $0), direction: step) }
-            let hasTarget = resolvedTarget != nil
+            let hasTarget: Bool
+            let targetTitle: String
+            if let bridge = roomTabSwipe ?? startBridge {
+                guard let session = activeRoomSwipeSession else {
+                    if swipePreview != .idle {
+                        swipePreview = .idle
+                    }
+                    return
+                }
+                switch bridge.resolveLive(session) {
+                case let .switchTo(route):
+                    hasTarget = true
+                    targetTitle = route.title
+                case .boundary:
+                    hasTarget = false
+                    targetTitle = step > 0 ? "Last Tab" : "First Tab"
+                case .cancelled:
+                    if swipePreview != .idle {
+                        swipePreview = .idle
+                    }
+                    return
+                case .fallbackToFolderResources:
+                    let resolvedTarget = window.flatMap { adjacentTopLevelTarget(from: IOSTopLevelTabID(window: $0), direction: step) }
+                    hasTarget = resolvedTarget != nil
+                    targetTitle = resolvedTarget?.title ?? (step > 0 ? "Last Tab" : "First Tab")
+                }
+            } else {
+                let resolvedTarget = window.flatMap { adjacentTopLevelTarget(from: IOSTopLevelTabID(window: $0), direction: step) }
+                hasTarget = resolvedTarget != nil
+                targetTitle = resolvedTarget?.title ?? (step > 0 ? "Last Tab" : "First Tab")
+            }
             if !hasTarget, !swipePreview.isRubberBanding {
                 edgeBounceFeedback &+= 1
             }
@@ -2502,7 +2551,7 @@
             swipePreview = FluidSwipePreview(
                 offset: shifted,
                 direction: step,
-                targetTitle: resolvedTarget?.title ?? (step > 0 ? "Last Tab" : "First Tab"),
+                targetTitle: targetTitle,
                 isRubberBanding: !hasTarget,
                 isReadyToCommit: hasTarget && abs(translationX) >= TerminalWindowSwipePolicy.commitDistance
             )
@@ -3189,8 +3238,12 @@
                                 window?.stableId == fitWindowID else { return }
                             requestAutomaticTabFit(windowID: fitWindowID, requiresHiddenKeyboard: true)
                         },
-                        onSwitchWindow: { selectAdjacentWindow(from: windowID, direction: $0) },
-                        onWindowSwipeProgress: { updateWindowSwipePreview(translationX: $0, direction: $1, velocityX: $2) },
+                        onSwitchWindow: { [frozenRoomTabSwipe = roomTabSwipe] in
+                            selectAdjacentWindow(from: windowID, direction: $0, startBridge: frozenRoomTabSwipe)
+                        },
+                        onWindowSwipeProgress: { [frozenRoomTabSwipe = roomTabSwipe] in
+                            updateWindowSwipePreview(translationX: $0, direction: $1, velocityX: $2, startBridge: frozenRoomTabSwipe)
+                        },
                         preparationID: preparationID,
                         onPresentationChange: { status in
                             if let preparationID {
@@ -3218,8 +3271,12 @@
             }
             .gesture(AgentChatWindowSwipe(
                 isEnabled: chatPaneIDs.contains(pane.paneId) && pane.paneId == activePaneId && !terminalInputSuspension.suspendsInput && !isChatResourceExpanded,
-                onProgress: { updateWindowSwipePreview(translationX: $0, direction: $1, velocityX: $2) },
-                onSwitch: { selectAdjacentWindow(from: windowID, direction: $0) }
+                onProgress: { [frozenRoomTabSwipe = roomTabSwipe] in
+                    updateWindowSwipePreview(translationX: $0, direction: $1, velocityX: $2, startBridge: frozenRoomTabSwipe)
+                },
+                onSwitch: { [frozenRoomTabSwipe = roomTabSwipe] in
+                    selectAdjacentWindow(from: windowID, direction: $0, startBridge: frozenRoomTabSwipe)
+                }
             ))
         }
 

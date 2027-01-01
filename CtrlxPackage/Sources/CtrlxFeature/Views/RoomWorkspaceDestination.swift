@@ -29,6 +29,7 @@
         var scopedWorkspaceRoomID: UUID?
         var scopedAgentID: AgentID?
         var unifiedNotesOverride: UnifiedRoomNotesOverride?
+        var roomTabSwipe: WorkspaceRoomTabSwipeBridge?
         @Environment(RoomStore.self) private var roomStore
         @State private var pendingMove: MoveAgentTab?
         private var moving: Bool {
@@ -53,7 +54,8 @@
             scopedPaneID: String? = nil,
             scopedWorkspaceRoomID: UUID? = nil,
             scopedAgentID: AgentID? = nil,
-            unifiedNotesOverride: UnifiedRoomNotesOverride? = nil
+            unifiedNotesOverride: UnifiedRoomNotesOverride? = nil,
+            roomTabSwipe: WorkspaceRoomTabSwipeBridge? = nil
         ) {
             self.destination = destination
             self.onMoved = onMoved
@@ -63,6 +65,7 @@
             self.scopedWorkspaceRoomID = scopedWorkspaceRoomID
             self.scopedAgentID = scopedAgentID
             self.unifiedNotesOverride = unifiedNotesOverride
+            self.roomTabSwipe = roomTabSwipe
             self._initialSessionFit = initialSessionFit
             self.automaticallyFitOnEntry = automaticallyFitOnEntry
             self._initialPaneSelection = State(initialValue: .init(paneID: destination.paneSelection?.paneID))
@@ -122,7 +125,8 @@
                         scopedPaneID: scopedPaneID,
                         scopedWorkspaceRoomID: scopedWorkspaceRoomID,
                         scopedAgentID: scopedAgentID,
-                        unifiedNotesOverride: unifiedNotesOverride
+                        unifiedNotesOverride: unifiedNotesOverride,
+                        roomTabSwipe: roomTabSwipe
                     )
                     .id(workspace.recoveryID)
                 } else {
