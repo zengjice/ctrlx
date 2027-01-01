@@ -7,6 +7,15 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.69 — Workflow recovery and Folder organization
+
+- Automatically recover Workflows after the Host restarts.
+- Improve Workflow creation, recycling, forks and presets, and refine teammate
+  selection and same-directory execution.
+- Present working directories as Folders across Mac and iOS.
+- Reduce Mac build dependencies and split shared and Host features into smaller
+  modules for more focused incremental builds.
+
 ## 3.1.68 — Room workspaces and Agent interaction
 
 - Unify the top-level Room workspace and organize working directories through
