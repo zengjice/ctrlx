@@ -74,11 +74,11 @@ public struct DelegatedWorkflowInvocation: Codable, Equatable, Sendable {
     public var stepTurn: AgentWorkflowStepTurn?
     /// Historical native turn keys (`turnID + transcriptPath`) already observed for this
     /// invocation so replayed `.submitted` events for older turns can never replace a newer turn.
-    public var observedTurnKeys: [String]? = nil
+    public var observedTurnKeys: [String]?
     /// Durable record of a newer unobserved `.submitted` turn whose rebind or ledger accept
     /// failed or arrived unconfirmed, surviving Participant Host restarts so stale turns
     /// cannot be decided before the newer turn is accepted.
-    public var unconfirmedSubmission: PluginWorkflowTurn? = nil
+    public var unconfirmedSubmission: PluginWorkflowTurn?
     public var finishRequest: AgentWorkflowFinishRequest?
     public var loopExitRequest: AgentWorkflowFinishRequest?
     public var acceptanceDecision: AgentWorkflowAcceptanceDecision?
@@ -2387,8 +2387,7 @@ package actor AgentWorkflowDelegatedStore {
                 }
                 return invocation.instance.conversationID == sessionID
             }
-            .sorted(by: Self.prefersActiveInvocation)
-            .first?
+            .min(by: Self.prefersActiveInvocation)?
             .invocationID
     }
 
