@@ -77,9 +77,10 @@ setting instead.
 
 The task's `[CtrlX workflow invocation: …]` block identifies the current
 invocation. It includes `complete-step` for steps requiring explicit completion,
-`exit-loop` for the configured loop approval step, or `finish` when the step may
-end the whole workflow. Workflow images are delivered as native image attachments
-with the task; use those images directly.
+`exit-loop` for the configured loop approval step, `return-to-loop` for the
+designated acceptance verification step when mandatory cases fail, or `finish`
+when the step may end the whole workflow. Workflow images are delivered as
+native image attachments with the task; use those images directly.
 The task and step instructions determine the response; the workflow block adds
 no answer format.
 
@@ -154,6 +155,21 @@ Then give the final result. The Host verifies the current turn and hands the
 result to the configured after-loop step. An accepted request also completes
 an explicit step after verification. A paused workflow waits for the operator
 to continue. If approval criteria are unmet, use the step's normal completion.
+
+### Returning from acceptance verification
+
+On a `Verify test cases` step authorized to return to the loop, if any mandatory
+test case fails (including P3), run:
+
+```bash
+ctrlx workflow return-to-loop --invocation '<UUID from this task>' --reason '<failure summary>'
+```
+
+Then provide the structured failure report. The Host verifies the turn, clears
+that round's loop exit, and hands the failure report to same-round `Judge findings`.
+When all mandatory cases pass (or have an explicit user waiver), use
+`complete-step` instead. When blocked on environment, credentials, unexecuted
+cases, or unclear expectations, run neither command and ask the user to clarify.
 
 ### Requesting completion
 

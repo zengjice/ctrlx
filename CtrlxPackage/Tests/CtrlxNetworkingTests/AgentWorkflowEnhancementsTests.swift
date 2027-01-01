@@ -6,7 +6,7 @@ struct AgentWorkflowEnhancementsTests {
     // MARK: - Built-in Preset Configurations (AC4 / D5 / D6)
 
     @Test
-    func allEightBuiltInPresetsCoverAllFifteenValidOptionCombinationsWithDeterministicIDs() throws {
+    func allEightBuiltInPresetsCoverAllTwentyFiveValidOptionCombinationsWithDeterministicIDs() throws {
         let hostID = UUID()
         let builtIns = AgentWorkflowScenario.builtInDefinitions(hostID: hostID)
         #expect(builtIns.count == 8)
@@ -25,15 +25,21 @@ struct AgentWorkflowEnhancementsTests {
             #expect(base.isBuiltIn == true)
             #expect(base.isReadOnlyBuiltIn)
             #expect(base.revision == AgentWorkflowScenario.currentVersion)
-            #expect(AgentWorkflowScenario.currentVersion == 8)
+            #expect(AgentWorkflowScenario.currentVersion == 9)
             #expect(base.usesRoles == true)
             #expect(base.agentTargets == nil)
             #expect(base.agentLaunchSpecs == nil)
+            #expect(!base.usesAcceptanceFeature)
             try AgentWorkflowWire.validate(base)
 
             let optionSets: [AgentWorkflowPresetOptions?]
             if scenario.group == .development {
-                optionSets = [nil, .init(commit: true)]
+                optionSets = [
+                    nil,
+                    .init(commit: true),
+                    .init(acceptance: true),
+                    .init(commit: true, acceptance: true),
+                ]
             } else if scenario == .release {
                 optionSets = [nil, .init(publish: true), .init(publish: true, requiresArtifacts: false)]
             } else {
@@ -45,7 +51,14 @@ struct AgentWorkflowEnhancementsTests {
                 try AgentWorkflowWire.validate(expanded)
                 #expect(expanded.id == base.id)
                 #expect(expanded.isReadOnlyBuiltIn)
-                #expect(expanded.agents == base.agents)
+                if options?.acceptance == true {
+                    #expect(expanded.agents.count == base.agents.count + 1)
+                    #expect(expanded.agents.last == .init(agentInstanceID: scenario.qaRoleID, name: "QA"))
+                    #expect(expanded.usesAcceptanceFeature)
+                } else {
+                    #expect(expanded.agents == base.agents)
+                    #expect(!expanded.usesAcceptanceFeature)
+                }
                 #expect(expanded.agentTargets == nil && expanded.agentLaunchSpecs == nil)
                 if options?.commit == true {
                     #expect(expanded.nodes.last?.name == "Commit")
@@ -56,7 +69,7 @@ struct AgentWorkflowEnhancementsTests {
                 }
             }
         }
-        #expect(validComboCount == 15)
+        #expect(validComboCount == 25)
         // Legacy "review-loop" scenarioID stays protected by strict directory guard even after removing AgentWorkflowReviewTemplate.
         #expect(AgentWorkflowDirectoryCheck.isStrictScenario("review-loop"))
     }

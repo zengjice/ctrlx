@@ -40,6 +40,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
     private let supportsRoomWorkflowsCheck: @MainActor @Sendable () -> Bool
     private let supportsRemoteModelsCheck: @MainActor @Sendable () -> Bool
     private let supportsEnhancementsCheck: @MainActor @Sendable () -> Bool
+    private let supportsAcceptanceCheck: @MainActor @Sendable () -> Bool
     private let hostHomeDirectoryProvider: @MainActor @Sendable () -> String?
     private let perform: @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
 
@@ -71,6 +72,10 @@ public struct AgentWorkflowEndpoint: Identifiable {
         supportsEnhancementsCheck()
     }
 
+    public var supportsAcceptance: Bool {
+        supportsAcceptanceCheck()
+    }
+
     public var hostHomeDirectory: String? {
         hostHomeDirectoryProvider()
     }
@@ -84,6 +89,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
         supportsRoomWorkflows: @escaping @MainActor @Sendable () -> Bool = { true },
         supportsRemoteModels: @escaping @MainActor @Sendable () -> Bool = { true },
         supportsEnhancements: @escaping @MainActor @Sendable () -> Bool = { true },
+        supportsAcceptance: @escaping @MainActor @Sendable () -> Bool = { true },
         hostHomeDirectory: @escaping @MainActor @Sendable () -> String? = { nil },
         perform: @escaping @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
     ) {
@@ -96,6 +102,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
         self.supportsRoomWorkflowsCheck = supportsRoomWorkflows
         self.supportsRemoteModelsCheck = supportsRemoteModels
         self.supportsEnhancementsCheck = supportsEnhancements
+        self.supportsAcceptanceCheck = supportsAcceptance
         self.hostHomeDirectoryProvider = hostHomeDirectory
         self.perform = perform
     }
@@ -129,11 +136,15 @@ public struct AgentWorkflowEndpoint: Identifiable {
         if operation.requiresEnhancementsCapability, !supportsEnhancements {
             throw AgentWorkflowError("Update CtrlX on \(name) to use workflow auto-create Fork, auto-recycle, built-in preset options, or start-time Room selection.")
         }
+        if operation.requiresAcceptanceCapability, !supportsAcceptance {
+            throw AgentWorkflowError("Update CtrlX on \(name) to use workflow acceptance testing (Design/Verify test cases and return-to-loop).")
+        }
         let command = ManageAgentWorkflows(
             operation,
             expectedHostID: hostID,
             roomWorkflowVersion: supportsRoomWorkflows ? AgentWorkflowWire.roomWorkflowVersion : nil,
-            workflowEnhancementsVersion: supportsEnhancements ? AgentWorkflowWire.enhancementsVersion : nil
+            workflowEnhancementsVersion: supportsEnhancements ? AgentWorkflowWire.enhancementsVersion : nil,
+            workflowAcceptanceVersion: supportsAcceptance ? AgentWorkflowWire.acceptanceVersion : nil
         )
         if !operation.isFixedSizeRead {
             guard try JSONEncoder().encode(command).count <= command.maximumEncodedBytes else {
@@ -185,6 +196,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
             supportsRoomWorkflows: { connection?.relayClient.hostRoomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion },
             supportsRemoteModels: { connection?.relayClient.hostSupportsRemoteWorkflowModels == true },
             supportsEnhancements: { connection?.relayClient.hostSupportsWorkflowEnhancements == true },
+            supportsAcceptance: { connection?.relayClient.hostSupportsWorkflowAcceptance == true },
             hostHomeDirectory: { connection?.relayClient.hostHomeDirectory }
         ) { command in
             guard let connection else { throw ViewerRelayClientError.notConnected }

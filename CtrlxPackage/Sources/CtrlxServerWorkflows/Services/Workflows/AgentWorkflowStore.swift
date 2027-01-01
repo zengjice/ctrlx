@@ -2196,6 +2196,55 @@ package actor AgentWorkflowStore {
         return execution.run
     }
 
+    package func requestLoopReentry(
+        runID: UUID,
+        invocationID: UUID,
+        instance: AgentWorkflowInstance,
+        expectedResultTurnID: String?,
+        expectedTranscriptPath: String?,
+        expectedStepTurnID: String?,
+        verifiedBackgroundTurn: AgentWorkflowTranscriptFile.VerifiedSubmission?,
+        reason: String,
+        now: Date
+    ) throws -> AgentWorkflowRun {
+        var updated = try load()
+        guard let index = updated.runs.firstIndex(where: { $0.id == runID }) else {
+            throw AgentWorkflowError("The workflow run does not exist.")
+        }
+        let currentRun = updated.runs[index]
+        guard
+            let currentCall = currentRun.invocations.first(where: { $0.id == invocationID }),
+            currentCall.resultTurnID == expectedResultTurnID,
+            currentCall.resultTranscriptPath == expectedTranscriptPath else {
+            throw AgentWorkflowError("The Agent started another turn while verifying the return-to-loop request. Retry from the current turn.")
+        }
+        if isConversationSuperseded(for: instance, expectedTurnID: currentCall.resultTurnID, expectedPath: currentCall.resultTranscriptPath) {
+            throw AgentWorkflowError("The current Agent turn does not match this workflow step. Return to the loop from the active workflow turn, or pause the workflow to review replies.")
+        }
+        if updated.hasUnresolvedBackgroundCompletion(for: currentCall) {
+            guard
+                let verifiedBackgroundTurn,
+                verifiedBackgroundTurn.turn.nativeTurnID == currentCall.resultTurnID,
+                verifiedBackgroundTurn.turn.transcriptPath == currentCall.resultTranscriptPath,
+                verifiedBackgroundTurn.isCurrent else {
+                throw AgentWorkflowError("A background reply arrived or the native transcript changed before saving the return-to-loop request. Retry from the active workflow turn, or pause the workflow to review replies.")
+            }
+        } else if let verifiedBackgroundTurn, !verifiedBackgroundTurn.isCurrent {
+            throw AgentWorkflowError("The native transcript changed before saving the return-to-loop request. Retry from the active workflow turn, or pause the workflow to review replies.")
+        }
+        var execution = try AgentWorkflowExecution(validating: currentRun)
+        try execution.requestLoopReentry(
+            invocationID: invocationID,
+            instance: instance,
+            turnID: expectedStepTurnID,
+            reason: reason,
+            now: now
+        )
+        updated.runs[index] = execution.run
+        try commit(updated)
+        return execution.run
+    }
+
     package func changes() -> AsyncStream<Void> {
         let id = UUID()
         return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in

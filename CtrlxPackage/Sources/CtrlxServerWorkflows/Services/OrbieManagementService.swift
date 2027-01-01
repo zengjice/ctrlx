@@ -316,7 +316,7 @@ final package class OrbieManagementService {
             let saved = try await service.save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory)
             return try ["definition": OrbieAPIParameters.encode(AgentWorkflowDefinitionSummary(saved))]
         }
-        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings", "roleLaunchSpecs", "parentMessageID", "summarize", "notify", "allowDirectoryMismatch", "presetOptions", "commit", "publish", "requiresArtifacts", "roomID"] : ["id", "revision", "requestID", "expiresAt"])
+        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings", "roleLaunchSpecs", "parentMessageID", "summarize", "notify", "allowDirectoryMismatch", "presetOptions", "commit", "acceptance", "publish", "requiresArtifacts", "roomID"] : ["id", "revision", "requestID", "expiresAt"])
         let id = try OrbieAPIParameters.uuid(p, "id")
         guard let revision = p["revision"]?.intValue, revision >= 1 else { throw AgentWorkflowError("Use the latest revision from workflows show or run.") }
         let run: AgentWorkflowRun
@@ -332,15 +332,21 @@ final package class OrbieManagementService {
             }
             let allowDirectoryMismatch: Bool? = nil
             let presetOptions: AgentWorkflowPresetOptions?
+            let topLevelOptionKeys = ["commit", "acceptance", "publish", "requiresArtifacts"]
+            let hasTopLevelOptions = topLevelOptionKeys.contains { p[$0] != nil && p[$0] != .null }
             if let rawOptions = p["presetOptions"], rawOptions != .null {
+                if hasTopLevelOptions {
+                    throw AgentWorkflowError("Pass either presetOptions or top-level preset option flags (commit, acceptance, publish, requiresArtifacts), not both.")
+                }
                 let decoded = try JSONDecoder().decode(AgentWorkflowPresetOptions.self, from: JSONEncoder().encode(rawOptions))
                 presetOptions = decoded.isEmpty ? nil : decoded
             } else {
-                guard ["commit", "publish", "requiresArtifacts"].allSatisfy({ p[$0] == nil || p[$0] == .null || p[$0]?.boolValue != nil }) else {
+                guard topLevelOptionKeys.allSatisfy({ p[$0] == nil || p[$0] == .null || p[$0]?.boolValue != nil }) else {
                     throw AgentWorkflowError("Expected boolean preset option flags.")
                 }
                 let built = AgentWorkflowPresetOptions(
                     commit: p["commit"]?.boolValue,
+                    acceptance: p["acceptance"]?.boolValue,
                     publish: p["publish"]?.boolValue,
                     requiresArtifacts: p["requiresArtifacts"]?.boolValue
                 )

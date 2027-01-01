@@ -182,6 +182,10 @@
                         throw AgentWorkflowError("\(name) did not return a model snapshot for this Agent.")
                     }
                     return snapshot
+                },
+                validateAcceptanceSupport: { [weak self] hostID in
+                    guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                    try await self.validateRemoteHostWorkflowAcceptance(hostID: hostID)
                 }
             )
         }
@@ -201,6 +205,7 @@
             hostRoomWorkflowVersion: Int?,
             hostSupportsRemoteModels: Bool,
             hostSupportsWorkflowEnhancements: Bool = false,
+            hostSupportsWorkflowAcceptance: Bool = false,
             hostName: String
         ) throws {
             guard isConnected else {
@@ -214,6 +219,9 @@
             }
             if request.requiresEnhancementsCapability, !hostSupportsWorkflowEnhancements {
                 throw AgentWorkflowError("Update CtrlX on \(hostName) to use workflow auto-create Fork or auto-recycle.")
+            }
+            if request.requiresAcceptanceCapability, !hostSupportsWorkflowAcceptance {
+                throw AgentWorkflowError("Update CtrlX on \(hostName) to run workflow acceptance verification steps with return-to-loop.")
             }
         }
 
@@ -231,6 +239,20 @@
             }
         }
 
+        func validateRemoteHostWorkflowAcceptance(hostID targetHostID: UUID) throws {
+            let name = hostDisplayName(for: targetHostID)
+            let connection = pairID(forRemoteHostID: targetHostID).flatMap { viewerConnectionManager?.connection(for: $0) }
+            guard connection?.isHostConnected == true else {
+                throw AgentWorkflowStartRejection("\(name) is offline or not paired with this Coordinator Host.")
+            }
+            guard connection?.relayClient.hostRoomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion else {
+                throw AgentWorkflowStartRejection("Update CtrlX on \(name) to participate in cross-Host Room workflows.")
+            }
+            guard connection?.relayClient.hostSupportsWorkflowAcceptance == true else {
+                throw AgentWorkflowStartRejection("Update CtrlX on \(name) to run workflow acceptance verification (Verify test cases / return-to-loop).")
+            }
+        }
+
         private func sendRemoteWorkflowRequest(
             _ request: RemoteWorkflowRequest,
             to targetHostID: UUID
@@ -243,6 +265,7 @@
                 hostRoomWorkflowVersion: connection?.relayClient.hostRoomWorkflowVersion,
                 hostSupportsRemoteModels: connection?.relayClient.hostSupportsRemoteWorkflowModels == true,
                 hostSupportsWorkflowEnhancements: connection?.relayClient.hostSupportsWorkflowEnhancements == true,
+                hostSupportsWorkflowAcceptance: connection?.relayClient.hostSupportsWorkflowAcceptance == true,
                 hostName: name
             )
             guard let connection else {

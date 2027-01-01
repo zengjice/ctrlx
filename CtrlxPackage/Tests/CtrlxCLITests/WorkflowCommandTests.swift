@@ -55,6 +55,69 @@ struct WorkflowCommandTests {
         #expect(throws: (any Error).self) { try override.request.parameters() }
     }
 
+    @Test
+    func returnToLoopUsesTheCurrentInvocationAndReasonAndRejectsOverrides() throws {
+        let id = UUID()
+        let arguments = ["--invocation", id.uuidString, "--reason", "TC2 failed on empty state"]
+        let command = try #require(try CtrlxCLI.parseAsRoot(["workflow", "return-to-loop"] + arguments) as? WorkflowReturnToLoopCommand)
+        #expect(try command.parameters() == ["invocationId": .string(id.uuidString), "reason": .string("TC2 failed on empty state")])
+        for flag in ["--pane", "--session", "--window"] {
+            let override = try WorkflowReturnToLoopCommand.parse(arguments + [flag, "%1"])
+            #expect(throws: (any Error).self) { try override.parameters() }
+        }
+        let remote = try WorkflowReturnToLoopCommand.parse(arguments + ["--host", "remote-mac"])
+        #expect(throws: (any Error).self) { try remote.parameters() }
+        let blank = try WorkflowReturnToLoopCommand.parse(["--invocation", id.uuidString, "--reason", "   "])
+        #expect(throws: (any Error).self) { try blank.parameters() }
+    }
+
+    @Test
+    func acceptanceOptionParsesForWorkflowAndOrbieShowAndStartAndRejectsPublishConflict() throws {
+        let id = UUID()
+        let roomID = UUID()
+        let show = try #require(
+            CtrlxCLI.parseAsRoot(["workflow", "show", id.uuidString, "--acceptance", "--commit"]) as? WorkflowShowCommand
+        )
+        #expect(try show.parameters() == [
+            "id": .string(id.uuidString),
+            "commit": .bool(true),
+            "acceptance": .bool(true),
+        ])
+        let showConflict = try WorkflowShowCommand.parse([id.uuidString, "--acceptance", "--publish"])
+        #expect(throws: ValidationError.self) { try showConflict.parameters() }
+
+        let start = try WorkflowStartCommand.parse([
+            id.uuidString, "--revision", "9", "--expires-at", "2026-12-31T00:00:00Z",
+            "--room-id", roomID.uuidString, "--acceptance", "--commit",
+        ])
+        let startParams = try start.parameters()
+        #expect(startParams["acceptance"] == .bool(true))
+        #expect(startParams["commit"] == .bool(true))
+        let startConflict = try WorkflowStartCommand.parse([
+            id.uuidString, "--revision", "9", "--expires-at", "2026-12-31T00:00:00Z",
+            "--room-id", roomID.uuidString, "--acceptance", "--publish",
+        ])
+        #expect(throws: ValidationError.self) { try startConflict.parameters() }
+
+        let orbieShow = try #require(
+            CtrlxCLI.parseAsRoot(["orbie", "workflows", "show", id.uuidString, "--acceptance"]) as? OrbieWorkflowsShowCommand
+        )
+        #expect(try orbieShow.parameters() == [
+            "id": .string(id.uuidString),
+            "acceptance": .bool(true),
+        ])
+        let orbieStart = try OrbieWorkflowsStartCommand.parse([
+            id.uuidString, "--revision", "9", "--request-id", UUID().uuidString,
+            "--expires-at", "2026-12-31T00:00:00Z", "--room-id", roomID.uuidString, "--acceptance",
+        ])
+        #expect(try orbieStart.parameters()["acceptance"] == .bool(true))
+        let orbieConflict = try OrbieWorkflowsStartCommand.parse([
+            id.uuidString, "--revision", "9", "--request-id", UUID().uuidString,
+            "--expires-at", "2026-12-31T00:00:00Z", "--room-id", roomID.uuidString, "--acceptance", "--publish",
+        ])
+        #expect(throws: ValidationError.self) { try orbieConflict.parameters() }
+    }
+
     @Test(arguments: ["--pane", "--session", "--window"])
     func finishCannotTargetAnotherAgent(_ flag: String) throws {
         let command = try WorkflowFinishCommand.parse(["--invocation", UUID().uuidString, "--reason", "Done", flag, "other"])

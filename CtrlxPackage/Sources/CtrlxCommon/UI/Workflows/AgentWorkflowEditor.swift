@@ -984,6 +984,12 @@ struct AgentWorkflowEditor: View {
         }
         if let exit = draft.loopExit, exit.source == nodeID || exit.target == nodeID {
             draft.loop?.exitNodeID = nil
+            draft.loop?.reentrySourceNodeID = nil
+            draft.loop?.reentryTargetNodeID = nil
+        }
+        if draft.loop?.reentrySourceNodeID == nodeID || draft.loop?.reentryTargetNodeID == nodeID {
+            draft.loop?.reentrySourceNodeID = nil
+            draft.loop?.reentryTargetNodeID = nil
         }
         draft.nodes.removeAll { $0.id == nodeID }
         draft.edges.removeAll { $0.source == nodeID || $0.target == nodeID }

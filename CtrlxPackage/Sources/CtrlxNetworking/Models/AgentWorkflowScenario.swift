@@ -4,25 +4,36 @@ import Foundation
 /// One-click runtime options supported by built-in preset configurations at Start time.
 public struct AgentWorkflowPresetOptions: Codable, Equatable, Hashable, Sendable {
     public var commit: Bool?
+    public var acceptance: Bool?
     public var publish: Bool?
     public var requiresArtifacts: Bool?
 
-    public init(commit: Bool? = nil, publish: Bool? = nil, requiresArtifacts: Bool? = nil) {
+    public init(
+        commit: Bool? = nil,
+        acceptance: Bool? = nil,
+        publish: Bool? = nil,
+        requiresArtifacts: Bool? = nil
+    ) {
         self.commit = commit
+        self.acceptance = acceptance
         self.publish = publish
         self.requiresArtifacts = requiresArtifacts
     }
 
     public var isEmpty: Bool {
-        commit == nil && publish == nil && requiresArtifacts == nil
+        commit == nil && acceptance == nil && publish == nil && requiresArtifacts == nil
     }
 
     public func normalized(for scenario: AgentWorkflowScenario) throws -> Self {
         let effectiveCommit = commit == true
+        let effectiveAcceptance = acceptance == true
         let effectivePublish = publish == true
         let effectiveRequiresArtifacts = requiresArtifacts ?? true
         if commit != nil, scenario.group != .development {
             throw AgentWorkflowError("Commit option is only supported for development presets.")
+        }
+        if acceptance != nil, scenario.group != .development {
+            throw AgentWorkflowError("Acceptance testing option is only supported for development presets.")
         }
         if publish != nil, scenario != .release {
             throw AgentWorkflowError("Publication approval option is only supported for the Release preset.")
@@ -35,6 +46,7 @@ public struct AgentWorkflowPresetOptions: Codable, Equatable, Hashable, Sendable
         }
         return Self(
             commit: effectiveCommit ? true : nil,
+            acceptance: effectiveAcceptance ? true : nil,
             publish: effectivePublish ? true : nil,
             requiresArtifacts: (effectivePublish && !effectiveRequiresArtifacts) ? false : nil
         )
@@ -44,7 +56,7 @@ public struct AgentWorkflowPresetOptions: Codable, Equatable, Hashable, Sendable
 /// Built-in read-only workflow presets served dynamically from code with deterministic IDs
 /// and automatically upgraded with CtrlX releases.
 public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, Sendable {
-    public static let currentVersion = 8
+    public static let currentVersion = 9
 
     case feature
     case bugfix
@@ -130,7 +142,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
 
     public var supportedOptions: [String] {
         switch group {
-        case .development: ["commit"]
+        case .development: ["commit", "acceptance"]
         case .delivery: ["publish", "no-artifacts"]
         case .analysis: []
         }
@@ -184,6 +196,10 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         Self.deterministicUUID("role:\(id):reviewer")
     }
 
+    public var qaRoleID: UUID {
+        Self.deterministicUUID("role:\(id):qa")
+    }
+
     public func nodeID(slug: String) -> UUID {
         Self.deterministicUUID("node:\(id):\(slug)")
     }
@@ -208,6 +224,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         return try buildDefinition(
             hostID: hostID,
             commit: normalized.commit == true,
+            acceptance: normalized.acceptance == true,
             publish: normalized.publish == true,
             requiresArtifacts: normalized.requiresArtifacts ?? true,
             builtIn: true
@@ -217,12 +234,14 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
     public func definition(
         hostID: UUID,
         commit: Bool = false,
+        acceptance: Bool = false,
         publish: Bool = false,
         requiresArtifacts: Bool = true
     ) throws -> AgentWorkflowDefinition {
         try buildDefinition(
             hostID: hostID,
             commit: commit,
+            acceptance: acceptance,
             publish: publish,
             requiresArtifacts: requiresArtifacts,
             builtIn: false
@@ -232,6 +251,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
     private func buildDefinition(
         hostID: UUID,
         commit: Bool,
+        acceptance: Bool,
         publish: Bool,
         requiresArtifacts: Bool,
         builtIn: Bool
@@ -239,11 +259,15 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         guard !commit || group == .development, !publish || self == .release else {
             throw AgentWorkflowError("Choose Commit for development or approved publication for Release.")
         }
+        guard !acceptance || group == .development else {
+            throw AgentWorkflowError("Choose Acceptance testing for development presets.")
+        }
         guard requiresArtifacts || (self == .release && publish) else {
             throw AgentWorkflowError("Artifact manifest verification can only be disabled for Release publication.")
         }
         let lead = builtIn ? leadRoleID : UUID()
         let reviewer = builtIn ? reviewerRoleID : UUID()
+        let qa = builtIn ? qaRoleID : UUID()
         let definitionID = builtIn ? presetID : UUID()
         var definition = AgentWorkflowDefinition(
             id: definitionID,
@@ -262,6 +286,9 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         if group != .analysis {
             definition.participants?.append(.init(agentInstanceID: reviewer, name: self == .release ? "Verifier" : "Reviewer"))
         }
+        if acceptance && group == .development {
+            definition.participants?.append(.init(agentInstanceID: qa, name: "QA"))
+        }
         func append(_ node: AgentWorkflowNode, includesResult: Bool? = nil) {
             if let last = definition.nodes.last {
                 let sameAgent = last.kind == .agent && node.kind == .agent && last.agentInstanceID == node.agentInstanceID
@@ -276,6 +303,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             _ slug: String,
             _ name: String,
             _ instructions: String,
+            roleID: UUID? = nil,
             review: Bool = false,
             discuss: Bool = false,
             allowsFinish: Bool = false,
@@ -285,7 +313,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             var node = AgentWorkflowNode(
                 id: builtIn ? nodeID(slug: slug) : UUID(),
                 name: name,
-                agentInstanceID: review ? reviewer : lead,
+                agentInstanceID: roleID ?? (review ? reviewer : lead),
                 input: .init(text: instructions),
                 allowsFinish: allowsFinish,
                 initialTask: definition.nodes.isEmpty ? .textAndAttachments : task,
@@ -301,6 +329,35 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         let readOnly = "Read only. Leave files, services and live tasks untouched."
         let localOnly = "Do not commit, merge, push, install, publish or deploy."
         let baseline = "Preserve existing changes. Record the baseline."
+        let designTestCasesFocus: String = switch self {
+        case .feature:
+            "Map every confirmed acceptance criterion and explicit exclusion from the design to core functional flows, edge/error paths, and non-regression checks."
+        case .bugfix:
+            "Pair before/after reproduction checks for the reported failure and root cause with preserved working-path regression cases."
+        case .hotfix:
+            "Pin the exact affected release/baseline, minimal patch trigger path, and blast-radius regression checks for adjacent production paths."
+        case .refactor:
+            "Establish behavioral-equivalence checks across matched and legacy inputs along with public contract and compatibility boundaries."
+        case .performance:
+            "Define identical-condition benchmark workloads against the measured baseline, acceptable variability and failure checks, and functional non-regression cases."
+        case .release, .investigation, .codeReview:
+            ""
+        }
+        let verifyTestCasesFocus: String = switch self {
+        case .feature:
+            "Verify every confirmed acceptance criterion against the agreed design and confirm excluded/out-of-scope behavior did not regress."
+        case .bugfix:
+            "Compare before/after behavior to verify the reported failure is resolved and unaffected working paths still succeed."
+        case .hotfix:
+            "Confirm execution targets the exact affected release baseline, the incident path is fixed, and adjacent paths show no regressions."
+        case .refactor:
+            "Confirm identical observable behavior across matched and legacy inputs with no contract drift or compatibility regressions."
+        case .performance:
+            "Measure under identical conditions against the recorded baseline, report variability, failures, and trade-offs, and confirm functional correctness did not regress."
+        case .release, .investigation, .codeReview:
+            ""
+        }
+        let designTestCasesPrompt = "Read only. Do not edit source code. \(designTestCasesFocus) Identify available verification tools, scripts, environments, and project skills (e.g., iOS Simulator, Browser, external scripts, project skills, or manual checks). Produce an executable test plan with stable case IDs (TC1, TC2, ...), mandatory scope, preconditions, execution method, expected results, and required evidence (logs, outputs, or screenshots). If environment, permissions/credentials, test data, tools/skills, or expected behavior are unclear, ask the user to clarify before completing this step."
         var baselineNodeID: UUID?
         switch self {
         case .investigation:
@@ -338,20 +395,39 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
                 definition.edges.append(.init(source: scope, target: verify, includesResult: true))
             }
         case .feature:
-            step("define-acceptance", "Define acceptance", "\(baseline) Define acceptance criteria, exclusions and the simplest in-scope design solving the root problem. Clarify key decisions with the user. \(localOnly)", discuss: true, allowsFinish: true)
-            step("review-design", "Review design", "\(readOnly) First question inertia: check whether a simpler, in-scope design eliminates the root problem without expanding scope. Then check interactions, compatibility, failure handling and testability. Discuss blocking trade-offs with the user before handoff.", review: true, discuss: true, task: .textAndAttachments)
-            step("implement-and-verify", "Implement and verify", "Implement the agreed design. Test each acceptance criterion and report results. \(localOnly)")
+            let define = step("define-acceptance", "Define acceptance", "\(baseline) Define acceptance criteria, exclusions and the simplest in-scope design solving the root problem. Clarify key decisions with the user. \(localOnly)", discuss: true, allowsFinish: true)
+            let reviewDesign = step("review-design", "Review design", "\(readOnly) First question inertia: check whether a simpler, in-scope design eliminates the root problem without expanding scope. Then check interactions, compatibility, failure handling and testability. Discuss blocking trade-offs with the user before handoff.", review: true, discuss: true, task: .textAndAttachments)
+            if acceptance {
+                let designTests = step("design-test-cases", "Design test cases", designTestCasesPrompt, roleID: qa, discuss: true, task: .textAndAttachments)
+                definition.edges.append(.init(source: define, target: designTests, includesResult: true))
+            }
+            let implement = step("implement-and-verify", "Implement and verify", "Implement the agreed design. Test each acceptance criterion and report results. \(localOnly)")
+            if acceptance {
+                definition.edges.append(.init(source: reviewDesign, target: implement, includesResult: true))
+            }
         case .bugfix:
             baselineNodeID = step("reproduce", "Reproduce", "\(baseline) Reproduce the failure and establish its root cause. Ask for missing evidence if inconclusive. \(localOnly)", discuss: true, allowsFinish: true)
+            if acceptance {
+                step("design-test-cases", "Design test cases", designTestCasesPrompt, roleID: qa, discuss: true, task: .textAndAttachments)
+            }
             step("fix-and-retest", "Fix and retest", "Capture a failing case. Fix the cause. Retest that case and a working path. Report results. \(localOnly)")
         case .hotfix:
             baselineNodeID = step("check-affected-release", "Check affected release", "\(baseline) Verify the affected release. Stop on a mixed or unclear baseline. Compare rollback with patching. \(localOnly)", discuss: true, allowsFinish: true)
+            if acceptance {
+                step("design-test-cases", "Design test cases", designTestCasesPrompt, roleID: qa, discuss: true, task: .textAndAttachments)
+            }
             step("prepare-minimal-patch", "Prepare minimal patch", "Reproduce the incident on that release. Patch only the affected path and report focused test results. \(localOnly)")
         case .refactor:
             baselineNodeID = step("capture-contract", "Capture contract", "\(baseline) Identify observable behavior and establish compatibility checks. \(localOnly)", discuss: true, allowsFinish: true)
+            if acceptance {
+                step("design-test-cases", "Design test cases", designTestCasesPrompt, roleID: qa, discuss: true, task: .textAndAttachments)
+            }
             step("refactor-and-compare", "Refactor and compare", "Simplify by subtraction first—remove dead code, duplicate paths and needless abstractions without sacrificing clarity or error handling. Keep behavior identical across matched and legacy inputs. Ask before changing the contract. \(localOnly)")
         case .performance:
             baselineNodeID = step("measure-baseline", "Measure baseline", "\(baseline) Measure representative workloads, including failures. Identify the bottleneck with evidence. \(localOnly)", discuss: true, allowsFinish: true)
+            if acceptance {
+                step("design-test-cases", "Design test cases", designTestCasesPrompt, roleID: qa, discuss: true, task: .textAndAttachments)
+            }
             step("optimize-and-measure", "Optimize and measure", "Optimize the measured bottleneck: pursue order-of-magnitude gains first (algorithm, redundant I/O, repeated work) before micro-tuning, or show measured limits when bounded by lower layers. Retest under identical conditions. Report variability, failures and trade-offs. \(localOnly)")
         }
         if group == .development {
@@ -366,10 +442,13 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             if let baselineNodeID {
                 definition.edges.append(.init(source: baselineNodeID, target: review, includesResult: true))
             }
-            step(
+            let judgeAcceptanceNote = acceptance
+                ? " For QA acceptance failures, Reject alone never waives a mandatory test case—if you disagree with a mandatory failure, do not complete; summarize both sides and ask the user for an explicit waiver or ruling."
+                : ""
+            let judge = step(
                 "judge-findings",
                 "Judge findings",
-                "Read only; skip heavy runs unless evidence conflicts. Keep IDs, verify findings against evidence/contracts, and judge issue and fix separately. Mark Accept, Reject or Needs context with reasons, sibling paths to close together, minimal verification (only touched targets/checks; note reusable prior evidence) and a preserved path. If an item stays Reject or Needs context for 2 consecutive rounds or needs a user decision, do not complete—summarize both sides and ask the user to rule; else complete and hand off.",
+                "Read only; skip heavy runs unless evidence conflicts. Keep IDs, verify findings against evidence/contracts, and judge issue and fix separately. Mark Accept, Reject or Needs context with reasons, sibling paths to close together, minimal verification (only touched targets/checks; note reusable prior evidence) and a preserved path. If an item stays Reject or Needs context for 2 consecutive rounds or needs a user decision, do not complete—summarize both sides and ask the user to rule; else complete and hand off.\(judgeAcceptanceNote)",
                 discuss: true
             )
             let repair = step(
@@ -388,10 +467,38 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
                 initialTask: .omit,
                 completion: commit ? .explicit : .replyEnded
             )
-            definition.nodes.append(final)
-            definition.edges.append(.init(source: review, target: final.id))
-            if let maximumRounds = defaultMaximumRounds() {
-                definition.loop = .init(finalNodeID: repair, maximumRounds: maximumRounds, entryNodeID: review, exitNodeID: final.id)
+            if acceptance {
+                let verify = AgentWorkflowNode(
+                    id: builtIn ? nodeID(slug: "verify-test-cases") : UUID(),
+                    name: "Verify test cases",
+                    agentInstanceID: qa,
+                    input: .init(
+                        text: "Do not edit repository source code or project files. Execute the confirmed test plan using the agreed tools, scripts, or project skills (e.g., iOS Simulator, Browser, external scripts, or manual checks) in the agreed isolated test environment or workspace output path without modifying production services or live tasks; in cross-Host setups, confirm the target under test matches this round's implementation. \(verifyTestCasesFocus) Never mark unexecuted cases as passed. Report every case by ID with Pass / Fail / Blocked status, actual vs expected results, repro steps for failures, and verifiable evidence paths (logs, outputs, or screenshots). If environment, permissions, data, tools, or expected behavior are unavailable or unclear, keep this step open and ask the user to clarify instead of completing or returning. Any mandatory case failure (including P3) must return to the loop; Judge's Reject alone is not a user waiver."
+                    ),
+                    allowsFinish: false,
+                    initialTask: .omit,
+                    completion: .explicit
+                )
+                definition.nodes.append(verify)
+                definition.edges.append(.init(source: review, target: verify.id, includesResult: true))
+                definition.nodes.append(final)
+                definition.edges.append(.init(source: verify.id, target: final.id, includesResult: true))
+                if let maximumRounds = defaultMaximumRounds() {
+                    definition.loop = .init(
+                        finalNodeID: repair,
+                        maximumRounds: maximumRounds,
+                        entryNodeID: review,
+                        exitNodeID: verify.id,
+                        reentrySourceNodeID: verify.id,
+                        reentryTargetNodeID: judge
+                    )
+                }
+            } else {
+                definition.nodes.append(final)
+                definition.edges.append(.init(source: review, target: final.id))
+                if let maximumRounds = defaultMaximumRounds() {
+                    definition.loop = .init(finalNodeID: repair, maximumRounds: maximumRounds, entryNodeID: review, exitNodeID: final.id)
+                }
             }
         }
         try AgentWorkflowWire.validate(definition)

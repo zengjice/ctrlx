@@ -173,7 +173,7 @@ cancels observation only—it does not stop the native Agent.
 Read [scenario choice, Agent selection, Fork and approval](workflow-scenarios.md).
 Never impersonate a participant or bypass questions or drafts.
 
-- `workflows list --query 'keywords' [--tag label]` / `workflows show DEF_UUID`
+- `workflows list --query 'keywords' [--tag label]` / `workflows show DEF_UUID [--commit] [--acceptance] [--publish [--no-artifacts]]`
 - `workflows runs [--id DEF_UUID]` / `workflows run RUN_UUID` (status, revision,
   waiting/failure reasons, bounded confirmed results; link `[CtrlX Workflow: DEF_UUID]`).
 - `workflows validate --file definition.json` / `save --file definition.json [--revision N]`
@@ -186,13 +186,14 @@ Never impersonate a participant or bypass questions or drafts.
   `agents discover` entries (never mix formats or downgrade after failure) and
   optional `--launch-specs FILE` (supporting Fresh or Fork mode and optional
   `autoRecycle`). For built-in preset configurations, pass optional `--commit`,
-  `--publish [--no-artifacts]`, and `--room-id ROOM_UUID`. Check
+  `--acceptance` (adds QA role + Design/Verify test cases + `return-to-loop` on
+  development presets), `--publish [--no-artifacts]`, and `--room-id ROOM_UUID`. Check
   `workflows run UUID` after a lost reply; retry only with identical inputs.
 - `workflows pause/resume/end RUN_UUID --revision N [--expires-at ISO8601]`
   (`end` retains history; non-recycled participants stay open, while idle
   auto-recyclable tabs close without archiving).
 
-`workflow complete-step`, `exit-loop` and `finish` are participant-only commands.
+`workflow complete-step`, `exit-loop`, `return-to-loop` and `finish` are participant-only commands.
 
 ## Create a definition from scratch
 

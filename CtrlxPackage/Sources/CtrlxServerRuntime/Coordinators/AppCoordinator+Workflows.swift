@@ -23,6 +23,7 @@ extension AppCoordinator {
             supportsDirectoryGuard: { true },
             supportsRoomWorkflows: { true },
             supportsEnhancements: { true },
+            supportsAcceptance: { true },
             hostHomeDirectory: { FileManager.default.homeDirectoryForCurrentUser.path }
         ) { [weak self] request in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -229,6 +230,13 @@ extension AppCoordinator {
             }, synchronizeEvents: { [weak self] invocationID in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 try await synchronizeWorkflowEvents(invocationID)
+            }, synchronizeDelegatedEvents: { [weak self] in
+                guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                do {
+                    try await synchronizeAgentIngress()
+                } catch is AgentWorkflowInspectionUnavailable {
+                    throw AgentWorkflowError("Workflow event processing is unavailable on this Host.")
+                }
             }, refreshInstances: { [weak self] in
                 guard let service = await self?.agentWorkflowService else { throw AgentWorkflowError("The Host's workflow service is unavailable.") }
                 _ = try await service.refreshInstancesCatalog()
@@ -796,6 +804,11 @@ extension AppCoordinator {
         await orbie?.saveDraft()
         orbie = nil
         await agentWorkflowService?.shutdown()
+        do {
+            try await agentWorkflowDelegatedStore?.flushPendingUnconfirmedSubmissions()
+        } catch {
+            workflowLogger.error("Could not save delegated workflow unconfirmed submission protection before shutdown: \(error.localizedDescription)")
+        }
         await agentWorkflowEvents?.shutdown()
         await agentWorkflowRunner?.shutdown()
         await agentWorkflowCompletion?.shutdown()
@@ -823,6 +836,7 @@ extension AppCoordinator {
             }
             try await agentMessages?.receive(event, peer: peer)
             if unconfirmedSubmission {
+                await agentWorkflowDelegatedRuntime?.receiveUnconfirmedSubmission(event, peer: peer)
                 try await agentWorkflowEvents?.receiveUnconfirmedSubmission(event, peer: peer)
                 return
             }

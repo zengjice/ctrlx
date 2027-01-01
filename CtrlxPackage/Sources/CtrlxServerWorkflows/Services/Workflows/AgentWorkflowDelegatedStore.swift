@@ -64,6 +64,7 @@ public struct DelegatedWorkflowInvocation: Codable, Equatable, Sendable {
     public let nodeCompletion: AgentWorkflowNode.Completion
     public let allowsFinish: Bool
     public let allowsLoopExit: Bool
+    public let allowsLoopReentry: Bool?
     public let modelSelection: AgentModelSelection?
     public var stagedAttachments: [DelegatedStagedAttachment]?
     public var authorizationExpiresAt: Date
@@ -71,8 +72,16 @@ public struct DelegatedWorkflowInvocation: Codable, Equatable, Sendable {
     public var nativeTurnID: String?
     public var transcriptPath: String?
     public var stepTurn: AgentWorkflowStepTurn?
+    /// Historical native turn keys (`turnID + transcriptPath`) already observed for this
+    /// invocation so replayed `.submitted` events for older turns can never replace a newer turn.
+    public var observedTurnKeys: [String]? = nil
+    /// Durable record of a newer unobserved `.submitted` turn whose rebind or ledger accept
+    /// failed or arrived unconfirmed, surviving Participant Host restarts so stale turns
+    /// cannot be decided before the newer turn is accepted.
+    public var unconfirmedSubmission: PluginWorkflowTurn? = nil
     public var finishRequest: AgentWorkflowFinishRequest?
     public var loopExitRequest: AgentWorkflowFinishRequest?
+    public var acceptanceDecision: AgentWorkflowAcceptanceDecision?
     public var hasAskedQuestion: Bool
     public var resultText: String?
     public var resultCompletedAt: Date?
@@ -105,6 +114,7 @@ public struct DelegatedWorkflowInvocation: Codable, Equatable, Sendable {
             stepTurn: stepTurn,
             finishRequest: finishRequest,
             loopExitRequest: loopExitRequest,
+            acceptanceDecision: acceptanceDecision,
             hasAskedQuestion: hasAskedQuestion,
             issue: issue,
             resultCompletedAt: resultCompletedAt,
@@ -231,6 +241,13 @@ package actor AgentWorkflowDelegatedStore {
     private var revocationEventsByPairID: [String: [RevocationEvent]] = [:]
     private var stagingRunByInvocation: [UUID: UUID] = [:]
     private var stagedAttachmentsByInvocation: [UUID: [DelegatedStagedAttachment]] = [:]
+    /// In-memory record of an unobserved `.submitted` turn whose rebind/accept failed
+    /// transiently (mirroring local `AgentWorkflowStore.isConversationSuperseded`) so a
+    /// subsequent command cannot bind a completion/acceptance decision onto the stale turn.
+    private var unconfirmedSubmissionsByInvocation: [UUID: PluginWorkflowTurn] = [:]
+    /// Superseded unconfirmed turn keys that failed to persist during a transient write error
+    /// and must be archived into `observedTurnKeys` on the next successful commit or flush.
+    private var pendingArchivedTurnKeysByInvocation: [UUID: [String]] = [:]
 
     package init(
         fileURL: URL,
@@ -1176,9 +1193,11 @@ package actor AgentWorkflowDelegatedStore {
         }
         var activeBusyAgents = busyAgentIDs
         var activeBusyPaneKeys: Set<String> = []
+        var finalizedUnconfirmedIDs: Set<UUID> = []
         for (id, var invocation) in updated.invocations where invocation.runID == runID && invocation.coordinatorPairID == coordinatorPairID {
             let wasDispatched = revokeWriteAuthorizations(forInvocationID: id)
             removeStagedAttachments(forInvocationID: id)
+            finalizedUnconfirmedIDs.insert(id)
             if !invocation.status.isTerminal {
                 if invocation.status == .writing || invocation.status == .awaitingAcceptance
                     || (invocation.status == .running && invocation.stepTurn?.stopped != true) {
@@ -1198,6 +1217,11 @@ package actor AgentWorkflowDelegatedStore {
                 } else {
                     invocation.status = .cancelled
                 }
+                _ = finalizeUnconfirmedSubmissions(for: &invocation)
+                invocation.updatedAt = refTime
+                updated.invocations[id] = invocation
+                changed = true
+            } else if finalizeUnconfirmedSubmissions(for: &invocation) {
                 invocation.updatedAt = refTime
                 updated.invocations[id] = invocation
                 changed = true
@@ -1228,7 +1252,11 @@ package actor AgentWorkflowDelegatedStore {
             removeStagedAttachments(forInvocationID: stagedInvID)
         }
         if changed {
-            try commit(updated)
+            try commit(updated, skippingUnconfirmedBackfillFor: finalizedUnconfirmedIDs)
+        }
+        for id in finalizedUnconfirmedIDs {
+            unconfirmedSubmissionsByInvocation.removeValue(forKey: id)
+            pendingArchivedTurnKeysByInvocation.removeValue(forKey: id)
         }
         sweepOrphanedAttachmentDirectories(olderThan: 60)
     }
@@ -1285,6 +1313,7 @@ package actor AgentWorkflowDelegatedStore {
                 changed = true
             }
         }
+        var finalizedUnconfirmedIDs: Set<UUID> = []
         for (id, var invocation) in updated.invocations where invocation.coordinatorPairID == pairID {
             let isRevokedRoom: Bool = if let keepingRooms {
                 !keepingRooms.contains(invocation.roomID)
@@ -1292,6 +1321,7 @@ package actor AgentWorkflowDelegatedStore {
                 true
             }
             guard isRevokedRoom else { continue }
+            finalizedUnconfirmedIDs.insert(id)
             let wasRecorded = updated.revokedOrReleasedRunKeys?[runKey(coordinatorPairID: pairID, runID: invocation.runID)] != nil
             recordRevokedOrReleased(coordinatorPairID: pairID, runID: invocation.runID, in: &updated, at: refTime)
             if !wasRecorded {
@@ -1309,6 +1339,7 @@ package actor AgentWorkflowDelegatedStore {
                     invocation.inputNotWritten = true
                     invocation.issue = "Cross-Host workflow delegation authorization was revoked."
                 }
+                _ = finalizeUnconfirmedSubmissions(for: &invocation)
                 invocation.updatedAt = refTime
                 updated.invocations[id] = invocation
                 removeStagedAttachments(forInvocationID: id)
@@ -1319,11 +1350,17 @@ package actor AgentWorkflowDelegatedStore {
                 invocation.status = .uncertain
                 invocation.inputNotWritten = false
                 invocation.issue = "Cross-Host workflow delegation authorization was revoked while this step was running. Inspect the Agent terminal before continuing."
+                _ = finalizeUnconfirmedSubmissions(for: &invocation)
                 invocation.updatedAt = refTime
                 updated.invocations[id] = invocation
                 removeStagedAttachments(forInvocationID: id)
                 changed = true
             } else if invocation.status.isTerminal {
+                if finalizeUnconfirmedSubmissions(for: &invocation) {
+                    invocation.updatedAt = refTime
+                    updated.invocations[id] = invocation
+                    changed = true
+                }
                 removeStagedAttachments(forInvocationID: id)
             }
         }
@@ -1331,7 +1368,11 @@ package actor AgentWorkflowDelegatedStore {
             removeStagedAttachments(forInvocationID: stagedInvID)
         }
         if changed {
-            try commit(updated)
+            try commit(updated, skippingUnconfirmedBackfillFor: finalizedUnconfirmedIDs)
+        }
+        for id in finalizedUnconfirmedIDs {
+            unconfirmedSubmissionsByInvocation.removeValue(forKey: id)
+            pendingArchivedTurnKeysByInvocation.removeValue(forKey: id)
         }
         sweepOrphanedAttachmentDirectories(olderThan: 60)
     }
@@ -1493,6 +1534,25 @@ package actor AgentWorkflowDelegatedStore {
         guard request.instance.hostID == hostID else {
             throw AgentWorkflowError("The target Agent does not belong to this Participant Host.")
         }
+        var supersededIDs: Set<UUID> = []
+        for (otherID, var other) in updated.invocations where
+            other.runID == request.runID
+                && other.coordinatorPairID == coordinatorPairID
+                && other.invocationID != request.invocation.id
+                && !other.status.isTerminal
+                && (other.instance.agentID == request.instance.agentID
+                    || other.instance.matchesConversation(request.instance)) {
+            _ = revokeWriteAuthorizations(forInvocationID: otherID)
+            removeStagedAttachments(forInvocationID: otherID)
+            other.status = .failed
+            if other.issue == nil || other.issue?.isEmpty == true {
+                other.issue = "Superseded by a newer workflow invocation on this Agent."
+            }
+            _ = finalizeUnconfirmedSubmissions(for: &other)
+            other.updatedAt = refTime
+            updated.invocations[otherID] = other
+            supersededIDs.insert(otherID)
+        }
         let staged = stagedAttachmentsByInvocation[request.invocation.id]
         let invocation = DelegatedWorkflowInvocation(
             runID: request.runID,
@@ -1507,6 +1567,7 @@ package actor AgentWorkflowDelegatedStore {
             nodeCompletion: request.nodeCompletion,
             allowsFinish: request.allowsFinish,
             allowsLoopExit: request.allowsLoopExit,
+            allowsLoopReentry: request.allowsLoopReentry,
             modelSelection: request.modelSelection,
             stagedAttachments: staged?.isEmpty == false ? staged : nil,
             authorizationExpiresAt: min(request.authorizationExpiresAt, reservation.authorizationExpiresAt),
@@ -1516,6 +1577,7 @@ package actor AgentWorkflowDelegatedStore {
             stepTurn: nil,
             finishRequest: nil,
             loopExitRequest: nil,
+            acceptanceDecision: nil,
             hasAskedQuestion: false,
             resultText: nil,
             resultCompletedAt: nil,
@@ -1526,7 +1588,11 @@ package actor AgentWorkflowDelegatedStore {
             updatedAt: refTime
         )
         updated.invocations[invocation.invocationID] = invocation
-        try commit(updated)
+        try commit(updated, skippingUnconfirmedBackfillFor: supersededIDs)
+        for id in supersededIDs {
+            unconfirmedSubmissionsByInvocation.removeValue(forKey: id)
+            pendingArchivedTurnKeysByInvocation.removeValue(forKey: id)
+        }
         return .begin(invocation)
     }
 
@@ -1619,9 +1685,18 @@ package actor AgentWorkflowDelegatedStore {
                 invocation.status = .cancelled
                 invocation.issue = "Cancelled by Coordinator Host."
             }
+            _ = finalizeUnconfirmedSubmissions(for: &invocation)
             invocation.updatedAt = now()
             updated.invocations[invocationID] = invocation
-            try commit(updated)
+            try commit(updated, skippingUnconfirmedBackfillFor: [invocationID])
+            unconfirmedSubmissionsByInvocation.removeValue(forKey: invocationID)
+            pendingArchivedTurnKeysByInvocation.removeValue(forKey: invocationID)
+        } else if finalizeUnconfirmedSubmissions(for: &invocation) {
+            invocation.updatedAt = now()
+            updated.invocations[invocationID] = invocation
+            try commit(updated, skippingUnconfirmedBackfillFor: [invocationID])
+            unconfirmedSubmissionsByInvocation.removeValue(forKey: invocationID)
+            pendingArchivedTurnKeysByInvocation.removeValue(forKey: invocationID)
         }
         return invocation
     }
@@ -1641,25 +1716,186 @@ package actor AgentWorkflowDelegatedStore {
         guard isLiveOccupancyInvocation(invocation, in: updated) else {
             return invocation
         }
-        if let conversationID, !conversationID.isEmpty, invocation.instance.conversationID.isEmpty {
-            invocation.instance.conversationID = conversationID
+        let key = Self.turnKey(turnID: turnID, transcriptPath: transcriptPath)
+        var effectiveInstance = invocation.instance
+        if let conversationID, !conversationID.isEmpty, effectiveInstance.conversationID.isEmpty {
+            effectiveInstance.conversationID = conversationID
         }
-        if invocation.nativeTurnID == nil {
-            invocation.nativeTurnID = turnID
-            invocation.transcriptPath = transcriptPath
-        }
-        if invocation.nodeCompletion == .explicit {
-            if invocation.stepTurn?.completionRequested != true,
-               invocation.stepTurn?.id != turnID || invocation.stepTurn?.transcriptPath != transcriptPath {
-                invocation.stepTurn = AgentWorkflowStepTurn(id: turnID, transcriptPath: transcriptPath, prompt: prompt)
+        var seen = effectiveSessionObservedTurnKeys(
+            for: invocation,
+            effectiveInstance: effectiveInstance,
+            transcriptPath: transcriptPath,
+            in: updated
+        )
+        let isInitialAcceptance = invocation.nativeTurnID == nil
+        var acceptedTurnTransition = false
+        if isInitialAcceptance {
+            if !seen.contains(key) {
+                invocation.instance = effectiveInstance
+                invocation.nativeTurnID = turnID
+                invocation.transcriptPath = transcriptPath
+                if invocation.nodeCompletion == .explicit {
+                    invocation.stepTurn = AgentWorkflowStepTurn(id: turnID, transcriptPath: transcriptPath, prompt: prompt)
+                    invocation.acceptanceDecision = nil
+                    invocation.finishRequest = nil
+                    invocation.loopExitRequest = nil
+                }
+                seen.insert(key)
+                var ordered = invocation.observedTurnKeys ?? []
+                if !ordered.contains(key) {
+                    ordered.append(key)
+                }
+                invocation.observedTurnKeys = ordered
+                acceptedTurnTransition = true
             }
+        } else if invocation.nodeCompletion == .explicit,
+                  invocation.stepTurn?.completionRequested != true,
+                  !seen.contains(key),
+                  invocation.stepTurn?.id != turnID || invocation.stepTurn?.transcriptPath != transcriptPath {
+            invocation.instance = effectiveInstance
+            var ordered = invocation.observedTurnKeys ?? Array(Self.effectiveObservedTurnKeys(for: invocation))
+            if !ordered.contains(key) {
+                ordered.append(key)
+            }
+            invocation.observedTurnKeys = ordered
+            invocation.stepTurn = AgentWorkflowStepTurn(id: turnID, transcriptPath: transcriptPath, prompt: prompt)
+            invocation.acceptanceDecision = nil
+            invocation.finishRequest = nil
+            invocation.loopExitRequest = nil
+            acceptedTurnTransition = true
         }
-        invocation.status = .running
-        invocation.issue = nil
+        var didBindConversation = false
+        if !acceptedTurnTransition,
+           invocation.resultTurnID == turnID,
+           invocation.instance.conversationID.isEmpty,
+           !effectiveInstance.conversationID.isEmpty {
+            invocation.instance.conversationID = effectiveInstance.conversationID
+            didBindConversation = true
+        }
+        guard acceptedTurnTransition || didBindConversation else {
+            return invocation
+        }
+        if acceptedTurnTransition {
+            invocation.status = .running
+            invocation.issue = nil
+            archiveUnconfirmedSubmissions(into: &invocation, excludingKey: key)
+            invocation.unconfirmedSubmission = nil
+        }
         invocation.updatedAt = now()
         updated.invocations[invocationID] = invocation
-        try commit(updated)
+        try commit(updated, skippingUnconfirmedBackfillFor: acceptedTurnTransition ? [invocationID] : [])
+        if acceptedTurnTransition {
+            unconfirmedSubmissionsByInvocation.removeValue(forKey: invocationID)
+            pendingArchivedTurnKeysByInvocation.removeValue(forKey: invocationID)
+        }
         return invocation
+    }
+
+    @discardableResult
+    private func finalizeUnconfirmedSubmissions(for invocation: inout DelegatedWorkflowInvocation) -> Bool {
+        let beforeCount = invocation.observedTurnKeys?.count ?? 0
+        let hadPersisted = invocation.unconfirmedSubmission != nil
+        archiveUnconfirmedSubmissions(into: &invocation)
+        invocation.unconfirmedSubmission = nil
+        return hadPersisted || (invocation.observedTurnKeys?.count ?? 0) != beforeCount
+    }
+
+    private func appendObservedTurnKey(_ key: String, to invocation: inout DelegatedWorkflowInvocation) {
+        var ordered = invocation.observedTurnKeys ?? Array(Self.effectiveObservedTurnKeys(for: invocation))
+        if !ordered.contains(key) {
+            ordered.append(key)
+        }
+        invocation.observedTurnKeys = ordered
+    }
+
+    private func recordPendingArchivedTurnKey(_ key: String, for invocationID: UUID) {
+        var pending = pendingArchivedTurnKeysByInvocation[invocationID] ?? []
+        if !pending.contains(key) {
+            pending.append(key)
+            pendingArchivedTurnKeysByInvocation[invocationID] = pending
+        }
+    }
+
+    private func archiveUnconfirmedSubmissions(
+        into invocation: inout DelegatedWorkflowInvocation,
+        excludingKey: String? = nil
+    ) {
+        var keys: [String] = pendingArchivedTurnKeysByInvocation[invocation.invocationID] ?? []
+        for turn in [unconfirmedSubmissionsByInvocation[invocation.invocationID], invocation.unconfirmedSubmission].compactMap({ $0 })
+            where !turn.nativeTurnID.isEmpty {
+            keys.append(Self.turnKey(turnID: turn.nativeTurnID, transcriptPath: turn.transcriptPath))
+        }
+        guard !keys.isEmpty else { return }
+        for pendingKey in keys where pendingKey != excludingKey {
+            appendObservedTurnKey(pendingKey, to: &invocation)
+        }
+    }
+
+    /// Records a genuinely unobserved `.submitted` turn whose follow-up verification,
+    /// ingress confirmation, or ledger commit failed so `requestCompletionOrFinish` fails
+    /// closed (including across Participant Host restarts) instead of binding a decision
+    /// onto the superseded earlier turn.
+    package func recordUnconfirmedSubmission(
+        invocationID: UUID,
+        turn: PluginWorkflowTurn
+    ) {
+        guard !turn.nativeTurnID.isEmpty else { return }
+        let key = Self.turnKey(turnID: turn.nativeTurnID, transcriptPath: turn.transcriptPath)
+        if var updated = try? load() {
+            guard
+                var invocation = updated.invocations[invocationID],
+                isLiveOccupancyInvocation(invocation, in: updated),
+                invocation.stepTurn?.completionRequested != true else {
+                return
+            }
+            let seen = effectiveSessionObservedTurnKeys(
+                for: invocation,
+                effectiveInstance: invocation.instance,
+                transcriptPath: turn.transcriptPath,
+                in: updated
+            )
+            guard !seen.contains(key) else { return }
+            for prior in [unconfirmedSubmissionsByInvocation[invocationID], invocation.unconfirmedSubmission].compactMap({ $0 })
+                where !prior.nativeTurnID.isEmpty {
+                let priorKey = Self.turnKey(turnID: prior.nativeTurnID, transcriptPath: prior.transcriptPath)
+                if priorKey != key {
+                    recordPendingArchivedTurnKey(priorKey, for: invocationID)
+                }
+            }
+            archiveUnconfirmedSubmissions(into: &invocation, excludingKey: key)
+            unconfirmedSubmissionsByInvocation[invocationID] = turn
+            if invocation.unconfirmedSubmission != turn || !(pendingArchivedTurnKeysByInvocation[invocationID]?.isEmpty ?? true) {
+                invocation.unconfirmedSubmission = turn
+                invocation.updatedAt = now()
+                updated.invocations[invocationID] = invocation
+                try? commit(updated)
+            }
+            return
+        }
+        if let prior = unconfirmedSubmissionsByInvocation[invocationID], !prior.nativeTurnID.isEmpty {
+            let priorKey = Self.turnKey(turnID: prior.nativeTurnID, transcriptPath: prior.transcriptPath)
+            if priorKey != key {
+                recordPendingArchivedTurnKey(priorKey, for: invocationID)
+            }
+        }
+        unconfirmedSubmissionsByInvocation[invocationID] = turn
+    }
+
+    /// Flushes any in-memory unconfirmed submissions and superseded archived turn keys
+    /// to `delegated.json` once storage is writable (used before shutdown and on command denial).
+    package func flushPendingUnconfirmedSubmissions() throws {
+        guard !unconfirmedSubmissionsByInvocation.isEmpty || !pendingArchivedTurnKeysByInvocation.isEmpty else {
+            return
+        }
+        var updated = try load()
+        let result = applyUnconfirmedBackfill(into: &updated)
+        if result.changed {
+            try commit(updated)
+        } else {
+            for id in result.flushedArchivedIDs {
+                pendingArchivedTurnKeysByInvocation.removeValue(forKey: id)
+            }
+        }
     }
 
     @discardableResult
@@ -1686,17 +1922,16 @@ package actor AgentWorkflowDelegatedStore {
             return invocation
         }
         if invocation.nodeCompletion == .explicit {
-            let requested = invocation.stepTurn?.completionRequested == true
-                || invocation.finishRequest != nil
-                || invocation.loopExitRequest != nil
-            if var step = invocation.stepTurn {
-                step.stopped = true
-                invocation.stepTurn = step
-            } else {
-                var step = AgentWorkflowStepTurn(id: turnID, transcriptPath: transcriptPath, prompt: invocation.submissionText())
-                step.stopped = true
-                invocation.stepTurn = step
+            guard var step = invocation.stepTurn, step.id == turnID else {
+                return invocation
             }
+            let hasExplicitDecision = invocation.allowsLoopReentry != true || invocation.acceptanceDecision != nil
+            let requested = hasExplicitDecision
+                && (step.completionRequested
+                    || invocation.finishRequest != nil
+                    || invocation.loopExitRequest != nil)
+            step.stopped = true
+            invocation.stepTurn = step
             if !requested {
                 // Multi-reply explicit step ended a turn without calling complete-step/finish/exit-loop yet.
                 invocation.status = .running
@@ -1710,9 +1945,12 @@ package actor AgentWorkflowDelegatedStore {
         invocation.resultText = text
         invocation.resultCompletedAt = now()
         invocation.issue = nil
+        _ = finalizeUnconfirmedSubmissions(for: &invocation)
         invocation.updatedAt = now()
         updated.invocations[invocationID] = invocation
-        try commit(updated)
+        try commit(updated, skippingUnconfirmedBackfillFor: [invocationID])
+        unconfirmedSubmissionsByInvocation.removeValue(forKey: invocationID)
+        pendingArchivedTurnKeysByInvocation.removeValue(forKey: invocationID)
         removeStagedAttachments(forInvocationID: invocationID)
         return invocation
     }
@@ -1739,9 +1977,12 @@ package actor AgentWorkflowDelegatedStore {
         }
         invocation.status = .failed
         invocation.issue = reason
+        _ = finalizeUnconfirmedSubmissions(for: &invocation)
         invocation.updatedAt = now()
         updated.invocations[invocationID] = invocation
-        try commit(updated)
+        try commit(updated, skippingUnconfirmedBackfillFor: [invocationID])
+        unconfirmedSubmissionsByInvocation.removeValue(forKey: invocationID)
+        pendingArchivedTurnKeysByInvocation.removeValue(forKey: invocationID)
         removeStagedAttachments(forInvocationID: invocationID)
         return invocation
     }
@@ -1768,6 +2009,10 @@ package actor AgentWorkflowDelegatedStore {
         }
         invocation.status = .uncertain
         invocation.issue = reason
+        invocation.acceptanceDecision = nil
+        invocation.finishRequest = nil
+        invocation.loopExitRequest = nil
+        invocation.stepTurn?.completionRequested = false
         invocation.updatedAt = now()
         updated.invocations[invocationID] = invocation
         try commit(updated)
@@ -1795,8 +2040,12 @@ package actor AgentWorkflowDelegatedStore {
     package func requestCompletionOrFinish(
         invocationID: UUID,
         instance: AgentWorkflowInstance,
+        expectedResultTurnID: String? = nil,
+        expectedTranscriptPath: String? = nil,
+        expectedStepTurnID: String? = nil,
         completesStep: Bool,
         exitsLoop: Bool,
+        returnsToLoop: Bool = false,
         reason: String
     ) throws -> DelegatedWorkflowInvocation {
         var updated = try load()
@@ -1806,25 +2055,106 @@ package actor AgentWorkflowDelegatedStore {
         guard isLiveOccupancyInvocation(invocation, in: updated) else {
             throw AgentWorkflowError("This delegated workflow step is no longer active.")
         }
-        guard
-            invocation.instance.matchesProcess(instance)
-                || (invocation.instance.agentID == instance.agentID && invocation.instance.pluginID == instance.pluginID) else {
+        let timestamp = now()
+        guard invocation.authorizationExpiresAt > timestamp else {
+            throw AgentWorkflowError("The workflow authorization has expired.")
+        }
+        guard Self.matchesDelegatedCaller(bound: invocation.instance, candidate: instance) else {
             throw AgentWorkflowError("This caller does not own the delegated workflow invocation.")
         }
-        if invocation.instance.conversationID.isEmpty, !instance.conversationID.isEmpty {
+        if !invocation.instance.matchesProcess(instance) {
+            guard canRebindResumedProcess(invocation, in: updated), invocation.instance.matchesConversation(instance) else {
+                throw AgentWorkflowError("This caller does not own the delegated workflow invocation.")
+            }
+            invocation.instance = instance
+        } else if invocation.instance.conversationID.isEmpty, !instance.conversationID.isEmpty {
             invocation.instance.conversationID = instance.conversationID
         }
-        let timestamp = now()
+        guard invocation.status == .running, let nativeTurnID = invocation.nativeTurnID, !nativeTurnID.isEmpty else {
+            throw AgentWorkflowError(
+                returnsToLoop
+                    ? "This step needs a current accepted Agent turn before it can return to the workflow loop."
+                    : "This step needs a current accepted Agent turn before it can be completed."
+            )
+        }
+        if let expectedResultTurnID, invocation.resultTurnID != expectedResultTurnID {
+            throw AgentWorkflowError("The Agent started another turn while verifying this completion request.")
+        }
+        if let expectedTranscriptPath, !expectedTranscriptPath.isEmpty, invocation.resultTranscriptPath != expectedTranscriptPath {
+            throw AgentWorkflowError("The Agent changed its native transcript while verifying this completion request.")
+        }
+        if let expectedStepTurnID, invocation.stepTurn?.id != expectedStepTurnID {
+            throw AgentWorkflowError("The Agent started another turn while verifying this completion request.")
+        }
+        for pendingTurn in [unconfirmedSubmissionsByInvocation[invocationID], invocation.unconfirmedSubmission].compactMap({ $0 }) {
+            let pendingKey = Self.turnKey(turnID: pendingTurn.nativeTurnID, transcriptPath: pendingTurn.transcriptPath)
+            let seen = effectiveSessionObservedTurnKeys(
+                for: invocation,
+                effectiveInstance: invocation.instance,
+                transcriptPath: pendingTurn.transcriptPath,
+                in: updated
+            )
+            if seen.contains(pendingKey) {
+                if unconfirmedSubmissionsByInvocation[invocationID] == pendingTurn {
+                    unconfirmedSubmissionsByInvocation.removeValue(forKey: invocationID)
+                }
+                if invocation.unconfirmedSubmission == pendingTurn {
+                    invocation.unconfirmedSubmission = nil
+                }
+            } else if pendingTurn.nativeTurnID != invocation.resultTurnID
+                || (!pendingTurn.transcriptPath.isEmpty && pendingTurn.transcriptPath != invocation.resultTranscriptPath) {
+                try? flushPendingUnconfirmedSubmissions()
+                throw AgentWorkflowError("The Agent started a newer turn that has not been accepted yet. Retry after verification.")
+            }
+        }
+        if invocation.nodeCompletion == .explicit || completesStep || returnsToLoop {
+            guard invocation.nodeCompletion == .explicit else {
+                throw AgentWorkflowError("This step does not accept explicit completion requests.")
+            }
+            guard
+                let step = invocation.stepTurn,
+                !step.id.isEmpty,
+                !step.stopped || step.completionRequested else {
+                throw AgentWorkflowError(
+                    returnsToLoop
+                        ? "This step needs a current accepted Agent turn before it can return to the workflow loop."
+                        : "This step needs a current accepted Agent turn before it can be completed."
+                )
+            }
+        } else if let step = invocation.stepTurn {
+            guard !step.stopped || step.completionRequested else {
+                throw AgentWorkflowError("This step needs a current accepted Agent turn before it can be completed.")
+            }
+        }
         if completesStep {
+            if invocation.allowsLoopReentry == true {
+                if invocation.acceptanceDecision?.outcome == .returnToLoop {
+                    throw AgentWorkflowError("This acceptance verification step already requested return-to-loop. Finish the turn to hand off its failure report instead of marking it passed.")
+                }
+                if invocation.acceptanceDecision == nil {
+                    invocation.acceptanceDecision = .init(outcome: .passed, reason: nil, decidedAt: timestamp)
+                }
+            }
             if var step = invocation.stepTurn {
                 step.completionRequested = true
                 invocation.stepTurn = step
-            } else {
-                var step = AgentWorkflowStepTurn(
-                    id: invocation.nativeTurnID ?? "delegated-turn",
-                    transcriptPath: invocation.transcriptPath ?? "",
-                    prompt: invocation.submissionText()
-                )
+            }
+        } else if returnsToLoop {
+            guard invocation.allowsLoopReentry == true else {
+                throw AgentWorkflowError("This step is not authorized to return to the workflow loop.")
+            }
+            let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedReason.isEmpty else {
+                throw AgentWorkflowError("A non-empty reason is required to return to the workflow loop.")
+            }
+            if invocation.acceptanceDecision?.outcome == .passed
+                || (invocation.stepTurn?.completionRequested == true && invocation.acceptanceDecision == nil) {
+                throw AgentWorkflowError("This acceptance verification step already requested completion to advance. It cannot also return to the workflow loop.")
+            }
+            if invocation.acceptanceDecision == nil {
+                invocation.acceptanceDecision = .init(outcome: .returnToLoop, reason: trimmedReason, decidedAt: timestamp)
+            }
+            if var step = invocation.stepTurn {
                 step.completionRequested = true
                 invocation.stepTurn = step
             }
@@ -1901,6 +2231,82 @@ package actor AgentWorkflowDelegatedStore {
         return AgentWorkflowTextPage(text: page, nextOffset: end < bytes.count ? end : nil, totalBytes: bytes.count)
     }
 
+    package static func matchesDelegatedCaller(
+        bound: AgentWorkflowInstance,
+        candidate: AgentWorkflowInstance
+    ) -> Bool {
+        if bound.matchesBinding(candidate) {
+            return true
+        }
+        if bound.conversationID.isEmpty, bound.matchesProcess(candidate) {
+            return true
+        }
+        return bound.matchesConversation(candidate)
+    }
+
+    private static func turnKey(turnID: String, transcriptPath: String) -> String {
+        "\(turnID)\u{0}\(transcriptPath)"
+    }
+
+    private static func effectiveObservedTurnKeys(for invocation: DelegatedWorkflowInvocation) -> Set<String> {
+        var keys = Set(invocation.observedTurnKeys ?? [])
+        if let nativeTurnID = invocation.nativeTurnID, !nativeTurnID.isEmpty {
+            keys.insert(turnKey(turnID: nativeTurnID, transcriptPath: invocation.transcriptPath ?? ""))
+        }
+        if let step = invocation.stepTurn, !step.id.isEmpty {
+            keys.insert(turnKey(turnID: step.id, transcriptPath: step.transcriptPath))
+        }
+        return keys
+    }
+
+    private func effectiveSessionObservedTurnKeys(
+        for invocation: DelegatedWorkflowInvocation,
+        effectiveInstance: AgentWorkflowInstance,
+        transcriptPath: String,
+        in archive: DelegatedWorkflowArchive
+    ) -> Set<String> {
+        var keys = Self.effectiveObservedTurnKeys(for: invocation)
+        if let pending = pendingArchivedTurnKeysByInvocation[invocation.invocationID] {
+            keys.formUnion(pending)
+        }
+        for other in archive.invocations.values where other.invocationID != invocation.invocationID {
+            let sameSession = other.instance.matchesConversation(effectiveInstance)
+                || other.instance.matchesProcess(effectiveInstance)
+                || (other.instance.agentID == effectiveInstance.agentID
+                    && other.instance.pluginID == effectiveInstance.pluginID
+                    && !transcriptPath.isEmpty
+                    && (other.transcriptPath == transcriptPath || other.stepTurn?.transcriptPath == transcriptPath))
+            if sameSession {
+                keys.formUnion(Self.effectiveObservedTurnKeys(for: other))
+                if let unconfirmed = other.unconfirmedSubmission, !unconfirmed.nativeTurnID.isEmpty {
+                    keys.insert(Self.turnKey(turnID: unconfirmed.nativeTurnID, transcriptPath: unconfirmed.transcriptPath))
+                }
+                if let unconfirmed = unconfirmedSubmissionsByInvocation[other.invocationID], !unconfirmed.nativeTurnID.isEmpty {
+                    keys.insert(Self.turnKey(turnID: unconfirmed.nativeTurnID, transcriptPath: unconfirmed.transcriptPath))
+                }
+                if let pending = pendingArchivedTurnKeysByInvocation[other.invocationID] {
+                    keys.formUnion(pending)
+                }
+            }
+        }
+        return keys
+    }
+
+    private func canRebindResumedProcess(
+        _ invocation: DelegatedWorkflowInvocation,
+        in current: DelegatedWorkflowArchive
+    ) -> Bool {
+        guard
+            isLiveOccupancyInvocation(invocation, in: current),
+            invocation.nodeCompletion == .explicit,
+            [.running, .uncertain].contains(invocation.status),
+            let nativeTurnID = invocation.nativeTurnID, !nativeTurnID.isEmpty,
+            !invocation.instance.conversationID.isEmpty else {
+            return false
+        }
+        return true
+    }
+
     package func ownedInvocation(
         invocationID: UUID,
         peer: PluginIngressPeer,
@@ -1912,13 +2318,34 @@ package actor AgentWorkflowDelegatedStore {
         if peer.contains(processID: bound.processID, runtimeID: bound.processRuntimeID) {
             return (invocation, bound)
         }
-        if let matched = catalogInstances.first(where: {
-            ($0.matchesProcess(bound) || ($0.agentID == bound.agentID && $0.pluginID == bound.pluginID))
-                && peer.contains(processID: $0.processID, runtimeID: $0.processRuntimeID)
+        if let matched = catalogInstances.first(where: { candidate in
+            guard peer.contains(processID: candidate.processID, runtimeID: candidate.processRuntimeID) else {
+                return false
+            }
+            if bound.matchesProcess(candidate) {
+                return Self.matchesDelegatedCaller(bound: bound, candidate: candidate)
+            }
+            return canRebindResumedProcess(invocation, in: current)
+                && Self.matchesDelegatedCaller(bound: bound, candidate: candidate)
         }) {
             return (invocation, matched)
         }
         return nil
+    }
+
+    private static func prefersActiveInvocation(
+        _ lhs: DelegatedWorkflowInvocation,
+        over rhs: DelegatedWorkflowInvocation
+    ) -> Bool {
+        let lhsRank = lhs.status == .running ? 0 : (lhs.status == .uncertain ? 2 : 1)
+        let rhsRank = rhs.status == .running ? 0 : (rhs.status == .uncertain ? 2 : 1)
+        if lhsRank != rhsRank {
+            return lhsRank < rhsRank
+        }
+        if lhs.createdAt != rhs.createdAt {
+            return lhs.createdAt > rhs.createdAt
+        }
+        return lhs.invocationID.uuidString > rhs.invocationID.uuidString
     }
 
     package func matchingActiveInvocation(
@@ -1930,7 +2357,7 @@ package actor AgentWorkflowDelegatedStore {
         let current = try load()
         let active = current.invocations.values
             .filter { isLiveOccupancyInvocation($0, in: current) }
-            .sorted { $0.createdAt > $1.createdAt }
+            .sorted(by: Self.prefersActiveInvocation)
         return active.first { invocation in
             guard invocation.instance.pluginID == pluginID else { return false }
             if let paneID, !paneID.isEmpty, invocation.instance.paneID != paneID {
@@ -1944,6 +2371,80 @@ package actor AgentWorkflowDelegatedStore {
         }
     }
 
+    package func liveConversationInvocationID(
+        pluginID: String,
+        paneID: String?,
+        sessionID: String
+    ) throws -> UUID? {
+        guard !sessionID.isEmpty else { return nil }
+        let current = try load()
+        return current.invocations.values
+            .filter { invocation in
+                guard canRebindResumedProcess(invocation, in: current) else { return false }
+                guard invocation.instance.pluginID == pluginID else { return false }
+                if let paneID, !paneID.isEmpty, invocation.instance.paneID != paneID {
+                    return false
+                }
+                return invocation.instance.conversationID == sessionID
+            }
+            .sorted(by: Self.prefersActiveInvocation)
+            .first?
+            .invocationID
+    }
+
+    package func matchingActiveResumedInvocation(
+        pluginID: String,
+        paneID: String?,
+        sessionID: String,
+        peer: PluginIngressPeer,
+        catalogInstances: [AgentWorkflowInstance]
+    ) throws -> (invocation: DelegatedWorkflowInvocation, instance: AgentWorkflowInstance)? {
+        guard !sessionID.isEmpty else { return nil }
+        let current = try load()
+        let active = current.invocations.values
+            .filter { canRebindResumedProcess($0, in: current) }
+            .sorted(by: Self.prefersActiveInvocation)
+        for invocation in active {
+            guard invocation.instance.pluginID == pluginID else { continue }
+            if let paneID, !paneID.isEmpty, invocation.instance.paneID != paneID {
+                continue
+            }
+            guard invocation.instance.conversationID == sessionID else {
+                continue
+            }
+            if let matched = catalogInstances.first(where: {
+                Self.matchesDelegatedCaller(bound: invocation.instance, candidate: $0)
+                    && invocation.instance.matchesConversation($0)
+                    && peer.contains(processID: $0.processID, runtimeID: $0.processRuntimeID)
+            }) {
+                return (invocation, matched)
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    package func rebindResumedInstance(
+        invocationID: UUID,
+        instance: AgentWorkflowInstance
+    ) throws -> DelegatedWorkflowInvocation? {
+        var updated = try load()
+        guard
+            var invocation = updated.invocations[invocationID],
+            canRebindResumedProcess(invocation, in: updated),
+            Self.matchesDelegatedCaller(bound: invocation.instance, candidate: instance),
+            invocation.instance.matchesConversation(instance) else {
+            return nil
+        }
+        if !invocation.instance.matchesProcess(instance) {
+            invocation.instance = instance
+            invocation.updatedAt = now()
+            updated.invocations[invocationID] = invocation
+            try commit(updated)
+        }
+        return invocation
+    }
+
     package func delegatedAttachmentFiles(
         invocationID: UUID,
         instance: AgentWorkflowInstance,
@@ -1955,8 +2456,8 @@ package actor AgentWorkflowDelegatedStore {
             invocation.status == .running,
             isLiveOccupancyInvocation(invocation, in: current),
             invocation.authorizationExpiresAt > timestamp,
-            invocation.instance.matchesProcess(instance)
-                || (invocation.instance.agentID == instance.agentID && invocation.instance.pluginID == instance.pluginID) else {
+            invocation.instance.matchesProcess(instance) || canRebindResumedProcess(invocation, in: current),
+            Self.matchesDelegatedCaller(bound: invocation.instance, candidate: instance) else {
             throw AgentWorkflowError("This delegated invocation is no longer authorized to read workflow attachments.")
         }
         let staged = invocation.stagedAttachments ?? stagedAttachmentsByInvocation[invocationID] ?? []
@@ -2108,10 +2609,71 @@ package actor AgentWorkflowDelegatedStore {
         return changed
     }
 
-    private func commit(_ updated: DelegatedWorkflowArchive) throws {
-        try persist(updated)
-        archive = updated
-        syncGateReservations(in: updated, at: now())
+    @discardableResult
+    private func applyUnconfirmedBackfill(
+        into merged: inout DelegatedWorkflowArchive,
+        skippingInvocationIDs skippedIDs: Set<UUID> = []
+    ) -> (changed: Bool, flushedArchivedIDs: Set<UUID>) {
+        let candidateIDs = Set(unconfirmedSubmissionsByInvocation.keys).union(pendingArchivedTurnKeysByInvocation.keys)
+        guard !candidateIDs.isEmpty else { return (false, []) }
+        let timestamp = now()
+        var changed = false
+        var flushedArchivedIDs: Set<UUID> = []
+        for id in candidateIDs where !skippedIDs.contains(id) {
+            guard var inv = merged.invocations[id] else { continue }
+            var invChanged = false
+            if let pendingKeys = pendingArchivedTurnKeysByInvocation[id], !pendingKeys.isEmpty {
+                let beforeCount = inv.observedTurnKeys?.count ?? 0
+                for key in pendingKeys {
+                    appendObservedTurnKey(key, to: &inv)
+                }
+                if (inv.observedTurnKeys?.count ?? 0) != beforeCount {
+                    invChanged = true
+                }
+                flushedArchivedIDs.insert(id)
+            }
+            if let pendingTurn = unconfirmedSubmissionsByInvocation[id],
+               isLiveOccupancyInvocation(inv, in: merged),
+               inv.stepTurn?.completionRequested != true {
+                let pendingKey = Self.turnKey(turnID: pendingTurn.nativeTurnID, transcriptPath: pendingTurn.transcriptPath)
+                let seen = effectiveSessionObservedTurnKeys(
+                    for: inv,
+                    effectiveInstance: inv.instance,
+                    transcriptPath: pendingTurn.transcriptPath,
+                    in: merged
+                )
+                if !seen.contains(pendingKey), inv.unconfirmedSubmission != pendingTurn {
+                    if let existing = inv.unconfirmedSubmission, !existing.nativeTurnID.isEmpty {
+                        let existingKey = Self.turnKey(turnID: existing.nativeTurnID, transcriptPath: existing.transcriptPath)
+                        if existingKey != pendingKey {
+                            appendObservedTurnKey(existingKey, to: &inv)
+                        }
+                    }
+                    inv.unconfirmedSubmission = pendingTurn
+                    invChanged = true
+                }
+            }
+            if invChanged {
+                inv.updatedAt = timestamp
+                merged.invocations[id] = inv
+                changed = true
+            }
+        }
+        return (changed, flushedArchivedIDs)
+    }
+
+    private func commit(
+        _ updated: DelegatedWorkflowArchive,
+        skippingUnconfirmedBackfillFor skippedIDs: Set<UUID> = []
+    ) throws {
+        var merged = updated
+        let backfill = applyUnconfirmedBackfill(into: &merged, skippingInvocationIDs: skippedIDs)
+        try persist(merged)
+        archive = merged
+        for id in backfill.flushedArchivedIDs {
+            pendingArchivedTurnKeysByInvocation.removeValue(forKey: id)
+        }
+        syncGateReservations(in: merged, at: now())
     }
 
     private func persist(_ value: DelegatedWorkflowArchive) throws {

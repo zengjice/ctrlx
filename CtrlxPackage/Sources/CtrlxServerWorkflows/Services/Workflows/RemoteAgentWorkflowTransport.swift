@@ -37,6 +37,7 @@ package struct RemoteWorkflowPeerClient: Sendable {
     ) async throws -> AgentModelSnapshot = { _, _, _, _ in
         throw AgentWorkflowError("Remote Agent model lookup is unavailable on this Participant Host.")
     }
+    package var validateAcceptanceSupport: @Sendable (_ hostID: UUID) async throws -> Void = { _ in }
 
     package init(
         catalog: @escaping @Sendable (_ hostID: UUID, _ roomID: UUID, _ runID: UUID?) async throws -> RemoteWorkflowResponse,
@@ -69,7 +70,8 @@ package struct RemoteWorkflowPeerClient: Sendable {
             _ refresh: Bool
         ) async throws -> AgentModelSnapshot = { _, _, _, _ in
             throw AgentWorkflowError("Remote Agent model lookup is unavailable on this Participant Host.")
-        }
+        },
+        validateAcceptanceSupport: @escaping @Sendable (_ hostID: UUID) async throws -> Void = { _ in }
     ) {
         self.catalog = catalog
         self.reserve = reserve
@@ -84,6 +86,7 @@ package struct RemoteWorkflowPeerClient: Sendable {
         self.verifyCandidate = verifyCandidate
         self.launchModelCatalog = launchModelCatalog
         self.instanceModels = instanceModels
+        self.validateAcceptanceSupport = validateAcceptanceSupport
     }
 
     /// Reads the complete paged result text for a succeeded remote delegated invocation.
@@ -301,6 +304,7 @@ package enum RemoteAgentWorkflowTransport {
             nodeCompletion: node.completion,
             allowsFinish: node.allowsFinish,
             allowsLoopExit: run.definition.loopExit?.source == node.id,
+            allowsLoopReentry: run.definition.isLoopReentrySource(node.id) ? true : nil,
             modelSelection: modelSelection,
             authorizationExpiresAt: run.authorizationExpiresAt,
             stagedAttachmentIDs: stagedAttachmentIDs.isEmpty ? nil : stagedAttachmentIDs

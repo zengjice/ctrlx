@@ -10,6 +10,7 @@ package actor AgentWorkflowAgentService {
     private let delegatedStore: AgentWorkflowDelegatedStore?
     private let inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
     private let synchronizeEvents: @Sendable (UUID) async throws -> Void
+    private let synchronizeDelegatedEvents: @Sendable () async throws -> Void
     private let refreshInstances: @Sendable () async throws -> Void
     private let provider: @Sendable (String) async -> (any AgentWorkflowProviding)?
     private let now: @Sendable () -> Date
@@ -20,6 +21,7 @@ package actor AgentWorkflowAgentService {
         delegatedStore: AgentWorkflowDelegatedStore? = nil,
         inspect: @escaping @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance,
         synchronizeEvents: @escaping @Sendable (UUID) async throws -> Void,
+        synchronizeDelegatedEvents: @escaping @Sendable () async throws -> Void = { },
         refreshInstances: @escaping @Sendable () async throws -> Void = { },
         provider: @escaping @Sendable (String) async -> (any AgentWorkflowProviding)? = { _ in nil },
         now: @escaping @Sendable () -> Date = { Date() }
@@ -28,6 +30,7 @@ package actor AgentWorkflowAgentService {
         self.delegatedStore = delegatedStore
         self.inspect = inspect
         self.synchronizeEvents = synchronizeEvents
+        self.synchronizeDelegatedEvents = synchronizeDelegatedEvents
         self.refreshInstances = refreshInstances
         self.provider = provider
         self.now = now
@@ -42,7 +45,8 @@ package actor AgentWorkflowAgentService {
         }
         let completesStep = request.method == "workflow.completeStep"
         let exitsLoop = request.method == "workflow.exitLoop"
-        guard completesStep || exitsLoop || request.method == "workflow.finish" else {
+        let returnsToLoop = request.method == "workflow.returnToLoop"
+        guard completesStep || exitsLoop || returnsToLoop || request.method == "workflow.finish" else {
             return .methodNotFound(id: request.id, request.method)
         }
         guard
@@ -58,9 +62,29 @@ package actor AgentWorkflowAgentService {
             return denied(request.id, "Cannot verify the workflow command's caller.")
         }
         do {
-            let snapshots = try await commandArchives(peer: peer)
-            var archive = snapshots.current
-            let initialLoopExitTurn = exitsLoop ? loopExitTurn(for: invocationID, in: snapshots.initial) : nil
+            // R1: Read the initial local archive once and pin local turn identities
+            // synchronously before any further awaits. For non-local commands, drain
+            // acknowledged ingress frames (including any in-flight `DelegatedRuntime.receivePluginEvent`
+            // for a follow-up turn) before capturing `initialDelegated`. Pure local invocations
+            // never touch `delegatedStore` or `synchronizeDelegatedEvents`.
+            let preflightLocal = try await store.snapshot()
+            let isKnownLocalInvocation = preflightLocal.runs.contains { run in
+                run.invocations.contains { $0.id == invocationID }
+            }
+            let initialLoopExitTurn = exitsLoop ? loopExitTurn(for: invocationID, in: preflightLocal) : nil
+            let initialAcceptanceTurn = initialAcceptanceTurn(for: invocationID, in: preflightLocal)
+            let initialDelegatedResult: Result<DelegatedWorkflowInvocation?, Error>?
+            if !isKnownLocalInvocation, let delegatedStore {
+                try await synchronizeDelegatedEvents()
+                do {
+                    initialDelegatedResult = .success(try await delegatedStore.invocation(id: invocationID))
+                } catch {
+                    initialDelegatedResult = .failure(error)
+                }
+            } else {
+                initialDelegatedResult = nil
+            }
+            var archive = try await commandArchive(peer: peer, initial: preflightLocal)
             guard
                 let initial = ownedInvocation(
                     invocationID,
@@ -68,11 +92,14 @@ package actor AgentWorkflowAgentService {
                     peer: peer,
                     allowingPendingSyncCandidate: !exitsLoop
                 ) else {
+                let initialDelegated = try initialDelegatedResult?.get()
                 if let delegatedResponse = try await handleDelegatedCommand(
                     request: request,
                     invocationID: invocationID,
+                    initialInvocation: initialDelegated,
                     completesStep: completesStep,
                     exitsLoop: exitsLoop,
+                    returnsToLoop: returnsToLoop,
                     reason: reason,
                     peer: peer,
                     catalogInstances: archive.instances
@@ -151,6 +178,13 @@ package actor AgentWorkflowAgentService {
             let owned: OwnedInvocation
             let live: AgentWorkflowInstance
             if !completesAutomatically {
+                if !exitsLoop, let initialAcceptanceTurn, initialAcceptanceTurn.stoppedWithoutCompletion {
+                    throw AgentWorkflowError(
+                        returnsToLoop
+                            ? "This step needs a current accepted Agent turn before it can return to the workflow loop."
+                            : "This step needs a current accepted Agent turn before it can be completed."
+                    )
+                }
                 if callerAuthorizedBeforeSync {
                     try await synchronizeEvents(invocationID)
                 } else {
@@ -167,6 +201,14 @@ package actor AgentWorkflowAgentService {
                     return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
                 }
                 owned = refreshed
+                if !exitsLoop, let initialAcceptanceTurn {
+                    guard
+                        refreshed.invocation.resultTurnID == initialAcceptanceTurn.resultTurnID,
+                        initialAcceptanceTurn.transcriptPath == nil || refreshed.invocation.resultTranscriptPath == initialAcceptanceTurn.transcriptPath,
+                        refreshed.invocation.stepTurn?.id == initialAcceptanceTurn.stepTurnID else {
+                        throw AgentWorkflowError("The Agent started another turn while verifying this completion request.")
+                    }
+                }
                 if let preSyncLive, preSyncLive.matchesBinding(refreshed.instance) {
                     live = preSyncLive
                 } else {
@@ -311,18 +353,32 @@ package actor AgentWorkflowAgentService {
                 guard try await inspectOwnedInstance(live)?.matchesBinding(live) == true else {
                     throw AgentWorkflowError("The Agent changed while verifying the completion request.")
                 }
-                updated = try await store.requestCompletionOrFinish(
-                    runID: run.id,
-                    invocationID: invocationID,
-                    instance: live,
-                    expectedResultTurnID: invocation.resultTurnID,
-                    expectedTranscriptPath: invocation.resultTranscriptPath,
-                    expectedStepTurnID: invocation.stepTurn?.id,
-                    verifiedBackgroundTurn: verifiedBackgroundCurrent,
-                    completesStep: completesStep,
-                    reason: reason,
-                    now: now()
-                )
+                if returnsToLoop {
+                    updated = try await store.requestLoopReentry(
+                        runID: run.id,
+                        invocationID: invocationID,
+                        instance: live,
+                        expectedResultTurnID: invocation.resultTurnID,
+                        expectedTranscriptPath: invocation.resultTranscriptPath,
+                        expectedStepTurnID: invocation.stepTurn?.id,
+                        verifiedBackgroundTurn: verifiedBackgroundCurrent,
+                        reason: reason,
+                        now: now()
+                    )
+                } else {
+                    updated = try await store.requestCompletionOrFinish(
+                        runID: run.id,
+                        invocationID: invocationID,
+                        instance: live,
+                        expectedResultTurnID: invocation.resultTurnID,
+                        expectedTranscriptPath: invocation.resultTranscriptPath,
+                        expectedStepTurnID: invocation.stepTurn?.id,
+                        verifiedBackgroundTurn: verifiedBackgroundCurrent,
+                        completesStep: completesStep,
+                        reason: reason,
+                        now: now()
+                    )
+                }
             }
             return JSONRPCResponse(id: request.id, result: [
                 "runId": .string(updated.id.uuidString),
@@ -332,6 +388,8 @@ package actor AgentWorkflowAgentService {
                     ? "This step completes automatically when the reply ends; no explicit completion request is needed. The Host still verifies the final reply before handoff."
                     : completesStep
                     ? "Step completion saved. Provide this turn's final result; downstream handoff waits for verification and an unpaused workflow."
+                    : returnsToLoop
+                    ? "Return-to-loop saved. Provide this turn's structured failure report; handoff back to the loop triage step waits for verification and an unpaused workflow."
                     : exitsLoop
                     ? "Loop exit saved. Provide this turn's final result; the after-loop step waits for verification and an unpaused workflow."
                     : updated.status == .paused
@@ -458,6 +516,29 @@ package actor AgentWorkflowAgentService {
         }
     }
 
+    private struct InitialTurnSnapshot {
+        let resultTurnID: String
+        let transcriptPath: String?
+        let stepTurnID: String?
+        let stoppedWithoutCompletion: Bool
+    }
+
+    private func initialAcceptanceTurn(for invocationID: UUID, in archive: AgentWorkflowArchive) -> InitialTurnSnapshot? {
+        for run in archive.runs {
+            guard let invocation = run.invocations.first(where: { $0.id == invocationID }) else { continue }
+            guard run.definition.isLoopReentrySource(invocation.nodeID) else { return nil }
+            guard let turnID = invocation.resultTurnID, !turnID.isEmpty else { return nil }
+            let stoppedWithoutCompletion = invocation.stepTurn?.stopped == true && invocation.stepTurn?.completionRequested != true
+            return InitialTurnSnapshot(
+                resultTurnID: turnID,
+                transcriptPath: invocation.resultTranscriptPath,
+                stepTurnID: invocation.stepTurn?.id,
+                stoppedWithoutCompletion: stoppedWithoutCompletion
+            )
+        }
+        return nil
+    }
+
     private func loopExitTurn(for invocationID: UUID, in archive: AgentWorkflowArchive) -> PluginWorkflowTurn? {
         guard
             let invocation = archive.runs.lazy.flatMap(\.invocations).first(where: { $0.id == invocationID }),
@@ -522,6 +603,8 @@ package actor AgentWorkflowAgentService {
                 "completionRequested": .bool(invocation.stepTurn?.completionRequested == true),
                 "finishRequested": .bool(run.finishRequest?.invocationID == id),
                 "loopExitRequested": .bool(run.loopExitRequest?.invocationID == id),
+                "loopReentryRequested": .bool(invocation.acceptanceDecision?.outcome == .returnToLoop),
+                "acceptanceDecision": invocation.acceptanceDecision.map { .string($0.outcome.rawValue) } ?? .null,
                 "automaticResumeAttempted": .bool(invocation.automaticResumeAttempted == true),
                 "backgroundReplyReceived": .bool(backgroundTurn != nil),
                 "backgroundTurnId": backgroundTurn.map { .string($0.nativeTurnID) } ?? .null,
@@ -532,19 +615,18 @@ package actor AgentWorkflowAgentService {
         } catch { return denied(request.id, error.localizedDescription) }
     }
 
-    private func commandArchive(peer: PluginIngressPeer) async throws -> AgentWorkflowArchive {
-        try await commandArchives(peer: peer).current
-    }
-
-    private func commandArchives(peer: PluginIngressPeer) async throws -> (initial: AgentWorkflowArchive, current: AgentWorkflowArchive) {
-        let initial = try await store.snapshot()
+    private func commandArchive(
+        peer: PluginIngressPeer,
+        initial preloaded: AgentWorkflowArchive? = nil
+    ) async throws -> AgentWorkflowArchive {
+        let initial = if let preloaded { preloaded } else { try await store.snapshot() }
         if initial.instances.contains(where: { peer.contains(processID: $0.processID, runtimeID: $0.processRuntimeID) }) {
-            return (initial, initial)
+            return initial
         }
         // A replacement process still needs discovery. Existing callers are
         // inspected below without waiting for unrelated directory entries.
         try await refreshInstances()
-        return try (initial, await store.snapshot())
+        return try await store.snapshot()
     }
 
     private func attachments(_ request: JSONRPCRequest, peer: PluginIngressPeer?) async -> JSONRPCResponse {
@@ -585,7 +667,7 @@ package actor AgentWorkflowAgentService {
                 ) {
                 guard
                     let live = try await inspectOwnedInstance(delegatedOwned.instance),
-                    live.matchesProcess(delegatedOwned.instance) || live.matchesBinding(delegatedOwned.instance) else {
+                    matchesLiveDelegatedCaller(live: live, owned: delegatedOwned) else {
                     return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
                 }
                 let fetched = try await delegatedStore.delegatedAttachmentFiles(
@@ -596,7 +678,7 @@ package actor AgentWorkflowAgentService {
                 try await attachmentReader.validate(fetched)
                 guard
                     let current = try await inspectOwnedInstance(delegatedOwned.instance),
-                    current.matchesProcess(delegatedOwned.instance) || current.matchesBinding(delegatedOwned.instance) else {
+                    matchesLiveDelegatedCaller(live: current, owned: delegatedOwned) else {
                     return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
                 }
                 let authorized = try await delegatedStore.delegatedAttachmentFiles(
@@ -639,16 +721,29 @@ package actor AgentWorkflowAgentService {
 
     // MARK: - Participant-Host Delegated Command Verification
 
+    private func matchesLiveDelegatedCaller(
+        live: AgentWorkflowInstance,
+        owned: (invocation: DelegatedWorkflowInvocation, instance: AgentWorkflowInstance)
+    ) -> Bool {
+        let matchesInspected = live.matchesBinding(owned.instance)
+            || (owned.invocation.instance.conversationID.isEmpty && live.matchesProcess(owned.instance))
+        return matchesInspected
+            && AgentWorkflowDelegatedStore.matchesDelegatedCaller(bound: owned.invocation.instance, candidate: live)
+    }
+
     private func handleDelegatedCommand(
         request: JSONRPCRequest,
         invocationID: UUID,
+        initialInvocation: DelegatedWorkflowInvocation?,
         completesStep: Bool,
         exitsLoop: Bool,
+        returnsToLoop: Bool,
         reason: String,
         peer: PluginIngressPeer,
         catalogInstances: [AgentWorkflowInstance]
     ) async throws -> JSONRPCResponse? {
         guard let delegatedStore else { return nil }
+        try await synchronizeDelegatedEvents()
         guard let owned = try await delegatedStore.ownedInvocation(
             invocationID: invocationID,
             peer: peer,
@@ -656,25 +751,62 @@ package actor AgentWorkflowAgentService {
         ) else {
             return nil
         }
+        let capturedInvocation = initialInvocation ?? owned.invocation
+        let capturedTurnID = capturedInvocation.resultTurnID
+        let capturedTranscriptPath = capturedInvocation.resultTranscriptPath
+        let capturedStepTurn = capturedInvocation.stepTurn
         guard
             let live = try await inspectOwnedInstance(owned.instance),
-            live.matchesProcess(owned.instance) || live.matchesBinding(owned.instance) else {
+            matchesLiveDelegatedCaller(live: live, owned: owned) else {
             return denied(request.id, Self.invocationNotFoundOrUnownedMessage)
         }
-        if completesStep && owned.invocation.nodeCompletion == .replyEnded,
+        if completesStep && capturedInvocation.nodeCompletion == .replyEnded,
            try await delegatedStore.isInvocationLive(invocationID) {
             return JSONRPCResponse(id: request.id, result: [
-                "runId": .string(owned.invocation.runID.uuidString),
+                "runId": .string(capturedInvocation.runID.uuidString),
                 "invocationId": .string(invocationID.uuidString),
                 "status": .string("running"),
                 "message": .string("This step completes automatically when the reply ends; no explicit completion request is needed. The Host still verifies the final reply before handoff."),
             ])
         }
+        guard capturedInvocation.status == .running, let expectedResultTurnID = capturedTurnID, !expectedResultTurnID.isEmpty else {
+            throw AgentWorkflowError(
+                returnsToLoop
+                    ? "This step needs a current accepted Agent turn before it can return to the workflow loop."
+                    : "This step needs a current accepted Agent turn before it can be completed."
+            )
+        }
+        if capturedInvocation.nodeCompletion == .explicit || completesStep || returnsToLoop {
+            guard capturedInvocation.nodeCompletion == .explicit else {
+                throw AgentWorkflowError("This step does not accept explicit completion requests.")
+            }
+            guard
+                let step = capturedStepTurn,
+                !step.id.isEmpty,
+                !step.stopped || step.completionRequested else {
+                throw AgentWorkflowError(
+                    returnsToLoop
+                        ? "This step needs a current accepted Agent turn before it can return to the workflow loop."
+                        : "This step needs a current accepted Agent turn before it can be completed."
+                )
+            }
+        } else if let step = capturedStepTurn {
+            guard !step.stopped || step.completionRequested else {
+                throw AgentWorkflowError("This step needs a current accepted Agent turn before it can be completed.")
+            }
+        }
+        // Drain any ingress frames acknowledged during `refreshInstances` / `inspectOwnedInstance`
+        // so a newer turn started mid-verification rejects this stale command cleanly.
+        try await synchronizeDelegatedEvents()
         let updated = try await delegatedStore.requestCompletionOrFinish(
             invocationID: invocationID,
             instance: live,
+            expectedResultTurnID: expectedResultTurnID,
+            expectedTranscriptPath: capturedTranscriptPath,
+            expectedStepTurnID: capturedStepTurn?.id,
             completesStep: completesStep,
             exitsLoop: exitsLoop,
+            returnsToLoop: returnsToLoop,
             reason: reason
         )
         return JSONRPCResponse(id: request.id, result: [
@@ -683,6 +815,8 @@ package actor AgentWorkflowAgentService {
             "status": .string(updated.status.rawValue),
             "message": .string(completesStep
                 ? "Step completion saved. Provide this turn's final result; downstream handoff waits for verification and an unpaused workflow."
+                : returnsToLoop
+                ? "Return-to-loop saved. Provide this turn's structured failure report; handoff back to the loop triage step waits for verification and an unpaused workflow."
                 : exitsLoop
                 ? "Loop exit saved. Provide this turn's final result; the after-loop step waits for verification and an unpaused workflow."
                 : "Finish request saved. The workflow will complete after the Host verifies this turn's final result."),
@@ -696,6 +830,7 @@ package actor AgentWorkflowAgentService {
         catalogInstances: [AgentWorkflowInstance]
     ) async throws -> JSONRPCResponse? {
         guard let delegatedStore else { return nil }
+        try await synchronizeDelegatedEvents()
         guard let owned = try await delegatedStore.ownedInvocation(
             invocationID: invocationID,
             peer: peer,
@@ -705,7 +840,7 @@ package actor AgentWorkflowAgentService {
         }
         guard
             let live = try await inspectOwnedInstance(owned.instance),
-            live.matchesProcess(owned.instance) || live.matchesBinding(owned.instance) else {
+            matchesLiveDelegatedCaller(live: live, owned: owned) else {
             return denied(requestID, Self.invocationNotFoundOrUnownedMessage)
         }
         let invocation = owned.invocation
@@ -722,6 +857,8 @@ package actor AgentWorkflowAgentService {
             "completionRequested": .bool(invocation.stepTurn?.completionRequested == true),
             "finishRequested": .bool(invocation.finishRequest != nil),
             "loopExitRequested": .bool(invocation.loopExitRequest != nil),
+            "loopReentryRequested": .bool(invocation.acceptanceDecision?.outcome == .returnToLoop),
+            "acceptanceDecision": invocation.acceptanceDecision.map { .string($0.outcome.rawValue) } ?? .null,
             "automaticResumeAttempted": .bool(false),
             "backgroundReplyReceived": .bool(false),
             "backgroundTurnId": .null,

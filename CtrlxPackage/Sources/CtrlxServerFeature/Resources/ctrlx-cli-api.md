@@ -1042,10 +1042,10 @@ Vocabulary changes require a verified built-in Orbiter result. The direct
 | `agents restore/open` | `orbie.agents.restore/open` | `id` |
 | `agents stop-waiting` | `orbie.agents.stopWaiting` | Same scope as receipt. Stops observation only |
 | `workflows list` | `orbie.workflows.list` | `query`, `limit`, `offset`, `since`, `tag`. Returns user-saved definitions followed by the 8 read-only built-in preset configurations (`isBuiltIn: true`, `scenarioID`) |
-| `workflows show/run` | `orbie.workflows.show/run` | `id` (saved or built-in definition / run respectively). `run` returns round-1 pre-loop baseline results and final-round results with `nodeID`, `nodeName`, `roleName` and `round` |
+| `workflows show/run` | `orbie.workflows.show/run` | `id` (saved or built-in definition / run respectively). `show` accepts optional built-in preset options (`commit`, `acceptance`, `publish`, `requiresArtifacts` or `presetOptions`) to inspect expanded roles (including deterministic QA role ID) before starting. `run` returns round-1 pre-loop baseline results and final-round results with `nodeID`, `nodeName`, `roleName` and `round` |
 | `workflows runs` | `orbie.workflows.runs` | optional definition `id`, `roomID` (`--room-id`), `query`, `limit`, `offset`, `since` |
 | `workflows validate/save` | `orbie.workflows.validate/save` | `definition` JSON (Room-agnostic, supports optional workflow-level `workingDirectory`); save accepts expected `revision` and optional boolean `clearWorkingDirectory` (`--clear-working-directory`). Rejects built-in preset IDs/`isBuiltIn: true` and `agentLaunchSpecs` resolving to Orbie's role directory |
-| `workflows start` | `orbie.workflows.start` | definition `id`, `revision`, `requestID`, `expiresAt` (ISO-8601), required `roomID` (`--room-id`) owning the run, optional `initialInput`, `roleBindings`, `roleLaunchSpecs` (supports Fresh/Fork mode and `autoRecycle`), `notify`, and built-in preset options `commit` (`--commit`), `publish` (`--publish`), `requiresArtifacts` (`--no-artifacts`). All participating Agents must belong to the Room and share the same working directory on each Host. New starts reject `agentLaunchSpecs`/`roleLaunchSpecs` whose final directory resolves to Orbie's role directory (existing `requestID` retries remain idempotent) |
+| `workflows start` | `orbie.workflows.start` | definition `id`, `revision`, `requestID`, `expiresAt` (ISO-8601), required `roomID` (`--room-id`) owning the run, optional `initialInput`, `roleBindings`, `roleLaunchSpecs` (supports Fresh/Fork mode and `autoRecycle`), `notify`, and built-in preset options `commit` (`--commit`), `acceptance` (`--acceptance`, adds QA role + Design/Verify test cases + `return-to-loop` on development presets), `publish` (`--publish`), `requiresArtifacts` (`--no-artifacts`). All participating Agents must belong to the Room and share the same working directory on each Host. New starts reject `agentLaunchSpecs`/`roleLaunchSpecs` whose final directory resolves to Orbie's role directory (existing `requestID` retries remain idempotent) |
 | `workflows pause/end` | `orbie.workflows.pause/end` | run `id`, `revision` |
 | `workflows resume` | `orbie.workflows.resume` | run `id`, `revision`, optional `expiresAt` |
 
@@ -1339,7 +1339,7 @@ than client-supplied flags or environment variables:
   `orbiter list/show/history`, `files list/info/read/search`, `resources list`,
   `host.dashboard`, `pairing.status`, `license.status`, `feishu.status`, and read streams.
 - **Tier 1 (Authenticated Self-Agent)**: Kernel ancestry matches a single live managed
-  Agent instance (`agent current/receipt/fork`, `workflow status/attachments/complete-step/exit-loop/finish`,
+  Agent instance (`agent current/receipt/fork`, `workflow status/attachments/complete-step/exit-loop/return-to-loop/finish`,
   `context read`, `browser`, `ios`, and self-pane `agent model set` / `agent.title.sync`).
 - **Tier 2 (Authenticated Main Orbie)**: `orbie.*` commands verified against the enabled
   main Orbie process and active native conversation (including `orbie workflows invocations`,
@@ -1410,7 +1410,7 @@ local Mac App's authenticated E2EE `ViewerConnection` (`CLIRemoteHostBridge`):
   `current-room`, `set-env`, `set-layout`, `set-progress`, `doctor`, `cache`, `relay`,
   `plugin`, `agent-plugin`, `agent current/receipt/fork/run`, `account`, `vault`, `build`, `context`, `apply`, `edit`,
   `notify`, `find-emoji`, `hosts list/workspace/reconnect`, `app update`, `pairing`,
-  `license`, `feishu`, `events`, `wait`, `stream`, `orbie`, Tier 1 `workflow status/attachments/complete-step/exit-loop/finish`)
+  `license`, `feishu`, `events`, `wait`, `stream`, `orbie`, Tier 1 `workflow status/attachments/complete-step/exit-loop/return-to-loop/finish`)
   reject `--host` client-side before opening a socket connection.
 
 ### Local Offline Account & Vault Commands (`account`, `vault`, `agent run`)

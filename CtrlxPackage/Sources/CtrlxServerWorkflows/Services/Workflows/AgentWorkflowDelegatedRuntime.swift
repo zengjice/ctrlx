@@ -1072,17 +1072,127 @@ package actor AgentWorkflowDelegatedRuntime {
         }
     }
 
+    private static func catalogProvesDifferentCaller(
+        _ catalog: [AgentWorkflowInstance],
+        peer: PluginIngressPeer,
+        event: PluginEvent
+    ) -> Bool {
+        catalog.contains { entry in
+            guard peer.contains(processID: entry.processID, runtimeID: entry.processRuntimeID) else {
+                return false
+            }
+            if entry.pluginID != event.pluginID { return true }
+            if let pane = event.tmuxPane, !pane.isEmpty, entry.paneID != pane { return true }
+            return !entry.conversationID.isEmpty && entry.conversationID != event.sessionID
+        }
+    }
+
+    /// Records an unconfirmed `.submitted` event routed by `PluginEventDispatcher`
+    /// when pane/process binding was not yet settled (`withCurrentEvent == false`),
+    /// preventing a later delegated command from binding onto the superseded earlier turn.
+    package func receiveUnconfirmedSubmission(_ event: PluginEvent, peer: PluginIngressPeer) async {
+        guard
+            let workflow = event.workflow,
+            workflow.kind == .submitted,
+            !workflow.nativeTurnID.isEmpty else {
+            return
+        }
+        let turn = PluginWorkflowTurn(nativeTurnID: workflow.nativeTurnID, transcriptPath: workflow.transcriptPath)
+        let targetInvocationID: UUID?
+        if let direct = try? await delegatedStore.matchingActiveInvocation(
+            pluginID: event.pluginID,
+            paneID: event.tmuxPane,
+            sessionID: event.sessionID,
+            peer: peer
+        ) {
+            targetInvocationID = direct.invocationID
+        } else if !event.sessionID.isEmpty {
+            targetInvocationID = try? await delegatedStore.liveConversationInvocationID(
+                pluginID: event.pluginID,
+                paneID: event.tmuxPane,
+                sessionID: event.sessionID
+            )
+        } else {
+            targetInvocationID = nil
+        }
+        guard let targetInvocationID else { return }
+        if let catalog = try? await refreshCatalog(),
+           Self.catalogProvesDifferentCaller(catalog, peer: peer, event: event) {
+            return
+        }
+        await delegatedStore.recordUnconfirmedSubmission(invocationID: targetInvocationID, turn: turn)
+    }
+
     /// Processes native plugin events from local Agents on this Participant Host.
     /// Returns `true` when the event matched an active delegated invocation.
     @discardableResult
     package func receivePluginEvent(_ event: PluginEvent, peer: PluginIngressPeer) async -> Bool {
-        guard
-            let invocation = try? await delegatedStore.matchingActiveInvocation(
-                pluginID: event.pluginID,
-                paneID: event.tmuxPane,
-                sessionID: event.sessionID,
-                peer: peer
-            ) else {
+        let submittedTurn: PluginWorkflowTurn? = if let workflow = event.workflow, workflow.kind == .submitted, !workflow.nativeTurnID.isEmpty {
+            .init(nativeTurnID: workflow.nativeTurnID, transcriptPath: workflow.transcriptPath)
+        } else {
+            nil
+        }
+        var matchedInvocation = try? await delegatedStore.matchingActiveInvocation(
+            pluginID: event.pluginID,
+            paneID: event.tmuxPane,
+            sessionID: event.sessionID,
+            peer: peer
+        )
+        if matchedInvocation == nil,
+           !event.sessionID.isEmpty,
+           let liveConversationID = try? await delegatedStore.liveConversationInvocationID(
+               pluginID: event.pluginID,
+               paneID: event.tmuxPane,
+               sessionID: event.sessionID
+           ) {
+            do {
+                let catalog = try await refreshCatalog()
+                if let candidate = try await delegatedStore.matchingActiveResumedInvocation(
+                    pluginID: event.pluginID,
+                    paneID: event.tmuxPane,
+                    sessionID: event.sessionID,
+                    peer: peer,
+                    catalogInstances: catalog
+                ) {
+                    do {
+                        let live = try await inspectForFollowUp(candidate.instance)
+                        if live.matchesBinding(candidate.instance),
+                           AgentWorkflowDelegatedStore.matchesDelegatedCaller(bound: candidate.invocation.instance, candidate: live),
+                           candidate.invocation.instance.matchesConversation(live) {
+                            matchedInvocation = try await delegatedStore.rebindResumedInstance(
+                                invocationID: candidate.invocation.invocationID,
+                                instance: live
+                            )
+                        } else if let submittedTurn,
+                                  live.conversationID.isEmpty || live.conversationID == candidate.invocation.instance.conversationID {
+                            await delegatedStore.recordUnconfirmedSubmission(
+                                invocationID: candidate.invocation.invocationID,
+                                turn: submittedTurn
+                            )
+                        }
+                    } catch {
+                        if let submittedTurn {
+                            await delegatedStore.recordUnconfirmedSubmission(
+                                invocationID: candidate.invocation.invocationID,
+                                turn: submittedTurn
+                            )
+                        }
+                    }
+                } else if let submittedTurn {
+                    // Catalog refresh succeeded without a bound resumed candidate (e.g. `[]`
+                    // or empty `conversationID`). Fail closed unless the catalog positively
+                    // proves `peer` belongs to a different non-empty conversation, plugin, or pane.
+                    if !Self.catalogProvesDifferentCaller(catalog, peer: peer, event: event) {
+                        await delegatedStore.recordUnconfirmedSubmission(invocationID: liveConversationID, turn: submittedTurn)
+                    }
+                }
+            } catch {
+                if let submittedTurn {
+                    await delegatedStore.recordUnconfirmedSubmission(invocationID: liveConversationID, turn: submittedTurn)
+                }
+            }
+        }
+        guard let invocation = matchedInvocation else {
             return false
         }
         if event.state?.openForm != nil {
@@ -1095,13 +1205,22 @@ package actor AgentWorkflowDelegatedRuntime {
         switch workflowEvent.kind {
         case .submitted:
             let prompt = workflowEvent.text.isEmpty ? invocation.submissionText() : workflowEvent.text
-            _ = try? await delegatedStore.accept(
-                invocationID: invocation.invocationID,
-                turnID: turnID,
-                transcriptPath: transcriptPath,
-                conversationID: event.sessionID,
-                prompt: prompt
-            )
+            do {
+                _ = try await delegatedStore.accept(
+                    invocationID: invocation.invocationID,
+                    turnID: turnID,
+                    transcriptPath: transcriptPath,
+                    conversationID: event.sessionID,
+                    prompt: prompt
+                )
+            } catch {
+                if let submittedTurn {
+                    await delegatedStore.recordUnconfirmedSubmission(
+                        invocationID: invocation.invocationID,
+                        turn: submittedTurn
+                    )
+                }
+            }
             return true
 
         case .failed:

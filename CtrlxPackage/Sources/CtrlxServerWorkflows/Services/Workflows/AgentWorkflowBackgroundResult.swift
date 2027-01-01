@@ -106,7 +106,11 @@ extension AgentWorkflowResultRecovery {
         let completion = resolved.event
         let backgroundWriter = resolved.writer ?? original
         let requiresApproval = run.definition.requiresApproval(call.nodeID)
+        let requiresAcceptanceDecision = run.definition.isLoopReentrySource(call.nodeID)
         let completionNotRequested = node.completion == .explicit && call.stepTurn?.completionRequested != true
+        if requiresAcceptanceDecision, call.acceptanceDecision == nil || completionNotRequested {
+            throw AgentWorkflowError("Acceptance verification requires an explicit pass (complete-step) or failure (return-to-loop) decision from the QA Agent before a saved background reply can be adopted.")
+        }
         if requiresApproval, completionNotRequested {
             throw AgentWorkflowError("Protected approval actions require an explicit completion request from the Agent before their saved reply can be adopted.")
         }

@@ -887,6 +887,7 @@ package actor AgentWorkflowService {
                     run.definition.requiresApproval(invocation.nodeID)
                     || run.status == .finishing
                     || invocation.stepTurn?.completionRequested == true
+                    || invocation.acceptanceDecision != nil
                     || run.finishRequest?.invocationID == invocation.id
                     || run.loopExitRequest?.invocationID == invocation.id
                 let maxCheckIns = configuration.effectiveMaxCheckIns
@@ -2039,6 +2040,27 @@ package actor AgentWorkflowService {
                         guard let remotePeerClient else {
                             throw AgentWorkflowStartRejection("Cross-Host Room workflow execution is unavailable on this Coordinator Host.")
                         }
+                        if let reentryNodeID = definition.loopReentrySourceNodeID,
+                           let qaRoleID = definition.nodes.first(where: { $0.id == reentryNodeID })?.agentInstanceID {
+                            let qaHostID: UUID? = if let spec = definition.agentLaunchSpecs?[qaRoleID] {
+                                spec.hostID ?? store.hostID
+                            } else if let target = definition.agentTargets?[qaRoleID] {
+                                target.hostID
+                            } else {
+                                nil
+                            }
+                            if let qaHostID, qaHostID != store.hostID {
+                                do {
+                                    try await remotePeerClient.validateAcceptanceSupport(qaHostID)
+                                } catch is CancellationError {
+                                    throw CancellationError()
+                                } catch let rejection as AgentWorkflowStartRejection {
+                                    throw rejection
+                                } catch {
+                                    throw AgentWorkflowStartRejection(error.localizedDescription)
+                                }
+                            }
+                        }
                         for remoteHostID in remoteHostIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
                             let response: RemoteWorkflowResponse
                             do {
@@ -3027,6 +3049,19 @@ package actor AgentWorkflowService {
                 if let remoteStepTurn = remoteSnapshot.stepTurn {
                     let currentStep = execution.run.invocations.first(where: { $0.id == invocation.id })?.stepTurn
                     if currentStep?.id != remoteStepTurn.id || currentStep?.transcriptPath != remoteStepTurn.transcriptPath {
+                        // R3: If Participant interrupted T1 and advanced to a distinct new turn T2
+                        // (even if the intermediate `.uncertain` poll was coalesced), clear the
+                        // superseded turn's completion/decision flags before observing T2.
+                        if
+                            let currentStep,
+                            !remoteStepTurn.id.isEmpty,
+                            currentStep.id != remoteStepTurn.id,
+                            currentStep.completionRequested
+                                || execution.run.invocations.first(where: { $0.id == invocation.id })?.acceptanceDecision != nil
+                                || execution.run.finishRequest?.invocationID == invocation.id
+                                || execution.run.loopExitRequest?.invocationID == invocation.id {
+                            execution.revokeRemoteStepCompletion(invocationID: invocation.id)
+                        }
                         var turnToObserve = remoteStepTurn
                         turnToObserve.completionRequested = false
                         turnToObserve.stopped = false
@@ -3049,7 +3084,40 @@ package actor AgentWorkflowService {
                     execution.run.invocations.first(where: { $0.id == invocation.id })?.hasAskedQuestion != true {
                     execution.recordQuestion(instance: refreshedInstance)
                 }
-                if
+                let isAcceptanceVerificationStep = execution.run.definition.isLoopReentrySource(currentCall.nodeID)
+                var acceptanceSyncFailure: String?
+                if isAcceptanceVerificationStep {
+                    if let remoteDecision = remoteSnapshot.acceptanceDecision {
+                        let existingDecision = execution.run.invocations.first(where: { $0.id == invocation.id })?.acceptanceDecision
+                        if existingDecision != remoteDecision {
+                            let turnID = remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID
+                            do {
+                                switch remoteDecision.outcome {
+                                case .passed:
+                                    try execution.requestStepCompletion(
+                                        invocationID: invocation.id,
+                                        instance: refreshedInstance,
+                                        turnID: turnID,
+                                        now: remoteDecision.decidedAt
+                                    )
+                                case .returnToLoop:
+                                    try execution.requestLoopReentry(
+                                        invocationID: invocation.id,
+                                        instance: refreshedInstance,
+                                        turnID: turnID,
+                                        reason: remoteDecision.reason ?? "",
+                                        now: remoteDecision.decidedAt
+                                    )
+                                }
+                            } catch {
+                                acceptanceSyncFailure = error.localizedDescription
+                                onFailure("Remote acceptance decision sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
+                            }
+                        }
+                    } else if remoteSnapshot.status == .succeeded {
+                        acceptanceSyncFailure = "Remote Participant Host reported acceptance verification finished without a verified pass or return-to-loop decision. Update CtrlX on that Host or inspect the QA tab before continuing; nothing was delivered."
+                    }
+                } else if
                     remoteSnapshot.stepTurn?.completionRequested == true,
                     execution.run.invocations.first(where: { $0.id == invocation.id })?.stepTurn?.completionRequested != true {
                     do {
@@ -3098,7 +3166,18 @@ package actor AgentWorkflowService {
                         onFailure("Remote step stop sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
                     }
                 }
-                if remoteSnapshot.status == .succeeded, let text = finalResultText {
+                if let acceptanceSyncFailure {
+                    let latestCall = execution.run.invocations.first(where: { $0.id == invocation.id })
+                    if latestCall?.status == .running {
+                        let turnID = remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID ?? latestCall?.resultTurnID
+                        execution.waitForResult(invocationID: invocation.id, turnID: turnID, reason: acceptanceSyncFailure)
+                        if execution.run.invocations.first(where: { $0.id == invocation.id })?.status != .uncertain {
+                            execution.pause(reason: acceptanceSyncFailure)
+                        }
+                    } else {
+                        execution.pause(reason: acceptanceSyncFailure)
+                    }
+                } else if remoteSnapshot.status == .succeeded, let text = finalResultText {
                     let turnID = remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID ?? "remote-turn"
                     let result = AgentWorkflowResult(
                         invocationID: invocation.id,
@@ -3111,6 +3190,9 @@ package actor AgentWorkflowService {
                         _ = try execution.succeed(result, instance: refreshedInstance, now: now())
                     } catch {
                         onFailure("Remote success sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
+                        if isAcceptanceVerificationStep {
+                            execution.pause(reason: error.localizedDescription)
+                        }
                     }
                 } else if remoteSnapshot.status == .failed {
                     let reason = remoteSnapshot.issue ?? "Remote Participant Host Agent failed."
@@ -3129,6 +3211,13 @@ package actor AgentWorkflowService {
                         execution.pause(reason: reason)
                     }
                 } else if remoteSnapshot.status == .uncertain {
+                    if
+                        remoteSnapshot.stepTurn?.completionRequested != true,
+                        remoteSnapshot.acceptanceDecision == nil,
+                        remoteSnapshot.finishRequest == nil,
+                        remoteSnapshot.loopExitRequest == nil {
+                        execution.revokeRemoteStepCompletion(invocationID: invocation.id)
+                    }
                     let latestCall = execution.run.invocations.first(where: { $0.id == invocation.id })
                     if latestCall?.status != .uncertain {
                         let reason = remoteSnapshot.issue ?? "Remote Participant Host step became uncertain. Inspect the Agent terminal before continuing."
@@ -3168,7 +3257,10 @@ package actor AgentWorkflowService {
             case .running, .succeeded:
                 let latestStatus = updatedRun.invocations.first(where: { $0.id == invocation.id })?.status
                 if latestStatus == .uncertain {
-                    return .unrecoverable("\(bound.displayName): Could not reconcile remote step state after Host restart. Inspect its terminal before continuing.")
+                    return .unrecoverable(updatedRun.issue ?? "\(bound.displayName): Could not reconcile remote step state after Host restart. Inspect its terminal before continuing.")
+                }
+                if remoteSnapshot.status == .succeeded, updatedRun.status == .paused, latestStatus != .succeeded {
+                    return .unrecoverable(updatedRun.issue ?? "\(bound.displayName): Could not verify remote step completion. Inspect its terminal before continuing.")
                 }
             case .pending, .cancelled:
                 break
@@ -3580,8 +3672,9 @@ package actor AgentWorkflowService {
         }
         guard
             original.finishRequest?.invocationID != call.id,
-            original.loopExitRequest?.invocationID != call.id else {
-            throw AgentWorkflowError("This step already requested workflow completion or loop exit. Pause the workflow to review its saved reply instead.")
+            original.loopExitRequest?.invocationID != call.id,
+            call.acceptanceDecision == nil else {
+            throw AgentWorkflowError("This step already requested workflow completion, loop exit, or loop return. Pause the workflow to review its saved reply instead.")
         }
         guard call.hasAskedQuestion != true else {
             throw AgentWorkflowError("Answer the Agent's open question in its tab instead.")
@@ -3629,6 +3722,7 @@ package actor AgentWorkflowService {
             !latest.hasPendingFinalCompletion(for: active),
             current.finishRequest?.invocationID != active.id,
             current.loopExitRequest?.invocationID != active.id,
+            active.acceptanceDecision == nil,
             active.resultTurnID == expectedTurn.resultTurnID,
             active.resultTranscriptPath == expectedTurn.transcriptPath,
             activeReceipt?.completionHookStartedAt == expectedTurn.completionHookStartedAt,
@@ -3819,7 +3913,8 @@ package actor AgentWorkflowService {
             if let backgroundRecovery {
                 let status = await backgroundRecovery.backgroundReplyStatus(for: call, in: current, receipt: receipt, turn: bgTurn, bound: original, archive: archive)
                 switch status {
-                case .provenSuperseded:
+                case .provenSuperseded,
+                     .unadoptableRequiresRetry:
                     allowSupersededBackgroundTurn = true
                 case .liveBackgroundWorkActive:
                     throw AgentWorkflowError("This step still has active background work in progress. Wait for it to finish or stop the background task before marking it for retry.")
@@ -4075,6 +4170,8 @@ package actor AgentWorkflowService {
                 )
             case .verifiable:
                 throw AgentWorkflowError("\(name): The original background task has no verified completion. Open this run's details to review its saved reply. Nothing was resent.")
+            case .unadoptableRequiresRetry:
+                throw AgentWorkflowError("\(name): This acceptance verification step stopped without a verified pass or return-to-loop decision, so its saved reply cannot be adopted. Mark this step for retry to rerun verification, or inspect its terminal; nothing was resent.")
             case .temporarilyUnreviewable:
                 let owner = receipt.resolvedCompletionEvidence(for: turn)?.writer ?? bound
                 let processesExited = backgroundRecovery.originalProcessHasExited(bound) && backgroundRecovery.originalProcessHasExited(owner)

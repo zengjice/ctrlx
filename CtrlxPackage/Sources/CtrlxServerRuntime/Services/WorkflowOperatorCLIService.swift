@@ -89,6 +89,7 @@
             supportsDirectoryGuard: Bool = true,
             supportsRoomWorkflows: Bool = true,
             supportsWorkflowEnhancements: Bool = true,
+            supportsWorkflowAcceptance: Bool = true,
             supportsRequiredStartRoomID: Bool = true,
             remoteHomeDirectory: String? = nil,
             openAttachmentStream: @escaping (String, Int) throws -> FilesCLIService.UploadStream = FilesCLIService.openRegularUploadStream
@@ -106,6 +107,7 @@
                     supportsDirectoryGuard: supportsDirectoryGuard,
                     supportsRoomWorkflows: supportsRoomWorkflows,
                     supportsWorkflowEnhancements: supportsWorkflowEnhancements,
+                    supportsWorkflowAcceptance: supportsWorkflowAcceptance,
                     supportsRequiredStartRoomID: supportsRequiredStartRoomID,
                     remoteHomeDirectory: remoteHomeDirectory,
                     openAttachmentStream: openAttachmentStream
@@ -140,6 +142,7 @@
             supportsDirectoryGuard: Bool,
             supportsRoomWorkflows: Bool,
             supportsWorkflowEnhancements: Bool,
+            supportsWorkflowAcceptance: Bool,
             supportsRequiredStartRoomID: Bool,
             remoteHomeDirectory: String?,
             openAttachmentStream: (String, Int) throws -> FilesCLIService.UploadStream
@@ -147,6 +150,7 @@
             let p = request.params
             let roomVersion: Int? = supportsRoomWorkflows ? AgentWorkflowWire.roomWorkflowVersion : nil
             let enhancementsVersion: Int? = supportsWorkflowEnhancements ? AgentWorkflowWire.enhancementsVersion : nil
+            let acceptanceVersion: Int? = supportsWorkflowAcceptance ? AgentWorkflowWire.acceptanceVersion : nil
 
             func send(
                 _ operation: ManageAgentWorkflows.Operation,
@@ -158,10 +162,54 @@
                         operation,
                         expectedHostID: expectedHostID,
                         roomWorkflowVersion: roomVersion,
-                        workflowEnhancementsVersion: enhancementsVersion
+                        workflowEnhancementsVersion: enhancementsVersion,
+                        workflowAcceptanceVersion: acceptanceVersion
                     ),
                     operatorName
                 )
+            }
+
+            func parsePresetOptions() throws -> AgentWorkflowPresetOptions? {
+                let topLevelKeys = ["commit", "acceptance", "publish", "requires_artifacts"]
+                let hasTopLevelFlags = topLevelKeys.contains { p[$0] != nil && p[$0] != .null }
+                if let rawPresetOptions = p["preset_options"], rawPresetOptions != .null {
+                    if hasTopLevelFlags {
+                        throw APIError.invalidParams("Pass either preset_options or top-level preset option flags (commit, acceptance, publish, requires_artifacts), not both.")
+                    }
+                    let decoded = try rawPresetOptions.decode(AgentWorkflowPresetOptions.self)
+                    return decoded.isEmpty ? nil : decoded
+                }
+                let commitOpt: Bool? = if let raw = p["commit"], raw != .null {
+                    try {
+                        guard let v = raw.boolValue else { throw APIError.invalidParams("commit must be a boolean.") }
+                        return v
+                    }()
+                } else { nil }
+                let acceptanceOpt: Bool? = if let raw = p["acceptance"], raw != .null {
+                    try {
+                        guard let v = raw.boolValue else { throw APIError.invalidParams("acceptance must be a boolean.") }
+                        return v
+                    }()
+                } else { nil }
+                let publishOpt: Bool? = if let raw = p["publish"], raw != .null {
+                    try {
+                        guard let v = raw.boolValue else { throw APIError.invalidParams("publish must be a boolean.") }
+                        return v
+                    }()
+                } else { nil }
+                let artifactsOpt: Bool? = if let raw = p["requires_artifacts"], raw != .null {
+                    try {
+                        guard let v = raw.boolValue else { throw APIError.invalidParams("requires_artifacts must be a boolean.") }
+                        return v
+                    }()
+                } else { nil }
+                let built = AgentWorkflowPresetOptions(
+                    commit: commitOpt,
+                    acceptance: acceptanceOpt,
+                    publish: publishOpt,
+                    requiresArtifacts: artifactsOpt
+                )
+                return built.isEmpty ? nil : built
             }
 
             func expectedMutationHostID() async throws -> UUID {
@@ -241,7 +289,37 @@
 
             case "workflow.show":
                 let id = try requireUUID(p, "id")
-                let response = try await send(.definition(id))
+                let presetOptions = try parsePresetOptions()
+                if presetOptions?.acceptance == true, !supportsWorkflowAcceptance {
+                    let target = hostLabel ?? "remote Host"
+                    throw CLIRemoteHostBridge.BridgeError(
+                        code: "unsupported_on_remote_host",
+                        message: "Workflow acceptance testing is not supported by '\(target)'. Update CtrlX on that Mac."
+                    )
+                }
+                if presetOptions != nil, !supportsWorkflowEnhancements {
+                    let target = hostLabel ?? "remote Host"
+                    throw CLIRemoteHostBridge.BridgeError(
+                        code: "unsupported_on_remote_host",
+                        message: "Built-in workflow preset options are not supported by '\(target)'. Update CtrlX on that Mac."
+                    )
+                }
+                var response = try await send(.definition(id))
+                if let presetOptions, let saved = response.definition {
+                    guard saved.isReadOnlyBuiltIn, let scenario = saved.builtInScenario else {
+                        throw APIError.invalidParams("Preset options are only supported for built-in workflow presets.")
+                    }
+                    if presetOptions.acceptance == true, saved.revision < 9 {
+                        let target = hostLabel ?? "remote Host"
+                        throw CLIRemoteHostBridge.BridgeError(
+                            code: "unsupported_on_remote_host",
+                            message: "Workflow acceptance testing is not supported by '\(target)'. Update CtrlX on that Mac."
+                        )
+                    }
+                    var expanded = try scenario.builtInDefinition(hostID: saved.hostID, options: presetOptions)
+                    expanded.revision = saved.revision
+                    response.definition = expanded
+                }
                 return try encodeResponse(response)
 
             case "workflow.runs":
@@ -467,42 +545,20 @@
                     }
                 }
                 let allowDirectoryMismatch: Bool? = nil
-                let presetOptions: AgentWorkflowPresetOptions?
-                if let rawPresetOptions = p["preset_options"], rawPresetOptions != .null {
-                    let decoded = try rawPresetOptions.decode(AgentWorkflowPresetOptions.self)
-                    presetOptions = decoded.isEmpty ? nil : decoded
-                } else {
-                    let commitOpt: Bool? = if let raw = p["commit"], raw != .null {
-                        try {
-                            guard let v = raw.boolValue else { throw APIError.invalidParams("commit must be a boolean.") }
-                            return v
-                        }()
-                    } else { nil }
-                    let publishOpt: Bool? = if let raw = p["publish"], raw != .null {
-                        try {
-                            guard let v = raw.boolValue else { throw APIError.invalidParams("publish must be a boolean.") }
-                            return v
-                        }()
-                    } else { nil }
-                    let artifactsOpt: Bool? = if let raw = p["requires_artifacts"], raw != .null {
-                        try {
-                            guard let v = raw.boolValue else { throw APIError.invalidParams("requires_artifacts must be a boolean.") }
-                            return v
-                        }()
-                    } else { nil }
-                    let built = AgentWorkflowPresetOptions(
-                        commit: commitOpt,
-                        publish: publishOpt,
-                        requiresArtifacts: artifactsOpt
-                    )
-                    presetOptions = built.isEmpty ? nil : built
-                }
+                let presetOptions = try parsePresetOptions()
                 let startRoomID = try optionalUUID(p, "room_id")
                 if startRoomID != nil, !supportsRoomWorkflows || !supportsWorkflowEnhancements {
                     let target = hostLabel ?? "remote Host"
                     throw CLIRemoteHostBridge.BridgeError(
                         code: "unsupported_on_remote_host",
                         message: "Start-time --room-id is not supported by '\(target)'. Update CtrlX on that Mac."
+                    )
+                }
+                if presetOptions?.acceptance == true, !supportsWorkflowAcceptance {
+                    let target = hostLabel ?? "remote Host"
+                    throw CLIRemoteHostBridge.BridgeError(
+                        code: "unsupported_on_remote_host",
+                        message: "Workflow acceptance testing is not supported by '\(target)'. Update CtrlX on that Mac."
                     )
                 }
                 if presetOptions != nil, !supportsWorkflowEnhancements {
@@ -626,7 +682,17 @@
                             }
                         }
                         if let savedDef, savedDef.revision == revision {
-                            let effective = try savedDef.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs, allowsCrossHost: true)
+                            let baseDef: AgentWorkflowDefinition
+                            if savedDef.isReadOnlyBuiltIn, let scenario = savedDef.builtInScenario {
+                                var expanded = try scenario.builtInDefinition(hostID: savedDef.hostID, options: presetOptions)
+                                expanded.revision = savedDef.revision
+                                baseDef = expanded
+                            } else if let presetOptions, !presetOptions.isEmpty {
+                                throw APIError.invalidParams("Preset options are only supported for built-in workflow presets.")
+                            } else {
+                                baseDef = savedDef
+                            }
+                            let effective = try baseDef.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs, allowsCrossHost: true)
                             let needsDirectoryCheck = effective.normalizedWorkingDirectoryInput != nil
                                 || effective.agentInstanceIDs.count > 1
                             if needsDirectoryCheck {
@@ -683,7 +749,7 @@
                                         message: "\(check.rejectionMessage()) Update CtrlX on '\(target)' or choose Agents in the same directory."
                                     )
                                 }
-                                if check.requiresUnresolvedDirectoryVerification {
+                                if check.hasUnresolvedRoles, check.requiresUnresolvedDirectoryVerification {
                                     let target = hostLabel ?? "remote Host"
                                     throw CLIRemoteHostBridge.BridgeError(
                                         code: "remote_host_error",
@@ -1121,7 +1187,8 @@
         package static func fetchAllDefinitions(
             perform: @escaping @MainActor (ManageAgentWorkflows, String) async throws -> AgentWorkflowResponse,
             roomWorkflowVersion: Int? = AgentWorkflowWire.roomWorkflowVersion,
-            workflowEnhancementsVersion: Int? = AgentWorkflowWire.enhancementsVersion
+            workflowEnhancementsVersion: Int? = AgentWorkflowWire.enhancementsVersion,
+            workflowAcceptanceVersion: Int? = AgentWorkflowWire.acceptanceVersion
         ) async throws -> (items: [AgentWorkflowDefinitionSummary], hostID: UUID) {
             var all: [AgentWorkflowDefinitionSummary] = []
             var offset = 0
@@ -1132,7 +1199,8 @@
                     .init(
                         .definitions(offset: offset),
                         roomWorkflowVersion: roomWorkflowVersion,
-                        workflowEnhancementsVersion: workflowEnhancementsVersion
+                        workflowEnhancementsVersion: workflowEnhancementsVersion,
+                        workflowAcceptanceVersion: workflowAcceptanceVersion
                     ),
                     "CLI"
                 )
@@ -1155,7 +1223,8 @@
         package static func fetchAllRuns(
             perform: @escaping @MainActor (ManageAgentWorkflows, String) async throws -> AgentWorkflowResponse,
             roomWorkflowVersion: Int? = AgentWorkflowWire.roomWorkflowVersion,
-            workflowEnhancementsVersion: Int? = AgentWorkflowWire.enhancementsVersion
+            workflowEnhancementsVersion: Int? = AgentWorkflowWire.enhancementsVersion,
+            workflowAcceptanceVersion: Int? = AgentWorkflowWire.acceptanceVersion
         ) async throws -> (items: [AgentWorkflowRunSummary], hostID: UUID) {
             var all: [AgentWorkflowRunSummary] = []
             var offset = 0
@@ -1166,7 +1235,8 @@
                     .init(
                         .runs(offset: offset),
                         roomWorkflowVersion: roomWorkflowVersion,
-                        workflowEnhancementsVersion: workflowEnhancementsVersion
+                        workflowEnhancementsVersion: workflowEnhancementsVersion,
+                        workflowAcceptanceVersion: workflowAcceptanceVersion
                     ),
                     "CLI"
                 )

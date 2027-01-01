@@ -174,22 +174,40 @@ public struct AgentWorkflowLoop: Codable, Equatable, Sendable {
     public var entryNodeID: UUID?
     public var includesResult: Bool
     public var exitNodeID: UUID?
+    /// Designated explicit-completion post-exit verification node authorized to return to
+    /// `reentryTargetNodeID` within the same round when mandatory acceptance checks fail.
+    public var reentrySourceNodeID: UUID?
+    /// Loop-body node (strictly downstream of `loopExit.source`) scheduled in the same round
+    /// when `reentrySourceNodeID` finishes with a `.returnToLoop` acceptance decision.
+    public var reentryTargetNodeID: UUID?
 
     public init(
         finalNodeID: UUID,
         maximumRounds: Int = Self.defaultMaximumRounds,
         entryNodeID: UUID? = nil,
         includesResult: Bool = true,
-        exitNodeID: UUID? = nil
+        exitNodeID: UUID? = nil,
+        reentrySourceNodeID: UUID? = nil,
+        reentryTargetNodeID: UUID? = nil
     ) {
         self.finalNodeID = finalNodeID
         self.maximumRounds = maximumRounds
         self.entryNodeID = entryNodeID
         self.includesResult = includesResult
         self.exitNodeID = exitNodeID
+        self.reentrySourceNodeID = reentrySourceNodeID
+        self.reentryTargetNodeID = reentryTargetNodeID
     }
 
-    private enum CodingKeys: String, CodingKey { case finalNodeID, maximumRounds, entryNodeID, includesResult, exitNodeID }
+    private enum CodingKeys: String, CodingKey {
+        case finalNodeID
+        case maximumRounds
+        case entryNodeID
+        case includesResult
+        case exitNodeID
+        case reentrySourceNodeID
+        case reentryTargetNodeID
+    }
 
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -198,6 +216,8 @@ public struct AgentWorkflowLoop: Codable, Equatable, Sendable {
         self.entryNodeID = try values.decodeIfPresent(UUID.self, forKey: .entryNodeID)
         self.includesResult = try values.decodeIfPresent(Bool.self, forKey: .includesResult) ?? true
         self.exitNodeID = try values.decodeIfPresent(UUID.self, forKey: .exitNodeID)
+        self.reentrySourceNodeID = try values.decodeIfPresent(UUID.self, forKey: .reentrySourceNodeID)
+        self.reentryTargetNodeID = try values.decodeIfPresent(UUID.self, forKey: .reentryTargetNodeID)
     }
 }
 
@@ -489,6 +509,10 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
 
     public var usesEnhancementsFeature: Bool {
         agentLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true
+    }
+
+    public var usesAcceptanceFeature: Bool {
+        loop?.reentrySourceNodeID != nil || loop?.reentryTargetNodeID != nil
     }
 
     public var builtInScenario: AgentWorkflowScenario? {
@@ -990,6 +1014,18 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         return edges.first { $0.target == target }
     }
 
+    public var loopReentrySourceNodeID: UUID? {
+        loop?.reentrySourceNodeID
+    }
+
+    public var loopReentryTargetNodeID: UUID? {
+        loop?.reentryTargetNodeID
+    }
+
+    public func isLoopReentrySource(_ nodeID: UUID) -> Bool {
+        loop?.reentrySourceNodeID == nodeID
+    }
+
     public var afterLoopNodeIDs: Set<UUID> {
         loop?.exitNodeID.map { descendants(of: $0) } ?? []
     }
@@ -997,6 +1033,171 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
     public func activeNodeIDs(round: Int) -> Set<UUID> {
         let reachable = round > 1 && loop != nil ? descendants(of: entryNodeID(round: round)) : Set(nodes.map(\.id))
         return reachable.subtracting(afterLoopNodeIDs)
+    }
+
+    public struct ContextSourcePlan: Equatable, Hashable, Sendable {
+        public let nodeID: UUID
+        public let round: Int
+        public let includesResult: Bool
+
+        public init(nodeID: UUID, round: Int, includesResult: Bool = true) {
+            self.nodeID = nodeID
+            self.round = round
+            self.includesResult = includesResult
+        }
+    }
+
+    /// Pre-loop Agent steps owned by the same role as `loopReentrySourceNodeID` (e.g. `Design test cases`).
+    public var acceptanceDesignNodeIDs: [UUID] {
+        guard
+            let verifyID = loopReentrySourceNodeID,
+            let verifyRoleID = nodes.first(where: { $0.id == verifyID })?.agentInstanceID,
+            let loop else {
+            return []
+        }
+        let afterLoop = afterLoopNodeIDs
+        let loopEntry = loop.entryNodeID ?? entryNodeID
+        let repeated = descendants(of: loopEntry).subtracting(afterLoop)
+        return nodes.compactMap { node in
+            guard
+                node.kind == .agent,
+                node.agentInstanceID == verifyRoleID,
+                !afterLoop.contains(node.id),
+                !repeated.contains(node.id) else {
+                return nil
+            }
+            return node.id
+        }
+    }
+
+    /// Pre-loop implementation Agent steps feeding the loop entry (preferring steps strictly
+    /// downstream of `acceptanceDesignNodeIDs` so pre-design baseline steps are not duplicated).
+    public var acceptanceImplementationNodeIDs: [UUID] {
+        guard let verifyID = loopReentrySourceNodeID, let loop else { return [] }
+        let verifyRoleID = nodes.first(where: { $0.id == verifyID })?.agentInstanceID
+        let afterLoop = afterLoopNodeIDs
+        let loopEntry = loop.entryNodeID ?? entryNodeID
+        let repeated = descendants(of: loopEntry).subtracting(afterLoop)
+        let preLoopUpstreams = upstream(of: loopEntry).filter { node in
+            node.kind == .agent
+                && node.agentInstanceID != verifyRoleID
+                && !afterLoop.contains(node.id)
+                && !repeated.contains(node.id)
+        }
+        let designIDs = acceptanceDesignNodeIDs
+        if !designIDs.isEmpty {
+            let afterDesign = preLoopUpstreams.filter { candidate in
+                designIDs.contains { designID in
+                    descendants(of: designID).contains(candidate.id)
+                }
+            }
+            if !afterDesign.isEmpty {
+                return afterDesign.map(\.id)
+            }
+        }
+        return preLoopUpstreams.map(\.id)
+    }
+
+    /// Unified upstream source plan shared by runtime dispatch, pending delivery refreshes,
+    /// and UI prompt previews (D2).
+    public func expectedContextSources(
+        for nodeID: UUID,
+        round: Int,
+        hasCompletedAcceptanceBeforeRound: Bool = false,
+        lastAcceptanceReentryRound: Int? = nil,
+        acceptanceReentryRounds: [Int] = [],
+        currentRoundReenteredFromAcceptance: Bool = false
+    ) -> [ContextSourcePlan] {
+        if currentRoundReenteredFromAcceptance,
+           nodeID == loopReentryTargetNodeID,
+           let verifyID = loopReentrySourceNodeID {
+            return [.init(nodeID: verifyID, round: round, includesResult: true)]
+        }
+        if nodeID == loopReentrySourceNodeID {
+            var plans: [ContextSourcePlan] = []
+            var seen: Set<String> = []
+            func appendPlan(_ sourceNodeID: UUID, round sourceRound: Int, includesResult: Bool) {
+                let key = "\(sourceRound):\(sourceNodeID.uuidString)"
+                guard seen.insert(key).inserted else { return }
+                plans.append(.init(nodeID: sourceNodeID, round: sourceRound, includesResult: includesResult))
+            }
+            for designID in acceptanceDesignNodeIDs {
+                appendPlan(designID, round: 1, includesResult: true)
+            }
+            if round == 1 || !hasCompletedAcceptanceBeforeRound {
+                for implID in acceptanceImplementationNodeIDs {
+                    appendPlan(implID, round: 1, includesResult: true)
+                }
+            }
+            if round > 1, let loop {
+                var priorReentrySet = Set(acceptanceReentryRounds.filter { $0 > 0 && $0 < round })
+                if let lastAcceptanceReentryRound, lastAcceptanceReentryRound > 0, lastAcceptanceReentryRound < round {
+                    priorReentrySet.insert(lastAcceptanceReentryRound)
+                }
+                let sortedReentries = priorReentrySet.sorted()
+                if let lastReentry = sortedReentries.last {
+                    if let judgeID = loopReentryTargetNodeID {
+                        for earlierRound in sortedReentries where earlierRound < lastReentry {
+                            appendPlan(judgeID, round: earlierRound, includesResult: true)
+                        }
+                    }
+                    appendPlan(nodeID, round: lastReentry, includesResult: true)
+                    if let judgeID = loopReentryTargetNodeID {
+                        appendPlan(judgeID, round: lastReentry, includesResult: true)
+                    }
+                    appendPlan(loop.finalNodeID, round: lastReentry, includesResult: true)
+                }
+                if let judgeID = loopReentryTargetNodeID {
+                    appendPlan(judgeID, round: round - 1, includesResult: true)
+                }
+                appendPlan(loop.finalNodeID, round: round - 1, includesResult: true)
+            }
+            for upstreamNode in upstream(of: nodeID) {
+                let includes = edges.contains { $0.source == upstreamNode.id && $0.target == nodeID && $0.includesResult }
+                appendPlan(upstreamNode.id, round: round, includesResult: includes)
+            }
+            return plans
+        }
+        if nodeID == entryNodeID(round: round), round > 1, let loop {
+            return [.init(nodeID: loop.finalNodeID, round: round - 1, includesResult: loop.includesResult)]
+        }
+        return upstream(of: nodeID).map { upstreamNode in
+            let includes = edges.contains { $0.source == upstreamNode.id && $0.target == nodeID && $0.includesResult }
+            return .init(nodeID: upstreamNode.id, round: round, includesResult: includes)
+        }
+    }
+
+    public func includesContextSource(
+        _ sourceNodeID: UUID,
+        sourceRound: Int,
+        for targetNodeID: UUID,
+        targetRound: Int
+    ) -> Bool {
+        if targetNodeID == loopReentryTargetNodeID,
+           sourceNodeID == loopReentrySourceNodeID,
+           sourceRound == targetRound {
+            return true
+        }
+        if targetNodeID == loopReentrySourceNodeID {
+            if sourceRound == targetRound,
+               edges.contains(where: { $0.source == sourceNodeID && $0.target == targetNodeID && $0.includesResult }) {
+                return true
+            }
+            if sourceRound == 1,
+               acceptanceDesignNodeIDs.contains(sourceNodeID) || acceptanceImplementationNodeIDs.contains(sourceNodeID) {
+                return true
+            }
+            if sourceRound > 0, sourceRound < targetRound,
+               sourceNodeID == loop?.finalNodeID
+                || sourceNodeID == loopReentryTargetNodeID
+                || sourceNodeID == loopReentrySourceNodeID {
+                return true
+            }
+            return false
+        }
+        return sourceRound < targetRound
+            ? loop?.includesResult == true
+            : edges.contains { $0.source == sourceNodeID && $0.target == targetNodeID && $0.includesResult }
     }
 
     public func validate(allowsCrossHost: Bool = false) throws {
@@ -1137,6 +1338,32 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
                 let following = descendants(of: exit.source)
                 guard body.allSatisfy({ following.contains($0) || descendants(of: $0).contains(exit.source) }) else {
                     throw AgentWorkflowError("The loop exit step must run before or after every other step in the repeating phase.")
+                }
+            }
+            if loop.reentrySourceNodeID != nil || loop.reentryTargetNodeID != nil {
+                guard
+                    let exit = loopExit,
+                    let reentrySourceID = loop.reentrySourceNodeID,
+                    let reentryTargetID = loop.reentryTargetNodeID,
+                    reentrySourceID == loop.exitNodeID,
+                    let sourceNode = nodes.first(where: { $0.id == reentrySourceID }),
+                    sourceNode.kind == .agent,
+                    sourceNode.completion == .explicit,
+                    !sourceNode.allowsFinish,
+                    !requiresApproval(reentrySourceID),
+                    let targetNode = nodes.first(where: { $0.id == reentryTargetID }),
+                    targetNode.kind == .agent,
+                    !requiresApproval(reentryTargetID),
+                    repeated.contains(reentryTargetID),
+                    reentryTargetID != exit.source else {
+                    throw AgentWorkflowError("Loop reentry must pair the explicit after-loop verification Agent step with the unique immediate downstream Agent step inside the repeating phase.")
+                }
+                let followingBody = descendants(of: exit.source).intersection(body).subtracting([exit.source])
+                let immediateReentryTargets = followingBody.filter { candidateID in
+                    upstream(of: candidateID).allSatisfy { !followingBody.contains($0.id) }
+                }
+                guard immediateReentryTargets == [reentryTargetID] else {
+                    throw AgentWorkflowError("Loop reentry must target the unique immediate downstream Agent step after the loop exit step.")
                 }
             }
         }

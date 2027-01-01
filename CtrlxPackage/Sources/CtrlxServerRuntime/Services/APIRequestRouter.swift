@@ -45,6 +45,7 @@
         "browser.start",
         "workflow.finish",
         "workflow.exitLoop",
+        "workflow.returnToLoop",
         "workflow.completeStep",
         "workflow.attachments",
         "workflow.status",

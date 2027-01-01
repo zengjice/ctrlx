@@ -146,6 +146,7 @@ final public class ViewerRelayClient {
     public private(set) var hostRoomWorkflowVersion: Int?
     public private(set) var hostSupportsRemoteWorkflowModels = false
     public private(set) var hostSupportsWorkflowEnhancements = false
+    public private(set) var hostSupportsWorkflowAcceptance = false
     public var onRoomsChanged: (@MainActor @Sendable (Int) -> Void)?
 
     public private(set) var hostSupportsIndependentResources = false
@@ -528,6 +529,7 @@ final public class ViewerRelayClient {
             hostRoomWorkflowVersion = nil
             hostSupportsRemoteWorkflowModels = false
             hostSupportsWorkflowEnhancements = false
+            hostSupportsWorkflowAcceptance = false
             hostSupportsIndependentResources = false
             hostSupportsResourceAuthorization = false
         }
@@ -887,6 +889,8 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to load remote models and effort options."))
         case let .manageAgentWorkflows(spec) where spec.operation.requiresEnhancementsCapability && !hostSupportsWorkflowEnhancements:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use workflow auto-create Fork, auto-recycle, built-in preset options, or start-time Room selection."))
+        case let .manageAgentWorkflows(spec) where spec.operation.requiresAcceptanceCapability && !hostSupportsWorkflowAcceptance:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use workflow acceptance testing (Design/Verify test cases and return-to-loop)."))
         case .trustAgentHooks where !hostSupportsAgentHookTrust:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to approve hooks from CtrlX."))
         case .setAgentModelShortcuts where !hostSupportsSharedAgentModelShortcuts:
@@ -1905,6 +1909,7 @@ final public class ViewerRelayClient {
             hostRoomWorkflowVersion = sessionState.roomWorkflowProtocolVersion
             hostSupportsRemoteWorkflowModels = sessionState.supportsRemoteWorkflowModels == true
             hostSupportsWorkflowEnhancements = sessionState.supportsWorkflowEnhancements == true
+            hostSupportsWorkflowAcceptance = sessionState.supportsWorkflowAcceptance == true
             hostSupportsIndependentResources = sessionState.independentResources != nil
             hostSupportsResourceAuthorization = sessionState.supportsResourceAuthorization == true
             hostSupportsRepositoryFileLinks = sessionState.supportsRepositoryFileLinks == true
@@ -2734,6 +2739,7 @@ final public class ViewerRelayClient {
             hostRoomWorkflowVersion = nil
             hostSupportsRemoteWorkflowModels = false
             hostSupportsWorkflowEnhancements = false
+            hostSupportsWorkflowAcceptance = false
             sharedReads.reset()
             readCache.reset()
             let retiredTransport = peerTransport

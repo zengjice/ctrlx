@@ -205,6 +205,8 @@ public struct SessionStateMessage: Codable, Sendable {
     /// Host supports built-in read-only workflow presets (with start-time options & Room selection),
     /// Fork auto-create, and automatic tab recycling without archiving.
     public let supportsWorkflowEnhancements: Bool?
+    /// Host supports built-in preset acceptance testing (Design/Verify test cases + return-to-loop).
+    public let supportsWorkflowAcceptance: Bool?
     /// Host atomically enforces required `startRoomID` on new workflow starts while validating
     /// full `existingStart` idempotency for legacy room-less replays.
     public let supportsRequiredStartRoomID: Bool?
@@ -325,6 +327,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case roomWorkflowProtocolVersion
         case supportsRemoteWorkflowModels
         case supportsWorkflowEnhancements
+        case supportsWorkflowAcceptance
         case supportsRequiredStartRoomID
     }
 
@@ -428,6 +431,7 @@ public struct SessionStateMessage: Codable, Sendable {
         roomWorkflowProtocolVersion: Int? = nil,
         supportsRemoteWorkflowModels: Bool? = nil,
         supportsWorkflowEnhancements: Bool? = nil,
+        supportsWorkflowAcceptance: Bool? = nil,
         supportsRequiredStartRoomID: Bool? = nil
     ) {
         self.independentResources = independentResources
@@ -530,6 +534,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.roomWorkflowProtocolVersion = roomWorkflowProtocolVersion
         self.supportsRemoteWorkflowModels = supportsRemoteWorkflowModels
         self.supportsWorkflowEnhancements = supportsWorkflowEnhancements
+        self.supportsWorkflowAcceptance = supportsWorkflowAcceptance
         self.supportsRequiredStartRoomID = supportsRequiredStartRoomID
     }
 
@@ -794,6 +799,7 @@ public struct SessionStateMessage: Codable, Sendable {
             roomWorkflowProtocolVersion: roomWorkflowProtocolVersion,
             supportsRemoteWorkflowModels: supportsRemoteWorkflowModels,
             supportsWorkflowEnhancements: supportsWorkflowEnhancements,
+            supportsWorkflowAcceptance: supportsWorkflowAcceptance,
             supportsRequiredStartRoomID: supportsRequiredStartRoomID
         )
     }

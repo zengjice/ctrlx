@@ -336,6 +336,7 @@ public struct AgentWorkflowContinuationBanner: View {
                             call.stalledSince != nil,
                             call.awaitingStepCompletion == false,
                             call.completionRequested != true,
+                            call.acceptanceDecision == nil,
                             run.finishRequest?.invocationID != call.id,
                             run.loopExitRequest?.invocationID != call.id,
                             node.instance?.workspacePane.paneID == paneID else { return false }
