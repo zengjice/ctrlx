@@ -31,6 +31,16 @@ extension AgentWorkflowRun {
         }
     }
 
+    package func hasRemoteCandidatePublisher(fedBy nodeID: UUID) -> Bool {
+        guard
+            let gate = definition.approvalRequiringArtifacts(fedBy: nodeID),
+            let action = definition.approvalAction(for: gate.id),
+            let publisher = definition.instance(for: action.agentInstanceID, in: instances) else {
+            return false
+        }
+        return publisher.hostID != definition.hostID
+    }
+
     /// Validates an upstream Agent reply before committing success when it feeds
     /// an artifact-verified approval gate, so malformed manifests remain retryable.
     /// Returns true only when local or delegated remote artifact verification actually ran and passed.

@@ -1473,6 +1473,12 @@ struct CLIFullCapabilityHostTests {
         inv3.status = .failed
         run.invocations.append(inv3)
         #expect(APISubscriptionHub.hasActiveUnrecoveredFailure(in: run))
+
+        // Recovering after Host restart -> suppressed until recovery fails closed!
+        run.restartRecoveryPending = true
+        #expect(!APISubscriptionHub.hasActiveUnrecoveredFailure(in: run))
+        run.restartRecoveryPending = nil
+        #expect(APISubscriptionHub.hasActiveUnrecoveredFailure(in: run))
     }
 
     @Test

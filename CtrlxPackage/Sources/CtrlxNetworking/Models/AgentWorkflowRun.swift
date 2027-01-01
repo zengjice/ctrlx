@@ -112,6 +112,11 @@ public struct AgentWorkflowStepTurn: Codable, Equatable, Sendable {
 }
 
 public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendable {
+    public enum RetryFeedbackSkipState: String, Codable, Equatable, Sendable {
+        case notAttempted
+        case attempted
+    }
+
     public let id: UUID
     public let nodeID: UUID
     public let round: Int
@@ -132,6 +137,9 @@ public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendabl
     public var continuationInstance: AgentWorkflowInstance?
     /// Persist before automatic Exit and Resume; an interrupted restart is not replayable.
     public var automaticResumeAttempted: Bool?
+    /// Persisted write-ahead progress for Antigravity auto-retry rating-survey dismissal.
+    /// Legacy records decode as `nil` (treated conservatively as unprovable after restart).
+    public var retryFeedbackSkipState: RetryFeedbackSkipState?
     /// Total number of progress check-ins sent for this invocation (automatic + manual, persisted across restarts).
     public var checkInCount: Int?
     /// Number of automatic progress check-ins sent for this invocation (separate from manual check-ins).
@@ -374,6 +382,12 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
     public var controlRevision: Int?
     /// Preserve manual/restart pause intent even when a late failure replaces its issue.
     public var automaticRetrySuppressed: Bool?
+    /// Set during Host restart restoration for runs that were active (or still recovering)
+    /// before restart; isolates them from normal scheduling/retry until post-boot recovery settles.
+    public var restartRecoveryPending: Bool?
+    /// Maps `nodeID -> failedInvocationID` for `.pending` invocations scheduled by automatic retry
+    /// so a Host restart before `.writing` can reconstruct verified input authority without resending.
+    public var pendingAutomaticRetrySources: [UUID: UUID]?
     public var round: Int
     public var roundLimit: Int
     public var status: AgentWorkflowRunStatus

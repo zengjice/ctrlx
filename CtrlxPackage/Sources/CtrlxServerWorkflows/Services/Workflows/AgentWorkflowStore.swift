@@ -1,6 +1,7 @@
 import CtrlxServerCore
 import CtrlxNetworking
 import Foundation
+import os.lock
 
 package struct AgentWorkflowObservation: Sendable {
     package var pluginID: String
@@ -727,6 +728,40 @@ package struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         return false
     }
 
+    /// True when a saved `.stopCandidate` receipt belongs to an already-stopped `.explicit`
+    /// multi-turn step that has not requested completion yet and is not a failure/auth error.
+    /// Restart recovery treats it as an already-observed turn stop rather than a pending final completion.
+    package func isObservedExplicitTurnStop(
+        for invocation: AgentWorkflowInvocation,
+        in run: AgentWorkflowRun
+    ) -> Bool {
+        guard
+            run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit,
+            invocation.stepTurn?.stopped == true,
+            invocation.stepTurn?.completionRequested != true,
+            let turnID = invocation.resultTurnID, !turnID.isEmpty,
+            let path = invocation.resultTranscriptPath, !path.isEmpty,
+            let bound = run.instance(for: invocation),
+            let receipt = pendingReceipts?[invocation.id],
+            let completion = receipt.resolvedCompletion(for: PluginWorkflowTurn(nativeTurnID: turnID, transcriptPath: path)),
+            completion.kind == .stopCandidate,
+            !completion.hasPendingWork,
+            !AgentAuthenticationFailure.matches(pluginID: bound.pluginID, text: completion.text) else {
+            return false
+        }
+        if
+            let early = earlyCompletions?[invocation.id],
+            early.contains(where: {
+                !$0.event.hasPendingWork
+                    && AgentReplyEvidence.turn($0.event, id: turnID, path: path)
+                    && !Self.isSettledInterruption($0.event, for: invocation)
+                    && ($0.event.kind != .stopCandidate || AgentAuthenticationFailure.matches(pluginID: bound.pluginID, text: $0.event.text))
+            }) {
+            return false
+        }
+        return true
+    }
+
     /// Returns the invocation's active turn (`resultTurnID`/`resultTranscriptPath`
     /// when accepted, or `receipt.turn` when unaccepted).
     package func activeTurn(for invocation: AgentWorkflowInvocation) -> PluginWorkflowTurn? {
@@ -1003,9 +1038,15 @@ package actor AgentWorkflowStore {
     private let migrateRolesOnLoad: Bool
     private let onCompleted: @Sendable (AgentWorkflowRun) -> Void
     private let onNotificationPending: @Sendable () -> Void
-    private let inputGate: AgentWorkflowInputGate?
+    private nonisolated let inputGate: AgentWorkflowInputGate?
+    private let bootPaneGenerations: [String: UInt64]
+    private nonisolated let humanEditObserverID = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+    private nonisolated let pendingHumanEditTasks = OSAllocatedUnfairLock(initialState: [UUID: Task<Void, Never>]())
+    private var unsavedHumanEditSuppressions: [UUID: Int?] = [:]
+    private var unsavedHumanEditLoadFailurePaneIDs: [String: UInt64] = [:]
     private var automaticResumeClaims: [UUID: AgentWorkflowInputGate.Claim] = [:]
     private var pendingFailureClaims: [UUID: AgentWorkflowInputGate.Claim] = [:]
+    private var restoredPendingReceiptIDs: Set<UUID> = []
     private var folderTrustWrites: [UUID: (candidate: AgentWorkflowAutoResume.Candidate, authorization: AgentWorkflowWriteAuthorization)] = [:]
     private var resumeFeedbackWrites: [UUID: (runID: UUID, controlRevision: Int?, authorization: AgentWorkflowWriteAuthorization)] = [:]
     private var provisioningFolderTrustWrites: [UUID: (runID: UUID, roleID: UUID, expectedControlRevision: Int, authorization: AgentWorkflowWriteAuthorization)] = [:]
@@ -1053,6 +1094,176 @@ package actor AgentWorkflowStore {
         self.onCompleted = onCompleted
         self.onNotificationPending = onNotificationPending
         self.inputGate = inputGate
+        self.bootPaneGenerations = inputGate?.currentGenerationsSnapshot() ?? [:]
+        if let inputGate {
+            let pendingTasks = pendingHumanEditTasks
+            let observerID = inputGate.addOnHumanEdit { [weak self] paneID in
+                guard let store = self else { return }
+                let editGeneration = inputGate.claim(paneID: paneID).generation
+                let taskID = UUID()
+                pendingTasks.withLock { tasks in
+                    tasks[taskID] = Task<Void, Never> {
+                        defer { _ = pendingTasks.withLock { $0.removeValue(forKey: taskID) } }
+                        try? await store.suppressAutomaticRetryForHumanEdit(paneID: paneID, editGeneration: editGeneration)
+                    }
+                }
+            }
+            humanEditObserverID.withLock { $0 = observerID }
+        }
+    }
+
+    deinit {
+        if let observerID = humanEditObserverID.withLock({ $0 }) {
+            inputGate?.removeOnHumanEdit(observerID)
+        }
+    }
+
+    package func flushPendingHumanEdits() async throws {
+        while true {
+            let tasks = pendingHumanEditTasks.withLock { Array($0.values) }
+            guard !tasks.isEmpty else { break }
+            for task in tasks {
+                await task.value
+            }
+        }
+        try retryUnsavedHumanEdits()
+    }
+
+    package func suppressAutomaticRetryForHumanEdit(paneID: String, editGeneration: UInt64) throws {
+        let loaded: AgentWorkflowArchive
+        do {
+            loaded = try load()
+        } catch {
+            unsavedHumanEditLoadFailurePaneIDs[paneID] = max(
+                unsavedHumanEditLoadFailurePaneIDs[paneID] ?? 0,
+                editGeneration
+            )
+            throw error
+        }
+        let effectiveGeneration = max(
+            unsavedHumanEditLoadFailurePaneIDs.removeValue(forKey: paneID) ?? 0,
+            editGeneration
+        )
+        for runID in runIDsRequiringHumanEditSuppression(for: paneID, editGeneration: effectiveGeneration, in: loaded) {
+            if let run = loaded.runs.first(where: { $0.id == runID }) {
+                unsavedHumanEditSuppressions[runID] = run.controlRevision
+            }
+        }
+        try retryUnsavedHumanEdits()
+    }
+
+    private func retryUnsavedHumanEdits() throws {
+        guard !unsavedHumanEditLoadFailurePaneIDs.isEmpty || !unsavedHumanEditSuppressions.isEmpty else {
+            return
+        }
+        let panesToRetry = unsavedHumanEditLoadFailurePaneIDs
+        var updated = try load()
+        for (paneID, editGeneration) in panesToRetry {
+            for runID in runIDsRequiringHumanEditSuppression(for: paneID, editGeneration: editGeneration, in: updated) {
+                if let run = updated.runs.first(where: { $0.id == runID }) {
+                    unsavedHumanEditSuppressions[runID] = run.controlRevision
+                }
+            }
+        }
+        for (paneID, retriedGeneration) in panesToRetry where unsavedHumanEditLoadFailurePaneIDs[paneID] == retriedGeneration {
+            unsavedHumanEditLoadFailurePaneIDs.removeValue(forKey: paneID)
+        }
+        guard !unsavedHumanEditSuppressions.isEmpty else { return }
+        var changed = false
+        var resolvedRunIDs: Set<UUID> = []
+        for index in updated.runs.indices {
+            let run = updated.runs[index]
+            guard let expectedControlRevision = unsavedHumanEditSuppressions[run.id] else { continue }
+            if run.status.isTerminal || run.automaticRetrySuppressed == true || run.controlRevision != expectedControlRevision {
+                resolvedRunIDs.insert(run.id)
+                continue
+            }
+            if run.status == .paused {
+                var execution = try AgentWorkflowExecution(validating: run)
+                execution.suppressAutomaticRetry()
+                updated.runs[index] = execution.run
+            } else {
+                updated.runs[index].automaticRetrySuppressed = true
+                updated.runs[index].revision += 1
+            }
+            resolvedRunIDs.insert(run.id)
+            changed = true
+        }
+        let existingIDs = Set(updated.runs.map(\.id))
+        for id in unsavedHumanEditSuppressions.keys where !existingIDs.contains(id) {
+            resolvedRunIDs.insert(id)
+        }
+        if changed {
+            try commit(updated)
+        }
+        for id in resolvedRunIDs {
+            unsavedHumanEditSuppressions.removeValue(forKey: id)
+        }
+    }
+
+    private func runIDsRequiringHumanEditSuppression(
+        for paneID: String,
+        editGeneration: UInt64,
+        in archive: AgentWorkflowArchive
+    ) -> Set<UUID> {
+        var matched: Set<UUID> = []
+        for run in archive.runs {
+            guard !run.status.isTerminal, run.automaticRetrySuppressed != true else { continue }
+            let latestByNode: [UUID: AgentWorkflowInvocation] = run.invocations.reduce(into: [:]) { acc, call in
+                guard call.round == run.round else { return }
+                acc[call.nodeID] = call
+            }
+            let hasFailedOnPane = run.status == .paused && latestByNode.values.contains { call in
+                guard
+                    call.status == .failed,
+                    let bound = run.instance(for: call),
+                    bound.hostID == hostID,
+                    bound.paneID == paneID else { return false }
+                let baseline = automaticResumeClaims[call.id]?.generation ?? bootPaneGenerations[paneID, default: 0]
+                return baseline < editGeneration
+            }
+            // R2: Covers both created `.pending` retry invocations and the pre-prepare window
+            // right after `store.resume(..., automaticRetry:)` where `latestByNode[nodeID]` is
+            // still the `.failed` source invocation.
+            let hasPendingRetryOnPane = run.pendingAutomaticRetrySources?.contains { nodeID, failedID in
+                guard
+                    let latest = latestByNode[nodeID],
+                    latest.status == .pending || (latest.id == failedID && latest.status == .failed),
+                    let failedCall = run.invocations.first(where: { $0.id == failedID }),
+                    let bound = run.instance(for: failedCall),
+                    bound.hostID == hostID,
+                    bound.paneID == paneID else { return false }
+                let resumedGen = resumedInputs[run.id]?.round == run.round
+                    ? resumedInputs[run.id]?.inputs[nodeID]?.claim.generation
+                    : nil
+                let baseline = resumedGen
+                    ?? automaticResumeClaims[failedID]?.generation
+                    ?? bootPaneGenerations[paneID, default: 0]
+                return baseline < editGeneration
+            } == true
+            let hasUnsettledFailureReceiptOnPane = archive.pendingFailure(in: run) != nil && run.invocations.contains { call in
+                guard
+                    call.round == run.round,
+                    [.writing, .awaitingAcceptance, .running, .uncertain].contains(call.status),
+                    let bound = run.instance(for: call),
+                    bound.hostID == hostID,
+                    bound.paneID == paneID else { return false }
+                let hasFailureEvidence = archive.pendingFailure(for: call) != nil
+                    || archive.pendingReceipts?[call.id]?.continuationFailure != nil
+                    || archive.pendingReceipts?[call.id]?.continuations?.contains(where: { $0.completion?.kind == .failed }) == true
+                guard hasFailureEvidence else { return false }
+                let baseline = pendingFailureClaims[call.id]?.generation ?? bootPaneGenerations[paneID, default: 0]
+                return baseline < editGeneration
+            }
+            if hasFailedOnPane || hasPendingRetryOnPane || hasUnsettledFailureReceiptOnPane {
+                matched.insert(run.id)
+            }
+        }
+        return matched
+    }
+
+    private func bootInputClaim(for paneID: String) -> AgentWorkflowInputGate.Claim {
+        AgentWorkflowInputGate.Claim(paneID: paneID, generation: bootPaneGenerations[paneID, default: 0])
     }
 
     package func automaticResumeClaim(for invocationID: UUID) -> AgentWorkflowInputGate.Claim? {
@@ -1144,8 +1355,109 @@ package actor AgentWorkflowStore {
         return authorization
     }
 
+    package var hasInputGate: Bool {
+        inputGate != nil
+    }
+
+    package enum ReconstructedRetryClaimStatus: Equatable, Sendable {
+        case installed
+        case humanEdited
+        case rejected
+    }
+
+    package func hasAutomaticResumeClaim(for invocationID: UUID) -> Bool {
+        automaticResumeClaims[invocationID] != nil
+    }
+
+    package func isAutomaticResumeClaimValid(for invocationID: UUID) -> Bool {
+        guard let inputGate, let claim = automaticResumeClaims[invocationID] else { return true }
+        return (try? inputGate.validate(claim)) != nil
+    }
+
+    package func isBootInputClaimValid(for paneID: String) -> Bool {
+        guard let inputGate else { return true }
+        return (try? inputGate.validate(bootInputClaim(for: paneID))) != nil
+    }
+
+    package func hasResumedInput(runID: UUID, round: Int, nodeID: UUID) -> Bool {
+        resumedInputs[runID]?.round == round && resumedInputs[runID]?.inputs[nodeID] != nil
+    }
+
+    package func isResumedInputClaimValid(runID: UUID, round: Int, nodeID: UUID) -> Bool {
+        guard
+            let inputGate,
+            let saved = resumedInputs[runID],
+            saved.round == round,
+            let input = saved.inputs[nodeID] else { return true }
+        return (try? inputGate.validate(input.claim)) != nil
+    }
+
+    package func hasPendingAutomaticRetrySource(for invocation: AgentWorkflowInvocation) -> Bool {
+        guard let archive = try? load(),
+              let run = archive.runs.first(where: { $0.id == invocation.delivery.runID }),
+              run.round == invocation.round else {
+            return false
+        }
+        return run.pendingAutomaticRetrySources?[invocation.nodeID] != nil
+    }
+
+    package func installReconstructedRetryClaim(
+        runID: UUID,
+        invocationID: UUID,
+        expectedRevision: Int,
+        expectedControlRevision: Int?,
+        bound: AgentWorkflowInstance,
+        live: AgentWorkflowInstance,
+        transcriptSnapshot: AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot?,
+        verifyAtCommit: @Sendable () -> Bool = { true }
+    ) throws -> ReconstructedRetryClaimStatus {
+        guard let inputGate else { return .rejected }
+        let archive = try load()
+        guard
+            let run = archive.runs.first(where: { $0.id == runID }),
+            run.status == .paused,
+            run.restartRecoveryPending != true,
+            run.automaticRetrySuppressed != true,
+            run.pendingApproval == nil,
+            !run.hasUnresolvedApprovedAction,
+            run.revision == expectedRevision,
+            run.controlRevision == expectedControlRevision,
+            archive.pendingFailure(in: run) == nil,
+            let call = run.invocations.first(where: { $0.id == invocationID }),
+            call.round == run.round,
+            call.status == .failed,
+            call.automaticResumeAttempted != true,
+            let storedBound = run.instance(for: call),
+            storedBound.matchesBinding(bound),
+            bound.matchesBinding(live),
+            live.readiness != .draft,
+            live.readiness != .awaitingHuman,
+            !run.hasAskedQuestion(for: storedBound),
+            archive.instances.contains(where: { $0.matchesBinding(live) && $0.paneID == live.paneID && $0.capabilityIssue == nil }),
+            !isConversationSuperseded(for: live, expectedTurnID: call.resultTurnID, expectedPath: call.resultTranscriptPath),
+            transcriptSnapshot?.isCurrent ?? true,
+            verifyAtCommit() else {
+            return .rejected
+        }
+        let bootClaim = bootInputClaim(for: live.paneID)
+        guard (try? inputGate.validate(bootClaim)) != nil else {
+            return .humanEdited
+        }
+        if automaticResumeClaims[invocationID] == nil {
+            automaticResumeClaims[invocationID] = bootClaim
+        }
+        return .installed
+    }
+
     package func feedbackClaim(for invocationID: UUID) -> AgentWorkflowInputGate.Claim? {
         guard feedbackWrites[invocationID]?.authorization.isUnused != false else { return nil }
+        if feedbackWrites[invocationID] == nil {
+            let skipState = archive?.runs.lazy
+                .flatMap(\.invocations)
+                .first(where: { $0.id == invocationID })?
+                .retryFeedbackSkipState
+            guard skipState == .notAttempted else { return nil }
+        }
         return automaticResumeClaims[invocationID]
     }
 
@@ -1155,15 +1467,16 @@ package actor AgentWorkflowStore {
         runID: UUID, invocationID: UUID, candidate: AgentWorkflowRetryPolicy.Candidate,
         configuration: AgentWorkflowRetryConfiguration, now: Date
     ) throws -> AgentWorkflowWriteAuthorization {
-        let archive = try load()
+        var updated = try load()
         guard
-            let run = archive.runs.first(where: { $0.id == runID }),
-            run.authorizationExpiresAt > now, archive.pendingFailure(in: run) == nil,
-            AgentWorkflowRetryPolicy.candidate(in: run, configuration: configuration) == candidate,
+            let runIndex = updated.runs.firstIndex(where: { $0.id == runID }),
+            updated.runs[runIndex].authorizationExpiresAt > now, updated.pendingFailure(in: updated.runs[runIndex]) == nil,
+            AgentWorkflowRetryPolicy.candidate(in: updated.runs[runIndex], configuration: configuration) == candidate,
             candidate.invocationIDs.contains(invocationID),
-            let call = run.invocations.first(where: { $0.id == invocationID }),
-            let bound = run.instance(for: call), !run.hasAskedQuestion(for: bound),
-            let live = archive.instances.first(where: bound.matchesBinding),
+            let callIndex = updated.runs[runIndex].invocations.firstIndex(where: { $0.id == invocationID }),
+            let bound = updated.runs[runIndex].instance(for: updated.runs[runIndex].invocations[callIndex]),
+            !updated.runs[runIndex].hasAskedQuestion(for: bound),
+            let live = updated.instances.first(where: bound.matchesBinding),
             live.readiness == .unavailable, live.capabilityIssue == nil,
             let claim = feedbackClaim(for: invocationID), let inputGate else {
             throw AgentWorkflowError("The rating prompt could not be safely skipped. Check the Agent terminal.")
@@ -1172,8 +1485,17 @@ package actor AgentWorkflowStore {
         if let pending = feedbackWrites[invocationID] {
             return pending.authorization
         }
-        let authorization = AgentWorkflowWriteAuthorization(expiresAt: run.authorizationExpiresAt)
-        feedbackWrites[invocationID] = (run.revision, live, authorization)
+        guard updated.runs[runIndex].invocations[callIndex].retryFeedbackSkipState == .notAttempted else {
+            throw AgentWorkflowError("The rating prompt could not be safely skipped. Check the Agent terminal.")
+        }
+        let expectedRevision = updated.runs[runIndex].revision
+        // Persist `.attempted` write-ahead BEFORE granting write authorization so a lost
+        // acknowledgement or back-to-back Host restart never delivers a second "0".
+        // Do not bump `run.revision` so an in-flight operator Pause against `expectedRevision` still succeeds.
+        updated.runs[runIndex].invocations[callIndex].retryFeedbackSkipState = .attempted
+        try commit(updated)
+        let authorization = AgentWorkflowWriteAuthorization(expiresAt: updated.runs[runIndex].authorizationExpiresAt)
+        feedbackWrites[invocationID] = (expectedRevision, live, authorization)
         return authorization
     }
 
@@ -1279,6 +1601,9 @@ package actor AgentWorkflowStore {
         receipt.continuationFailure = evidence
         receipts[invocationID] = receipt
         updated.pendingReceipts = receipts
+        if pendingFailureClaims[invocationID] == nil, let inputGate {
+            pendingFailureClaims[invocationID] = inputGate.claim(paneID: evidence.writer.paneID)
+        }
         revokeWrites(in: run)
         try commit(updated)
     }
@@ -3099,6 +3424,275 @@ package actor AgentWorkflowStore {
         package var verifyAtCommit: @Sendable () -> Bool = { true }
     }
 
+    package struct ResumedLiveTurnMonitoring: Sendable {
+        package let turn: PluginWorkflowTurn
+        package let bound: AgentWorkflowInstance
+        package let writer: AgentWorkflowInstance
+        package let expectedReceipt: AgentWorkflowPendingReceipt?
+        package let transcriptSnapshot: AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot
+        package let confirmedSubmission: AgentWorkflowExecution.ConfirmedRestartSubmission?
+        package var verifyAtCommit: @Sendable () -> Bool = { true }
+    }
+
+    package struct ReconstructedPendingRetry: Sendable {
+        package let nodeID: UUID
+        package let failedInvocationID: UUID
+        package let bound: AgentWorkflowInstance
+        package let live: AgentWorkflowInstance
+        package let transcriptSnapshot: AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot?
+        package var verifyAtCommit: @Sendable () -> Bool = { true }
+    }
+
+    @discardableResult
+    package func failRestartRecovery(
+        runID: UUID,
+        expectedRevision: Int,
+        expectedControlRevision: Int?,
+        reason: String,
+        suppressAutomaticRetry: Bool = false
+    ) throws -> AgentWorkflowRun? {
+        var updated = try load()
+        guard let index = updated.runs.firstIndex(where: { $0.id == runID }) else { return nil }
+        let current = updated.runs[index]
+        guard
+            current.status == .paused,
+            current.restartRecoveryPending == true,
+            current.revision == expectedRevision,
+            current.controlRevision == expectedControlRevision else {
+            return nil
+        }
+        var execution = try AgentWorkflowExecution(validating: current)
+        execution.failRestartRecovery(reason: reason, suppressAutomaticRetry: suppressAutomaticRetry)
+        updated.runs[index] = execution.run
+        try commit(updated)
+        return archive?.runs.first(where: { $0.id == runID }) ?? execution.run
+    }
+
+    package func completeRestartRecovery(
+        runID: UUID,
+        expectedRevision: Int,
+        expectedControlRevision: Int?,
+        now: Date,
+        resumedBackgroundMonitoring: [UUID: ResumedBackgroundMonitoring] = [:],
+        resumedLiveTurnMonitoring: [UUID: ResumedLiveTurnMonitoring] = [:],
+        reconstructedPendingRetries: [UUID: ReconstructedPendingRetry] = [:],
+        originalProcessHasExited: @Sendable (AgentWorkflowInstance) -> Bool = { _ in false },
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:],
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+    ) throws -> AgentWorkflowRun {
+        let archive = try load()
+        if let localHome = hostHomeDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !localHome.isEmpty {
+            cachedHostHomeDirectory = localHome
+        }
+        for (remoteID, home) in homeDirectoriesByHostID {
+            recordRemoteHomeDirectory(home, for: remoteID)
+        }
+        guard let current = archive.runs.first(where: { $0.id == runID }) else {
+            throw AgentWorkflowError("The workflow run does not exist.")
+        }
+        guard
+            current.revision == expectedRevision,
+            current.controlRevision == expectedControlRevision,
+            current.status == .paused,
+            current.restartRecoveryPending == true,
+            current.pendingApproval == nil,
+            current.authorizationExpiresAt > now,
+            archive.pendingFailure(in: current) == nil else {
+            throw AgentWorkflowError("The workflow changed before restart recovery completed.")
+        }
+        var resumedUncertainIDs: Set<UUID> = []
+        for (id, proof) in resumedBackgroundMonitoring {
+            guard
+                let call = current.invocations.first(where: { $0.id == id }),
+                call.round == current.round,
+                [.uncertain, .running].contains(call.status),
+                call.nativeTurnID != nil,
+                call.resultTurnID == proof.turn.nativeTurnID,
+                call.resultTranscriptPath == proof.turn.transcriptPath,
+                let receipt = archive.pendingReceipts?[id],
+                receipt == proof.expectedReceipt,
+                !archive.hasPendingFinalCompletion(for: call),
+                archive.unresolvedBackgroundTurn(for: call) == proof.turn,
+                receipt.continuationFailure == nil,
+                receipt.continuations?.contains(where: { $0.isRetired != true }) != true,
+                !archive.hasActiveApproval(for: call, in: current),
+                let bound = current.instance(for: call),
+                bound.hostID == hostID,
+                bound.matchesBinding(proof.bound),
+                let resolved = receipt.resolvedCompletionEvidence(for: proof.turn),
+                resolved.event.kind == .stopCandidate,
+                resolved.event.hasPendingWork else {
+                throw AgentWorkflowError("The workflow changed before restart recovery completed.")
+            }
+            let owner = resolved.writer ?? bound
+            guard
+                proof.writer.matchesBinding(owner),
+                !originalProcessHasExited(bound),
+                !originalProcessHasExited(owner),
+                archive.instances.contains(where: { $0.matchesBinding(proof.writer) && $0.capabilityIssue == nil }),
+                !isConversationSuperseded(for: proof.writer, expectedTurnID: proof.turn.nativeTurnID, expectedPath: proof.turn.transcriptPath),
+                proof.transcriptSnapshot.isCurrent,
+                proof.verifyAtCommit() else {
+                throw AgentWorkflowError("The workflow changed before restart recovery completed.")
+            }
+            if call.status == .uncertain {
+                resumedUncertainIDs.insert(id)
+            }
+        }
+        var confirmedSubmissions: [AgentWorkflowExecution.ConfirmedRestartSubmission] = []
+        for (id, proof) in resumedLiveTurnMonitoring {
+            guard
+                resumedBackgroundMonitoring[id] == nil,
+                let call = current.invocations.first(where: { $0.id == id }),
+                call.round == current.round,
+                archive.pendingReceipts?[id] == proof.expectedReceipt,
+                !(archive.hasPendingFinalCompletion(for: call) && !archive.isObservedExplicitTurnStop(for: call, in: current)),
+                archive.unresolvedBackgroundTurn(for: call) == nil,
+                proof.expectedReceipt?.continuationFailure == nil,
+                proof.expectedReceipt?.continuations?.contains(where: { $0.isRetired != true }) != true,
+                let bound = current.instance(for: call),
+                bound.hostID == hostID else {
+                throw AgentWorkflowError("The workflow changed before restart recovery completed.")
+            }
+            if let confirmed = proof.confirmedSubmission {
+                guard
+                    [.awaitingAcceptance, .uncertain].contains(call.status),
+                    call.nativeTurnID == nil,
+                    bound.agentID == proof.writer.agentID,
+                    bound.pluginID == proof.writer.pluginID,
+                    bound.workspacePane.isSamePane(as: proof.writer.workspacePane),
+                    bound.conversationID.isEmpty || bound.conversationID == proof.writer.conversationID else {
+                    throw AgentWorkflowError("The workflow changed before restart recovery completed.")
+                }
+                confirmedSubmissions.append(confirmed)
+            } else {
+                guard
+                    call.nativeTurnID != nil,
+                    call.resultTurnID == proof.turn.nativeTurnID,
+                    call.resultTranscriptPath == proof.turn.transcriptPath,
+                    [.uncertain, .running].contains(call.status),
+                    bound.matchesBinding(proof.bound),
+                    proof.writer.matchesBinding(bound) else {
+                    throw AgentWorkflowError("The workflow changed before restart recovery completed.")
+                }
+                if call.status == .uncertain {
+                    resumedUncertainIDs.insert(id)
+                }
+            }
+            guard
+                !originalProcessHasExited(proof.bound),
+                !originalProcessHasExited(proof.writer),
+                archive.instances.contains(where: { $0.matchesBinding(proof.writer) && $0.capabilityIssue == nil }),
+                !isConversationSuperseded(for: proof.writer, expectedTurnID: proof.turn.nativeTurnID, expectedPath: proof.turn.transcriptPath),
+                proof.transcriptSnapshot.isCurrent,
+                proof.verifyAtCommit() else {
+                throw AgentWorkflowError("The workflow changed before restart recovery completed.")
+            }
+        }
+        // R4: Re-verify every remote `.running` invocation at the atomic commit boundary so a
+        // concurrent Room catalog refresh (which updates `remoteInstancesByHost` without bumping
+        // a paused run's revision) cannot sneak a switched remote process/conversation past recovery.
+        for call in current.invocations where call.round == current.round && call.status == .running {
+            guard let bound = current.instance(for: call), bound.hostID != hostID else { continue }
+            let remoteCatalog = archive.remoteInstancesByHost?[bound.hostID] ?? []
+            guard
+                let liveRemote = remoteCatalog.first(where: { $0.agentID == bound.agentID }),
+                liveRemote.matchesBinding(bound),
+                liveRemote.capabilityIssue == nil else {
+                throw AgentWorkflowError("\(bound.displayName): Remote Agent process or conversation changed before restart recovery completed.")
+            }
+        }
+        let expectedPendingRetries = current.pendingAutomaticRetrySources ?? [:]
+        var reconstructedInputs: [UUID: AutomaticInput] = [:]
+        for (nodeID, failedID) in expectedPendingRetries {
+            guard
+                let latest = current.invocations.last(where: { $0.nodeID == nodeID && $0.round == current.round }),
+                latest.status == .pending else {
+                continue
+            }
+            reconstructedInputs[nodeID] = try buildReconstructedAutomaticInput(
+                nodeID: nodeID,
+                failedID: failedID,
+                proof: reconstructedPendingRetries[nodeID],
+                in: current,
+                archive: archive
+            )
+        }
+        if !reconstructedInputs.isEmpty {
+            try validateAutomaticInputs(reconstructedInputs, in: current, instances: archive.instances)
+            for input in reconstructedInputs.values {
+                try inputGate?.validate(input.claim)
+            }
+        }
+        let finalConfirmedSubmissions = confirmedSubmissions
+        let finalResumedUncertainIDs = resumedUncertainIDs
+        let effectiveLocalHome = hostHomeDirectory ?? cachedHostHomeDirectory
+        let effectiveHomeDirectoriesByHostID = cachedRemoteHomeDirectoriesByHost.merging(homeDirectoriesByHostID) { _, explicit in explicit }
+        let run = try update(runID: runID, expectedRevision: expectedRevision) { execution in
+            try execution.completeRestartRecovery(
+                instances: execution.run.isCrossHost ? archive.allInstances : archive.instances,
+                now: now,
+                confirmedSubmissions: finalConfirmedSubmissions,
+                resumedLiveInvocationIDs: finalResumedUncertainIDs,
+                hostHomeDirectory: effectiveLocalHome,
+                homeDirectoriesByHostID: effectiveHomeDirectoriesByHostID,
+                sessionDirectories: sessionDirectories
+            )
+        }
+        if run.status == .running, run.round == current.round, !reconstructedInputs.isEmpty {
+            resumedInputs[run.id] = (run.controlRevision, run.round, reconstructedInputs)
+        }
+        return run
+    }
+
+    private func buildReconstructedAutomaticInput(
+        nodeID: UUID,
+        failedID: UUID,
+        proof: ReconstructedPendingRetry?,
+        in current: AgentWorkflowRun,
+        archive: AgentWorkflowArchive
+    ) throws -> AutomaticInput {
+        guard
+            let inputGate,
+            current.automaticRetrySuppressed != true,
+            let proof,
+            proof.failedInvocationID == failedID,
+            let failedCall = current.invocations.first(where: { $0.id == failedID }),
+            failedCall.round == current.round,
+            failedCall.nodeID == nodeID,
+            failedCall.status == .failed,
+            failedCall.automaticResumeAttempted != true,
+            let storedBound = current.instance(for: failedCall),
+            storedBound.matchesBinding(proof.bound),
+            proof.bound.matchesBinding(proof.live),
+            !current.hasAskedQuestion(for: storedBound),
+            proof.live.readiness != .draft,
+            proof.live.readiness != .awaitingHuman,
+            archive.instances.contains(where: { $0.matchesBinding(proof.live) && $0.paneID == proof.live.paneID && $0.capabilityIssue == nil }),
+            !isConversationSuperseded(for: proof.live, expectedTurnID: failedCall.resultTurnID, expectedPath: failedCall.resultTranscriptPath),
+            proof.transcriptSnapshot?.isCurrent ?? true,
+            proof.verifyAtCommit() else {
+            throw AgentWorkflowError("Could not verify automatic retry authority after Host restart.")
+        }
+        let claim = bootInputClaim(for: proof.live.paneID)
+        try inputGate.validate(claim)
+        let failedTurn: PluginWorkflowTurn? = if
+            let turnID = failedCall.resultTurnID, !turnID.isEmpty,
+            let path = failedCall.resultTranscriptPath, !path.isEmpty {
+            PluginWorkflowTurn(nativeTurnID: turnID, transcriptPath: path)
+        } else {
+            nil
+        }
+        let failedPrompt = failedCall.stepTurn?.prompt ?? failedCall.submissionText(pluginID: proof.live.pluginID)
+        return AutomaticInput(
+            instance: proof.live,
+            claim: claim,
+            failedTurn: failedTurn,
+            failedPrompt: failedPrompt
+        )
+    }
+
     package func resume(
         runID: UUID,
         expectedRevision: Int,
@@ -3108,6 +3702,7 @@ package actor AgentWorkflowStore {
         retry: AgentWorkflowRetryPolicy.Candidate? = nil,
         reboundInterrupted: [UUID: AgentWorkflowInstance] = [:],
         resumedBackgroundMonitoring: [UUID: ResumedBackgroundMonitoring] = [:],
+        reconstructedPendingRetries: [UUID: ReconstructedPendingRetry] = [:],
         originalProcessHasExited: (AgentWorkflowInstance) -> Bool = { _ in false },
         hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
         homeDirectoriesByHostID: [UUID: String] = [:],
@@ -3135,7 +3730,7 @@ package actor AgentWorkflowStore {
                 guard
                     let call = current.invocations.first(where: { $0.id == id }),
                     call.round == current.round,
-                    call.status == .uncertain,
+                    [.uncertain, .running].contains(call.status),
                     call.nativeTurnID != nil,
                     call.resultTurnID == proof.turn.nativeTurnID,
                     call.resultTranscriptPath == proof.turn.transcriptPath,
@@ -3168,6 +3763,16 @@ package actor AgentWorkflowStore {
             }
         }
         var inputs = automaticInputs
+        var automaticRetrySourceByNode: [UUID: UUID] = [:]
+        if !automaticInputs.isEmpty {
+            for nodeID in automaticInputs.keys {
+                if let failedCall = current.invocations.last(where: {
+                    $0.nodeID == nodeID && $0.round == current.round && $0.status == .failed
+                }) {
+                    automaticRetrySourceByNode[nodeID] = failedCall.id
+                }
+            }
+        }
         if let retry {
             for id in retry.invocationIDs {
                 guard
@@ -3176,6 +3781,7 @@ package actor AgentWorkflowStore {
                     let instance = current.instance(for: call) else {
                     throw AgentWorkflowError("The original input claim is unavailable.")
                 }
+                automaticRetrySourceByNode[call.nodeID] = id
                 let failedTurn: PluginWorkflowTurn? = if
                     let turnID = call.resultTurnID, !turnID.isEmpty,
                     let path = call.resultTranscriptPath, !path.isEmpty {
@@ -3194,11 +3800,28 @@ package actor AgentWorkflowStore {
         }
         if !inputs.isEmpty {
             // Another branch can fail while an earlier retry is still pending.
-            // Carry its original authority across this automatic control revision.
-            if let saved = resumedInputs[runID] {
+            // Carry its original authority across this automatic control revision,
+            // and require verified cross-restart reconstruction for any persisted pending source.
+            if let saved = resumedInputs[runID], saved.round == current.round {
                 for call in current.invocations where call.round == current.round && call.status == .pending {
                     if let input = saved.inputs[call.nodeID] {
                         inputs[call.nodeID] = input
+                    }
+                }
+            }
+            if let pendingSources = current.pendingAutomaticRetrySources {
+                for (nodeID, failedID) in pendingSources {
+                    guard
+                        let latest = current.invocations.last(where: { $0.nodeID == nodeID && $0.round == current.round }),
+                        latest.status == .pending else { continue }
+                    if inputs[nodeID] == nil {
+                        inputs[nodeID] = try buildReconstructedAutomaticInput(
+                            nodeID: nodeID,
+                            failedID: failedID,
+                            proof: reconstructedPendingRetries[nodeID],
+                            in: current,
+                            archive: archive
+                        )
                     }
                 }
             }
@@ -3209,6 +3832,7 @@ package actor AgentWorkflowStore {
         }
         let effectiveLocalHome = hostHomeDirectory ?? cachedHostHomeDirectory
         let effectiveHomeDirectoriesByHostID = cachedRemoteHomeDirectoriesByHost.merging(homeDirectoriesByHostID) { _, explicit in explicit }
+        let finalRetrySources = automaticRetrySourceByNode
         let run = try update(runID: runID, expectedRevision: expectedRevision) { execution in
             if let failure = archive.pendingFailure(in: execution.run) {
                 execution.pause(reason: failure.text)
@@ -3221,7 +3845,8 @@ package actor AgentWorkflowStore {
                     resumedBackgroundMonitoringIDs: Set(resumedBackgroundMonitoring.keys),
                     hostHomeDirectory: effectiveLocalHome,
                     homeDirectoriesByHostID: effectiveHomeDirectoriesByHostID,
-                    sessionDirectories: sessionDirectories
+                    sessionDirectories: sessionDirectories,
+                    automaticRetrySourceByNode: finalRetrySources
                 )
             }
         }
@@ -3860,6 +4485,7 @@ package actor AgentWorkflowStore {
             }
         }
         loaded.schemaVersion = AgentWorkflowArchive.currentSchemaVersion
+        restoredPendingReceiptIDs = loaded.pendingReceipts.map { Set($0.keys) } ?? []
         try commit(loaded)
         return archive ?? loaded
     }
@@ -4120,7 +4746,9 @@ package actor AgentWorkflowStore {
                 if run.status == .completed, old.status != .completed {
                     kind = .completed
                 } else if
-                    run.status == .paused, old.status != .paused || run.issue != old.issue,
+                    run.status == .paused,
+                    run.restartRecoveryPending != true,
+                    old.status != .paused || old.restartRecoveryPending == true || run.issue != old.issue,
                     (run.controlRevision ?? 0) == (old.controlRevision ?? 0) {
                     kind = .attention
                 } else if
@@ -4329,7 +4957,15 @@ package actor AgentWorkflowStore {
                     previous.invocations.first(where: { $0.id == call.id })?.status != .failed,
                     let instance = run.instance(for: call) else { continue }
                 // Capture before persisting the failure, not at the later recovery poll.
-                claims[call.id] = pendingClaims.removeValue(forKey: call.id) ?? inputGate.claim(paneID: instance.paneID)
+                // When settling a failure that originated before Host restart (persisted receipt or
+                // restart-recovery settlement without an in-process pendingFailureClaim), bind to the
+                // boot baseline generation so any post-restart human edit still invalidates auto-retry.
+                let settledAcrossRestart = previous.restartRecoveryPending == true
+                    || restoredPendingReceiptIDs.contains(call.id)
+                let fallbackClaim = settledAcrossRestart
+                    ? bootInputClaim(for: instance.paneID)
+                    : inputGate.claim(paneID: instance.paneID)
+                claims[call.id] = pendingClaims.removeValue(forKey: call.id) ?? fallbackClaim
             }
         }
         let needsDiskWrite = !hasPersistedArchive || archive.map { !Self.hasSameDurableArchive(updated, $0) } ?? true
@@ -4387,6 +5023,7 @@ package actor AgentWorkflowStore {
         inputGate?.reserveWorkflowAgents(Set(updated.runs.filter { !$0.status.isTerminal }.flatMap(\.instances).map(\.agentID)))
         automaticResumeClaims = claims.filter { failedIDs.contains($0.key) }
         pendingFailureClaims = pendingClaims.filter { activeWaitingIDs.contains($0.key) }
+        restoredPendingReceiptIDs.formIntersection(activeWaitingIDs)
         resumedInputs = resumedInputs.filter { id, saved in
             updated.runs.contains {
                 $0.id == id && !$0.status.isTerminal && $0.automaticRetrySuppressed != true

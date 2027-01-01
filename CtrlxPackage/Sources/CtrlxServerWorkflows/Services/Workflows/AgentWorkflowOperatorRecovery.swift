@@ -225,6 +225,7 @@ extension AgentWorkflowResultRecovery {
                     requiresFollowUpOnly = true
                 case .liveBackgroundWorkActive,
                      .temporarilyUnreviewable,
+                     .inspectionUnavailable,
                      .unavailableOrIncomplete,
                      nil:
                     continue
@@ -331,6 +332,7 @@ extension AgentWorkflowResultRecovery {
             case .liveBackgroundWorkActive:
                 throw AgentWorkflowError("The Agent still has active background work in progress. Wait for it to finish before reviewing its latest reply.")
             case .temporarilyUnreviewable,
+                 .inspectionUnavailable,
                  .unavailableOrIncomplete:
                 throw AgentWorkflowError("Review the saved background reply or wait for the original Agent process to become idle or exit first.")
             }

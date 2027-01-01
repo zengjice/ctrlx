@@ -140,9 +140,9 @@ struct AgentWorkflowAgentListView: View {
         case nil:
             return steps
         case let .defaultAgentReserved(run):
-            return "\(steps) · Default Agent in use by \(run.name) · \(run.status.title)"
+            return "\(steps) · Default Agent in use by \(run.name) · \(run.isRestartRecovering == true ? "Recovering" : run.status.title)"
         case let .activeOnOtherAgents(run):
-            return "\(steps) · Active run · \(run.status.title)"
+            return "\(steps) · Active run · \(run.isRestartRecovering == true ? "Recovering" : run.status.title)"
         }
     }
 
@@ -204,7 +204,10 @@ struct AgentWorkflowAgentListView: View {
                                             AgentWorkflowRetryLabel(status: retry).font(.caption)
                                         }
                                         if let issue = run.summary.issue {
-                                            Text(issue).font(.caption).foregroundStyle(.orange).lineLimit(2)
+                                            Text(issue)
+                                                .font(.caption)
+                                                .foregroundStyle(run.summary.isRestartRecovering == true ? Color.secondary : Color.orange)
+                                                .lineLimit(2)
                                         } else if let approvalSummary = run.pendingApprovalSummary {
                                             Text(approvalSummary).font(.caption).foregroundStyle(.orange).lineLimit(2)
                                         }
@@ -216,7 +219,8 @@ struct AgentWorkflowAgentListView: View {
                                 }
                                 .accessibilityIdentifier("workflow-agent-\(run.summary.status.isTerminal ? "recent" : "run")-\(run.summary.id)")
                                 if !run.summary.status.isTerminal, !run.summary.requiresActionReview {
-                                    let paused = run.summary.status == .paused
+                                    let isRecovering = run.summary.isRestartRecovering == true
+                                    let paused = run.summary.status == .paused && !isRecovering
                                     Button {
                                         markUserInteracted()
                                         change()
@@ -229,7 +233,7 @@ struct AgentWorkflowAgentListView: View {
                                     .buttonStyle(.borderless)
                                     .disabled(changing || runError != nil || !endpoint.isConnected)
                                     .help(paused ? "Continue workflow" : "Pause workflow")
-                                    .accessibilityValue(run.summary.status.title)
+                                    .accessibilityValue(isRecovering ? "Recovering" : run.summary.status.title)
                                     .accessibilityIdentifier("workflow-agent-control")
                                 }
                             }
@@ -757,7 +761,8 @@ struct AgentWorkflowAgentListView: View {
 
     private func change() {
         guard !changing, let run = featuredRun, let hostID = resolvedHostID else { return }
-        if run.summary.status == .paused {
+        let isPausedForOperator = run.summary.status == .paused && run.summary.isRestartRecovering != true
+        if isPausedForOperator {
             if backgroundResultIDs.isEmpty, let confirmation = run.retryConfirmation(hostID: hostID) {
                 pendingContinueRetry = confirmation
                 return
@@ -769,7 +774,7 @@ struct AgentWorkflowAgentListView: View {
         runRefreshGeneration += 1
         Task {
             do {
-                featuredRun = try await endpoint.setWorkflowPaused(run.summary.status != .paused, runID: run.summary.id, hostID: hostID)
+                featuredRun = try await endpoint.setWorkflowPaused(true, runID: run.summary.id, hostID: hostID)
                 runError = nil
             } catch { controlError = error.localizedDescription }
             changing = false

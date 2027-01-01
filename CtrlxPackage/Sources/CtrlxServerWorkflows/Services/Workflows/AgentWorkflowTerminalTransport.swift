@@ -706,6 +706,10 @@ final package class AgentWorkflowTerminalTransport {
                 try gate.validate(claim)
                 throw error
             }
+        } else if await store.hasPendingAutomaticRetrySource(for: invocation) {
+            throw AgentWorkflowAutomaticRetrySuppressedError(
+                reason: "Automatic retry authority for \(instance.displayName) is unavailable after Host restart. Continue manually after checking the Agent."
+            )
         }
         try gate.validate(claim)
         let modelSelection = try await store.modelSelection(for: invocation)

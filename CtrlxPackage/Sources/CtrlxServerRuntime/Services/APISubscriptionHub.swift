@@ -707,7 +707,7 @@
         /// Excludes transient `Waiting for Agent` while `.running`, normal round-limit
         /// pauses, and historical failures that were later retried and succeeded (R39).
         package static func hasActiveUnrecoveredFailure(in run: AgentWorkflowRun) -> Bool {
-            guard run.status == .paused else { return false }
+            guard run.status == .paused, run.restartRecoveryPending != true else { return false }
             var latestByNode: [UUID: AgentWorkflowInvocation] = [:]
             for inv in run.invocations {
                 if let existing = latestByNode[inv.nodeID] {

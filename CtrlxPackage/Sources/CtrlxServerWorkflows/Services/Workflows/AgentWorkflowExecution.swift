@@ -183,6 +183,8 @@ package struct AgentWorkflowExecution: Sendable {
     package init(restoring run: AgentWorkflowRun) throws {
         try self.init(validating: run)
         if !run.status.isTerminal {
+            let wasActiveOrRecovering = run.status == .running || run.status == .finishing || run.restartRecoveryPending == true
+            var mutated = false
             for index in self.run.invocations.indices {
                 let invocation = self.run.invocations[index]
                 let isMultiTurnStep = self.run.isMultiTurnStep(for: invocation)
@@ -195,13 +197,54 @@ package struct AgentWorkflowExecution: Sendable {
                      .running:
                     self.run.invocations[index].status = .uncertain
                     self.run.invocations[index].issue = "Host restarted. Verify the native turn before continuing; do not resend."
+                    mutated = true
                 default: break
                 }
             }
-            self.run.status = .paused
-            self.run.automaticRetrySuppressed = true
-            self.run.issue = self.run.pendingApproval == nil ? "Host restarted. Verify Agent identities and pending tasks before continuing." : "Waiting for human approval."
-            changed()
+            // R3 (AC5 legacy compatibility): Backfill `pendingAutomaticRetrySources` for any
+            // restored non-terminal run whose latest invocation for a node in the current round
+            // is `.pending` after an earlier `.failed` attempt in the same round, so legacy
+            // ledgers cannot bypass cross-restart retry authority verification.
+            var latestIndexByNode: [UUID: Int] = [:]
+            var latestFailedByNode: [UUID: UUID] = [:]
+            for (index, invocation) in self.run.invocations.enumerated() where invocation.round == self.run.round {
+                if invocation.status == .failed {
+                    latestFailedByNode[invocation.nodeID] = invocation.id
+                }
+                latestIndexByNode[invocation.nodeID] = index
+            }
+            for (nodeID, latestIndex) in latestIndexByNode {
+                guard
+                    self.run.invocations[latestIndex].status == .pending,
+                    let priorFailedID = latestFailedByNode[nodeID],
+                    self.run.pendingAutomaticRetrySources?[nodeID] == nil else {
+                    continue
+                }
+                var sources = self.run.pendingAutomaticRetrySources ?? [:]
+                sources[nodeID] = priorFailedID
+                self.run.pendingAutomaticRetrySources = sources
+                mutated = true
+            }
+            if wasActiveOrRecovering {
+                self.run.status = .paused
+                self.run.restartRecoveryPending = true
+                self.run.issue = self.run.pendingApproval == nil
+                    ? "Host restarted. Recovering workflow…"
+                    : "Waiting for human approval."
+                changed()
+            } else {
+                let hadInterruptedAutoResume = latestIndexByNode.values.contains { index in
+                    let call = self.run.invocations[index]
+                    return call.status == .failed && call.automaticResumeAttempted == true
+                }
+                if hadInterruptedAutoResume, self.run.automaticRetrySuppressed != true {
+                    self.run.automaticRetrySuppressed = true
+                    mutated = true
+                }
+                if mutated {
+                    changed()
+                }
+            }
         }
     }
 
@@ -369,6 +412,7 @@ package struct AgentWorkflowExecution: Sendable {
             run.invocations[index].status = .succeeded
             run.invocations[index].result = .init(invocationID: id, nativeTurnID: nil, text: call.delivery.input.text, completedAt: now)
             run.status = .running
+            run.restartRecoveryPending = nil
             run.issue = nil
             run.automaticRetrySuppressed = nil
             run.controlRevision = (run.controlRevision ?? 0) + 1
@@ -444,6 +488,7 @@ package struct AgentWorkflowExecution: Sendable {
         // A native submit/finish can arrive before the terminal write returns.
         guard run.invocations[index].status == .writing else { return }
         run.invocations[index].status = .awaitingAcceptance
+        clearPendingAutomaticRetrySource(for: run.invocations[index].nodeID)
         changed()
     }
 
@@ -495,8 +540,10 @@ package struct AgentWorkflowExecution: Sendable {
         guard [.writing, .awaitingAcceptance].contains(run.invocations[index].status) else { return }
         run.invocations[index].status = .uncertain
         run.invocations[index].issue = reason
+        clearPendingAutomaticRetrySource(for: run.invocations[index].nodeID)
         if !run.status.isTerminal {
             run.status = .paused
+            run.restartRecoveryPending = nil
             run.issue = reason
         }
         changed()
@@ -593,6 +640,7 @@ package struct AgentWorkflowExecution: Sendable {
             run.invocations[index].nativeTranscriptPath = transcriptPath ?? invocation.nativeTranscriptPath
         }
         run.invocations[index].status = .running
+        clearPendingAutomaticRetrySource(for: run.invocations[index].nodeID)
         if
             invocation.stepTurn == nil,
             run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit,
@@ -636,6 +684,7 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].pendingCheckInPrompt = nil
         run.invocations[index].stalledSince = nil
         run.invocations[index].stallReason = nil
+        clearPendingAutomaticRetrySource(for: run.invocations[index].nodeID)
         settle(now: now)
         changed()
         return true
@@ -665,14 +714,17 @@ package struct AgentWorkflowExecution: Sendable {
         }
         run.invocations[index].status = .failed
         run.invocations[index].issue = reason
+        run.invocations[index].retryFeedbackSkipState = .notAttempted
         run.invocations[index].checkInPending = nil
         if suppressAutomaticRetry {
             run.invocations[index].pendingCheckInPrompt = nil
         }
         run.invocations[index].stalledSince = nil
         run.invocations[index].stallReason = nil
+        clearPendingAutomaticRetrySource(for: run.invocations[index].nodeID)
         if !run.status.isTerminal {
             run.status = .paused
+            run.restartRecoveryPending = nil
             run.issue = reason
             if suppressAutomaticRetry {
                 run.automaticRetrySuppressed = true
@@ -816,6 +868,7 @@ package struct AgentWorkflowExecution: Sendable {
         }
         if !run.status.isTerminal {
             run.status = .paused
+            run.restartRecoveryPending = nil
             run.issue = reason
         }
         changed()
@@ -1283,15 +1336,28 @@ package struct AgentWorkflowExecution: Sendable {
 
     package mutating func pause(reason: String, operatorInitiated: Bool = false) {
         guard !run.status.isTerminal else { return }
-        guard run.status != .paused || run.issue != reason || operatorInitiated else { return }
+        guard run.status != .paused || run.issue != reason || operatorInitiated || run.restartRecoveryPending == true else { return }
         run.status = .paused
+        run.restartRecoveryPending = nil
         run.issue = reason
         if operatorInitiated {
             run.automaticRetrySuppressed = true
+            run.pendingAutomaticRetrySources = nil
             run.controlRevision = (run.controlRevision ?? 0) + 1
             for index in run.invocations.indices where run.invocations[index].round == run.round && run.invocations[index].status == .failed {
                 run.invocations[index].pendingCheckInPrompt = nil
             }
+        }
+        changed()
+    }
+
+    package mutating func failRestartRecovery(reason: String, suppressAutomaticRetry: Bool = false) {
+        guard !run.status.isTerminal, run.status == .paused, run.restartRecoveryPending == true else { return }
+        run.restartRecoveryPending = nil
+        run.issue = reason
+        if suppressAutomaticRetry {
+            run.automaticRetrySuppressed = true
+            run.pendingAutomaticRetrySources = nil
         }
         changed()
     }
@@ -1849,6 +1915,101 @@ package struct AgentWorkflowExecution: Sendable {
         changed()
     }
 
+    package struct ConfirmedRestartSubmission: Sendable {
+        package let invocationID: UUID
+        package let instance: AgentWorkflowInstance
+        package let turn: PluginWorkflowTurn
+        package let allowFirstConversationBinding: Bool
+
+        package init(
+            invocationID: UUID,
+            instance: AgentWorkflowInstance,
+            turn: PluginWorkflowTurn,
+            allowFirstConversationBinding: Bool
+        ) {
+            self.invocationID = invocationID
+            self.instance = instance
+            self.turn = turn
+            self.allowFirstConversationBinding = allowFirstConversationBinding
+        }
+    }
+
+    package mutating func completeRestartRecovery(
+        instances: [AgentWorkflowInstance],
+        now: Date,
+        confirmedSubmissions: [ConfirmedRestartSubmission] = [],
+        resumedLiveInvocationIDs: Set<UUID> = [],
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:],
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+    ) throws {
+        try run.checkApprovalBeforeResume()
+        guard run.status == .paused, run.restartRecoveryPending == true, now < run.authorizationExpiresAt else {
+            throw AgentWorkflowError("The workflow is no longer awaiting restart recovery.")
+        }
+        for submission in confirmedSubmissions {
+            try recoverAcceptance(
+                invocationID: submission.invocationID,
+                instance: submission.instance,
+                turn: submission.turn,
+                allowFirstConversationBinding: submission.allowFirstConversationBinding
+            )
+        }
+        for id in resumedLiveInvocationIDs {
+            guard
+                let call = run.invocations.first(where: { $0.id == id }),
+                call.round == run.round,
+                call.status == .uncertain,
+                call.nativeTurnID != nil,
+                run.definition.nodes.first(where: { $0.id == call.nodeID })?.kind == .agent else {
+                throw AgentWorkflowError("The workflow changed before restart recovery completed.")
+            }
+        }
+        guard !run.invocations.contains(where: {
+            $0.round == run.round && $0.status == .uncertain && !resumedLiveInvocationIDs.contains($0.id)
+        }) else {
+            throw AgentWorkflowError("Unverified tasks remain after Host restart.")
+        }
+        guard !run.invocations.contains(where: {
+            $0.round == run.round && $0.status == .running && $0.interruptedTurnID != nil && $0.interruptionContinued != true
+        }) else {
+            throw AgentWorkflowError("An interrupted step requires human review before continuing.")
+        }
+        let latestByNode: [UUID: AgentWorkflowInvocation] = run.invocations.reduce(into: [:]) { result, call in
+            guard call.round == run.round else { return }
+            result[call.nodeID] = call
+        }
+        guard !latestByNode.values.contains(where: { $0.status == .failed }) else {
+            throw AgentWorkflowError("A failed step in the current round cannot be resumed directly by restart recovery.")
+        }
+        let issue = try refreshBindings(
+            instances: instances,
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID,
+            validateDirectories: false
+        )
+        try validateDirectoryAlignment(
+            instances: run.instances,
+            sessionDirectories: sessionDirectories,
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID,
+            requireUnresolvedVerification: true
+        )
+        for index in run.invocations.indices where resumedLiveInvocationIDs.contains(run.invocations[index].id) {
+            run.invocations[index].status = .running
+            run.invocations[index].issue = nil
+        }
+        run.restartRecoveryPending = nil
+        run.status = run.finishRequest == nil ? .running : .finishing
+        run.automaticRetrySuppressed = nil
+        run.issue = issue
+        settle(now: now)
+        if run.status != .paused {
+            run.controlRevision = (run.controlRevision ?? 0) + 1
+        }
+        changed()
+    }
+
     package mutating func resume(
         instances: [AgentWorkflowInstance],
         roundLimit: Int? = nil,
@@ -1857,7 +2018,8 @@ package struct AgentWorkflowExecution: Sendable {
         resumedBackgroundMonitoringIDs: Set<UUID> = [],
         hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
         homeDirectoriesByHostID: [UUID: String] = [:],
-        sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:],
+        automaticRetrySourceByNode: [UUID: UUID] = [:]
     ) throws {
         try run.checkApprovalBeforeResume()
         guard run.status == .paused, now < run.authorizationExpiresAt else {
@@ -1936,7 +2098,22 @@ package struct AgentWorkflowExecution: Sendable {
             run.invocations[index].issue = nil
         }
         run.status = run.finishRequest == nil ? .running : .finishing
+        run.restartRecoveryPending = nil
         run.automaticRetrySuppressed = nil
+        if automaticRetrySourceByNode.isEmpty {
+            run.pendingAutomaticRetrySources = nil
+        } else {
+            var merged: [UUID: UUID] = [:]
+            if let existing = run.pendingAutomaticRetrySources {
+                for (nodeID, sourceID) in existing where invocation(nodeID: nodeID, round: run.round)?.status == .pending {
+                    merged[nodeID] = sourceID
+                }
+            }
+            for (nodeID, sourceID) in automaticRetrySourceByNode {
+                merged[nodeID] = sourceID
+            }
+            run.pendingAutomaticRetrySources = merged.isEmpty ? nil : merged
+        }
         run.issue = issue
         settle(now: now)
         run.controlRevision = (run.controlRevision ?? 0) + 1
@@ -1995,7 +2172,9 @@ package struct AgentWorkflowExecution: Sendable {
             run.loopExitRequest = nil
         }
         run.status = .paused
+        run.restartRecoveryPending = nil
         run.automaticRetrySuppressed = true
+        run.pendingAutomaticRetrySources = nil
         run.issue = "Step marked for retry by operator. Choose Continue when ready."
         run.controlRevision = (run.controlRevision ?? 0) + 1
         changed()
@@ -2109,6 +2288,7 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].stallReason = nil
         run.invocations[index].hasAskedQuestion = nil
         run.status = .paused
+        run.restartRecoveryPending = nil
         run.automaticRetrySuppressed = true
         run.issue = "Saved background reply confirmed by operator. Continue when ready."
         run.controlRevision = (run.controlRevision ?? 0) + 1
@@ -2261,6 +2441,7 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].stallReason = nil
         run.invocations[index].hasAskedQuestion = nil
         run.status = .paused
+        run.restartRecoveryPending = nil
         run.automaticRetrySuppressed = true
         run.issue = isFollowUpTurn
             ? "Latest follow-up reply confirmed by operator. Continue when ready."
@@ -2317,12 +2498,22 @@ package struct AgentWorkflowExecution: Sendable {
     package mutating func end() {
         guard !run.status.isTerminal else { return }
         run.status = .ended
+        run.restartRecoveryPending = nil
+        run.pendingAutomaticRetrySources = nil
         run.controlRevision = (run.controlRevision ?? 0) + 1
         run.issue = nil
         for index in run.invocations.indices where run.invocations[index].status == .pending {
             run.invocations[index].status = .cancelled
         }
         changed()
+    }
+
+    private mutating func clearPendingAutomaticRetrySource(for nodeID: UUID) {
+        guard run.pendingAutomaticRetrySources?[nodeID] != nil else { return }
+        run.pendingAutomaticRetrySources?[nodeID] = nil
+        if run.pendingAutomaticRetrySources?.isEmpty == true {
+            run.pendingAutomaticRetrySources = nil
+        }
     }
 
     private func invocation(nodeID: UUID, round: Int) -> AgentWorkflowInvocation? {
@@ -2363,6 +2554,7 @@ package struct AgentWorkflowExecution: Sendable {
         if let finish = run.finishRequest {
             if run.invocations.first(where: { $0.id == finish.invocationID })?.status == .succeeded {
                 run.status = .completed
+                run.pendingAutomaticRetrySources = nil
                 run.issue = nil
             }
             return
@@ -2370,6 +2562,7 @@ package struct AgentWorkflowExecution: Sendable {
         guard run.status == .running else { return }
         if roundSucceeded, run.definition.loop == nil || run.hasExitedLoop {
             run.status = .completed
+            run.pendingAutomaticRetrySources = nil
             run.issue = nil
         } else if now >= run.authorizationExpiresAt {
             run.status = .paused
@@ -2377,6 +2570,7 @@ package struct AgentWorkflowExecution: Sendable {
         } else if roundSucceeded {
             if run.round < run.roundLimit {
                 run.round += 1
+                run.pendingAutomaticRetrySources = nil
             } else {
                 run.status = .paused
                 run.issue = "Round limit reached. Increase the limit to continue, or end this workflow."

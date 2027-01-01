@@ -80,7 +80,11 @@ public struct WorkflowPaneStatusLabel: View {
         case .ended:
             .ended
         case .paused:
-            attentionLabel(for: status) != nil ? .attention : .paused
+            if status.isRestartRecovering == true {
+                .running
+            } else {
+                attentionLabel(for: status) != nil ? .attention : .paused
+            }
         case .running,
              .finishing:
             attentionLabel(for: status) != nil ? .attention : .running
@@ -118,6 +122,8 @@ public struct WorkflowPaneStatusLabel: View {
         var parts: [String] = []
         if let attention = attentionLabel(for: status) {
             parts.append(attention)
+        } else if status.status == .paused, status.isRestartRecovering == true {
+            parts.append("Recovering")
         } else if [.running, .finishing].contains(status.status), status.waitingForBackgroundWork == true {
             parts.append("Waiting on background")
         }
@@ -278,7 +284,12 @@ enum WorkflowToolbarBadge: Equatable {
         case .running,
              .finishing:
             self = (run.summary.awaitingStepCompletion == true || run.notification?.needsAttention == true) ? .attention : .running
-        case .paused: self = run.notification?.needsAttention == true ? .attention : .paused
+        case .paused:
+            if run.summary.isRestartRecovering == true {
+                self = .running
+            } else {
+                self = run.notification?.needsAttention == true ? .attention : .paused
+            }
         case .completed:
             guard !viewedCompletion, run.notification?.viewedAt == nil else { return nil }
             self = .completed
@@ -301,6 +312,9 @@ public extension AgentWorkflowRunState {
     }
 
     var progressTitle: String {
+        if summary.isRestartRecovering == true {
+            return "Recovering"
+        }
         if hasPendingApprovalNotification {
             return "Needs approval"
         }
