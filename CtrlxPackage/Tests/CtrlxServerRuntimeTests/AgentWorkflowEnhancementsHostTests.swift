@@ -8318,4 +8318,235 @@ struct AgentWorkflowEnhancementsHostTests {
         #expect(response.error?.code == "unsupported_on_remote_host")
         #expect(rpcCount.value == 0)
     }
+
+    @Test
+    @MainActor
+    func operatorCLIWorkflowStartSupportsMaxRoundsRejectsConflictsAndGatesOlderRemoteHosts() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-cli-max-rounds-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let hostID = UUID(), roomID = UUID()
+        let devObs = makeObservation(pid: 81, paneID: "%81", displayName: "Dev", directory: "/work/shared")
+        let revObs = makeObservation(pluginID: "claude-code", pid: 82, paneID: "%82", displayName: "Rev", directory: "/work/shared")
+        let store = AgentWorkflowStore(fileURL: dir.appendingPathComponent("ledger.json"), hostID: hostID, inputGate: .init())
+        let catalog = try await store.reconcile([devObs, revObs])
+        let service = AgentWorkflowService(
+            store: store,
+            scan: { _ in [devObs, revObs] },
+            schedule: { _ in },
+            now: { self.now }
+        )
+        let authorizer = CLICallerAuthorizer(isOperatorCLIEnabled: { true }, managedAgents: { .init(agents: []) })
+        let operatorPeer = try #require(PluginIngressPeer.capture(peerPID: 999, userID: 501) { _ in
+            .init(processID: 999, parentProcessID: 1, userID: 501, startSeconds: 10, startMicroseconds: 0)
+        })
+        let feature = AgentWorkflowScenario.feature
+        let bindings = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode([
+            feature.leadRoleID.uuidString: catalog[0].target,
+            feature.reviewerRoleID.uuidString: catalog[1].target,
+        ]))
+        let expiresAt = ISO8601DateFormatter().string(from: now.addingTimeInterval(3_600))
+
+        // 1. Conflicting preset_options + top-level max_rounds / commit is rejected with 0 RPCs.
+        let rpcCount = LockIsolated(0)
+        for conflictParams: [String: JSONValue] in [
+            [
+                "id": .string(feature.presetID.uuidString),
+                "revision": .int(AgentWorkflowScenario.currentVersion),
+                "request_id": .string(UUID().uuidString),
+                "expires_at": .string(expiresAt),
+                "room_id": .string(roomID.uuidString),
+                "preset_options": .object(["commit": .bool(true)]),
+                "max_rounds": .int(5),
+            ],
+            [
+                "id": .string(feature.presetID.uuidString),
+                "revision": .int(AgentWorkflowScenario.currentVersion),
+                "request_id": .string(UUID().uuidString),
+                "expires_at": .string(expiresAt),
+                "room_id": .string(roomID.uuidString),
+                "preset_options": .object(["maximumRounds": .int(5)]),
+                "commit": .bool(true),
+            ],
+            [
+                "id": .string(feature.presetID.uuidString),
+                "revision": .int(AgentWorkflowScenario.currentVersion),
+                "request_id": .string(UUID().uuidString),
+                "expires_at": .string(expiresAt),
+                "room_id": .string(roomID.uuidString),
+                "preset_options": .object(["max_rounds": .int(5)]),
+            ],
+        ] {
+            let res = await WorkflowOperatorCLIService.handle(
+                JSONRPCRequest(id: "conflict", method: "workflow.start", params: conflictParams),
+                peer: operatorPeer,
+                authorizer: authorizer,
+                hostLabel: nil,
+                resolveHostID: { hostID },
+                perform: { _, _ in
+                    rpcCount.withValue { $0 += 1 }
+                    return AgentWorkflowResponse(hostID: hostID)
+                }
+            )
+            #expect(!res.ok && res.error?.code == "invalid_params")
+        }
+        #expect(rpcCount.value == 0)
+
+        // 2. Non-integer max_rounds (bool, double, string) rejected with 0 RPCs.
+        for bad in [JSONValue.bool(true), .double(5.5), .string("5")] {
+            let res = await WorkflowOperatorCLIService.handle(
+                JSONRPCRequest(id: "bad-type", method: "workflow.start", params: [
+                    "id": .string(feature.presetID.uuidString),
+                    "revision": .int(AgentWorkflowScenario.currentVersion),
+                    "request_id": .string(UUID().uuidString),
+                    "expires_at": .string(expiresAt),
+                    "room_id": .string(roomID.uuidString),
+                    "max_rounds": bad,
+                ]),
+                peer: operatorPeer,
+                authorizer: authorizer,
+                hostLabel: nil,
+                resolveHostID: { hostID },
+                perform: { _, _ in
+                    rpcCount.withValue { $0 += 1 }
+                    return AgentWorkflowResponse(hostID: hostID)
+                }
+            )
+            #expect(!res.ok && res.error?.code == "invalid_params")
+        }
+        #expect(rpcCount.value == 0)
+
+        // 3. Older v3.1.69 remote Host (supportsWorkflowEnhancements: true, supportsPresetMaxRounds: false):
+        //    - Custom max_rounds: 5 is rejected with unsupported_on_remote_host and 0 RPCs.
+        //    - Explicit default max_rounds: 30 + commit: true succeeds, strips maximumRounds, and keeps commit: true!
+        let oldHostBlocked = await WorkflowOperatorCLIService.handle(
+            JSONRPCRequest(id: "old-custom", method: "workflow.start", params: [
+                "id": .string(feature.presetID.uuidString),
+                "revision": .int(AgentWorkflowScenario.currentVersion),
+                "request_id": .string(UUID().uuidString),
+                "expires_at": .string(expiresAt),
+                "room_id": .string(roomID.uuidString),
+                "role_bindings": bindings,
+                "max_rounds": .int(5),
+            ]),
+            peer: operatorPeer,
+            authorizer: authorizer,
+            hostLabel: "Old Mac",
+            resolveHostID: { hostID },
+            perform: { _, _ in
+                rpcCount.withValue { $0 += 1 }
+                return AgentWorkflowResponse(hostID: hostID)
+            },
+            supportsRoomWorkflows: true,
+            supportsWorkflowEnhancements: true,
+            supportsPresetMaxRounds: false
+        )
+        #expect(!oldHostBlocked.ok && oldHostBlocked.error?.code == "unsupported_on_remote_host")
+        #expect(rpcCount.value == 0)
+
+        let capturedOldHostPreset = LockIsolated<AgentWorkflowPresetOptions?>(nil)
+        let oldHostDefaultCommit = await WorkflowOperatorCLIService.handle(
+            JSONRPCRequest(id: "old-default", method: "workflow.start", params: [
+                "id": .string(feature.presetID.uuidString),
+                "revision": .int(AgentWorkflowScenario.currentVersion),
+                "request_id": .string(UUID().uuidString),
+                "expires_at": .string(expiresAt),
+                "room_id": .string(roomID.uuidString),
+                "role_bindings": bindings,
+                "commit": .bool(true),
+                "max_rounds": .int(30),
+            ]),
+            peer: operatorPeer,
+            authorizer: authorizer,
+            hostLabel: "Old Mac",
+            resolveHostID: { hostID },
+            perform: { cmd, name in
+                if case let .start(_, _, _, _, _, _, _, _, _, _, _, preset, _) = cmd.operation {
+                    capturedOldHostPreset.setValue(preset)
+                }
+                return try await service.handle(cmd, operatorName: name)
+            },
+            supportsRoomWorkflows: true,
+            supportsWorkflowEnhancements: true,
+            supportsPresetMaxRounds: false
+        )
+        #expect(oldHostDefaultCommit.ok, "\(oldHostDefaultCommit.error?.message ?? "")")
+        #expect(capturedOldHostPreset.value == AgentWorkflowPresetOptions(commit: true, maximumRounds: nil))
+        let firstRun = try #require(try await store.snapshot().runs.first)
+        #expect(firstRun.roundLimit == 30 && firstRun.definition.nodes.last?.name == "Commit")
+        _ = try await store.update(runID: firstRun.id) { $0.end() }
+
+        // 4. Updated Host accepts max_rounds: 6 -> run.roundLimit == 6, and next start without max_rounds restores 30.
+        let customReqID = UUID()
+        let customRes = await WorkflowOperatorCLIService.handle(
+            JSONRPCRequest(id: "new-custom", method: "workflow.start", params: [
+                "id": .string(feature.presetID.uuidString),
+                "revision": .int(AgentWorkflowScenario.currentVersion),
+                "request_id": .string(customReqID.uuidString),
+                "expires_at": .string(expiresAt),
+                "room_id": .string(roomID.uuidString),
+                "role_bindings": bindings,
+                "max_rounds": .int(6),
+            ]),
+            peer: operatorPeer,
+            authorizer: authorizer,
+            hostLabel: nil,
+            resolveHostID: { hostID },
+            perform: { cmd, name in try await service.handle(cmd, operatorName: name) },
+            supportsRoomWorkflows: true,
+            supportsWorkflowEnhancements: true,
+            supportsPresetMaxRounds: true
+        )
+        #expect(customRes.ok, "\(customRes.error?.message ?? "")")
+        let customRun = try #require(try await store.snapshot().runs.first { $0.id == customReqID })
+        #expect(customRun.roundLimit == 6)
+        _ = try await store.update(runID: customRun.id) { $0.end() }
+
+        // 5. CLIRemoteHostBridge forwards supportsPresetMaxRounds from SessionStateMessage (nil -> blocks custom with 0 commands).
+        let remoteSends = LockIsolated(0)
+        let oldRemoteState = SessionStateMessage(
+            pairId: "pair-v3169",
+            paneStates: [:],
+            homeDirectory: "/Users/remote",
+            agentWorkflowVersion: AgentWorkflowWire.version,
+            workspaceIdentity: .init(hostID: hostID, serverID: "srv-remote"),
+            supportsWorkflowDirectoryGuard: true,
+            roomWorkflowProtocolVersion: AgentWorkflowWire.roomWorkflowVersion,
+            supportsWorkflowEnhancements: true,
+            supportsRequiredStartRoomID: true,
+            supportsPresetMaxRounds: nil
+        )
+        let transport = CLIRemoteHostBridge.Transport(
+            pairID: "pair-v3169",
+            hostName: "Remote v3.1.69",
+            state: oldRemoteState,
+            hasReceivedState: { true },
+            rooms: { [] },
+            roomNamed: { _ in nil },
+            windows: { [] },
+            panes: { [] },
+            paneState: { _ in nil },
+            projects: { [] },
+            sendCommand: { _, _, _ in
+                remoteSends.withValue { $0 += 1 }
+                return CommandResponseMessage(commandId: UUID(), success: true)
+            },
+            submitAgentResponse: { _, _, _, _ in true },
+            revealRemotePane: { _ in }
+        )
+        let bridgedBlocked = await CLIRemoteHostBridge.handle(
+            JSONRPCRequest(id: "bridge-1", method: "workflow.start", params: [
+                "id": .string(feature.presetID.uuidString),
+                "revision": .int(AgentWorkflowScenario.currentVersion),
+                "request_id": .string(UUID().uuidString),
+                "expires_at": .string(expiresAt),
+                "room_id": .string(roomID.uuidString),
+                "max_rounds": .int(5),
+            ]),
+            transport: transport,
+            peer: operatorPeer,
+            authorizer: authorizer
+        )
+        #expect(!bridgedBlocked.ok && bridgedBlocked.error?.code == "unsupported_on_remote_host")
+        #expect(remoteSends.value == 0)
+    }
 }

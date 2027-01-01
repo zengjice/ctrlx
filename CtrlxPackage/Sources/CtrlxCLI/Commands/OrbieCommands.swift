@@ -677,6 +677,7 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
     @Flag(help: "Include a local commit step after review (built-in development presets only)") var commit = false
     @Flag(help: "Include human approval, publication and verification (built-in Release preset only)") var publish = false
     @Flag(name: .customLong("no-artifacts"), help: "Skip local Git HEAD and artifact SHA-256 verification (requires --publish on built-in Release preset)") var noArtifacts = false
+    @Option(name: .customLong("max-rounds"), help: "Override maximum loop rounds for this run (looping built-in presets only, 1...2147483647)") var maxRounds: Int?
     @OptionGroup var options: GlobalOptions
     var method: String {
         "orbie.workflows.start"
@@ -700,6 +701,13 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
         }
         if noArtifacts {
             p["requiresArtifacts"] = .bool(false)
+        }
+        if let maxRounds {
+            let maxAllowed = Int(Int32.max)
+            guard (1...maxAllowed).contains(maxRounds) else {
+                throw ValidationError("--max-rounds must be between 1 and \(maxAllowed).")
+            }
+            p["maximumRounds"] = .int(maxRounds)
         }
         if let parentMessageID {
             p["parentMessageID"] = .string(parentMessageID.uuidString)

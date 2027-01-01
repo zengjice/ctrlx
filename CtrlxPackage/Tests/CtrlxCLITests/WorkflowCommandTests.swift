@@ -208,4 +208,34 @@ struct WorkflowCommandTests {
             _ = try emptyTurn.parameters()
         }
     }
+
+    @Test
+    func workflowStartParsesAndValidatesMaxRoundsBounds() throws {
+        let defID = UUID().uuidString
+        let roomID = UUID().uuidString
+        let expiresAt = "2030-01-01T00:00:00Z"
+        let maxAllowed = Int(Int32.max)
+
+        for rounds in [1, 5, maxAllowed] {
+            let cmd = try WorkflowStartCommand.parse([
+                defID, "--revision", "8", "--expires-at", expiresAt, "--room-id", roomID, "--max-rounds", "\(rounds)",
+            ])
+            let params = try cmd.parameters()
+            #expect(params["max_rounds"] == .int(rounds))
+        }
+
+        let omitted = try WorkflowStartCommand.parse([
+            defID, "--revision", "8", "--expires-at", expiresAt, "--room-id", roomID,
+        ])
+        #expect(try omitted.parameters()["max_rounds"] == nil)
+
+        for invalid in ["0", "-1", "\(maxAllowed + 1)"] {
+            let cmd = try WorkflowStartCommand.parse([
+                defID, "--revision", "8", "--expires-at", expiresAt, "--room-id", roomID, "--max-rounds=\(invalid)",
+            ])
+            #expect(throws: ValidationError.self) {
+                _ = try cmd.parameters()
+            }
+        }
+    }
 }

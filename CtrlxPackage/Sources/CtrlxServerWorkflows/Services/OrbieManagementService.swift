@@ -316,7 +316,7 @@ final package class OrbieManagementService {
             let saved = try await service.save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory)
             return try ["definition": OrbieAPIParameters.encode(AgentWorkflowDefinitionSummary(saved))]
         }
-        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings", "roleLaunchSpecs", "parentMessageID", "summarize", "notify", "allowDirectoryMismatch", "presetOptions", "commit", "publish", "requiresArtifacts", "roomID"] : ["id", "revision", "requestID", "expiresAt"])
+        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings", "roleLaunchSpecs", "parentMessageID", "summarize", "notify", "allowDirectoryMismatch", "presetOptions", "commit", "publish", "requiresArtifacts", "maximumRounds", "roomID"] : ["id", "revision", "requestID", "expiresAt"])
         let id = try OrbieAPIParameters.uuid(p, "id")
         guard let revision = p["revision"]?.intValue, revision >= 1 else { throw AgentWorkflowError("Use the latest revision from workflows show or run.") }
         let run: AgentWorkflowRun
@@ -331,18 +331,45 @@ final package class OrbieManagementService {
                 }
             }
             let allowDirectoryMismatch: Bool? = nil
+            let hasNestedPresetOptions = p["presetOptions"] != nil && p["presetOptions"] != .null
+            let hasFlatPresetOption = ["commit", "publish", "requiresArtifacts", "maximumRounds"].contains {
+                p[$0] != nil && p[$0] != .null
+            }
+            if hasNestedPresetOptions, hasFlatPresetOption {
+                throw AgentWorkflowError(
+                    "Specify either presetOptions or top-level preset option flags (commit, publish, requiresArtifacts, maximumRounds), not both."
+                )
+            }
             let presetOptions: AgentWorkflowPresetOptions?
             if let rawOptions = p["presetOptions"], rawOptions != .null {
+                guard case let .object(dict) = rawOptions else {
+                    throw AgentWorkflowError("Expected a JSON object for presetOptions.")
+                }
+                let allowedKeys: Set<String> = ["commit", "publish", "requiresArtifacts", "maximumRounds"]
+                let unknownKeys = Set(dict.keys).subtracting(allowedKeys)
+                guard unknownKeys.isEmpty else {
+                    throw AgentWorkflowError("Unknown presetOptions key(s): \(unknownKeys.sorted().joined(separator: ", ")).")
+                }
                 let decoded = try JSONDecoder().decode(AgentWorkflowPresetOptions.self, from: JSONEncoder().encode(rawOptions))
                 presetOptions = decoded.isEmpty ? nil : decoded
             } else {
                 guard ["commit", "publish", "requiresArtifacts"].allSatisfy({ p[$0] == nil || p[$0] == .null || p[$0]?.boolValue != nil }) else {
                     throw AgentWorkflowError("Expected boolean preset option flags.")
                 }
+                let maximumRounds: Int?
+                if let rawMaxRounds = p["maximumRounds"], rawMaxRounds != .null {
+                    guard let value = rawMaxRounds.intValue else {
+                        throw AgentWorkflowError("Expected an integer maximumRounds.")
+                    }
+                    maximumRounds = value
+                } else {
+                    maximumRounds = nil
+                }
                 let built = AgentWorkflowPresetOptions(
                     commit: p["commit"]?.boolValue,
                     publish: p["publish"]?.boolValue,
-                    requiresArtifacts: p["requiresArtifacts"]?.boolValue
+                    requiresArtifacts: p["requiresArtifacts"]?.boolValue,
+                    maximumRounds: maximumRounds
                 )
                 presetOptions = built.isEmpty ? nil : built
             }
@@ -360,12 +387,21 @@ final package class OrbieManagementService {
                 presetOptions: presetOptions,
                 startRoomID: startRoomID
             )
+            // Validate deterministic preset option contracts BEFORE reserving a delegation slot (#1b).
+            let normalizedPresetOptions: AgentWorkflowPresetOptions?
+            if let scenario = AgentWorkflowScenario.builtIn(id: id) {
+                normalizedPresetOptions = try presetOptions?.normalizedOrNil(for: scenario)
+            } else if let presetOptions, !presetOptions.isEmpty {
+                throw AgentWorkflowError("Preset options are only supported for built-in workflow configurations.")
+            } else {
+                normalizedPresetOptions = nil
+            }
             if
                 existing == nil,
                 let resolved = try? preStartSnapshot.resolvedStartDefinition(
                     id: id,
                     expectedRevision: revision,
-                    presetOptions: presetOptions,
+                    presetOptions: normalizedPresetOptions,
                     startRoomID: startRoomID
                 ) {
                 let effective = try resolved.definition.applyingRoleOverrides(
@@ -381,14 +417,20 @@ final package class OrbieManagementService {
             let link: OrbieDelegation?
             if let parentID {
                 guard ["summarize", "notify"].allSatisfy({ p[$0] == nil || p[$0]?.boolValue != nil }) else { throw AgentWorkflowError("Expected boolean result preferences.") }
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = .sortedKeys
                 let parent = try await interaction.store.message(parentID)
                 if existing != nil, parent?.delegations?.contains(where: { $0.requestID == requestID && $0.workflowDefinitionID == id }) != true {
                     throw AgentWorkflowError("This run belongs to an earlier request. Inspect it instead of starting it again.")
                 }
+                let savedFingerprint = parent?.delegations?.first(where: { $0.requestID == requestID && $0.workflowDefinitionID == id })?.fingerprint
+                let fingerprint = try Self.workflowStartFingerprint(
+                    params: p,
+                    scenario: AgentWorkflowScenario.builtIn(id: id),
+                    rawPresetOptions: presetOptions,
+                    normalizedPresetOptions: normalizedPresetOptions,
+                    savedFingerprint: savedFingerprint
+                )
                 link = try await interaction.store.reserveWorkflow(parentID: parentID, caller: caller, request: .init(
-                    requestID: requestID, messageID: UUID(), fingerprint: Data(SHA256.hash(data: encoder.encode(p))),
+                    requestID: requestID, messageID: UUID(), fingerprint: fingerprint,
                     notify: p["notify"]?.boolValue ?? false, summarize: p["summarize"]?.boolValue ?? true, workflowDefinitionID: id
                 ), existingRun: existing != nil)
             } else {
@@ -400,7 +442,7 @@ final package class OrbieManagementService {
                     initialInput: input, roleBindings: bindings, roleLaunchSpecs: launchSpecs, expectedInstances: expected, retain: parentID != nil,
                     allowDirectoryMismatch: allowDirectoryMismatch,
                     forbiddenAutoCreateDirectory: orbieDirectoryPath,
-                    presetOptions: presetOptions,
+                    presetOptions: normalizedPresetOptions,
                     startRoomID: startRoomID
                 )
                 if let parentID, let link {
@@ -523,6 +565,133 @@ final package class OrbieManagementService {
                     break
                 }
             }
+        }
+    }
+
+    private static func workflowStartFingerprint(
+        params: [String: JSONValue],
+        scenario: AgentWorkflowScenario?,
+        rawPresetOptions: AgentWorkflowPresetOptions?,
+        normalizedPresetOptions: AgentWorkflowPresetOptions?,
+        savedFingerprint: Data?
+    ) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        func hash(_ dict: [String: JSONValue]) throws -> Data {
+            Data(SHA256.hash(data: try encoder.encode(dict)))
+        }
+        guard let scenario else {
+            return try hash(params)
+        }
+
+        // Canonicalize all built-in preset option shapes (top-level flags, empty presetOptions,
+        // explicit default maximumRounds, and nested presetOptions) into one representation.
+        var base = params
+        for key in ["commit", "publish", "requiresArtifacts", "maximumRounds", "presetOptions"] {
+            base.removeValue(forKey: key)
+        }
+        var canonical = base
+        if let normalizedPresetOptions {
+            canonical["presetOptions"] = try OrbieAPIParameters.encode(normalizedPresetOptions)
+        }
+        let canonicalHash = try hash(canonical)
+        guard let savedFingerprint, savedFingerprint != canonicalHash else {
+            return canonicalHash
+        }
+
+        // Preserve backward compatibility with pre-change persisted delegations (which hashed
+        // raw parameters before preset canonicalization and could never carry custom maximumRounds).
+        if
+            normalizedPresetOptions?.maximumRounds == nil,
+            try matchesLegacyWorkflowStartFingerprint(
+                params: params,
+                base: base,
+                scenario: scenario,
+                rawPresetOptions: rawPresetOptions,
+                normalizedPresetOptions: normalizedPresetOptions,
+                savedFingerprint: savedFingerprint,
+                hash: hash
+            ) {
+            return savedFingerprint
+        }
+        return canonicalHash
+    }
+
+    private static func matchesLegacyWorkflowStartFingerprint(
+        params: [String: JSONValue],
+        base: [String: JSONValue],
+        scenario: AgentWorkflowScenario,
+        rawPresetOptions: AgentWorkflowPresetOptions?,
+        normalizedPresetOptions: AgentWorkflowPresetOptions?,
+        savedFingerprint: Data,
+        hash: ([String: JSONValue]) throws -> Data
+    ) throws -> Bool {
+        let defaultMax = scenario.defaultMaximumRounds(publish: rawPresetOptions?.publish == true)
+        var strippedRaw = params
+        if let rawTop = strippedRaw["maximumRounds"], rawTop == .null || (defaultMax != nil && rawTop.intValue == defaultMax) {
+            strippedRaw.removeValue(forKey: "maximumRounds")
+        }
+        if case var .object(optionsObj) = strippedRaw["presetOptions"], let rawNested = optionsObj["maximumRounds"] {
+            if rawNested == .null || (defaultMax != nil && rawNested.intValue == defaultMax) {
+                optionsObj.removeValue(forKey: "maximumRounds")
+                if optionsObj.isEmpty {
+                    strippedRaw.removeValue(forKey: "presetOptions")
+                } else {
+                    strippedRaw["presetOptions"] = .object(optionsObj)
+                }
+            }
+        }
+        if try hash(strippedRaw) == savedFingerprint {
+            return true
+        }
+        for optionMap in legacyPresetOptionMaps(for: scenario, normalized: normalizedPresetOptions) {
+            if !optionMap.isEmpty {
+                var legacyTop = base
+                for (key, value) in optionMap {
+                    legacyTop[key] = value
+                }
+                if try hash(legacyTop) == savedFingerprint {
+                    return true
+                }
+            }
+            var legacyNested = base
+            legacyNested["presetOptions"] = .object(optionMap)
+            if try hash(legacyNested) == savedFingerprint {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Enumerates every valid pre-change (non-null) boolean preset option map that normalizes
+    /// to `normalized` for `scenario` (excluding custom `maximumRounds`), so historical raw-param
+    /// delegations remain compatible across top-level and nested `presetOptions` retries.
+    private static func legacyPresetOptionMaps(
+        for scenario: AgentWorkflowScenario,
+        normalized: AgentWorkflowPresetOptions?
+    ) -> [[String: JSONValue]] {
+        if let normalized {
+            if scenario.group == .development, normalized.commit == true {
+                return [["commit": .bool(true)]]
+            }
+            if scenario == .release, normalized.publish == true {
+                if normalized.requiresArtifacts == false {
+                    return [["publish": .bool(true), "requiresArtifacts": .bool(false)]]
+                }
+                return [
+                    ["publish": .bool(true)],
+                    ["publish": .bool(true), "requiresArtifacts": .bool(true)],
+                ]
+            }
+            return []
+        }
+        switch scenario.group {
+        case .development:
+            return [[:], ["commit": .bool(false)]]
+        case .delivery:
+            return [[:], ["publish": .bool(false)]]
+        case .analysis:
+            return [[:]]
         }
     }
 }

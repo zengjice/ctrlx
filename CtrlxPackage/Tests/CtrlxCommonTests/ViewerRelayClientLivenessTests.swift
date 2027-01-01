@@ -206,6 +206,86 @@ struct ViewerRelayClientLivenessTests {
         #expect(client.hostHomeDirectory == nil)
     }
 
+    @Test("Preset max rounds capability gates custom values and resets on disconnect and host switch")
+    func presetMaxRoundsCapabilityLifecycleAndFailClosed() async throws {
+        let upgrades = UpgradeCounter()
+        let server = try await MuteRelay.start(countingUpgradesInto: upgrades)
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let client = ViewerRelayClient()
+        let url = try #require(URL(string: "ws://127.0.0.1:\(server.port)"))
+        await client.connect(serverURL: url, pairId: "pair-a", deviceId: "viewer-max-rounds", deviceName: "Viewer", publicKey: e2ee.publicKey.base64EncodedString(), publicKeyId: e2ee.keyId, e2eeService: e2ee)
+        defer { Task { await client.disconnect() } }
+        try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.70", minRequiredPartnerVersion: "")))
+        try #require(await waitUntil { client.isHostConnected })
+
+        // 1. Updated Host advertises supportsPresetMaxRounds == true.
+        try await upgrades.send(.sessionState(.init(
+            pairId: "pair-a",
+            paneStates: [:],
+            agentWorkflowVersion: AgentWorkflowWire.version,
+            roomWorkflowProtocolVersion: AgentWorkflowWire.roomWorkflowVersion,
+            supportsWorkflowEnhancements: true,
+            supportsRequiredStartRoomID: true,
+            supportsPresetMaxRounds: true
+        )))
+        try #require(await waitUntil { client.hostSupportsPresetMaxRounds })
+
+        // 2. Host disconnect resets hostSupportsPresetMaxRounds immediately.
+        try await upgrades.send(.hostDisconnected)
+        try #require(await waitUntil { !client.isHostConnected })
+        #expect(!client.hostSupportsPresetMaxRounds)
+
+        // 3. Reconnecting to v3.1.69 Host (supportsWorkflowEnhancements: true, supportsPresetMaxRounds: nil) fails closed on custom maximumRounds.
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.69", minRequiredPartnerVersion: "")))
+        try #require(await waitUntil { client.isHostConnected })
+        try await upgrades.send(.sessionState(.init(
+            pairId: "pair-a",
+            paneStates: [:],
+            agentWorkflowVersion: AgentWorkflowWire.version,
+            roomWorkflowProtocolVersion: AgentWorkflowWire.roomWorkflowVersion,
+            supportsWorkflowEnhancements: true,
+            supportsRequiredStartRoomID: true,
+            supportsPresetMaxRounds: nil
+        )))
+        try #require(await waitUntil { client.hasReceivedSessionState && client.hostSupportsWorkflowEnhancements })
+        #expect(!client.hostSupportsPresetMaxRounds)
+
+        let customStart = ManageAgentWorkflows(
+            .start(
+                definitionID: AgentWorkflowScenario.feature.presetID,
+                expectedRevision: AgentWorkflowScenario.currentVersion,
+                requestID: UUID(),
+                authorizationExpiresAt: Date().addingTimeInterval(600),
+                presetOptions: .init(maximumRounds: 5),
+                startRoomID: UUID()
+            ),
+            roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion,
+            workflowEnhancementsVersion: AgentWorkflowWire.enhancementsVersion
+        )
+        let blocked = await client.sendCommand(customStart, paneId: "")
+        if case let .failure(error) = blocked {
+            #expect(error.localizedDescription.contains("Update the Host Mac"))
+        } else {
+            Issue.record("Expected v3.1.69 Host without supportsPresetMaxRounds to fail closed on custom maximumRounds")
+        }
+
+        // 4. Re-enable on pair-a, then disconnect & connect to pair-b -> resets hostSupportsPresetMaxRounds to false.
+        try await upgrades.send(.sessionState(.init(
+            pairId: "pair-a",
+            paneStates: [:],
+            agentWorkflowVersion: AgentWorkflowWire.version,
+            supportsWorkflowEnhancements: true,
+            supportsPresetMaxRounds: true
+        )))
+        try #require(await waitUntil { client.hostSupportsPresetMaxRounds })
+        await client.disconnect()
+        #expect(!client.hostSupportsPresetMaxRounds)
+        await client.connect(serverURL: url, pairId: "pair-b", deviceId: "viewer-max-rounds", deviceName: "Viewer", publicKey: e2ee.publicKey.base64EncodedString(), publicKeyId: e2ee.keyId, e2eeService: e2ee)
+        #expect(!client.hostSupportsPresetMaxRounds)
+    }
+
     @Test("Room notes are gated on Host capability and reset on disconnect")
     func roomNotesCapability() async throws {
         let upgrades = UpgradeCounter()

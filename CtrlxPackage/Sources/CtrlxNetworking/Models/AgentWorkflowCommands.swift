@@ -170,18 +170,74 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
             }
         }
 
+        public func normalizingStartPresetOptions() throws -> Self {
+            guard
+                case let .start(
+                    definitionID, expectedRevision, requestID, authorizationExpiresAt,
+                    initialInput, roleBindings, roleLaunchSpecs, notifyOnAgentCompletion,
+                    additionalAttachmentIDs, allowDirectoryMismatch, confirmedDirectoryFingerprint,
+                    presetOptions, startRoomID
+                ) = self,
+                let scenario = AgentWorkflowScenario.builtIn(id: definitionID),
+                let presetOptions else {
+                return self
+            }
+            let normalized = try presetOptions.normalizedOrNil(for: scenario)
+            return .start(
+                definitionID: definitionID,
+                expectedRevision: expectedRevision,
+                requestID: requestID,
+                authorizationExpiresAt: authorizationExpiresAt,
+                initialInput: initialInput,
+                roleBindings: roleBindings,
+                roleLaunchSpecs: roleLaunchSpecs,
+                notifyOnAgentCompletion: notifyOnAgentCompletion,
+                additionalAttachmentIDs: additionalAttachmentIDs,
+                allowDirectoryMismatch: allowDirectoryMismatch,
+                confirmedDirectoryFingerprint: confirmedDirectoryFingerprint,
+                presetOptions: normalized,
+                startRoomID: startRoomID
+            )
+        }
+
+        public var requiresPresetMaxRoundsCapability: Bool {
+            guard
+                case let .start(definitionID, _, _, _, _, _, _, _, _, _, _, presetOptions, _) = self,
+                let presetOptions,
+                presetOptions.maximumRounds != nil else {
+                return false
+            }
+            if let scenario = AgentWorkflowScenario.builtIn(id: definitionID) {
+                if let normalized = try? presetOptions.normalized(for: scenario) {
+                    return normalized.maximumRounds != nil
+                }
+                return true
+            }
+            return true
+        }
+
         public var requiresEnhancementsCapability: Bool {
             switch self {
             case let .save(definition, _, _):
-                definition.agentLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true
-            case let .start(_, _, _, _, _, _, roleLaunchSpecs, _, _, _, _, presetOptions, startRoomID):
-                presetOptions?.isEmpty == false
+                return definition.agentLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true
+            case let .start(definitionID, _, _, _, _, _, roleLaunchSpecs, _, _, _, _, presetOptions, startRoomID):
+                let effectivePresetOptions: AgentWorkflowPresetOptions?
+                if let presetOptions, let scenario = AgentWorkflowScenario.builtIn(id: definitionID) {
+                    if let normalized = try? presetOptions.normalized(for: scenario) {
+                        effectivePresetOptions = normalized.isEmpty ? nil : normalized
+                    } else {
+                        effectivePresetOptions = presetOptions
+                    }
+                } else {
+                    effectivePresetOptions = presetOptions?.isEmpty == false ? presetOptions : nil
+                }
+                return effectivePresetOptions != nil
                     || startRoomID != nil
                     || roleLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true
             case let .remoteWorkflow(remote):
-                remote.requiresEnhancementsCapability
+                return remote.requiresEnhancementsCapability
             default:
-                false
+                return false
             }
         }
 

@@ -6278,7 +6278,8 @@
                     roomWorkflowProtocolVersion: AgentWorkflowWire.roomWorkflowVersion,
                     supportsRemoteWorkflowModels: true,
                     supportsWorkflowEnhancements: true,
-                    supportsRequiredStartRoomID: true
+                    supportsRequiredStartRoomID: true,
+                    supportsPresetMaxRounds: true
                 ).fittingUnreadCompletedWorkflows(unreadCompletedWorkflows, watermark: unreadCompletedWorkflowWatermark)
             }
 

@@ -40,6 +40,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
     private let supportsRoomWorkflowsCheck: @MainActor @Sendable () -> Bool
     private let supportsRemoteModelsCheck: @MainActor @Sendable () -> Bool
     private let supportsEnhancementsCheck: @MainActor @Sendable () -> Bool
+    private let supportsPresetMaxRoundsCheck: @MainActor @Sendable () -> Bool
     private let hostHomeDirectoryProvider: @MainActor @Sendable () -> String?
     private let perform: @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
 
@@ -71,6 +72,10 @@ public struct AgentWorkflowEndpoint: Identifiable {
         supportsEnhancementsCheck()
     }
 
+    public var supportsPresetMaxRounds: Bool {
+        supportsPresetMaxRoundsCheck()
+    }
+
     public var hostHomeDirectory: String? {
         hostHomeDirectoryProvider()
     }
@@ -84,6 +89,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
         supportsRoomWorkflows: @escaping @MainActor @Sendable () -> Bool = { true },
         supportsRemoteModels: @escaping @MainActor @Sendable () -> Bool = { true },
         supportsEnhancements: @escaping @MainActor @Sendable () -> Bool = { true },
+        supportsPresetMaxRounds: @escaping @MainActor @Sendable () -> Bool = { true },
         hostHomeDirectory: @escaping @MainActor @Sendable () -> String? = { nil },
         perform: @escaping @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
     ) {
@@ -96,6 +102,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
         self.supportsRoomWorkflowsCheck = supportsRoomWorkflows
         self.supportsRemoteModelsCheck = supportsRemoteModels
         self.supportsEnhancementsCheck = supportsEnhancements
+        self.supportsPresetMaxRoundsCheck = supportsPresetMaxRounds
         self.hostHomeDirectoryProvider = hostHomeDirectory
         self.perform = perform
     }
@@ -104,7 +111,8 @@ public struct AgentWorkflowEndpoint: Identifiable {
         guard isConnected else { throw AgentWorkflowError("The Host is offline. Its workflows continue there.") }
         guard isReady else { throw AgentWorkflowError("Waiting for the Host's workflow information.") }
         guard isSupported else { throw AgentWorkflowError("Update the Host Mac to manage Agent workflows.") }
-        if case let .save(definition, _, clearWorkingDirectory) = operation {
+        let normalizedOperation = try operation.normalizingStartPresetOptions()
+        if case let .save(definition, _, clearWorkingDirectory) = normalizedOperation {
             let (normalized, clearedByBlank) = definition.normalizingWorkingDirectoryForSave()
             if !supportsDirectoryGuard, normalized.workingDirectory != nil || clearedByBlank || clearWorkingDirectory == true {
                 throw AgentWorkflowError("Update CtrlX on the Host Mac to save a workflow target working folder.")
@@ -115,27 +123,30 @@ public struct AgentWorkflowEndpoint: Identifiable {
             try AgentWorkflowWire.validate(normalized)
         }
         if
-            case let .start(_, _, _, _, _, _, _, _, _, allowDirectoryMismatch, confirmedDirectoryFingerprint, _, _) = operation,
+            case let .start(_, _, _, _, _, _, _, _, _, allowDirectoryMismatch, confirmedDirectoryFingerprint, _, _) = normalizedOperation,
             !supportsDirectoryGuard,
             allowDirectoryMismatch == true || confirmedDirectoryFingerprint != nil {
             throw AgentWorkflowError("Update CtrlX on the Host Mac to confirm cross-folder workflow starts.")
         }
-        if operation.requiresRoomWorkflowCapability, !supportsRoomWorkflows {
+        if normalizedOperation.requiresRoomWorkflowCapability, !supportsRoomWorkflows {
             throw AgentWorkflowError("Update CtrlX on the Host Mac to use cross-Host Room workflows.")
         }
-        if operation.requiresRemoteWorkflowModelsCapability, !supportsRemoteModels {
+        if normalizedOperation.requiresRemoteWorkflowModelsCapability, !supportsRemoteModels {
             throw AgentWorkflowError("Update CtrlX on \(name) to load remote models and effort options.")
         }
-        if operation.requiresEnhancementsCapability, !supportsEnhancements {
+        if normalizedOperation.requiresEnhancementsCapability, !supportsEnhancements {
             throw AgentWorkflowError("Update CtrlX on \(name) to use workflow auto-create Fork, auto-recycle, built-in preset options, or start-time Room selection.")
         }
+        if normalizedOperation.requiresPresetMaxRoundsCapability, !supportsPresetMaxRounds {
+            throw AgentWorkflowError("Update CtrlX on \(name) to customize max rounds for built-in workflows.")
+        }
         let command = ManageAgentWorkflows(
-            operation,
+            normalizedOperation,
             expectedHostID: hostID,
             roomWorkflowVersion: supportsRoomWorkflows ? AgentWorkflowWire.roomWorkflowVersion : nil,
             workflowEnhancementsVersion: supportsEnhancements ? AgentWorkflowWire.enhancementsVersion : nil
         )
-        if !operation.isFixedSizeRead {
+        if !normalizedOperation.isFixedSizeRead {
             guard try JSONEncoder().encode(command).count <= command.maximumEncodedBytes else {
                 throw AgentWorkflowError("The workflow request is too large.")
             }
@@ -185,6 +196,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
             supportsRoomWorkflows: { connection?.relayClient.hostRoomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion },
             supportsRemoteModels: { connection?.relayClient.hostSupportsRemoteWorkflowModels == true },
             supportsEnhancements: { connection?.relayClient.hostSupportsWorkflowEnhancements == true },
+            supportsPresetMaxRounds: { connection?.relayClient.hostSupportsPresetMaxRounds == true },
             hostHomeDirectory: { connection?.relayClient.hostHomeDirectory }
         ) { command in
             guard let connection else { throw ViewerRelayClientError.notConnected }
@@ -261,7 +273,7 @@ package enum AgentWorkflowRoundLimitValidation: Equatable, Sendable {
 }
 
 package enum AgentWorkflowRoundLimitInput {
-    package static let maximumAllowed = Int(Int32.max)
+    package static let maximumAllowed = AgentWorkflowLoop.maximumAllowedRounds
     package static let quickIncrementDeltas = [1, 3, 5]
 
     package static func validate(_ text: String, minimum: Int) -> AgentWorkflowRoundLimitValidation {

@@ -90,6 +90,7 @@
             supportsRoomWorkflows: Bool = true,
             supportsWorkflowEnhancements: Bool = true,
             supportsRequiredStartRoomID: Bool = true,
+            supportsPresetMaxRounds: Bool = true,
             remoteHomeDirectory: String? = nil,
             openAttachmentStream: @escaping (String, Int) throws -> FilesCLIService.UploadStream = FilesCLIService.openRegularUploadStream
         ) async -> JSONRPCResponse {
@@ -107,6 +108,7 @@
                     supportsRoomWorkflows: supportsRoomWorkflows,
                     supportsWorkflowEnhancements: supportsWorkflowEnhancements,
                     supportsRequiredStartRoomID: supportsRequiredStartRoomID,
+                    supportsPresetMaxRounds: supportsPresetMaxRounds,
                     remoteHomeDirectory: remoteHomeDirectory,
                     openAttachmentStream: openAttachmentStream
                 )
@@ -141,6 +143,7 @@
             supportsRoomWorkflows: Bool,
             supportsWorkflowEnhancements: Bool,
             supportsRequiredStartRoomID: Bool,
+            supportsPresetMaxRounds: Bool,
             remoteHomeDirectory: String?,
             openAttachmentStream: (String, Int) throws -> FilesCLIService.UploadStream
         ) async throws -> [String: JSONValue] {
@@ -467,10 +470,27 @@
                     }
                 }
                 let allowDirectoryMismatch: Bool? = nil
-                let presetOptions: AgentWorkflowPresetOptions?
+                let hasNestedPresetOptions = p["preset_options"] != nil && p["preset_options"] != .null
+                let hasFlatPresetOption = ["commit", "publish", "requires_artifacts", "max_rounds"].contains {
+                    p[$0] != nil && p[$0] != .null
+                }
+                if hasNestedPresetOptions, hasFlatPresetOption {
+                    throw APIError.invalidParams(
+                        "Specify either preset_options or top-level preset option flags (commit, publish, requires_artifacts, max_rounds), not both."
+                    )
+                }
+                let rawPresetOptionsValue: AgentWorkflowPresetOptions?
                 if let rawPresetOptions = p["preset_options"], rawPresetOptions != .null {
+                    guard case let .object(dict) = rawPresetOptions else {
+                        throw APIError.invalidParams("preset_options must be a JSON object.")
+                    }
+                    let allowedKeys: Set<String> = ["commit", "publish", "requiresArtifacts", "maximumRounds"]
+                    let unknownKeys = Set(dict.keys).subtracting(allowedKeys)
+                    guard unknownKeys.isEmpty else {
+                        throw APIError.invalidParams("Unknown preset_options key(s): \(unknownKeys.sorted().joined(separator: ", ")).")
+                    }
                     let decoded = try rawPresetOptions.decode(AgentWorkflowPresetOptions.self)
-                    presetOptions = decoded.isEmpty ? nil : decoded
+                    rawPresetOptionsValue = decoded.isEmpty ? nil : decoded
                 } else {
                     let commitOpt: Bool? = if let raw = p["commit"], raw != .null {
                         try {
@@ -490,12 +510,29 @@
                             return v
                         }()
                     } else { nil }
+                    let maxRoundsOpt: Int? = if let raw = p["max_rounds"], raw != .null {
+                        try {
+                            guard let v = raw.intValue else { throw APIError.invalidParams("max_rounds must be an integer.") }
+                            return v
+                        }()
+                    } else { nil }
                     let built = AgentWorkflowPresetOptions(
                         commit: commitOpt,
                         publish: publishOpt,
-                        requiresArtifacts: artifactsOpt
+                        requiresArtifacts: artifactsOpt,
+                        maximumRounds: maxRoundsOpt
                     )
-                    presetOptions = built.isEmpty ? nil : built
+                    rawPresetOptionsValue = built.isEmpty ? nil : built
+                }
+                let presetOptions: AgentWorkflowPresetOptions?
+                if let rawOptions = rawPresetOptionsValue {
+                    if let scenario = AgentWorkflowScenario.builtIn(id: id) {
+                        presetOptions = try rawOptions.normalizedOrNil(for: scenario)
+                    } else {
+                        presetOptions = rawOptions.isEmpty ? nil : rawOptions
+                    }
+                } else {
+                    presetOptions = nil
                 }
                 let startRoomID = try optionalUUID(p, "room_id")
                 if startRoomID != nil, !supportsRoomWorkflows || !supportsWorkflowEnhancements {
@@ -510,6 +547,13 @@
                     throw CLIRemoteHostBridge.BridgeError(
                         code: "unsupported_on_remote_host",
                         message: "Built-in workflow preset options are not supported by '\(target)'. Update CtrlX on that Mac."
+                    )
+                }
+                if presetOptions?.maximumRounds != nil, !supportsPresetMaxRounds {
+                    let target = hostLabel ?? "remote Host"
+                    throw CLIRemoteHostBridge.BridgeError(
+                        code: "unsupported_on_remote_host",
+                        message: "Custom --max-rounds for built-in workflows is not supported by '\(target)'. Update CtrlX on that Mac."
                     )
                 }
                 var initialInput: AgentWorkflowInput? = try p["initial_input"].map { try $0.decode(AgentWorkflowInput.self) }

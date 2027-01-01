@@ -168,6 +168,7 @@ public struct AgentWorkflowEdge: Codable, Equatable, Hashable, Sendable {
 
 public struct AgentWorkflowLoop: Codable, Equatable, Sendable {
     public static let defaultMaximumRounds = 20
+    public static let maximumAllowedRounds = Int(Int32.max)
 
     public var finalNodeID: UUID
     public var maximumRounds: Int

@@ -276,4 +276,91 @@ struct AgentWorkflowEnhancementsCommonTests {
         #expect(preservedFresh.workingDirectory == "/work/room")
         #expect(preservedFresh.autoRecycle == true)
     }
+
+    @Test
+    @MainActor
+    func duplicateInheritsCustomMaxRoundsAndEndpointGatesOldHostAfterDefaultNormalization() async throws {
+        let hostID = UUID(), roomID = UUID()
+        let feature = try AgentWorkflowScenario.feature.builtInDefinition(hostID: hostID)
+        let copyCustom = feature.duplicated(applying: .init(commit: true, maximumRounds: 6))
+        #expect(copyCustom.isBuiltIn == nil && !copyCustom.isReadOnlyBuiltIn)
+        #expect(copyCustom.nodes.last?.name == "Commit")
+        #expect(copyCustom.loop?.maximumRounds == 6)
+        try AgentWorkflowWire.validate(copyCustom)
+
+        let release = try AgentWorkflowScenario.release.builtInDefinition(hostID: hostID)
+        let copyRelease = release.duplicated(applying: .init(publish: true, requiresArtifacts: false, maximumRounds: 4))
+        #expect(copyRelease.isBuiltIn == nil)
+        #expect(copyRelease.loop?.maximumRounds == 4)
+        try AgentWorkflowWire.validate(copyRelease)
+
+        // Older v3.1.69 Host: supportsEnhancements == true, supportsPresetMaxRounds == false.
+        var sentRequests: [ManageAgentWorkflows] = []
+        var supportsPresetMaxRounds = false
+        let endpoint = AgentWorkflowEndpoint(
+            id: "remote-v3169",
+            name: "Mac v3.1.69",
+            connected: { true },
+            supported: { true },
+            supportsRoomWorkflows: { true },
+            supportsEnhancements: { true },
+            supportsPresetMaxRounds: { supportsPresetMaxRounds }
+        ) { request in
+            sentRequests.append(request)
+            return AgentWorkflowResponse(hostID: hostID)
+        }
+
+        // Explicit default (30 on Feature) + Commit normalizes out maximumRounds and succeeds on v3.1.69!
+        _ = try await endpoint.request(
+            .start(
+                definitionID: AgentWorkflowScenario.feature.presetID,
+                expectedRevision: AgentWorkflowScenario.currentVersion,
+                requestID: UUID(),
+                authorizationExpiresAt: Date().addingTimeInterval(600),
+                presetOptions: .init(commit: true, maximumRounds: 30),
+                startRoomID: roomID
+            ),
+            hostID: hostID
+        )
+        #expect(sentRequests.count == 1)
+        if case let .start(_, _, _, _, _, _, _, _, _, _, _, sentPreset, _) = sentRequests[0].operation {
+            #expect(sentPreset == AgentWorkflowPresetOptions(commit: true, maximumRounds: nil))
+        } else {
+            Issue.record("Expected normalized .start request")
+        }
+
+        // Custom non-default maximumRounds (5 on Feature) fails closed with 0 wire sends on v3.1.69.
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await endpoint.request(
+                .start(
+                    definitionID: AgentWorkflowScenario.feature.presetID,
+                    expectedRevision: AgentWorkflowScenario.currentVersion,
+                    requestID: UUID(),
+                    authorizationExpiresAt: Date().addingTimeInterval(600),
+                    presetOptions: .init(maximumRounds: 5),
+                    startRoomID: roomID
+                ),
+                hostID: hostID
+            )
+        }
+        #expect(sentRequests.count == 1)
+
+        // Once Host upgrades to advertise supportsPresetMaxRounds, custom maximumRounds succeeds.
+        supportsPresetMaxRounds = true
+        _ = try await endpoint.request(
+            .start(
+                definitionID: AgentWorkflowScenario.feature.presetID,
+                expectedRevision: AgentWorkflowScenario.currentVersion,
+                requestID: UUID(),
+                authorizationExpiresAt: Date().addingTimeInterval(600),
+                presetOptions: .init(maximumRounds: 5),
+                startRoomID: roomID
+            ),
+            hostID: hostID
+        )
+        #expect(sentRequests.count == 2)
+        if case let .start(_, _, _, _, _, _, _, _, _, _, _, sentPreset, _) = sentRequests[1].operation {
+            #expect(sentPreset == AgentWorkflowPresetOptions(maximumRounds: 5))
+        }
+    }
 }

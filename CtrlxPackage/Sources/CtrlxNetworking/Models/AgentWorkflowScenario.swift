@@ -6,15 +6,22 @@ public struct AgentWorkflowPresetOptions: Codable, Equatable, Hashable, Sendable
     public var commit: Bool?
     public var publish: Bool?
     public var requiresArtifacts: Bool?
+    public var maximumRounds: Int?
 
-    public init(commit: Bool? = nil, publish: Bool? = nil, requiresArtifacts: Bool? = nil) {
+    public init(
+        commit: Bool? = nil,
+        publish: Bool? = nil,
+        requiresArtifacts: Bool? = nil,
+        maximumRounds: Int? = nil
+    ) {
         self.commit = commit
         self.publish = publish
         self.requiresArtifacts = requiresArtifacts
+        self.maximumRounds = maximumRounds
     }
 
     public var isEmpty: Bool {
-        commit == nil && publish == nil && requiresArtifacts == nil
+        commit == nil && publish == nil && requiresArtifacts == nil && maximumRounds == nil
     }
 
     public func normalized(for scenario: AgentWorkflowScenario) throws -> Self {
@@ -33,11 +40,32 @@ public struct AgentWorkflowPresetOptions: Codable, Equatable, Hashable, Sendable
         if requiresArtifacts != nil, !(scenario == .release && effectivePublish) {
             throw AgentWorkflowError("Artifact manifest verification can only be configured when Release publication is enabled.")
         }
+        let normalizedMaximumRounds: Int?
+        if let maximumRounds {
+            guard let defaultMax = scenario.defaultMaximumRounds(publish: effectivePublish) else {
+                if scenario == .release {
+                    throw AgentWorkflowError("Max rounds can only be configured when Release publication is enabled.")
+                }
+                throw AgentWorkflowError("Max rounds is only supported for looping built-in workflow presets.")
+            }
+            guard (1...AgentWorkflowLoop.maximumAllowedRounds).contains(maximumRounds) else {
+                throw AgentWorkflowError("Max rounds must be between 1 and \(AgentWorkflowLoop.maximumAllowedRounds).")
+            }
+            normalizedMaximumRounds = maximumRounds == defaultMax ? nil : maximumRounds
+        } else {
+            normalizedMaximumRounds = nil
+        }
         return Self(
             commit: effectiveCommit ? true : nil,
             publish: effectivePublish ? true : nil,
-            requiresArtifacts: (effectivePublish && !effectiveRequiresArtifacts) ? false : nil
+            requiresArtifacts: (effectivePublish && !effectiveRequiresArtifacts) ? false : nil,
+            maximumRounds: normalizedMaximumRounds
         )
+    }
+
+    public func normalizedOrNil(for scenario: AgentWorkflowScenario) throws -> Self? {
+        let normalized = try normalized(for: scenario)
+        return normalized.isEmpty ? nil : normalized
     }
 }
 
@@ -130,8 +158,8 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
 
     public var supportedOptions: [String] {
         switch group {
-        case .development: ["commit"]
-        case .delivery: ["publish", "no-artifacts"]
+        case .development: ["commit", "max-rounds"]
+        case .delivery: ["publish", "no-artifacts", "max-rounds"]
         case .analysis: []
         }
     }
@@ -210,6 +238,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             commit: normalized.commit == true,
             publish: normalized.publish == true,
             requiresArtifacts: normalized.requiresArtifacts ?? true,
+            maximumRounds: normalized.maximumRounds,
             builtIn: true
         )
     }
@@ -218,13 +247,15 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         hostID: UUID,
         commit: Bool = false,
         publish: Bool = false,
-        requiresArtifacts: Bool = true
+        requiresArtifacts: Bool = true,
+        maximumRounds: Int? = nil
     ) throws -> AgentWorkflowDefinition {
         try buildDefinition(
             hostID: hostID,
             commit: commit,
             publish: publish,
             requiresArtifacts: requiresArtifacts,
+            maximumRounds: maximumRounds,
             builtIn: false
         )
     }
@@ -234,6 +265,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         commit: Bool,
         publish: Bool,
         requiresArtifacts: Bool,
+        maximumRounds: Int?,
         builtIn: Bool
     ) throws -> AgentWorkflowDefinition {
         guard !commit || group == .development, !publish || self == .release else {
@@ -241,6 +273,18 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         }
         guard requiresArtifacts || (self == .release && publish) else {
             throw AgentWorkflowError("Artifact manifest verification can only be disabled for Release publication.")
+        }
+        let validatedMaximumRounds: Int?
+        if let maximumRounds {
+            let normalized = try AgentWorkflowPresetOptions(
+                commit: commit ? true : nil,
+                publish: publish ? true : nil,
+                requiresArtifacts: (self == .release && publish && !requiresArtifacts) ? false : nil,
+                maximumRounds: maximumRounds
+            ).normalized(for: self)
+            validatedMaximumRounds = normalized.maximumRounds
+        } else {
+            validatedMaximumRounds = nil
         }
         let lead = builtIn ? leadRoleID : UUID()
         let reviewer = builtIn ? reviewerRoleID : UUID()
@@ -330,8 +374,8 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
                 append(approve, includesResult: true)
                 step("publish-once", "Publish once", Self.releasePublishPrompt(requiresArtifacts: requiresArtifacts))
                 step("verify-publication", "Verify publication", "Read only. Check the actual target against approved artifacts and receipts. Report verified results, uncertainty and recovery needs. Never republish.", review: true)
-                if let maximumRounds = defaultMaximumRounds(publish: true) {
-                    definition.loop = .init(finalNodeID: verify, maximumRounds: maximumRounds, entryNodeID: prepare, includesResult: true, exitNodeID: approve.id)
+                if let defaultMaximumRounds = defaultMaximumRounds(publish: true) {
+                    definition.loop = .init(finalNodeID: verify, maximumRounds: validatedMaximumRounds ?? defaultMaximumRounds, entryNodeID: prepare, includesResult: true, exitNodeID: approve.id)
                 }
             } else {
                 let verify = step("verify-candidate", "Verify candidate", "Independently verify scope, commit, channel, applicable signatures, artifact paths and hashes, tests, risks and rollback. \(candidateOnly) \(deliverable)", review: true, task: .textAndAttachments)
@@ -390,8 +434,8 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             )
             definition.nodes.append(final)
             definition.edges.append(.init(source: review, target: final.id))
-            if let maximumRounds = defaultMaximumRounds() {
-                definition.loop = .init(finalNodeID: repair, maximumRounds: maximumRounds, entryNodeID: review, exitNodeID: final.id)
+            if let defaultMaximumRounds = defaultMaximumRounds() {
+                definition.loop = .init(finalNodeID: repair, maximumRounds: validatedMaximumRounds ?? defaultMaximumRounds, entryNodeID: review, exitNodeID: final.id)
             }
         }
         try AgentWorkflowWire.validate(definition)

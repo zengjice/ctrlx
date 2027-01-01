@@ -186,7 +186,8 @@ Never impersonate a participant or bypass questions or drafts.
   `agents discover` entries (never mix formats or downgrade after failure) and
   optional `--launch-specs FILE` (supporting Fresh or Fork mode and optional
   `autoRecycle`). For built-in preset configurations, pass optional `--commit`,
-  `--publish [--no-artifacts]`, and `--room-id ROOM_UUID`. Check
+  `--publish [--no-artifacts]`, `--max-rounds N` (looping presets only,
+  per-run), and `--room-id ROOM_UUID`. Check
   `workflows run UUID` after a lost reply; retry only with identical inputs.
 - `workflows pause/resume/end RUN_UUID --revision N [--expires-at ISO8601]`
   (`end` retains history; non-recycled participants stay open, while idle

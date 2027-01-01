@@ -208,6 +208,8 @@ public struct SessionStateMessage: Codable, Sendable {
     /// Host atomically enforces required `startRoomID` on new workflow starts while validating
     /// full `existingStart` idempotency for legacy room-less replays.
     public let supportsRequiredStartRoomID: Bool?
+    /// Host supports built-in workflow start-time `maximumRounds` preset option.
+    public let supportsPresetMaxRounds: Bool?
 
     public var fileTabs: [HostFileTab]? {
         guard legacyFileTabs != nil || independentResources != nil else { return nil }
@@ -326,6 +328,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsRemoteWorkflowModels
         case supportsWorkflowEnhancements
         case supportsRequiredStartRoomID
+        case supportsPresetMaxRounds
     }
 
     public init(
@@ -428,7 +431,8 @@ public struct SessionStateMessage: Codable, Sendable {
         roomWorkflowProtocolVersion: Int? = nil,
         supportsRemoteWorkflowModels: Bool? = nil,
         supportsWorkflowEnhancements: Bool? = nil,
-        supportsRequiredStartRoomID: Bool? = nil
+        supportsRequiredStartRoomID: Bool? = nil,
+        supportsPresetMaxRounds: Bool? = nil
     ) {
         self.independentResources = independentResources
         self.supportsResourceAuthorization = supportsResourceAuthorization
@@ -531,6 +535,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsRemoteWorkflowModels = supportsRemoteWorkflowModels
         self.supportsWorkflowEnhancements = supportsWorkflowEnhancements
         self.supportsRequiredStartRoomID = supportsRequiredStartRoomID
+        self.supportsPresetMaxRounds = supportsPresetMaxRounds
     }
 
     /// Returns a copy with the `pairId` replaced. Centralises the per-connection
@@ -794,7 +799,8 @@ public struct SessionStateMessage: Codable, Sendable {
             roomWorkflowProtocolVersion: roomWorkflowProtocolVersion,
             supportsRemoteWorkflowModels: supportsRemoteWorkflowModels,
             supportsWorkflowEnhancements: supportsWorkflowEnhancements,
-            supportsRequiredStartRoomID: supportsRequiredStartRoomID
+            supportsRequiredStartRoomID: supportsRequiredStartRoomID,
+            supportsPresetMaxRounds: supportsPresetMaxRounds
         )
     }
 }

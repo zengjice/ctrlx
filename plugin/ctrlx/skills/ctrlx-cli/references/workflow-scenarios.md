@@ -25,8 +25,8 @@ both saved project workflows and the 8 read-only built-in preset configurations
 (`Feature`, `Bugfix`, `Hotfix`, `Refactor`, `Performance`, `Release`,
 `Investigation`, `Code Review`). Reuse a suitable saved project workflow before
 starting a built-in configuration directly with `--task`, fresh `--bindings` /
-`--launch-specs`, optional `--commit` / `--publish` / `--no-artifacts`, and
-required `--room-id`.
+`--launch-specs`, optional `--commit` / `--publish` / `--no-artifacts` /
+`--max-rounds N`, and required `--room-id`.
 
 When intent, scope, target and authorization are clear, act and explain why.
 For material ambiguity—or a borderline medium engineering task where single Agent
@@ -60,6 +60,10 @@ gate to work around a blocked action.
     approval, one publication and read-only verification); add `--no-artifacts`
     only for remote or container releases without local Git/artifact manifest
     checks (human approval remains mandatory).
+  - Pass `--max-rounds N` (`1...2147483647`) to override the loop round limit
+    for this run only on looping built-in presets (`feature`, `bugfix`, `hotfix`,
+    `refactor`, `performance`, and `release --publish`); non-looping presets
+    (`investigation`, `code-review`, and `release` without `--publish`) reject it.
   - Always pass `--room-id ROOM_UUID` when starting any saved configuration or
     built-in preset; all participating Agents (including cross-Host Room
     members) must belong to that Room without mutating the configuration.

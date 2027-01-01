@@ -426,7 +426,7 @@ package struct AgentWorkflowArchive: Codable, Equatable, Sendable {
             guard let scenario = base.builtInScenario else {
                 throw AgentWorkflowError("This built-in workflow configuration is unavailable.")
             }
-            let normalizedOptions = try presetOptions?.normalized(for: scenario)
+            let normalizedOptions = try presetOptions?.normalizedOrNil(for: scenario)
             let expanded = try scenario.builtInDefinition(hostID: hostID, options: normalizedOptions)
             return (expanded, normalizedOptions)
         }
@@ -840,10 +840,11 @@ package struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         let normalizedAllowMismatch = allowDirectoryMismatch == true
         let normalizedFingerprint = try AgentWorkflowStore.normalizedDirectoryFingerprint(confirmedDirectoryFingerprint)
         let normalizedOptions: AgentWorkflowPresetOptions? = if let scenario = AgentWorkflowScenario.builtIn(id: definitionID) {
-            try presetOptions?.normalized(for: scenario)
+            try presetOptions?.normalizedOrNil(for: scenario)
         } else {
             presetOptions?.isEmpty == false ? presetOptions : nil
         }
+        let storedPresetOptions = startPresetOptions?[requestID].flatMap { $0.isEmpty ? nil : $0 }
         guard
             run.definition.id == definitionID, run.definition.revision == revision,
             initialInput == nil
@@ -854,7 +855,7 @@ package struct AgentWorkflowArchive: Codable, Equatable, Sendable {
             startLaunchSpecs?[requestID] == normalizedSpecs,
             (startAllowDirectoryMismatch?[requestID] ?? false) == normalizedAllowMismatch,
             startConfirmedDirectoryFingerprints?[requestID] == normalizedFingerprint,
-            startPresetOptions?[requestID] == normalizedOptions,
+            storedPresetOptions == normalizedOptions,
             startRoomIDs?[requestID] == startRoomID,
             roleBindings?.allSatisfy({ run.definition.agentTargets?[$0.key]?.agentID == $0.value.agentID }) ?? true else {
             throw AgentWorkflowError("This request ID already belongs to a different workflow start.")
@@ -2580,7 +2581,7 @@ package actor AgentWorkflowStore {
             presetOptions: presetOptions,
             startRoomID: startRoomID
         )
-        if let normalizedPresetOptions {
+        if let normalizedPresetOptions, !normalizedPresetOptions.isEmpty {
             if updated.startPresetOptions == nil {
                 updated.startPresetOptions = [:]
             }

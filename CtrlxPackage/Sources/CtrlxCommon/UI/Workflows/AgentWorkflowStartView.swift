@@ -52,6 +52,7 @@ struct AgentWorkflowStartView: View {
     @State private var presetCommit = false
     @State private var presetPublish = false
     @State private var presetRequiresArtifacts = true
+    @State private var presetMaxRoundsText = ""
     @State private var selectedStartRoomID: UUID?
     @State private var initialPreparedStartRoomID: UUID?
     @State private var preboundUngroupedRoomNotice = false
@@ -211,15 +212,60 @@ struct AgentWorkflowStartView: View {
         return savedDefinition?.builtInScenario
     }
 
+    private var defaultBuiltInMaxRounds: Int? {
+        guard let scenario = builtInScenario else { return nil }
+        return scenario.defaultMaximumRounds(publish: presetPublish)
+    }
+
+    private var presetMaxRoundsValidation: AgentWorkflowRoundLimitValidation? {
+        guard defaultBuiltInMaxRounds != nil else { return nil }
+        return AgentWorkflowRoundLimitInput.validate(presetMaxRoundsText, minimum: 1)
+    }
+
+    private var hasInvalidPresetMaxRounds: Bool {
+        guard let validation = presetMaxRoundsValidation else { return false }
+        return validation.value == nil
+    }
+
+    private var presetMaxRoundsOverride: Int? {
+        guard let defaultMax = defaultBuiltInMaxRounds, let value = presetMaxRoundsValidation?.value else {
+            return nil
+        }
+        return value == defaultMax ? nil : value
+    }
+
+    private var hasPresetMaxRoundsDraftChanges: Bool {
+        guard let defaultMax = defaultBuiltInMaxRounds else { return false }
+        if hasInvalidPresetMaxRounds {
+            return true
+        }
+        if let value = presetMaxRoundsValidation?.value {
+            return value != defaultMax
+        }
+        return false
+    }
+
+    private var blocksStartForInvalidPresetMaxRounds: Bool {
+        pendingStart == nil && hasInvalidPresetMaxRounds
+    }
+
+    private var blocksStartForUnsupportedPresetMaxRounds: Bool {
+        pendingStart == nil && presetMaxRoundsOverride != nil && !endpoint.supportsPresetMaxRounds
+    }
+
     private var currentPresetOptions: AgentWorkflowPresetOptions? {
         guard let scenario = builtInScenario else { return nil }
         let options: AgentWorkflowPresetOptions
         if scenario.group == .development {
-            options = AgentWorkflowPresetOptions(commit: presetCommit ? true : nil)
+            options = AgentWorkflowPresetOptions(
+                commit: presetCommit ? true : nil,
+                maximumRounds: presetMaxRoundsOverride
+            )
         } else if scenario == .release {
             options = AgentWorkflowPresetOptions(
                 publish: presetPublish ? true : nil,
-                requiresArtifacts: presetPublish ? (presetRequiresArtifacts ? nil : false) : nil
+                requiresArtifacts: presetPublish ? (presetRequiresArtifacts ? nil : false) : nil,
+                maximumRounds: presetPublish ? presetMaxRoundsOverride : nil
             )
         } else {
             return nil
@@ -254,6 +300,7 @@ struct AgentWorkflowStartView: View {
             || rolesModifiedFromInitial
             || expiresAtModified
             || currentPresetOptions != nil
+            || hasPresetMaxRoundsDraftChanges
             || selectedStartRoomID != initialPreparedStartRoomID
     }
 
@@ -431,6 +478,8 @@ struct AgentWorkflowStartView: View {
             || blocksStartForDirectoryMismatch
             || blocksStartForUnassignedRoles
             || blocksStartForPrebindConflict
+            || blocksStartForInvalidPresetMaxRounds
+            || blocksStartForUnsupportedPresetMaxRounds
     }
 
     private var usePopoverPicker: Bool {
@@ -802,21 +851,6 @@ struct AgentWorkflowStartView: View {
                 syncActiveStartDraft()
                 syncInternalSheetRegistration()
             }
-            .onChange(of: presetCommit) { _, _ in
-                guard !isRestoringState else { return }
-                rebuildBuiltInDefinition()
-                syncActiveStartDraft()
-            }
-            .onChange(of: presetPublish) { _, _ in
-                guard !isRestoringState else { return }
-                rebuildBuiltInDefinition()
-                syncActiveStartDraft()
-            }
-            .onChange(of: presetRequiresArtifacts) { _, _ in
-                guard !isRestoringState else { return }
-                rebuildBuiltInDefinition()
-                syncActiveStartDraft()
-            }
             .onChange(of: isWorkflowWorkspaceVisible) { _, visible in
                 if presentationStyle.isEmbedded, !visible {
                     navigation.clearTaskFocus(for: draftKey)
@@ -906,6 +940,108 @@ struct AgentWorkflowStartView: View {
         .accessibilityIdentifier("workflow-start-confirm")
     }
 
+    private static func definitionHeaderSummary(definition: AgentWorkflowDefinition, hostName: String) -> String {
+        if let loop = definition.loop {
+            let unit = loop.maximumRounds == 1 ? "round" : "rounds"
+            return "\(definition.nodes.count) steps · Up to \(loop.maximumRounds) \(unit) · \(hostName)"
+        }
+        return "\(definition.nodes.count) steps · \(hostName)"
+    }
+
+    private func setUserPresetCommit(_ isEnabled: Bool) {
+        guard presetCommit != isEnabled else { return }
+        presetCommit = isEnabled
+        rebuildBuiltInDefinition()
+        syncActiveStartDraft()
+        syncInternalSheetRegistration()
+    }
+
+    private func setUserPresetPublish(_ isPublishing: Bool) {
+        guard presetPublish != isPublishing else { return }
+        presetPublish = isPublishing
+        if builtInScenario == .release {
+            if isPublishing {
+                let defaultMax = AgentWorkflowScenario.release.defaultMaximumRounds(publish: true) ?? 10
+                presetMaxRoundsText = String(defaultMax)
+            } else {
+                presetMaxRoundsText = ""
+            }
+        }
+        rebuildBuiltInDefinition()
+        syncActiveStartDraft()
+        syncInternalSheetRegistration()
+    }
+
+    private func setUserPresetRequiresArtifacts(_ requiresArtifacts: Bool) {
+        guard presetRequiresArtifacts != requiresArtifacts else { return }
+        presetRequiresArtifacts = requiresArtifacts
+        rebuildBuiltInDefinition()
+        syncActiveStartDraft()
+        syncInternalSheetRegistration()
+    }
+
+    private func setUserPresetMaxRoundsText(_ text: String) {
+        guard presetMaxRoundsText != text else { return }
+        presetMaxRoundsText = text
+        if !hasInvalidPresetMaxRounds {
+            rebuildBuiltInDefinition()
+        }
+        syncActiveStartDraft()
+        syncInternalSheetRegistration()
+    }
+
+    private func presetMaxRoundsStepperValue(defaultMax: Int) -> Binding<Int> {
+        Binding(
+            get: {
+                if let parsed = presetMaxRoundsValidation?.value {
+                    return parsed
+                }
+                return defaultMax
+            },
+            set: { next in
+                let clamped = min(max(next, 1), AgentWorkflowLoop.maximumAllowedRounds)
+                setUserPresetMaxRoundsText(String(clamped))
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func presetMaxRoundsControls(defaultMax: Int, disabled: Bool, resetDisabled: Bool) -> some View {
+        HStack(spacing: 8) {
+            if presetMaxRoundsOverride != nil || hasInvalidPresetMaxRounds {
+                Button("Reset") {
+                    setUserPresetMaxRoundsText(String(defaultMax))
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .disabled(resetDisabled)
+                .accessibilityIdentifier("workflow-start-preset-max-rounds-reset")
+            }
+            TextField(
+                "",
+                text: Binding(
+                    get: { presetMaxRoundsText },
+                    set: { setUserPresetMaxRoundsText($0) }
+                ),
+                prompt: Text("\(defaultMax)")
+            )
+                .labelsHidden()
+                .multilineTextAlignment(.trailing)
+                .frame(minWidth: 64, maxWidth: 96)
+                .disabled(disabled)
+            #if os(iOS)
+                .keyboardType(.numberPad)
+            #endif
+                .accessibilityLabel("Max rounds")
+                .accessibilityIdentifier("workflow-start-preset-max-rounds-field")
+            Stepper("", value: presetMaxRoundsStepperValue(defaultMax: defaultMax), in: 1...AgentWorkflowLoop.maximumAllowedRounds)
+                .labelsHidden()
+                .disabled(disabled)
+                .accessibilityLabel("Adjust max rounds")
+                .accessibilityIdentifier("workflow-start-preset-max-rounds-stepper")
+        }
+    }
+
     private func embeddedHeader(onOpenDetails: @escaping () -> Void, onEdit: @escaping () -> Void) -> some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
@@ -913,10 +1049,11 @@ struct AgentWorkflowStartView: View {
                     .font(.headline)
                     .lineLimit(1)
                 if let definition {
-                    Text("\(definition.nodes.count) steps · \(endpoint.name)")
+                    Text(Self.definitionHeaderSummary(definition: definition, hostName: endpoint.name))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .accessibilityIdentifier("workflow-start-header-summary")
                 }
             }
             Spacer(minLength: 8)
@@ -933,7 +1070,7 @@ struct AgentWorkflowStartView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(definition == nil || busy || !endpoint.isConnected || pendingStart != nil || isDiscardingDraft)
+                .disabled(definition == nil || busy || !endpoint.isConnected || pendingStart != nil || isDiscardingDraft || hasInvalidPresetMaxRounds)
                 .accessibilityIdentifier("workflow-duplicate-configuration")
             } else {
                 Button("Edit") { onEdit() }
@@ -1012,17 +1149,75 @@ struct AgentWorkflowStartView: View {
                     if hasOptions {
                         Section("Preset options") {
                             if scenario.group == .development {
-                                Toggle("Commit reviewed changes locally", isOn: $presetCommit)
+                                Toggle(
+                                    "Commit reviewed changes locally",
+                                    isOn: Binding(
+                                        get: { presetCommit },
+                                        set: { setUserPresetCommit($0) }
+                                    )
+                                )
                                     .disabled(busy || pendingStart != nil || !endpoint.supportsEnhancements)
                                     .accessibilityIdentifier("workflow-start-preset-commit")
                             } else if scenario == .release {
-                                Toggle("Publish after human approval", isOn: $presetPublish)
+                                Toggle(
+                                    "Publish after human approval",
+                                    isOn: Binding(
+                                        get: { presetPublish },
+                                        set: { setUserPresetPublish($0) }
+                                    )
+                                )
                                     .disabled(busy || pendingStart != nil || !endpoint.supportsEnhancements)
                                     .accessibilityIdentifier("workflow-start-preset-publish")
                                 if presetPublish {
-                                    Toggle("Verify local Git HEAD and artifact SHA-256", isOn: $presetRequiresArtifacts)
+                                    Toggle(
+                                        "Verify local Git HEAD and artifact SHA-256",
+                                        isOn: Binding(
+                                            get: { presetRequiresArtifacts },
+                                            set: { setUserPresetRequiresArtifacts($0) }
+                                        )
+                                    )
                                         .disabled(busy || pendingStart != nil || !endpoint.supportsEnhancements)
                                         .accessibilityIdentifier("workflow-start-preset-requires-artifacts")
+                                }
+                            }
+                            if let defaultMax = defaultBuiltInMaxRounds {
+                                let resetDisabled = busy || pendingStart != nil || !endpoint.supportsEnhancements
+                                let maxRoundsDisabled = resetDisabled || !endpoint.supportsPresetMaxRounds
+                                ViewThatFits(in: .horizontal) {
+                                    HStack(spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("Max rounds")
+                                                .fixedSize(horizontal: true, vertical: false)
+                                            Text("Default: \(defaultMax)")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer(minLength: 4)
+                                        presetMaxRoundsControls(defaultMax: defaultMax, disabled: maxRoundsDisabled, resetDisabled: resetDisabled)
+                                    }
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        HStack(spacing: 6) {
+                                            Text("Max rounds")
+                                            Text("(Default: \(defaultMax))")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        presetMaxRoundsControls(defaultMax: defaultMax, disabled: maxRoundsDisabled, resetDisabled: resetDisabled)
+                                    }
+                                }
+                                if let validationError = presetMaxRoundsValidation?.errorMessage(requiresIncrease: false) {
+                                    Text(validationError)
+                                        .font(.caption)
+                                        .foregroundStyle(.red)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .accessibilityIdentifier("workflow-start-preset-max-rounds-error")
+                                }
+                                if endpoint.supportsEnhancements, !endpoint.supportsPresetMaxRounds {
+                                    Text("Update CtrlX on \(endpoint.name) to customize max rounds for built-in workflows.")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .accessibilityIdentifier("workflow-start-preset-max-rounds-unsupported")
                                 }
                             }
                             if !endpoint.supportsEnhancements {
@@ -1030,6 +1225,9 @@ struct AgentWorkflowStartView: View {
                                     .font(.caption)
                                     .foregroundStyle(.orange)
                             }
+                            Text("Applies to this run only. The built-in preset defaults stay unchanged.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -1235,7 +1433,14 @@ struct AgentWorkflowStartView: View {
                 } header: { Text("Initial task") } footer: { Text("Used for this run. The saved configuration stays available for the next task.") }
                 Section {
                     if !presentationStyle.isEmbedded {
-                        Text("\(definition.name) · \(definition.nodes.count) steps")
+                        if let loop = definition.loop {
+                            let unit = loop.maximumRounds == 1 ? "round" : "rounds"
+                            Text("\(definition.name) · \(definition.nodes.count) steps · Up to \(loop.maximumRounds) \(unit)")
+                                .accessibilityIdentifier("workflow-start-sheet-summary")
+                        } else {
+                            Text("\(definition.name) · \(definition.nodes.count) steps")
+                                .accessibilityIdentifier("workflow-start-sheet-summary")
+                        }
                         LabeledContent("Host", value: endpoint.name)
                     }
                     if let targetDir = definition.normalizedWorkingDirectoryInput {
@@ -1245,6 +1450,11 @@ struct AgentWorkflowStartView: View {
                     }
                     DisclosureGroup("Workflow map and actions") {
                         AgentWorkflowDiagram(definition: definition)
+                        if let loop = definition.loop {
+                            let unit = loop.maximumRounds == 1 ? "round" : "rounds"
+                            LabeledContent("Loop", value: "Up to \(loop.maximumRounds) \(unit)")
+                                .accessibilityIdentifier("workflow-start-loop-summary")
+                        }
                         ForEach(Array(definition.nodes.enumerated()), id: \.element.id) { index, node in
                             DisclosureGroup {
                                 Text(verbatim: node.input.text).textSelection(.enabled)
@@ -1927,6 +2137,7 @@ struct AgentWorkflowStartView: View {
             expiresAt: expiresAt,
             expiresAtModified: expiresAtModified,
             presetOptions: currentPresetOptions,
+            presetMaxRoundsText: hasPresetMaxRoundsDraftChanges ? presetMaxRoundsText : nil,
             startRoomID: selectedStartRoomID,
             pendingStart: pendingStart
         )
@@ -2023,6 +2234,12 @@ struct AgentWorkflowStartView: View {
     }
 
     private func clearResolvedExternalPendingStart(syncNavigation: Bool = true) {
+        let resolvedRequestID: UUID? = if case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _) = pendingStart {
+            requestID
+        } else {
+            nil
+        }
+        let wasConfirmed = resolvedRequestID.map { navigation.isStartRequestConfirmed($0) } == true
         let ownedDraftAttachments = importedIDs.subtracting(Set(savedInitialInput.attachmentIDs))
         pendingStart = nil
         importedIDs.removeAll()
@@ -2031,6 +2248,13 @@ struct AgentWorkflowStartView: View {
             for id in ownedDraftAttachments {
                 attachments.removeValue(forKey: id)
             }
+        }
+        if isReadOnlyBuiltIn, wasConfirmed {
+            applyPresetOptions(nil)
+            rebuildBuiltInDefinition()
+        }
+        if let resolvedRequestID, navigation.localStartDraft(for: draftKey)?.pendingStartRequestID == resolvedRequestID {
+            navigation.storeStartDraft(nil, for: draftKey)
         }
         if syncNavigation {
             if !presentationStyle.isEmbedded || !navigation.hasInternalSheet {
@@ -2080,7 +2304,7 @@ struct AgentWorkflowStartView: View {
             .subtracting(Set(savedInitialInput.attachmentIDs))
         isRestoringState = true
         defer { isRestoringState = false }
-        applyPresetOptions(existing.presetOptions)
+        applyPresetOptions(existing.presetOptions, maxRoundsText: existing.presetMaxRoundsText)
         let previousRoomID = selectedStartRoomID
         selectedStartRoomID = existing.startRoomID
         if var base = savedDefinition ?? definition {
@@ -2143,8 +2367,15 @@ struct AgentWorkflowStartView: View {
         guard !navigation.isProtectedRemovedHostDraft(for: draftKey) else { return }
         let activePending = unresolvedPendingStart
         if pendingStart != nil, activePending == nil {
+            let wasConfirmed: Bool = if case let .start(_, _, requestID, _, _, _, _, _, _, _, _, _, _) = pendingStart {
+                navigation.isStartRequestConfirmed(requestID)
+            } else {
+                false
+            }
             clearResolvedExternalPendingStart(syncNavigation: false)
-            return
+            if wasConfirmed {
+                return
+            }
         }
         guard isCurrentQuickStartActive || activePending != nil else { return }
         if hasUncommittedDraftChanges || activePending != nil {
@@ -2468,8 +2699,9 @@ struct AgentWorkflowStartView: View {
             let resolvedSaved = (value.usesRoles != true && hasLoadedInstances) ? value.resolvingAgents(in: instances) : value
             savedDefinition = resolvedSaved
             savedInitialInput = effectiveInput
+            let loadedScenario = resolvedSaved.isReadOnlyBuiltIn ? resolvedSaved.builtInScenario : nil
             if let persisted {
-                applyPresetOptions(persisted.presetOptions)
+                applyPresetOptions(persisted.presetOptions, maxRoundsText: persisted.presetMaxRoundsText, scenario: loadedScenario)
                 let effectivePersistedRoomID = persisted.startRoomID ?? resolvedInitialRoomID
                 selectedStartRoomID = effectivePersistedRoomID
                 initialPreparedStartRoomID = effectivePersistedRoomID
@@ -2530,7 +2762,7 @@ struct AgentWorkflowStartView: View {
                 pendingStart = persisted.pendingStart
                 attachments = persisted.attachments
             } else if let preboundAgent, !resolvedSaved.agents.isEmpty {
-                applyPresetOptions(nil)
+                applyPresetOptions(nil, scenario: loadedScenario)
                 selectedStartRoomID = resolvedInitialRoomID
                 initialPreparedStartRoomID = resolvedInitialRoomID
                 preboundUngroupedRoomNotice = resolvedPreboundUngrouped
@@ -2594,7 +2826,7 @@ struct AgentWorkflowStartView: View {
                 attachments = [:]
             } else {
                 roleEditGeneration &+= 1
-                applyPresetOptions(nil)
+                applyPresetOptions(nil, scenario: loadedScenario)
                 selectedStartRoomID = resolvedInitialRoomID
                 initialPreparedStartRoomID = resolvedInitialRoomID
                 preboundUngroupedRoomNotice = false
@@ -3127,10 +3359,24 @@ struct AgentWorkflowStartView: View {
         return workflowError.message == "The workflow authorization has expired."
     }
 
-    private func applyPresetOptions(_ options: AgentWorkflowPresetOptions?) {
+    private func applyPresetOptions(
+        _ options: AgentWorkflowPresetOptions?,
+        maxRoundsText: String? = nil,
+        scenario overrideScenario: AgentWorkflowScenario? = nil
+    ) {
         presetCommit = options?.commit == true
         presetPublish = options?.publish == true
         presetRequiresArtifacts = options?.requiresArtifacts ?? true
+        let scenario = overrideScenario ?? builtInScenario
+        if let defaultMax = scenario?.defaultMaximumRounds(publish: presetPublish) {
+            if let maxRoundsText {
+                presetMaxRoundsText = maxRoundsText
+            } else {
+                presetMaxRoundsText = String(options?.maximumRounds ?? defaultMax)
+            }
+        } else {
+            presetMaxRoundsText = ""
+        }
     }
 
     private func rebuildBuiltInDefinition() {
@@ -3444,6 +3690,12 @@ struct AgentWorkflowStartView: View {
                 )
                 pendingStart = nil
                 rejectedDirectoryFallback = nil
+                if presentationStyle.isEmbedded {
+                    isRestoringState = true
+                    applyPresetOptions(nil)
+                    isRestoringState = false
+                    rebuildBuiltInDefinition()
+                }
                 // Run-owned images are retained; remove only discarded draft images.
                 await discard(importedIDs.subtracting(Set(input.attachmentIDs)))
                 importedIDs.removeAll()

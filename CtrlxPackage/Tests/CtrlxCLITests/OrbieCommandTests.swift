@@ -313,4 +313,49 @@ struct OrbieCommandTests {
         ])
         #expect(throws: ValidationError.self) { try createEffortOnly.parameters() }
     }
+
+    @Test
+    func orbieWorkflowsStartParsesAndValidatesMaxRoundsBounds() throws {
+        let defID = UUID().uuidString
+        let reqID = UUID().uuidString
+        let roomID = UUID().uuidString
+        let expiresAt = "2030-01-01T00:00:00Z"
+        let maxAllowed = Int(Int32.max)
+
+        for rounds in [1, 5, maxAllowed] {
+            let parsed = try #require(CtrlxCLI.parseAsRoot([
+                "orbie", "workflows", "start", defID,
+                "--revision", "8",
+                "--request-id", reqID,
+                "--expires-at", expiresAt,
+                "--room-id", roomID,
+                "--max-rounds", "\(rounds)",
+            ]) as? OrbieWorkflowsStartCommand)
+            let params = try parsed.parameters()
+            #expect(params["maximumRounds"] == .int(rounds))
+        }
+
+        let omitted = try #require(CtrlxCLI.parseAsRoot([
+            "orbie", "workflows", "start", defID,
+            "--revision", "8",
+            "--request-id", reqID,
+            "--expires-at", expiresAt,
+            "--room-id", roomID,
+        ]) as? OrbieWorkflowsStartCommand)
+        #expect(try omitted.parameters()["maximumRounds"] == nil)
+
+        for invalid in ["0", "-1", "\(maxAllowed + 1)"] {
+            let parsed = try OrbieWorkflowsStartCommand.parse([
+                defID,
+                "--revision", "8",
+                "--request-id", reqID,
+                "--expires-at", expiresAt,
+                "--room-id", roomID,
+                "--max-rounds=\(invalid)",
+            ])
+            #expect(throws: ValidationError.self) {
+                _ = try parsed.parameters()
+            }
+        }
+    }
 }

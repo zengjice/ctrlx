@@ -402,4 +402,133 @@ struct AgentWorkflowEnhancementsTests {
         #expect(decodedBlockedResp.forkCopyBlockedReason == "ACP fork timed out.")
         _ = hostID
     }
+
+    // MARK: - Built-in Preset Max Rounds (AC1 / AC2 / AC4)
+
+    @Test
+    func presetMaxRoundsNormalizationCodableValidationAndCapabilityGating() throws {
+        let hostID = UUID(), roomID = UUID()
+
+        // 1. All looping built-in presets accept 1, custom, default (collapsing to nil), and Int32.max.
+        let loopingCases: [(AgentWorkflowScenario, Bool, Int)] = [
+            (.feature, false, 30),
+            (.bugfix, false, 20),
+            (.refactor, false, 20),
+            (.performance, false, 20),
+            (.hotfix, false, 10),
+            (.release, true, 10),
+        ]
+        for (scenario, publish, expectedDefault) in loopingCases {
+            #expect(scenario.defaultMaximumRounds(publish: publish) == expectedDefault)
+            #expect(scenario.supportedOptions.contains("max-rounds"))
+
+            let defaultOptions = AgentWorkflowPresetOptions(publish: publish ? true : nil, maximumRounds: expectedDefault)
+            let normalizedDefault = try defaultOptions.normalized(for: scenario)
+            #expect(normalizedDefault.maximumRounds == nil)
+            if !publish {
+                #expect(try defaultOptions.normalizedOrNil(for: scenario) == nil)
+            } else {
+                #expect(try defaultOptions.normalizedOrNil(for: scenario) == AgentWorkflowPresetOptions(publish: true))
+            }
+
+            for customValue in [1, 5, AgentWorkflowLoop.maximumAllowedRounds] {
+                let customOptions = AgentWorkflowPresetOptions(publish: publish ? true : nil, maximumRounds: customValue)
+                let normalizedCustom = try customOptions.normalizedOrNil(for: scenario)
+                #expect(normalizedCustom?.maximumRounds == customValue)
+                let builtIn = try scenario.builtInDefinition(hostID: hostID, options: customOptions)
+                #expect(builtIn.loop?.maximumRounds == customValue)
+                try AgentWorkflowWire.validate(builtIn)
+
+                let direct = try scenario.definition(hostID: hostID, publish: publish, maximumRounds: customValue)
+                #expect(direct.loop?.maximumRounds == customValue)
+                try AgentWorkflowWire.validate(direct)
+            }
+
+            // Out-of-range values rejected.
+            for invalid in [0, -1, AgentWorkflowLoop.maximumAllowedRounds + 1] {
+                #expect(throws: AgentWorkflowError.self) {
+                    _ = try AgentWorkflowPresetOptions(publish: publish ? true : nil, maximumRounds: invalid).normalized(for: scenario)
+                }
+            }
+        }
+
+        // 2. Non-looping built-ins (investigation, codeReview, release without publish) reject maximumRounds.
+        for scenario in [AgentWorkflowScenario.investigation, .codeReview] {
+            #expect(scenario.supportedOptions.isEmpty)
+            #expect(throws: AgentWorkflowError.self) {
+                _ = try AgentWorkflowPresetOptions(maximumRounds: 5).normalized(for: scenario)
+            }
+            #expect(throws: AgentWorkflowError.self) {
+                _ = try scenario.builtInDefinition(hostID: hostID, options: .init(maximumRounds: 5))
+            }
+        }
+        #expect(throws: AgentWorkflowError.self) {
+            _ = try AgentWorkflowPresetOptions(maximumRounds: 5).normalized(for: .release)
+        }
+        #expect(throws: AgentWorkflowError.self) {
+            _ = try AgentWorkflowPresetOptions(publish: false, maximumRounds: 5).normalized(for: .release)
+        }
+
+        // 3. Codable backward compatibility: old JSON omits maximumRounds; normalized default omits key on encode.
+        let legacyJSON = #"{"commit":true}"#
+        let decodedLegacy = try JSONDecoder().decode(AgentWorkflowPresetOptions.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy == AgentWorkflowPresetOptions(commit: true, maximumRounds: nil))
+        let encodedDefaultData = try JSONEncoder().encode(try AgentWorkflowPresetOptions(commit: true, maximumRounds: 30).normalized(for: .feature))
+        let encodedDefault = try #require(String(bytes: encodedDefaultData, encoding: .utf8))
+        #expect(!encodedDefault.contains("maximumRounds"))
+        let customRoundTrip = try JSONDecoder().decode(AgentWorkflowPresetOptions.self, from: JSONEncoder().encode(AgentWorkflowPresetOptions(commit: true, maximumRounds: 7)))
+        #expect(customRoundTrip == AgentWorkflowPresetOptions(commit: true, maximumRounds: 7))
+
+        // 4. Operation normalization & capability flags: default max rounds does NOT require capability; custom DOES.
+        let defaultOp = ManageAgentWorkflows.Operation.start(
+            definitionID: AgentWorkflowScenario.feature.presetID,
+            expectedRevision: AgentWorkflowScenario.currentVersion,
+            requestID: UUID(),
+            authorizationExpiresAt: Date(),
+            presetOptions: .init(maximumRounds: 30)
+        )
+        #expect(!defaultOp.requiresPresetMaxRoundsCapability)
+        #expect(!defaultOp.requiresEnhancementsCapability)
+        if case let .start(_, _, _, _, _, _, _, _, _, _, _, normalizedPreset, _) = try defaultOp.normalizingStartPresetOptions() {
+            #expect(normalizedPreset == nil)
+        } else {
+            Issue.record("Expected normalized .start operation")
+        }
+
+        let commitAndDefaultOp = ManageAgentWorkflows.Operation.start(
+            definitionID: AgentWorkflowScenario.feature.presetID,
+            expectedRevision: AgentWorkflowScenario.currentVersion,
+            requestID: UUID(),
+            authorizationExpiresAt: Date(),
+            presetOptions: .init(commit: true, maximumRounds: 30),
+            startRoomID: roomID
+        )
+        #expect(!commitAndDefaultOp.requiresPresetMaxRoundsCapability)
+        #expect(commitAndDefaultOp.requiresEnhancementsCapability)
+        if case let .start(_, _, _, _, _, _, _, _, _, _, _, normalizedPreset, _) = try commitAndDefaultOp.normalizingStartPresetOptions() {
+            #expect(normalizedPreset == AgentWorkflowPresetOptions(commit: true, maximumRounds: nil))
+        }
+
+        let customOp = ManageAgentWorkflows.Operation.start(
+            definitionID: AgentWorkflowScenario.feature.presetID,
+            expectedRevision: AgentWorkflowScenario.currentVersion,
+            requestID: UUID(),
+            authorizationExpiresAt: Date(),
+            presetOptions: .init(maximumRounds: 5),
+            startRoomID: roomID
+        )
+        #expect(customOp.requiresPresetMaxRoundsCapability)
+        #expect(customOp.requiresEnhancementsCapability)
+
+        // Custom (non-built-in) definition with maximumRounds still fails closed on older Hosts.
+        let customDefOp = ManageAgentWorkflows.Operation.start(
+            definitionID: UUID(),
+            expectedRevision: 1,
+            requestID: UUID(),
+            authorizationExpiresAt: Date(),
+            presetOptions: .init(maximumRounds: 5),
+            startRoomID: roomID
+        )
+        #expect(customDefOp.requiresPresetMaxRoundsCapability)
+    }
 }

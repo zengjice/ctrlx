@@ -312,28 +312,32 @@ struct AgentWorkflowDirectoryGuardTests {
         #expect(decodedRejection.message == "Busy" && decodedRejection.directoryMismatch == nil)
 
         // `SessionStateMessage` forwards `supportsWorkflowDirectoryGuard`, `supportsWorkflowEnhancements`,
-        // and `supportsRequiredStartRoomID` through Codable and `withPairId`.
+        // `supportsRequiredStartRoomID`, and `supportsPresetMaxRounds` through Codable and `withPairId`.
         let state = SessionStateMessage(
             pairId: "pair-a",
             paneStates: [:],
             homeDirectory: "/Users/alice",
             supportsWorkflowDirectoryGuard: true,
             supportsWorkflowEnhancements: true,
-            supportsRequiredStartRoomID: true
+            supportsRequiredStartRoomID: true,
+            supportsPresetMaxRounds: true
         )
         let rebound = state.withPairId("pair-b")
         #expect(rebound.pairId == "pair-b")
         #expect(rebound.supportsWorkflowDirectoryGuard == true)
         #expect(rebound.supportsWorkflowEnhancements == true)
         #expect(rebound.supportsRequiredStartRoomID == true)
+        #expect(rebound.supportsPresetMaxRounds == true)
         #expect(rebound.homeDirectory == "/Users/alice")
         let roundTripped = try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(rebound))
         #expect(roundTripped.supportsWorkflowDirectoryGuard == true)
         #expect(roundTripped.supportsWorkflowEnhancements == true)
         #expect(roundTripped.supportsRequiredStartRoomID == true)
+        #expect(roundTripped.supportsPresetMaxRounds == true)
         let legacyState = SessionStateMessage(pairId: "pair-legacy", paneStates: [:])
         let legacyDecoded = try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(legacyState))
         #expect(legacyDecoded.supportsRequiredStartRoomID == nil)
+        #expect(legacyDecoded.supportsPresetMaxRounds == nil)
 
         // Round 7 #1: `RemoteWorkflowControlAction` preserves optional `expectedWorkingDirectory`
         // through Codable while decoding legacy JSON omitting that field as `nil`.

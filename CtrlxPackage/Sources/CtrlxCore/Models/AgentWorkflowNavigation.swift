@@ -35,6 +35,7 @@ final public class AgentWorkflowUnconfirmedStartStore {
     public private(set) var unconfirmedDrafts: [UnconfirmedStartKey: AgentWorkflowNavigation.StoredStartDraft] = [:]
     public private(set) var inFlightRequestIDs: [UnconfirmedStartKey: UUID] = [:]
     public private(set) var resolvedRequestIDs: Set<UUID> = []
+    public private(set) var confirmedRequestIDs: Set<UUID> = []
     public private(set) var discardedAttachmentIDs: Set<UUID> = []
     public private(set) var unconfirmedVersion = 0
     public private(set) var resolvedVersion = 0
@@ -52,6 +53,10 @@ final public class AgentWorkflowUnconfirmedStartStore {
 
     public func isResolved(_ requestID: UUID) -> Bool {
         resolvedRequestIDs.contains(requestID)
+    }
+
+    public func isConfirmed(_ requestID: UUID) -> Bool {
+        confirmedRequestIDs.contains(requestID)
     }
 
     public func isInFlight(for key: AgentWorkflowNavigation.StartDraftKey) -> Bool {
@@ -144,12 +149,23 @@ final public class AgentWorkflowUnconfirmedStartStore {
         }
     }
 
-    public func markResolved(requestID: UUID, for key: AgentWorkflowNavigation.StartDraftKey) {
-        markResolved(requestID: requestID, for: UnconfirmedStartKey(key))
+    public func markResolved(
+        requestID: UUID,
+        for key: AgentWorkflowNavigation.StartDraftKey,
+        confirmed: Bool = false
+    ) {
+        markResolved(requestID: requestID, for: UnconfirmedStartKey(key), confirmed: confirmed)
     }
 
-    public func markResolved(requestID: UUID, for key: UnconfirmedStartKey) {
+    public func markResolved(
+        requestID: UUID,
+        for key: UnconfirmedStartKey,
+        confirmed: Bool = false
+    ) {
         resolvedRequestIDs.insert(requestID)
+        if confirmed {
+            confirmedRequestIDs.insert(requestID)
+        }
         if inFlightRequestIDs[key] == requestID {
             inFlightRequestIDs.removeValue(forKey: key)
         }
@@ -240,6 +256,7 @@ final public class AgentWorkflowNavigation {
         public var expiresAt: Date
         public var expiresAtModified: Bool
         public var presetOptions: AgentWorkflowPresetOptions?
+        public var presetMaxRoundsText: String?
         public var startRoomID: UUID?
         public var pendingStart: ManageAgentWorkflows.Operation?
 
@@ -258,6 +275,7 @@ final public class AgentWorkflowNavigation {
             expiresAt: Date,
             expiresAtModified: Bool = false,
             presetOptions: AgentWorkflowPresetOptions? = nil,
+            presetMaxRoundsText: String? = nil,
             startRoomID: UUID? = nil,
             pendingStart: ManageAgentWorkflows.Operation?
         ) {
@@ -275,6 +293,7 @@ final public class AgentWorkflowNavigation {
             self.expiresAt = expiresAt
             self.expiresAtModified = expiresAtModified
             self.presetOptions = presetOptions
+            self.presetMaxRoundsText = presetMaxRoundsText
             self.startRoomID = startRoomID
             self.pendingStart = pendingStart
         }
@@ -478,8 +497,12 @@ final public class AgentWorkflowNavigation {
         unconfirmedStartStore.isResolved(requestID)
     }
 
-    public func markStartRequestResolved(_ requestID: UUID, for key: StartDraftKey) {
-        unconfirmedStartStore.markResolved(requestID: requestID, for: key)
+    public func isStartRequestConfirmed(_ requestID: UUID) -> Bool {
+        unconfirmedStartStore.isConfirmed(requestID)
+    }
+
+    public func markStartRequestResolved(_ requestID: UUID, for key: StartDraftKey, confirmed: Bool = false) {
+        unconfirmedStartStore.markResolved(requestID: requestID, for: key, confirmed: confirmed)
         if startDrafts[key]?.pendingStartRequestID == requestID {
             startDrafts.removeValue(forKey: key)
         }
@@ -1517,7 +1540,7 @@ final public class AgentWorkflowNavigation {
         // into the store, while preserving any unrelated unconfirmed request
         // for the same configuration.
         if let attemptRequestID {
-            markStartRequestResolved(attemptRequestID, for: startedKey)
+            markStartRequestResolved(attemptRequestID, for: startedKey, confirmed: true)
         }
         let storedDraft = storedStartDraft(for: startedKey)
         if storedDraft?.hasUnconfirmedStart != true, clearsEmbeddedDraft {

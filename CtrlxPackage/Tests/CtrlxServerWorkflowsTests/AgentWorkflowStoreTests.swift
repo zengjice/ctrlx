@@ -1275,4 +1275,162 @@ struct AgentWorkflowStoreTests {
         #expect(writesBox.value == 1)
         await runner.shutdown()
     }
+
+    @Test
+    func builtInPresetMaxRoundsIsPerRunAndNormalizesDefaultVsOmittedIdempotently() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let roomID = UUID()
+        let feature = AgentWorkflowScenario.feature
+        let bindings: [UUID: AgentWorkflowTarget] = [
+            feature.leadRoleID: f.instances[0].target,
+            feature.reviewerRoleID: f.instances[1].target,
+        ]
+
+        // 1. Custom max rounds (5) applies to this run only; next start restores default (30).
+        let customReqID = UUID()
+        let customRun = try await f.store.start(
+            definitionID: feature.presetID,
+            expectedRevision: AgentWorkflowScenario.currentVersion,
+            requestID: customReqID,
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: bindings,
+            presetOptions: .init(maximumRounds: 5),
+            startRoomID: roomID
+        )
+        #expect(customRun.roundLimit == 5)
+        #expect(customRun.definition.loop?.maximumRounds == 5)
+        #expect(customRun.presetOptions == AgentWorkflowPresetOptions(maximumRounds: 5))
+
+        // Idempotent retry with identical custom max rounds succeeds; different max rounds or omitted fails.
+        let customRetry = try await f.store.start(
+            definitionID: feature.presetID,
+            expectedRevision: AgentWorkflowScenario.currentVersion,
+            requestID: customReqID,
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: bindings,
+            presetOptions: .init(maximumRounds: 5),
+            startRoomID: roomID
+        )
+        #expect(customRetry.id == customRun.id && customRetry.roundLimit == 5)
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await f.store.start(
+                definitionID: feature.presetID,
+                expectedRevision: AgentWorkflowScenario.currentVersion,
+                requestID: customReqID,
+                now: now,
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                roleBindings: bindings,
+                presetOptions: .init(maximumRounds: 8),
+                startRoomID: roomID
+            )
+        }
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await f.store.start(
+                definitionID: feature.presetID,
+                expectedRevision: AgentWorkflowScenario.currentVersion,
+                requestID: customReqID,
+                now: now,
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                roleBindings: bindings,
+                presetOptions: nil,
+                startRoomID: roomID
+            )
+        }
+        _ = try await f.store.update(runID: customRun.id) { $0.end() }
+
+        // 2. Omitted -> explicit default (30) retry is idempotent (and persists nil startPresetOptions).
+        let omittedReqID = UUID()
+        let omittedRun = try await f.store.start(
+            definitionID: feature.presetID,
+            expectedRevision: AgentWorkflowScenario.currentVersion,
+            requestID: omittedReqID,
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: bindings,
+            presetOptions: nil,
+            startRoomID: roomID
+        )
+        #expect(omittedRun.roundLimit == 30)
+        #expect(try await f.store.snapshot().startPresetOptions?[omittedReqID] == nil)
+        let explicitDefaultRetry = try await f.store.start(
+            definitionID: feature.presetID,
+            expectedRevision: AgentWorkflowScenario.currentVersion,
+            requestID: omittedReqID,
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: bindings,
+            presetOptions: .init(maximumRounds: 30),
+            startRoomID: roomID
+        )
+        #expect(explicitDefaultRetry.id == omittedRun.id)
+        _ = try await f.store.update(runID: omittedRun.id) { $0.end() }
+
+        // 3. Explicit default (30) -> omitted retry is ALSO idempotent, and commit+default <-> commit matches.
+        let explicitReqID = UUID()
+        let explicitRun = try await f.store.start(
+            definitionID: feature.presetID,
+            expectedRevision: AgentWorkflowScenario.currentVersion,
+            requestID: explicitReqID,
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: bindings,
+            presetOptions: .init(maximumRounds: 30),
+            startRoomID: roomID
+        )
+        #expect(explicitRun.roundLimit == 30)
+        #expect(try await f.store.snapshot().startPresetOptions?[explicitReqID] == nil)
+        let omittedRetry = try await f.store.start(
+            definitionID: feature.presetID,
+            expectedRevision: AgentWorkflowScenario.currentVersion,
+            requestID: explicitReqID,
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: bindings,
+            presetOptions: nil,
+            startRoomID: roomID
+        )
+        #expect(omittedRetry.id == explicitRun.id)
+        _ = try await f.store.update(runID: explicitRun.id) { $0.end() }
+
+        let commitReqID = UUID()
+        let commitRun = try await f.store.start(
+            definitionID: feature.presetID,
+            expectedRevision: AgentWorkflowScenario.currentVersion,
+            requestID: commitReqID,
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: bindings,
+            presetOptions: .init(commit: true, maximumRounds: 30),
+            startRoomID: roomID
+        )
+        #expect(commitRun.roundLimit == 30 && commitRun.definition.nodes.last?.name == "Commit")
+        let commitOmittedRetry = try await f.store.start(
+            definitionID: feature.presetID,
+            expectedRevision: AgentWorkflowScenario.currentVersion,
+            requestID: commitReqID,
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: bindings,
+            presetOptions: .init(commit: true),
+            startRoomID: roomID
+        )
+        #expect(commitOmittedRetry.id == commitRun.id)
+        _ = try await f.store.update(runID: commitRun.id) { $0.end() }
+
+        // 4. Custom workflow rejects presetOptions with maximumRounds.
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await f.store.start(
+                definitionID: f.definition.id,
+                expectedRevision: f.definition.revision,
+                requestID: UUID(),
+                now: now,
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                presetOptions: .init(maximumRounds: 5),
+                startRoomID: roomID
+            )
+        }
+    }
 }

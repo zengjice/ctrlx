@@ -23,6 +23,7 @@ extension AppCoordinator {
             supportsDirectoryGuard: { true },
             supportsRoomWorkflows: { true },
             supportsEnhancements: { true },
+            supportsPresetMaxRounds: { true },
             hostHomeDirectory: { FileManager.default.homeDirectoryForCurrentUser.path }
         ) { [weak self] request in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
