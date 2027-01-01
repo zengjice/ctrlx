@@ -3877,6 +3877,7 @@ package actor AgentWorkflowStore {
         prompt: String,
         isAutomatic: Bool,
         maxAutomaticCheckIns: Int?,
+        hardMaxAutomaticCheckIns: Int? = nil,
         expectedTurn: AgentWorkflowTerminalTransport.ExpectedTurn? = nil,
         expectedLatestTurn: PluginWorkflowTurn? = nil,
         now: Date = Date()
@@ -3923,7 +3924,7 @@ package actor AgentWorkflowStore {
         }
         let receipt = updated.pendingReceipts?[invocation.id]
         if let expectedTurn {
-            guard expectedTurn.matches(invocation: stored, receipt: receipt, paneID: instance.paneID, inputGate: inputGate) else {
+            guard expectedTurn.matches(invocation: stored, receipt: receipt, run: currentRun, paneID: instance.paneID, inputGate: inputGate) else {
                 return .stale
             }
         } else {
@@ -3940,6 +3941,7 @@ package actor AgentWorkflowStore {
             prompt: prompt,
             isAutomatic: isAutomatic,
             maxAutomaticCheckIns: maxAutomaticCheckIns,
+            hardMaxAutomaticCheckIns: hardMaxAutomaticCheckIns,
             now: now,
             hostHomeDirectory: localHome,
             homeDirectoriesByHostID: remoteHomes
@@ -3960,16 +3962,76 @@ package actor AgentWorkflowStore {
         return .authorized(authorization)
     }
 
-    package func finishCheckIn(_ invocation: AgentWorkflowInvocation, authorization: AgentWorkflowWriteAuthorization, written: Bool) throws {
+    /// Atomically verifies the sampled turn/receipt/count state and records a remote manual check-in.
+    package func beginRemoteCheckIn(
+        runID: UUID,
+        invocationID: UUID,
+        instance: AgentWorkflowInstance,
+        prompt: String,
+        expectedTurn: AgentWorkflowTerminalTransport.ExpectedTurn,
+        now: Date = Date(),
+        hostHomeDirectory: String? = nil,
+        homeDirectoriesByHostID: [UUID: String] = [:]
+    ) throws -> AgentWorkflowExecution.CheckInRollback {
+        var updated = try load()
+        guard let index = updated.runs.firstIndex(where: { $0.id == runID }) else {
+            throw AgentWorkflowError("The workflow run does not exist.")
+        }
+        let currentRun = updated.runs[index]
+        if let failure = updated.pendingFailure(in: currentRun) {
+            throw AgentWorkflowError(failure.text)
+        }
+        guard !updated.hasActiveApproval(for: invocationID, agentID: instance.agentID, in: currentRun) else {
+            throw AgentWorkflowError("An approval prompt is open for this Agent.")
+        }
+        guard let stored = currentRun.invocations.first(where: { $0.id == invocationID }) else {
+            throw AgentWorkflowError("This step is no longer eligible for a progress check-in.")
+        }
+        guard
+            !updated.hasPendingFinalCompletion(for: stored),
+            expectedTurn.matches(invocation: stored, receipt: updated.pendingReceipts?[invocationID], run: currentRun) else {
+            throw AgentWorkflowError("This step already progressed to a newer turn. Reload before checking progress.")
+        }
+        var execution = try AgentWorkflowExecution(validating: currentRun)
+        let localHome = hostHomeDirectory ?? cachedHostHomeDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path
+        let remoteHomes = cachedRemoteHomeDirectoriesByHost.merging(homeDirectoriesByHostID) { _, fresh in fresh }
+        let rollback = try execution.beginCheckIn(
+            invocationID: invocationID,
+            instance: instance,
+            prompt: prompt,
+            isAutomatic: false,
+            maxAutomaticCheckIns: nil,
+            now: now,
+            hostHomeDirectory: localHome,
+            homeDirectoriesByHostID: remoteHomes
+        )
+        updated.runs[index] = execution.run
+        try commit(updated)
+        return rollback
+    }
+
+    package func finishCheckIn(
+        _ invocation: AgentWorkflowInvocation,
+        authorization: AgentWorkflowWriteAuthorization,
+        written: Bool,
+        confirmedWritten: Bool? = nil
+    ) throws {
         authorization.revoke()
         var rollback: AgentWorkflowExecution.CheckInRollback?
         if checkInAuthorizations[invocation.id]?.authorization === authorization {
             rollback = checkInAuthorizations.removeValue(forKey: invocation.id)?.rollback
         }
-        if !written, let rollback {
+        guard let rollback else { return }
+        let isConfirmedWritten = confirmedWritten ?? written
+        if !written {
             guard try load().runs.contains(where: { $0.id == invocation.delivery.runID }) else { return }
             try update(runID: invocation.delivery.runID) {
                 try $0.checkInNotWritten(invocationID: invocation.id, rollback: rollback)
+            }
+        } else if isConfirmedWritten, !rollback.wasAutomatic {
+            guard try load().runs.contains(where: { $0.id == invocation.delivery.runID }) else { return }
+            try update(runID: invocation.delivery.runID) {
+                try $0.confirmManualCheckInWritten(invocationID: invocation.id, rollback: rollback)
             }
         }
     }
@@ -4007,7 +4069,7 @@ package actor AgentWorkflowStore {
         }
         if let expectedTurn {
             let paneID = currentRun.instance(for: stored)?.paneID
-            guard expectedTurn.matches(invocation: stored, receipt: updated.pendingReceipts?[invocationID], paneID: paneID, inputGate: inputGate) else {
+            guard expectedTurn.matches(invocation: stored, receipt: updated.pendingReceipts?[invocationID], run: currentRun, paneID: paneID, inputGate: inputGate) else {
                 return false
             }
         }
@@ -4028,6 +4090,32 @@ package actor AgentWorkflowStore {
         }
         var execution = try AgentWorkflowExecution(validating: updated.runs[index])
         let changed = execution.clearStalled(invocationID: invocationID)
+        if changed {
+            updated.runs[index] = execution.run
+            try commit(updated)
+        }
+        return changed
+    }
+
+    @discardableResult
+    package func resetConsecutiveAutomaticCheckIns(
+        runID: UUID,
+        invocationID: UUID,
+        expectedCheckInCount: Int?,
+        expectedLastCheckInAt: Date?,
+        expectedTurnID: String?
+    ) throws -> Bool {
+        var updated = try load()
+        guard let index = updated.runs.firstIndex(where: { $0.id == runID }) else {
+            return false
+        }
+        var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+        let changed = execution.resetConsecutiveAutomaticCheckIns(
+            invocationID: invocationID,
+            expectedCheckInCount: expectedCheckInCount,
+            expectedLastCheckInAt: expectedLastCheckInAt,
+            expectedTurnID: expectedTurnID
+        )
         if changed {
             updated.runs[index] = execution.run
             try commit(updated)

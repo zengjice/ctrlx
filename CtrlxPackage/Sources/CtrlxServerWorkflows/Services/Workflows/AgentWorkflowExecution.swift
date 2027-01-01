@@ -942,6 +942,13 @@ package struct AgentWorkflowExecution: Sendable {
             ),
             run.isMultiTurnStep(for: invocation) || bound.matchesBinding(instance),
             invocation.nativeTurnID != nil, invocation.stepTurn?.completionRequested != true else { return false }
+        let isPendingCheckInTurn = invocation.checkInPending == true
+            && invocation.pendingCheckInPrompt?.isEmpty == false
+            && turn.prompt == invocation.pendingCheckInPrompt
+        let isSameUnstoppedTurn = invocation.resultTurnID == turn.id
+            && invocation.stepTurn?.stopped != true
+            && !confirmsContinuation
+        let isIndependentTurn = !isPendingCheckInTurn && !isSameUnstoppedTurn
         if invocation.stepTurn?.id == turn.id {
             guard invocation.stepTurn?.transcriptPath == turn.transcriptPath else {
                 throw AgentWorkflowError("The native turn changed its transcript path.")
@@ -974,6 +981,9 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].pendingCheckInPrompt = nil
         run.invocations[index].stalledSince = nil
         run.invocations[index].stallReason = nil
+        if isIndependentTurn, invocation.effectiveConsecutiveAutomaticCheckInCount > 0 {
+            run.invocations[index].consecutiveAutomaticCheckInCount = 0
+        }
         if invocation.interruptedTurnID != nil {
             run.invocations[index].interruptionContinued = true
         }
@@ -1096,6 +1106,8 @@ package struct AgentWorkflowExecution: Sendable {
         package let wasAutomatic: Bool
         package let previousCount: Int?
         package let previousAutomaticCount: Int?
+        package let previousConsecutiveAutomaticCount: Int?
+        package let expectedConsecutiveAutomaticCount: Int?
         package let previousLastCheckInAt: Date?
         package let previousCheckInPending: Bool?
         package let previousPendingCheckInPrompt: String?
@@ -1117,6 +1129,7 @@ package struct AgentWorkflowExecution: Sendable {
         prompt: String,
         isAutomatic: Bool,
         maxAutomaticCheckIns: Int?,
+        hardMaxAutomaticCheckIns: Int? = nil,
         now: Date,
         hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
         homeDirectoriesByHostID: [UUID: String] = [:]
@@ -1163,13 +1176,32 @@ package struct AgentWorkflowExecution: Sendable {
             guard invocation.checkInPending != true else {
                 throw AgentWorkflowError("A progress check-in is already awaiting an Agent turn.")
             }
-            if let limit = maxAutomaticCheckIns, (invocation.automaticCheckInCount ?? 0) >= limit {
-                throw AgentWorkflowError("Automatic progress check-in limit reached for this step.")
+            if let limit = maxAutomaticCheckIns {
+                guard limit > 0 else {
+                    throw AgentWorkflowError("Automatic progress check-ins are disabled.")
+                }
+                guard invocation.effectiveConsecutiveAutomaticCheckInCount < limit else {
+                    throw AgentWorkflowError("Automatic progress check-in limit reached for this step.")
+                }
+                let hardLimit = hardMaxAutomaticCheckIns
+                    ?? AgentWorkflowStallConfiguration(maxCheckIns: limit).effectiveHardMaxCheckIns
+                let stepAutoCount = run.automaticCheckInCount(forNodeID: invocation.nodeID, round: invocation.round)
+                guard stepAutoCount < hardLimit else {
+                    throw AgentWorkflowError("Step automatic progress check-in safety limit reached.")
+                }
+            } else if let hardLimit = hardMaxAutomaticCheckIns {
+                let stepAutoCount = run.automaticCheckInCount(forNodeID: invocation.nodeID, round: invocation.round)
+                guard hardLimit > 0, stepAutoCount < hardLimit else {
+                    throw AgentWorkflowError("Step automatic progress check-in safety limit reached.")
+                }
             }
         } else if invocation.checkInPending == true, let last = invocation.lastCheckInAt, now.timeIntervalSince(last) < 30 {
             throw AgentWorkflowError("A progress check-in was just sent. Wait a moment before checking again.")
         }
         let nextCount = (invocation.checkInCount ?? 0) + 1
+        let nextConsecutive: Int? = isAutomatic
+            ? invocation.effectiveConsecutiveAutomaticCheckInCount + 1
+            : nil
         let initializedStepTurn = invocation.stepTurn == nil && invocation.nativeTranscriptPath?.isEmpty == false
         if initializedStepTurn, let path = invocation.nativeTranscriptPath {
             run.invocations[index].stepTurn = .init(
@@ -1182,6 +1214,8 @@ package struct AgentWorkflowExecution: Sendable {
             wasAutomatic: isAutomatic,
             previousCount: invocation.checkInCount,
             previousAutomaticCount: invocation.automaticCheckInCount,
+            previousConsecutiveAutomaticCount: invocation.consecutiveAutomaticCheckInCount,
+            expectedConsecutiveAutomaticCount: nextConsecutive,
             previousLastCheckInAt: invocation.lastCheckInAt,
             previousCheckInPending: invocation.checkInPending,
             previousPendingCheckInPrompt: invocation.pendingCheckInPrompt,
@@ -1195,6 +1229,7 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].checkInCount = nextCount
         if isAutomatic {
             run.invocations[index].automaticCheckInCount = (invocation.automaticCheckInCount ?? 0) + 1
+            run.invocations[index].consecutiveAutomaticCheckInCount = nextConsecutive
         }
         run.invocations[index].lastCheckInAt = now
         run.invocations[index].checkInPending = true
@@ -1203,6 +1238,27 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].stallReason = nil
         changed()
         return rollback
+    }
+
+    /// Resets consecutive automatic check-ins only after a manual check-in is confirmed
+    /// written to the terminal, never clobbering a later automatic check-in.
+    /// Also allows resetting an invocation that received a delayed failure while preserving
+    /// this manual check-in's `pendingCheckInPrompt` for `adoptDelayedCheckInAfterFailure`.
+    package mutating func confirmManualCheckInWritten(invocationID: UUID, rollback: CheckInRollback) throws {
+        guard !rollback.wasAutomatic else { return }
+        let index = try index(of: invocationID)
+        let current = run.invocations[index]
+        let isAdoptableFailure = current.status == .failed
+            && current.pendingCheckInPrompt == rollback.expectedPrompt
+        guard
+            current.status == .running || isAdoptableFailure,
+            current.lastCheckInAt == rollback.expectedLastCheckInAt,
+            (current.automaticCheckInCount ?? 0) == (rollback.previousAutomaticCount ?? 0),
+            current.effectiveConsecutiveAutomaticCheckInCount > 0 else {
+            return
+        }
+        run.invocations[index].consecutiveAutomaticCheckInCount = 0
+        changed()
     }
 
     package mutating func checkInNotWritten(invocationID: UUID, rollback: CheckInRollback) throws {
@@ -1215,6 +1271,14 @@ package struct AgentWorkflowExecution: Sendable {
         if rollback.wasAutomatic {
             let currentAuto = current.automaticCheckInCount ?? 0
             run.invocations[index].automaticCheckInCount = currentAuto > 1 ? currentAuto - 1 : nil
+            // Restore consecutive count only if no concurrent real progress, new turn,
+            // or newer check-in already superseded this attempt.
+            if
+                current.lastCheckInAt == rollback.expectedLastCheckInAt,
+                current.resultTurnID == rollback.expectedResultTurnID,
+                current.consecutiveAutomaticCheckInCount == rollback.expectedConsecutiveAutomaticCount {
+                run.invocations[index].consecutiveAutomaticCheckInCount = rollback.previousConsecutiveAutomaticCount
+            }
         }
         if current.lastCheckInAt == rollback.expectedLastCheckInAt {
             run.invocations[index].lastCheckInAt = rollback.previousLastCheckInAt
@@ -1237,6 +1301,36 @@ package struct AgentWorkflowExecution: Sendable {
             }
         }
         changed()
+    }
+
+    @discardableResult
+    package mutating func resetConsecutiveAutomaticCheckIns(
+        invocationID: UUID,
+        expectedCheckInCount: Int?,
+        expectedLastCheckInAt: Date?,
+        expectedTurnID: String?
+    ) -> Bool {
+        guard
+            [.running, .finishing].contains(run.status),
+            let index = run.invocations.firstIndex(where: { $0.id == invocationID }),
+            run.invocations[index].round == run.round,
+            run.invocations[index].status == .running,
+            run.invocations[index].checkInPending != true,
+            run.invocations[index].checkInCount == expectedCheckInCount,
+            run.invocations[index].lastCheckInAt == expectedLastCheckInAt,
+            run.invocations[index].resultTurnID == expectedTurnID else {
+            return false
+        }
+        let clearsStall = run.invocations[index].stalledSince != nil || run.invocations[index].stallReason != nil
+        let resetsConsecutive = run.invocations[index].effectiveConsecutiveAutomaticCheckInCount > 0
+        guard resetsConsecutive || clearsStall else { return false }
+        if resetsConsecutive {
+            run.invocations[index].consecutiveAutomaticCheckInCount = 0
+        }
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
+        changed()
+        return true
     }
 
     @discardableResult

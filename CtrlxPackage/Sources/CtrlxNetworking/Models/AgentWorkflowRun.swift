@@ -144,6 +144,10 @@ public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendabl
     public var checkInCount: Int?
     /// Number of automatic progress check-ins sent for this invocation (separate from manual check-ins).
     public var automaticCheckInCount: Int?
+    /// Consecutive automatic progress check-ins sent since the last verified independent
+    /// progress or confirmed manual check-in. Explicit `0` after reset distinguishes
+    /// reset invocations from legacy records (`nil`), which fall back to `automaticCheckInCount`.
+    public var consecutiveAutomaticCheckInCount: Int?
     /// Timestamp of the latest progress check-in written to this invocation's Agent.
     public var lastCheckInAt: Date?
     /// True while a written progress check-in is waiting for the Agent's follow-up turn.
@@ -162,6 +166,10 @@ public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendabl
 
     public var resultTranscriptPath: String? {
         stepTurn?.transcriptPath ?? nativeTranscriptPath
+    }
+
+    public var effectiveConsecutiveAutomaticCheckInCount: Int {
+        max(0, consecutiveAutomaticCheckInCount ?? automaticCheckInCount ?? 0)
     }
 
     /// Older in-flight calls received attachment lookup instructions as text.
@@ -533,6 +541,15 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
 
     public func instance(for invocation: AgentWorkflowInvocation) -> AgentWorkflowInstance? {
         invocation.instance ?? instances.first { $0.id == invocation.delivery.toAgentID }
+    }
+
+    /// Cumulative automatic progress check-ins across all invocations of the same node
+    /// in the same round (including failed retries), enforcing the step-level hard cap.
+    public func automaticCheckInCount(forNodeID nodeID: UUID, round: Int) -> Int {
+        invocations.reduce(0) { total, invocation in
+            guard invocation.nodeID == nodeID, invocation.round == round else { return total }
+            return total + max(0, invocation.automaticCheckInCount ?? 0)
+        }
     }
 
     public init(
