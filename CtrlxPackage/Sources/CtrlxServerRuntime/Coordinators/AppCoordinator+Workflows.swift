@@ -579,8 +579,7 @@ extension AppCoordinator {
                 return try await inspectWorkflowInstance(instance, verifyNativeWriter: true)
             }, inspectReadiness: { [weak self] instance in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-                let verified = try await inspectWorkflowInstance(instance, verifyNativeWriter: true)
-                return try await inspectWorkflowReadiness(verified)
+                return try await inspectWorkflowRecoveryReadiness(instance)
             }, inspectActiveSession: { [weak self] instance in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 return try await inspectWorkflowInstance(instance, verifyNativeWriter: true, requireActiveSession: true)
@@ -1575,12 +1574,22 @@ extension AppCoordinator {
         return await agentWorkflowAgentService.handle(request, peer: peer)
     }
 
+    package func inspectWorkflowRecoveryReadiness(_ instance: AgentWorkflowInstance) async throws -> AgentWorkflowInstance {
+        let verified = try await inspectWorkflowInstance(
+            instance,
+            verifyNativeWriter: !instance.conversationID.isEmpty,
+            allowsFirstSubmission: true
+        )
+        return try await inspectWorkflowReadiness(verified)
+    }
+
     /// Revalidate process, stable pane and native conversation at the operation
     /// boundary. A label, saved native ID or reused tmux pane alone is insufficient.
     package func inspectWorkflowInstance(
         _ instance: AgentWorkflowInstance,
         verifyNativeWriter: Bool = false,
-        requireActiveSession: Bool = false
+        requireActiveSession: Bool = false,
+        allowsFirstSubmission: Bool? = nil
     ) async throws -> AgentWorkflowInstance {
         @Dependency(AgentSessionIdentityClient.self) var identities
         guard let registry = pluginRegistry, let provider = registry.core(instance.pluginID) as? any AgentWorkflowProviding else {
@@ -1658,7 +1667,11 @@ extension AppCoordinator {
         live.workspacePane = pane.binding.workspacePane
         live.workingDirectory = pane.info.currentPath
         do {
-            return try await inspectWorkflowCapabilities(live, provider: provider, allowsFirstSubmission: !verifyNativeWriter && !requireActiveSession)
+            return try await inspectWorkflowCapabilities(
+                live,
+                provider: provider,
+                allowsFirstSubmission: allowsFirstSubmission ?? (!verifyNativeWriter && !requireActiveSession)
+            )
         } catch is AgentWorkflowNonInteractiveHelperProcess {
             throw AgentWorkflowInspectionUnavailable()
         }

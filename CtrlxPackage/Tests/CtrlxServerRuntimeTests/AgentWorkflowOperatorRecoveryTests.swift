@@ -1,3 +1,4 @@
+import ClaudeCodePluginCore
 import CodexPluginCore
 import ConcurrencyExtras
 import CryptoKit
@@ -4060,6 +4061,216 @@ struct AgentWorkflowOperatorRecoveryTests {
                 #expect(resumed.status == .running)
                 #expect(resumed.invocations.first { $0.id == callA.id }?.status == .running)
                 #expect(resumed.invocations.first { $0.id == callB.id }?.status == .running)
+            }
+        }
+    }
+
+    @Test(
+        "#1: retryUncertainStep through real AppCoordinator recovery readiness allows pre-hook idle staged media while blocking busy, wrong bridge version, process drift, and non-deferred plugins",
+        arguments: [
+            "agy-idle-staged-media",
+            "codex-idle-first-submission",
+            "agy-busy-with-staged-media",
+            "agy-wrong-bridge-version",
+            "agy-process-changed",
+            "claude-missing-bridge-blocked",
+        ]
+    )
+    @MainActor
+    func retryUncertainStepThroughRealCoordinatorRecoveryReadiness(scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-retry-prehook-\(scenario)-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let sessionID = UUID()
+        let windowID = UUID()
+        let paneUUID = UUID()
+        let workspacePane = WorkspacePaneIdentity(serverID: "1:100", sessionID: sessionID, windowID: windowID, paneID: paneUUID)
+        let isCodex = scenario == "codex-idle-first-submission"
+        let isClaude = scenario == "claude-missing-bridge-blocked"
+        let pluginID = isCodex ? "codex" : (isClaude ? "claude-code" : "antigravity")
+        let processCommand = isCodex ? "codex" : (isClaude ? "claude" : "agy")
+        let conversationID = isClaude ? UUID().uuidString.lowercased() : ""
+        let sep = String(PaneInfo.fieldSeparator)
+        let paneMetaRow = ["%1", "100", processCommand, "0", "1:100", root.path].joined(separator: sep)
+        let targetRow = [
+            "%1", "Work", "0", "0", processCommand, root.path, "66", "24", "1", "Agent", "", "Agent",
+            "1", "", "", "", "@1", "1:100", sessionID.uuidString, windowID.uuidString, paneUUID.uuidString,
+            "$1", "", "",
+        ].joined(separator: sep)
+        let targetPane = PaneState(
+            paneId: "%1", sessionName: "Work", tmuxWindowId: "@1",
+            currentPath: root.path, windowName: "Agent",
+            agentSession: .init(paneId: "%1", pluginID: pluginID, state: .idle, processRuntimeID: "501:10:100:0"),
+            claudeSessionID: conversationID.isEmpty ? nil : conversationID,
+            workspaceIdentity: workspacePane
+        )
+        let savedIdentity: AgentSessionIdentity? = AgentForkSource(pane: targetPane).map {
+            AgentSessionIdentity(source: $0, processID: "10", runtimeID: "501:10:100:0")
+        }
+
+        let rule66 = "\u{1b}[38;5;253m" + String(repeating: "─", count: 66) + "\u{1b}[39m"
+        let agyPlaceholder66 = "\u{1b}[38;5;69m>\u{1b}[39m \u{1b}[38;5;241mAuto mode: edits & safe commands auto-approved (shift+tab to...\u{1b}[39m "
+        let agyIdleFooter = "\u{1b}[38;5;241m? for shortcuts\u{1b}[39m                         \u{1b}[38;5;166mauto\u{1b}[38;5;241m · Gemini Neon · high"
+        let agyBusyFooter = "esc to cancel                           auto · Gemini Neon · high"
+        let capturePayload: String = if isCodex {
+            ["66", "4", "2", "1", "1", "1", "0", "codex"].joined(separator: "\u{1f}")
+                + "\n"
+                + ["", "› [Image #1]", "", ""].joined(separator: "\n")
+                + "\n"
+        } else if isClaude {
+            ["66", "4", "2", "1", "1", "1", "0", "claude"].joined(separator: "\u{1f}")
+                + "\n"
+                + [rule66, "❯ [Image #1]", rule66, ""].joined(separator: "\n")
+                + "\n"
+        } else {
+            ["66", "5", "2", "2", "1", "1", "0", "agy"].joined(separator: "\u{1f}")
+                + "\n"
+                + [
+                    "\u{1b}[38;5;238m  ▸ 📎 1 media attached (file, 468 KB, image/jpeg)  (ctrl+o to expa",
+                    rule66,
+                    agyPlaceholder66,
+                    rule66,
+                    scenario == "agy-busy-with-staged-media" ? agyBusyFooter : agyIdleFooter,
+                ].joined(separator: "\n")
+                + "\n"
+        }
+
+        let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
+        let obs = AgentWorkflowObservation(
+            pluginID: pluginID, processID: 10, processRuntimeID: "501:10:100:0",
+            workspacePane: workspacePane, paneID: "%1", conversationID: conversationID,
+            displayName: "Feature-2 · \(processCommand)", workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 10_000, mediaTypes: ["image/jpeg"]), readiness: .ready
+        )
+        let instance = try #require(await store.reconcile([obs]).first)
+        let node = AgentWorkflowNode(name: "Implement", agentInstanceID: instance.id, input: .init(text: "Design test cases"))
+        let def = try await store.saveDefinition(
+            .init(name: "Feature", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id),
+            expectedRevision: nil
+        )
+        var run = try await store.start(
+            definitionID: def.id, expectedRevision: def.revision,
+            requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        )
+        run = try await store.update(runID: run.id) { execution in
+            let call = try execution.prepareInvocation(nodeID: node.id, now: now)
+            try execution.beginWriting(invocationID: call.id, instance: instance, now: now)
+            try execution.writeUncertain(
+                invocationID: call.id,
+                reason: "Terminal submission could not be confirmed: The Agent did not confirm its image attachments. Check the draft; nothing will be resent."
+            )
+        }
+        let uncertainCall = try #require(run.invocations.first)
+        #expect(uncertainCall.status == .uncertain && uncertainCall.nativeTurnID == nil)
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[LoginItemService.self] = .previewValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[AgentSessionIdentityClient.self] = .previewValue
+            $0[AgentSessionIdentityClient.self].load = { paneID in paneID == "%1" ? savedIdentity : nil }
+            $0[AgentSessionIdentityClient.self].runtimeID = { pid in
+                guard pid == "10" else { return nil }
+                return scenario == "agy-process-changed" ? "501:10:999:0" : "501:10:100:0"
+            }
+            $0[AgentSessionIdentityClient.self].codexOwnsSession = { _, _, _ in false }
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                if isCodex {
+                    return .init(executable: "/opt/homebrew/bin/codex", arguments: [], version: "codex-cli 0.180.1")
+                }
+                if isClaude {
+                    return .init(executable: "/opt/homebrew/bin/claude", arguments: [], version: "2.1.12 (Claude Code)")
+                }
+                return .init(executable: "/opt/homebrew/bin/agy", arguments: [], version: "agy 1.6.7")
+            }
+            $0[ProcessRunner.self].run = { executable, arguments, _, _ in
+                if executable == "/bin/ps" {
+                    let ps = "PID PPID COMM\n100 1 zsh\n10 100 /opt/homebrew/bin/\(processCommand)\n"
+                    return ProcessResult(exitCode: 0, stdout: Data(ps.utf8), stderr: Data())
+                }
+                if arguments.joined(separator: " ").contains("capture-pane") {
+                    return ProcessResult(exitCode: 0, stdout: Data(capturePayload.utf8), stderr: Data())
+                }
+                if arguments.contains("list-panes") {
+                    let output = arguments.contains(where: { $0.contains("pane_pid") }) ? paneMetaRow : targetRow
+                    return ProcessResult(exitCode: 0, stdout: Data((output + "\n").utf8), stderr: Data())
+                }
+                if arguments.contains("display-message") {
+                    return ProcessResult(exitCode: 0, stdout: Data((targetRow + "\n").utf8), stderr: Data())
+                }
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let settings = AppSettings()
+            settings.tmuxPath = "/bin/sh"
+            let coordinator = AppCoordinator(settings: settings)
+            let registry = PluginRegistry()
+            let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+            let codexCore = CodexPluginCore()
+            let claudeCore = ClaudeCodePluginCore()
+            registry.installCoreForTesting("antigravity", core: agyCore)
+            registry.installCoreForTesting("codex", core: codexCore)
+            registry.installCoreForTesting("claude-code", core: claudeCore)
+            coordinator.pluginRegistry = registry
+            coordinator.windowManager.setPaneStatesForPreview([targetPane])
+
+            let catalog = AgentRuntimeCatalog(hostID: hostID) { _ in [] }
+            if scenario == "agy-wrong-bridge-version" {
+                try await catalog.seedBridges([
+                    .init(
+                        pluginID: "antigravity", conversationID: "stale-conv", paneID: "%1",
+                        processID: 10, processRuntimeID: "501:10:100:0",
+                        version: max(0, PluginWorkflowHook.bridgeVersion - 1)
+                    ),
+                ])
+            }
+            coordinator.agentRuntimeCatalog = catalog
+
+            // Use the exact production AppCoordinator recovery readiness helper.
+            let recovery = AgentWorkflowResultRecovery(
+                store: store,
+                inspect: { try await coordinator.inspectWorkflowInstance($0, verifyNativeWriter: true) },
+                inspectReadiness: { try await coordinator.inspectWorkflowRecoveryReadiness($0) },
+                inspectActiveSession: { try await coordinator.inspectWorkflowInstance($0, verifyNativeWriter: true, requireActiveSession: true) },
+                provider: { id in await registry.core(id) as? any AgentWorkflowProviding },
+                originalProcessHasExited: { _ in false }
+            )
+            let service = AgentWorkflowService(
+                store: store,
+                scan: { _ in [obs] },
+                schedule: { _ in },
+                backgroundRecovery: recovery,
+                now: { now }
+            )
+
+            if scenario == "agy-idle-staged-media" || scenario == "codex-idle-first-submission" {
+                if scenario == "agy-idle-staged-media" {
+                    // Preserved strict contract: inspectWorkflowInstance(verifyNativeWriter: true) without allowsFirstSubmission
+                    // still rejects a process that has not yet confirmed its CtrlX hook.
+                    let strict = try await coordinator.inspectWorkflowInstance(instance, verifyNativeWriter: true)
+                    #expect(strict.capabilityIssue != nil && strict.readiness == .unavailable)
+                }
+                let retried = try await service.retryUncertainStep(
+                    runID: run.id,
+                    invocationID: uncertainCall.id,
+                    expectedRevision: run.revision
+                )
+                #expect(retried.status == .paused)
+                #expect(retried.invocations.first { $0.id == uncertainCall.id }?.status == .failed)
+            } else {
+                await #expect(throws: (any Error).self) {
+                    _ = try await service.retryUncertainStep(
+                        runID: run.id,
+                        invocationID: uncertainCall.id,
+                        expectedRevision: run.revision
+                    )
+                }
+                let after = try #require(await store.snapshot().runs.first { $0.id == run.id })
+                #expect(after.invocations.first { $0.id == uncertainCall.id }?.status == .uncertain)
             }
         }
     }

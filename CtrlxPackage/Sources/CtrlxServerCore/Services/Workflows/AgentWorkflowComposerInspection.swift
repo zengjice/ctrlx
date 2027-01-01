@@ -291,10 +291,31 @@ package enum AgentWorkflowComposerInspection {
             let start = (max(0, capture.cursorY - 16)...capture.cursorY).reversed().first(where: { lines[$0].hasPrefix(composer.prompt) }) else { return nil }
         if composer.usesMediaSummary {
             guard
-                lines[start].dropFirst(composer.prompt.count).allSatisfy(\.isWhitespace), start >= 2,
-                let summary = lines[(start - 2)..<start].first(where: { $0.contains("media attached") }),
-                let match = summary.firstMatch(of: /📎 ([1-9][0-9]*) media attached/),
-                let count = Int(match.1), count <= 8 else { return nil }
+                start == capture.cursorY,
+                capture.cursorX == composer.prompt.count,
+                start >= 2 else { return nil }
+            let rawBody = lines[start].dropFirst(composer.prompt.count)
+            let isEmptyOrPlaceholder: Bool
+            if rawBody.allSatisfy(\.isWhitespace) {
+                isEmptyOrPlaceholder = true
+            } else {
+                isEmptyOrPlaceholder = withRenderedTerminal(capture) { terminal in
+                    let rendered = rowText(terminal, row: start)
+                    let body = String(rendered.dropFirst(composer.prompt.count)).trimmingCharacters(in: .whitespaces)
+                    guard !body.isEmpty else { return true }
+                    return matchesColoredPlaceholder(
+                        body: body,
+                        capture: capture,
+                        terminal: terminal,
+                        row: start,
+                        composer: composer
+                    )
+                } ?? false
+            }
+            guard
+                isEmptyOrPlaceholder,
+                case let .counted(count) = Self.attachedMediaState(above: start, text: { lines[$0] }),
+                (1...AgentWorkflowWire.maximumAttachments).contains(count) else { return nil }
             return Array(1...count)
         }
         let text = ([String(lines[start].dropFirst(composer.prompt.count))] + Array(lines[(start + 1)..<(capture.cursorY + 1)]))
@@ -322,14 +343,24 @@ package enum AgentWorkflowComposerInspection {
     }
 
     package static func hasBusyBelowFooter(_ capture: AgentWorkflowTerminalCapture, composer: AgentWorkflowComposer) -> Bool {
-        guard !composer.busyFooterBelowHints.isEmpty else { return false }
         let lines = capture.plainLines
-        let start = max(0, min(lines.count, capture.cursorY + 1))
-        let end = max(start, min(lines.count, capture.cursorY + 4))
+        return hasBusyBelow(row: capture.cursorY, height: lines.count, text: { lines[$0] }, composer: composer)
+    }
+
+    private static func hasBusyBelow(
+        row: Int,
+        height: Int,
+        text: (Int) -> String,
+        composer: AgentWorkflowComposer
+    ) -> Bool {
+        guard !composer.busyFooterBelowHints.isEmpty else { return false }
+        let start = max(0, min(height, row + 1))
+        let end = max(start, min(height, row + 4))
         guard start < end else { return false }
         let hints = composer.busyFooterBelowHints + ["esc to interrupt", "esc to stop"]
-        return lines[start..<end].contains { line in
-            hints.contains { line.localizedCaseInsensitiveContains($0) }
+        return (start..<end).contains { index in
+            let line = text(index)
+            return hints.contains { line.localizedCaseInsensitiveContains($0) }
         }
     }
 
@@ -486,11 +517,26 @@ package enum AgentWorkflowComposerInspection {
             let topIsPlainRule = isRule(row - 1)
             let hasBottomRule = bottomRow.map { isBottomRule($0, topRow: topIsPlainRule ? row - 1 : nil) } == true
             guard hasBottomRule, topIsPlainRule || isTitledTopRule(before: row, bottomRow: bottomRow) else {
+                if !forNavigation, requireIdleFooter {
+                    let multilineBottom = ((row + 1)..<capture.height).first {
+                        isBottomRule($0, topRow: topIsPlainRule ? row - 1 : nil)
+                    }
+                    if let multilineBottom {
+                        if Self.hasBusyBelow(row: multilineBottom, height: capture.height, text: text, composer: composer) {
+                            return .init(readiness: .busy, issue: nil)
+                        }
+                    } else if !topIsPlainRule, hasBusyBelowFooter(capture, composer: composer) {
+                        return .init(readiness: .busy, issue: nil)
+                    }
+                }
                 return .init(readiness: forNavigation ? .unavailable : .draft, issue: nil)
             }
         }
         if requireIdleFooter, !forNavigation, hasBusyBelowFooter(capture, composer: composer) {
             return .init(readiness: .busy, issue: nil)
+        }
+        if composer.usesMediaSummary, Self.attachedMediaState(above: row, text: text) != .none {
+            return .init(readiness: .draft, issue: nil)
         }
         if composer.enclosedByLeftBorder {
             // OpenCode's textarea has padding above/below it, followed by an
@@ -561,30 +607,139 @@ package enum AgentWorkflowComposerInspection {
             }
         }
         if !composer.coloredPlaceholders.isEmpty, !body.isEmpty {
-            let matchesPlaceholder = composer.coloredPlaceholders.contains { candidate in
-                if body == candidate {
-                    return true
-                }
-                guard body.hasSuffix("..."), capture.cursorX + body.count >= capture.width - 2 else { return false }
-                let prefix = body.dropLast(3)
-                return prefix.count >= 8 && candidate.hasPrefix(prefix)
-            }
-            guard matchesPlaceholder, let cells = terminal.getLine(row: row) else { return .init(readiness: .draft, issue: nil) }
-            var placeholderColor: Attribute.Color?
-            for column in capture.cursorX..<capture.width {
-                let character = terminal.getCharacter(for: cells[column])
-                guard character != "\0", character != " " else { continue }
-                let foreground = cells[column].attribute.fg
-                guard foreground != .defaultColor else { return .init(readiness: .draft, issue: nil) }
-                if let placeholderColor {
-                    guard foreground == placeholderColor else { return .init(readiness: .draft, issue: nil) }
-                } else {
-                    placeholderColor = foreground
-                }
-            }
-            return .init(readiness: placeholderColor != nil ? .ready : .draft, issue: nil)
+            return .init(
+                readiness: Self.matchesColoredPlaceholder(
+                    body: body,
+                    capture: capture,
+                    terminal: terminal,
+                    row: row,
+                    composer: composer
+                ) ? .ready : .draft,
+                issue: nil
+            )
         }
         return .init(readiness: body.isEmpty ? .ready : .draft, issue: nil)
+    }
+
+    private static func withRenderedTerminal<T>(
+        _ capture: AgentWorkflowTerminalCapture,
+        _ body: (Terminal) -> T
+    ) -> T? {
+        guard
+            capture.width >= 20, capture.width <= 4_096,
+            capture.height > 0, capture.height <= 512 else { return nil }
+        let rows = capture.ansi.components(separatedBy: "\n")
+        guard rows.count >= capture.height else { return nil }
+        let delegate = Delegate()
+        defer { withExtendedLifetime(delegate) { } }
+        let terminal = Terminal(delegate: delegate, options: .init(cols: capture.width, rows: capture.height))
+        for row in 0..<capture.height {
+            terminal.feed(text: "\u{1b}[\(row + 1);1H\(rows[row])")
+        }
+        return body(terminal)
+    }
+
+    private static func rowText(_ terminal: Terminal, row: Int) -> String {
+        terminal.getLine(row: row)?.translateToString(trimRight: true, skipNullCellsFollowingWide: true, characterProvider: {
+            let character = terminal.getCharacter(for: $0)
+            return character == "\0" || character == "\u{a0}" ? " " : character
+        }) ?? ""
+    }
+
+    private static func matchesColoredPlaceholder(
+        body: String,
+        capture: AgentWorkflowTerminalCapture,
+        terminal: Terminal,
+        row: Int,
+        composer: AgentWorkflowComposer
+    ) -> Bool {
+        guard !composer.coloredPlaceholders.isEmpty, !body.isEmpty else { return false }
+        let matchesPlaceholder = composer.coloredPlaceholders.contains { candidate in
+            if body == candidate {
+                return true
+            }
+            guard body.hasSuffix("..."), capture.cursorX + body.count >= capture.width - 2 else { return false }
+            let prefix = body.dropLast(3)
+            return prefix.count >= 8 && candidate.hasPrefix(prefix)
+        }
+        guard matchesPlaceholder, let cells = terminal.getLine(row: row) else { return false }
+        var placeholderColor: Attribute.Color?
+        for column in capture.cursorX..<capture.width {
+            let character = terminal.getCharacter(for: cells[column])
+            guard character != "\0", character != " " else { continue }
+            let foreground = cells[column].attribute.fg
+            guard foreground != .defaultColor else { return false }
+            if let placeholderColor {
+                guard foreground == placeholderColor else { return false }
+            } else {
+                placeholderColor = foreground
+            }
+        }
+        return placeholderColor != nil
+    }
+
+    private enum AttachedMediaState: Equatable {
+        case none
+        case counted(Int)
+        case uncounted
+    }
+
+    private static func isTruncatedMediaLabel(_ suffix: Substring, fullLabel: String) -> Bool {
+        let trimmed = suffix.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count >= 5, trimmed.count < fullLabel.count else { return false }
+        return fullLabel.hasPrefix(trimmed)
+    }
+
+    private static func isExpandedCollapseFooter(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count >= 15, trimmed.count <= 20 else { return false }
+        return "(ctrl+o to collapse)".hasPrefix(trimmed)
+    }
+
+    private static func attachedMediaState(above row: Int, text: (Int) -> String) -> AttachedMediaState {
+        guard row >= 2 else { return .none }
+        for index in (row - 2)..<row {
+            let line = text(index)
+            if
+                let match = line.firstMatch(of: /^\s*(?:▸\s+)?📎\u{fe0f}?\s+([1-9][0-9]*)\s+media attached\b/),
+                let count = Int(match.1) {
+                return .counted(count)
+            }
+            if
+                let match = line.firstMatch(of: /^\s*(?:▸\s+)?📎\u{fe0f}?\s+[1-9][0-9]*\s+(\S.*)$/),
+                isTruncatedMediaLabel(match.1, fullLabel: "media attached") {
+                return .uncounted
+            }
+        }
+        guard let footerIndex = ((row - 2)..<row).reversed().first(where: {
+            isExpandedCollapseFooter(text($0))
+        }) else { return .none }
+        if footerIndex == 0 {
+            return .uncounted
+        }
+        var sawAttachmentItem = false
+        var reachedViewportTop = true
+        for index in stride(from: footerIndex - 1, through: 0, by: -1) {
+            let line = text(index)
+            if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                reachedViewportTop = false
+                break
+            }
+            if
+                let match = line.firstMatch(of: /^\s*▾\s+📎\u{fe0f}?\s+([1-9][0-9]*)\s+Media\(s\) attached\b/),
+                let count = Int(match.1) {
+                return .counted(count)
+            }
+            if
+                let match = line.firstMatch(of: /^\s*▾\s+📎\u{fe0f}?\s+[1-9][0-9]*\s+(\S.*)$/),
+                isTruncatedMediaLabel(match.1, fullLabel: "Media(s) attached") {
+                return .uncounted
+            }
+            if line.firstMatch(of: /^\s*[1-9][0-9]*\.\s+/) != nil {
+                sawAttachmentItem = true
+            }
+        }
+        return reachedViewportTop && sawAttachmentItem ? .uncounted : .none
     }
 
     private enum StartupScreenState {
