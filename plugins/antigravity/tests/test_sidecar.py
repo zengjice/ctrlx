@@ -1744,6 +1744,118 @@ class AntigravityTests(unittest.TestCase):
             native_db.close()
             summary_db.close()
 
+    def test_omitted_canceled_tool_step_before_terminal_error_and_fail_closed_guards(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            conv_id = '55555555-5555-4555-8555-555555555555'
+            artifact = root/'brain'/conv_id
+            logs = artifact/'.system_generated'/'logs'
+            logs.mkdir(parents=True)
+            file = logs/'transcript_full.jsonl'
+            user = dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nFix accepted items\n</USER_REQUEST>')
+            interim = dict(step_index=1, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='Interim background reply', tool_calls=[])
+            sys_msg = dict(step_index=2, type='SYSTEM_MESSAGE', source='SYSTEM', status='DONE', content='Background finished')
+            planner_tools = dict(step_index=3, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='', tool_calls=[dict(name='edit_file'), dict(name='run_command')])
+            edit_done = dict(step_index=4, type='GENERIC', source='MODEL', status='DONE', content='Made 1 replacement')
+            # step_index 5 omitted: (132, 6) CORTEX_STEP_STATUS_CANCELED run_command
+            # step_index 6 omitted: (17, 3) terminal executor ERROR referencing canceled step 5
+            file.write_text(''.join(json.dumps(r) + '\n' for r in (user, interim, sys_msg, planner_tools, edit_done)))
+
+            err_msg = 'agent executor error: expected pending tool step at index 5, got status CORTEX_STEP_STATUS_CANCELED'
+            summary_db = sqlite3.connect(root/'conversation_summaries.db')
+            summary_db.execute('CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time)')
+            summary_db.execute('INSERT INTO conversation_summaries VALUES(?,?,?,?,?)', (conv_id, 'CASCADE_RUN_STATUS_IDLE', 0, 7, 'r1'))
+            summary_db.commit()
+
+            (root/'conversations').mkdir()
+            native_db = sqlite3.connect(root/'conversations'/(conv_id + '.db'))
+            native_db.execute('CREATE TABLE steps(idx,step_type,status,step_payload)')
+            native_db.execute('INSERT INTO steps VALUES(?,?,?,?)', (5, 132, 6, b'run_command canceled'))
+            native_db.execute('INSERT INTO steps VALUES(?,?,?,?)', (6, 17, 3, ('Agent execution terminated due to error. ' + err_msg).encode()))
+            native_db.commit()
+
+            ctx = {'TMUX_PANE': '%1', 'CTRLX_INGRESS_ACK': '1', 'CTRLX_WORKFLOW_VERSION': '1'}
+            base_payload = dict(
+                hookEventName='Stop',
+                conversationId=conv_id,
+                nativeTurnID='step-0',
+                transcriptPath=str(file),
+                artifactDirectoryPath=str(artifact),
+                fullyIdle=True,
+                answer='',
+                input='Fix accepted items',
+                nativeTranscriptTail=self.bridge.record_boundary(edit_done),
+            )
+            err_payload = dict(base_payload, terminationReason='ERROR', error=err_msg)
+
+            # 1) Live perf-cpu shape (idle): omitted (132, 6) + (17, 3) verifies and emits failed workflow receipt.
+            self.sidecar.handle_translate_event(1, dict(context=ctx, payload=err_payload))
+            failed_event = self.results[-1]
+            self.assertIsNotNone(failed_event)
+            self.assertIn('doneWorking', failed_event['state'])
+            self.assertEqual(failed_event['workflow']['kind'], 'failed')
+            self.assertEqual(failed_event['workflow']['text'], err_msg)
+
+            # 2) Fail-closed guards: DONE/RUNNING/WAITING tool steps and USER_INPUT in the gap remain rejected.
+            for req_id, (bad_type, bad_status) in enumerate(((132, 3), (132, 5), (132, 2), (132, 9), (14, 3), (15, 3)), start=2):
+                native_db.execute('UPDATE steps SET step_type=?, status=? WHERE idx=5', (bad_type, bad_status))
+                native_db.commit()
+                self.sidecar.handle_translate_event(req_id, dict(context=ctx, payload=err_payload))
+                self.assertIsNone(self.results[-1], f'Expected fail-closed for omitted ({bad_type}, {bad_status})')
+
+            native_db.execute('UPDATE steps SET step_type=132, status=6 WHERE idx=5')
+            native_db.commit()
+
+            # 3) Live perf-cpu shape (superseded): user follow-up after omitted (132, 6) + (17, 3) still settles failed receipt.
+            followup = dict(step_index=7, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\n继续\n</USER_REQUEST>')
+            followup_reply = dict(step_index=8, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='Final report', tool_calls=[])
+            file.write_text(''.join(json.dumps(r) + '\n' for r in (user, interim, sys_msg, planner_tools, edit_done, followup, followup_reply)))
+            summary_db.execute('UPDATE conversation_summaries SET step_count=9, last_modified_time=?', ('r2',))
+            summary_db.commit()
+            self.sidecar.handle_translate_event(10, dict(context=ctx, payload=err_payload))
+            superseded_event = self.results[-1]
+            self.assertIsNotNone(superseded_event)
+            self.assertNotIn('state', superseded_event)
+            self.assertEqual(superseded_event['workflow']['kind'], 'failed')
+            self.assertEqual(superseded_event['workflow']['text'], err_msg)
+
+            # 4) Mid-turn omitted (132, 6) before a genuine recovered reply verifies stopCandidate,
+            # while a stale pre-cancel interim reply without a post-cancel reply stays blocked.
+            recovered = dict(step_index=7, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='Recovered after cancel', tool_calls=[])
+            file.write_text(''.join(json.dumps(r) + '\n' for r in (user, interim, sys_msg, planner_tools, edit_done, recovered)))
+            summary_db.execute('UPDATE conversation_summaries SET step_count=8, last_modified_time=?', ('r3',))
+            summary_db.commit()
+            recovered_payload = dict(
+                base_payload,
+                terminationReason='NO_TOOL_CALL',
+                answer='Recovered after cancel',
+                nativeTranscriptTail=self.bridge.record_boundary(recovered),
+            )
+            self.sidecar.handle_translate_event(11, dict(context=ctx, payload=recovered_payload))
+            recovered_event = self.results[-1]
+            self.assertIsNotNone(recovered_event)
+            self.assertEqual(recovered_event['workflow']['kind'], 'stopCandidate')
+            self.assertEqual(recovered_event['workflow']['text'], 'Recovered after cancel')
+
+            stale_sys = dict(step_index=6, type='SYSTEM_MESSAGE', source='SYSTEM', status='DONE', content='After cancel')
+            file.write_text(''.join(json.dumps(r) + '\n' for r in (user, interim, sys_msg, planner_tools, edit_done, stale_sys)))
+            summary_db.execute('UPDATE conversation_summaries SET step_count=7, last_modified_time=?', ('r4',))
+            summary_db.commit()
+            stale_payload = dict(
+                base_payload,
+                terminationReason='NO_TOOL_CALL',
+                answer='Interim background reply',
+                nativeTranscriptTail=self.bridge.record_boundary(stale_sys),
+            )
+            self.sidecar.handle_translate_event(12, dict(context=ctx, payload=stale_payload))
+            stale_event = self.results[-1]
+            self.assertIsNotNone(stale_event)
+            self.assertIn('doneWorking', stale_event['state'])
+            self.assertNotIn('workflow', stale_event)
+
+            native_db.close()
+            summary_db.close()
+
     def test_bundle_matches_canonical_plugin(self):
         bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerCore/PluginBundles/plugins/antigravity'
         for name in ('plugin.json','bin/sidecar','scripts/hook.py','README.md'):

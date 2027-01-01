@@ -266,7 +266,7 @@ enum AntigravityNativeReplyReader {
     }
 
     enum OmittedNativeErrorVerification: Equatable, Sendable {
-        case verified
+        case verified(hasTerminalError: Bool)
         case invalid
         case transientFailure
     }
@@ -342,6 +342,20 @@ enum AntigravityNativeReplyReader {
         return SQLITE_OK
     }
 
+    private static func isTerminalNativeErrorStep(stepType: Int32, status: Int32) -> Bool {
+        // Native ERROR steps use DONE=3 on current Antigravity builds and DONE=5 on legacy builds.
+        stepType == 17 && (status == 3 || status == 5)
+    }
+
+    private static func isOmittedNativeNonReplyStep(stepType: Int32, status: Int32) -> Bool {
+        // Antigravity omits committed terminal ERROR records (step_type=17, status DONE=3 or legacy DONE=5)
+        // and canceled tool steps (step_type=132, status CORTEX_STEP_STATUS_CANCELED=6) from transcript JSONL
+        // while keeping them in conversations/<id>.db. Never skip USER_INPUT (14), PLANNER_RESPONSE (15),
+        // or non-canceled tool steps (132 with status 1/2/3/5/9).
+        isTerminalNativeErrorStep(stepType: stepType, status: status)
+            || (stepType == 132 && status == 6)
+    }
+
     private static func verifyOmittedNativeErrorSteps(
         databaseURL: URL,
         from low: Int,
@@ -366,20 +380,22 @@ enum AntigravityNativeReplyReader {
             return .invalid
         }
         var seen: Set<Int> = []
+        var hasTerminalError = false
         while true {
             let rc = sqlite3_step(statement)
             if rc == SQLITE_ROW {
                 let idx = Int(sqlite3_column_int64(statement, 0))
                 let stepType = sqlite3_column_int(statement, 1)
                 let status = sqlite3_column_int(statement, 2)
-                // Antigravity omits terminal ERROR records (step_type=17, status DONE=3 or CANCELED=5)
-                // from transcript JSONL while committing them in conversations/<id>.db.
-                guard idx >= low, idx <= high, stepType == 17, status == 3 || status == 5 else {
+                guard idx >= low, idx <= high, isOmittedNativeNonReplyStep(stepType: stepType, status: status) else {
                     return .invalid
+                }
+                if isTerminalNativeErrorStep(stepType: stepType, status: status) {
+                    hasTerminalError = true
                 }
                 seen.insert(idx)
             } else if rc == SQLITE_DONE {
-                return seen.count == (high - low + 1) ? .verified : .invalid
+                return seen.count == (high - low + 1) ? .verified(hasTerminalError: hasTerminalError) : .invalid
             } else {
                 return isTransientSQLiteCode(rc) ? .transientFailure : .invalid
             }
@@ -421,7 +437,7 @@ enum AntigravityNativeReplyReader {
                 let stepType = sqlite3_column_int(statement, 1)
                 let status = sqlite3_column_int(statement, 2)
                 guard idx >= low, idx <= high, stepType != 14 else { return false }
-                if stepType == 17, status == 3 || status == 5 {
+                if isTerminalNativeErrorStep(stepType: stepType, status: status) {
                     return false
                 }
                 if status == 1 || status == 2 {
@@ -696,17 +712,20 @@ enum AntigravityNativeReplyReader {
                 if step + 1 == count {
                     tail = step
                 } else if
+                    !before.isRunning,
                     step + 1 < count,
-                    verifyOmittedNativeErrorSteps(
+                    case let .verified(hasTerminalError) = verifyOmittedNativeErrorSteps(
                         databaseURL: nativeStepsDatabaseURL,
                         from: step + 1,
                         through: count - 1,
                         connection: &nativeStepsDB,
                         identity: &nativeStepsIdentity
-                    ) == .verified {
+                    ) {
                     tail = count - 1
                     atTurnEnd = false
-                    currentTurnEndedWithError = true
+                    if hasTerminalError {
+                        currentTurnEndedWithError = true
+                    }
                 } else if
                     before.isRunning,
                     step + 1 < count,
@@ -725,14 +744,14 @@ enum AntigravityNativeReplyReader {
             } else if step != expectedStep {
                 guard
                     let expectedStep, step < expectedStep,
-                    verifyOmittedNativeErrorSteps(
+                    case let .verified(hasTerminalError) = verifyOmittedNativeErrorSteps(
                         databaseURL: nativeStepsDatabaseURL,
                         from: step + 1,
                         through: expectedStep,
                         connection: &nativeStepsDB,
                         identity: &nativeStepsIdentity
-                    ) == .verified else { return nil }
-                if atTurnEnd {
+                    ) else { return nil }
+                if atTurnEnd, hasTerminalError {
                     currentTurnEndedWithError = true
                 }
                 atTurnEnd = false
