@@ -7,6 +7,15 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.70 — Resource navigation and Workflow controls
+
+- Group resource tabs by type across Folders and unified Rooms.
+- Let built-in Workflows start with an adjusted round limit and optional
+  acceptance testing, and improve stalled-run check-ins with stepped backoff.
+- Improve Antigravity Workflow recovery when canceled tool steps are omitted.
+- Restore iOS Room tab navigation and route notifications to the owning Room.
+- Simplify Rooms and Git tabs by removing the worktree status browser.
+
 ## 3.1.69 — Workflow recovery and Folder organization
 
 - Automatically recover Workflows after the Host restarts.
