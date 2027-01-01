@@ -14,8 +14,8 @@ struct AgentWorkflowDirectoryWarningBanner: View {
 
     private var title: String {
         check.deviatesFromTargetDirectory
-            ? "Role directories differ from workflow target"
-            : "Roles are in different directories"
+            ? "Role folders differ from workflow target"
+            : "Roles are in different folders"
     }
 
     private var guidance: String {
@@ -23,9 +23,9 @@ struct AgentWorkflowDirectoryWarningBanner: View {
         case .editor:
             return "You can still save this configuration and adjust Agents before starting."
         case .detail:
-            return "All workflow roles must share the same working directory on each Host before starting."
+            return "All workflow roles must share the same working folder on each Host before starting."
         case .start:
-            return "All workflow roles must share the same working directory on each Host. Choose matching Agents or clear roles to switch directory."
+            return "All workflow roles must share the same working folder on each Host. Choose matching Agents or clear roles to switch folder."
         }
     }
 
@@ -178,11 +178,11 @@ struct AgentWorkflowRoles: View {
                         launchSpec.effectiveMode == .fork ? "Auto-fork" : "Auto-create",
                         symbol: launchSpec.effectiveMode == .fork ? .arrowTriangleBranch : .sparkles
                     )
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .foregroundStyle(.blue)
-                        .background(Color.blue.opacity(0.14), in: .capsule)
-                        .accessibilityIdentifier("workflow-role-autocreate-badge-\(role.id)")
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .foregroundStyle(.blue)
+                    .background(Color.blue.opacity(0.14), in: .capsule)
+                    .accessibilityIdentifier("workflow-role-autocreate-badge-\(role.id)")
                     if
                         let specHostID = launchSpec.hostID,
                         let hostName = hostNamesByHostID[specHostID] {
@@ -327,7 +327,7 @@ struct AgentWorkflowRoles: View {
                 Button {
                     apply(role.id, suggestion)
                 } label: {
-                    Label("Use \(suggestion.displayName) (same dir)", symbol: .wandAndStars)
+                    Label("Use \(suggestion.displayName) (same folder)", symbol: .wandAndStars)
                         .font(.caption.weight(.medium))
                 }
                 .buttonStyle(.bordered)
@@ -406,11 +406,11 @@ struct AgentWorkflowRoles: View {
                         launchSpec.effectiveMode == .fork ? "Auto-fork" : "Auto-create",
                         symbol: launchSpec.effectiveMode == .fork ? .arrowTriangleBranch : .sparkles
                     )
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .foregroundStyle(.blue)
-                        .background(Color.blue.opacity(0.14), in: .capsule)
-                        .accessibilityIdentifier("workflow-role-autocreate-badge-\(role.id)")
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .foregroundStyle(.blue)
+                    .background(Color.blue.opacity(0.14), in: .capsule)
+                    .accessibilityIdentifier("workflow-role-autocreate-badge-\(role.id)")
                     if
                         let specHostID = launchSpec.hostID,
                         let hostName = hostNamesByHostID[specHostID] {
@@ -493,15 +493,15 @@ struct AgentWorkflowRoles: View {
         switch spec.destination {
         case .followBoundRole:
             return dirSuffix.isEmpty
-                ? "Creates on demand · same Room & directory as bound role (resolved on Host)"
-                : "Creates on demand · same Room\(dirSuffix)"
+                ? "Creates on demand · same folder as bound role (resolved on Host)"
+                : "Creates on demand · same folder\(dirSuffix)"
         case .existingRoom:
             return dirSuffix.isEmpty
-                ? "Creates on demand · existing Room (directory resolved on Host)"
-                : "Creates on demand · existing Room\(dirSuffix)"
+                ? "Creates on demand · existing folder (resolved on Host)"
+                : "Creates on demand · existing folder\(dirSuffix)"
         case .newRoom:
             let room = spec.roomName?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let roomLabel = (room?.isEmpty == false) ? "new Room “\(room!)”" : "new Room"
+            let roomLabel = (room?.isEmpty == false) ? "new folder session “\(room!)”" : "new folder session"
             return "Creates on demand · \(roomLabel)\(dirSuffix)"
         }
     }

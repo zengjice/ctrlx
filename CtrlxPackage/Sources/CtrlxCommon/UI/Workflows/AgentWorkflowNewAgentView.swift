@@ -38,21 +38,21 @@ struct AgentWorkflowNewAgentView: View {
                     .disabled(launching)
                     .accessibilityIdentifier("workflow-new-agent-close")
             }.padding([.horizontal, .top])
-            Picker("Room", selection: $selectedSession) {
-                Text("New room").tag(AgentWorkflowSessionReference?.none)
+            Picker("Folder", selection: $selectedSession) {
+                Text("New folder session").tag(AgentWorkflowSessionReference?.none)
                 ForEach(creation.sessions) { Text($0.name).tag(Optional(AgentWorkflowSessionReference($0.identity))) }
                 if let selectedSession, session == nil {
-                    Text("Previous room unavailable · choose a destination").tag(Optional(selectedSession))
+                    Text("Previous folder unavailable · choose a destination").tag(Optional(selectedSession))
                 }
             }.padding([.horizontal, .top])
                 .disabled(launching)
             if selectedSession == nil {
-                TextField("Room name", text: $newRoomName)
+                TextField("Folder label", text: $newRoomName)
                     .textFieldStyle(.roundedBorder).padding(.horizontal).disabled(launching)
             }
             NewAgentTabPanel(
                 configuration: configuration,
-                destinationDescription: selectedSession == nil ? "Create a room for this Agent" : nil,
+                destinationDescription: selectedSession == nil ? "Start a folder session for this Agent" : nil,
                 showsHeader: false
             ).id(selectedSession)
         }
@@ -65,8 +65,8 @@ struct AgentWorkflowNewAgentView: View {
             initialDirectory: preferredDirectory ?? session?.directory ?? "~/", agents: creation.agents,
             directorySource: creation.directorySource,
             unavailableReason: selectedSession != nil && session == nil
-                ? "Choose an available room or New room."
-                : (session == nil && newRoomName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Enter a room name." : nil)
+                ? "Choose an available folder or New folder session."
+                : (session == nil && newRoomName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Enter a folder label." : nil)
         ) { request in
             launching = true
             defer { launching = false }

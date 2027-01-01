@@ -128,7 +128,7 @@ import SwiftUI
             guard isEditable else { return }
             do {
                 if let content = try clipboard.read() {
-                    guard content.images.isEmpty || supportsImages else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
+                    guard content.images.isEmpty || supportsImages else { throw RoomNotesWire.Failure("Update the Host Mac to use images in notes.") }
                     insertText(RoomNoteRichText.attributed(content, width: imageWidth), replacementRange: selectedRange())
                     typingAttributes = RoomNoteRichText.textAttributes
                 } else {
@@ -373,7 +373,7 @@ import SwiftUI
             guard requestedEditable, isEditable else { return }
             do {
                 if let content = try clipboard.read() {
-                    guard content.images.isEmpty || supportsImages else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
+                    guard content.images.isEmpty || supportsImages else { throw RoomNotesWire.Failure("Update the Host Mac to use images in notes.") }
                     try replace(content, range: selectedRange)
                 } else {
                     super.paste(sender)

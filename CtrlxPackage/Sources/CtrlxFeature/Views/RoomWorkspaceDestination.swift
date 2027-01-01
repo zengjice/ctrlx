@@ -127,9 +127,9 @@
                     .id(workspace.recoveryID)
                 } else {
                     ContentUnavailableView(
-                        "Room Unavailable",
+                        "Folder Unavailable",
                         symbol: .exclamationmarkTriangle,
-                        description: "The saved room will reconnect when its Host workspace is available."
+                        description: "The saved folder will reconnect when its Host workspace is available."
                     )
                 }
             }

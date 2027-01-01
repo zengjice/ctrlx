@@ -319,7 +319,7 @@ final public class FileBrowserTab: Identifiable {
             try Task.checkCancellation()
             guard token == loadID, case let .listing(result) = response else { return }
             if more, let previous {
-                guard previous.revision == result.revision else { throw FileBrowserError.message("Directory changed. Refresh to load its new contents.") }
+                guard previous.revision == result.revision else { throw FileBrowserError.message("Folder changed. Refresh to load its new contents.") }
                 // Ignore duplicate page requests rather than appending a page twice.
                 guard listings[directory]?.nextOffset == offset else { return }
                 listings[directory] = .init(

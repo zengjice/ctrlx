@@ -498,7 +498,7 @@ public actor MacOSDriver {
                 tell menu 1 of menu bar item 1 of menu bar 2
                     if not (exists menu item "Needs attention") then error "Missing attention section"
                     if not (exists menu item "Accounts") then error "Missing accounts section"
-                    if not (exists menu item "All Rooms") then error "Missing session submenu"
+                    if not (exists menu item "All Folders") then error "Missing session submenu"
                     click menu item "Dashboard…"
                 end tell
             end tell

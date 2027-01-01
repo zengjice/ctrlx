@@ -657,12 +657,16 @@
                             Symbols.noteText.image
                                 .font(.system(size: 40, weight: .light))
                                 .foregroundStyle(.secondary)
-                            Text("Room Notes")
+                            Text(scopedWorkspaceRoomID == nil ? "Folder Notes" : "Room Notes")
                                 .font(.headline)
-                            Text("This Room currently has no open terminal or resource tabs.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
+                            Text(
+                                scopedWorkspaceRoomID == nil
+                                    ? "This folder currently has no open terminal or resource tabs."
+                                    : "This Room currently has no open terminal or resource tabs."
+                            )
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
                             HStack(spacing: 12) {
                                 let canUseEmptyNotes = unifiedNotesOverride?.isEnabled ?? relayClient.hostSupportsRoomNotes
                                 Button { showRoomNotes(newNote: false) } label: {
@@ -2728,13 +2732,14 @@
                     }
                     return AgentID(hostID: hostUUID, paneID: paneUUID)
                 }()
-                if WorkspaceRoomHandoffReturnTarget.shouldStayInFallbackSession(
-                    scopedPaneID: scopedPaneID,
-                    currentSessionName: sessionName,
-                    actualSessionName: actualSessionName,
-                    targetAgentID: returnedAgentID,
-                    rooms: workspaceRoomStore?.rooms ?? []
-                ) {
+                if
+                    WorkspaceRoomHandoffReturnTarget.shouldStayInFallbackSession(
+                        scopedPaneID: scopedPaneID,
+                        currentSessionName: sessionName,
+                        actualSessionName: actualSessionName,
+                        targetAgentID: returnedAgentID,
+                        rooms: workspaceRoomStore?.rooms ?? []
+                    ) {
                     if windowCreation.receivePaneID(paneId, revision: revision) {
                         fileWorkspace.selectedID = nil
                         reconcileWindowSelection(candidates: windowSelectionCandidates)
@@ -3597,10 +3602,11 @@
             expectedSourceToken: WorkspaceRoomSourceToken? = nil
         ) {
             let liveSourceToken = workspaceRoomStore?.captureSourceToken()
-            if let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
-                expected: expectedSourceToken,
-                current: liveSourceToken
-            ) {
+            if
+                let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
+                    expected: expectedSourceToken,
+                    current: liveSourceToken
+                ) {
                 commandError = sourceError
                 return
             }
@@ -3620,14 +3626,15 @@
             let binding = relayClient.workspaceInputState.windowBinding(target: window.stableId)
             Task {
                 guard validateCloseTarget(window) else { return }
-                if let ownershipError = WorkspaceRoomCloseGuard.validateWindowCloseOwnership(
-                    windowPanes: window.panes,
-                    hostUUID: roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
-                    expectedRoomID: frozenRoomID,
-                    expectedAgentID: frozenAgentID,
-                    rooms: workspaceRoomStore?.rooms ?? [],
-                    claimedAgentIDs: workspaceRoomStore?.claimedAgentIDs ?? []
-                ) {
+                if
+                    let ownershipError = WorkspaceRoomCloseGuard.validateWindowCloseOwnership(
+                        windowPanes: window.panes,
+                        hostUUID: roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
+                        expectedRoomID: frozenRoomID,
+                        expectedAgentID: frozenAgentID,
+                        rooms: workspaceRoomStore?.rooms ?? [],
+                        claimedAgentIDs: workspaceRoomStore?.claimedAgentIDs ?? []
+                    ) {
                     commandError = ownershipError
                     return
                 }
@@ -3644,14 +3651,15 @@
                         commandError = "The terminal changed. Reopen the tab menu and try again."
                         return
                     }
-                    if let ownershipError = WorkspaceRoomCloseGuard.validateWindowCloseOwnership(
-                        windowPanes: currentWindow.panes,
-                        hostUUID: roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
-                        expectedRoomID: frozenRoomID,
-                        expectedAgentID: frozenAgentID,
-                        rooms: workspaceRoomStore?.rooms ?? [],
-                        claimedAgentIDs: workspaceRoomStore?.claimedAgentIDs ?? []
-                    ) {
+                    if
+                        let ownershipError = WorkspaceRoomCloseGuard.validateWindowCloseOwnership(
+                            windowPanes: currentWindow.panes,
+                            hostUUID: roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
+                            expectedRoomID: frozenRoomID,
+                            expectedAgentID: frozenAgentID,
+                            rooms: workspaceRoomStore?.rooms ?? [],
+                            claimedAgentIDs: workspaceRoomStore?.claimedAgentIDs ?? []
+                        ) {
                         commandError = ownershipError
                         return
                     }
@@ -3727,7 +3735,7 @@
                 guard
                     let currentWindow = sessionWindows.first(where: { $0.matchesActionSource(window) }),
                     !currentWindow.panes.isEmpty else {
-                    commandError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                    commandError = "This Agent now belongs to a Room and cannot be closed from this folder."
                     return
                 }
                 let livePaneIDs = Set(currentWindow.panes.map(\.paneId))
@@ -3743,14 +3751,15 @@
                     )
                     return
                 }
-                if let ownershipError = WorkspaceRoomCloseGuard.validateWindowCloseOwnership(
-                    windowPanes: currentWindow.panes,
-                    hostUUID: roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
-                    expectedRoomID: frozenRoomID,
-                    expectedAgentID: frozenAgentID,
-                    rooms: workspaceRoomStore?.rooms ?? [],
-                    claimedAgentIDs: workspaceRoomStore?.claimedAgentIDs ?? []
-                ) {
+                if
+                    let ownershipError = WorkspaceRoomCloseGuard.validateWindowCloseOwnership(
+                        windowPanes: currentWindow.panes,
+                        hostUUID: roomStore.workspaceCatalogsByHost[hostId]?.scope.hostID,
+                        expectedRoomID: frozenRoomID,
+                        expectedAgentID: frozenAgentID,
+                        rooms: workspaceRoomStore?.rooms ?? [],
+                        claimedAgentIDs: workspaceRoomStore?.claimedAgentIDs ?? []
+                    ) {
                     commandError = ownershipError
                     return
                 }

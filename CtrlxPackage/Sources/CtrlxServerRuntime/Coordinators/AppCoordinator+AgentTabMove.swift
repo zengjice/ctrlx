@@ -1,11 +1,11 @@
-import CtrlxServerCore
-import CtrlxServerWorkflows
 import CtrlxCore
 import CtrlxNetworking
+import CtrlxServerCore
+import CtrlxServerWorkflows
 import Foundation
 
-extension AppCoordinator {
-    package var agentTabMoveCatalog: AgentTabMoveCatalog? {
+package extension AppCoordinator {
+    var agentTabMoveCatalog: AgentTabMoveCatalog? {
         guard
             agentNotes.hasReadableCatalog, workspaceRecovery?.hostID != nil, workspaceRecovery?.phase == .ready,
             tmuxService.hasAuthoritativePaneSnapshot else { return nil }
@@ -37,17 +37,17 @@ extension AppCoordinator {
         return .init(paneIDs: Set(sources), roomIDs: ordinary, disappearingRoomIDs: empty)
     }
 
-    package func remoteAgentTabMoveBlockReason(paneID: UUID, pairID: String) -> String? {
+    func remoteAgentTabMoveBlockReason(paneID: UUID, pairID: String) -> String? {
         guard agentNotes.hasReadableCatalog else {
-            return agentNotes.issue ?? "Room notes are still loading. Try moving this tab again shortly."
+            return agentNotes.issue ?? "Notes are still loading. Try moving this tab again shortly."
         }
         if agentNotes.hasPendingLegacyMigration(forPaneID: paneID, hostID: pairID) {
-            return "Finish migrating this tab’s saved Room notes before moving it to another Room."
+            return "Finish migrating this tab’s saved notes before moving it to another folder."
         }
         return nil
     }
 
-    package func remoteAgentTabMoveOptions(for pane: PaneState, pairID: String) -> AgentTabMoveOptions? {
+    func remoteAgentTabMoveOptions(for pane: PaneState, pairID: String) -> AgentTabMoveOptions? {
         guard
             let client = viewerConnectionManager?.connection(for: pairID)?.relayClient,
             client.isHostConnected,
@@ -56,7 +56,7 @@ extension AppCoordinator {
         return client.workspaceInputState.agentTabMoveOptions(for: pane)
     }
 
-    package func moveRemoteAgentTab(_ request: MoveAgentTab, pairID: String) async throws {
+    func moveRemoteAgentTab(_ request: MoveAgentTab, pairID: String) async throws {
         if let reason = remoteAgentTabMoveBlockReason(paneID: request.source.paneID, pairID: pairID) {
             throw ViewerRelayClientError.commandFailed(reason)
         }
@@ -66,7 +66,7 @@ extension AppCoordinator {
         _ = try await connections.moveAgentTab(request, pairID: pairID, store: store)
     }
 
-    package func moveAgentTab(_ request: MoveAgentTab) async throws {
+    func moveAgentTab(_ request: MoveAgentTab) async throws {
         guard let recovery = workspaceRecovery, recovery.hostID == request.hostID else {
             throw TmuxError.commandFailed(message: "The original Host workspace is unavailable.")
         }
@@ -84,7 +84,7 @@ extension AppCoordinator {
 
     private func applyAgentTabMove(_ request: MoveAgentTab, confirm: (PaneInfo) -> Void) async throws {
         let sourceID = request.source.sessionID
-        let changed = TmuxError.commandFailed(message: "The Agent or room changed. Refresh the tabs and try again.")
+        let changed = TmuxError.commandFailed(message: "The Agent or folder changed. Refresh the tabs and try again.")
         guard
             workspaceRecovery?.hostID == request.hostID, agentTabMoveCatalog?.allows(request) == true,
             windowManager.paneStates[request.paneID]?.workspaceIdentity == request.source else { throw changed }
@@ -98,7 +98,7 @@ extension AppCoordinator {
         case let .newRoom(name):
             let name = try TmuxService.validatedSessionName(name)
             guard !resourceRooms.sessions.contains(where: { $0.name == name }) else {
-                throw TmuxError.invalidSessionName(reason: "a room with this name already exists")
+                throw TmuxError.invalidSessionName(reason: "a folder with this label already exists")
             }
             room = .init(id: UUID(), name: name, directory: "")
             createSession = true
@@ -139,7 +139,7 @@ extension AppCoordinator {
             matches.count == 1, let moved = matches.first, let identity = moved.workspaceIdentity,
             moved.paneId == request.paneID, identity.sessionID == room.id,
             request.matchesDestination(identity, name: moved.sessionName) else {
-            throw failure ?? TmuxError.commandFailed(message: "The move could not be verified. Check the Agent’s current room before retrying.")
+            throw failure ?? TmuxError.commandFailed(message: "The move could not be verified. Check the Agent’s current folder before retrying.")
         }
         confirm(moved)
         if await paneStreamManager.hasActiveStream(paneId: moved.paneId) {
@@ -158,7 +158,7 @@ extension AppCoordinator {
         destination room: ResourceRoom
     ) throws {
         let mismatch = TmuxError.commandFailed(
-            message: "Cannot physically move an Agent into a directory with a different working path. Use Move to Room instead."
+            message: "Cannot physically move an Agent into a folder with a different working path. Use Move to Room instead."
         )
         guard
             let sourcePane = tmuxService.layoutPanes.first(where: { $0.paneId == paneID && $0.workspaceIdentity == source }) else {

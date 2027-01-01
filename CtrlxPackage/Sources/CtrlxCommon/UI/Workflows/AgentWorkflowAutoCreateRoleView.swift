@@ -87,22 +87,25 @@ struct AgentWorkflowAutoCreateRoleView: View {
         if !trimmedRole.isEmpty {
             return trimmedRole
         }
-        if let trimmedWorkflow = workflowWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !trimmedWorkflow.isEmpty {
+        if
+            let trimmedWorkflow = workflowWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !trimmedWorkflow.isEmpty {
             return trimmedWorkflow
         }
         switch destination {
         case .existingRoom:
-            if let selectedSession,
-               let matched = sessions.first(where: { AgentWorkflowSessionReference($0.identity) == selectedSession }) {
+            if
+                let selectedSession,
+                let matched = sessions.first(where: { AgentWorkflowSessionReference($0.identity) == selectedSession }) {
                 let trimmedSessionDir = matched.directory.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmedSessionDir.isEmpty {
                     return trimmedSessionDir
                 }
             }
         case .followBoundRole:
-            if let trimmedFollowed = followedWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !trimmedFollowed.isEmpty {
+            if
+                let trimmedFollowed = followedWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !trimmedFollowed.isEmpty {
                 return trimmedFollowed
             }
         case .newRoom:
@@ -121,7 +124,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
         let directoryKey = (providerID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? ""
             : (effectiveDirectory ?? "")
-        let prefix: String = if roomID != nil || hostID != nil {
+        let prefix = if roomID != nil || hostID != nil {
             "\(roomID?.uuidString ?? "")|\(hostID?.uuidString ?? "")|"
         } else {
             ""
@@ -606,7 +609,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
                         }
                         .accessibilityIdentifier("workflow-autocreate-host")
                     }
-                    Picker("Room", selection: $destination) {
+                    Picker("Folder", selection: $destination) {
                         ForEach(AgentWorkflowAgentLaunchSpec.Destination.allCases, id: \.self) { option in
                             Text(option.title).tag(option)
                         }
@@ -615,55 +618,55 @@ struct AgentWorkflowAutoCreateRoleView: View {
 
                     switch destination {
                     case .followBoundRole:
-                        TextField("Working directory override (optional)", text: $workingDirectory)
+                        TextField("Working folder override (optional)", text: $workingDirectory)
                             .accessibilityIdentifier("workflow-autocreate-directory")
                         if let target = normalizedWorkflowDirectory {
-                            Text("Defaults to the workflow target directory (\(target)) unless overridden above. Creates an Agent tab in the bound role's Room.")
+                            Text("Defaults to the workflow target folder (\(target)) unless overridden above. Creates an Agent tab in the bound role's folder.")
                                 .font(.caption).foregroundStyle(.secondary)
                         } else {
                             Text(mode == .fork
-                                ? "Creates a forked Agent tab in the source or bound role's Room and working directory when this role is first reached."
-                                : "Creates a fresh Agent tab in the bound role's Room and working directory when this role is first reached.")
+                                ? "Creates a forked Agent tab in the source or bound role's folder when this role is first reached."
+                                : "Creates a fresh Agent tab in the bound role's folder when this role is first reached.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     case .existingRoom:
-                        Picker("Target Room", selection: $session) {
-                            Text("Choose a Room").tag(AgentWorkflowSessionReference?.none)
+                        Picker("Target Folder", selection: $session) {
+                            Text("Choose a Folder").tag(AgentWorkflowSessionReference?.none)
                             ForEach(sessions) { item in
                                 Text(item.name).tag(Optional(AgentWorkflowSessionReference(item.identity)))
                             }
                             if let session, !sessions.contains(where: { AgentWorkflowSessionReference($0.identity) == session }) {
-                                Text("Unavailable Room").tag(Optional(session))
+                                Text("Unavailable Folder").tag(Optional(session))
                             }
                         }
                         .accessibilityIdentifier("workflow-autocreate-room")
-                        TextField("Working directory override (optional)", text: $workingDirectory)
+                        TextField("Working folder override (optional)", text: $workingDirectory)
                             .accessibilityIdentifier("workflow-autocreate-directory")
                         if let target = normalizedWorkflowDirectory {
-                            Text("Defaults to the workflow target directory (\(target)) inside the selected Room unless overridden above.")
+                            Text("Defaults to the workflow target folder (\(target)) inside the selected folder unless overridden above.")
                                 .font(.caption).foregroundStyle(.secondary)
                         } else {
-                            Text("Creates a fresh Agent tab inside the selected Room when this role is first reached.")
+                            Text("Creates a fresh Agent tab inside the selected folder when this role is first reached.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     case .newRoom:
-                        TextField("Room name (optional)", text: $roomName)
+                        TextField("Folder label (optional)", text: $roomName)
                             .accessibilityIdentifier("workflow-autocreate-room-name")
                         TextField(
-                            normalizedWorkflowDirectory == nil ? "Working directory" : "Working directory (defaults to workflow target)",
+                            normalizedWorkflowDirectory == nil ? "Working folder" : "Working folder (defaults to workflow target)",
                             text: $workingDirectory
                         )
                         .accessibilityIdentifier("workflow-autocreate-directory")
                         if let target = normalizedWorkflowDirectory {
-                            Text("Leaves room creation in the workflow target directory (\(target)) when blank.")
+                            Text("Starts in the workflow target folder (\(target)) when blank.")
                                 .font(.caption).foregroundStyle(.secondary)
                         } else {
-                            Text("Creates a new Room and Agent tab in this directory when this role is first reached.")
+                            Text("Starts an Agent tab in this folder when this role is first reached.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     if mode == .fork, selectedEngine?.forkRequiresCurrentDirectory == true {
-                        Text("OpenCode Fork requires the source Agent's current working directory.")
+                        Text("OpenCode Fork requires the source Agent's current working folder.")
                             .font(.caption).foregroundStyle(.orange)
                     }
                 }
@@ -742,8 +745,9 @@ struct AgentWorkflowAutoCreateRoleView: View {
             guard mode == .fork, let newValue else { return }
             switch newValue {
             case let .role(roleID):
-                if let matched = availableForkRoles.first(where: { $0.id == roleID }),
-                   let rolePlugin = matched.pluginID, !rolePlugin.isEmpty {
+                if
+                    let matched = availableForkRoles.first(where: { $0.id == roleID }),
+                    let rolePlugin = matched.pluginID, !rolePlugin.isEmpty {
                     pluginID = rolePlugin
                 }
             case let .agent(target):

@@ -99,7 +99,7 @@ public enum VersionMismatchOldMacHostScenario {
         TestStep.macWaitForElementQueryToDisappear(
             .identifier("host-version-mismatch-row"), timeout: 20, instance: 1
         )
-        TestStep.macWaitForElement(titled: "No active rooms", timeout: 20, instance: 1)
+        TestStep.macWaitForElement(titled: "No active folders", timeout: 20, instance: 1)
         TestStep.macWaitForElementToDisappear(titled: "out of date", timeout: 20)
         TestStep.macWaitForElement(titled: "Viewer connected", timeout: 20)
         TestStep.macScreenshot(label: "host-after-upgrade", tolerance: 5)

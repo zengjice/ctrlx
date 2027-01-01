@@ -1609,7 +1609,8 @@ public enum AgentWorkflowRecentRunLoader {
     ) -> [UUID: AgentID] {
         var mapping: [UUID: AgentID] = [:]
         for role in AgentWorkflowRoleMatcher.activeRoles(in: definition) {
-            if let agentID = definition.agentTargets?[role.id]?.agentID
+            if
+                let agentID = definition.agentTargets?[role.id]?.agentID
                 ?? definition.instance(for: role.id, in: instances)?.agentID {
                 mapping[role.id] = agentID
             }
@@ -2008,9 +2009,9 @@ public struct AgentWorkflowAgentPickerModel: Equatable, Sendable {
             case .nameAndRoleMatch: "Best match"
             case .otherWorkflowPartner: "Past partner"
             case .savedBinding: "Saved"
-            case .sameSessionSameEngine: "Same session · Same engine"
-            case .sameSession: "Same session"
-            case .sameDirectory: "Same dir"
+            case .sameSessionSameEngine: "Same folder session · Same engine"
+            case .sameSession: "Same folder session"
+            case .sameDirectory: "Same working folder"
             }
         }
     }

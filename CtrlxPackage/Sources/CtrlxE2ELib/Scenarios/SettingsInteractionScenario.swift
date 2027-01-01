@@ -121,10 +121,10 @@ public enum SettingsInteractionScenario {
         TestStep.macSelectSettingsTab("Sidebar")
         TestStep.macClickButton(titled: "Terminals")
         TestStep.macWaitForElement(titled: "Remove Terminal Title")
-        TestStep.macClickButton(titled: "Agent Rooms")
+        TestStep.macClickButton(titled: "Agent Folders")
         TestStep.macWaitForElement(titled: "Add Terminal Title")
         search("Sort Order")
-        TestStep.macClickButton(titled: "Agent rooms first")
+        TestStep.macClickButton(titled: "Agent folders first")
         TestStep.waitForFileContains(path: "${ctrlxStateRoot}/e2e-storage.json", substring: "claudeFirst", storeAs: "settingsAfterSort")
         if ProcessInfo.processInfo.environment["CTRLX_SETTINGS_UI_SNAPSHOTS"] != nil {
             TestStep.macScreenshot(label: "settings-sidebar-narrow", compare: false)

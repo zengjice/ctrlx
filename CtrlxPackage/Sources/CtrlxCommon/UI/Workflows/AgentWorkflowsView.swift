@@ -1029,7 +1029,7 @@ private struct AgentWorkflowHostView: View {
             ?? (trimmedFallback?.isEmpty == false ? trimmedFallback : nil)
             ?? "Room"
         return HStack(spacing: 3) {
-            Symbols.folderFill.image
+            Symbols.rectangleStackFill.image
                 .font(.caption2)
             Text(name)
                 .font(.caption2.weight(.medium))
@@ -1819,7 +1819,7 @@ struct AgentWorkflowConfigurationView: View {
                     }
                     Text(verbatim: definition.initialInput.text).textSelection(.enabled)
                     if let targetDir = definition.normalizedWorkingDirectoryInput {
-                        LabeledContent("Target directory", value: targetDir)
+                        LabeledContent("Target folder", value: targetDir)
                             .textSelection(.enabled)
                             .accessibilityIdentifier("workflow-configuration-target-directory")
                     }
@@ -1853,7 +1853,7 @@ struct AgentWorkflowConfigurationView: View {
                                         in: instances ?? [],
                                         sessionDirectories: sessionDirectories
                                     )
-                                Text(resolved ?? "\(launchSpec.destination.title) (directory resolved on Host)")
+                                Text(resolved ?? "\(launchSpec.destination.title) (folder resolved on Host)")
                                     .font(.caption)
                                     .foregroundStyle(differs ? Color.orange : Color.secondary)
                             } else if definition.agentTargets?[participant.id] == nil {

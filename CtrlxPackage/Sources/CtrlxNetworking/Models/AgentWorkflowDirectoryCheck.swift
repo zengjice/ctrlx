@@ -413,9 +413,9 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
         let header: String
         if deviatesFromTargetDirectory, let target = normalizedTargetDirectory ?? targetDirectory {
             let boundedTarget = AgentWorkflowDirectoryPath.boundedForDisplay(target, maxUTF8Bytes: 256)
-            header = "Participating roles do not match the workflow target directory (\(boundedTarget))."
+            header = "Participating roles do not match the workflow target folder (\(boundedTarget))."
         } else {
-            header = "Participating roles use different working directories."
+            header = "Participating roles use different working folders."
         }
         let entries = roles.compactMap { role -> String? in
             let dir = role.normalizedDirectory ?? role.rawDirectory
@@ -423,7 +423,7 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
             let bounded = AgentWorkflowDirectoryPath.boundedForDisplay(dir, maxUTF8Bytes: 200)
             return "\(role.roleName): \(bounded)"
         }
-        let footer = "All participating Agents on the same Host must use the same working directory."
+        let footer = "All participating Agents on the same Host must use the same folder."
         var summary = "\(header) \(footer)"
         guard !entries.isEmpty else { return summary }
         let maxTotalBytes = 2_048

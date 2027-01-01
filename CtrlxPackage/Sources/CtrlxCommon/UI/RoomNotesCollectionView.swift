@@ -1050,7 +1050,7 @@
                 pinButton.contentTintColor = note.isPinned ? .systemOrange : .secondaryLabelColor
                 pinButton.isEnabled = model.canPin
                 let pinTitle = note.isPinned ? "Unpin Note" : "Pin Note"
-                let pinHelp = model.supportsPinning ? pinTitle : "Update the Host Mac to pin Room notes."
+                let pinHelp = model.supportsPinning ? pinTitle : "Update the Host Mac to pin notes."
                 pinButton.toolTip = pinHelp
                 pinButton.setAccessibilityIdentifier(model.isActive ? "agent-note-pin-\(note.id)" : "")
                 pinButton.setAccessibilityLabel(model.isActive ? pinTitle : "")
@@ -1101,7 +1101,7 @@
             case .done: Self.doneSymbolImage
             }
             doneButton.isEnabled = model.canChangeStatus
-            let statusHelp = model.canChangeStatus ? model.nextStatusTitle : "Update the Host Mac to change Room note status."
+            let statusHelp = model.canChangeStatus ? model.nextStatusTitle : "Update the Host Mac to change note status."
             doneButton.toolTip = statusHelp
             doneButton.setAccessibilityIdentifier(model.isActive ? "agent-note-done-\(note.id)" : "")
             doneButton.setAccessibilityLabel(model.isActive ? "Note Status" : "")

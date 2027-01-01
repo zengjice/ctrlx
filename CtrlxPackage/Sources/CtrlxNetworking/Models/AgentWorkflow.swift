@@ -253,9 +253,9 @@ public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
 
         public var title: String {
             switch self {
-            case .followBoundRole: "Same room & directory as bound role"
-            case .existingRoom: "Specific existing room"
-            case .newRoom: "New room"
+            case .followBoundRole: "Same folder as bound role"
+            case .existingRoom: "Specific existing folder"
+            case .newRoom: "New folder session"
             }
         }
     }
@@ -369,10 +369,10 @@ public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
             }
         }
         if let workingDirectory {
-            try checkBounded(workingDirectory, maxBytes: 4_096, message: "Use a valid working directory up to 4096 bytes.")
+            try checkBounded(workingDirectory, maxBytes: 4_096, message: "Use a valid working folder up to 4096 bytes.")
         }
         if let roomName {
-            try checkBounded(roomName, maxBytes: 128, message: "Use a valid room name up to 128 bytes.")
+            try checkBounded(roomName, maxBytes: 128, message: "Use a valid folder label up to 128 bytes.")
         }
         switch effectiveMode {
         case .fresh:
@@ -405,14 +405,14 @@ public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
             break
         case .existingRoom:
             guard session != nil else {
-                throw AgentWorkflowError("Choose an existing room for this auto-created role.")
+                throw AgentWorkflowError("Choose an existing folder for this auto-created role.")
             }
         case .newRoom:
             if effectiveMode == .fresh {
                 let effective = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let fallback = fallbackWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard (effective?.isEmpty == false) || (fallback?.isEmpty == false) else {
-                    throw AgentWorkflowError("Specify a working directory when creating a new room for a role.")
+                    throw AgentWorkflowError("Specify a working folder when starting in a new folder session for a role.")
                 }
             }
         }
@@ -1015,7 +1015,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
                 !workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                 workingDirectory.utf8.count <= 4_096,
                 !workingDirectory.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
-                throw AgentWorkflowError("Use a valid workflow target working directory up to 4096 bytes.")
+                throw AgentWorkflowError("Use a valid workflow target working folder up to 4096 bytes.")
             }
         }
         if let launchSpecs = agentLaunchSpecs {

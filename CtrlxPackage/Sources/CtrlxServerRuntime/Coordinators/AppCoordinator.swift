@@ -1,6 +1,4 @@
 #if os(macOS)
-    import CtrlxServerCore
-    import CtrlxServerWorkflows
     import AntigravityPluginCore
     import AppKit
     import ClaudeCodePluginCore
@@ -9,6 +7,8 @@
     import CtrlxEncryption
     import CtrlxNetworking
     import CtrlxPluginProtocol
+    import CtrlxServerCore
+    import CtrlxServerWorkflows
     import CtrlxVaultCore
     import CtrlxVaultProtocol
     import Dependencies
@@ -1015,8 +1015,7 @@
         @ObservationIgnored
         @Dependency(VaultMetadataClient.self) package var vaultMetadataClient
 
-        @ObservationIgnored
-        private var auxiliaryWorkflowNavigations: [ObjectIdentifier: WeakAuxiliaryWorkflowNavigation] = [:]
+        @ObservationIgnored private var auxiliaryWorkflowNavigations: [ObjectIdentifier: WeakAuxiliaryWorkflowNavigation] = [:]
 
         final private class WeakAuxiliaryWorkflowNavigation {
             package weak var value: AgentWorkflowNavigation?
@@ -7480,7 +7479,7 @@
             } catch {
                 return .failure(
                     for: command.id,
-                    error: "Failed to create drop directory: \(error.localizedDescription)"
+                    error: "Failed to create drop folder: \(error.localizedDescription)"
                 )
             }
 
@@ -7623,8 +7622,8 @@
                         let needsScopeProbe = self.workspaceRoomStore.needsRemoteScopeProbe(pairID: state.pairId)
                         if
                             needsScopeProbe
-                                || !self.workspaceRoomStore.isAuthoritativeOnline
-                                || (self.settings.primaryRoomHostPairID == state.pairId && self.workspaceRoomStore.source != .primaryRemoteHost(pairID: state.pairId, hostID: state.workspaceIdentity?.hostID ?? UUID(), hostName: hostName)) {
+                            || !self.workspaceRoomStore.isAuthoritativeOnline
+                            || (self.settings.primaryRoomHostPairID == state.pairId && self.workspaceRoomStore.source != .primaryRemoteHost(pairID: state.pairId, hostID: state.workspaceIdentity?.hostID ?? UUID(), hostName: hostName)) {
                             Task { [weak self] in
                                 await self?.refreshWorkspaceRoomSource()
                             }

@@ -1,5 +1,5 @@
-import CtrlxServerCore
 import CtrlxCommon
+import CtrlxServerCore
 import SwiftUI
 
 /// Displays a list of available tmux panes
@@ -69,7 +69,7 @@ struct PaneListView: View {
                         .frame(width: 120, alignment: .leading)
                     Text("Command")
                         .frame(width: 120, alignment: .leading)
-                    Text("Directory")
+                    Text("Folder")
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Text("")
                         .frame(width: 90) // Space for Claude icon + two buttons

@@ -481,7 +481,7 @@ struct WorkspaceAgentRecoveryTests {
         let source = fixture.snapshot
         for intent in [WorkspaceAgentRecoveryIntent.automatic, .reconcile, .automatic] {
             let failure = try #require(try await fixture.run(intent).first)
-            #expect(failure.reason == "The original working directory is unavailable: \(fixture.pane.directory)")
+            #expect(failure.reason == "The original working folder is unavailable: \(fixture.pane.directory)")
             #expect(failure.blocksInput)
             #expect(failure.canRetry == asShell)
             #expect(failure.canResume == !asShell)

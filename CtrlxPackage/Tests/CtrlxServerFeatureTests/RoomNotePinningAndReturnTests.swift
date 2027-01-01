@@ -7,9 +7,9 @@ import Testing
 @testable import CtrlxCommon
 @testable import CtrlxCore
 @testable import CtrlxServerCore
-@testable import CtrlxServerWorkflows
-@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
+@testable import CtrlxServerRuntime
+@testable import CtrlxServerWorkflows
 
 @MainActor
 @Suite(.serialized)
@@ -189,8 +189,12 @@ struct RoomNotePinningAndReturnTests {
             pinnedAt: .distantPast
         )
         for operation in [ManageRoomNotes.Operation.setPinned(id: pinnedNote.id, pinned: true), .importLegacy([pinnedNote])] {
-            await #expect(throws: RoomNotesWire.Failure.self) {
+            do {
                 _ = try await access.perform(operation)
+                Issue.record("Older Host capability gate must block \(operation)")
+            } catch let failure as RoomNotesWire.Failure {
+                #expect(failure.message.localizedCaseInsensitiveContains("notes"))
+                #expect(!failure.message.localizedCaseInsensitiveContains("room"))
             }
         }
         #expect(!sent)

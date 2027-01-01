@@ -312,16 +312,16 @@
             return VStack(spacing: 8) {
                 HStack(spacing: 4) {
                     Button { tab.navigate(tab.path.map { ($0 as NSString).deletingLastPathComponent }) } label: {
-                        Label("Parent Directory", symbol: .arrowTurnLeftUp).labelStyle(.iconOnly)
+                        Label("Parent Folder", symbol: .arrowTurnLeftUp).labelStyle(.iconOnly)
                     }
                     .buttonStyle(.ctrlxToolbarIcon)
                     .disabled(tab.path == nil || tab.path == "/")
-                    .help("Go to Parent Directory")
+                    .help("Go to Parent Folder")
                     if !isCompactWidth {
                         Button { tab.navigate(tab.homeDirectory) } label: { Label("Home", symbol: .house).labelStyle(.iconOnly) }
                             .buttonStyle(.ctrlxToolbarIcon)
                     }
-                    TextField("Host directory", text: $tab.pathInput)
+                    TextField("Host folder", text: $tab.pathInput)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { tab.navigate(tab.pathInput) }
                     #if os(iOS)
@@ -367,7 +367,7 @@
                         #if os(iOS)
                             if isCompactWidth {
                                 Button { tab.navigate(tab.homeDirectory) } label: {
-                                    Label("Home Directory", symbol: .house)
+                                    Label("Home Folder", symbol: .house)
                                 }
                                 Button { tab.refresh += 1 } label: {
                                     Label("Refresh", symbol: .arrowClockwise)
@@ -383,11 +383,11 @@
                             Divider()
                         #endif
                         if tab.sourcePaneID != nil {
-                            Button { tab.navigate(nil) } label: { Label("Source Pane Directory", symbol: .terminal) }
+                            Button { tab.navigate(nil) } label: { Label("Source Pane Folder", symbol: .terminal) }
                         }
                         Toggle("Show Hidden Files", isOn: $tab.includeHidden)
                         #if os(iOS)
-                            Button("Copy Directory Path") {
+                            Button("Copy Folder Path") {
                                 if let path = tab.path {
                                     clipboard.setString(path)
                                 }
@@ -439,8 +439,7 @@
             }
         }
 
-        @ViewBuilder
-        private var fileWriteActions: some View {
+        @ViewBuilder private var fileWriteActions: some View {
             Button {
                 guard captureDestination() else { return }
                 folderName = ""
@@ -474,7 +473,7 @@
             guard captureDestination(), let destination else { return }
             do {
                 let content = try clipboard.workspaceContent()
-                guard content.kind != .text else { throw FileBrowserError.message("Copy an image to save it in this directory.") }
+                guard content.kind != .text else { throw FileBrowserError.message("Copy an image to save it in this folder.") }
                 startUpload(.image(content), destination: destination)
             } catch { actionMessage = error.localizedDescription }
             self.destination = nil
@@ -554,7 +553,7 @@
                             }
                         }
                         if result.isTruncated {
-                            Text("Search limit reached. Narrow the directory or query.").font(.caption).foregroundStyle(.secondary)
+                            Text("Search limit reached. Narrow the folder or query.").font(.caption).foregroundStyle(.secondary)
                         }
                         if result.matches.isEmpty {
                             Text("No matches")

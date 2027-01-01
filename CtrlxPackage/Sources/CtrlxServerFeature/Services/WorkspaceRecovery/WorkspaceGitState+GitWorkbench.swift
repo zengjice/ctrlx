@@ -3,9 +3,9 @@ import Foundation
 import GitWorkbench
 import Observation
 
-extension WorkspaceGitState {
+package extension WorkspaceGitState {
     @MainActor
-    package init(directory: String, store: GitWorkbenchStore) {
+    init(directory: String, store: GitWorkbenchStore) {
         let state = store.state
         self.init(
             directory: directory,
@@ -22,7 +22,7 @@ extension WorkspaceGitState {
     }
 
     @MainActor
-    package func restoreSelection(in store: GitWorkbenchStore) async throws {
+    func restoreSelection(in store: GitWorkbenchStore) async throws {
         guard let view = WorkspaceView(rawValue: view) else {
             throw WorkspaceRecoveryError("The saved Git view is unsupported.")
         }
@@ -137,7 +137,7 @@ final class GitStoreEntry {
         await store.reload()
         guard let pendingRecovery, !Task.isCancelled else { return }
         guard store.hasLoaded, store.state.toast?.style != .error else {
-            recoveryIssue = "Unable to load the saved Git directory: \(path)"
+            recoveryIssue = "Unable to load the saved Git folder: \(path)"
             return
         }
         do {

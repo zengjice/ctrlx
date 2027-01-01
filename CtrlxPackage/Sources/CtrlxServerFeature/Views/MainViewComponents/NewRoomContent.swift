@@ -1,5 +1,5 @@
-import CtrlxServerCore
 import CtrlxCommon
+import CtrlxServerCore
 import SwiftUI
 
 /// Tracks which item is currently being created in the new session view
@@ -100,11 +100,11 @@ struct NewRoomContent: View {
                         .foregroundStyle(.secondary)
                         .font(.caption)
 
-                    TextField("Search directories...", text: $searchText)
+                    TextField("Search folders...", text: $searchText)
                         .textFieldStyle(.plain)
                         .font(.body)
                         .focused($isSearchFocused)
-                        .accessibilityLabel("Search directories")
+                        .accessibilityLabel("Search folders")
                         .onSubmit { handleSubmit() }
                         .onKeyPress(.downArrow) {
                             moveSelection(by: 1)
@@ -143,7 +143,7 @@ struct NewRoomContent: View {
             Button {
                 showsDirectoryForm = true
             } label: {
-                Label("Start in Directory…", symbol: .folderBadgePlus)
+                Label("Start in Folder…", symbol: .folderBadgePlus)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(.plain)
@@ -157,7 +157,7 @@ struct NewRoomContent: View {
                         if searchText.isEmpty {
                             NewRoomRow(
                                 title: "New Terminal",
-                                subtitle: "Start in home directory",
+                                subtitle: "Start in home folder",
                                 symbol: .terminal,
                                 isCreating: creatingSelection == .newTerminal,
                                 isDisabled: isCreating,
@@ -173,7 +173,7 @@ struct NewRoomContent: View {
                             HStack {
                                 ProgressView()
                                     .controlSize(.small)
-                                Text("Loading recent directories…")
+                                Text("Loading recent folders…")
                                     .foregroundStyle(.secondary)
                             }
                             .padding(.vertical, 8)
@@ -182,11 +182,11 @@ struct NewRoomContent: View {
                                 Divider()
                                     .padding(.vertical, 4)
 
-                                Text("Recent Directories")
+                                Text("Recent Folders")
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(.secondary)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                Text("Discovered from agent history on this Host. Select a directory to start a new room.")
+                                Text("Discovered from agent history on this Host. Select a folder to start here.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -209,7 +209,7 @@ struct NewRoomContent: View {
                                 .id(NewRoomSelection.project(project.id))
                             }
                         } else if !searchText.isEmpty {
-                            Text("No matching directories")
+                            Text("No matching folders")
                                 .foregroundStyle(.secondary)
                                 .font(.caption)
                                 .padding(.vertical, 8)

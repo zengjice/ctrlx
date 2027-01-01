@@ -107,10 +107,10 @@ public struct AgentWorkflowEndpoint: Identifiable {
         if case let .save(definition, _, clearWorkingDirectory) = operation {
             let (normalized, clearedByBlank) = definition.normalizingWorkingDirectoryForSave()
             if !supportsDirectoryGuard, normalized.workingDirectory != nil || clearedByBlank || clearWorkingDirectory == true {
-                throw AgentWorkflowError("Update CtrlX on the Host Mac to save a workflow target working directory.")
+                throw AgentWorkflowError("Update CtrlX on the Host Mac to save a workflow target working folder.")
             }
             guard !(clearWorkingDirectory == true && normalized.workingDirectory != nil) else {
-                throw AgentWorkflowError("Cannot both set and clear a workflow target working directory.")
+                throw AgentWorkflowError("Cannot both set and clear a workflow target working folder.")
             }
             try AgentWorkflowWire.validate(normalized)
         }
@@ -118,7 +118,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
             case let .start(_, _, _, _, _, _, _, _, _, allowDirectoryMismatch, confirmedDirectoryFingerprint, _, _) = operation,
             !supportsDirectoryGuard,
             allowDirectoryMismatch == true || confirmedDirectoryFingerprint != nil {
-            throw AgentWorkflowError("Update CtrlX on the Host Mac to confirm cross-directory workflow starts.")
+            throw AgentWorkflowError("Update CtrlX on the Host Mac to confirm cross-folder workflow starts.")
         }
         if operation.requiresRoomWorkflowCapability, !supportsRoomWorkflows {
             throw AgentWorkflowError("Update CtrlX on the Host Mac to use cross-Host Room workflows.")
@@ -453,15 +453,15 @@ package enum AgentWorkflowContinueError: Error, LocalizedError, Equatable {
     }
 }
 
-extension AgentWorkflowEndpoint {
-    package static func staleContinueMessage(for state: AgentWorkflowRunState) -> String {
+package extension AgentWorkflowEndpoint {
+    static func staleContinueMessage(for state: AgentWorkflowRunState) -> String {
         if state.summary.status == .paused {
             return "The workflow changed before continuing and remains paused. Review the updated state and choose Continue again."
         }
         return "The workflow changed before continuing (now \(state.summary.status.title))."
     }
 
-    package func continueWorkflow(
+    func continueWorkflow(
         runID: UUID,
         hostID: UUID,
         expectedRevision: Int? = nil,
@@ -553,7 +553,7 @@ extension AgentWorkflowEndpoint {
         }
     }
 
-    package func setWorkflowPaused(_ paused: Bool, runID: UUID, hostID: UUID) async throws -> AgentWorkflowRunState {
+    func setWorkflowPaused(_ paused: Bool, runID: UUID, hostID: UUID) async throws -> AgentWorkflowRunState {
         let current = try await request(.run(runID), hostID: hostID)
         guard let state = current.run else { throw AgentWorkflowError("The Host did not return this workflow.") }
         guard !state.summary.status.isTerminal else { return state }
@@ -577,8 +577,8 @@ extension AgentWorkflowEndpoint {
     }
 }
 
-extension AgentWorkflowResponse {
-    package var backgroundResultInvocation: AgentWorkflowInvocationSummary? {
+package extension AgentWorkflowResponse {
+    var backgroundResultInvocation: AgentWorkflowInvocationSummary? {
         guard let run, run.summary.status == .paused else { return nil }
         let ids = backgroundResultInvocationIDs ?? []
         return run.nodes.compactMap(\.invocation).first {
@@ -589,20 +589,20 @@ extension AgentWorkflowResponse {
     }
 }
 
-extension AgentWorkflowRunSummary {
-    package var requiresActionReview: Bool {
+package extension AgentWorkflowRunSummary {
+    var requiresActionReview: Bool {
         pendingApprovalID != nil || blockedApprovedAction == true
     }
 }
 
-extension AgentWorkflowRunState {
-    package var currentRoundSucceeded: Bool {
+package extension AgentWorkflowRunState {
+    var currentRoundSucceeded: Bool {
         let activeNodes = nodes.filter { !$0.isSkipped && $0.waitsForLoopExit != true }
         return !activeNodes.isEmpty
             && activeNodes.allSatisfy { $0.invocation?.round == summary.round && $0.invocation?.status == .succeeded }
     }
 
-    package var requiresRoundLimitIncreaseToContinue: Bool {
+    var requiresRoundLimitIncreaseToContinue: Bool {
         summary.status == .paused
             && !summary.requiresActionReview
             && finishRequest == nil
@@ -611,34 +611,34 @@ extension AgentWorkflowRunState {
             && currentRoundSucceeded
     }
 
-    package var minimumRoundLimitToContinue: Int {
+    var minimumRoundLimitToContinue: Int {
         requiresRoundLimitIncreaseToContinue
             ? max(summary.round, summary.roundLimit) + 1
             : summary.roundLimit
     }
 
-    package func needsHigherRoundLimit(for requestedRoundLimit: Int?) -> Bool {
+    func needsHigherRoundLimit(for requestedRoundLimit: Int?) -> Bool {
         guard requiresRoundLimitIncreaseToContinue else { return false }
         let effective = requestedRoundLimit ?? summary.roundLimit
         return effective <= summary.round || effective < summary.roundLimit
     }
 
-    package func requiresAuthorizationRenewal(now: Date = Date()) -> Bool {
+    func requiresAuthorizationRenewal(now: Date = Date()) -> Bool {
         summary.status == .paused && summary.authorizationExpiresAt <= now
     }
 
-    package struct NodeInvocationFingerprint: Equatable {
+    struct NodeInvocationFingerprint: Equatable {
         package let nodeID: UUID
         package let invocationID: UUID?
         package let status: AgentWorkflowInvocationStatus?
     }
 
-    package var nodeInvocationFingerprints: [NodeInvocationFingerprint] {
+    var nodeInvocationFingerprints: [NodeInvocationFingerprint] {
         nodes.map { .init(nodeID: $0.id, invocationID: $0.invocation?.id, status: $0.invocation?.status) }
     }
 
     /// Current-round Agent steps (with node + invocation identity) that Continue will retry together.
-    package var retryableFailedSteps: [AgentWorkflowRetryTarget] {
+    var retryableFailedSteps: [AgentWorkflowRetryTarget] {
         guard summary.status == .paused else { return [] }
         return nodes.compactMap { node in
             guard
@@ -653,11 +653,11 @@ extension AgentWorkflowRunState {
     }
 
     /// Current-round Agent steps that Continue will retry together.
-    package var retryableFailedStepNames: [String] {
+    var retryableFailedStepNames: [String] {
         retryableFailedSteps.map(\.stepName)
     }
 
-    package var succeededStepNamesInCurrentRound: [String] {
+    var succeededStepNamesInCurrentRound: [String] {
         nodes.compactMap { node in
             guard
                 let invocation = node.invocation,
@@ -667,7 +667,7 @@ extension AgentWorkflowRunState {
         }
     }
 
-    package var continueRetryConfirmationMessage: String? {
+    var continueRetryConfirmationMessage: String? {
         let retrying = retryableFailedStepNames
         guard !retrying.isEmpty else { return nil }
         let succeeded = succeededStepNamesInCurrentRound
@@ -678,7 +678,7 @@ extension AgentWorkflowRunState {
         return "Steps that will be retried: \(retryList).\nAlready succeeded steps (\(succeeded.joined(separator: ", "))) will not be rerun."
     }
 
-    package func retryConfirmation(hostID: UUID) -> AgentWorkflowRetryConfirmation? {
+    func retryConfirmation(hostID: UUID) -> AgentWorkflowRetryConfirmation? {
         guard let message = continueRetryConfirmationMessage else { return nil }
         let targets = retryableFailedSteps
         return .init(

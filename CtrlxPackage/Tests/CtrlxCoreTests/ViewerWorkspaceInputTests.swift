@@ -47,6 +47,18 @@ struct ViewerWorkspaceInputTests {
             #expect(input.agentTabMoveOptions(for: pane) == nil)
             #expect(!input.canMoveAgentTab(move, paneID: "%1"))
         }
+        // Removing the destination folder from the advertised move catalog rejects a previously built move.
+        input.update(SessionStateMessage(
+            pairId: "",
+            paneStates: ["%1": pane],
+            workspaceIdentity: .init(hostID: host, serverID: source.serverID),
+            hasAuthoritativePaneSnapshot: true,
+            supportsWorkspaceInputIdentity: true,
+            independentResources: .init(rooms: [rooms[0], rooms[2]]),
+            agentTabMoves: AgentTabMoveCatalog(paneIDs: [source.paneID], roomIDs: [source.sessionID], disappearingRoomIDs: [source.sessionID])
+        ).withPairId("pair"))
+        #expect(!input.canMoveAgentTab(move, paneID: "%1"))
+        #expect(input.canMoveAgentTab(options.request(.newRoom("fresh")), paneID: "%1"))
         var moved = pane
         moved.sessionName = "to"
         moved.workspaceIdentity?.sessionID = target

@@ -91,7 +91,7 @@
                 }
             }
             .accessibilityIdentifier("window-tabs-panel")
-            .alert("Move to New Room", isPresented: .init(
+            .alert("Move to New Folder Session", isPresented: .init(
                 get: { creatingRoomFor != nil },
                 set: {
                     if !$0 {
@@ -99,7 +99,7 @@
                     }
                 }
             ), presenting: creatingRoomFor) { options in
-                TextField("Room Name", text: $newRoomName)
+                TextField("Folder Label", text: $newRoomName)
                 Button("Move") { choose(.moveAgentTab(options.request(.newRoom(newRoomName)))) }
                     .disabled(newRoomName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Button("Cancel", role: .cancel) { }
@@ -624,7 +624,9 @@
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let normalizedSource = sourceDir.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).standardizedFileURL.path }
             let eligibleRooms = options.rooms.filter { room in
-                if room.id == options.source.sessionID { return true }
+                if room.id == options.source.sessionID {
+                    return true
+                }
                 guard let normalizedSource else { return false }
                 let trimmed = room.directory.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return false }
@@ -647,10 +649,10 @@
                     newRoomName = ""
                     creatingRoomFor = options
                 } label: {
-                    Label("New Room…", symbol: .plus)
+                    Label("New Folder Session…", symbol: .folderBadgePlus)
                 }
             } label: {
-                Label("Move to Room…", symbol: .arrowRight)
+                Label("Move to Folder…", symbol: .arrowRight)
             }
             .disabled(!isConnected || isCreatingWindow || pendingWindowOrder != nil)
             .accessibilityIdentifier("move-agent-tab")

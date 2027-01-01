@@ -72,7 +72,7 @@ package actor WorktreeStatusReader {
                         } catch {
                             worktrees.append(.init(
                                 path: listedPath, branch: entry.branch,
-                                unavailableReason: "Unable to resolve worktree directory: \(error.localizedDescription)"
+                                unavailableReason: "Unable to resolve worktree folder: \(error.localizedDescription)"
                             ))
                             continue
                         }

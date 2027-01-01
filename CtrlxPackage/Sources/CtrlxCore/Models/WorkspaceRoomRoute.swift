@@ -104,7 +104,7 @@ public struct WorkspaceRoomLiveSummary: Equatable, Sendable {
 /// or Remote A + Remote B panes operate side-by-side without sharing tmux session state.
 @MainActor
 @Observable
-public final class WorkspaceRoomWorkbenchState {
+final public class WorkspaceRoomWorkbenchState {
     public enum SplitSide: Equatable, Hashable, Sendable {
         case left
         case right
@@ -322,8 +322,12 @@ public struct WorkspaceRoomActivityAggregate: Equatable, Sendable {
             searchable.append(description)
         }
         for route in routes {
-            if !route.title.isEmpty { searchable.append(route.title) }
-            if !route.hostDisplayName.isEmpty { searchable.append(route.hostDisplayName) }
+            if !route.title.isEmpty {
+                searchable.append(route.title)
+            }
+            if !route.hostDisplayName.isEmpty {
+                searchable.append(route.hostDisplayName)
+            }
         }
         for pane in panes {
             if let agentName = pane.agentSession?.displayName, !agentName.isEmpty {
@@ -435,7 +439,7 @@ public enum WorkspaceRoomCloseGuard {
                 return "Cannot verify this Agent's Room ownership yet. Refresh and try again."
             }
             if claimedAgentIDs.contains(AgentID(hostID: hostUUID, paneID: paneUUID)) {
-                return "This Agent now belongs to a Room and cannot be closed from this directory."
+                return "This Agent now belongs to a Room and cannot be closed from this folder."
             }
         }
         return nil

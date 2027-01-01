@@ -110,7 +110,7 @@ public struct RoomDirectoryBrowser: View {
             } else if !RoomDirectoryPath.isValid(path) {
                 Text("Enter /… or ~/… to browse the Host.").font(.caption).foregroundStyle(.secondary)
             } else if state.query != query || state.isLoading {
-                ProgressView("Loading directories…")
+                ProgressView("Loading folders…")
                     .controlSize(.small)
             } else if let error = state.error {
                 Text(error).font(.caption).foregroundStyle(.red)
@@ -121,7 +121,7 @@ public struct RoomDirectoryBrowser: View {
                     .lineLimit(2)
                     .truncationMode(.middle)
                 if listing.entries.isEmpty {
-                    Text(listing.isExactDirectory ? "No subdirectories. You can start here." : "No matching directories.")
+                    Text(listing.isExactDirectory ? "No subfolders. You can start here." : "No matching folders.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     ScrollView {
@@ -167,7 +167,7 @@ public struct RoomDirectoryBrowser: View {
             Button("Create", action: beginCreation)
                 .disabled(!RoomDirectoryName.isValid(folderName))
         } message: {
-            Text("Create in \(folderPrompt?.parentDirectory ?? ""). Enter one folder name, without /. This does not start a room.")
+            Text("Create in \(folderPrompt?.parentDirectory ?? ""). Enter one folder name, without /. This does not start a session.")
         }
         .task(id: creation.request?.id) { await createDirectory() }
         .onDisappear {

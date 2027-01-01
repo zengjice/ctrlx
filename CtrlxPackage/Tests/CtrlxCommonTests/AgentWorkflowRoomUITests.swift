@@ -2361,11 +2361,11 @@ struct AgentWorkflowRoomUITests {
                 _ = try axPress(#require(axElement("workflow-role-new-agent-\(revRole)", in: startWindow)))
                 try await axWait("#5/#9 StartView: New Agent sheet opens with Start Codex") {
                     axContainsText("Start Codex", in: startWindow)
-                        && editableTextField(placeholder: "Directory on Host", in: startWindow) != nil
+                        && editableTextField(placeholder: "Folder on Host", in: startWindow) != nil
                 }
                 let dirField = try #require(
-                    editableTextField(placeholder: "Directory on Host", in: startWindow),
-                    "Expected editable Directory on Host textField in StartView sheet"
+                    editableTextField(placeholder: "Folder on Host", in: startWindow),
+                    "Expected editable Folder on Host textField in StartView sheet"
                 )
                 #expect(dirField.stringValue == "/Users/alice/repo")
                 // Switch directory to mismatched `/Users/alice/other` -> blocked BEFORE launch (0 launches)!
@@ -2441,11 +2441,11 @@ struct AgentWorkflowRoomUITests {
             _ = try axPress(#require(axElement("workflow-role-new-agent-\(revRole)", in: editorWindow)))
             try await axWait("#5/#9 Editor: New Agent sheet opens with Start Codex") {
                 axContainsText("Start Codex", in: editorWindow)
-                    && editableTextField(placeholder: "Directory on Host", in: editorWindow) != nil
+                    && editableTextField(placeholder: "Folder on Host", in: editorWindow) != nil
             }
             let editorDirField = try #require(
-                editableTextField(placeholder: "Directory on Host", in: editorWindow),
-                "Expected editable Directory on Host textField in Editor sheet"
+                editableTextField(placeholder: "Folder on Host", in: editorWindow),
+                "Expected editable Folder on Host textField in Editor sheet"
             )
             #expect(editorDirField.stringValue == "/Users/alice/repo")
             editorDirField.stringValue = "/Users/alice/other"

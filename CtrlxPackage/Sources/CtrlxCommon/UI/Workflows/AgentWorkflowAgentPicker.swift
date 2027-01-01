@@ -211,7 +211,7 @@ struct AgentWorkflowAgentPicker: View {
             Symbols.magnifyingglass.image
                 .foregroundStyle(.secondary)
                 .font(.caption)
-            TextField("Find by room, tab, engine or directory", text: $search)
+            TextField("Find by folder, tab, engine or path", text: $search)
                 .textFieldStyle(.plain)
                 .focused($searchFocused)
                 .accessibilityIdentifier("workflow-agent-picker-search")
@@ -544,9 +544,9 @@ struct AgentWorkflowAgentPicker: View {
                                 .padding(.horizontal, 6).padding(.vertical, 1)
                                 .foregroundStyle(emphasized ? Color.accentColor : Color.secondary)
                                 .background(
-                                    (emphasized
+                                    emphasized
                                         ? Color.accentColor.opacity(0.14)
-                                        : Color.secondary.opacity(0.12)),
+                                        : Color.secondary.opacity(0.12),
                                     in: .capsule
                                 )
                         }
@@ -596,8 +596,7 @@ struct AgentWorkflowAgentPicker: View {
         return checkingOccupancy ? "Checking…" : "Status unverified"
     }
 
-    @ViewBuilder
-    private var footerActions: some View {
+    @ViewBuilder private var footerActions: some View {
         if onAutoCreate != nil || onNewAgent != nil {
             Divider()
             HStack(spacing: 10) {

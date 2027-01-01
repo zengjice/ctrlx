@@ -1,5 +1,5 @@
-import CtrlxServerCore
 import CtrlxNetworking
+import CtrlxServerCore
 import Foundation
 import os.lock
 
@@ -14,8 +14,8 @@ package struct AgentWorkflowObservation: Sendable {
     package var workingDirectory: String
     package var capabilities: AgentWorkflowCapabilities?
     package var readiness: AgentWorkflowReadiness
-    package var capabilityIssue: String? = nil
-    package var inputIssue: String? = nil
+    package var capabilityIssue: String?
+    package var inputIssue: String?
     package var isStartupSplashSkeleton = false
 
     package init(
@@ -74,8 +74,8 @@ package struct AgentWorkflowObservation: Sendable {
     }
 }
 
-extension AgentWorkflowObservation {
-    package init(_ instance: AgentWorkflowInstance) {
+package extension AgentWorkflowObservation {
+    init(_ instance: AgentWorkflowInstance) {
         self.pluginID = instance.pluginID
         self.processID = instance.processID
         self.processRuntimeID = instance.processRuntimeID
@@ -310,8 +310,8 @@ package struct AgentWorkflowPendingReceipt: Codable, Equatable, Sendable {
     }
 }
 
-extension PluginWorkflowEvent {
-    package func corroboratesAnswer(_ answer: String) -> Bool {
+package extension PluginWorkflowEvent {
+    func corroboratesAnswer(_ answer: String) -> Bool {
         let candidate = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return kind == .stopCandidate && !hasPendingWork && !candidate.isEmpty
             && candidate == answer.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -394,6 +394,7 @@ package struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         }
         return instances + remote.values.flatMap { $0 }
     }
+
     /// Unified Host-side definition list combining user-saved configurations
     /// (first, preserving pagination priority) with dynamically synthesized
     /// read-only built-in preset configurations (D5). Built-ins are never written
@@ -2450,7 +2451,7 @@ package actor AgentWorkflowStore {
         let (normalizedDefinition, clearedByBlank) = definition.normalizingWorkingDirectoryForSave()
         let effectiveClear = clearWorkingDirectory == true || clearedByBlank
         guard !(clearWorkingDirectory == true && normalizedDefinition.workingDirectory != nil) else {
-            throw AgentWorkflowError("Cannot both set and clear a workflow target working directory.")
+            throw AgentWorkflowError("Cannot both set and clear a workflow target working folder.")
         }
         try validateAttachments(normalizedDefinition.attachmentIDs, in: updated)
         let previousAttachments = updated.definitions.first { $0.id == normalizedDefinition.id }?.attachmentIDs ?? []
@@ -2525,7 +2526,7 @@ package actor AgentWorkflowStore {
             !trimmed.isEmpty,
             trimmed.utf8.count <= 128,
             !trimmed.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
-            throw AgentWorkflowError("Invalid directory confirmation fingerprint.")
+            throw AgentWorkflowError("Invalid folder confirmation fingerprint.")
         }
         return trimmed
     }
@@ -2682,9 +2683,10 @@ package actor AgentWorkflowStore {
                 guard target.hostID == specHostID else {
                     throw AgentWorkflowStartRejection("\(role.name): Fork source Agent must belong to the same Host as this auto-created role.")
                 }
-                guard let liveSource = instancesForDirectoryCheck.first(where: {
-                    $0.agentID == target.agentID && $0.pluginID == spec.pluginID
-                }) else {
+                guard
+                    let liveSource = instancesForDirectoryCheck.first(where: {
+                        $0.agentID == target.agentID && $0.pluginID == spec.pluginID
+                    }) else {
                     throw AgentWorkflowStartRejection("\(role.name): The selected Fork source Agent is no longer available. Refresh Agents and try again.")
                 }
                 guard
@@ -2700,7 +2702,7 @@ package actor AgentWorkflowStore {
                 let rawDir = definition.resolvedWorkingDirectory(for: role.id, in: instancesForDirectoryCheck, sessionDirectories: sessionDirectories),
                 case let normalized = AgentWorkflowDirectoryPath.normalize(rawDir, homeDirectory: roleHome),
                 !normalized.isEmpty else {
-                throw AgentWorkflowStartRejection("\(role.name): Could not determine the starting working directory for this auto-created role. Verify the target Room or directory and try again.")
+                throw AgentWorkflowStartRejection("\(role.name): Could not determine the starting working folder for this auto-created role. Verify the target folder and try again.")
             }
             if
                 specHostID == hostID,
@@ -2738,7 +2740,7 @@ package actor AgentWorkflowStore {
                 .joined(separator: ", ")
             let suffix = unresolvedNames.isEmpty ? "" : " (\(unresolvedNames))"
             throw AgentWorkflowStartRejection(
-                "Could not verify the working directory for all participating Agents\(suffix). Refresh Agents or verify their panes before starting.",
+                "Could not verify the working folder for all participating Agents\(suffix). Refresh Agents or verify their panes before starting.",
                 directoryMismatch: directoryCheck.boundedForWire()
             )
         }
@@ -2748,7 +2750,7 @@ package actor AgentWorkflowStore {
         }
         if let normalizedFingerprint, normalizedFingerprint != directoryCheck.fingerprint {
             throw AgentWorkflowStartRejection(
-                "Role working directories changed before starting. Review the updated directories and try again.",
+                "Role working folders changed before starting. Review the updated folders and try again.",
                 directoryMismatch: directoryCheck.boundedForWire()
             )
         }
@@ -2881,8 +2883,8 @@ package actor AgentWorkflowStore {
         if var queue = updated.pendingAutoRecycles {
             for idx in queue.indices where
                 queue[idx].runID == runID
-                    && queue[idx].roleID == roleID
-                    && queue[idx].creationID == expectedCreationID {
+                && queue[idx].roleID == roleID
+                && queue[idx].creationID == expectedCreationID {
                 queue[idx].paneID = paneID
                 queue[idx].serverID = serverID
                 mutatedPendingRecycle = true
@@ -3157,9 +3159,10 @@ package actor AgentWorkflowStore {
                 changed = true
             }
         }
-        if let runIdx = updated.runs.firstIndex(where: { $0.id == runID }),
-           let existingRecord = updated.runs[runIdx].provisionedRoles?[roleID],
-           existingRecord.creationID == creationID {
+        if
+            let runIdx = updated.runs.firstIndex(where: { $0.id == runID }),
+            let existingRecord = updated.runs[runIdx].provisionedRoles?[roleID],
+            existingRecord.creationID == creationID {
             let isAlreadyTerminal = existingRecord.recycleStatus == .recycled || existingRecord.recycleStatus == .skipped
             if !isAlreadyTerminal {
                 var execution = try AgentWorkflowExecution(validating: updated.runs[runIdx])
@@ -4658,11 +4661,16 @@ package actor AgentWorkflowStore {
                             }
                             guard old.status != .paused else { return false }
                             switch call.status {
-                            case .writing, .awaitingAcceptance:
+                            case .writing,
+                                 .awaitingAcceptance:
                                 return true
                             case .running:
                                 return call.stepTurn?.stopped != true
-                            case .pending, .uncertain, .succeeded, .failed, .cancelled:
+                            case .pending,
+                                 .uncertain,
+                                 .succeeded,
+                                 .failed,
+                                 .cancelled:
                                 return false
                             }
                         }
@@ -5133,8 +5141,8 @@ package actor AgentWorkflowStore {
     }
 }
 
-extension AgentWorkflowRun {
-    package func hasAskedQuestion(for instance: AgentWorkflowInstance) -> Bool {
+package extension AgentWorkflowRun {
+    func hasAskedQuestion(for instance: AgentWorkflowInstance) -> Bool {
         !status.isTerminal && instances.contains { $0.matchesBinding(instance) }
             && invocations.contains {
                 $0.delivery.toAgentID == instance.id && $0.hasAskedQuestion == true

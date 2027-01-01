@@ -436,8 +436,8 @@ private extension PermissionSuggestion {
         switch (type, destination) {
         case (.addRules, .session): "Allow for this session"
         case (.addRules, .localSettings): "Remember and always allow"
-        case (.addDirectories, .session): "Allow directory for this session"
-        case (.addDirectories, .localSettings): "Remember and always allow directory"
+        case (.addDirectories, .session): "Allow folder for this session"
+        case (.addDirectories, .localSettings): "Remember and always allow folder"
         case (.setMode, .session): "Set mode for this session"
         case (.setMode, .localSettings): "Save mode to settings"
         default:

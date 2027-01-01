@@ -135,17 +135,17 @@ struct AgentWorkflowEditor: View {
                     }.disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(id: "workflow-initial-task-toggle", disabled: importing))
                     DisclosureGroup(isExpanded: expansion($showingAdvancedOptions)) {
                         VStack(alignment: .leading, spacing: 6) {
-                            TextField("Target working directory (optional)", text: Binding(
+                            TextField("Target working folder (optional)", text: Binding(
                                 get: { draft.workingDirectory ?? "" },
                                 set: { draft.workingDirectory = $0.isEmpty ? nil : $0 }
                             ))
                             .accessibilityIdentifier("workflow-target-directory-field")
                             if !endpoint.supportsDirectoryGuard {
-                                Text("Update CtrlX on the Host Mac to save a workflow target working directory.")
+                                Text("Update CtrlX on the Host Mac to save a workflow target working folder.")
                                     .font(.caption).foregroundStyle(.orange)
                                     .accessibilityIdentifier("workflow-target-directory-unsupported")
                             } else {
-                                Text("Optional directory checked before starting and used as the default for auto-created roles. Existing Agents are not changed automatically.")
+                                Text("Optional folder checked before starting and used as the default for auto-created roles. Existing Agents are not changed automatically.")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             let roleDirChoices = quickTargetDirectoryChoices
@@ -160,7 +160,7 @@ struct AgentWorkflowEditor: View {
                                         .accessibilityIdentifier("workflow-target-directory-pick-\(choice.roleID)")
                                     }
                                     if draft.normalizedWorkingDirectoryInput != nil {
-                                        Button("Clear target directory") {
+                                        Button("Clear target folder") {
                                             draft.workingDirectory = nil
                                         }
                                         .buttonStyle(.borderless)
@@ -245,8 +245,8 @@ struct AgentWorkflowEditor: View {
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             if directoryCheck.hasWarning {
                                 Text(directoryCheck.deviatesFromTargetDirectory
-                                    ? "Role directories differ from the workflow target directory."
-                                    : "Roles are in different working directories.")
+                                    ? "Role folders differ from the workflow target folder."
+                                    : "Roles are in different working folders.")
                                     .font(.caption).foregroundStyle(.orange)
                                     .accessibilityIdentifier("workflow-editor-roles-directory-warning")
                             }
@@ -903,7 +903,7 @@ struct AgentWorkflowEditor: View {
         if draft.notifyOnAgentCompletion == true {
             parts.append("Per-Agent notifications on")
         }
-        return parts.isEmpty ? "Target directory, tags, per-Agent notifications" : parts.joined(separator: " · ")
+        return parts.isEmpty ? "Target folder, tags, per-Agent notifications" : parts.joined(separator: " · ")
     }
 
     private var executionSummary: String {

@@ -202,7 +202,7 @@
 
             // Collapsed Roles header immediately shows directory warning; Save stays enabled!
             try await wait("Collapsed Roles directory warning appears") {
-                containsText("Role directories differ from the workflow target directory.", in: window)
+                containsText("Role folders differ from the workflow target folder.", in: window)
             }
             // Expanding Roles shows the directory warning banner without duplicating per-role paths
             // (each role row below already displays its own directory).
@@ -325,7 +325,9 @@
             }
             #expect(element("workflow-start-confirm-directory-mismatch", in: window) == nil)
             let warningBanner = try #require(element("workflow-directory-warning", in: window))
-            #expect(containsText("Roles are in different directories", in: warningBanner))
+            #expect(containsText("Roles are in different folders", in: warningBanner))
+            #expect(!containsText("Developer: /Users/alice/ctrlx", in: warningBanner))
+            #expect(!containsText("Reviewer: /Users/alice/ctrlx/.worktrees/perf", in: warningBanner))
             let devRoleDir = try #require(element("workflow-role-directory-\(devRole)", in: window))
             let revRoleDir = try #require(element("workflow-role-directory-\(revRole)", in: window))
             #expect(containsText("~/ctrlx", in: devRoleDir))
@@ -1151,7 +1153,7 @@
                 defer { window.close() }
                 try await wait("Banner renders for \(context)") { element("workflow-directory-warning", in: window) != nil }
                 let banner = try #require(element("workflow-directory-warning", in: window))
-                #expect(containsText("Role directories differ from workflow target", in: banner))
+                #expect(containsText("Role folders differ from workflow target", in: banner))
                 #expect(containsText("Target: /Users/alice/ctrlx", in: banner))
                 #expect(!containsText("Developer: /Users/alice/ctrlx/.worktrees/workflow", in: banner))
                 #expect(!containsText("Reviewer: Directory unknown (resolved on Host)", in: banner))

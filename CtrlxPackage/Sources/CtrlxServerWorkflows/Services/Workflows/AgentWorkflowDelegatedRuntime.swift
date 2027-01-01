@@ -1,8 +1,8 @@
-import CtrlxServerCore
 import CryptoKit
 import CtrlxCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import CtrlxServerCore
 import Foundation
 import Synchronization
 
@@ -109,7 +109,9 @@ package actor AgentWorkflowDelegatedRuntime {
             self.message = message
         }
 
-        package var errorDescription: String? { message }
+        package var errorDescription: String? {
+            message
+        }
     }
 
     package struct RecycleAuthorizationGuard: Sendable {
@@ -294,9 +296,12 @@ package actor AgentWorkflowDelegatedRuntime {
                 let liveInstances = (try? await refreshCatalog()) ?? []
                 busyAgentIDs = Set(liveInstances.compactMap { instance in
                     switch instance.readiness {
-                    case .busy, .awaitingHuman, .draft:
+                    case .busy,
+                         .awaitingHuman,
+                         .draft:
                         instance.agentID
-                    case .ready, .unavailable:
+                    case .ready,
+                         .unavailable:
                         nil
                     }
                 })
@@ -434,11 +439,12 @@ package actor AgentWorkflowDelegatedRuntime {
                 }
             }
             var effectiveProvision = provision
-            if let existing = try await delegatedStore.provisionedPane(
-                creationID: provision.record.creationID,
-                coordinatorPairID: caller.pairID,
-                runID: provision.runID
-            ) {
+            if
+                let existing = try await delegatedStore.provisionedPane(
+                    creationID: provision.record.creationID,
+                    coordinatorPairID: caller.pairID,
+                    runID: provision.runID
+                ) {
                 // R5/R7: Replays must match the originally provisioned Room, Role, Plugin, Mode,
                 // auto-recycle setting, and Participant's persisted pane/process/Fork evidence
                 // before reading or mutating any binding/reservation state.
@@ -459,8 +465,9 @@ package actor AgentWorkflowDelegatedRuntime {
                 // R7: Treat Participant's persisted Fork recovery, pane, and process provenance
                 // as authoritative so a replayed request cannot inject a conflicting
                 // `forkRecoverySession` / `paneID` / `observedProcessRuntimeID` to bypass WAL guards.
-                if let requestedRecovery = provision.record.forkRecoverySession,
-                   existing.forkRecoverySession?.sessionID != requestedRecovery.sessionID {
+                if
+                    let requestedRecovery = provision.record.forkRecoverySession,
+                    existing.forkRecoverySession?.sessionID != requestedRecovery.sessionID {
                     throw AgentWorkflowError("The provision request's Fork recovery session conflicts with this Participant Host's recorded Fork evidence.")
                 }
                 if existing.paneID.isEmpty {
@@ -475,9 +482,10 @@ package actor AgentWorkflowDelegatedRuntime {
                         throw AgentWorkflowError("The provision request's pane server conflicts with this Participant Host's provisioned role record.")
                     }
                 }
-                if let existingRuntimeID = existing.processRuntimeID, !existingRuntimeID.isEmpty,
-                   let requestedRuntimeID = provision.record.observedProcessRuntimeID, !requestedRuntimeID.isEmpty,
-                   requestedRuntimeID != existingRuntimeID {
+                if
+                    let existingRuntimeID = existing.processRuntimeID, !existingRuntimeID.isEmpty,
+                    let requestedRuntimeID = provision.record.observedProcessRuntimeID, !requestedRuntimeID.isEmpty,
+                    requestedRuntimeID != existingRuntimeID {
                     throw AgentWorkflowError("The provision request's process identity conflicts with this Participant Host's provisioned role record.")
                 }
                 if let recovery = existing.forkRecoverySession, existing.paneID.isEmpty {
@@ -508,11 +516,12 @@ package actor AgentWorkflowDelegatedRuntime {
                         expectedRevocationEpoch: authEpoch
                     )
                     let liveInstances = (try? await refreshCatalog()) ?? []
-                    if let liveBound = liveInstances.first(where: { candidate in
-                        candidate.agentID == boundAgentID
-                            && (existing.processRuntimeID?.isEmpty != false || candidate.processRuntimeID == existing.processRuntimeID)
-                            && (existing.conversationID?.isEmpty != false || candidate.conversationID == existing.conversationID)
-                    }) {
+                    if
+                        let liveBound = liveInstances.first(where: { candidate in
+                            candidate.agentID == boundAgentID
+                                && (existing.processRuntimeID?.isEmpty != false || candidate.processRuntimeID == existing.processRuntimeID)
+                                && (existing.conversationID?.isEmpty != false || candidate.conversationID == existing.conversationID)
+                        }) {
                         let currentMembers = try await roomMembers(provision.roomID)
                         guard currentMembers.contains(liveBound.agentID) else {
                             throw AgentWorkflowError("The provisioned Agent is no longer a member of the authorized Room.")
@@ -552,10 +561,10 @@ package actor AgentWorkflowDelegatedRuntime {
                 let authoritativeRuntimeID = existing.processRuntimeID.flatMap { $0.isEmpty ? nil : $0 }
                 let changed =
                     patchedRecord.paneID != authoritativePaneID
-                    || patchedRecord.serverID != authoritativeServerID
-                    || patchedRecord.observedProcessRuntimeID != authoritativeRuntimeID
-                    || patchedRecord.forkRecoverySession != existing.forkRecoverySession
-                    || patchedRecord.forkCopyBlockedReason != existing.forkCopyBlockedReason
+                        || patchedRecord.serverID != authoritativeServerID
+                        || patchedRecord.observedProcessRuntimeID != authoritativeRuntimeID
+                        || patchedRecord.forkRecoverySession != existing.forkRecoverySession
+                        || patchedRecord.forkCopyBlockedReason != existing.forkCopyBlockedReason
                 if changed {
                     patchedRecord.paneID = authoritativePaneID
                     patchedRecord.serverID = authoritativeServerID
@@ -583,9 +592,9 @@ package actor AgentWorkflowDelegatedRuntime {
                 // authorized caller can never claim an unrelated existing pane on this Host.
                 let hasCallerPaneOrRecoveryIdentity =
                     provision.record.paneID?.isEmpty == false
-                    || provision.record.serverID?.isEmpty == false
-                    || provision.record.observedProcessRuntimeID?.isEmpty == false
-                    || provision.record.forkRecoverySession != nil
+                        || provision.record.serverID?.isEmpty == false
+                        || provision.record.observedProcessRuntimeID?.isEmpty == false
+                        || provision.record.forkRecoverySession != nil
                 guard !hasCallerPaneOrRecoveryIdentity else {
                     throw AgentWorkflowError("The provision request references pane or Fork recovery state that has no creation record on this Participant Host.")
                 }
@@ -863,11 +872,12 @@ package actor AgentWorkflowDelegatedRuntime {
                     recycleOutcome: .retryLater(reason: "Participant Host is still finishing reservation release before auto-recycle.")
                 )
             }
-            guard let record = try await delegatedStore.provisionedPane(
-                creationID: recycle.creationID,
-                coordinatorPairID: caller.pairID,
-                runID: recycle.runID
-            ) else {
+            guard
+                let record = try await delegatedStore.provisionedPane(
+                    creationID: recycle.creationID,
+                    coordinatorPairID: caller.pairID,
+                    runID: recycle.runID
+                ) else {
                 // Never recycle a pane this Participant Host has no authentic provisioning record for.
                 return RemoteWorkflowResponse(
                     recycleOutcome: .skipped(reason: "No matching provisioned Agent record exists on this Participant Host.")
@@ -883,17 +893,19 @@ package actor AgentWorkflowDelegatedRuntime {
             }
             if let prior = record.recycleOutcome {
                 switch prior {
-                case .recycled, .skipped:
+                case .recycled,
+                     .skipped:
                     return RemoteWorkflowResponse(recycleOutcome: prior)
                 case .retryLater:
                     break
                 }
             }
-            if (try? await delegatedStore.hasReservation(
-                runID: recycle.runID,
-                coordinatorPairID: caller.pairID,
-                roomID: recycle.roomID
-            )) == true {
+            if
+                (try? await delegatedStore.hasReservation(
+                    runID: recycle.runID,
+                    coordinatorPairID: caller.pairID,
+                    roomID: recycle.roomID
+                )) == true {
                 return RemoteWorkflowResponse(
                     recycleOutcome: .retryLater(reason: "Participant Host is waiting for reservation release before auto-recycle.")
                 )
@@ -903,11 +915,12 @@ package actor AgentWorkflowDelegatedRuntime {
                 coordinatorPairID: caller.pairID,
                 roomID: recycle.roomID
             )
-            if await delegatedStore.wasRoomRevoked(
-                since: authEpoch,
-                coordinatorPairID: caller.pairID,
-                roomID: recycle.roomID
-            ) {
+            if
+                await delegatedStore.wasRoomRevoked(
+                    since: authEpoch,
+                    coordinatorPairID: caller.pairID,
+                    roomID: recycle.roomID
+                ) {
                 await delegatedStore.unregisterRecyclePermit(runID: recycle.runID, permit: recyclePermit)
                 throw AgentWorkflowError("Cross-Host Room Workflow delegation authorization was revoked before auto-recycle.")
             }
@@ -975,7 +988,8 @@ package actor AgentWorkflowDelegatedRuntime {
                 }
             }
             switch outcome {
-            case .recycled, .skipped:
+            case .recycled,
+                 .skipped:
                 let persisted = try await delegatedStore.recordProvisionedPaneRecycleOutcome(
                     creationID: recycle.creationID,
                     coordinatorPairID: caller.pairID,
@@ -997,7 +1011,7 @@ package actor AgentWorkflowDelegatedRuntime {
                 catalogInstances: catalog
             )
             guard allowedDir else {
-                throw AgentWorkflowError("Candidate verification directory does not match an active reserved Agent in this Room.")
+                throw AgentWorkflowError("Candidate verification folder does not match an active reserved Agent in this Room.")
             }
             let candidate = try AgentWorkflowCandidate.parse(from: manifestText)
             try await candidate.verify(in: directory)

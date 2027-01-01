@@ -64,7 +64,7 @@
                     }
                     .disabled(inbox.isDiscarding || tab.path == nil || source.unavailableReason != nil || source.uploadUnavailableReason != nil)
                     .accessibilityIdentifier("upload-shared-files")
-                    Text("To: \(tab.path ?? "Loading directory…")")
+                    Text("To: \(tab.path ?? "Loading folder…")")
                         .font(.caption).foregroundStyle(.secondary)
                     if let reason = source.unavailableReason ?? source.uploadUnavailableReason {
                         Text(reason).font(.caption).foregroundStyle(.secondary)

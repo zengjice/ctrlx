@@ -256,7 +256,7 @@ package actor FileBrowserDownloads {
     private func validateRoot() throws {
         let values = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         guard values.isDirectory == true, values.isSymbolicLink != true else {
-            throw FileBrowserError.message("Invalid file download cache directory.")
+            throw FileBrowserError.message("Invalid file download cache folder.")
         }
     }
 

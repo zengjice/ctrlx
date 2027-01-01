@@ -22,7 +22,7 @@ final package class HostFileTabService {
         }
         let path = directory ?? session.directory
         guard path.hasPrefix("/"), !path.contains("\0") else {
-            throw FileBrowserError.message("Choose an absolute directory on the Host.")
+            throw FileBrowserError.message("Choose an absolute folder on the Host.")
         }
         let tab = HostFileTab(sessionName: session.name, isPrimary: false, initialDirectory: path, resourceSessionID: session.id)
         tabs.append(tab)
@@ -78,7 +78,7 @@ final package class HostFileTabService {
             let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: standardized, isDirectory: &isDir), isDir.boolValue else {
-                throw FileBrowserError.message("Directory does not exist on Host: \(rawDir)")
+                throw FileBrowserError.message("Folder does not exist on Host: \(rawDir)")
             }
             explicitDirectory = standardized
         } else {

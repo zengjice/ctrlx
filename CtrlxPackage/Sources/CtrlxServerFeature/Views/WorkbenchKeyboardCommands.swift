@@ -1,7 +1,7 @@
-import CtrlxServerCore
-import CtrlxServerWorkflows
 import AppKit
 import CtrlxCommon
+import CtrlxServerCore
+import CtrlxServerWorkflows
 import SwiftUI
 
 /// Standard menu routing keeps shortcuts in the active workbench scene.
@@ -27,7 +27,7 @@ public struct WorkbenchKeyboardCommands: Commands {
 
     public var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("New Room") { actions?.newLocalRoom?() }
+            Button("Start in Folder…") { actions?.newLocalRoom?() }
                 .macKeyboardShortcut(.newRoom, settings: settings.keyboardShortcuts)
                 .disabled(actions?.newLocalRoom == nil)
             Button("New Tab…") { actions?.newTab?() }
@@ -46,10 +46,10 @@ public struct WorkbenchKeyboardCommands: Commands {
                         : "Fork into a new tab with the same configuration"
                 )
             Divider()
-            Button("New Room Note") { actions?.newAgentNote?() }
+            Button("New Note") { actions?.newAgentNote?() }
                 .macKeyboardShortcut(.newAgentNote, settings: settings.keyboardShortcuts)
                 .disabled(actions?.newAgentNote == nil)
-            Button("Show / Hide Room Notes") { actions?.showAgentNotes?() }
+            Button("Show / Hide Notes") { actions?.showAgentNotes?() }
                 .macKeyboardShortcut(.showAgentNotes, settings: settings.keyboardShortcuts)
                 .disabled(actions?.showAgentNotes == nil)
         }
@@ -83,13 +83,13 @@ public struct WorkbenchKeyboardCommands: Commands {
                 }
             }
             Divider()
-            Button("Switch Room…") { actions?.switchRoom?() }
+            Button("Switch Room or Folder…") { actions?.switchRoom?() }
                 .macKeyboardShortcut(.switchRoom, settings: settings.keyboardShortcuts)
                 .disabled(actions?.switchRoom == nil)
-            Button("Previous Room") { actions?.selectPreviousRoom?() }
+            Button("Previous Room or Folder") { actions?.selectPreviousRoom?() }
                 .macKeyboardShortcut(.previousRoom, settings: settings.keyboardShortcuts)
                 .disabled(actions?.selectPreviousRoom == nil)
-            Button("Next Room") { actions?.selectNextRoom?() }
+            Button("Next Room or Folder") { actions?.selectNextRoom?() }
                 .macKeyboardShortcut(.nextRoom, settings: settings.keyboardShortcuts)
                 .disabled(actions?.selectNextRoom == nil)
             Divider()

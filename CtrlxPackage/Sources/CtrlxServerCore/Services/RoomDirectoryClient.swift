@@ -501,12 +501,12 @@ package actor RoomDirectoryResolver {
 
         package var errorDescription: String? {
             switch self {
-            case .invalidPath: "Enter an absolute Host directory or ~/… without control characters."
+            case .invalidPath: "Enter an absolute Host folder or ~/… without control characters."
             case .invalidName: "Enter one folder name, without / or control characters."
-            case let .alreadyExists(name): "An item named \(name) already exists in this directory."
-            case let .notDirectory(path): "Directory does not exist on the Host: \(path)"
-            case let .inaccessible(path): "Directory is not accessible on the Host: \(path)"
-            case .tooManyScans: "Too many directory scans are already in progress. Please try again."
+            case let .alreadyExists(name): "An item named \(name) already exists in this folder."
+            case let .notDirectory(path): "Folder does not exist on the Host: \(path)"
+            case let .inaccessible(path): "Folder is not accessible on the Host: \(path)"
+            case .tooManyScans: "Too many folder scans are already in progress. Please try again."
             }
         }
     }

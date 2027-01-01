@@ -1,12 +1,12 @@
-import CtrlxServerCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import CtrlxServerCore
 import Foundation
 
 /// Prevents Orbie-initiated launches from creating ordinary Agents, Orbiters,
 /// or on-demand Workflow roles inside Orbie's own role directory.
 package enum OrbieDirectoryGuard {
-    package static let rejectionMessage = "Do not create an Agent in Orbie's own role directory. Use the project directory or the Host homeDirectory from `ctrlx orbie engines`."
+    package static let rejectionMessage = "Do not create an Agent in Orbie's own role folder. Use the project folder or the Host homeDirectory from `ctrlx orbie engines`."
 
     package static func isOrbieRoleDirectory(
         _ candidate: String,

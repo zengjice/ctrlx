@@ -116,7 +116,7 @@ public enum WorkspaceRecoveryScenario {
             TestStep.tmuxStoreDisplayMessage(target: target, format: "#{@ctrlx-recovery-pane}", storeAs: "restoredIdentity")
             TestStep.macWaitForElementQuery(.identifier("workspace-recovery-retry-${restoredIdentity}"), timeout: 10)
         }
-        TestStep.macWaitForElementQuery(.valueContains("The original working directory is unavailable:"), timeout: 10)
+        TestStep.macWaitForElementQuery(.valueContains("The original working folder is unavailable:"), timeout: 10)
     }
 
     private static let bootstrapContent = CtrlxE2ELib.scenario("Restored terminal content", tags: ["shortcut"]) {
