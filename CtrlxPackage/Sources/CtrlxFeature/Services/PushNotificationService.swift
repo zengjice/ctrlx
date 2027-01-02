@@ -82,9 +82,15 @@
         public var pendingDeepLink: DeepLinkInfo?
         public var pendingDashboard = false
         public var pendingWorkflow: WorkflowDeepLink?
+        public var pendingSchedule: ScheduleDeepLink?
 
         public struct WorkflowDeepLink: Equatable {
             public let target: AgentWorkflowNotificationTarget
+            public let pairID: String
+        }
+
+        public struct ScheduleDeepLink: Equatable {
+            public let target: AgentScheduleNotificationTarget
             public let pairID: String
         }
 
@@ -193,8 +199,20 @@
         func handleNotificationTap(userInfo: [AnyHashable: Any]) {
             if userInfo[DashboardNotificationClient.userInfoKey] as? Bool == true {
                 pendingWorkflow = nil
+                pendingSchedule = nil
                 pendingDeepLink = nil
                 pendingDashboard = true
+                return
+            }
+
+            if let scheduleTarget = AgentScheduleNotificationTarget(userInfo: userInfo) {
+                pendingDeepLink = nil
+                pendingDashboard = false
+                pendingWorkflow = nil
+                pendingSchedule = nil
+                if let pairID = userInfo["pairId"] as? String {
+                    pendingSchedule = .init(target: scheduleTarget, pairID: pairID)
+                }
                 return
             }
 
@@ -202,6 +220,7 @@
                 pendingDeepLink = nil
                 pendingDashboard = false
                 pendingWorkflow = nil
+                pendingSchedule = nil
                 if
                     let pairID = userInfo["pairId"] as? String,
                     let target = AgentWorkflowNotificationTarget(userInfo: userInfo) {
@@ -210,6 +229,7 @@
                 return
             }
             pendingWorkflow = nil
+            pendingSchedule = nil
             guard let hostId = userInfo["pairId"] as? String else { return }
             pendingDashboard = false
             pendingDeepLink = DeepLinkInfo(paneId: userInfo["paneId"] as? String ?? "", agentID: AgentID(notificationUserInfo: userInfo), orbiter: OrbiterNotificationTarget(userInfo: userInfo), hostId: hostId)

@@ -128,6 +128,8 @@ public struct AgentNotificationMessage: Codable, Sendable, Equatable {
     public let eventType: String?
     public let orbiter: OrbiterNotificationTarget?
     public let workflow: AgentWorkflowNotificationTarget?
+    public let schedule: AgentScheduleNotificationTarget?
+    public let stableEventID: String?
 
     /// Action-button context when the notification accompanies an open
     /// permission / question form (issue #710), mirroring
@@ -146,7 +148,9 @@ public struct AgentNotificationMessage: Codable, Sendable, Equatable {
         agentID: AgentID? = nil,
         eventType: String? = nil,
         orbiter: OrbiterNotificationTarget? = nil,
-        workflow: AgentWorkflowNotificationTarget? = nil
+        workflow: AgentWorkflowNotificationTarget? = nil,
+        schedule: AgentScheduleNotificationTarget? = nil,
+        stableEventID: String? = nil
     ) {
         self.pairId = pairId
         self.sessionId = sessionId
@@ -160,6 +164,8 @@ public struct AgentNotificationMessage: Codable, Sendable, Equatable {
         self.eventType = eventType
         self.orbiter = orbiter
         self.workflow = workflow
+        self.schedule = schedule
+        self.stableEventID = stableEventID
     }
 
     public func withPairId(_ pairId: String) -> AgentNotificationMessage {
@@ -175,7 +181,9 @@ public struct AgentNotificationMessage: Codable, Sendable, Equatable {
             agentID: agentID,
             eventType: eventType,
             orbiter: orbiter,
-            workflow: workflow
+            workflow: workflow,
+            schedule: schedule,
+            stableEventID: stableEventID
         )
     }
 
@@ -192,6 +200,8 @@ public struct AgentNotificationMessage: Codable, Sendable, Equatable {
         case eventType
         case orbiter
         case workflow
+        case schedule
+        case stableEventID
     }
 
     public init(from decoder: Decoder) throws {
@@ -207,6 +217,8 @@ public struct AgentNotificationMessage: Codable, Sendable, Equatable {
         self.eventType = try container.decodeIfPresent(String.self, forKey: .eventType)
         self.orbiter = try container.decodeIfPresent(OrbiterNotificationTarget.self, forKey: .orbiter)
         self.workflow = try container.decodeIfPresent(AgentWorkflowNotificationTarget.self, forKey: .workflow)
+        self.schedule = (try? container.decodeIfPresent(AgentScheduleNotificationTarget.self, forKey: .schedule)) ?? nil
+        self.stableEventID = (try? container.decodeIfPresent(String.self, forKey: .stableEventID)) ?? nil
         // Lenient like `NotificationContent.action`: an undecodable context
         // from a newer host degrades to a plain notification rather than
         // dropping the whole message.

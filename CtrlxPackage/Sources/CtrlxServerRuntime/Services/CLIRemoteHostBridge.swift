@@ -122,6 +122,15 @@
             case workflowDecideApproval = "workflow.decide_approval"
             case workflowAttachmentUpload = "workflow.attachment.upload"
             case workflowAttachmentDiscard = "workflow.attachment.discard"
+            case scheduleList = "schedule.list"
+            case scheduleShow = "schedule.show"
+            case scheduleHistory = "schedule.history"
+            case scheduleCreate = "schedule.create"
+            case scheduleUpdate = "schedule.update"
+            case scheduleEnable = "schedule.enable"
+            case scheduleDisable = "schedule.disable"
+            case scheduleDelete = "schedule.delete"
+            case scheduleRunNow = "schedule.run_now"
             case orbiterList = "orbiter.list"
             case orbiterDirectory = "orbiter.directory"
             case orbiterShow = "orbiter.show"
@@ -180,6 +189,9 @@
                      .workflowApprovals,
                      .workflowBackgroundResult,
                      .workflowValidate,
+                     .scheduleList,
+                     .scheduleShow,
+                     .scheduleHistory,
                      .orbiterList,
                      .orbiterDirectory,
                      .orbiterShow,
@@ -195,6 +207,10 @@
 
             package var delegatesToWorkflowService: Bool {
                 rawValue.hasPrefix("workflow.")
+            }
+
+            package var delegatesToScheduleService: Bool {
+                rawValue.hasPrefix("schedule.")
             }
 
             package var delegatesToOrbiterService: Bool {
@@ -299,6 +315,16 @@
                      .workflowAttachmentUpload,
                      .workflowAttachmentDiscard:
                     return (state.agentWorkflowVersion ?? 0) == AgentWorkflowWire.version
+                case .scheduleList,
+                     .scheduleShow,
+                     .scheduleHistory,
+                     .scheduleCreate,
+                     .scheduleUpdate,
+                     .scheduleEnable,
+                     .scheduleDisable,
+                     .scheduleDelete,
+                     .scheduleRunNow:
+                    return (state.agentScheduleVersion ?? 0) == AgentScheduleWire.version
                 case .orbiterList,
                      .orbiterDirectory,
                      .orbiterShow,
@@ -581,6 +607,45 @@
                     supportsRequiredStartRoomID: transport.state?.supportsRequiredStartRoomID == true,
                     supportsPresetMaxRounds: transport.state?.supportsPresetMaxRounds == true,
                     remoteHomeDirectory: transport.state?.homeDirectory
+                )
+                if var result = response.result {
+                    result["host"] = .string(transport.pairID)
+                    response = .init(id: response.id, result: result, stream: response.stream)
+                }
+                return response
+            }
+
+            if method.delegatesToScheduleService {
+                guard method.isSupported(by: transport.state) else {
+                    return .init(
+                        id: request.id,
+                        error: .init(
+                            code: "unsupported_on_remote_host",
+                            message: "Schedules (protocol v\(AgentScheduleWire.version)) are not advertised by remote Host '\(transport.hostName)'. Update CtrlX on that Mac."
+                        )
+                    )
+                }
+                let performSchedule: @MainActor (ManageAgentSchedules, AgentScheduleOwnerScope) async throws -> AgentScheduleResponse = { command, _ in
+                    let resp = try await transport.sendCommand(command.commandType, "", 30)
+                    guard let schedule = resp.agentSchedule else {
+                        throw BridgeError(code: "remote_host_error", message: "Remote Host did not return schedule data.")
+                    }
+                    return schedule
+                }
+                let resolveRemoteHostID: @MainActor () async throws -> UUID = {
+                    if let hostID = transport.state?.workspaceIdentity?.hostID {
+                        return hostID
+                    }
+                    let probe = try await performSchedule(.init(.list), .operatorManaged)
+                    return probe.hostID
+                }
+                var response = await AgentScheduleCLIService.handle(
+                    request,
+                    peer: peer,
+                    authorizer: authorizer,
+                    isRemoteHost: true,
+                    resolveHostID: resolveRemoteHostID,
+                    perform: performSchedule
                 )
                 if var result = response.result {
                     result["host"] = .string(transport.pairID)
@@ -1935,6 +2000,15 @@
                  .workflowDecideApproval,
                  .workflowAttachmentUpload,
                  .workflowAttachmentDiscard,
+                 .scheduleList,
+                 .scheduleShow,
+                 .scheduleHistory,
+                 .scheduleCreate,
+                 .scheduleUpdate,
+                 .scheduleEnable,
+                 .scheduleDisable,
+                 .scheduleDelete,
+                 .scheduleRunNow,
                  .orbiterList,
                  .orbiterDirectory,
                  .orbiterShow,

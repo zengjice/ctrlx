@@ -371,6 +371,10 @@
         @ObservationIgnored package var agentWorkflowDelegatedStore: AgentWorkflowDelegatedStore?
         @ObservationIgnored package var agentWorkflowDelegatedRuntime: AgentWorkflowDelegatedRuntime?
         @ObservationIgnored package var agentWorkflowPresentationTask: Task<Void, Never>?
+        @ObservationIgnored package var agentScheduleStore: AgentScheduleStore?
+        package var agentScheduleService: AgentScheduleService?
+        @ObservationIgnored package var agentScheduleMessageObserverTask: Task<Void, Never>?
+        @ObservationIgnored package var agentScheduleWakeObserverTask: Task<Void, Never>?
 
         package var agentWorkflowService: AgentWorkflowService?
 
@@ -1275,6 +1279,9 @@
             workspaceAgentDiscoveryComplete = true
             if let agentWorkflowService {
                 Task { await agentWorkflowService.markHostStartupReady() }
+            }
+            if let agentScheduleService {
+                Task { await agentScheduleService.markHostStartupReady() }
             }
             await handleOrbieStartupFolderTrust()
             // Start update triggers only now: setupConnectedViewerManager's
@@ -3133,7 +3140,9 @@
                 agentID: presentation.agentID,
                 eventType: presentation.eventType,
                 orbiter: presentation.orbiter,
-                workflow: presentation.workflow
+                workflow: presentation.workflow,
+                schedule: presentation.schedule,
+                stableEventID: presentation.stableEventID
             )
         }
 
@@ -4981,6 +4990,10 @@
                     guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
                     return await WorkflowOperatorCLIService.handle(request, peer: peer, coordinator: self)
                 }
+                if AgentScheduleCLIService.methods.contains(request.method) {
+                    guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
+                    return await AgentScheduleCLIService.handle(request, peer: peer, coordinator: self)
+                }
                 if OrbiterCLIService.methods.contains(request.method) {
                     guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
                     return await OrbiterCLIService.handle(request, peer: peer, coordinator: self)
@@ -5434,6 +5447,16 @@
                                 operatorName: "Viewer \(senderKeyID.prefix(8))",
                                 delegatedCaller: caller
                             )
+                        )
+                    } catch { return .failure(for: command.id, error: error.localizedDescription) }
+                }
+                if case let .manageAgentSchedules(spec) = command.command {
+                    guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
+                    do {
+                        return try await CommandResponseMessage(
+                            commandId: command.id,
+                            success: true,
+                            agentSchedule: handleAgentScheduleRequest(spec)
                         )
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
@@ -6234,6 +6257,7 @@
                     agentModelShortcuts: workspaceIdentity == nil ? nil : await self?.agentModelPreferences.shared(identities: paneStates.values.compactMap(\.workspaceIdentity)),
                     supportsDashboard: true,
                     agentWorkflowVersion: AgentWorkflowWire.version,
+                    agentScheduleVersion: AgentScheduleWire.version,
                     orbieChatVersion: OrbieChatWire.version,
                     agentChatVersion: AgentChatWire.version,
                     orbieChatTargets: await self?.orbieChatTargets,
@@ -6433,6 +6457,19 @@
                     guard !Task.isCancelled else { break }
                     await self?.connectedViewerManager?.reconnectAllImmediately()
                     await self?.viewerConnectionManager?.reconnectAllImmediately()
+                    await self?.agentScheduleService?.evaluateDueSchedules()
+                }
+            }
+            agentScheduleWakeObserverTask?.cancel()
+            agentScheduleWakeObserverTask = Task { [weak self] in
+                let notifications = NSWorkspace.shared.notificationCenter.notifications(
+                    named: NSWorkspace.didWakeNotification
+                )
+                for await _ in notifications {
+                    guard !Task.isCancelled else { break }
+                    await self?.connectedViewerManager?.reconnectAllImmediately()
+                    await self?.viewerConnectionManager?.reconnectAllImmediately()
+                    await self?.agentScheduleService?.evaluateDueSchedules()
                 }
             }
         }
@@ -6474,6 +6511,19 @@
                 let route = pairID ?? "local"
                 openMainWorkflows(
                     path: [.host(route), .run(route: route, hostID: target.hostID, id: target.runID)],
+                    source: .externalNotification
+                )
+            }
+
+            ForegroundNotificationDelegate.shared.onScheduleTapped = { [weak self] target, pairID in
+                guard let self else { return }
+                if let pairID, !settings.pairedHosts.contains(where: { $0.id == pairID }) {
+                    showUnavailableNotificationTarget(hostID: pairID)
+                    return
+                }
+                let route = pairID ?? "local"
+                openMainWorkflows(
+                    path: [.host(route), .schedule(route: route, hostID: target.hostID, id: target.scheduleID)],
                     source: .externalNotification
                 )
             }
@@ -7659,7 +7709,9 @@
                         agentID: notification.agentID,
                         eventType: notification.eventType,
                         orbiter: notification.orbiter,
-                        workflow: notification.workflow
+                        workflow: notification.workflow,
+                        schedule: notification.schedule,
+                        stableEventID: notification.stableEventID
                     )
                     self.terminalNotificationService.showNotification(
                         notification.sessionId ?? "system",

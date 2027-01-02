@@ -213,6 +213,19 @@ public struct AgentWorkflowsView: View {
                 }
             case let .run(_, hostID, id):
                 AgentWorkflowRunView(endpoint: endpoint, hostID: hostID, runID: id, openAgent: open, navigation: navigation, createAgent: create)
+            case let .schedule(_, hostID, id):
+                AgentScheduleDetailView(
+                    endpoint: endpoint,
+                    hostID: hostID,
+                    scheduleID: id,
+                    openAgent: open,
+                    navigation: navigation,
+                    onDeleted: {
+                        if navigation.path.last == .schedule(route: endpoint.id, hostID: hostID, id: id) {
+                            navigation.applyNavigationImmediately(to: [.host(endpoint.id)])
+                        }
+                    }
+                )
             case let .agent(_, pane):
                 AgentWorkflowAgentListView(
                     endpoint: endpoint,
@@ -392,6 +405,19 @@ public struct AgentWorkflowDetailPaneView: View {
                             createAgent: create,
                             onDeleted: {
                                 if navigation.path.last == .run(route: endpoint.id, hostID: hostID, id: id) {
+                                    navigation.applyNavigationImmediately(to: [.host(endpoint.id)])
+                                }
+                            }
+                        )
+                    case let .schedule(_, hostID, id):
+                        AgentScheduleDetailView(
+                            endpoint: endpoint,
+                            hostID: hostID,
+                            scheduleID: id,
+                            openAgent: open,
+                            navigation: navigation,
+                            onDeleted: {
+                                if navigation.path.last == .schedule(route: endpoint.id, hostID: hostID, id: id) {
                                     navigation.applyNavigationImmediately(to: [.host(endpoint.id)])
                                 }
                             }
@@ -649,6 +675,7 @@ public enum AgentWorkflowRouteResolution {
         case .host: return nil
         case .configuration,
              .run,
+             .schedule,
              .agent: return last
         }
     }
@@ -917,6 +944,10 @@ private struct AgentWorkflowHostView: View {
     @State private var editorSheetID = UUID()
     @State private var configurations: (hostID: UUID, items: [AgentWorkflowDefinitionSummary])?
     @State private var runs: [AgentWorkflowRunSummary]?
+    @State private var schedules: [AgentScheduleSummary]?
+    @State private var scheduleHostTimeZoneID: String = TimeZone.current.identifier
+    @State private var creatingSchedule = false
+    @State private var runningScheduleID: UUID?
     @State private var editing: EditorDraft?
     @State private var error: String?
     @State private var deleteError: String?
@@ -1359,6 +1390,9 @@ private struct AgentWorkflowHostView: View {
                     Text("No workflows match “\(searchQuery)”.").foregroundStyle(.secondary)
                 }
             }
+            if endpoint.supportsSchedules {
+                schedulesSection(hostID: configurations.hostID)
+            }
             Section {
                 if runs == nil, loading {
                     ProgressView("Loading runs…")
@@ -1588,6 +1622,28 @@ private struct AgentWorkflowHostView: View {
         .onChange(of: navigation.internalSheetDismissToken(for: endpoint.id)) { _, _ in
             starting = nil
             editing = nil
+            creatingSchedule = false
+        }
+        .sheet(isPresented: $creatingSchedule, onDismiss: {
+            if isActive() {
+                Task { await refresh() }
+            }
+        }) {
+            if let hostID = configurations?.hostID {
+                AgentScheduleEditorView(
+                    endpoint: endpoint,
+                    hostID: hostID,
+                    hostTimeZoneID: scheduleHostTimeZoneID,
+                    existing: nil,
+                    onSaved: { saved in
+                        var updated = schedules ?? []
+                        updated.removeAll { $0.id == saved.id }
+                        updated.insert(AgentScheduleSummary(saved), at: 0)
+                        schedules = updated
+                        scheduleHostTimeZoneID = saved.timeZoneID
+                    }
+                )
+            }
         }
         .onDisappear {
             navigation.unregisterInternalSheet(editorSheetID)
@@ -1616,6 +1672,151 @@ private struct AgentWorkflowHostView: View {
                 },
                 refresh: { await refresh() }
             )
+        }
+    }
+
+    private var filteredSchedules: [AgentScheduleSummary] {
+        let items = schedules ?? []
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return items }
+        return items.filter {
+            $0.name.localizedStandardContains(query)
+                || $0.targetTitle.localizedStandardContains(query)
+                || $0.actionKindTitle.localizedStandardContains(query)
+        }
+    }
+
+    @ViewBuilder
+    private func schedulesSection(hostID: UUID) -> some View {
+        Section {
+            let items = filteredSchedules
+            if schedules == nil && loading {
+                ProgressView("Loading timers…")
+            } else if items.isEmpty {
+                if (schedules ?? []).isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("No timers yet. Schedule a tracked Agent message or Workflow run.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Button("New timer") {
+                            creatingSchedule = true
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(!endpoint.isConnected)
+                        .accessibilityIdentifier("workflow-empty-new-schedule")
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    Text("No timers match “\(searchQuery)”.").foregroundStyle(.secondary)
+                }
+            } else {
+                ForEach(items) { item in
+                    scheduleRow(item, hostID: hostID)
+                }
+            }
+        } header: {
+            HStack {
+                let count = (schedules ?? []).count
+                Text(count > 0 ? "Timers · \(count)" : "Timers")
+                Spacer()
+                Button {
+                    creatingSchedule = true
+                } label: {
+                    Label("New timer", symbol: .plus).labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+                .disabled(!endpoint.isConnected)
+                .help("New timer")
+                .accessibilityIdentifier("workflow-new-schedule-button")
+            }
+        }
+        .accessibilityIdentifier("workflow-timers-section")
+    }
+
+    private func scheduleRow(_ item: AgentScheduleSummary, hostID: UUID) -> some View {
+        let destination = AgentWorkflowNavigation.Destination.schedule(route: endpoint.id, hostID: hostID, id: item.id)
+        return HStack {
+            AgentWorkflowListLink(destination: destination, navigation: navigation, replacesDetail: selectionMode.isSplit) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Symbols.clockCircle.image
+                            .font(.caption)
+                            .foregroundStyle(item.needsReconfirmation ? Color.orange : (item.enabled ? Color.accentColor : Color.secondary))
+                        Text(item.name)
+                            .lineLimit(1)
+                    }
+                    Text("\(item.actionKindTitle): \(item.targetTitle)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        if item.needsReconfirmation {
+                            Text("Paused · Re-confirm")
+                                .foregroundStyle(.orange)
+                        } else if item.inFlightPhase == .deferredWaiting {
+                            Text("Deferred retry")
+                                .foregroundStyle(.orange)
+                        } else if item.inFlightPhase == .dispatched {
+                            Text("Running")
+                                .foregroundStyle(.blue)
+                        } else if item.enabled {
+                            if let next = item.nextRunAt {
+                                Text("Next: \(AgentScheduleDateFormatting.format(next, timeZoneID: item.timeZoneID))")
+                            } else {
+                                Text("Enabled")
+                            }
+                        } else {
+                            Text("Disabled")
+                        }
+                        if let outcome = item.lastOutcome {
+                            Text("· \(outcome.title)")
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("workflow-open-schedule-\(item.id)")
+
+            Button {
+                runScheduleNow(item, hostID: hostID)
+            } label: {
+                Label("Run timer now", symbol: .playFill).labelStyle(.iconOnly)
+            }
+            .buttonStyle(.borderless)
+            #if os(iOS)
+                .frame(minWidth: 44, minHeight: 44)
+            #endif
+            .disabled(!endpoint.isConnected || !item.enabled || item.needsReconfirmation || item.inFlightPhase != nil || runningScheduleID == item.id)
+            .help("Run timer now")
+            .accessibilityIdentifier("workflow-run-schedule-\(item.id)")
+        }
+        .tag(destination)
+    }
+
+    private func runScheduleNow(_ item: AgentScheduleSummary, hostID: UUID) {
+        guard runningScheduleID == nil else { return }
+        runningScheduleID = item.id
+        Task {
+            defer { runningScheduleID = nil }
+            do {
+                let response = try await endpoint.requestSchedule(
+                    .runNow(id: item.id, expectedRevision: item.revision),
+                    hostID: hostID
+                )
+                if let updated = response.schedule {
+                    var list = schedules ?? []
+                    if let idx = list.firstIndex(where: { $0.id == updated.id }) {
+                        list[idx] = AgentScheduleSummary(updated)
+                    }
+                    schedules = list
+                }
+            } catch {
+                self.deleteError = error.localizedDescription
+            }
         }
     }
 
@@ -1653,6 +1854,15 @@ private struct AgentWorkflowHostView: View {
                 let history = try await historyTask
                 try Task.checkCancellation()
                 runs = history
+                if endpoint.supportsSchedules {
+                    if let scheduleResp = try? await endpoint.requestSchedule(.list, hostID: knownHostID) {
+                        try Task.checkCancellation()
+                        schedules = scheduleResp.schedules ?? []
+                        scheduleHostTimeZoneID = scheduleResp.hostTimeZoneID
+                    }
+                } else {
+                    schedules = nil
+                }
                 lastSuccessfulRefreshAt = .now
             } else {
                 let saved = try await endpoint.configurations(hostID: nil)
@@ -1662,6 +1872,15 @@ private struct AgentWorkflowHostView: View {
                 let history = try await endpoint.runs(hostID: saved.hostID)
                 try Task.checkCancellation()
                 runs = history
+                if endpoint.supportsSchedules {
+                    if let scheduleResp = try? await endpoint.requestSchedule(.list, hostID: saved.hostID) {
+                        try Task.checkCancellation()
+                        schedules = scheduleResp.schedules ?? []
+                        scheduleHostTimeZoneID = scheduleResp.hostTimeZoneID
+                    }
+                } else {
+                    schedules = nil
+                }
                 lastSuccessfulRefreshAt = .now
             }
             return true

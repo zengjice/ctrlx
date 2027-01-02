@@ -193,6 +193,7 @@ Never impersonate a participant or bypass questions or drafts.
 - `workflows pause/resume/end RUN_UUID --revision N [--expires-at ISO8601]`
   (`end` retains history; non-recycled participants stay open, while idle
   auto-recyclable tabs close without archiving).
+- [Schedules (timers)](schedules.md): `orbie schedules list|show|history|create-message|create-workflow|update|enable|disable|delete|run-now` (directory guard enforced; read-only during automatic reviews).
 
 `workflow complete-step`, `exit-loop`, `return-to-loop` and `finish` are participant-only commands.
 

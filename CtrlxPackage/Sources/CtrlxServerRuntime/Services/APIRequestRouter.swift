@@ -31,7 +31,7 @@
     }
 
     /// All supported API methods.
-    private let allMethods: [String] = OrbieQueryService.methods + RoomNotesCLIService.methods + HostUtilityCLIService.methods + AgentPluginCLIService.methods + AgentCLIService.methods + AgentControlCLIService.methods + WorkflowOperatorCLIService.methods + OrbiterCLIService.methods + FilesCLIService.methods + HostOpsCLIService.methods + SwiftBuildQueueCLIService.methods + SwiftBuildQueueCLIService.streamMethods + [
+    private let allMethods: [String] = OrbieQueryService.methods + RoomNotesCLIService.methods + HostUtilityCLIService.methods + AgentPluginCLIService.methods + AgentCLIService.methods + AgentControlCLIService.methods + WorkflowOperatorCLIService.methods + AgentScheduleCLIService.methods + OrbiterCLIService.methods + FilesCLIService.methods + HostOpsCLIService.methods + SwiftBuildQueueCLIService.methods + SwiftBuildQueueCLIService.streamMethods + [
         "events.subscribe",
         "terminal.stream",
         "plugin.logs.stream",

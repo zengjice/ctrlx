@@ -63,6 +63,8 @@ struct CtrlxCLI: AsyncParsableCommand {
             VaultCommand.self,
             HostsCommand.self,
             WorkflowCommand.self,
+            ScheduleCommand.self,
+            TimerCommand.self,
             OrbiterCommand.self,
             FilesCommand.self,
             ResourcesCommand.self,

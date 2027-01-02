@@ -1,4 +1,5 @@
 import CodexPluginCore
+import ConcurrencyExtras
 import CryptoKit
 import CtrlxCore
 import CtrlxEncryption
@@ -29,6 +30,7 @@ struct OrbieManagementTests {
             homeDirectory: @escaping @Sendable () -> String = { FileManager.default.homeDirectoryForCurrentUser.path },
             tabPanes: @escaping @Sendable () async -> [String: PaneState] = { [:] },
             livePaneSnapshot: @escaping @Sendable () async throws -> AgentWorkflowLivePaneSnapshot = { .init() },
+            schedules: @escaping () -> AgentScheduleService? = { nil },
             engines: @escaping (OrbieEnginesQuery) async throws -> JSONValue = { _ in .array([]) },
             validateLaunchModel: @escaping (String, String?, String?, AgentModelSelection) async throws -> AgentModelSelection = { _, _, _, selection in selection }
         ) async throws {
@@ -57,6 +59,7 @@ struct OrbieManagementTests {
                 orbiters: orbiters,
                 interaction: f.interaction,
                 workflows: { service },
+                schedules: schedules,
                 vocabulary: .fileBacked(url: f.root.appendingPathComponent("vocabulary.json")),
                 homeDirectory: homeDirectory,
                 engines: engines,
@@ -2389,6 +2392,180 @@ struct OrbieManagementTests {
         ])
         #expect(standaloneShow.ok, "\(standaloneShow.error?.message ?? "")")
         try await x.f.cleanup()
+    }
+
+    @Test
+    func f1OrbieSchedulesAllNineMethodsAutoReviewAndWorkflowPreservation() async throws {
+        var scheduleService: AgentScheduleService?
+        let x = try await Fixture(schedules: { scheduleService })
+        defer { Task { try? await x.f.cleanup() } }
+
+        let targetAgent = AgentWorkflowInstance(
+            hostID: x.f.hostID,
+            pluginID: "codex",
+            processID: 9001,
+            processRuntimeID: "501:9001:100:0",
+            workspacePane: .init(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%90",
+            conversationID: UUID().uuidString,
+            displayName: "Worker",
+            workingDirectory: x.f.root.path,
+            capabilities: .init(maximumInputBytes: 100_000),
+            readiness: .ready
+        )
+        let schedStore = AgentScheduleStore(
+            fileURL: x.f.root.appendingPathComponent("Schedules/orbie-schedules.json"),
+            hostID: x.f.hostID
+        )
+        let sentCount = LockIsolated(0)
+        let service = AgentScheduleService(
+            store: schedStore,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) },
+            timeZone: { TimeZone(identifier: "Asia/Shanghai")! },
+            refreshInstances: { [targetAgent] },
+            inspectInstance: { $0 },
+            checkMessageAvailability: { _, _ in nil },
+            sendTrackedMessage: { _, _, _ in sentCount.withValue { $0 += 1 } },
+            lookupMessage: { _ in nil },
+            lookupWorkflowArchive: { try await x.workflowStore.snapshot() },
+            startWorkflow: { _ in throw AgentScheduleError("unused") },
+            orbieDirectoryPath: { x.f.paths.orbieDirectory.path }
+        )
+        scheduleService = service
+
+        // 1. list (empty) succeeds without workflow id/revision checks!
+        let initialList = await x.call("schedules.list")
+        #expect(initialList.ok, "\(initialList.error?.message ?? "")")
+
+        // 2. create message schedule succeeds with .orbieManaged scope.
+        let created = await x.call("schedules.create", [
+            "name": .string("Orbie Ping"),
+            "action_type": .string("message"),
+            "agent_id": .string(targetAgent.agentID.rawValue),
+            "text": .string("Check status"),
+            "every": .string("15m"),
+        ])
+        #expect(created.ok, "\(created.error?.message ?? "")")
+        guard case let .object(createdSched)? = created.result?["schedule"],
+              let schedID = createdSched["id"]?.stringValue,
+              let rev1 = createdSched["revision"]?.intValue else {
+            Issue.record("Missing created schedule payload")
+            return
+        }
+
+        // 3. show & history succeed without revision.
+        let shown = await x.call("schedules.show", ["id": .string(schedID)])
+        #expect(shown.ok, "\(shown.error?.message ?? "")")
+        let initialHistory = await x.call("schedules.history", ["id": .string(schedID)])
+        #expect(initialHistory.ok, "\(initialHistory.error?.message ?? "")")
+
+        // 4. update succeeds and bumps revision; stale revision returns revision_conflict.
+        let staleUpdate = await x.call("schedules.update", [
+            "id": .string(schedID),
+            "revision": .int(rev1 + 9),
+            "name": .string("Stale"),
+        ])
+        #expect(!staleUpdate.ok && staleUpdate.error?.code == "revision_conflict")
+
+        let updated = await x.call("schedules.update", [
+            "id": .string(schedID),
+            "revision": .int(rev1),
+            "name": .string("Orbie Ping Updated"),
+        ])
+        #expect(updated.ok, "\(updated.error?.message ?? "")")
+        guard case let .object(updatedSched)? = updated.result?["schedule"],
+              let rev2 = updatedSched["revision"]?.intValue else {
+            Issue.record("Missing updated schedule payload")
+            return
+        }
+
+        // 5. disable, enable, run_now, and history succeed.
+        let disabled = await x.call("schedules.disable", ["id": .string(schedID), "revision": .int(rev2)])
+        #expect(disabled.ok, "\(disabled.error?.message ?? "")")
+        guard case let .object(disabledSched)? = disabled.result?["schedule"],
+              let rev3 = disabledSched["revision"]?.intValue else {
+            Issue.record("Missing disabled schedule payload")
+            return
+        }
+        let enabled = await x.call("schedules.enable", ["id": .string(schedID), "revision": .int(rev3)])
+        #expect(enabled.ok, "\(enabled.error?.message ?? "")")
+        guard case let .object(enabledSched)? = enabled.result?["schedule"],
+              let rev4 = enabledSched["revision"]?.intValue else {
+            Issue.record("Missing enabled schedule payload")
+            return
+        }
+        let runNow = await x.call("schedules.run_now", ["id": .string(schedID), "revision": .int(rev4)])
+        #expect(runNow.ok, "\(runNow.error?.message ?? "")")
+        #expect(sentCount.value == 1)
+
+        // 6. Orbie rejects nested role_launch_specs attachment fields (F4) and rejects "host" parameter (F2 boundary).
+        let feature = AgentWorkflowScenario.feature
+        let nestedAttachment = await x.call("schedules.create", [
+            "name": .string("Orbie Nested Attachment"),
+            "action_type": .string("workflow"),
+            "definition_id": .string(feature.presetID.uuidString),
+            "room_id": .string(UUID().uuidString),
+            "every": .string("15m"),
+            "role_launch_specs": .object([
+                feature.leadRoleID.uuidString: .object([
+                    "pluginID": .string("codex"),
+                    "destination": .string("newRoom"),
+                    "workingDirectory": .string(x.f.root.path),
+                    "attachmentIDs": .array([.string(UUID().uuidString)]),
+                ]),
+            ]),
+        ])
+        #expect(!nestedAttachment.ok && nestedAttachment.error?.code == "attachments_unsupported")
+
+        let hostRejected = await x.call("schedules.list", ["host": .string("local")])
+        #expect(!hostRejected.ok && hostRejected.error?.code == "invalid_params")
+
+        // 7. Orbie automatic review keeps reads (list/show/history) allowed and blocks writes (create/delete).
+        let caller = try #require(x.main.instance)
+        var reviewMessage = AgentMessage(
+            id: UUID(),
+            instance: caller,
+            text: "Automatic review summary",
+            now: Date()
+        )
+        reviewMessage.summaryOf = UUID()
+        try await x.f.interaction.store.insert(reviewMessage)
+        let orbieStore = OrbieStore(paths: x.f.paths, hostID: x.f.hostID)
+        var orbieRecord = try await orbieStore.load()
+        orbieRecord.messageIDs.append(reviewMessage.id)
+        try await orbieStore.save(orbieRecord)
+        #expect(await x.call("schedules.list").ok)
+        #expect(await x.call("schedules.show", ["id": .string(schedID)]).ok)
+        #expect(await x.call("schedules.history", ["id": .string(schedID)]).ok)
+        let blockedCreate = await x.call("schedules.create", [
+            "name": .string("Blocked During Review"),
+            "action_type": .string("message"),
+            "agent_id": .string(targetAgent.agentID.rawValue),
+            "text": .string("Should fail"),
+            "every": .string("15m"),
+        ])
+        #expect(!blockedCreate.ok)
+        #expect(blockedCreate.error?.message == "Automatic Orbie reviews are read-only.")
+        let blockedDelete = await x.call("schedules.delete", ["id": .string(schedID), "revision": .int(rev4)])
+        #expect(!blockedDelete.ok)
+        #expect(blockedDelete.error?.message == "Automatic Orbie reviews are read-only.")
+
+        // End the review so delete completes cleanly.
+        try await x.f.interaction.store.update(reviewMessage.id) { $0.status = .succeeded }
+        let refreshedShow = await x.call("schedules.show", ["id": .string(schedID)])
+        guard case let .object(latestSched)? = refreshedShow.result?["schedule"],
+              let latestRev = latestSched["revision"]?.intValue else {
+            Issue.record("Missing latest schedule revision")
+            return
+        }
+        let deleted = await x.call("schedules.delete", ["id": .string(schedID), "revision": .int(latestRev)])
+        #expect(deleted.ok, "\(deleted.error?.message ?? "")")
+
+        // 8. Preserved path: orbie.workflows.* still enforces Workflow parameter validation & listing.
+        let wfList = await x.call("workflows.list")
+        #expect(wfList.ok)
+        let badWfPause = await x.call("workflows.pause", ["unexpected": .bool(true)])
+        #expect(!badWfPause.ok)
     }
 }
 

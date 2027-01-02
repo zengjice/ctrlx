@@ -72,6 +72,7 @@ For scripting, most `--json` results are `{id, ok, result}`; check exit status a
 - [Installed plugin inspection, trust, updates and removal](references/plugins.md).
 - [Version/Host diagnostics, Agent plugins, current Agent and Fork](references/diagnostics-and-agents.md).
 - [Reading collaboration attachments and requesting completion](references/workflows.md#agent-collaboration).
+- [Persistent Agent & Workflow schedules (timers)](references/schedules.md).
 - [Direct socket requests and response fields](references/api-reference.md).
 
 Do not read all references for a simple command. For a new sidecar, use `create-agent-plugin` if available.

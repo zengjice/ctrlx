@@ -555,6 +555,7 @@
         private var hasPendingExternalNavigation: Bool {
             pushService.pendingDeepLink != nil
                 || pushService.pendingWorkflow != nil
+                || pushService.pendingSchedule != nil
                 || pushService.pendingDashboard
         }
 
@@ -567,23 +568,27 @@
                 hasPendingExternalNavigation: hasPendingExternalNavigation,
                 onOpenSettings: {
                     pushService.pendingWorkflow = nil
+                    pushService.pendingSchedule = nil
                     _ = pushService.consumePendingDeepLink()
                     showingSettings = true
                 },
                 onOpenDashboard: {
                     pushService.pendingWorkflow = nil
+                    pushService.pendingSchedule = nil
                     _ = pushService.consumePendingDeepLink()
                     showingDashboard = true
                 },
                 onOpenAttention: openAttention,
                 onOpenWorkflows: {
                     pushService.pendingWorkflow = nil
+                    pushService.pendingSchedule = nil
                     _ = pushService.consumePendingDeepLink()
                     openWorkflowsDirectly()
                 },
                 onOpenWorkflowSession: { openWorkspaceDestination($0) },
                 onOpenOrbie: { host in
                     pushService.pendingWorkflow = nil
+                    pushService.pendingSchedule = nil
                     _ = pushService.consumePendingDeepLink()
                     orbieChat = .init(pairID: host.id)
                 }
@@ -615,6 +620,7 @@
                     openDashboardNotification()
                 }
                 openWorkflowNotification()
+                openScheduleNotification()
                 completeNotificationSheetDismissal()
             }) { destination in
                 orbieChatSheet(for: destination)
@@ -645,6 +651,7 @@
                     openDashboardNotification()
                 }
                 openWorkflowNotification()
+                openScheduleNotification()
                 completeNotificationSheetDismissal()
             }) {
                 NavigationStack {
@@ -664,6 +671,7 @@
                     selectedTab = .rooms
                 }
                 openWorkflowNotification()
+                openScheduleNotification()
                 completeNotificationSheetDismissal()
             }) {
                 IOSDashboardView { host, session in
@@ -677,6 +685,7 @@
                     openDashboardNotification()
                 }
                 openWorkflowNotification()
+                openScheduleNotification()
                 openPendingWorkflowHost()
                 completeNotificationSheetDismissal()
             }) {
@@ -721,6 +730,7 @@
                     openDashboardNotification()
                 }
                 openWorkflowNotification()
+                openScheduleNotification()
                 completeNotificationSheetDismissal()
             }) {
                 IOSWorkflowsView(
@@ -758,6 +768,7 @@
                 }
             }
             .task(id: pushService.pendingWorkflow) { openWorkflowNotification() }
+            .task(id: pushService.pendingSchedule) { openScheduleNotification() }
             .onChange(of: pushService.pendingDashboard) { _, pending in
                 if pending {
                     openDashboardNotification()
@@ -829,6 +840,7 @@
 
         private func openWorkflowNotification() {
             guard let pending = pushService.pendingWorkflow else { return }
+            pushService.pendingSchedule = nil
             let pairedHostIDs = Set(settings.pairedHosts.map(\.id))
             guard pairedHostIDs.contains(pending.pairID) else {
                 pushService.pendingWorkflow = nil
@@ -890,7 +902,72 @@
             }
         }
 
+        private func openScheduleNotification() {
+            guard let pending = pushService.pendingSchedule else { return }
+            pushService.pendingWorkflow = nil
+            let pairedHostIDs = Set(settings.pairedHosts.map(\.id))
+            guard pairedHostIDs.contains(pending.pairID) else {
+                pushService.pendingSchedule = nil
+                notificationNavigationIssue = "This notification's Host is no longer paired."
+                return
+            }
+            pendingWorkflowHostRoute = nil
+            pendingOrbieChat = nil
+            orbieSessionDestination = nil
+            pendingOrbieWorkflowLaunch = nil
+            _ = pushService.consumePendingDeepLink()
+            workflowDestination = nil
+            pendingWorkflowTabRoute = nil
+            dashboardDestination = nil
+            if orbieChat != nil {
+                notificationSheetIsDismissing = true
+                orbieChat = nil
+                return
+            }
+            if showingSettings {
+                notificationSheetIsDismissing = true
+                showingSettings = false
+                return
+            }
+            if showingDashboard {
+                notificationSheetIsDismissing = true
+                showingDashboard = false
+                return
+            }
+            if showingAttention {
+                notificationSheetIsDismissing = true
+                showingAttention = false
+                return
+            }
+            let outcome = IOSWorkflowTabRouting.routeScheduleNotification(
+                target: pending.target,
+                pairID: pending.pairID,
+                pairedHostIDs: pairedHostIDs,
+                mainNavigation: workflowNavigation,
+                agentSheetNavigation: agentSheetWorkflowNavigation
+            )
+            if outcome.replacesQueuedExternalAction {
+                queuedAgentSheetExternalAction = nil
+            }
+            if outcome.consumePending {
+                pushService.pendingSchedule = nil
+            }
+            if outcome.dismissAgentSheet {
+                notificationSheetIsDismissing = true
+                agentSheetWorkflowNavigation.isPresented = false
+                return
+            }
+            if let issue = outcome.issue {
+                notificationNavigationIssue = issue
+                return
+            }
+            if let tab = outcome.tab {
+                selectedTab = tab
+            }
+        }
+
         private func openDashboardNotification() {
+            pushService.pendingSchedule = nil
             pendingWorkflowHostRoute = nil
             pendingOrbieChat = nil
             orbieSessionDestination = nil
@@ -932,6 +1009,7 @@
 
         private func openAttention() {
             pushService.pendingWorkflow = nil
+            pushService.pendingSchedule = nil
             pendingWorkflowHostRoute = nil
             _ = pushService.consumePendingDeepLink()
             let items = IOSPendingAttention.items(

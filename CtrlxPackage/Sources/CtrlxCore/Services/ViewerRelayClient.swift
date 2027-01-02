@@ -203,6 +203,7 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsSharedAgentModelShortcuts = false
     public private(set) var hostSupportsDashboard = false
     public private(set) var hostAgentWorkflowVersion: Int?
+    public private(set) var hostAgentScheduleVersion: Int?
     public private(set) var hostSupportsAcknowledgeCompletedWorkflows = false
     public private(set) var hostSupportsWorkflowDirectoryGuard = false
     public private(set) var hostHomeDirectory: String?
@@ -887,6 +888,8 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to chat with Orbie."))
         case .manageAgentWorkflows where hostAgentWorkflowVersion != AgentWorkflowWire.version:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to manage Agent workflows."))
+        case .manageAgentSchedules where hostAgentScheduleVersion != AgentScheduleWire.version:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to manage Agent schedules."))
         case let .manageAgentWorkflows(spec) where spec.operation.requiresAcknowledgeCompletedCapability && !hostSupportsAcknowledgeCompletedWorkflows:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to mark all completed workflows read."))
         case let .manageAgentWorkflows(spec) where spec.operation.requiresRoomWorkflowCapability && hostRoomWorkflowVersion != AgentWorkflowWire.roomWorkflowVersion:
@@ -1279,6 +1282,8 @@ final public class ViewerRelayClient {
         case let .manageOrbieChat(spec):
             return (try? await sendCommand(spec, paneId: paneId).get())?.success == true
         case let .manageAgentWorkflows(spec):
+            return (try? await sendCommand(spec, paneId: "").get())?.success == true
+        case let .manageAgentSchedules(spec):
             return (try? await sendCommand(spec, paneId: "").get())?.success == true
         case let .manageWorkspaceRooms(spec):
             return (try? await sendCommand(spec, paneId: "").get())?.success == true
@@ -1953,6 +1958,7 @@ final public class ViewerRelayClient {
             hostSupportsSharedAgentModelShortcuts = sessionState.agentModelShortcuts != nil
             hostSupportsDashboard = sessionState.supportsDashboard == true
             hostAgentWorkflowVersion = sessionState.agentWorkflowVersion
+            hostAgentScheduleVersion = sessionState.agentScheduleVersion
             hostSupportsAcknowledgeCompletedWorkflows = sessionState.supportsAcknowledgeCompletedWorkflows == true
             hostSupportsWorkflowDirectoryGuard = sessionState.supportsWorkflowDirectoryGuard == true
             let trimmedHome = sessionState.homeDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2807,6 +2813,7 @@ final public class ViewerRelayClient {
         hostSupportsSharedAgentModelShortcuts = false
         hostSupportsDashboard = false
         hostAgentWorkflowVersion = nil
+        hostAgentScheduleVersion = nil
         hostSupportsAcknowledgeCompletedWorkflows = false
         hostSupportsWorkflowDirectoryGuard = false
         hostHomeDirectory = nil

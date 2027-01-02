@@ -1523,6 +1523,7 @@ public enum CommandType: Codable, Sendable, Equatable {
     /// Install the Host's verified CtrlX app update.
     case installCtrlXAppUpdate(InstallCtrlXAppUpdate)
     case manageAgentWorkflows(ManageAgentWorkflows)
+    case manageAgentSchedules(ManageAgentSchedules)
     case manageWorkspaceRooms(ManageWorkspaceRooms)
     case manageOrbieChat(ManageOrbieChat)
     case manageAgentChat(ManageAgentChat)
@@ -1815,6 +1816,7 @@ public extension CommandType {
              .checkCtrlXAppUpdate,
              .installCtrlXAppUpdate,
              .manageAgentWorkflows,
+             .manageAgentSchedules,
              .manageWorkspaceRooms,
              .manageRoomNotes,
              .manageArchivedAgents,
@@ -1962,6 +1964,7 @@ public struct CommandResponseMessage: Codable, Sendable {
     /// Host-owned CtrlX app update state, when this command changed it.
     public let ctrlXAppUpdate: CtrlXAppUpdateState?
     public let agentWorkflow: AgentWorkflowResponse?
+    public let agentSchedule: AgentScheduleResponse?
     public let workspaceRooms: WorkspaceRoomsResponse?
     public let orbieChat: OrbieChatResponse?
     public let agentChat: AgentChatResponse?
@@ -2011,6 +2014,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         dashboard: DashboardSnapshot? = nil,
         ctrlXAppUpdate: CtrlXAppUpdateState? = nil,
         agentWorkflow: AgentWorkflowResponse? = nil,
+        agentSchedule: AgentScheduleResponse? = nil,
         workspaceRooms: WorkspaceRoomsResponse? = nil,
         orbieChat: OrbieChatResponse? = nil,
         agentChat: AgentChatResponse? = nil,
@@ -2057,6 +2061,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         self.dashboard = dashboard
         self.ctrlXAppUpdate = ctrlXAppUpdate
         self.agentWorkflow = agentWorkflow
+        self.agentSchedule = agentSchedule
         self.workspaceRooms = workspaceRooms
         self.orbieChat = orbieChat
         self.agentChat = agentChat

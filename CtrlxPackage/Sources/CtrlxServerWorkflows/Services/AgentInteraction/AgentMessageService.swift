@@ -2,6 +2,7 @@ import CtrlxServerCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Foundation
+import os.lock
 
 /// Ordinary Agent messages share the workflow writer and native reply verifier.
 /// No graph, node, run, step-completion command or automatic replay lives here.
@@ -30,6 +31,11 @@ package actor AgentMessageService {
     private var activityRecoveries: Set<UUID> = []
     private var reportedActivityRecoveryErrors: Set<UUID> = []
     private var stopped = false
+    private nonisolated let stoppedFlag = OSAllocatedUnfairLock(initialState: false)
+
+    package nonisolated var isShuttingDown: Bool {
+        stoppedFlag.withLock { $0 }
+    }
 
     package init(
         store: AgentMessageStore,
@@ -294,9 +300,17 @@ package actor AgentMessageService {
         try await send(message, useNativeChat: true, validate: validate)
     }
 
-    package func send(_ message: AgentMessage, inputClaim: AgentWorkflowInputGate.Claim? = nil, useNativeChat: Bool = false, validate: (@Sendable () async throws -> Void)? = nil) async throws {
+    package func send(
+        _ message: AgentMessage,
+        inputClaim: AgentWorkflowInputGate.Claim? = nil,
+        useNativeChat: Bool = false,
+        validate: (@Sendable () async throws -> Void)? = nil,
+        beforeLaunch: (@MainActor @Sendable () throws -> Void)? = nil,
+        onPreWriteBusy: (@Sendable (String) -> Void)? = nil
+    ) async throws {
         guard !stopped else { throw AgentWorkflowError("Agent messaging is shutting down.") }
         if let issue = try await occupied(message.agentID) {
+            onPreWriteBusy?(issue)
             throw AgentWorkflowError(issue)
         }
         try await AgentInputWriter.validate(message.prompt, instance: message.instance)
@@ -325,11 +339,21 @@ package actor AgentMessageService {
                 throw AgentMessageStore.WriteRevokedError()
             }
             do {
-                let authorize: @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization = { [occupied, store] in
+                let authorize: @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization = { [occupied, store, stoppedFlag] in
+                    guard !stoppedFlag.withLock({ $0 }) else {
+                        throw AgentWorkflowError("Agent messaging is shutting down.")
+                    }
                     if let issue = try await occupied(message.agentID) {
+                        onPreWriteBusy?(issue)
                         throw AgentWorkflowError(issue)
                     }
                     return try await store.authorize(message.id)
+                }
+                let guardedBeforeLaunch: @MainActor @Sendable () throws -> Void = { [stoppedFlag] in
+                    guard !stoppedFlag.withLock({ $0 }) else {
+                        throw AgentWorkflowError("Agent messaging is shutting down.")
+                    }
+                    try beforeLaunch?()
                 }
                 let combinedValidate: (@Sendable () async throws -> Void)?
                 if let expectedParent = message.followUpTo {
@@ -354,7 +378,8 @@ package actor AgentMessageService {
                     inputClaim: inputClaim,
                     checkingWorkflowAgent: message.agentID,
                     authorize: authorize,
-                    validate: combinedValidate
+                    validate: combinedValidate,
+                    beforeLaunch: guardedBeforeLaunch
                 ) : false
                 if !native {
                     try await writer.write(
@@ -365,7 +390,8 @@ package actor AgentMessageService {
                         chatFollowUp: message.chatDelivery == .followUp,
                         checkingWorkflowAgent: message.agentID,
                         authorize: authorize,
-                        validate: combinedValidate
+                        validate: combinedValidate,
+                        beforeLaunch: guardedBeforeLaunch
                     )
                 }
                 writer.gate.recordHumanInteraction(paneID: message.instance.paneID, notifyHandler: onHumanTakeover == nil)
@@ -397,6 +423,12 @@ package actor AgentMessageService {
                     }
                 }
             } catch let error as AgentWorkflowInputNotWritten {
+                if !stoppedFlag.withLock({ $0 }),
+                   error.isTransientBusy
+                    || error.localizedDescription == AgentWorkflowInputGate.workflowReservedMessage
+                    || writer.gate.isWorkflowReserved(message.agentID) {
+                    onPreWriteBusy?(error.localizedDescription)
+                }
                 try await store.update(message.id) {
                     guard $0.status == .writing || $0.status == .pending else { return }
                     $0.status = .failed
@@ -693,6 +725,7 @@ package actor AgentMessageService {
 
     package func shutdown() async {
         stopped = true
+        stoppedFlag.withLock { $0 = true }
         let work = events.values.map(\.task) + Array(acknowledgements.values) + Array(completions.values)
         events.removeAll()
         acknowledgements.removeAll()

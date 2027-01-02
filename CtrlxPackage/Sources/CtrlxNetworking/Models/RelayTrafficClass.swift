@@ -82,7 +82,7 @@ public extension WebSocketMessage {
                 .background
             } else if case .searchResults = response.archivedAgents {
                 .background
-            } else if response.dashboard != nil || response.orbieChat != nil || response.agentChat != nil || response.agentWorkflow != nil {
+            } else if response.dashboard != nil || response.orbieChat != nil || response.agentChat != nil || response.agentWorkflow != nil || response.agentSchedule != nil {
                 .background
             } else {
                 .interactive
@@ -107,6 +107,8 @@ public extension WebSocketMessage {
                 case .uploadAttachment: .background
                 default: request.operation.isMutation ? .interactive : .background
                 }
+            case let .manageAgentSchedules(request):
+                request.operation.isMutation ? .interactive : .background
             case let .manageArchivedAgents(request): request.operation.isMutation ? .interactive : .background
             case let .manageWorkspaceRooms(request): request.operation.isMutation ? .interactive : .background
             default: .interactive
@@ -135,6 +137,9 @@ public extension WebSocketMessage {
                 }
                 return RelayTrafficClass.state.priority
             }
+            if response.agentSchedule != nil {
+                return RelayTrafficClass.state.priority
+            }
             return trafficClass.priority
         case let .command(command):
             if case let .browseFiles(spec) = command.command {
@@ -156,6 +161,11 @@ public extension WebSocketMessage {
                         ? RelayTrafficClass.interactive.priority
                         : RelayTrafficClass.state.priority
                 }
+            }
+            if case let .manageAgentSchedules(spec) = command.command {
+                return spec.operation.isMutation
+                    ? RelayTrafficClass.interactive.priority
+                    : RelayTrafficClass.state.priority
             }
             return trafficClass.priority
         default:
@@ -211,6 +221,10 @@ public extension WebSocketMessage {
                         ? "commands"
                         : "read:" + command.id.uuidString
                 }
+            case let .manageAgentSchedules(request):
+                request.operation.isMutation
+                    ? "schedules"
+                    : "read:" + command.id.uuidString
             case let .manageWorkspaceRooms(request):
                 request.operation.isMutation
                     ? "rooms"

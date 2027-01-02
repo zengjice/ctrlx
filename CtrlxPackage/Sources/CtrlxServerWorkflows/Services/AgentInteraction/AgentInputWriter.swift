@@ -39,7 +39,8 @@ final package class AgentInputWriter {
         inputClaim: AgentWorkflowInputGate.Claim? = nil,
         checkingWorkflowAgent: AgentID? = nil,
         authorize: @escaping @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization,
-        validate: (@Sendable () async throws -> Void)? = nil
+        validate: (@Sendable () async throws -> Void)? = nil,
+        beforeLaunch: (@MainActor @Sendable () throws -> Void)? = nil
     ) async throws -> Bool {
         guard instance.pluginID == "codex", let inspectNativeChat, let submitNativeChat else { return false }
         let claim = nativeChatGate.claim(paneID: instance.paneID)
@@ -47,12 +48,18 @@ final package class AgentInputWriter {
         func verify(_ live: AgentWorkflowInstance) throws {
             guard
                 live.matchesBinding(instance), live.workingDirectory == instance.workingDirectory,
-                live.capabilityIssue == nil, live.inputIssue == nil else {
-                throw AgentWorkflowError(live.inputIssue ?? "The Agent changed or is waiting for a native question or approval. Nothing was sent.")
+                live.capabilityIssue == nil else {
+                throw AgentWorkflowError("The Agent changed or is waiting for a native question or approval. Nothing was sent.")
+            }
+            if let inputIssue = live.inputIssue {
+                throw AgentWorkflowInputNotWritten(reason: inputIssue, isTransientBusy: true)
             }
             let expectedReady = chatFollowUp ? (live.readiness == .busy) : (live.readiness == .ready)
             guard expectedReady else {
-                throw AgentWorkflowError(chatFollowUp ? "The Agent is no longer working. Refresh before sending." : "The Agent became busy before this message was sent. Nothing was sent.")
+                throw AgentWorkflowInputNotWritten(
+                    reason: chatFollowUp ? "The Agent is no longer working. Refresh before sending." : "The Agent became busy before this message was sent. Nothing was sent.",
+                    isTransientBusy: true
+                )
             }
         }
         do {
@@ -76,9 +83,11 @@ final package class AgentInputWriter {
                     try Task.checkCancellation()
                     if let inputClaim {
                         try self.gate.perform(inputClaim, checkingWorkflowAgent: checkingWorkflowAgent) {
+                            try beforeLaunch?()
                             try authorization.perform(launch)
                         }
                     } else {
+                        try beforeLaunch?()
                         try authorization.perform(launch)
                     }
                     committed = true
@@ -88,7 +97,11 @@ final package class AgentInputWriter {
             throw error
         } catch {
             if !committed {
-                throw AgentWorkflowInputNotWritten(reason: error.localizedDescription)
+                let transient = error.localizedDescription == AgentWorkflowInputGate.workflowReservedMessage
+                    || error.localizedDescription == AgentWorkflowInputGate.terminalInputChangedMessage
+                    || error.localizedDescription == AgentWorkflowInputGate.terminalInputChangedBeforeSubmissionMessage
+                    || error is AgentRestartError
+                throw AgentWorkflowInputNotWritten(reason: error.localizedDescription, isTransientBusy: transient)
             }
             throw error
         }
@@ -133,8 +146,14 @@ final package class AgentInputWriter {
                     reinspect = self.inspect
                     live = try await self.inspect(instance)
                 }
-                guard live.matchesBinding(instance), live.paneID == claim.paneID, live.workingDirectory == instance.workingDirectory, live.capabilityIssue == nil, live.readiness == .ready else {
+                guard live.matchesBinding(instance), live.paneID == claim.paneID, live.workingDirectory == instance.workingDirectory, live.capabilityIssue == nil else {
                     throw AgentWorkflowError("The Agent changed, its folder changed, or its input is no longer empty. Nothing was sent.")
+                }
+                guard live.readiness == .ready else {
+                    throw AgentWorkflowInputNotWritten(
+                        reason: "The Agent changed, its folder changed, or its input is no longer empty. Nothing was sent.",
+                        isTransientBusy: true
+                    )
                 }
                 let authorization = try await authorize()
                 guard authorization.approval?.matches(live) != false else {
@@ -143,8 +162,14 @@ final package class AgentInputWriter {
                 if let validate {
                     try await validate()
                     let current = try await reinspect(instance)
-                    guard current.matchesBinding(instance), current.paneID == claim.paneID, current.workingDirectory == instance.workingDirectory, current.capabilityIssue == nil, current.readiness == .ready else {
+                    guard current.matchesBinding(instance), current.paneID == claim.paneID, current.workingDirectory == instance.workingDirectory, current.capabilityIssue == nil else {
                         throw AgentWorkflowError("The Agent changed while validating the handoff. Nothing was sent.")
+                    }
+                    guard current.readiness == .ready else {
+                        throw AgentWorkflowInputNotWritten(
+                            reason: "The Agent changed while validating the handoff. Nothing was sent.",
+                            isTransientBusy: true
+                        )
                     }
                 }
                 // Protect explicit step model settings from out-of-band native switches
@@ -165,8 +190,14 @@ final package class AgentInputWriter {
                 if configure != nil || authorization.validateBeforeSubmit != nil {
                     try await authorization.validateBeforeSubmit?()
                     let current = try await self.inspect(instance)
-                    guard authorization.approval?.matches(current) != false, current.matchesBinding(instance), current.paneID == claim.paneID, current.workingDirectory == instance.workingDirectory, current.capabilityIssue == nil, current.readiness == .ready else {
+                    guard authorization.approval?.matches(current) != false, current.matchesBinding(instance), current.paneID == claim.paneID, current.workingDirectory == instance.workingDirectory, current.capabilityIssue == nil else {
                         throw AgentWorkflowError("The Agent changed, its folder changed, or its input is no longer empty. Nothing was sent.")
+                    }
+                    guard current.readiness == .ready else {
+                        throw AgentWorkflowInputNotWritten(
+                            reason: "The Agent changed, its folder changed, or its input is no longer empty. Nothing was sent.",
+                            isTransientBusy: true
+                        )
                     }
                 }
                 try Task.checkCancellation()
@@ -196,12 +227,21 @@ final package class AgentInputWriter {
                 throw AgentWorkflowTranscriptChangedBeforeLaunch()
             }
             throw AgentWorkflowError("The Agent's native transcript changed while preparing input. Check the draft; nothing will be resent.")
+        } catch let error as AgentWorkflowInputNotWritten {
+            if !committed {
+                throw error
+            }
+            if !images.isEmpty {
+                throw AgentWorkflowError(error.localizedDescription)
+            }
+            throw error
         } catch {
             if !committed {
-                throw AgentWorkflowInputNotWritten(reason: error.localizedDescription)
-            }
-            if !images.isEmpty, error is AgentWorkflowInputNotWritten {
-                throw AgentWorkflowError(error.localizedDescription)
+                let transient = error.localizedDescription == AgentWorkflowInputGate.workflowReservedMessage
+                    || error.localizedDescription == AgentWorkflowInputGate.terminalInputChangedMessage
+                    || error.localizedDescription == AgentWorkflowInputGate.terminalInputChangedBeforeSubmissionMessage
+                    || error is AgentRestartError
+                throw AgentWorkflowInputNotWritten(reason: error.localizedDescription, isTransientBusy: transient)
             }
             throw error
         }

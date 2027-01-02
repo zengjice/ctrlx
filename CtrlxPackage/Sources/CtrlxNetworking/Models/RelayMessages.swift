@@ -163,6 +163,7 @@ public struct SessionStateMessage: Codable, Sendable {
     public let agentModelShortcuts: [UUID: AgentModelShortcutPreferences]?
     public let supportsDashboard: Bool?
     public let agentWorkflowVersion: Int?
+    public let agentScheduleVersion: Int?
     public let orbieChatVersion: Int?
     public let agentChatVersion: Int?
     public let orbieChatTargets: [OrbieChatTarget]?
@@ -305,6 +306,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case agentModelShortcuts
         case supportsDashboard
         case agentWorkflowVersion
+        case agentScheduleVersion
         case orbieChatVersion
         case agentChatVersion
         case orbieChatTargets
@@ -391,6 +393,7 @@ public struct SessionStateMessage: Codable, Sendable {
         agentModelShortcuts: [UUID: AgentModelShortcutPreferences]? = nil,
         supportsDashboard: Bool? = nil,
         agentWorkflowVersion: Int? = nil,
+        agentScheduleVersion: Int? = nil,
         orbieChatVersion: Int? = nil,
         agentChatVersion: Int? = nil,
         orbieChatTargets: [OrbieChatTarget]? = nil,
@@ -516,6 +519,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.agentModelShortcuts = agentModelShortcuts
         self.supportsDashboard = supportsDashboard
         self.agentWorkflowVersion = agentWorkflowVersion
+        self.agentScheduleVersion = agentScheduleVersion
         self.orbieChatVersion = orbieChatVersion
         self.agentChatVersion = agentChatVersion
         self.orbieChatTargets = orbieChatTargets
@@ -763,6 +767,7 @@ public struct SessionStateMessage: Codable, Sendable {
             agentModelShortcuts: agentModelShortcuts,
             supportsDashboard: supportsDashboard,
             agentWorkflowVersion: agentWorkflowVersion,
+            agentScheduleVersion: agentScheduleVersion,
             orbieChatVersion: orbieChatVersion,
             agentChatVersion: agentChatVersion,
             orbieChatTargets: orbieChatTargets,

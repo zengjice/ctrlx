@@ -213,7 +213,7 @@ extension TmuxService {
     ) async throws {
         var capture = try await captureWorkflowTerminal(instance, composer: composer)
         guard AgentWorkflowComposerInspection.readiness(capture, composer: composer, requireIdleFooter: requireIdleFooter) == .ready else {
-            throw AgentWorkflowError("The terminal input changed before submission. Nothing was sent.")
+            throw AgentWorkflowError(AgentWorkflowInputGate.terminalInputChangedBeforeSubmissionMessage)
         }
         var imageNumbers: [Int] = []
         for (index, image) in images.enumerated() {
@@ -267,7 +267,10 @@ extension TmuxService {
         let commands = try AgentWorkflowTmuxSubmission.commands(instance: instance, file: file, capture: capture)
         let result = try await runWorkspaceCommand(commands, target: instance.paneID, identity: instance.workspacePane, launch: launch)
         guard result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) != AgentWorkflowTmuxSubmission.rejection else {
-            throw AgentWorkflowInputNotWritten(reason: "The foreground Agent or terminal input mode changed. Nothing was sent.")
+            throw AgentWorkflowInputNotWritten(
+                reason: "The foreground Agent or terminal input mode changed. Nothing was sent.",
+                isTransientBusy: true
+            )
         }
     }
 }
