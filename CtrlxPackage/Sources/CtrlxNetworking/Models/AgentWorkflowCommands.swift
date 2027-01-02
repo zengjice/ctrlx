@@ -1143,6 +1143,7 @@ public struct RemoteWorkflowInvocationSnapshot: Codable, Equatable, Sendable {
     public let resultTotalBytes: Int?
     public let inputNotWritten: Bool
     public let retryDeferred: Bool
+    public let retryDeferredReadiness: AgentWorkflowReadiness?
 
     public init(
         runID: UUID,
@@ -1160,7 +1161,8 @@ public struct RemoteWorkflowInvocationSnapshot: Codable, Equatable, Sendable {
         resultCompletedAt: Date? = nil,
         resultTotalBytes: Int? = nil,
         inputNotWritten: Bool = false,
-        retryDeferred: Bool = false
+        retryDeferred: Bool = false,
+        retryDeferredReadiness: AgentWorkflowReadiness? = nil
     ) {
         self.runID = runID
         self.invocationID = invocationID
@@ -1178,6 +1180,7 @@ public struct RemoteWorkflowInvocationSnapshot: Codable, Equatable, Sendable {
         self.resultTotalBytes = resultTotalBytes
         self.inputNotWritten = inputNotWritten
         self.retryDeferred = retryDeferred
+        self.retryDeferredReadiness = retryDeferredReadiness
     }
 }
 

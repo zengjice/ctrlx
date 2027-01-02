@@ -384,6 +384,12 @@ package enum AgentWorkflowComposerInspection {
         instance.inputIssue = inspection.issue
     }
 
+    package static let copyModeIssue = "The terminal is in tmux copy mode. Exit copy mode in the Agent tab, then try again."
+
+    package static func isCopyModeIssue(_ issue: String?) -> Bool {
+        issue == Self.copyModeIssue
+    }
+
     package static func inspect(
         _ capture: AgentWorkflowTerminalCapture,
         composer: AgentWorkflowComposer,
@@ -392,7 +398,7 @@ package enum AgentWorkflowComposerInspection {
         requireIdleFooter: Bool = false
     ) -> Result {
         if capture.inCopyMode {
-            return .init(readiness: .unavailable, issue: "The terminal is in tmux copy mode. Exit copy mode in the Agent tab, then try again.")
+            return .init(readiness: .unavailable, issue: Self.copyModeIssue)
         }
         guard capture.bracketedPaste == true || (allowUnknownBracketedPaste && capture.bracketedPaste == nil) else {
             return .init(readiness: .unavailable, issue: "The Agent's paste mode could not be verified. Finish startup in its terminal, then try again.")
@@ -597,7 +603,7 @@ package enum AgentWorkflowComposerInspection {
             for column in capture.cursorX..<(capture.cursorX + placeholder.count) {
                 guard column < capture.width, cells[column].attribute.style.contains(.dim) else { return .init(readiness: .draft, issue: nil) }
             }
-            switch Self.startupScreenState(composer: composer, before: row, text: text) {
+            switch Self.startupScreenState(composer: composer, before: row, height: capture.height, text: text, isRule: isRule) {
             case .busy:
                 return .init(readiness: .unavailable, issue: "The Agent is still starting up. Wait for startup to finish and try again.")
             case .splashSkeleton:
@@ -748,10 +754,24 @@ package enum AgentWorkflowComposerInspection {
         case splashSkeleton
     }
 
+    private static func isBrailleSplashArt(_ trimmed: String) -> Bool {
+        var hasBraille = false
+        for scalar in trimmed.unicodeScalars {
+            if (0x2800...0x28FF).contains(scalar.value) {
+                hasBraille = true
+            } else if scalar != " " {
+                return false
+            }
+        }
+        return hasBraille
+    }
+
     private static func startupScreenState(
         composer: AgentWorkflowComposer,
         before row: Int,
-        text: (Int) -> String
+        height: Int,
+        text: (Int) -> String,
+        isRule: (Int) -> Bool
     ) -> StartupScreenState {
         guard
             let bannerPrefix = composer.startupBannerPrefix,
@@ -772,6 +792,7 @@ package enum AgentWorkflowComposerInspection {
         }
         let busyBodySet = Set(composer.startupBodyBusyLines)
         var sawBusyBody = false
+        var sawTopRule = false
         for index in (bannerRow + 2)..<row {
             let trimmed = text(index).trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty {
@@ -779,10 +800,28 @@ package enum AgentWorkflowComposerInspection {
             }
             if busyBodySet.contains(trimmed) {
                 sawBusyBody = true
+            } else if index == row - 1, isRule(index) {
+                sawTopRule = true
+            } else if Self.isBrailleSplashArt(trimmed) {
+                continue
             } else {
                 return .normal
             }
         }
-        return sawBusyBody ? .busy : .splashSkeleton
+        if sawBusyBody {
+            return .busy
+        }
+        // Codex 0.180+ draws a framed pre-bootstrap splash (`────` above/below the
+        // composer with only `? for shortcuts` underneath) before `thread/start`
+        // finishes and inserts the model/workspace or `← for agents` footer.
+        if sawTopRule, isRule(row + 1) {
+            let footerLines = ((row + 2)..<height)
+                .map { text($0).trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            if footerLines.isEmpty || footerLines == ["? for shortcuts"] {
+                return .busy
+            }
+        }
+        return .splashSkeleton
     }
 }

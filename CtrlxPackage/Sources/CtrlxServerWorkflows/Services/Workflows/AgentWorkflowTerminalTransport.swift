@@ -152,6 +152,12 @@ final package class AgentWorkflowTerminalTransport {
                     }
                 }, { _ in })
             }
+        } catch let error as AgentWorkflowRetryDeferredError {
+            if !written {
+                failure = AgentWorkflowInputNotWritten(reason: error.reason)
+            } else {
+                failure = AgentWorkflowError(error.reason)
+            }
         } catch let error as AgentWorkflowInputNotWritten {
             written = false
             failure = error
@@ -672,6 +678,12 @@ final package class AgentWorkflowTerminalTransport {
                     outcome = .superseded
                 }
             }
+        } catch let error as AgentWorkflowRetryDeferredError {
+            if !written {
+                failure = AgentWorkflowInputNotWritten(reason: error.reason)
+            } else {
+                failure = AgentWorkflowError(error.reason)
+            }
         } catch let error as AgentWorkflowInputNotWritten {
             written = false
             failure = error
@@ -876,7 +888,7 @@ final package class AgentWorkflowTerminalTransport {
             configure = nil
         }
         do {
-            try await writer.write(instance: instance, file: prepared.file, images: prepared.images, claim: prepared.claim, authorize: {
+            try await writer.write(instance: instance, file: prepared.file, images: prepared.images, claim: prepared.claim, deferTransientReadiness: true, authorize: {
                 try beforeSubmit?()
                 try await self.checkInputOwner(instance.agentID)
                 return try await self.store.authorizeWrite(invocation, numberOfWrites: prepared.images.count + 1)

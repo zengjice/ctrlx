@@ -2887,8 +2887,9 @@ package actor AgentWorkflowService {
                 for invocation in initialRun.invocations where invocation.round == initialRun.round && invocation.status == .pending {
                     guard
                         let bound = initialRun.instance(for: invocation),
-                        bound.hostID != store.hostID,
-                        bound.readiness == .unavailable || bound.readiness == .busy else { continue }
+                        bound.hostID != store.hostID else { continue }
+                    let liveReadiness = initialRun.instances.first(where: { $0.agentID == bound.agentID })?.readiness ?? bound.readiness
+                    guard liveReadiness == .unavailable || liveReadiness == .busy else { continue }
                     hostsToRefresh.insert(bound.hostID)
                 }
             }

@@ -21,11 +21,18 @@ package struct AgentWorkflowAutomaticRetrySuppressedError: LocalizedError, Senda
 /// transcript changed after asynchronous preflight validation, before any bytes were sent.
 package struct AgentWorkflowTranscriptChangedBeforeLaunch: Error, Sendable {}
 
-/// Signals that an automatic retry could not confirm a settled transcript before
-/// writing any terminal bytes (for example, a concurrent metadata flush). The run
-/// stays `.running` with its retry invocation `.pending` for the next scheduling cycle.
+/// Signals that delivery could not confirm a settled ready target before writing
+/// any terminal bytes (e.g. a concurrent redraw, metadata flush, or Agent becoming busy).
+/// The run stays `.running` with its invocation `.pending` for the next scheduling cycle.
 package struct AgentWorkflowRetryDeferredError: LocalizedError, Sendable {
     package let reason: String
+    package let readiness: AgentWorkflowReadiness
+
+    package init(reason: String, readiness: AgentWorkflowReadiness = .unavailable) {
+        self.reason = reason
+        self.readiness = readiness
+    }
+
     package var errorDescription: String? {
         reason
     }
@@ -612,8 +619,18 @@ package actor AgentWorkflowRunner {
                 }
                 return
             } catch {
-                clearDeferredRetry(invocationID: invocationID)
-                try await store.update(runID: runID) { $0.waitForAgent(binding, reason: error.localizedDescription) }
+                if activeDeferredRetry(for: invocationID, controlRevision: controlRevision) != nil {
+                    try await handleDeferredDeliveryRetry(
+                        runID: runID,
+                        invocationID: invocationID,
+                        binding: binding,
+                        controlRevision: controlRevision,
+                        reason: error.localizedDescription,
+                        revertWriting: false
+                    )
+                } else {
+                    try await store.update(runID: runID) { $0.waitForAgent(binding, reason: error.localizedDescription) }
+                }
                 return
             }
             if isDeferredRetryExpired(for: invocationID, controlRevision: controlRevision) {
@@ -625,8 +642,19 @@ package actor AgentWorkflowRunner {
                 return
             }
             if live.readiness == .unavailable {
-                clearDeferredRetry(invocationID: invocationID)
-                try await store.update(runID: runID) { $0.waitForAgent(binding, reason: live.capabilityIssue ?? live.inputIssue ?? "Its input is not available yet.") }
+                let reason = live.capabilityIssue ?? live.inputIssue ?? "Its input is not available yet."
+                if activeDeferredRetry(for: invocationID, controlRevision: controlRevision) != nil {
+                    try await handleDeferredDeliveryRetry(
+                        runID: runID,
+                        invocationID: invocationID,
+                        binding: binding,
+                        controlRevision: controlRevision,
+                        reason: reason,
+                        revertWriting: false
+                    )
+                } else {
+                    try await store.update(runID: runID) { $0.waitForAgent(binding, reason: reason) }
+                }
                 return
             }
             if live.readiness == .busy {
@@ -687,14 +715,22 @@ package actor AgentWorkflowRunner {
                 return
             } catch let error as AgentWorkflowRetryDeferredError {
                 if !halted {
-                    try await handleDeferredDeliveryRetry(
-                        runID: runID,
-                        invocationID: invocationID,
-                        binding: binding,
-                        controlRevision: controlRevision,
-                        reason: error.reason,
-                        revertWriting: false
-                    )
+                    if error.readiness == .busy {
+                        clearDeferredRetry(invocationID: invocationID)
+                        busyWaits[runID, default: []].insert(invocationID)
+                        try await store.update(runID: runID) {
+                            $0.waitForAgent(binding, reason: error.reason, readiness: .busy)
+                        }
+                    } else {
+                        try await handleDeferredDeliveryRetry(
+                            runID: runID,
+                            invocationID: invocationID,
+                            binding: binding,
+                            controlRevision: controlRevision,
+                            reason: error.reason,
+                            revertWriting: false
+                        )
+                    }
                 }
                 return
             } catch {
@@ -772,14 +808,27 @@ package actor AgentWorkflowRunner {
                 }
                 return
             } catch let error as AgentWorkflowRetryDeferredError {
-                try await handleDeferredDeliveryRetry(
-                    runID: runID,
-                    invocationID: invocationID,
-                    binding: binding,
-                    controlRevision: controlRevision,
-                    reason: error.reason,
-                    revertWriting: true
-                )
+                if error.readiness == .busy {
+                    clearDeferredRetry(invocationID: invocationID)
+                    busyWaits[runID, default: []].insert(invocationID)
+                    try await store.update(runID: runID) {
+                        try $0.didNotWrite(
+                            invocationID: invocationID,
+                            reason: error.reason,
+                            pauseRun: false,
+                            waitingReadiness: .busy
+                        )
+                    }
+                } else {
+                    try await handleDeferredDeliveryRetry(
+                        runID: runID,
+                        invocationID: invocationID,
+                        binding: binding,
+                        controlRevision: controlRevision,
+                        reason: error.reason,
+                        revertWriting: true
+                    )
+                }
                 return
             } catch let error as AgentWorkflowInputNotWritten {
                 clearDeferredRetry(invocationID: invocationID)

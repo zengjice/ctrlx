@@ -5316,6 +5316,338 @@ struct SharedStartupAutomationTests {
             #expect(provisioned.instance.processID == 700)
         }
     }
+
+    // MARK: - Codex 0.180+ pre-bootstrap, initialUnbound & prompt monitor regressions (TC4, TC8, TC12)
+
+    private func codex0180StartupScreen(
+        statusLine: String,
+        bootstrapped: Bool
+    ) -> AgentWorkflowTerminalCapture {
+        let width = 120
+        let height = 40
+        let rule = "\u{1b}[38;2;128;128;128m" + String(repeating: "─", count: width) + "\u{1b}[39m"
+        var rows = Array(repeating: "", count: height)
+        rows[1] = "  \u{1b}[38;2;28;100;200;49m>_ \u{1b}[1m\u{1b}[39;49mOpenAI Codex\u{1b}[22m\u{1b}[2m (v0.180.1)\u{1b}[0m"
+        rows[2] = "     \u{1b}[2m\(statusLine)\u{1b}[0m"
+        let brailleLine = "                                          ⣿⣶⣤⣀⠀⠀⠀⣀⣤⣶⣿"
+        for idx in 11...27 {
+            rows[idx] = brailleLine
+        }
+        let promptRow = bootstrapped ? 36 : 37
+        rows[promptRow - 1] = rule
+        rows[promptRow] = "\u{1b}[1m\u{1b}[39m›\u{1b}[0m \u{1b}[2mAsk Codex to do anything\u{1b}[0m"
+        rows[promptRow + 1] = rule
+        if bootstrapped {
+            rows[38] = "\u{1b}[39m  \u{1b}[38;2;246;226;183mGPT-6.3 Astra default fast\u{1b}[39m · \u{1b}[38;2;171;223;167m\(statusLine)\u{1b}[39m"
+            rows[39] = "  \u{1b}[1m←\u{1b}[0m for agents · \u{1b}[1m?\u{1b}[0m for shortcuts                                                               ⚠ \u{1b}[38;2;196;167;103m1 warning\u{1b}[39m · \u{1b}[1mf2\u{1b}[0m to view"
+        } else {
+            rows[39] = "  ? for shortcuts"
+        }
+        return .init(
+            ansi: rows.joined(separator: "\n") + "\n",
+            width: width,
+            height: height,
+            cursorX: 2,
+            cursorY: promptRow,
+            cursorVisible: true,
+            bracketedPaste: true,
+            inCopyMode: false,
+            foregroundCommand: "codex"
+        )
+    }
+
+    @Test("TC4/TC12: Codex 0.180+ readiness waits through F1 pre-bootstrap and F2 initialUnbound beyond 1.5s, settles on F5 verified, and does not block non-native-chat first unbound")
+    func codex0180ReadinessWaitsThroughPreBootstrapAndInitialUnboundPast1500ms() async throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-codex0180-tc4-\(UUID())")
+        let project = root.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let workspace = WorkspacePaneIdentity(serverID: "1:500", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let codexCore = CodexPluginCore()
+        let f1 = codex0180StartupScreen(statusLine: project.path, bootstrapped: false)
+        let f5 = codex0180StartupScreen(statusLine: project.path, bootstrapped: true)
+        let legacyBlank = codexStartupScreen(statusLine: project.path)
+
+        let activeScreen = LockIsolated<AgentWorkflowTerminalCapture>(f1)
+        let nativeBinding = LockIsolated<CodexNativeChatBinding?>(
+            CodexNativeChatBinding(
+                runtimeID: "rt-700",
+                serverPID: 701,
+                serverRuntimeID: "rt-701",
+                socketPath: "/tmp/fake-control.sock",
+                tuiSocketPath: "/tmp/fake-tui.sock",
+                conversationID: nil,
+                selectionState: .initial,
+                hasHadConversation: false,
+                selectionEpoch: 0
+            )
+        )
+
+        let instance = AgentWorkflowInstance(
+            id: UUID(),
+            hostID: hostID,
+            pluginID: "codex",
+            processID: 700,
+            processRuntimeID: "rt-700",
+            workspacePane: workspace,
+            paneID: "%12",
+            conversationID: "",
+            displayName: "Bugfix · codex",
+            workingDirectory: project.path,
+            capabilities: codexCore.workflowCapabilities,
+            readiness: .unavailable
+        )
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[CodexNativeChatClient.self].bindingAtLaunch = { pid, rt in
+                guard pid == 700, rt == "rt-700" else { return nil }
+                return nativeBinding.value
+            }
+            $0[AgentSessionIdentityClient.self].runtimeID = { pid in pid == "700" ? "rt-700" : nil }
+            $0[ProcessRunner.self].run = { _, arguments, _, _ in
+                if arguments.joined(separator: " ").contains("capture-pane") {
+                    let s = activeScreen.value
+                    let meta = "\(s.width)\u{1f}\(s.height)\u{1f}\(s.cursorX)\u{1f}\(s.cursorY)\u{1f}\(s.cursorVisible ? "1" : "0")\u{1f}\(s.bracketedPaste == true ? "1" : "0")\u{1f}\(s.inCopyMode ? "1" : "0")\u{1f}\(s.foregroundCommand)\n"
+                    return ProcessResult(exitCode: 0, stdout: Data((meta + s.ansi).utf8), stderr: Data())
+                }
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            let registry = PluginRegistry()
+            registry.installCoreForTesting("codex", core: codexCore)
+            coordinator.pluginRegistry = registry
+            coordinator.windowManager.updatePaneStates(from: [
+                PaneInfo(
+                    paneId: "%12",
+                    target: "Bugfix:0.0",
+                    sessionName: "Bugfix",
+                    windowIndex: 0,
+                    tmuxWindowId: "@12",
+                    paneIndex: 0,
+                    command: "codex",
+                    currentPath: project.path,
+                    width: 120,
+                    height: 40,
+                    isActive: true,
+                    windowName: "codex",
+                    workspaceIdentity: workspace
+                ),
+            ])
+
+            var tracker = AgentStartupComposerSettleTracker(delay: .milliseconds(1_500))
+            let t0 = ContinuousClock.now
+            let checkpoints: [(Duration, AgentWorkflowTerminalCapture)] = [
+                (.milliseconds(967), f1),
+                (.milliseconds(1_490), f1),
+                (.milliseconds(1_500), f5), // Even if screen already shows F5, F2 initialUnbound still holds back readiness!
+                (.milliseconds(2_470), f5),
+            ]
+            for (offset, screen) in checkpoints {
+                activeScreen.setValue(screen)
+                let detailed = try await coordinator.inspectWorkflowReadinessDetailed(instance)
+                #expect(detailed.instance.readiness == .unavailable)
+                #expect(detailed.instance.capabilityIssue == nil)
+                let waitState = tracker.observeForReadinessWait(
+                    processID: 700,
+                    processRuntimeID: "rt-700",
+                    readiness: detailed.instance.readiness,
+                    isStartupSplashSkeleton: detailed.isStartupSplashSkeleton,
+                    now: t0.advanced(by: offset)
+                )
+                #expect(waitState == .notReady)
+            }
+
+            // Transition native_chat to F5 verified conversationID -> first poll enters settlingSplash, then settles.
+            nativeBinding.setValue(
+                CodexNativeChatBinding(
+                    runtimeID: "rt-700",
+                    serverPID: 701,
+                    serverRuntimeID: "rt-701",
+                    socketPath: "/tmp/fake-control.sock",
+                    tuiSocketPath: "/tmp/fake-tui.sock",
+                    conversationID: UUID().uuidString,
+                    selectionState: .verified,
+                    hasHadConversation: true,
+                    selectionEpoch: 1
+                )
+            )
+            activeScreen.setValue(f5)
+            let verifiedFirst = try await coordinator.inspectWorkflowReadinessDetailed(instance)
+            #expect(verifiedFirst.instance.readiness == .ready)
+            #expect(verifiedFirst.isStartupSplashSkeleton)
+            let settlingState = tracker.observeForReadinessWait(
+                processID: 700,
+                processRuntimeID: "rt-700",
+                readiness: verifiedFirst.instance.readiness,
+                isStartupSplashSkeleton: verifiedFirst.isStartupSplashSkeleton,
+                now: t0.advanced(by: .milliseconds(2_500))
+            )
+            #expect(settlingState == .settlingSplash)
+            let settledState = tracker.observeForReadinessWait(
+                processID: 700,
+                processRuntimeID: "rt-700",
+                readiness: verifiedFirst.instance.readiness,
+                isStartupSplashSkeleton: verifiedFirst.isStartupSplashSkeleton,
+                now: t0.advanced(by: .milliseconds(4_000))
+            )
+            #expect(settledState == .settled)
+
+            // TC12: non-native_chat Codex (no binding) with legacy blank screen still becomes ready without blocking.
+            nativeBinding.setValue(nil)
+            activeScreen.setValue(legacyBlank)
+            let legacyDetailed = try await coordinator.inspectWorkflowReadinessDetailed(instance)
+            #expect(legacyDetailed.instance.readiness == .ready)
+            #expect(legacyDetailed.isStartupSplashSkeleton)
+        }
+    }
+
+    @Test(
+        "TC8: Codex 0.180+ splash keeps AgentPromptMonitor and folder-trust lease alive for Folder access and Hooks review, and rejects revoked lease or replaced process",
+        arguments: ["folder-access-authorized", "hooks-review-authorized", "folder-access-revoked", "process-replaced"]
+    )
+    func codex0180SplashKeepsPromptMonitorAliveForModalsAndGuardsAuthorization(scenario: String) async throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-codex0180-tc8-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let workspace = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let codexCore = CodexPluginCore()
+        let gate = AgentWorkflowInputGate()
+        let claim = gate.claim(paneID: "%7")
+
+        let bindingA = try #require(AgentProcessBinding(
+            paneID: "%7",
+            workspacePane: workspace,
+            detected: .init(path: root.path, pluginID: "codex", processIDs: ["700"]),
+            runtimeID: { _ in "rt-700" }
+        ))
+        let bindingB = try #require(AgentProcessBinding(
+            paneID: "%7",
+            workspacePane: workspace,
+            detected: .init(path: root.path, pluginID: "codex", processIDs: ["701"]),
+            runtimeID: { _ in "rt-701" }
+        ))
+
+        let f1 = codex0180StartupScreen(statusLine: root.path, bootstrapped: false)
+        let f5 = codex0180StartupScreen(statusLine: root.path, bootstrapped: true)
+        let modal: AgentWorkflowTerminalCapture = (scenario == "hooks-review-authorized")
+            ? hookReviewScreen()
+            : codexAsciiTrustScreen(root.path)
+
+        let writeAuth = AgentWorkflowWriteAuthorization(expiresAt: .distantFuture)
+        if scenario == "folder-access-revoked" {
+            writeAuth.revoke()
+        }
+        let lease = AgentPromptFolderTrustLease(
+            deadline: ContinuousClock.now.advanced(by: .seconds(10)),
+            verify: { },
+            writeAuthorization: writeAuth
+        )
+
+        let polls = LockIsolated(0)
+        let sentActions = LockIsolated<[AgentPromptAction]>([])
+        let hookReviewAuthorized = LockIsolated(0)
+
+        let monitor = AgentPromptMonitor(
+            hostID: hostID,
+            gate: gate,
+            timeout: .seconds(3),
+            pollInterval: .milliseconds(15),
+            readyComposerSettleDelay: .milliseconds(120),
+            provider: { $0 == "codex" ? codexCore : nil },
+            capture: { _ in
+                let n = polls.withValue { v -> Int in
+                    v += 1
+                    return v
+                }
+                if scenario == "process-replaced", n >= 2 {
+                    return .init(binding: bindingB, directory: root.path, terminal: modal)
+                }
+                switch n {
+                case 1:
+                    // Real Codex 0.180+ F1 pre-bootstrap screen (must NOT end monitor early!).
+                    return .init(binding: bindingA, directory: root.path, terminal: f1)
+                case 2:
+                    // Real Codex 0.180+ F5 splash (must enter settle window, NOT end immediately!).
+                    return .init(binding: bindingA, directory: root.path, terminal: f5)
+                case 3,
+                     4,
+                     5:
+                    return .init(binding: bindingA, directory: root.path, terminal: modal)
+                default:
+                    return .init(binding: bindingA, directory: root.path, terminal: f5)
+                }
+            },
+            validate: { _ in },
+            authorizeHookReview: { _ in
+                hookReviewAuthorized.withValue { $0 += 1 }
+                return .init(checkWrite: { }, markAttempted: { })
+            },
+            send: { action, _, _, auth, checkWrite in
+                try checkWrite()
+                if let auth {
+                    try auth.perform {
+                        sentActions.withValue { $0.append(action) }
+                    }
+                } else {
+                    sentActions.withValue { $0.append(action) }
+                }
+            },
+            onFailure: { error in
+                if scenario != "folder-access-revoked" {
+                    Issue.record("Unexpected prompt monitor error: \(error)")
+                }
+            }
+        )
+
+        await withDependencies {
+            $0[WorkspaceAgentProcessClient.self].invocation = { pid, rt in
+                guard pid == "700", rt == "rt-700" else {
+                    throw WorkspaceRecoveryError("The Agent process changed while its startup configuration was being recorded.")
+                }
+                return .init(executable: "codex", arguments: [], version: "0.180.1")
+            }
+        } operation: {
+            monitor.start(
+                workspace: workspace,
+                directory: root.path,
+                claim: claim,
+                previousRuntime: nil,
+                pluginID: "codex",
+                folderTrust: .init(
+                    original: nil,
+                    mode: .fresh,
+                    lease: lease,
+                    authorize: { _ in scenario != "folder-access-revoked" },
+                    checkWrite: { _ in }
+                )
+            )
+            await monitor.wait(paneID: "%7")
+        }
+
+        switch scenario {
+        case "folder-access-authorized":
+            #expect(sentActions.value == [.trustFolder])
+            #expect(polls.value >= 4)
+        case "hooks-review-authorized":
+            #expect(sentActions.value == [.skipHookReview])
+            #expect(hookReviewAuthorized.value == 1)
+            #expect(polls.value >= 4)
+        case "folder-access-revoked":
+            #expect(sentActions.value.isEmpty)
+        case "process-replaced":
+            #expect(sentActions.value.isEmpty)
+        default:
+            Issue.record("Unknown scenario")
+        }
+    }
 }
 
 private actor StartupAutomationHandoffExporter: AgentContextExporting, AgentWorkflowProviding {

@@ -1,5 +1,6 @@
 @testable import CtrlxCore
 import AppKit
+import Clocks
 import CodexPluginCore
 import CryptoKit
 import CSQLite
@@ -1185,6 +1186,8 @@ struct CrossHostRoomWorkflowTests {
         let provisionedBindIDs = LockIsolated<[UUID]>([])
         let liveBPDirBox = LockIsolated(instBP.workingDirectory)
         let inspectBPDirOverrideBox = LockIsolated<String?>(nil)
+        let inspectBPReadinessOverrideBox = LockIsolated<AgentWorkflowReadiness?>(nil)
+        let inspectBPThrowsUnavailableBox = LockIsolated(false)
 
         let callerA = DelegatedWorkflowCaller(pairID: "pair-A", publicKey: "key-A", keyID: "kid-A")
         let runtimeB = AgentWorkflowDelegatedRuntime(
@@ -1205,16 +1208,30 @@ struct CrossHostRoomWorkflowTests {
                 return [liveBP, instBQ]
             },
             inspectInput: { input in
+                if input.agentID == instBP.agentID, inspectBPThrowsUnavailableBox.value {
+                    throw AgentWorkflowInspectionUnavailable()
+                }
                 var inspected = input
                 if inspected.agentID == instBP.agentID {
                     inspected.workingDirectory = inspectBPDirOverrideBox.value ?? liveBPDirBox.value
+                    if let readiness = inspectBPReadinessOverrideBox.value {
+                        inspected.readiness = readiness
+                        inspected.inputIssue = readiness == .unavailable ? "The Agent's input cursor is not visible." : nil
+                    }
                 }
                 return inspected
             },
             inspectForFollowUp: { input in
+                if input.agentID == instBP.agentID, inspectBPThrowsUnavailableBox.value {
+                    throw AgentWorkflowInspectionUnavailable()
+                }
                 var inspected = input
                 if inspected.agentID == instBP.agentID {
                     inspected.workingDirectory = inspectBPDirOverrideBox.value ?? liveBPDirBox.value
+                    if let readiness = inspectBPReadinessOverrideBox.value {
+                        inspected.readiness = readiness
+                        inspected.inputIssue = readiness == .unavailable ? "The Agent's input cursor is not visible." : nil
+                    }
                 }
                 return inspected
             },
@@ -1519,8 +1536,33 @@ struct CrossHostRoomWorkflowTests {
         #expect(callAfterDriftedCheckIn.pendingCheckInPrompt == nil)
         #expect((callAfterDriftedCheckIn.checkInCount ?? 0) == 0)
 
+        // Bugfix Round 1 #3: Return-value `.unavailable` and thrown `AgentWorkflowInspectionUnavailable`
+        // during remote `checkInStep` MUST roll back check-in state cleanly with 0 writes over the wire path.
         inspectBPDirOverrideBox.setValue(nil)
-        _ = try await serviceA.checkInStep(runID: runID, invocationID: callB.id, expectedRevision: runAfterDriftedCheckIn.revision)
+        inspectBPReadinessOverrideBox.setValue(.unavailable)
+        await #expect(throws: AgentWorkflowInputNotWritten.self) {
+            _ = try await serviceA.checkInStep(runID: runID, invocationID: callB.id, expectedRevision: runAfterDriftedCheckIn.revision)
+        }
+        #expect(controlPromptCount.value == beforeCheckInCount)
+        let runAfterUnavailableCheckIn = try #require(try await storeA.snapshot().runs.first { $0.id == runID })
+        let callAfterUnavailableCheckIn = try #require(runAfterUnavailableCheckIn.invocations.first { $0.id == callB.id })
+        #expect(callAfterUnavailableCheckIn.checkInPending != true)
+        #expect(callAfterUnavailableCheckIn.pendingCheckInPrompt == nil)
+        #expect((callAfterUnavailableCheckIn.checkInCount ?? 0) == 0)
+
+        inspectBPReadinessOverrideBox.setValue(nil)
+        inspectBPThrowsUnavailableBox.setValue(true)
+        await #expect(throws: AgentWorkflowInputNotWritten.self) {
+            _ = try await serviceA.checkInStep(runID: runID, invocationID: callB.id, expectedRevision: runAfterUnavailableCheckIn.revision)
+        }
+        #expect(controlPromptCount.value == beforeCheckInCount)
+        let runAfterThrownCheckIn = try #require(try await storeA.snapshot().runs.first { $0.id == runID })
+        let callAfterThrownCheckIn = try #require(runAfterThrownCheckIn.invocations.first { $0.id == callB.id })
+        #expect(callAfterThrownCheckIn.checkInPending != true)
+        #expect((callAfterThrownCheckIn.checkInCount ?? 0) == 0)
+
+        inspectBPThrowsUnavailableBox.setValue(false)
+        _ = try await serviceA.checkInStep(runID: runID, invocationID: callB.id, expectedRevision: runAfterThrownCheckIn.revision)
         #expect(controlPromptCount.value == beforeCheckInCount + 1)
         #expect(submittedDirs.value == ["/work/bp", "/work/bp-switched"])
 
@@ -1576,8 +1618,28 @@ struct CrossHostRoomWorkflowTests {
         let runAfterDriftedRemind = try #require(try await storeA.snapshot().runs.first { $0.id == runID })
         #expect(runAfterDriftedRemind.invocations.first(where: { $0.id == callB.id })?.continuationTurnID == nil)
 
+        // Bugfix Round 1 #3: Return-value `.unavailable` and thrown `AgentWorkflowInspectionUnavailable`
+        // during remote `remindStep` MUST roll back `continuationTurnID` cleanly with 0 writes over wire.
         inspectBPDirOverrideBox.setValue(nil)
-        _ = try await serviceA.remindStep(runID: runID, invocationID: callB.id, expectedRevision: runAfterDriftedRemind.revision)
+        inspectBPReadinessOverrideBox.setValue(.unavailable)
+        await #expect(throws: AgentWorkflowInputNotWritten.self) {
+            _ = try await serviceA.remindStep(runID: runID, invocationID: callB.id, expectedRevision: runAfterDriftedRemind.revision)
+        }
+        #expect(controlPromptCount.value == beforeCheckInCount + 2)
+        let runAfterUnavailableRemind = try #require(try await storeA.snapshot().runs.first { $0.id == runID })
+        #expect(runAfterUnavailableRemind.invocations.first(where: { $0.id == callB.id })?.continuationTurnID == nil)
+
+        inspectBPReadinessOverrideBox.setValue(nil)
+        inspectBPThrowsUnavailableBox.setValue(true)
+        await #expect(throws: AgentWorkflowInputNotWritten.self) {
+            _ = try await serviceA.remindStep(runID: runID, invocationID: callB.id, expectedRevision: runAfterUnavailableRemind.revision)
+        }
+        #expect(controlPromptCount.value == beforeCheckInCount + 2)
+        let runAfterThrownRemind = try #require(try await storeA.snapshot().runs.first { $0.id == runID })
+        #expect(runAfterThrownRemind.invocations.first(where: { $0.id == callB.id })?.continuationTurnID == nil)
+
+        inspectBPThrowsUnavailableBox.setValue(false)
+        _ = try await serviceA.remindStep(runID: runID, invocationID: callB.id, expectedRevision: runAfterThrownRemind.revision)
         #expect(controlPromptCount.value == beforeCheckInCount + 3)
         #expect(submittedDirs.value == ["/work/bp", "/work/bp-switched", "/work/bp-switched", "/work/bp-switched"])
 
@@ -7729,5 +7791,268 @@ struct CrossHostRoomWorkflowTests {
         let afterAligned = try #require(try await storeA.snapshot().runs.first { $0.id == runAlignedID })
         #expect(afterAligned.status == .running)
         #expect(scheduledRunIDs.value.contains(runAlignedID))
+    }
+
+    @Test("Round 1 #2: Cross-Host deferred first delivery auto-recovers via checkActiveRuns and preserves .busy across 90s")
+    @MainActor
+    func crossHostDeferredFirstDeliveryAutoRecoversAndPreservesBusyReadiness() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r1-2-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostA = UUID()
+        let hostB = UUID()
+        let roomID = UUID()
+        let obsA = AgentWorkflowObservation(
+            pluginID: "codex",
+            processID: 101,
+            processRuntimeID: "101:1:0",
+            workspacePane: .init(serverID: "a-srv", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%1",
+            conversationID: "conv-a",
+            displayName: "Local A",
+            workingDirectory: "/work/repo",
+            capabilities: .init(maximumInputBytes: 100_000),
+            readiness: .ready
+        )
+        let obsB = AgentWorkflowObservation(
+            pluginID: "codex",
+            processID: 202,
+            processRuntimeID: "202:1:0",
+            workspacePane: .init(serverID: "b-srv", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%2",
+            conversationID: "",
+            displayName: "Remote B",
+            workingDirectory: "/work/repo",
+            capabilities: .init(maximumInputBytes: 100_000),
+            readiness: .ready
+        )
+
+        let storeB = AgentWorkflowStore(fileURL: root.appendingPathComponent("b-ledger.json"), hostID: hostB)
+        let instB = try #require(try await storeB.reconcile([obsB]).first)
+        let delegatedB = AgentWorkflowDelegatedStore(fileURL: root.appendingPathComponent("b-delegated.json"), hostID: hostB)
+        let catalogReadinessB = LockIsolated<AgentWorkflowReadiness>(.ready)
+        let inspectReadinessB = LockIsolated<AgentWorkflowReadiness>(.ready)
+        let remoteWrites = LockIsolated(0)
+        let callerA = DelegatedWorkflowCaller(pairID: "pair-A", publicKey: "key-A", keyID: "kid-A")
+
+        let runtimeB = AgentWorkflowDelegatedRuntime(
+            delegatedStore: delegatedB,
+            gate: .init(),
+            temporaryDirectory: root.appendingPathComponent("b-tmp"),
+            isAuthorized: { _, pid in pid == roomID },
+            roomMembers: { pid in pid == roomID ? [instB.agentID] : [] },
+            localOccupiedAgents: { [] },
+            refreshCatalog: {
+                var live = instB
+                live.readiness = catalogReadinessB.value
+                live.inputIssue = live.readiness == .unavailable ? "The Agent's input cursor is not visible." : nil
+                return [live]
+            },
+            inspectInput: { input in
+                var inspected = input
+                inspected.readiness = inspectReadinessB.value
+                inspected.inputIssue = inspected.readiness == .unavailable ? "The Agent's input cursor is not visible." : nil
+                return inspected
+            },
+            inspectForFollowUp: { $0 },
+            submit: { _, _, _, beforeWrite, _ in
+                try beforeWrite { remoteWrites.withValue { $0 += 1 } }
+            },
+            now: { now }
+        )
+
+        let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a-ledger.json"), hostID: hostA)
+        let instA = try #require(try await storeA.reconcile([obsA]).first)
+        let dispatchCount = LockIsolated(0)
+        let deferredDispatchReadiness = LockIsolated<[AgentWorkflowReadiness?]>([])
+        let peerClientA = RemoteWorkflowPeerClient(
+            catalog: { _, pid, runID in try await runtimeB.handle(.catalog(roomID: pid, runID: runID), caller: callerA) },
+            reserve: { _, pid, runID, agentIDs, expiresAt in
+                _ = try await runtimeB.handle(.reserve(roomID: pid, runID: runID, agentIDs: agentIDs, authorizationExpiresAt: expiresAt), caller: callerA)
+            },
+            releaseReservation: { _, runID in
+                _ = try await runtimeB.handle(.releaseReservation(runID: runID), caller: callerA)
+            },
+            stageAttachmentChunk: { _, chunk in
+                try await runtimeB.handle(.stageAttachmentChunk(chunk), caller: callerA).stagedAttachmentComplete ?? false
+            },
+            dispatchInvocation: { _, req in
+                // Round-trip over JSON to exercise wire encoding/decoding of `retryDeferredReadiness`.
+                let snapshot = try #require(try await runtimeB.handle(.dispatchInvocation(req), caller: callerA).invocation)
+                let data = try JSONEncoder().encode(snapshot)
+                let decoded = try JSONDecoder().decode(RemoteWorkflowInvocationSnapshot.self, from: data)
+                dispatchCount.withValue { $0 += 1 }
+                if decoded.retryDeferred {
+                    deferredDispatchReadiness.withValue { $0.append(decoded.retryDeferredReadiness) }
+                }
+                return decoded
+            },
+            invocationStatus: { _, runID, invID in
+                try #require(try await runtimeB.handle(.invocationStatus(runID: runID, invocationID: invID), caller: callerA).invocation)
+            },
+            invocationResultText: { _, runID, invID, offset in
+                try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText)
+            },
+            controlInvocation: { _, pid, runID, invID, action in
+                try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation)
+            },
+            provisionRole: { _, req in
+                let res = try await runtimeB.handle(.provisionRole(req), caller: callerA)
+                return AgentWorkflowProvisionedResult(instance: try #require(res.provisionedInstance), launchedModelSelection: res.launchedModelSelection)
+            },
+            verifyCandidate: { _, pid, dir, manifest in
+                _ = try await runtimeB.handle(.verifyCandidate(roomID: pid, directory: dir, manifestText: manifest), caller: callerA)
+            }
+        )
+
+        let composedA = RemoteAgentWorkflowTransport.compose(
+            localHostID: hostA,
+            store: storeA,
+            local: AgentWorkflowTransport(inspect: { _ in instA }, prepare: { _, _ in }, write: { _, _ in }),
+            remote: peerClientA,
+            now: { now }
+        )
+        let testClock = TestClock()
+        let runnerA = AgentWorkflowRunner(
+            store: storeA,
+            transport: composedA,
+            clock: AnyClock(testClock),
+            now: { now },
+            onFailure: { Issue.record("\($0)") }
+        )
+        defer { Task { await runnerA.shutdown() } }
+        let serviceA = AgentWorkflowService(
+            store: storeA,
+            scan: { _ in [obsA] },
+            schedule: { await runnerA.schedule(runID: $0) },
+            onBusyPending: { await runnerA.clearDeferredRetries(for: $0) },
+            remotePeerClient: peerClientA,
+            verifyRoomMembership: { _, _ in },
+            roomCatalogProvider: { pid in
+                let remote = try await peerClientA.catalog(hostB, pid, nil)
+                return AgentWorkflowRoomCatalog(
+                    roomID: pid,
+                    instances: [instA] + (remote.instances ?? []),
+                    hosts: [
+                        .init(hostID: hostA, hostName: "Mac A", isConnected: true, isAuthorized: true),
+                        .init(hostID: hostB, hostName: "Mac B", isConnected: true, isAuthorized: true),
+                    ]
+                )
+            },
+            now: { now }
+        )
+
+        let roleB = UUID()
+        let stepB = AgentWorkflowNode(name: "RemoteB", agentInstanceID: roleB, input: .init(text: "Run step"))
+        var def = AgentWorkflowDefinition(
+            name: "Cross-Host Deferral",
+            hostID: hostA,
+            nodes: [stepB],
+            edges: [],
+            entryNodeID: stepB.id,
+            participants: [.init(agentInstanceID: roleB, name: "B")]
+        )
+        def.usesRoles = true
+        let savedDef = try await serviceA.save(def, expectedRevision: nil)
+
+        // Part 1: Participant final inspect returns `.unavailable` while invocation snapshot was `.ready`.
+        // Recovery driven ONLY by `serviceA.checkActiveRuns()` must refresh remote catalog and deliver ONCE.
+        catalogReadinessB.setValue(.ready)
+        inspectReadinessB.setValue(.unavailable)
+        let run1ID = UUID()
+        _ = try await serviceA.start(
+            definitionID: savedDef.id,
+            expectedRevision: savedDef.revision,
+            requestID: run1ID,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: [roleB: instB.target],
+            startRoomID: roomID
+        )
+        try await waitUntil {
+            let run = try? await storeA.snapshot().runs.first { $0.id == run1ID }
+            return run?.instances.first(where: { $0.agentID == instB.agentID })?.readiness == .unavailable
+                && run?.invocations.first?.status == .pending
+        }
+        let deferredRun1 = try #require(try await storeA.snapshot().runs.first { $0.id == run1ID })
+        #expect(deferredDispatchReadiness.value == [.unavailable])
+        #expect(deferredRun1.status == .running)
+        #expect(deferredRun1.invocations.first?.instance?.readiness == .ready)
+        #expect(remoteWrites.value == 0)
+
+        inspectReadinessB.setValue(.ready)
+        try await serviceA.checkActiveRuns()
+        try await waitUntil {
+            let run = try? await storeA.snapshot().runs.first { $0.id == run1ID }
+            return run?.invocations.first?.status == .awaitingAcceptance
+        }
+        #expect(remoteWrites.value == 1)
+        _ = try await storeA.update(runID: run1ID) { $0.end() }
+        try await delegatedB.releaseReservation(runID: run1ID, coordinatorPairID: callerA.pairID)
+
+        // Part 2 (F1/TC6): Keep remote catalog `.ready` until Participant's `dispatchInvocation`
+        // actually returns `retryDeferred: true, retryDeferredReadiness: .busy` over the wire.
+        // Then switch catalog to `.busy` and verify Coordinator preserves `.busy` across 90s with
+        // zero duplicate dispatches, before auto-delivering ONCE via `serviceA.checkActiveRuns()`.
+        catalogReadinessB.setValue(.ready)
+        inspectReadinessB.setValue(.busy)
+        let run2ID = UUID()
+        _ = try await serviceA.start(
+            definitionID: savedDef.id,
+            expectedRevision: savedDef.revision,
+            requestID: run2ID,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: [roleB: instB.target],
+            startRoomID: roomID
+        )
+        try await waitUntil {
+            guard deferredDispatchReadiness.value.contains(.busy) else { return false }
+            let run = try? await storeA.snapshot().runs.first { $0.id == run2ID }
+            return run?.instances.first(where: { $0.agentID == instB.agentID })?.readiness == .busy
+                && run?.invocations.first?.status == .pending
+        }
+        #expect(deferredDispatchReadiness.value == [.unavailable, .busy])
+        let dispatchesAfterBusyDefer = dispatchCount.value
+        #expect(remoteWrites.value == 1)
+
+        catalogReadinessB.setValue(.busy)
+        for _ in 0..<3 {
+            await testClock.advance(by: .seconds(30))
+            try await serviceA.checkActiveRuns()
+        }
+        let stillBusyRun2 = try #require(try await storeA.snapshot().runs.first { $0.id == run2ID })
+        #expect(stillBusyRun2.status == .running)
+        #expect(stillBusyRun2.invocations.first?.status == .pending)
+        #expect(stillBusyRun2.instances.first(where: { $0.agentID == instB.agentID })?.readiness == .busy)
+        #expect(dispatchCount.value == dispatchesAfterBusyDefer)
+        #expect(remoteWrites.value == 1)
+
+        catalogReadinessB.setValue(.ready)
+        inspectReadinessB.setValue(.ready)
+        try await serviceA.checkActiveRuns()
+        try await waitUntil {
+            let run = try? await storeA.snapshot().runs.first { $0.id == run2ID }
+            return run?.invocations.first?.status == .awaitingAcceptance
+        }
+        #expect(dispatchCount.value == dispatchesAfterBusyDefer + 1)
+        #expect(remoteWrites.value == 2)
+
+        // Part 3: Backward-compatibility check when older Participant JSON omits `retryDeferredReadiness`.
+        let legacySnapshot = RemoteWorkflowInvocationSnapshot(
+            runID: run2ID,
+            invocationID: UUID(),
+            status: .pending,
+            instance: instB,
+            issue: "Legacy transient redraw",
+            inputNotWritten: false,
+            retryDeferred: true
+        )
+        let encoded = try JSONEncoder().encode(legacySnapshot)
+        var jsonObject = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        jsonObject.removeValue(forKey: "retryDeferredReadiness")
+        let legacyData = try JSONSerialization.data(withJSONObject: jsonObject)
+        let decodedLegacy = try JSONDecoder().decode(RemoteWorkflowInvocationSnapshot.self, from: legacyData)
+        #expect(decodedLegacy.retryDeferred == true)
+        #expect(decodedLegacy.retryDeferredReadiness == nil)
     }
 }

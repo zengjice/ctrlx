@@ -104,12 +104,59 @@ final package class AgentInputWriter {
         }
     }
 
+    private func verifyWriteTarget(
+        _ checked: AgentWorkflowInstance,
+        against instance: AgentWorkflowInstance,
+        claim: AgentWorkflowInputGate.Claim,
+        approval: AgentWorkflowApproval?,
+        stage: String,
+        allowDeferredReadiness: Bool
+    ) throws {
+        guard approval?.matches(checked) != false else {
+            throw AgentWorkflowError("The approved target changed before submission.")
+        }
+        guard checked.matchesBinding(instance), checked.paneID == claim.paneID else {
+            throw AgentWorkflowError("The Agent or its conversation changed \(stage). Nothing was sent.")
+        }
+        guard checked.workingDirectory == instance.workingDirectory else {
+            throw AgentWorkflowError("The Agent's folder changed \(stage). Nothing was sent.")
+        }
+        if let capabilityIssue = checked.capabilityIssue {
+            throw AgentWorkflowError("\(capabilityIssue) Nothing was sent.")
+        }
+        switch checked.readiness {
+        case .ready:
+            return
+        case .draft:
+            throw AgentWorkflowError("The Agent has an unsent draft. Nothing was sent.")
+        case .awaitingHuman:
+            throw AgentWorkflowError("A question or permission request needs a response. Nothing was sent.")
+        case .busy:
+            if allowDeferredReadiness, approval == nil {
+                try self.gate.validate(claim)
+                throw AgentWorkflowRetryDeferredError(reason: "The Agent is still working.", readiness: .busy)
+            }
+            throw AgentWorkflowError("The Agent is still working. Nothing was sent.")
+        case .unavailable:
+            if AgentWorkflowComposerInspection.isCopyModeIssue(checked.inputIssue) {
+                throw AgentWorkflowError(checked.inputIssue ?? AgentWorkflowComposerInspection.copyModeIssue)
+            }
+            let reason = checked.inputIssue ?? "The terminal's empty input could not be verified. Nothing was sent."
+            if allowDeferredReadiness, approval == nil {
+                try self.gate.validate(claim)
+                throw AgentWorkflowRetryDeferredError(reason: reason, readiness: .unavailable)
+            }
+            throw AgentWorkflowError(reason)
+        }
+    }
+
     package func write(
         instance: AgentWorkflowInstance,
         file: URL,
         images: [URL],
         claim: AgentWorkflowInputGate.Claim,
         chatFollowUp: Bool = false,
+        deferTransientReadiness: Bool = false,
         checkingWorkflowAgent: AgentID? = nil,
         authorize: @escaping @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization,
         validate: (@Sendable () async throws -> Void)? = nil,
@@ -118,6 +165,8 @@ final package class AgentInputWriter {
         imagesReady: @escaping @MainActor @Sendable ([Int]) async throws -> Void = { _ in }
     ) async throws {
         var committed = false
+        var hasApproval = false
+        let allowDeferred = deferTransientReadiness && !chatFollowUp
         do {
             try await gate.workflow(claim) { @MainActor in
                 let live: AgentWorkflowInstance
@@ -133,19 +182,30 @@ final package class AgentInputWriter {
                     reinspect = self.inspect
                     live = try await self.inspect(instance)
                 }
-                guard live.matchesBinding(instance), live.paneID == claim.paneID, live.workingDirectory == instance.workingDirectory, live.capabilityIssue == nil, live.readiness == .ready else {
-                    throw AgentWorkflowError("The Agent changed, its folder changed, or its input is no longer empty. Nothing was sent.")
-                }
+                try self.verifyWriteTarget(
+                    live,
+                    against: instance,
+                    claim: claim,
+                    approval: nil,
+                    stage: "before submission",
+                    allowDeferredReadiness: allowDeferred
+                )
                 let authorization = try await authorize()
+                hasApproval = authorization.approval != nil
                 guard authorization.approval?.matches(live) != false else {
                     throw AgentWorkflowError("The approved target changed before submission.")
                 }
                 if let validate {
                     try await validate()
                     let current = try await reinspect(instance)
-                    guard current.matchesBinding(instance), current.paneID == claim.paneID, current.workingDirectory == instance.workingDirectory, current.capabilityIssue == nil, current.readiness == .ready else {
-                        throw AgentWorkflowError("The Agent changed while validating the handoff. Nothing was sent.")
-                    }
+                    try self.verifyWriteTarget(
+                        current,
+                        against: instance,
+                        claim: claim,
+                        approval: authorization.approval,
+                        stage: "while validating the handoff",
+                        allowDeferredReadiness: allowDeferred
+                    )
                 }
                 // Protect explicit step model settings from out-of-band native switches
                 // between model configuration and final task submission.
@@ -165,9 +225,14 @@ final package class AgentInputWriter {
                 if configure != nil || authorization.validateBeforeSubmit != nil {
                     try await authorization.validateBeforeSubmit?()
                     let current = try await self.inspect(instance)
-                    guard authorization.approval?.matches(current) != false, current.matchesBinding(instance), current.paneID == claim.paneID, current.workingDirectory == instance.workingDirectory, current.capabilityIssue == nil, current.readiness == .ready else {
-                        throw AgentWorkflowError("The Agent changed, its folder changed, or its input is no longer empty. Nothing was sent.")
-                    }
+                    try self.verifyWriteTarget(
+                        current,
+                        against: instance,
+                        claim: claim,
+                        approval: authorization.approval,
+                        stage: "before submission",
+                        allowDeferredReadiness: allowDeferred
+                    )
                 }
                 try Task.checkCancellation()
                 try self.gate.validate(claim)
@@ -186,11 +251,19 @@ final package class AgentInputWriter {
                 throw error
             }
             throw AgentWorkflowError(error.localizedDescription)
-        } catch let error as AgentWorkflowRetryDeferredError {
+        } catch let deferred as AgentWorkflowRetryDeferredError {
             if !committed {
-                throw error
+                if allowDeferred, !hasApproval {
+                    do {
+                        try self.gate.validate(claim)
+                    } catch {
+                        throw AgentWorkflowInputNotWritten(reason: error.localizedDescription)
+                    }
+                    throw deferred
+                }
+                throw AgentWorkflowInputNotWritten(reason: deferred.reason)
             }
-            throw AgentWorkflowError(error.localizedDescription)
+            throw AgentWorkflowError(deferred.localizedDescription)
         } catch is AgentWorkflowTranscriptChangedBeforeLaunch {
             if !committed {
                 throw AgentWorkflowTranscriptChangedBeforeLaunch()

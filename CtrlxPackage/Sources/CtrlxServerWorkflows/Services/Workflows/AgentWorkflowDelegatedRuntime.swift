@@ -1408,7 +1408,8 @@ package actor AgentWorkflowDelegatedRuntime {
                     let updated = try await delegatedStore.markInputNotWritten(
                         invocationID: delegated.invocationID,
                         reason: error.localizedDescription,
-                        retryDeferred: true
+                        retryDeferred: true,
+                        retryDeferredReadiness: .unavailable
                     )
                     return updated.snapshot
                 } catch {
@@ -1534,6 +1535,7 @@ package actor AgentWorkflowDelegatedRuntime {
                     file: file,
                     images: imageFiles,
                     claim: claim,
+                    deferTransientReadiness: true,
                     inspectProvider: inspectProvider,
                     submitProvider: submitProvider,
                     authorize: authorizeAction,
@@ -1545,7 +1547,8 @@ package actor AgentWorkflowDelegatedRuntime {
                 let updated = try await delegatedStore.markInputNotWritten(
                     invocationID: invocationID,
                     reason: error.reason,
-                    retryDeferred: true
+                    retryDeferred: true,
+                    retryDeferredReadiness: error.readiness
                 )
                 return updated.snapshot
             } catch let error as AgentWorkflowInputNotWritten {
@@ -1572,6 +1575,7 @@ package actor AgentWorkflowDelegatedRuntime {
         file: URL,
         images: [URL],
         claim: AgentWorkflowInputGate.Claim,
+        deferTransientReadiness: Bool,
         inspectProvider: @escaping InspectProvider,
         submitProvider: @escaping SubmitProvider,
         authorize: @escaping @Sendable () async throws -> AgentWorkflowWriteAuthorization,
@@ -1583,7 +1587,10 @@ package actor AgentWorkflowDelegatedRuntime {
                 do {
                     return try await inspectProvider(target)
                 } catch let error as AgentWorkflowInspectionUnavailable {
-                    throw AgentWorkflowRetryDeferredError(reason: error.localizedDescription)
+                    if deferTransientReadiness {
+                        throw AgentWorkflowRetryDeferredError(reason: error.localizedDescription)
+                    }
+                    throw AgentWorkflowInputNotWritten(reason: error.localizedDescription)
                 }
             },
             submit: { live, inputFile, submittedImages, beforeWrite, imagesReady in
@@ -1595,6 +1602,7 @@ package actor AgentWorkflowDelegatedRuntime {
             file: file,
             images: images,
             claim: claim,
+            deferTransientReadiness: deferTransientReadiness,
             authorize: authorize,
             configure: configure
         )
@@ -1639,6 +1647,7 @@ package actor AgentWorkflowDelegatedRuntime {
             file: file,
             images: [],
             claim: claim,
+            deferTransientReadiness: false,
             inspectProvider: inspectProvider,
             submitProvider: submit,
             authorize: {

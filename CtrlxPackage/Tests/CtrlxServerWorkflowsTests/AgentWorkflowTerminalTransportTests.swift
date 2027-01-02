@@ -383,4 +383,339 @@ struct AgentWorkflowTerminalTransportTests {
         await #expect(throws: (any Error).self) { try await delivery.transport.prepare(fixture.invocation, fixture.instance) }
         #expect(!FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("input").path))
     }
+
+    // MARK: - Pre-write identity, human-state, and post-commit regressions (TC9, TC10, TC11)
+
+    @Test(
+        "TC9: Pre-write PID, runtimeID, pane, conversation, folder, or capability mismatches hard-fail without deferring",
+        arguments: ["pid", "runtimeID", "pane", "conversation", "folder", "capability"]
+    )
+    func preWriteIdentityFolderOrCapabilityMismatchHardFailsWithoutDeferring(mismatch: String) async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let writes = LockIsolated(0)
+        let delivery = AgentWorkflowTerminalTransport(
+            store: f.store,
+            gate: .init(),
+            temporaryDirectory: f.root.appendingPathComponent("input"),
+            inspect: { current in
+                var obs = AgentWorkflowObservation(current)
+                switch mismatch {
+                case "pid":
+                    obs.processID = 999
+                case "runtimeID":
+                    obs.processRuntimeID = "999:2:0"
+                case "pane":
+                    obs.paneID = "%99"
+                case "conversation":
+                    obs.conversationID = "other-conversation"
+                case "folder":
+                    obs.workingDirectory = "/other/folder"
+                case "capability":
+                    obs.capabilityIssue = "Unsupported Codex CLI version."
+                    obs.readiness = .unavailable
+                default:
+                    break
+                }
+                return obs.instance(hostID: current.hostID, id: current.id)
+            },
+            submit: { _, _, _, validate, _ in
+                try validate { writes.withValue { $0 += 1 } }
+            },
+            onFailure: { Issue.record("\($0)") }
+        )
+        try await delivery.transport.prepare(f.invocation, f.instance)
+        try await markWriting(f)
+        do {
+            try await delivery.transport.write(f.invocation, f.instance)
+            Issue.record("Expected hard AgentWorkflowInputNotWritten for mismatch \(mismatch)")
+        } catch let error as AgentWorkflowInputNotWritten {
+            switch mismatch {
+            case "folder":
+                #expect(error.reason.contains("folder"))
+            case "capability":
+                #expect(error.reason.contains("Unsupported Codex CLI version."))
+            default:
+                #expect(error.reason.contains("Agent"))
+            }
+        } catch {
+            Issue.record("Mismatch \(mismatch) must fail with AgentWorkflowInputNotWritten, got \(error)")
+        }
+        #expect(writes.value == 0)
+        await delivery.transport.discard(f.invocation.id)
+    }
+
+    @Test(
+        "TC10: Pre-write draft, awaitingHuman, tmux copy mode, and human preemption hard-fail without auto-retry",
+        arguments: ["draft", "awaitingHuman", "copyMode", "humanPreemptedUnavailable", "humanPreemptedBusy"]
+    )
+    func preWriteHumanStatesNeverDeferOrOverwrite(scenario: String) async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let gate = AgentWorkflowInputGate()
+        let writes = LockIsolated(0)
+        let delivery = AgentWorkflowTerminalTransport(
+            store: f.store,
+            gate: gate,
+            temporaryDirectory: f.root.appendingPathComponent("input"),
+            inspect: { current in
+                var mutated = current
+                switch scenario {
+                case "draft":
+                    mutated.readiness = .draft
+                case "awaitingHuman":
+                    mutated.readiness = .awaitingHuman
+                case "copyMode":
+                    mutated.readiness = .unavailable
+                    mutated.inputIssue = "The terminal is in tmux copy mode. Exit copy mode in the Agent tab, then try again."
+                case "humanPreemptedUnavailable":
+                    mutated.readiness = .unavailable
+                    mutated.inputIssue = "The Agent's input cursor is not visible."
+                case "humanPreemptedBusy":
+                    mutated.readiness = .busy
+                default:
+                    break
+                }
+                return mutated
+            },
+            submit: { _, _, _, validate, _ in
+                try validate { writes.withValue { $0 += 1 } }
+            },
+            onFailure: { Issue.record("\($0)") }
+        )
+        try await delivery.transport.prepare(f.invocation, f.instance)
+        if scenario == "humanPreemptedUnavailable" || scenario == "humanPreemptedBusy" {
+            try await gate.human(paneID: f.instance.paneID) { }
+        }
+        try await markWriting(f)
+        do {
+            try await delivery.transport.write(f.invocation, f.instance)
+            Issue.record("Expected hard AgentWorkflowInputNotWritten for \(scenario)")
+        } catch is AgentWorkflowInputNotWritten {
+            // Expected fail-closed behavior.
+        } catch {
+            Issue.record("Human state \(scenario) must NOT defer; got \(error)")
+        }
+        #expect(writes.value == 0)
+        await delivery.transport.discard(f.invocation.id)
+    }
+
+    @Test("TC11: Post-commit submission error or partial image staging stays uncertain and never auto-resends, while late receipt binds")
+    func postCommitSubmissionFailureStaysUncertainWithoutResendAndBindsLateReceipt() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let writes = LockIsolated(0)
+        let delivery = AgentWorkflowTerminalTransport(
+            store: f.store,
+            gate: .init(),
+            temporaryDirectory: f.root.appendingPathComponent("input"),
+            inspect: { $0 },
+            submit: { _, _, _, validate, _ in
+                try validate {
+                    writes.withValue { $0 += 1 }
+                }
+                // Simulate failure AFTER bytes were already sent to the terminal.
+                throw AgentWorkflowError("Connection lost after pasting input.")
+            },
+            onFailure: { Issue.record("\($0)") }
+        )
+        let runner = AgentWorkflowRunner(
+            store: f.store,
+            transport: delivery.transport,
+            onFailure: { Issue.record("\($0)") }
+        )
+        defer { Task { await runner.shutdown() } }
+
+        await runner.schedule(runID: f.invocation.delivery.runID)
+        for _ in 0..<200 {
+            if try await f.store.snapshot().runs[0].status == .paused {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let paused = try await f.store.snapshot().runs[0]
+        #expect(paused.status == .paused)
+        #expect(paused.invocations.first?.status == .uncertain)
+        #expect(writes.value == 1)
+
+        // Rescheduling must never resend an uncertain invocation.
+        await runner.schedule(runID: paused.id)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(writes.value == 1)
+
+        // Late verified receipt still correlates with the original invocation.
+        let original = try #require(paused.invocations.first)
+        try await runner.accepted(
+            runID: paused.id,
+            invocationID: original.id,
+            instance: f.instance,
+            nativeTurnID: "late-turn-1"
+        )
+        let afterLateReceipt = try await f.store.snapshot().runs[0]
+        #expect(afterLateReceipt.invocations.first?.nativeTurnID == "late-turn-1")
+        #expect(afterLateReceipt.invocations.first?.status == .running)
+        #expect(writes.value == 1)
+    }
+
+    @Test("Round 1 #3/#4: AgentInputWriter and direct follow-up paths gate deferred errors on mode, approval, and human preemption")
+    func agentInputWriterGatesDeferredRetryByModeApprovalHumanPreemptionAndFollowUps() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let inputFile = f.root.appendingPathComponent("prompt.txt")
+        try FileManager.default.createDirectory(at: f.root, withIntermediateDirectories: true)
+        try Data("Check status".utf8).write(to: inputFile)
+
+        // 1. Preserved AgentMessageService / sendFollowUpPrompt mode (`deferTransientReadiness: false`):
+        // Pre-launch AgentWorkflowRetryDeferredError from submit MUST become AgentWorkflowInputNotWritten.
+        do {
+            let gate = AgentWorkflowInputGate()
+            let claim = gate.claim(paneID: f.instance.paneID)
+            let writer = AgentInputWriter(
+                gate: gate,
+                inspect: { $0 },
+                submit: { _, _, _, _, _ in
+                    throw AgentWorkflowRetryDeferredError(reason: "Terminal redrawing.", readiness: .unavailable)
+                }
+            )
+            await #expect(throws: AgentWorkflowInputNotWritten.self) {
+                try await writer.write(
+                    instance: f.instance,
+                    file: inputFile,
+                    images: [],
+                    claim: claim,
+                    deferTransientReadiness: false,
+                    authorize: { AgentWorkflowWriteAuthorization(expiresAt: Date().addingTimeInterval(600)) }
+                )
+            }
+        }
+
+        // 2. Preserved protected approval path (`authorization.approval != nil`):
+        // Even with `deferTransientReadiness: true`, pre-launch deferred errors MUST fail closed.
+        do {
+            let gate = AgentWorkflowInputGate()
+            let claim = gate.claim(paneID: f.instance.paneID)
+            let writer = AgentInputWriter(
+                gate: gate,
+                inspect: { $0 },
+                submit: { _, _, _, _, _ in
+                    throw AgentWorkflowRetryDeferredError(reason: "Terminal redrawing.", readiness: .unavailable)
+                }
+            )
+            let approval = AgentWorkflowApproval(
+                actionID: UUID(),
+                target: f.instance,
+                expiresAt: Date().addingTimeInterval(600)
+            )
+            await #expect(throws: AgentWorkflowInputNotWritten.self) {
+                try await writer.write(
+                    instance: f.instance,
+                    file: inputFile,
+                    images: [],
+                    claim: claim,
+                    deferTransientReadiness: true,
+                    authorize: {
+                        AgentWorkflowWriteAuthorization(
+                            expiresAt: Date().addingTimeInterval(600),
+                            approval: approval
+                        )
+                    }
+                )
+            }
+        }
+
+        // 3. Preserved human preemption during submit settle window:
+        // If human input arrives before submit throws AgentWorkflowRetryDeferredError, fail closed as InputNotWritten.
+        do {
+            let gate = AgentWorkflowInputGate()
+            let claim = gate.claim(paneID: f.instance.paneID)
+            var human: Task<Void, any Error>?
+            let writer = AgentInputWriter(
+                gate: gate,
+                inspect: { $0 },
+                submit: { instance, _, _, _, _ in
+                    human = Task { try await gate.human(paneID: instance.paneID) { @MainActor in } }
+                    while (try? gate.validate(claim)) != nil {
+                        await Task.yield()
+                    }
+                    throw AgentWorkflowRetryDeferredError(reason: "Terminal redrawing.", readiness: .unavailable)
+                }
+            )
+            await #expect(throws: AgentWorkflowInputNotWritten.self) {
+                try await writer.write(
+                    instance: f.instance,
+                    file: inputFile,
+                    images: [],
+                    claim: claim,
+                    deferTransientReadiness: true,
+                    authorize: { AgentWorkflowWriteAuthorization(expiresAt: Date().addingTimeInterval(600)) }
+                )
+            }
+            try await human?.value
+        }
+
+        // 4. Sibling direct `submit` callers (`resumeStep` and `checkInStep`):
+        // Pre-launch AgentWorkflowRetryDeferredError converts to AgentWorkflowInputNotWritten and rolls back cleanly.
+        let explicitRoot = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-followup-deferred-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: explicitRoot) }
+        let hostID = UUID()
+        let store = AgentWorkflowStore(fileURL: explicitRoot.appendingPathComponent("ledger.json"), hostID: hostID)
+        let inst = try #require(try await store.reconcile([.init(
+            pluginID: "codex", processID: 77, processRuntimeID: "77:1:0",
+            workspacePane: .init(serverID: "77:1", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%77", conversationID: "conv-77", displayName: "Dev", workingDirectory: explicitRoot.path,
+            capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+        )]).first)
+        let node = AgentWorkflowNode(name: "Implement", agentInstanceID: inst.id, completion: .explicit)
+        let def = try await store.saveDefinition(
+            .init(name: "Explicit", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: "Work")),
+            expectedRevision: nil
+        )
+        let run = try await store.start(
+            definitionID: def.id,
+            expectedRevision: def.revision,
+            requestID: UUID(),
+            now: Date(),
+            authorizationExpiresAt: Date().addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        )
+        let runningRun = try await store.update(runID: run.id) { execution in
+            let prepared = try execution.prepareInvocation(nodeID: node.id, now: Date())
+            try execution.beginWriting(invocationID: prepared.id, instance: inst, now: Date())
+            try execution.didWrite(invocationID: prepared.id)
+            try execution.accept(invocationID: prepared.id, instance: inst, nativeTurnID: "turn-1", transcriptPath: "/tmp/t1.jsonl")
+        }
+        let runningCall = try #require(runningRun.invocations.first)
+        let transport = AgentWorkflowTerminalTransport(
+            store: store,
+            gate: .init(),
+            temporaryDirectory: explicitRoot.appendingPathComponent("input"),
+            inspect: { $0 },
+            inspectForFollowUp: { $0 },
+            submit: { _, _, _, _, _ in
+                throw AgentWorkflowRetryDeferredError(reason: "Terminal redrawing.", readiness: .unavailable)
+            },
+            onFailure: { Issue.record("\($0)") }
+        )
+
+        await #expect(throws: AgentWorkflowInputNotWritten.self) {
+            _ = try await transport.checkInStep(
+                runningCall,
+                instance: inst,
+                request: .init(silenceMinutes: 5, isBackgroundWait: false, isAutomatic: false, now: Date())
+            )
+        }
+        let afterCheckIn = try #require(try await store.snapshot().runs.first?.invocations.first)
+        #expect(afterCheckIn.checkInPending != true)
+        #expect((afterCheckIn.checkInCount ?? 0) == 0)
+
+        let stoppedRun = try await store.update(runID: run.id) { execution in
+            try execution.stopStepTurn(invocationID: runningCall.id, turnID: "turn-1")
+        }
+        let stoppedCall = try #require(stoppedRun.invocations.first)
+        await #expect(throws: AgentWorkflowInputNotWritten.self) {
+            try await transport.resumeStep(stoppedCall, instance: inst)
+        }
+        let afterRemind = try #require(try await store.snapshot().runs.first?.invocations.first)
+        #expect(afterRemind.continuationTurnID == nil)
+    }
 }

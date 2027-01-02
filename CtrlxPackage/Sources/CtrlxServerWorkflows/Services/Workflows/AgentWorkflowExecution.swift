@@ -561,7 +561,8 @@ package struct AgentWorkflowExecution: Sendable {
         invocationID: UUID,
         reason: String,
         suppressAutomaticRetry: Bool = false,
-        pauseRun: Bool = true
+        pauseRun: Bool = true,
+        waitingReadiness: AgentWorkflowReadiness = .unavailable
     ) throws {
         let index = try index(of: invocationID)
         guard run.invocations[index].status == .writing else { return }
@@ -579,7 +580,7 @@ package struct AgentWorkflowExecution: Sendable {
                     run.automaticRetrySuppressed = true
                 }
             } else if let bound = run.instance(for: run.invocations[index]) {
-                waitForAgent(bound, reason: reason)
+                waitForAgent(bound, reason: reason, readiness: waitingReadiness)
             } else {
                 run.issue = reason
             }

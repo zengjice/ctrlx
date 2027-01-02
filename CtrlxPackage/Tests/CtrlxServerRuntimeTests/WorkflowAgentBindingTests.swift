@@ -2039,4 +2039,727 @@ struct WorkflowAgentBindingTests {
         #expect(try await store.snapshot().runs[0].status == .running)
         #expect(submissions.value == 1)
     }
+
+    // MARK: - Codex 0.180+ auto-created QA & pre-write transient readiness regressions (TC1, TC5, TC6, TC7)
+
+    @Test("TC1: Two-step Bugfix handoff to auto-created Codex QA survives F1-F5 pre-bootstrap and pre-write redraw without Continue")
+    func reproduceToAutoCreatedCodexQAHandOffSurvivesPreWriteRedrawWithoutContinue() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-tc1-qa-handoff-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let qaRoleID = UUID()
+        let devWorkspace = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let qaWorkspace = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let now = Date()
+        let gate = AgentWorkflowInputGate()
+        let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("workflow.json"), hostID: hostID, inputGate: gate)
+
+        let devObs = AgentWorkflowObservation(
+            pluginID: "antigravity",
+            processID: 101,
+            processRuntimeID: "rt-dev",
+            workspacePane: devWorkspace,
+            paneID: "%43",
+            conversationID: "conv-dev",
+            displayName: "ctrlx · bugfix dev",
+            workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 256 * 1_024),
+            readiness: .ready
+        )
+        let dev = try #require(try await store.reconcile([devObs]).first)
+
+        let reproduceNode = AgentWorkflowNode(
+            name: "Reproduce",
+            agentInstanceID: dev.id,
+            input: .init(text: "Reproduce the failure")
+        )
+        let qaNode = AgentWorkflowNode(
+            name: "Design test cases",
+            agentInstanceID: qaRoleID,
+            input: .init(text: "Design executable test cases"),
+            modelSelection: nil
+        )
+        var definition = AgentWorkflowDefinition(
+            name: "Bugfix",
+            hostID: hostID,
+            nodes: [reproduceNode, qaNode],
+            edges: [.init(source: reproduceNode.id, target: qaNode.id)],
+            entryNodeID: reproduceNode.id,
+            participants: [
+                .init(agentInstanceID: dev.id, name: "Dev"),
+                .init(agentInstanceID: qaRoleID, name: "QA"),
+            ]
+        )
+        definition.usesRoles = true
+        definition.bind(dev.target, to: dev.id)
+        definition.agentLaunchSpecs = [
+            qaRoleID: .init(
+                pluginID: CodexPluginCore.pluginID,
+                destination: .followBoundRole,
+                autoRecycle: true
+            ),
+        ]
+        let saved = try await store.saveDefinition(definition, expectedRevision: nil)
+        let run = try await store.start(
+            definitionID: saved.id,
+            expectedRevision: saved.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        )
+
+        let qaObs = AgentWorkflowObservation(
+            pluginID: CodexPluginCore.pluginID,
+            processID: 35640,
+            processRuntimeID: "rt-qa-35640",
+            workspacePane: qaWorkspace,
+            paneID: "%148",
+            conversationID: "",
+            displayName: "Bugfix · codex",
+            workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 256 * 1_024),
+            readiness: .ready
+        )
+        let qaInspectCalls = LockIsolated(0)
+        let qaSubmissions = LockIsolated<[String]>([])
+        let devSubmissions = LockIsolated(0)
+        let qaRecovered = LockIsolated(false)
+
+        let delivery = AgentWorkflowTerminalTransport(
+            store: store,
+            gate: gate,
+            temporaryDirectory: root.appendingPathComponent("input"),
+            inspect: { current in
+                if current.paneID == "%148" {
+                    let n = qaInspectCalls.withValue { v -> Int in
+                        v += 1
+                        return v
+                    }
+                    // Call 1: Runner preflight sees F1/ready; Call 2: write-boundary sees F3/F4 redraw (.unavailable return value).
+                    if n == 2, !qaRecovered.value {
+                        var redraw = current
+                        redraw.readiness = .unavailable
+                        redraw.inputIssue = "The Agent's input prompt was not recognized. Open its tab to finish login, setup or any open dialog."
+                        return redraw
+                    }
+                }
+                return current
+            },
+            submit: { instance, file, _, beforeWrite, _ in
+                let text = try String(contentsOf: file, encoding: .utf8)
+                try beforeWrite {
+                    if instance.paneID == "%148" {
+                        qaSubmissions.withValue { $0.append(text) }
+                    } else {
+                        devSubmissions.withValue { $0 += 1 }
+                    }
+                }
+            },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+
+        let runner = AgentWorkflowRunner(
+            store: store,
+            transport: delivery.transport,
+            provisionRole: { _, _, _, _, verifyBeforeLaunch, onPaneCreated in
+                try await verifyBeforeLaunch()
+                try await onPaneCreated("%148", "srv", root.path)
+                let instances = try await store.reconcile([devObs, qaObs])
+                let qa = try #require(instances.first(where: { $0.paneID == "%148" }))
+                return .init(instance: qa, launchedModelSelection: nil)
+            },
+            now: { now },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        defer { Task { await runner.shutdown() } }
+
+        // Step 1: Reproduce executes and succeeds.
+        await runner.schedule(runID: run.id)
+        try #require(await waitUntil { devSubmissions.value == 1 })
+        let inv1 = try #require(try await store.snapshot().runs[0].invocations.first)
+        try await runner.accepted(runID: run.id, invocationID: inv1.id, instance: dev, nativeTurnID: "turn-dev-1")
+        try await runner.succeeded(
+            runID: run.id,
+            result: .init(invocationID: inv1.id, nativeTurnID: "turn-dev-1", text: "Root cause reproduced in bugfix", completedAt: now),
+            instance: dev
+        )
+
+        // Wait for QA provisioning + first delivery attempt hitting F3/F4 pre-write redraw.
+        try #require(await waitUntil { qaInspectCalls.value >= 2 })
+        try #require(await waitUntil {
+            let latest = try await store.snapshot().runs[0]
+            return latest.invocations.first(where: { $0.nodeID == qaNode.id })?.status == .pending
+        })
+        let afterRedraw = try await store.snapshot().runs[0]
+        #expect(afterRedraw.status == .running)
+        #expect(afterRedraw.controlRevision == nil || afterRedraw.controlRevision == 0)
+        #expect(qaSubmissions.value.isEmpty)
+
+        // F5 stabilizes -> reconcile & schedule delivers ONCE with full upstream result, without Continue!
+        qaRecovered.setValue(true)
+        _ = try await store.reconcile([devObs, qaObs])
+        await runner.schedule(runID: run.id)
+        try #require(await waitUntil {
+            try await store.snapshot().runs[0].invocations.first(where: { $0.nodeID == qaNode.id })?.status == .awaitingAcceptance
+        })
+        let qaInv = try #require(try await store.snapshot().runs[0].invocations.first(where: { $0.nodeID == qaNode.id }))
+        #expect(qaSubmissions.value.count == 1)
+        #expect(qaSubmissions.value[0].contains("Root cause reproduced in bugfix"))
+
+        // First-conversation receipt binds and completes cleanly.
+        var boundQA = try #require(try await store.snapshot().runs[0].instances.first(where: { $0.paneID == "%148" }))
+        boundQA.conversationID = UUID().uuidString
+        try await runner.accepted(runID: run.id, invocationID: qaInv.id, instance: boundQA, nativeTurnID: "turn-qa-1", bindFirstConversation: true)
+        try await runner.succeeded(
+            runID: run.id,
+            result: .init(invocationID: qaInv.id, nativeTurnID: "turn-qa-1", text: "TC1..TC12 plan ready", completedAt: now),
+            instance: boundQA
+        )
+        let finalRun = try await store.snapshot().runs[0]
+        #expect(finalRun.status == .completed)
+        #expect(qaSubmissions.value.count == 1)
+    }
+
+    @Test(
+        "TC5: Pre-write return-value .unavailable (F3 cursor on rule / F4 hidden cursor) reverts to .pending without pausing and delivers once on recovery",
+        arguments: [
+            ("F3-cursor-on-rule", "The Agent's input prompt was not recognized. Open its tab to finish login, setup or any open dialog."),
+            ("F4-hidden-cursor", "The Agent's input cursor is not visible. Check its tab for startup or an open dialog."),
+        ] as [(String, String)]
+    )
+    func preWriteReturnValueUnavailableDefersAndDeliversOnceOnRecovery(scenario: String, issue: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-tc5-\(scenario)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let workspace = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let now = Date()
+        let gate = AgentWorkflowInputGate()
+        let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("workflow.json"), hostID: hostID, inputGate: gate)
+        let obs = AgentWorkflowObservation(
+            pluginID: CodexPluginCore.pluginID,
+            processID: 201,
+            processRuntimeID: "rt-201",
+            workspacePane: workspace,
+            paneID: "%50",
+            conversationID: "",
+            displayName: "Bugfix · codex",
+            workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 256 * 1_024),
+            readiness: .ready
+        )
+        let instance = try #require(try await store.reconcile([obs]).first)
+        let node = AgentWorkflowNode(name: "Design test cases", agentInstanceID: instance.id)
+        let definition = try await store.saveDefinition(.init(
+            name: "TC5 \(scenario)",
+            hostID: hostID,
+            nodes: [node],
+            edges: [],
+            entryNodeID: node.id
+        ), expectedRevision: nil)
+        let run = try await store.start(
+            definitionID: definition.id,
+            expectedRevision: definition.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        )
+
+        let inspectCalls = LockIsolated(0)
+        let injectUnavailable = LockIsolated(true)
+        let submissions = LockIsolated(0)
+        let delivery = AgentWorkflowTerminalTransport(
+            store: store,
+            gate: gate,
+            temporaryDirectory: root.appendingPathComponent("input"),
+            inspect: { current in
+                let call = inspectCalls.withValue { v -> Int in
+                    v += 1
+                    return v
+                }
+                if injectUnavailable.value, call == 2 {
+                    var transient = current
+                    transient.readiness = .unavailable
+                    transient.inputIssue = issue
+                    return transient
+                }
+                return current
+            },
+            submit: { _, _, _, beforeWrite, _ in
+                try beforeWrite {
+                    submissions.withValue { $0 += 1 }
+                }
+            },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        let runner = AgentWorkflowRunner(
+            store: store,
+            transport: delivery.transport,
+            now: { now },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        defer { Task { await runner.shutdown() } }
+
+        await runner.schedule(runID: run.id)
+        try #require(await waitUntil { inspectCalls.value >= 2 })
+        try #require(await waitUntil {
+            let latest = try await store.snapshot().runs[0]
+            return latest.invocations.first?.status == .pending && latest.instances.first?.readiness == .unavailable
+        })
+        let deferredRun = try await store.snapshot().runs[0]
+        #expect(deferredRun.status == .running)
+        #expect(deferredRun.invocations.first?.status == .pending)
+        #expect(deferredRun.issue?.contains(issue) == true)
+        #expect(submissions.value == 0)
+
+        injectUnavailable.setValue(false)
+        _ = try await store.reconcile([obs])
+        await runner.schedule(runID: run.id)
+        try #require(await waitUntil {
+            try await store.snapshot().runs[0].invocations.first?.status == .awaitingAcceptance
+        })
+        #expect(try await store.snapshot().runs[0].status == .running)
+        #expect(submissions.value == 1)
+    }
+
+    @Test("TC6: Pre-write .busy waits without pausing, delivers once when idle, and sustains busy without duplicate attempts")
+    func preWriteBusyWaitsWithoutPausingAndDeliversOnceWhenIdle() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-tc6-busy-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let workspace = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let now = Date()
+        let gate = AgentWorkflowInputGate()
+        let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("workflow.json"), hostID: hostID, inputGate: gate)
+        let readyObs = AgentWorkflowObservation(
+            pluginID: CodexPluginCore.pluginID,
+            processID: 202,
+            processRuntimeID: "rt-202",
+            workspacePane: workspace,
+            paneID: "%51",
+            conversationID: "conv-202",
+            displayName: "Bugfix · codex",
+            workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 256 * 1_024),
+            readiness: .ready
+        )
+        var busyObs = readyObs
+        busyObs.readiness = .busy
+        let instance = try #require(try await store.reconcile([readyObs]).first)
+        let node = AgentWorkflowNode(name: "Implement", agentInstanceID: instance.id)
+        let definition = try await store.saveDefinition(.init(
+            name: "TC6 busy",
+            hostID: hostID,
+            nodes: [node],
+            edges: [],
+            entryNodeID: node.id
+        ), expectedRevision: nil)
+        let run = try await store.start(
+            definitionID: definition.id,
+            expectedRevision: definition.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        )
+
+        let inspectCalls = LockIsolated(0)
+        let injectBusy = LockIsolated(true)
+        let submissions = LockIsolated(0)
+        let delivery = AgentWorkflowTerminalTransport(
+            store: store,
+            gate: gate,
+            temporaryDirectory: root.appendingPathComponent("input"),
+            inspect: { current in
+                let call = inspectCalls.withValue { v -> Int in
+                    v += 1
+                    return v
+                }
+                if injectBusy.value, call >= 2 {
+                    var busy = current
+                    busy.readiness = .busy
+                    return busy
+                }
+                return current
+            },
+            submit: { _, _, _, beforeWrite, _ in
+                try beforeWrite {
+                    submissions.withValue { $0 += 1 }
+                }
+            },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        let clock = TestClock()
+        let runner = AgentWorkflowRunner(
+            store: store,
+            transport: delivery.transport,
+            clock: AnyClock(clock),
+            now: { now },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        defer { Task { await runner.shutdown() } }
+
+        // First attempt hits pre-write .busy -> enters busy-wait without pausing.
+        await runner.schedule(runID: run.id)
+        try #require(await waitUntil { await runner.busyWaitRunIDs.contains(run.id) })
+        let waitingRun = try await store.snapshot().runs[0]
+        #expect(waitingRun.status == .running)
+        #expect(waitingRun.invocations.first?.status == .pending)
+        #expect(waitingRun.instances.first?.readiness == .busy)
+        #expect(submissions.value == 0)
+
+        // Sustained working: even past 60s and repeated busy reconciles/schedules, stays running with zero extra writes or loops.
+        let callsAfterBusyWait = inspectCalls.value
+        await clock.advance(by: .seconds(90))
+        _ = try await store.reconcile([busyObs])
+        await runner.schedule(runID: run.id)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(try await store.snapshot().runs[0].status == .running)
+        #expect(inspectCalls.value == callsAfterBusyWait)
+        #expect(submissions.value == 0)
+
+        // Agent finishes working -> auto-delivers ONCE.
+        injectBusy.setValue(false)
+        _ = try await store.reconcile([readyObs])
+        await runner.schedule(runID: run.id)
+        try #require(await waitUntil {
+            try await store.snapshot().runs[0].invocations.first?.status == .awaitingAcceptance
+        })
+        #expect(try await store.snapshot().runs[0].status == .running)
+        #expect(submissions.value == 1)
+    }
+
+    @Test("TC7: Persistent pre-write return-value .unavailable keeps original 60s budget at 30s/59s, pauses at 60s, and requires Continue")
+    func preWriteReturnValueUnavailableRespectsSingle60sBudgetAndRequiresContinue() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-tc7-budget-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let workspace = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let now = Date()
+        let gate = AgentWorkflowInputGate()
+        let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("workflow.json"), hostID: hostID, inputGate: gate)
+        let obs = AgentWorkflowObservation(
+            pluginID: CodexPluginCore.pluginID,
+            processID: 203,
+            processRuntimeID: "rt-203",
+            workspacePane: workspace,
+            paneID: "%52",
+            conversationID: "conv-203",
+            displayName: "Bugfix · codex",
+            workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 256 * 1_024),
+            readiness: .ready
+        )
+        let instance = try #require(try await store.reconcile([obs]).first)
+        let node = AgentWorkflowNode(name: "Design test cases", agentInstanceID: instance.id)
+        let definition = try await store.saveDefinition(.init(
+            name: "TC7 budget",
+            hostID: hostID,
+            nodes: [node],
+            edges: [],
+            entryNodeID: node.id
+        ), expectedRevision: nil)
+        let run = try await store.start(
+            definitionID: definition.id,
+            expectedRevision: definition.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        )
+
+        let inspectCalls = LockIsolated(0)
+        let injectUnavailable = LockIsolated(true)
+        let submissions = LockIsolated(0)
+        let delivery = AgentWorkflowTerminalTransport(
+            store: store,
+            gate: gate,
+            temporaryDirectory: root.appendingPathComponent("input"),
+            inspect: { current in
+                let call = inspectCalls.withValue { v -> Int in
+                    v += 1
+                    return v
+                }
+                if injectUnavailable.value, call.isMultiple(of: 2) {
+                    var redraw = current
+                    redraw.readiness = .unavailable
+                    redraw.inputIssue = "The Agent's input cursor is not visible."
+                    return redraw
+                }
+                return current
+            },
+            submit: { _, _, _, beforeWrite, _ in
+                try beforeWrite {
+                    submissions.withValue { $0 += 1 }
+                }
+            },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        let clock = TestClock()
+        let runner = AgentWorkflowRunner(
+            store: store,
+            transport: delivery.transport,
+            clock: AnyClock(clock),
+            now: { now },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        defer { Task { await runner.shutdown() } }
+
+        // t = 0s: first pre-write return-value .unavailable arms original 60s timer.
+        await runner.schedule(runID: run.id)
+        try #require(await waitUntil {
+            try await store.snapshot().runs[0].instances.first?.readiness == .unavailable
+        })
+        #expect(try await store.snapshot().runs[0].status == .running)
+        #expect(submissions.value == 0)
+
+        // t = 30s: retry fails again, must NOT reset original 60s deadline.
+        await clock.advance(by: .seconds(30))
+        _ = try await store.reconcile([obs])
+        await runner.schedule(runID: run.id)
+        try #require(await waitUntil {
+            guard inspectCalls.value >= 4 else { return false }
+            return try await store.snapshot().runs[0].instances.first?.readiness == .unavailable
+        })
+        #expect(try await store.snapshot().runs[0].status == .running)
+        #expect(submissions.value == 0)
+
+        // t = 59s: retry fails again, still inside original 60s budget.
+        await clock.advance(by: .seconds(29))
+        _ = try await store.reconcile([obs])
+        await runner.schedule(runID: run.id)
+        try #require(await waitUntil {
+            guard inspectCalls.value >= 6 else { return false }
+            return try await store.snapshot().runs[0].instances.first?.readiness == .unavailable
+        })
+        #expect(try await store.snapshot().runs[0].status == .running)
+        #expect(submissions.value == 0)
+
+        // t = 60s: original deadline expires -> pauses run with .pending invocation and zero submissions.
+        await clock.advance(by: .seconds(1))
+        try #require(await waitUntil { try await store.snapshot().runs[0].status == .paused })
+        let paused = try await store.snapshot().runs[0]
+        #expect(paused.status == .paused)
+        #expect(paused.invocations.first?.status == .pending)
+        #expect(paused.issue?.contains("did not recover in time") == true)
+        #expect(submissions.value == 0)
+
+        // Recovery without Continue stays paused.
+        injectUnavailable.setValue(false)
+        _ = try await store.reconcile([obs])
+        await runner.schedule(runID: run.id)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(try await store.snapshot().runs[0].status == .paused)
+        #expect(submissions.value == 0)
+
+        // Explicit Continue resumes and submits ONCE.
+        let latestPaused = try await store.snapshot().runs[0]
+        _ = try await store.resume(runID: run.id, expectedRevision: latestPaused.revision, roundLimit: nil, now: Date())
+        await runner.schedule(runID: run.id)
+        try #require(await waitUntil { try await store.snapshot().runs[0].invocations.first?.status == .awaitingAcceptance })
+        #expect(try await store.snapshot().runs[0].status == .running)
+        #expect(submissions.value == 1)
+    }
+
+    @Test("TC7 (#1): Alternating pre-write and preflight .unavailable preserves original 60s budget while initial preflight .unavailable stays preserved")
+    func tc7AlternatingPreWriteAndPreflightUnavailablePreservesOriginal60SecondBudget() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-tc7-alt-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let roomID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
+        let gate = AgentWorkflowInputGate()
+        let now = Date()
+        let obs = AgentWorkflowObservation(
+            pluginID: "codex",
+            processID: 8_803,
+            processRuntimeID: "8803:1:0",
+            workspacePane: .init(serverID: "tc7-alt", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%82",
+            conversationID: "",
+            displayName: "Codex QA",
+            workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 100_000),
+            readiness: .ready
+        )
+        let inst = try #require(try await store.reconcile([obs]).first)
+        let node = AgentWorkflowNode(name: "QA", agentInstanceID: inst.id, input: .init(text: "Design tests"))
+        let def = try await store.saveDefinition(
+            .init(name: "TC7 Alternating", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: "Go")),
+            expectedRevision: nil
+        )
+        let run = try await store.start(
+            definitionID: def.id,
+            expectedRevision: def.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: roomID
+        )
+
+        // Attempt 1: call 1 (preflight) = .ready, call 2 (pre-write) = .unavailable -> arms 60s timer.
+        // Attempt 2 at t=30s: call 3 (preflight) = .unavailable -> MUST keep the original 60s timer!
+        let inspectCalls = LockIsolated(0)
+        let forceReady = LockIsolated(false)
+        let submissions = LockIsolated(0)
+        let delivery = AgentWorkflowTerminalTransport(
+            store: store,
+            gate: gate,
+            temporaryDirectory: root.appendingPathComponent("input"),
+            inspect: { current in
+                let call = inspectCalls.withValue { v -> Int in
+                    v += 1
+                    return v
+                }
+                if !forceReady.value, call >= 2 {
+                    var redraw = current
+                    redraw.readiness = .unavailable
+                    redraw.inputIssue = "The Agent's input cursor is not visible."
+                    return redraw
+                }
+                return current
+            },
+            submit: { _, _, _, beforeWrite, _ in
+                try beforeWrite {
+                    submissions.withValue { $0 += 1 }
+                }
+            },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        let clock = TestClock()
+        let runner = AgentWorkflowRunner(
+            store: store,
+            transport: delivery.transport,
+            clock: AnyClock(clock),
+            now: { now },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        defer { Task { await runner.shutdown() } }
+
+        // t = 0s: call 1 (.ready) + call 2 (.unavailable) arms the 60s timer.
+        await runner.schedule(runID: run.id)
+        try #require(await waitUntil {
+            guard inspectCalls.value >= 2 else { return false }
+            return try await store.snapshot().runs.first(where: { $0.id == run.id })?.instances.first?.readiness == .unavailable
+        })
+        #expect(try await store.snapshot().runs.first(where: { $0.id == run.id })?.status == .running)
+        #expect(submissions.value == 0)
+
+        // t = 30s: refresh reports .ready, Runner runs preflight call 3 -> .unavailable.
+        // Must NOT cancel the original 60s timer.
+        await clock.advance(by: .seconds(30))
+        _ = try await store.reconcile([obs])
+        await runner.schedule(runID: run.id)
+        try #require(await waitUntil {
+            guard inspectCalls.value >= 3 else { return false }
+            return try await store.snapshot().runs.first(where: { $0.id == run.id })?.instances.first?.readiness == .unavailable
+        })
+        #expect(try await store.snapshot().runs.first(where: { $0.id == run.id })?.status == .running)
+        #expect(submissions.value == 0)
+
+        // t = 59s: still inside original 60s budget.
+        await clock.advance(by: .seconds(29))
+        #expect(try await store.snapshot().runs.first(where: { $0.id == run.id })?.status == .running)
+        #expect(submissions.value == 0)
+
+        // t = 60s: original 60s deadline expires and pauses the run with zero submissions.
+        await clock.advance(by: .seconds(1))
+        try #require(await waitUntil {
+            try await store.snapshot().runs.first(where: { $0.id == run.id })?.status == .paused
+        })
+        let paused = try #require(try await store.snapshot().runs.first(where: { $0.id == run.id }))
+        #expect(paused.invocations.first?.status == .pending)
+        #expect(paused.issue?.contains("did not recover in time") == true)
+        #expect(submissions.value == 0)
+
+        // Recovery after deadline without Continue must remain paused with zero submissions.
+        forceReady.setValue(true)
+        _ = try await store.reconcile([obs])
+        await runner.schedule(runID: run.id)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(try await store.snapshot().runs.first(where: { $0.id == run.id })?.status == .paused)
+        #expect(submissions.value == 0)
+
+        // Explicit Continue resumes and submits ONCE.
+        let latestPaused = try #require(try await store.snapshot().runs.first(where: { $0.id == run.id }))
+        _ = try await store.resume(runID: run.id, expectedRevision: latestPaused.revision, roundLimit: nil, now: Date())
+        await runner.schedule(runID: run.id)
+        try #require(await waitUntil {
+            try await store.snapshot().runs.first(where: { $0.id == run.id })?.invocations.first?.status == .awaitingAcceptance
+        })
+        #expect(submissions.value == 1)
+
+        // Preserved path: initial preflight .unavailable (no active deferred timer) keeps waiting past 60s.
+        let preservedStore = AgentWorkflowStore(fileURL: root.appendingPathComponent("preserved.json"), hostID: hostID)
+        let preservedInst = try #require(try await preservedStore.reconcile([obs]).first)
+        let preservedNode = AgentWorkflowNode(name: "QA", agentInstanceID: preservedInst.id, input: .init(text: "Wait"))
+        let preservedDef = try await preservedStore.saveDefinition(
+            .init(name: "Preserved Preflight Wait", hostID: hostID, nodes: [preservedNode], edges: [], entryNodeID: preservedNode.id, initialInput: .init(text: "Go")),
+            expectedRevision: nil
+        )
+        let preservedRun = try await preservedStore.start(
+            definitionID: preservedDef.id,
+            expectedRevision: preservedDef.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: roomID
+        )
+        let preservedReady = LockIsolated(false)
+        let preservedSubmissions = LockIsolated(0)
+        let preservedDelivery = AgentWorkflowTerminalTransport(
+            store: preservedStore,
+            gate: AgentWorkflowInputGate(),
+            temporaryDirectory: root.appendingPathComponent("preserved-input"),
+            inspect: { current in
+                var updated = current
+                if !preservedReady.value {
+                    updated.readiness = .unavailable
+                    updated.inputIssue = "Waiting for pane startup."
+                }
+                return updated
+            },
+            submit: { _, _, _, beforeWrite, _ in
+                try beforeWrite { preservedSubmissions.withValue { $0 += 1 } }
+            },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        let preservedClock = TestClock()
+        let preservedRunner = AgentWorkflowRunner(
+            store: preservedStore,
+            transport: preservedDelivery.transport,
+            clock: AnyClock(preservedClock),
+            now: { now },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        defer { Task { await preservedRunner.shutdown() } }
+
+        await preservedRunner.schedule(runID: preservedRun.id)
+        try #require(await waitUntil {
+            try await preservedStore.snapshot().runs.first?.instances.first?.readiness == .unavailable
+        })
+        await preservedClock.advance(by: .seconds(90))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(try await preservedStore.snapshot().runs.first?.status == .running)
+        #expect(preservedSubmissions.value == 0)
+
+        preservedReady.setValue(true)
+        _ = try await preservedStore.reconcile([obs])
+        await preservedRunner.schedule(runID: preservedRun.id)
+        try #require(await waitUntil {
+            try await preservedStore.snapshot().runs.first?.invocations.first?.status == .awaitingAcceptance
+        })
+        #expect(preservedSubmissions.value == 1)
+    }
 }

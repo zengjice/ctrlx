@@ -208,11 +208,27 @@ extension TmuxService {
     package func submitWorkflowInput(
         _ instance: AgentWorkflowInstance, file: URL, images: [URL] = [], composer: AgentWorkflowComposer,
         requireIdleFooter: Bool = true,
+        deferTransientReadiness: Bool = false,
         imagesReady: @escaping @MainActor @Sendable ([Int]) async throws -> Void,
         launch: @escaping @MainActor @Sendable (@Sendable () throws -> Void) throws -> Void
     ) async throws {
         var capture = try await captureWorkflowTerminal(instance, composer: composer)
-        guard AgentWorkflowComposerInspection.readiness(capture, composer: composer, requireIdleFooter: requireIdleFooter) == .ready else {
+        let inspection = AgentWorkflowComposerInspection.inspect(capture, composer: composer, requireIdleFooter: requireIdleFooter)
+        guard inspection.readiness == .ready else {
+            if deferTransientReadiness {
+                if inspection.readiness == .busy {
+                    throw AgentWorkflowRetryDeferredError(
+                        reason: inspection.issue ?? "The Agent is still working.",
+                        readiness: .busy
+                    )
+                }
+                if inspection.readiness == .unavailable, !capture.inCopyMode {
+                    throw AgentWorkflowRetryDeferredError(
+                        reason: inspection.issue ?? "The terminal input changed before submission. Nothing was sent.",
+                        readiness: .unavailable
+                    )
+                }
+            }
             throw AgentWorkflowError("The terminal input changed before submission. Nothing was sent.")
         }
         var imageNumbers: [Int] = []

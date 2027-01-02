@@ -88,6 +88,7 @@ public struct DelegatedWorkflowInvocation: Codable, Equatable, Sendable {
     public var issue: String?
     public var inputNotWritten: Bool
     public var retryDeferred: Bool
+    public var retryDeferredReadiness: AgentWorkflowReadiness?
     public let createdAt: Date
     public var updatedAt: Date
 
@@ -120,7 +121,8 @@ public struct DelegatedWorkflowInvocation: Codable, Equatable, Sendable {
             resultCompletedAt: resultCompletedAt,
             resultTotalBytes: resultText?.utf8.count,
             inputNotWritten: inputNotWritten,
-            retryDeferred: retryDeferred
+            retryDeferred: retryDeferred,
+            retryDeferredReadiness: retryDeferredReadiness
         )
     }
 }
@@ -1607,6 +1609,7 @@ package actor AgentWorkflowDelegatedStore {
             invocation.issue = nil
             invocation.inputNotWritten = false
             invocation.retryDeferred = false
+            invocation.retryDeferredReadiness = nil
             invocation.updatedAt = now()
             updated.invocations[invocationID] = invocation
             try commit(updated)
@@ -1615,7 +1618,12 @@ package actor AgentWorkflowDelegatedStore {
     }
 
     @discardableResult
-    package func markInputNotWritten(invocationID: UUID, reason: String, retryDeferred: Bool) throws -> DelegatedWorkflowInvocation {
+    package func markInputNotWritten(
+        invocationID: UUID,
+        reason: String,
+        retryDeferred: Bool,
+        retryDeferredReadiness: AgentWorkflowReadiness? = nil
+    ) throws -> DelegatedWorkflowInvocation {
         var updated = try load()
         guard var invocation = updated.invocations[invocationID] else {
             throw AgentWorkflowError("Delegated workflow invocation not found.")
@@ -1625,6 +1633,7 @@ package actor AgentWorkflowDelegatedStore {
             invocation.issue = reason
             invocation.inputNotWritten = !retryDeferred
             invocation.retryDeferred = retryDeferred
+            invocation.retryDeferredReadiness = retryDeferred ? retryDeferredReadiness : nil
             invocation.updatedAt = now()
             // Remove the unwritten attempt so a subsequent verified Coordinator retry can dispatch cleanly
             // while returning the failure snapshot for this RPC.

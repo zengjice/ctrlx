@@ -1226,4 +1226,458 @@ struct AgentWorkflowComposerTests {
         }
         #expect(reads == 2)
     }
+
+    // MARK: - Codex 0.180+ startup splash, pre-bootstrap & redraw regressions (TC2, TC3, TC10, TC12)
+
+    private func codex0180Screen(
+        statusLine: String = "~/Projects/coding/ctrlx/.worktrees/bugfix",
+        bodyLine: String? = nil,
+        bootstrapped: Bool = false,
+        emptyStatusLineConfig: Bool = false,
+        typedDraft: String? = nil,
+        nonDimPlaceholder: Bool = false,
+        multilineSecondLine: String? = nil,
+        conversationLine: String? = nil,
+        aboveBannerLine: String? = nil,
+        cursorYOverride: Int? = nil,
+        cursorXOverride: Int? = nil,
+        cursorVisible: Bool = true,
+        inCopyMode: Bool = false
+    ) -> AgentWorkflowTerminalCapture {
+        let width = 120
+        let height = 40
+        let rule = "\u{1b}[38;2;128;128;128m" + String(repeating: "─", count: width) + "\u{1b}[39m"
+        var rows = Array(repeating: "", count: height)
+        if let aboveBannerLine {
+            rows[0] = aboveBannerLine
+        }
+        rows[1] = "  \u{1b}[38;2;28;100;200;49m>_ \u{1b}[1m\u{1b}[39;49mOpenAI Codex\u{1b}[22m\u{1b}[2m (v0.180.1)\u{1b}[0m"
+        rows[2] = "     \u{1b}[2m\(statusLine)\u{1b}[0m"
+        if let bodyLine {
+            rows[4] = "  \(bodyLine)"
+        }
+        if let conversationLine {
+            rows[6] = "  \(conversationLine)"
+        }
+        // 17-row Braille ASCII logo (rows 11...27) matching live codex-cli 0.180+.
+        let brailleLine = "                                          ⣿⣶⣤⣀⠀⠀⠀⣀⣤⣶⣿"
+        for idx in 11...27 {
+            rows[idx] = brailleLine
+        }
+        let promptRow = (bootstrapped && !emptyStatusLineConfig) ? 36 : 37
+        let promptANSI: String = if let typedDraft {
+            "\u{1b}[1m\u{1b}[39m›\u{1b}[0m \(typedDraft)"
+        } else if nonDimPlaceholder {
+            "\u{1b}[1m\u{1b}[39m›\u{1b}[0m Ask Codex to do anything"
+        } else {
+            "\u{1b}[1m\u{1b}[39m›\u{1b}[0m \u{1b}[2mAsk Codex to do anything\u{1b}[0m"
+        }
+        rows[promptRow - 1] = rule
+        rows[promptRow] = promptANSI
+        if let multilineSecondLine, promptRow + 2 < height {
+            rows[promptRow + 1] = "  \(multilineSecondLine)"
+            rows[promptRow + 2] = rule
+        } else {
+            rows[promptRow + 1] = rule
+            if bootstrapped {
+                if emptyStatusLineConfig {
+                    rows[39] = "  \u{1b}[1m←\u{1b}[0m for agents · \u{1b}[1m?\u{1b}[0m for shortcuts                                          100% context left · ⚠ 2 warnings · \u{1b}[1mf2\u{1b}[0m to view"
+                } else {
+                    rows[38] = "\u{1b}[39m  \u{1b}[38;2;246;226;183mGPT-6.3 Astra default fast\u{1b}[39m · \u{1b}[38;2;171;223;167m/Users/zengjice/Projects/coding/ctrlx/.worktrees/bugfix\u{1b}[39m"
+                    rows[39] = "  \u{1b}[1m←\u{1b}[0m for agents · \u{1b}[1m?\u{1b}[0m for shortcuts                                                               ⚠ \u{1b}[38;2;196;167;103m1 warning\u{1b}[39m · \u{1b}[1mf2\u{1b}[0m to view"
+                }
+            } else {
+                rows[39] = "  ? for shortcuts"
+            }
+        }
+        return .init(
+            ansi: rows.joined(separator: "\n") + "\n",
+            width: width,
+            height: height,
+            cursorX: cursorXOverride ?? 2,
+            cursorY: cursorYOverride ?? promptRow,
+            cursorVisible: cursorVisible,
+            bracketedPaste: true,
+            inCopyMode: inCopyMode,
+            foregroundCommand: "codex"
+        )
+    }
+
+    @Test("TC2/TC10/TC12: Codex 0.180+ pre-bootstrap F1 is transitional unavailable, bootstrapped F5 is splash skeleton, redraw F3/F4 are unavailable, drafts/copy-mode/conversations stay accurate")
+    func codex0180PreBootstrapAndBootstrappedSplashClassification() {
+        let codexComposer = CodexPluginCore().workflowComposer
+
+        // F1: pre-bootstrap 120x40 screen (banner + cwd + 17-row Braille logo + rules + ? for shortcuts only).
+        let f1 = codex0180Screen(bootstrapped: false)
+        let f1Result = AgentWorkflowComposerInspection.inspect(f1, composer: codexComposer)
+        #expect(f1Result.readiness == .unavailable)
+        #expect(!f1Result.isStartupSplashSkeleton)
+        #expect(f1Result.issue?.contains("starting up") == true)
+
+        // F3: mid-redraw cursor desync (prompt moved to row 36, cursor stuck on row 37 bottom rule).
+        let f3 = codex0180Screen(bootstrapped: true, cursorYOverride: 37)
+        let f3Result = AgentWorkflowComposerInspection.inspect(f3, composer: codexComposer)
+        #expect(f3Result.readiness == .unavailable)
+        #expect(!f3Result.isStartupSplashSkeleton)
+
+        // F4: mid-redraw hidden cursor.
+        let f4 = codex0180Screen(bootstrapped: true, cursorYOverride: 38, cursorXOverride: 72, cursorVisible: false)
+        let f4Result = AgentWorkflowComposerInspection.inspect(f4, composer: codexComposer)
+        #expect(f4Result.readiness == .unavailable)
+        #expect(!f4Result.isStartupSplashSkeleton)
+
+        // F5: bootstrapped splash (default model/cwd status bar and empty tui.status_line=[] config).
+        let f5Default = codex0180Screen(bootstrapped: true)
+        let f5DefaultResult = AgentWorkflowComposerInspection.inspect(f5Default, composer: codexComposer)
+        #expect(f5DefaultResult.readiness == .ready)
+        #expect(f5DefaultResult.isStartupSplashSkeleton)
+
+        let f5NoStatusLine = codex0180Screen(bootstrapped: true, emptyStatusLineConfig: true)
+        let f5NoStatusLineResult = AgentWorkflowComposerInspection.inspect(f5NoStatusLine, composer: codexComposer)
+        #expect(f5NoStatusLineResult.readiness == .ready)
+        #expect(f5NoStatusLineResult.isStartupSplashSkeleton)
+
+        // F6 (TC12): real conversation output or scrolled history above banner settles immediately (not splash).
+        let f6Conversation = codex0180Screen(bootstrapped: true, conversationLine: "• Earlier assistant reply")
+        let f6ConversationResult = AgentWorkflowComposerInspection.inspect(f6Conversation, composer: codexComposer)
+        #expect(f6ConversationResult.readiness == .ready)
+        #expect(!f6ConversationResult.isStartupSplashSkeleton)
+
+        let f6Scrolled = codex0180Screen(bootstrapped: true, aboveBannerLine: "Scrolled output above banner")
+        let f6ScrolledResult = AgentWorkflowComposerInspection.inspect(f6Scrolled, composer: codexComposer)
+        #expect(f6ScrolledResult.readiness == .ready)
+        #expect(!f6ScrolledResult.isStartupSplashSkeleton)
+
+        // TC10: typed draft, non-dim placeholder, multiline draft, and copy mode remain protected.
+        let typedOnF1 = codex0180Screen(bootstrapped: false, typedDraft: "fix bug")
+        #expect(AgentWorkflowComposerInspection.inspect(typedOnF1, composer: codexComposer).readiness == .draft)
+
+        let nonDimOnF5 = codex0180Screen(bootstrapped: true, nonDimPlaceholder: true)
+        #expect(AgentWorkflowComposerInspection.inspect(nonDimOnF5, composer: codexComposer).readiness == .draft)
+
+        let multilineOnF5 = codex0180Screen(bootstrapped: true, typedDraft: "line 1", multilineSecondLine: "line 2")
+        #expect(AgentWorkflowComposerInspection.inspect(multilineOnF5, composer: codexComposer).readiness == .draft)
+
+        let copyModeOnF5 = codex0180Screen(bootstrapped: true, inCopyMode: true)
+        let copyResult = AgentWorkflowComposerInspection.inspect(copyModeOnF5, composer: codexComposer)
+        #expect(copyResult.readiness == .unavailable)
+        #expect(copyResult.issue == "The terminal is in tmux copy mode. Exit copy mode in the Agent tab, then try again.")
+    }
+
+    @Test(
+        "TC3: Codex 0.180+ startup busy screens with Braille logo and composer rules remain unavailable",
+        arguments: [
+            ("loading", nil),
+            ("~/project", "Resuming session…"),
+            ("~/project", "Resuming session..."),
+            ("~/project", "Forking session…"),
+            ("~/project", "Forking session..."),
+        ] as [(String, String?)]
+    )
+    func codex0180StartupBusyScreensWithLogoAndRulesAreNotReady(statusLine: String, bodyLine: String?) {
+        let codexComposer = CodexPluginCore().workflowComposer
+        for bootstrapped in [false, true] {
+            let busyScreen = codex0180Screen(statusLine: statusLine, bodyLine: bodyLine, bootstrapped: bootstrapped)
+            let inspection = AgentWorkflowComposerInspection.inspect(busyScreen, composer: codexComposer)
+            #expect(inspection.readiness == .unavailable)
+            #expect(!inspection.isStartupSplashSkeleton)
+        }
+        // Once startup completes without the busy line, bootstrapped splash becomes ready.
+        let settled = codex0180Screen(statusLine: "~/project", bodyLine: nil, bootstrapped: true)
+        let settledInspection = AgentWorkflowComposerInspection.inspect(settled, composer: codexComposer)
+        #expect(settledInspection.readiness == .ready)
+        #expect(settledInspection.isStartupSplashSkeleton)
+    }
+
+    @Test("Round 1 #4: submitWorkflowInput defers late F3/F4 redraw and busy before launch, keeps draft/question/copy-mode/post-image fail-closed")
+    func submitWorkflowInputDefersLateRedrawAndBusyWhilePreservingFailClosedGuards() async throws {
+        let payload: @Sendable (AgentWorkflowTerminalCapture) -> String = { capture in
+            let header = [
+                String(capture.width),
+                String(capture.height),
+                String(capture.cursorX),
+                String(capture.cursorY),
+                capture.cursorVisible ? "1" : "0",
+                capture.bracketedPaste == nil ? "" : (capture.bracketedPaste == true ? "1" : "0"),
+                capture.inCopyMode ? "1" : "0",
+                capture.foregroundCommand,
+            ].joined(separator: "\u{1f}")
+            return header + "\n" + capture.ansi
+        }
+
+        let codexComposer = CodexPluginCore().workflowComposer
+        let agyComposer = AntigravityPluginCore(sidecar: EchoPluginCore()).workflowComposer
+        let f3 = codex0180Screen(bootstrapped: true, cursorYOverride: 37)
+        let f4 = codex0180Screen(bootstrapped: true, cursorYOverride: 38, cursorXOverride: 72, cursorVisible: false)
+        let f5 = codex0180Screen(bootstrapped: true)
+        let draftScreen = codex0180Screen(bootstrapped: true, typedDraft: "manual edit")
+        let copyModeScreen = codex0180Screen(bootstrapped: true, inCopyMode: true)
+        let rule80 = String(repeating: "─", count: 80)
+        let questionCapture = capture(
+            ["Queued follow-up inputs", "? 1 question", "", "› \u{1b}[2mAsk Codex to do anything"],
+            cursor: 3
+        )
+        #expect(AgentWorkflowComposerInspection.inspect(questionCapture, composer: codexComposer).readiness == .awaitingHuman)
+
+        let agyBusyCapture = AgentWorkflowTerminalCapture(
+            ansi: [
+                "  Antigravity",
+                rule80,
+                "\u{1b}[39m> \u{1b}[90mType your message\u{1b}[39m",
+                rule80,
+                "  Running tool · esc to cancel",
+            ].joined(separator: "\n") + "\n",
+            width: 80,
+            height: 5,
+            cursorX: 2,
+            cursorY: 2,
+            cursorVisible: true,
+            bracketedPaste: true,
+            inCopyMode: false,
+            foregroundCommand: "agy"
+        )
+        #expect(AgentWorkflowComposerInspection.inspect(agyBusyCapture, composer: agyComposer, requireIdleFooter: true).readiness == .busy)
+
+        // Part 1: Runner + AgentWorkflowTerminalTransport + REAL TmuxService.submitWorkflowInput:
+        // Upstream inspect returns .ready; submitWorkflowInput sees F3/F4 across all 5 settle samples,
+        // defers with 0 writes (keeps .pending & .running), then recovers on F5 and submits ONCE.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r1-4-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let roomID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        let pane = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let obs = AgentWorkflowObservation(
+            pluginID: "codex",
+            processID: 9_401,
+            processRuntimeID: "9401:1:0",
+            workspacePane: pane,
+            paneID: "%94",
+            conversationID: "",
+            displayName: "Codex QA",
+            workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 100_000),
+            readiness: .ready
+        )
+        let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
+        let inst = try #require(try await store.reconcile([obs]).first)
+        let node = AgentWorkflowNode(name: "QA", agentInstanceID: inst.id, input: .init(text: "Design tests"))
+        let def = try await store.saveDefinition(
+            .init(name: "Late Redraw", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: "Go")),
+            expectedRevision: nil
+        )
+        let run = try await store.start(
+            definitionID: def.id,
+            expectedRevision: def.revision,
+            requestID: UUID(),
+            now: Date(),
+            authorizationExpiresAt: Date().addingTimeInterval(3_600),
+            startRoomID: roomID
+        )
+
+        let captureCalls = LockIsolated(0)
+        let currentScreen = LockIsolated(f3)
+        let launches = LockIsolated(0)
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[LoginItemService.self] = .previewValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[ProcessRunner.self].run = { _, arguments, _, _ in
+                if arguments.joined(separator: " ").contains("capture-pane") {
+                    let n = captureCalls.withValue { v -> Int in
+                        v += 1
+                        return v
+                    }
+                    let screen = currentScreen.value
+                    // Alternate F3 and F4 across the first 5 samples when injecting redraw.
+                    let chosen = (screen == f3 && n.isMultiple(of: 2)) ? f4 : screen
+                    return .init(exitCode: 0, stdout: Data(payload(chosen).utf8), stderr: Data())
+                }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+            $0[ProcessRunner.self].runWithLaunch = { _, _, _, _, launch in
+                try await launch { launches.withValue { $0 += 1 } }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let settings = AppSettings()
+            settings.tmuxPath = "/bin/sh"
+            let coordinator = AppCoordinator(settings: settings)
+            let delivery = AgentWorkflowTerminalTransport(
+                store: store,
+                gate: .init(),
+                temporaryDirectory: root.appendingPathComponent("input"),
+                inspect: { $0 },
+                submit: { live, file, images, beforeWrite, imagesReady in
+                    try await coordinator.tmuxService.submitWorkflowInput(
+                        live,
+                        file: file,
+                        images: images,
+                        composer: codexComposer,
+                        requireIdleFooter: true,
+                        deferTransientReadiness: true,
+                        imagesReady: imagesReady,
+                        launch: beforeWrite
+                    )
+                },
+                onFailure: { Issue.record(Comment(rawValue: $0)) }
+            )
+            let runner = AgentWorkflowRunner(
+                store: store,
+                transport: delivery.transport,
+                onFailure: { Issue.record(Comment(rawValue: $0)) }
+            )
+            defer { Task { await runner.shutdown() } }
+
+            await runner.schedule(runID: run.id)
+            for _ in 0..<400 {
+                if captureCalls.value >= 5, try await store.snapshot().runs[0].instances.first?.readiness == .unavailable {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let afterRedraw = try await store.snapshot().runs[0]
+            #expect(captureCalls.value >= 5)
+            #expect(afterRedraw.status == .running)
+            #expect(afterRedraw.invocations.first?.status == .pending)
+            #expect(afterRedraw.instances.first?.readiness == .unavailable)
+            #expect(launches.value == 0)
+
+            // Recover to F5 -> refresh & reschedule submits ONCE without Continue.
+            currentScreen.setValue(f5)
+            _ = try await store.reconcile([obs])
+            await runner.schedule(runID: run.id)
+            for _ in 0..<300 {
+                if try await store.snapshot().runs[0].invocations.first?.status == .awaitingAcceptance {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(try await store.snapshot().runs[0].invocations.first?.status == .awaitingAcceptance)
+            #expect(launches.value == 1)
+
+            // Part 2: Direct submitWorkflowInput contract checks for busy, draft, awaitingHuman, copyMode, and post-image failure.
+            let bodyFile = root.appendingPathComponent("body.txt")
+            let imgFile = root.appendingPathComponent("img.jpg")
+            try Data("Hello".utf8).write(to: bodyFile)
+            try Data("img".utf8).write(to: imgFile)
+
+            // Pre-launch busy with deferTransientReadiness: true -> AgentWorkflowRetryDeferredError(readiness: .busy), 0 launches.
+            currentScreen.setValue(agyBusyCapture)
+            let beforeBusyLaunches = launches.value
+            do {
+                try await coordinator.tmuxService.submitWorkflowInput(
+                    inst,
+                    file: bodyFile,
+                    images: [],
+                    composer: agyComposer,
+                    requireIdleFooter: true,
+                    deferTransientReadiness: true,
+                    imagesReady: { _ in },
+                    launch: { try $0() }
+                )
+                Issue.record("Expected AgentWorkflowRetryDeferredError for busy")
+            } catch let error as AgentWorkflowRetryDeferredError {
+                #expect(error.readiness == .busy)
+            }
+            #expect(launches.value == beforeBusyLaunches)
+
+            // Preserved default (`deferTransientReadiness: false`): pre-launch busy throws plain AgentWorkflowError.
+            await #expect(throws: AgentWorkflowError.self) {
+                try await coordinator.tmuxService.submitWorkflowInput(
+                    inst,
+                    file: bodyFile,
+                    images: [],
+                    composer: agyComposer,
+                    requireIdleFooter: true,
+                    imagesReady: { _ in },
+                    launch: { try $0() }
+                )
+            }
+            #expect(launches.value == beforeBusyLaunches)
+
+            // Pre-launch draft, awaitingHuman, and copyMode -> plain AgentWorkflowError (NOT deferred), 0 launches.
+            for hardFailScreen in [draftScreen, questionCapture, copyModeScreen] {
+                currentScreen.setValue(hardFailScreen)
+                let beforeCount = launches.value
+                do {
+                    try await coordinator.tmuxService.submitWorkflowInput(
+                        inst,
+                        file: bodyFile,
+                        images: [],
+                        composer: codexComposer,
+                        requireIdleFooter: true,
+                        deferTransientReadiness: true,
+                        imagesReady: { _ in },
+                        launch: { try $0() }
+                    )
+                    Issue.record("Expected plain AgentWorkflowError")
+                } catch is AgentWorkflowRetryDeferredError {
+                    Issue.record("Draft, awaitingHuman, and copyMode must NEVER defer")
+                } catch is AgentWorkflowError {
+                    // Expected fail-closed error.
+                }
+                #expect(launches.value == beforeCount)
+            }
+
+            // Post-first-image busy -> plain AgentWorkflowError (NOT deferred) after image launch started.
+            let postImageLaunches = LockIsolated(0)
+            let agyReadyCapture = AgentWorkflowTerminalCapture(
+                ansi: [
+                    "  Antigravity",
+                    rule80,
+                    "> ",
+                    rule80,
+                    "? for shortcuts   auto · Gemini 4 Neon · xhigh",
+                ].joined(separator: "\n") + "\n",
+                width: 80,
+                height: 5,
+                cursorX: 2,
+                cursorY: 2,
+                cursorVisible: true,
+                bracketedPaste: true,
+                inCopyMode: false,
+                foregroundCommand: "agy"
+            )
+            #expect(AgentWorkflowComposerInspection.inspect(agyReadyCapture, composer: agyComposer, requireIdleFooter: true).readiness == .ready)
+            let agyInstance = AgentWorkflowInstance(
+                hostID: hostID,
+                pluginID: "antigravity",
+                processID: 9_402,
+                processRuntimeID: "9402:1:0",
+                workspacePane: pane,
+                paneID: "%94",
+                conversationID: "conv-agy",
+                displayName: "agy",
+                workingDirectory: root.path,
+                capabilities: .init(maximumInputBytes: 100_000, mediaTypes: ["image/jpeg"]),
+                readiness: .ready
+            )
+            currentScreen.setValue(agyReadyCapture)
+            do {
+                try await coordinator.tmuxService.submitWorkflowInput(
+                    agyInstance,
+                    file: bodyFile,
+                    images: [imgFile],
+                    composer: agyComposer,
+                    requireIdleFooter: true,
+                    deferTransientReadiness: true,
+                    imagesReady: { _ in },
+                    launch: { action in
+                        try action()
+                        postImageLaunches.withValue { $0 += 1 }
+                        currentScreen.setValue(agyBusyCapture)
+                    }
+                )
+                Issue.record("Expected post-image failure")
+            } catch is AgentWorkflowRetryDeferredError {
+                Issue.record("Failure after image launch started must NEVER defer")
+            } catch is AgentWorkflowError {
+                // Expected fail-closed post-commit error.
+            }
+            #expect(postImageLaunches.value == 1)
+        }
+    }
 }

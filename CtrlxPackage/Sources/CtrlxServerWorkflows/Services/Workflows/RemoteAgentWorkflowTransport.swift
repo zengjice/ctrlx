@@ -314,7 +314,10 @@ package enum RemoteAgentWorkflowTransport {
         // transitions to `.uncertain` and reconciles on reconnect instead of blindingly resending.
         let snapshot = try await remote.dispatchInvocation(instance.hostID, request)
         if snapshot.retryDeferred {
-            throw AgentWorkflowRetryDeferredError(reason: snapshot.issue ?? "Remote Agent inspection is temporarily unavailable.")
+            throw AgentWorkflowRetryDeferredError(
+                reason: snapshot.issue ?? "Remote Agent inspection is temporarily unavailable.",
+                readiness: snapshot.retryDeferredReadiness ?? .unavailable
+            )
         }
         if snapshot.inputNotWritten {
             throw AgentWorkflowInputNotWritten(reason: snapshot.issue ?? "Remote Participant Host rejected or cancelled input before submission.")

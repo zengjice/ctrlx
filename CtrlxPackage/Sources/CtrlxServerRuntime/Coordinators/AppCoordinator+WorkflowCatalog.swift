@@ -263,7 +263,8 @@ extension AppCoordinator {
                 for outcome in outcomes {
                     switch outcome {
                     case let .success(result):
-                        let live = result.instance
+                        var live = result.instance
+                        var isSplash = result.isStartupSplashSkeleton
                         if live.capabilityIssue == nil {
                             observedByPane[live.paneID] = .init(processID: live.processID, processRuntimeID: live.processRuntimeID)
                         }
@@ -275,8 +276,13 @@ extension AppCoordinator {
                             catalogChanged = true
                             continue
                         }
+                        if live.readiness == .ready, isAwaitingInitialNativeControlBootstrap(live) {
+                            live.readiness = .unavailable
+                            live.inputIssue = "The Agent is still starting up. Wait for startup to finish and try again."
+                            isSplash = false
+                        }
                         var observation = AgentWorkflowObservation(live)
-                        observation.isStartupSplashSkeleton = result.isStartupSplashSkeleton
+                        observation.isStartupSplashSkeleton = isSplash
                         observations.append(observation)
                     case let .failure(error):
                         if error is CancellationError {

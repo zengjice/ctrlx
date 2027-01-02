@@ -296,7 +296,14 @@ extension AppCoordinator {
                         let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else {
                         throw AgentWorkflowError("The workflow Agent plugin is unavailable.")
                     }
-                    try await tmuxService.submitWorkflowInput(instance, file: file, images: images, composer: provider.workflowComposer, imagesReady: imagesReady) { launch in
+                    try await tmuxService.submitWorkflowInput(
+                        instance,
+                        file: file,
+                        images: images,
+                        composer: provider.workflowComposer,
+                        deferTransientReadiness: true,
+                        imagesReady: imagesReady
+                    ) { launch in
                         @Dependency(AgentSessionIdentityClient.self) var identities
                         guard identities.runtimeID(String(instance.processID)) == instance.processRuntimeID else {
                             throw AgentWorkflowError("The Agent process exited before submission. Nothing was sent.")
@@ -511,7 +518,14 @@ extension AppCoordinator {
                         let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else {
                         throw AgentWorkflowError("The workflow Agent plugin is unavailable.")
                     }
-                    try await tmuxService.submitWorkflowInput(instance, file: file, images: images, composer: provider.workflowComposer, imagesReady: imagesReady) { launch in
+                    try await tmuxService.submitWorkflowInput(
+                        instance,
+                        file: file,
+                        images: images,
+                        composer: provider.workflowComposer,
+                        deferTransientReadiness: true,
+                        imagesReady: imagesReady
+                    ) { launch in
                         @Dependency(AgentSessionIdentityClient.self) var identities
                         guard identities.runtimeID(String(instance.processID)) == instance.processRuntimeID else {
                             throw AgentWorkflowError("The Agent process exited before submission. Nothing was sent.")
@@ -1494,6 +1508,18 @@ extension AppCoordinator {
         }
     }
 
+    package func isAwaitingInitialNativeControlBootstrap(_ instance: AgentWorkflowInstance) -> Bool {
+        guard instance.pluginID == CodexPluginCore.pluginID, instance.conversationID.isEmpty else {
+            return false
+        }
+        return nativeControlIdentity(
+            pluginID: instance.pluginID,
+            paneID: instance.paneID,
+            processID: String(instance.processID),
+            runtimeID: instance.processRuntimeID
+        )?.state == .initialUnbound
+    }
+
     package func inspectWorkflowReadinessDetailed(_ instance: AgentWorkflowInstance, chatFollowUp: Bool = false) async throws -> (instance: AgentWorkflowInstance, isStartupSplashSkeleton: Bool) {
         switch try await prepareWorkflowReadinessInspection(instance, chatFollowUp: chatFollowUp) {
         case let .resolved(live, isSplash):
@@ -1506,6 +1532,11 @@ extension AppCoordinator {
                 composer: composer,
                 requireIdleFooter: !chatFollowUp
             )
+            if !chatFollowUp, inspection.readiness == .ready, isAwaitingInitialNativeControlBootstrap(updated) {
+                updated.readiness = .unavailable
+                updated.inputIssue = "The Agent is still starting up. Wait for startup to finish and try again."
+                return (updated, false)
+            }
             updated.readiness = inspection.readiness
             updated.inputIssue = inspection.issue
             return (updated, inspection.isStartupSplashSkeleton)
